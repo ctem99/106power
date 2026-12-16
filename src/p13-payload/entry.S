@@ -44,3 +44,26 @@ _start:
 	/* c_main does not return; if it does, stay here. */
 3:	b	3b
 	.size	_start, . - _start
+
+/*
+ * void p13_enter32(uint64_t entry, void *fdt, uint64_t opal_base, uint64_t opal_entry)
+ *
+ * Enters the 32-bit part the way skiboot's start_kernel32 enters a 32-bit payload
+ * (R/tools/ibmpower/skiboot/asm/head.S lines 1105-1127): HSRR0 = entry, HSRR1 = MSR_HV alone (32-bit
+ * mode, big-endian, MMU, EE and ME off), r3 = device tree, r8 = OPAL base, r9 = OPAL entry, then
+ * hrfid. Does not return.
+ */
+	.section ".text"
+FUNC_START(p13_enter32)
+	sync
+	icbi	0, %r3
+	sync
+	isync
+	mtspr	SPRN_HSRR0, %r3
+	LOAD_IMM64(%r10, MSR_HV)
+	mtspr	SPRN_HSRR1, %r10
+	mr	%r3, %r4
+	mr	%r8, %r5
+	mr	%r9, %r6
+	hrfid
+FUNC_END(p13_enter32)

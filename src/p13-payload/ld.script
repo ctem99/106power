@@ -4,11 +4,13 @@
  * core/init.c lines 167-215), so the file offset of each byte plus 0x20000000 is its address:
  * the headers start the segment and the sections follow them. tests/p13/payload64.sh checks this
  * with readelf -l. The entry, _start, is code in .text, so skiboot does not read it as an ELFv1
- * function descriptor (core/init.c lines 194-213).
+ * function descriptor (core/init.c lines 194-213). The 32-bit part (p32.S) sits at P32_BASE
+ * (p32-base.ld), the address p32.ld links it for; ld fills the gap before it with zeros.
  */
 OUTPUT_FORMAT("elf64-powerpc")
 OUTPUT_ARCH(powerpc:common64)
 ENTRY(_start)
+INCLUDE p32-base.ld
 
 PHDRS
 {
@@ -30,6 +32,8 @@ SECTIONS
 	.opd : ALIGN(8) { KEEP(*(.opd)) } :image
 	.data : { *(.data .data.*) } :image
 	.got : ALIGN(256) { *(.got .toc) } :image
+	ASSERT(. <= P32_BASE, "the 64-bit part runs into the 32-bit part at P32_BASE")
+	.p32 P32_BASE : { KEEP(*(.p32)) } :image
 	.bss : ALIGN(8) {
 		__bss_start = .;
 		*(.bss .bss.* .sbss .sbss.* COMMON)

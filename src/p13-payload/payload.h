@@ -17,6 +17,14 @@
 #define OPAL_BUSY		(-2)
 #define OPAL_BUSY_EVENT		(-12)
 
+/*
+ * MSR bits (R/tools/ibmpower/skiboot/include/processor.h lines 10, 11, 27; bit 0 is the most
+ * significant): SF 64-bit mode, HV hypervisor state, LE little-endian.
+ */
+#define MSR_SF			0x8000000000000000
+#define MSR_HV			0x1000000000000000
+#define MSR_LE			0x0000000000000001
+
 /* SPR numbers (R/tools/ibmpower/ppc64le_hello/ppc-defs.h lines 115-120) */
 #define SPRN_SRR0		0x01A
 #define SPRN_SRR1		0x01B
@@ -54,7 +62,8 @@
 #define STK_LR			16
 #define STK_TOC			40
 
-#ifdef __ASSEMBLER__
+/* The 64-bit side's assembly helpers; the 32-bit part (entry32.S, opal32.S) uses plain labels. */
+#if defined(__ASSEMBLER__) && defined(__powerpc64__)
 
 #define LOAD_IMM64(r, e)			\
 	lis	r, (e)@highest;			\
@@ -78,5 +87,5 @@ name:						\
 #define FUNC_END(name)				\
 	.size	name, . - .L.name
 
-#endif /* __ASSEMBLER__ */
+#endif /* __ASSEMBLER__ && __powerpc64__ */
 #endif /* P13_PAYLOAD_H */

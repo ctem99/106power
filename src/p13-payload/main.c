@@ -1,6 +1,8 @@
 /*
  * P13 payload: the C side. Writes one line to the OPAL console from 64-bit mode, installs the
- * exception vectors and checks them with one trap, then asks OPAL to power down.
+ * exception vectors and checks them with one trap, then drops to 32-bit mode with MSR[HV] set through
+ * hrfid (p13_enter32 in entry.S) into the 32-bit part (main32.c), which writes the second line and
+ * powers down.
  *
  * Laid out after R/tools/ibmpower/ppc64le_hello (entry.S, exc-vecs.S, opal.S, main.c, console.c);
  * built big-endian, ELFv1, with the cross GCC of the project's records D14.
@@ -13,8 +15,10 @@
 uint64_t p13_opal_base;
 uint64_t p13_opal_entry;
 
-/* exc-vecs.S, opal.S */
+/* exc-vecs.S, opal.S, entry.S, p32.S */
 extern char p13_exc_base[], p13_exc_end[];
+extern char p13_p32_image[];
+void p13_enter32(uint64_t entry, void *fdt, uint64_t opal_base, uint64_t opal_entry);
 extern const uint32_t p13_test_trap_insn[];
 void p13_test_trap(void);
 long opal_console_write(long term, int64_t *length, const char *buffer);
@@ -235,8 +239,14 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry)
 	p13_test_trap();
 
 	l.len = 0;
-	line_str(&l, trap_seen ? "p13-payload: back from the trap, powering down"
-			       : "p13-payload: the trap did not reach the handler, powering down");
+	if (!trap_seen) {
+		line_str(&l, "p13-payload: the trap did not reach the handler, powering down");
+		line_end(&l);
+		power_down();
+	}
+	line_str(&l, "p13-payload: back from the trap, dropping to 32-bit mode at ");
+	line_hex(&l, (uint64_t)p13_p32_image);
 	line_end(&l);
+	p13_enter32((uint64_t)p13_p32_image, fdt, opal_base, opal_entry);
 	power_down();
 }
