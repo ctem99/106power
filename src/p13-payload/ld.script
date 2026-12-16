@@ -1,0 +1,43 @@
+/*
+ * P13 payload: one load segment, linked at the address skiboot runs it at. skiboot runs the ELF
+ * in place at 0x20000000 (KERNEL_LOAD_BASE, R/tools/ibmpower/skiboot/include/mem-map.h line 139;
+ * core/init.c lines 167-215), so the file offset of each byte plus 0x20000000 is its address:
+ * the headers start the segment and the sections follow them. tests/p13/payload64.sh checks this
+ * with readelf -l. The entry, _start, is code in .text, so skiboot does not read it as an ELFv1
+ * function descriptor (core/init.c lines 194-213).
+ */
+OUTPUT_FORMAT("elf64-powerpc")
+OUTPUT_ARCH(powerpc:common64)
+ENTRY(_start)
+
+PHDRS
+{
+	image PT_LOAD FILEHDR PHDRS FLAGS(7);
+}
+
+SECTIONS
+{
+	. = 0x20000000 + SIZEOF_HEADERS;
+	.text : {
+		KEEP(*(.text.entry))
+		*(.text .text.*)
+		*(.sfpr .glink)
+	} :image
+	.vectors : ALIGN(256) {
+		KEEP(*(.p13vec))
+	} :image
+	.rodata : { *(.rodata .rodata.*) } :image
+	.opd : ALIGN(8) { KEEP(*(.opd)) } :image
+	.data : { *(.data .data.*) } :image
+	.got : ALIGN(256) { *(.got .toc) } :image
+	.bss : ALIGN(8) {
+		__bss_start = .;
+		*(.bss .bss.* .sbss .sbss.* COMMON)
+		. = ALIGN(16);
+		p13_stack_bottom = .;
+		. += 0x4000;
+		p13_stack_top = .;
+		__bss_end = .;
+	} :image
+	/DISCARD/ : { *(.eh_frame) *(.comment) *(.note .note.*) }
+}
