@@ -1,0 +1,25 @@
+From 953721d3bae418fe870fe3177c87c6949fb3fee8 Mon Sep 17 00:00:00 2001
+From: s22 <s22@local>
+Date: Sun, 1 Nov 2026 00:49:51 +0300
+Subject: [PATCH 1/8] config: add CONFIG_MINIG4 (Mac Mini G4 bench tree for
+ qemu mac99)
+
+---
+ config/examples/ppc_config.xml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/config/examples/ppc_config.xml b/config/examples/ppc_config.xml
+index 19dc043..b5dda1d 100644
+--- a/config/examples/ppc_config.xml
++++ b/config/examples/ppc_config.xml
+@@ -64,6 +64,7 @@
+   <option name="CONFIG_PPC_64BITSUPPORT" type="boolean" value="true"/>
+   <option name="CONFIG_LINUXBIOS" type="boolean" value="false"/>
+   <option name="CONFIG_RTAS" type="boolean" value="false"/>
++  <option name="CONFIG_MINIG4" type="boolean" value="true"/>
+   <option name="CONFIG_LOCALS" type="boolean" value="true"/>
+ 
+   <!-- Drivers -->
+-- 
+2.54.0 (Apple Git-157)
+

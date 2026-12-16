@@ -1,0 +1,195 @@
+From 10556903c51f782326fa59b5ca1732750262fe3f Mon Sep 17 00:00:00 2001
+From: s22 <s22@local>
+Date: Sun, 1 Nov 2026 00:52:51 +0300
+Subject: [PATCH 7/8] client: runtime client-interface trace (cif-trace?
+ option, cif-trace-on/-off words)
+
+---
+ arch/ppc/qemu/init.c | 25 ++++++++++++++
+ libopenbios/client.c | 79 ++++++++++++++++++++++++++++----------------
+ 2 files changed, 75 insertions(+), 29 deletions(-)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index eb10cbf..a715ab2 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -896,6 +896,18 @@ dma_sync(void)
+ }
+ 
+ #ifdef CONFIG_MINIG4
++extern int cif_trace;
++
++static void cif_trace_on(void)
++{
++    cif_trace = 1;
++}
++
++static void cif_trace_off(void)
++{
++    cif_trace = 0;
++}
++
+ static void minig4_aliases(void)
+ {
+     static const char * const alias[][2] = {
+@@ -1290,6 +1302,19 @@ arch_of_init(void)
+     bind_func("platform-boot", boot);
+     bind_func("(arch-go)", arch_go);
+ 
++#ifdef CONFIG_MINIG4
++    bind_func("cif-trace-on", cif_trace_on);
++    bind_func("cif-trace-off", cif_trace_off);
++    {
++        int len;
++        const char *v = get_property(find_dev("/options"), "cif-trace?", &len);
++        if (v && len >= 4 && strncmp(v, "true", 4) == 0) {
++            cif_trace = 1;
++            printk("cif-trace? true: client interface trace on\n");
++        }
++    }
++#endif
++
+     /* Allocate 8MB memory at load-base */
+     fword("load-base");
+     load_base = POP();
+diff --git a/libopenbios/client.c b/libopenbios/client.c
+index 8b3d582..e161d70 100644
+--- a/libopenbios/client.c
++++ b/libopenbios/client.c
+@@ -22,6 +22,13 @@
+ //#define DEBUG_CIF
+ //#define DUMP_IO
+ 
++#if defined(DEBUG_CIF)
++#define CIF_TRACE 1
++#elif defined(CONFIG_MINIG4)
++int cif_trace;
++#define CIF_TRACE cif_trace
++#endif
++
+ /* OF client interface. r3 points to the argument array. On return,
+  * r3 should contain 0==true or -1==false. r4-r12,cr0,cr1 may
+  * be modified freely.
+@@ -50,7 +57,7 @@ get_service(prom_args_t *pb)
+     return arg2pointer(pb->service);
+ }
+ 
+-#ifdef DEBUG_CIF
++#ifdef CIF_TRACE
+ static void memdump(const char *mem, unsigned long size)
+ {
+ 	int i;
+@@ -249,9 +256,10 @@ handle_calls(prom_args_t *pb)
+ 	int i, j, dstacksave;
+ 	ucell val;
+ 
+-#ifdef DEBUG_CIF
+-	printk("%s %s ([" FMT_prom_arg "] -- [" FMT_prom_arg "])\n",
+-		get_service(pb), arg2pointer(pb->args[0]), pb->nargs, pb->nret);
++#ifdef CIF_TRACE
++	if (CIF_TRACE)
++		printk("%s %s ([" FMT_prom_arg "] -- [" FMT_prom_arg "])\n",
++			get_service(pb), arg2pointer(pb->args[0]), pb->nargs, pb->nret);
+ #endif
+ 
+ 	dstacksave = dstackcnt;
+@@ -282,19 +290,21 @@ handle_calls(prom_args_t *pb)
+ 		}
+ 	}
+ 
+-#ifdef DEBUG_CIF
+-	/* useful for debug but not necessarily an error */
+-	if (j != dstacksave) {
+-		printk("%s '%s': possible argument error (" FMT_prom_arg "--" FMT_prom_arg ") got %d\n",
+-			get_service(pb), arg2pointer(pb->args[0]),
+-			pb->nargs - 2, pb->nret, j - dstacksave);
+-	}
++#ifdef CIF_TRACE
++	if (CIF_TRACE) {
++		/* useful for debug but not necessarily an error */
++		if (j != dstacksave) {
++			printk("%s '%s': possible argument error (" FMT_prom_arg "--" FMT_prom_arg ") got %d\n",
++				get_service(pb), arg2pointer(pb->args[0]),
++				pb->nargs - 2, pb->nret, j - dstacksave);
++		}
+ 
+-	printk("handle_calls return:");
+-	for (i = 0; i < pb->nret; i++) {
+-		printk(" " FMT_prom_uargx, pb->args[pb->nargs + i]);
++		printk("handle_calls return:");
++		for (i = 0; i < pb->nret; i++) {
++			printk(" " FMT_prom_uargx, pb->args[pb->nargs + i]);
++		}
++		printk("\n");
+ 	}
+-	printk("\n");
+ #endif
+ 
+ 	dstackcnt = dstacksave;
+@@ -309,11 +319,19 @@ of_client_interface(int *params)
+ 	int i, j, dstacksave;
+ 
+ 	if (pb->nargs < 0 || pb->nret < 0 ||
+-            pb->nargs + pb->nret > PROM_MAX_ARGS)
++            pb->nargs + pb->nret > PROM_MAX_ARGS) {
++#ifdef CIF_TRACE
++		if (CIF_TRACE)
++			printk("of_client_interface: rejected block at %p: service 0x" FMT_prom_uargx
++			       " nargs 0x%x nret 0x%x\n", pb, pb->service,
++			       (unsigned int)pb->nargs, (unsigned int)pb->nret);
++#endif
+ 		return -1;
++	}
+ 
+-#ifdef DEBUG_CIF
+-	dump_service(pb);
++#ifdef CIF_TRACE
++	if (CIF_TRACE)
++		dump_service(pb);
+ #endif
+ 
+ 	/* call-method exceptions are special */
+@@ -333,8 +351,9 @@ of_client_interface(int *params)
+ 			printk("Unimplemented service %s ([" FMT_prom_arg "] -- [" FMT_prom_arg "])\n",
+ 				get_service(pb), pb->nargs, pb->nret);
+ 		} else {
+-#ifdef DEBUG_CIF
+-			printk("Error calling client interface: " FMT_ucellx "\n", val);
++#ifdef CIF_TRACE
++			if (CIF_TRACE)
++				printk("Error calling client interface: " FMT_ucellx "\n", val);
+ #endif
+ 		}
+ 
+@@ -349,17 +368,19 @@ of_client_interface(int *params)
+ 		}
+ 	}
+ 
+-#ifdef DEBUG_CIF
+-	if (j != dstacksave) {
+-		printk("service %s: possible argument error (%d %d)\n",
+-		       get_service(pb), i, j - dstacksave);
++#ifdef CIF_TRACE
++	if (CIF_TRACE) {
++		if (j != dstacksave) {
++			printk("service %s: possible argument error (%d %d)\n",
++			       get_service(pb), i, j - dstacksave);
+ 
+-		/* Some clients request less parameters than the CIF method
+-		returns, e.g. getprop with OpenSolaris. Hence we drop any
+-		stack parameters on exit after issuing a warning above */
+-	}
++			/* Some clients request less parameters than the CIF method
++			returns, e.g. getprop with OpenSolaris. Hence we drop any
++			stack parameters on exit after issuing a warning above */
++		}
+ 
+-	dump_return(pb);
++		dump_return(pb);
++	}
+ #endif
+ 
+ 	dstackcnt = dstacksave;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,31 @@
+From 3e8c45e5a0d498cbdb2779a3c9e141ba2ba22971 Mon Sep 17 00:00:00 2001
+From: s11 <s11@local>
+Date: Sun, 1 Nov 2026 03:05:06 +0300
+Subject: [PATCH] ppc/qemu: Mini low reservation 0-0x3000 instead of 0-0x4000
+ (Part2.of 13992-14001 install-interrupt-vectors claims 0 3000)
+
+---
+ arch/ppc/qemu/ofmem.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/ppc/qemu/ofmem.c b/arch/ppc/qemu/ofmem.c
+index bf32796..c3407de 100644
+--- a/arch/ppc/qemu/ofmem.c
++++ b/arch/ppc/qemu/ofmem.c
+@@ -576,8 +576,13 @@ ofmem_init(void)
+     ofmem_t *ofmem = ofmem_arch_get_private();
+ 
+     /* Mark the first 4 pages as non-free */
++#ifdef CONFIG_MINIG4
++    ofmem_claim_phys(0, 3 * PAGE_SIZE, 0);
++    ofmem_claim_virt(0, 3 * PAGE_SIZE, 0);
++#else
+     ofmem_claim_phys(0, 4 * PAGE_SIZE, 0);
+     ofmem_claim_virt(0, 4 * PAGE_SIZE, 0);
++#endif
+ 
+     /* Map everything at the top of physical RAM 1:1, minus the OpenBIOS ROM in RAM copy */
+     ofmem_claim_phys(get_ram_top(), get_hash_base() + HASH_SIZE - get_ram_top(), 0);
+-- 
+2.54.0 (Apple Git-157)
+

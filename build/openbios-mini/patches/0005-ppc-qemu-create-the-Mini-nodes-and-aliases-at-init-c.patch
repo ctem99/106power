@@ -1,0 +1,76 @@
+From 322db2a01c774e813d2389a65e1412ceef4ab724 Mon Sep 17 00:00:00 2001
+From: s22 <s22@local>
+Date: Sun, 1 Nov 2026 00:52:21 +0300
+Subject: [PATCH 5/8] ppc/qemu: create the Mini nodes and aliases at init;
+ console on scca with a display present
+
+---
+ arch/ppc/qemu/init.c | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/arch/ppc/qemu/init.c b/arch/ppc/qemu/init.c
+index 4c56767..eb10cbf 100644
+--- a/arch/ppc/qemu/init.c
++++ b/arch/ppc/qemu/init.c
+@@ -895,6 +895,31 @@ dma_sync(void)
+     flush_icache_range(cell2pointer(virt), cell2pointer(virt + size));
+ }
+ 
++#ifdef CONFIG_MINIG4
++static void minig4_aliases(void)
++{
++    static const char * const alias[][2] = {
++        { "pci",   "/pci@f2000000" },
++        { "pci1",  "/pci@f2000000" },
++        { "pci2",  "/pci@f4000000" },
++        { "uni-n", "/uni-n" },
++        { "nvram", "/nvram" },
++        { "mpic",  "/pci@f2000000/mac-io@17/interrupt-controller" },
++        { "usb0",  "/pci@f2000000/usb@1b,1" },
++        { "usb1",  "/pci@f2000000/usb@1b" },
++        { "usb2",  "/pci@f2000000/usb@1a" },
++    };
++    phandle_t ph = find_dev("/aliases");
++    unsigned int i;
++
++    for (i = 0; i < sizeof(alias) / sizeof(alias[0]); i++) {
++        if (!get_property(ph, alias[i][0], NULL)) {
++            set_property(ph, alias[i][0], alias[i][1], strlen(alias[i][1]) + 1);
++        }
++    }
++}
++#endif
++
+ void
+ arch_of_init(void)
+ {
+@@ -934,6 +959,13 @@ arch_of_init(void)
+         macio_nvram_init("/", 0);
+         ob_pci_init();
+         ob_unin_init();
++#ifdef CONFIG_MINIG4
++        if (machine_id == ARCH_MAC99) {
++            ob_pci_minig4_init();
++            ob_ide_minig4_ata6();
++            minig4_aliases();
++        }
++#endif
+         break;
+     default:
+         ob_pci_init();
+@@ -1157,6 +1189,12 @@ arch_of_init(void)
+     } else {
+         stdin_path = "keyboard";
+         stdout_path = "screen";
++#ifdef CONFIG_MINIG4
++        if (machine_id == ARCH_MAC99) {
++            stdin_path = "scca";
++            stdout_path = "scca";
++        }
++#endif
+     }
+ 
+     kvm_of_init();
+-- 
+2.54.0 (Apple Git-157)
+

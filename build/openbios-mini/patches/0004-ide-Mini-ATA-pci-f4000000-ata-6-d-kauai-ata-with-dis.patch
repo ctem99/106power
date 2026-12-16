@@ -1,0 +1,135 @@
+From b51a83c48722345b32d5049534346b7201a5c764 Mon Sep 17 00:00:00 2001
+From: s22 <s22@local>
+Date: Sun, 1 Nov 2026 01:53:38 +0300
+Subject: [PATCH 4/8] ide: Mini ATA: /pci@f4000000/ata-6@d (kauai-ata) with
+ disk@0/disk@1 on the qemu mac-io IDE channels (Part2.of 137509-137631,
+ 139466-139470)
+
+---
+ drivers/ide.c | 103 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 103 insertions(+)
+
+diff --git a/drivers/ide.c b/drivers/ide.c
+index 36d9d91..dc8dec9 100644
+--- a/drivers/ide.c
++++ b/drivers/ide.c
+@@ -1565,6 +1565,102 @@ macio_ide_outsw(struct ide_channel *chan,
+ #define MACIO_IDE_OFFSET	0x00020000
+ #define MACIO_IDE_SIZE		0x00001000
+ 
++#ifdef CONFIG_MINIG4
++static struct ide_channel *minig4_chan[2];
++
++int ob_ide_minig4_ata6(void)
++{
++	int i;
++	char nodebuff[128];
++	phandle_t dnode;
++	u32 props[8];
++	struct ide_drive *drive;
++
++	push_str("/pci@f4000000");
++	fword("find-device");
++
++	fword("new-device");
++	dnode = get_cur_dev();
++
++	push_str("ata-6");
++	fword("device-name");
++	push_str("ata-6");
++	fword("model");
++	push_str("ata");
++	fword("device-type");
++
++	set_property(dnode, "compatible", "kauai-ata", strlen("kauai-ata") + 1);
++	set_property(dnode, "AAPL,connector", "ata", strlen("ata") + 1);
++	set_int_property(dnode, "AAPL,bus-id", 3);
++	set_int_property(dnode, "#address-cells", 1);
++	set_int_property(dnode, "#size-cells", 0);
++
++	props[0] = 0x00000526;
++	props[1] = 0x00000085;
++	props[2] = 0x00000025;
++	props[3] = 0x00000025;
++	props[4] = 0x00000025;
++	props[5] = 0x00000000;
++	props[6] = 0x00000000;
++	props[7] = 0x00000000;
++	set_property(dnode, "AAPL,pio-timing", (char *)&props, 8 * sizeof(props[0]));
++	set_property(dnode, "lba-48", "", 0);
++
++	props[0] = 0;
++	props[1] = 1;
++	set_property(dnode, "interrupts", (char *)&props, 2 * sizeof(props[0]));
++	props[0] = 4;
++	props[1] = 2;
++	set_property(dnode, "AAPL,requested-priorities", (char *)&props, 2 * sizeof(props[0]));
++
++	props[0] = 0x0d << 11;
++	props[1] = 0;
++	props[2] = 0;
++	props[3] = 0;
++	props[4] = 0;
++	set_property(dnode, "reg", (char *)&props, 5 * sizeof(props[0]));
++
++	BIND_NODE_METHODS(dnode, ob_ide_ctrl);
++
++	for (i = 0; i < 2; i++) {
++		if (!minig4_chan[i])
++			continue;
++
++		drive = &minig4_chan[i]->drives[0];
++		if (!drive->present)
++			continue;
++
++		fword("new-device");
++		dnode = get_cur_dev();
++		set_int_property(dnode, "reg", i);
++		push_str("disk");
++		fword("device-name");
++		push_str("block");
++		fword("device-type");
++
++		PUSH(pointer2cell(drive));
++		feval("value drive");
++
++		BIND_NODE_METHODS(dnode, ob_ide);
++		fword("is-deblocker");
++
++		fword("finish-device");
++
++		snprintf(nodebuff, sizeof(nodebuff), "%s", get_path_from_ph(dnode));
++		if (drive->media == ide_media_cdrom)
++			set_cd_alias(nodebuff);
++		if (drive->media == ide_media_disk)
++			set_hd_alias(nodebuff);
++	}
++
++	fword("finish-device");
++	device_end();
++
++	return 0;
++}
++#endif
++
++
+ int macio_ide_init(const char *path, uint32_t addr, int nb_channels)
+ {
+ 	int i, j;
+@@ -1614,6 +1710,13 @@ int macio_ide_init(const char *path, uint32_t addr, int nb_channels)
+ 
+ 		ob_ide_identify_drives(chan);
+ 
++#ifdef CONFIG_MINIG4
++		if (is_newworld() && i < 2) {
++			minig4_chan[i] = chan;
++			continue;
++		}
++#endif
++
+ 		fword("new-device");
+ 		dnode = get_cur_dev();
+ 
+-- 
+2.54.0 (Apple Git-157)
+

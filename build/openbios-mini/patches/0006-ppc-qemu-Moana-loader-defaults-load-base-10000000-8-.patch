@@ -1,0 +1,46 @@
+From 3cd2fbecc0f8cba4fe069dd73ea22f36db799ee7 Mon Sep 17 00:00:00 2001
+From: s22 <s22@local>
+Date: Sun, 1 Nov 2026 00:52:23 +0300
+Subject: [PATCH 6/8] ppc/qemu: Moana loader defaults: load-base 10000000, 8 MB
+ OF heap
+
+---
+ arch/ppc/qemu/ofmem.c | 4 ++++
+ forth/admin/nvram.fs  | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/arch/ppc/qemu/ofmem.c b/arch/ppc/qemu/ofmem.c
+index 3a21d25..bf32796 100644
+--- a/arch/ppc/qemu/ofmem.c
++++ b/arch/ppc/qemu/ofmem.c
+@@ -56,7 +56,11 @@ extern void setup_mmu(unsigned long code_base);
+ #define HASH_BITS		15
+ #endif
+ #define HASH_SIZE		(2 << HASH_BITS)
++#ifdef CONFIG_MINIG4
++#define OFMEM_SIZE		(8 * 1024 * 1024)
++#else
+ #define OFMEM_SIZE		(1 * 1024 * 1024 + 512 * 1024)
++#endif
+ 
+ #define	SEGR_USER		BIT(2)
+ #define SEGR_BASE		0x0400
+diff --git a/forth/admin/nvram.fs b/forth/admin/nvram.fs
+index 0430c19..5295507 100644
+--- a/forth/admin/nvram.fs
++++ b/forth/admin/nvram.fs
+@@ -333,7 +333,11 @@ s" false"    s" little-endian?"       bool-config
+ s" false"    s" real-mode?"           bool-config
+ s" -1"       s" real-base"            int-config
+ s" -1"       s" real-size"            int-config
++[IFDEF] CONFIG_MINIG4
++s" 10000000" s" load-base"          int-config
++[ELSE]
+ s" 4000000"  s" load-base"          int-config
++[THEN]
+ s" -1"       s" virt-base"            int-config
+ s" -1"       s" virt-size"            int-config
+ s" true"     s" vga-ndrv?"            bool-config
+-- 
+2.54.0 (Apple Git-157)
+

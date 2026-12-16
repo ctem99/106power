@@ -1,0 +1,13 @@
+.DS_Store
+# build outputs, run logs, scratch copies
+out/
+runs/
+work/
+# disk images, ROM and PROM dumps, captures (user-supplied or generated)
+*.img
+*.iso
+*.rom
+*.log
+__pycache__/
+# QEMU disk images and overlays
+*.qcow2
