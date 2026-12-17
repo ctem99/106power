@@ -1,0 +1,83 @@
+From: Marc <marc@schuetze.io>
+Date: Mon, 1 Dec 2026 06:30:00 +0100
+Subject: [PATCH 20/20] hid: usb-tablet edge-inset for Mac OS X guests
+
+Mac OS X maps only the inner 85 % of an absolute HID axis onto the screen:
+IOHIDEventDriver drops (max - min) * 15 / 200 at each edge (fixed in 10.4,
+default of AbsoluteAxisBoundsRemovalPercentage in 10.5 and 10.6). The cursor
+then lands at c + 20/17 * (p - c) instead of p.
+
+-device usb-tablet,edge-inset=15 (or -global usb-tablet.edge-inset=15) compresses
+the reported range into that inner part, so the guest maps 1:1. Default 0 keeps
+the old behaviour for every other guest.
+Origin: tools/qemu/qemu-ppc-screamer 86ac6db
+---
+diff --git a/hw/input/hid.c b/hw/input/hid.c
+index 0f28827..39288f5 100644
+--- a/hw/input/hid.c
++++ b/hw/input/hid.c
+@@ -133,13 +133,24 @@ static void hid_pointer_event(DeviceState *dev, QemuConsole *src,
+         }
+         break;
+ 
+-    case INPUT_EVENT_KIND_ABS:
++    case INPUT_EVENT_KIND_ABS: {
++        int64_t value = evt->abs.value;
++        if (hs->edge_inset) {
++            /*
++             * Mac OS X maps only the inner part of an absolute axis onto the
++             * screen: IOHIDEventDriver drops (max - min) * 15 / 200 at each
++             * edge. Compress the range into that part so the guest lands 1:1.
++             */
++            int64_t m = (int64_t)INPUT_EVENT_ABS_MAX * hs->edge_inset / 200;
++            value = m + value * (INPUT_EVENT_ABS_MAX - 2 * m) / INPUT_EVENT_ABS_MAX;
++        }
+         if (evt->abs.axis == INPUT_AXIS_X) {
+-            e->xdx = evt->abs.value;
++            e->xdx = value;
+         } else if (evt->abs.axis == INPUT_AXIS_Y) {
+-            e->ydy = evt->abs.value;
++            e->ydy = value;
+         }
+         break;
++    }
+ 
+     case INPUT_EVENT_KIND_BTN:
+         if (evt->btn.down) {
+diff --git a/hw/usb/dev-hid.c b/hw/usb/dev-hid.c
+index ae19d60..ea57b49 100644
+--- a/hw/usb/dev-hid.c
++++ b/hw/usb/dev-hid.c
+@@ -727,6 +727,12 @@ static void usb_hid_initfn(USBDevice *dev, int kind,
+ 
+ static void usb_tablet_realize(USBDevice *dev, Error **errp)
+ {
++    USBHIDState *us = USB_HID(dev);
++
++    if (us->hid.edge_inset >= 100) {
++        error_setg(errp, "edge-inset must be below 100 (percent)");
++        return;
++    }
+ 
+     usb_hid_initfn(dev, HID_TABLET, &desc_tablet, &desc_tablet2, errp);
+ }
+@@ -797,6 +803,7 @@ static const Property usb_tablet_properties[] = {
+         DEFINE_PROP_UINT32("usb_version", USBHIDState, usb_version, 2),
+         DEFINE_PROP_STRING("display", USBHIDState, display),
+         DEFINE_PROP_UINT32("head", USBHIDState, head, 0),
++        DEFINE_PROP_UINT32("edge-inset", USBHIDState, hid.edge_inset, 0),
+ };
+ 
+ static void usb_tablet_class_initfn(ObjectClass *klass, const void *data)
+diff --git a/include/hw/input/hid.h b/include/hw/input/hid.h
+index 6a9d7bf..f15f3b2 100644
+--- a/include/hw/input/hid.h
++++ b/include/hw/input/hid.h
+@@ -42,6 +42,7 @@ struct HIDState {
+     int kind;
+     int32_t protocol;
+     uint8_t idle;
++    uint32_t edge_inset; /* tablet: percent of the range left unused at the edges */
+     bool idle_pending;
+     QEMUTimer *idle_timer;
+     HIDEventFunc event;
