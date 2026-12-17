@@ -1,0 +1,114 @@
+From 537e8040ef8b8b8d9cc0a57e2cfadb79918e8f8c Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 16:54:24 +0200
+Subject: [PATCH] target/ppc: 970 nap
+
+HID0 was write-to-clear on the 970, so the nap bit Mac OS X sets never
+stuck and its interrupt path never left the idle loop; make it an
+ordinary register and test the 970's own doze/nap/deep-nap bits
+(55/54/53) in check_pow. A 970 in doze or nap also resumes on a
+decrementer or external event with MSR[EE] clear, without taking it,
+which Mac OS X's idle loop relies on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 537e8040ef8b8b8d9cc0a57e2cfadb79918e8f8c
+---
+ target/ppc/cpu.h         |  1 +
+ target/ppc/cpu_init.c    | 26 +++++++++++++++++++++++---
+ target/ppc/excp_helper.c |  4 ++++
+ 3 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 3fb51bbeb8..66f7c9ca9d 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1647,6 +1647,7 @@ int ppc32_cpu_write_elf32_note(WriteCoreDumpFunction f, CPUState *cs,
+                                int cpuid, DumpState *s);
+ #ifndef CONFIG_USER_ONLY
+ void ppc_maybe_interrupt(CPUPPCState *env);
++bool ppc_970_nap_wakeup(CPUPPCState *env);
+ void ppc_cpu_do_interrupt(CPUState *cpu);
+ bool ppc_cpu_exec_interrupt(CPUState *cpu, int int_req);
+ void ppc_cpu_do_system_reset(CPUState *cs);
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index a24216fa58..4a6932a47c 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -5069,9 +5069,15 @@ POWERPC_FAMILY(e600)(ObjectClass *oc, const void *data)
+ #define POWERPC970_HID5_INIT 0x00000000
+ #endif
+ 
++/* The 970's power-saving modes are HID0 bits 8-10 of 64 */
++#define HID0_970_DOZE       (1ULL << 55)
++#define HID0_970_NAP        (1ULL << 54)
++#define HID0_970_DEEPNAP    (1ULL << 53)
++
+ static int check_pow_970(CPUPPCState *env)
+ {
+-    if (env->spr[SPR_HID0] & (HID0_DEEPNAP | HID0_DOZE | HID0_NAP)) {
++    if (env->spr[SPR_HID0] &
++        (HID0_970_DEEPNAP | HID0_970_DOZE | HID0_970_NAP)) {
+         return 1;
+     }
+ 
+@@ -5081,9 +5087,10 @@ static int check_pow_970(CPUPPCState *env)
+ static void register_970_hid_sprs(CPUPPCState *env)
+ {
+     /* Hardware implementation registers */
++    /* Mac OS X reads back the nap bit to leave its idle loop */
+     spr_register(env, SPR_HID0, "HID0",
+                  SPR_NOACCESS, SPR_NOACCESS,
+-                 &spr_read_generic, &spr_write_clear,
++                 &spr_read_generic, &spr_write_generic,
+                  0x60000000);
+     spr_register(env, SPR_HID1, "HID1",
+                  SPR_NOACCESS, SPR_NOACCESS,
+@@ -5985,6 +5992,7 @@ static void init_proc_970(CPUPPCState *env)
+     register_970_pmu_sup_sprs(env);
+     register_970_pmu_user_sprs(env);
+     register_970_lpar_sprs(env);
++    register_970_hsprg_sprs(env);
+     register_970_dbg_sprs(env);
+ 
+     /* env variables */
+@@ -7238,9 +7246,21 @@ static int ppc_cpu_mmu_index(CPUState *cs, bool ifetch)
+ #endif /* CONFIG_TCG */
+ 
+ #ifndef CONFIG_USER_ONLY
++/*
++ * A 970 in doze or nap resumes on a decrementer or external event even
++ * with MSR[EE] clear, without taking the interrupt: Mac OS X naps that
++ * way for a few decrementer ticks and carries on after the mtmsr.
++ */
++bool ppc_970_nap_wakeup(CPUPPCState *env)
++{
++    return env->excp_model == POWERPC_EXCP_970 && env_cpu(env)->halted &&
++           (env->pending_interrupts & (PPC_INTERRUPT_DECR | PPC_INTERRUPT_EXT));
++}
++
+ static bool ppc_cpu_has_work(CPUState *cs)
+ {
+-    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
++    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) ||
++           ppc_970_nap_wakeup(cpu_env(cs));
+ }
+ #endif /* !CONFIG_USER_ONLY */
+ 
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index 6d05b86505..ba706f3d11 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -2304,6 +2304,10 @@ void ppc_maybe_interrupt(CPUPPCState *env)
+         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
+     } else {
+         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
++        /* a napping 970 wakes on a masked event too, see ppc_cpu_has_work */
++        if (ppc_970_nap_wakeup(env)) {
++            qemu_cpu_kick(cs);
++        }
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

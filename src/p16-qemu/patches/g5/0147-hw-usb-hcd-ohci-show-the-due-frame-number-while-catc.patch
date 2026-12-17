@@ -1,0 +1,82 @@
+From c2fb660464e92f8f320586eae3e0b59bdb8d7190 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 4 Oct 2026 06:42:02 +0200
+Subject: [PATCH] hw/usb/hcd-ohci: show the due frame number while catching up
+
+After the main loop is held up, the frames missed meanwhile run back to
+back on the next timer pass. A guest CPU reading HccaFrameNumber during
+that pass sees it advance by many frames within microseconds while
+still far behind the time it is due.
+
+Mac OS X's AppleUSBAudio times its stream from that number: it spins
+until HccaFrameNumber changes, pairs the new frame with the uptime and
+fits a line through these anchors. One anchor taken mid catch-up moves
+the line by the backlog; the sample positions the CoreAudio HAL writes
+then miss the ones the isochronous TDs send, and the device plays
+zeros for good while the stream runs on.
+
+Report in HccaFrameNumber and HcFmNumber the frame due by the virtual
+clock while a backlog is worked off, without passing a FrameNumberOverflow
+that has not been raised. TDs are still served in frame order.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu c2fb660464e92f8f320586eae3e0b59bdb8d7190
+---
+ hw/usb/hcd-ohci.c | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/hw/usb/hcd-ohci.c b/hw/usb/hcd-ohci.c
+index e6dbe9324a..66af999ced 100644
+--- a/hw/usb/hcd-ohci.c
++++ b/hw/usb/hcd-ohci.c
+@@ -1290,6 +1290,29 @@ static void ohci_process_lists(OHCIState *ohci)
+     }
+ }
+ 
++/*
++ * Frames missed while the emulator was held up are run back to back.
++ * Meanwhile the guest may sample HccaFrameNumber against its own clock, as
++ * Mac OS X does to time isochronous streams: it is shown the frame due
++ * now, not the one being caught up, but not past a FrameNumberOverflow
++ * that has not been raised yet.
++ */
++static uint16_t ohci_due_frame(OHCIState *ohci)
++{
++    int64_t lag = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - ohci->sof_time) /
++                  usb_frame_time - 1;
++    uint16_t due;
++
++    if ((ohci->ctl & OHCI_CTL_HCFS) != OHCI_USB_OPERATIONAL || lag <= 0) {
++        return ohci->frame_number;
++    }
++    due = ohci->frame_number + MIN(lag, 0x7fff);
++    if ((due ^ ohci->frame_number) & 0x8000) {
++        due = ohci->frame_number | 0x7fff;
++    }
++    return due;
++}
++
+ /* Do frame processing on frame boundary */
+ static void ohci_frame_boundary(void *opaque)
+ {
+@@ -1327,7 +1350,7 @@ static void ohci_frame_boundary(void *opaque)
+ 
+     /* Increment frame number and take care of endianness. */
+     ohci->frame_number = (ohci->frame_number + 1) & 0xffff;
+-    hcca.frame = cpu_to_le16(ohci->frame_number);
++    hcca.frame = cpu_to_le16(ohci_due_frame(ohci));
+     /* When the HC updates frame number, set pad to 0. Ref OHCI Spec 4.4.1*/
+     hcca.pad = 0;
+     /* FrameNumberOverflow happens when bit 15 of frame number changes */
+@@ -1668,7 +1691,7 @@ static uint64_t ohci_mem_read(void *opaque,
+             break;
+ 
+         case 15: /* HcFmNumber */
+-            retval = ohci->frame_number;
++            retval = ohci_due_frame(ohci);
+             break;
+ 
+         case 16: /* HcPeriodicStart */
+-- 
+2.54.0 (Apple Git-157)
+

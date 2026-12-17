@@ -1,0 +1,38 @@
+From 63af580e0a936f93ac0420bbc01322348a2cfb04 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 21:25:41 +0200
+Subject: [PATCH] target/ppc: wake a 970 from nap only if it napped itself
+
+A secondary CPU the board holds in reset is halted too; waking it on a
+leftover pending decrementer after a guest restart started it in the
+firmware alongside the boot CPU. Require MSR[POW].
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 63af580e0a936f93ac0420bbc01322348a2cfb04
+---
+ target/ppc/cpu_init.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 4a6932a47c..083ea86722 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -7249,11 +7249,14 @@ static int ppc_cpu_mmu_index(CPUState *cs, bool ifetch)
+ /*
+  * A 970 in doze or nap resumes on a decrementer or external event even
+  * with MSR[EE] clear, without taking the interrupt: Mac OS X naps that
+- * way for a few decrementer ticks and carries on after the mtmsr.
++ * way for a few decrementer ticks and carries on after the mtmsr. Only a
++ * CPU that napped itself (MSR[POW]) does; one the board holds in reset
++ * does not.
+  */
+ bool ppc_970_nap_wakeup(CPUPPCState *env)
+ {
+     return env->excp_model == POWERPC_EXCP_970 && env_cpu(env)->halted &&
++           FIELD_EX64(env->msr, MSR, POW) &&
+            (env->pending_interrupts & (PPC_INTERRUPT_DECR | PPC_INTERRUPT_EXT));
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

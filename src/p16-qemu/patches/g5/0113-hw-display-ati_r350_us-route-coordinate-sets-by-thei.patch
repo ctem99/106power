@@ -1,0 +1,177 @@
+From f23c1fc2a5c01dabd8294e6df3a39e78697f75ab Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 29 Sep 2026 07:17:25 +0200
+Subject: [PATCH] hw/display/ati_r350_us: route coordinate sets by their packed
+ offsets
+
+RS_IP TEX_PTR was taken as four floats per coordinate set, so a set
+behind a three-component one (a GLSL program with a vec4 coordinate
+and two vec3 varyings routes TEX_PTR 0, 4, 7) was refused and the
+draw fell back to its interpolated colour. The sets are packed with
+the component counts VAP_OUTPUT_VTX_FMT_1 declares; the decode now
+maps TEX_PTR through that layout and is redone when the register
+changes.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu f23c1fc2a5c01dabd8294e6df3a39e78697f75ab
+---
+ hw/display/ati_r350_3d.c  |  5 +++-
+ hw/display/ati_r350_int.h |  1 +
+ hw/display/ati_r350_us.c  | 48 ++++++++++++++++++++++++++++-----------
+ hw/display/ati_r350_us.h  |  6 +++--
+ 4 files changed, 44 insertions(+), 16 deletions(-)
+
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index a0f5b81452..af0739bb3b 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -2833,9 +2833,11 @@ static bool r300_fs_setup(ATIR350State *s, R300DrawState *d)
+           ((uint64_t)(regs[R300_US_CODE_OFFSET >> 2] & 0xffffff) << 25);
+     if (sig != s->us_sig ||
+         regs[R300_US_OUT_FMT_0 >> 2] != s->us_out_fmt ||
++        regs[R300_VAP_OUTPUT_VTX_FMT_1 >> 2] != s->us_vtx_fmt1 ||
+         p->nregs != (regs[R300_US_PIXSIZE >> 2] & 0x1f) + 1) {
+         s->us_sig = sig;
+         s->us_out_fmt = regs[R300_US_OUT_FMT_0 >> 2];
++        s->us_vtx_fmt1 = regs[R300_VAP_OUTPUT_VTX_FMT_1 >> 2];
+         for (i = 0; i < R300_US_CONSTS; i++) {
+             unsigned k = (R300_PFS_PARAM_0_X >> 2) + i * 4;
+ 
+@@ -2857,7 +2859,8 @@ static bool r300_fs_setup(ATIR350State *s, R300DrawState *d)
+                         konst,
+                         regs[R300_RS_INST_COUNT >> 2],
+                         &regs[R300_RS_INST_0 >> 2],
+-                        &regs[R300_RS_IP_0 >> 2]);
++                        &regs[R300_RS_IP_0 >> 2],
++                        regs[R300_VAP_OUTPUT_VTX_FMT_1 >> 2]);
+         if (!p->expressible) {
+             const R300UsGaps *g = &p->gaps;
+ 
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 73ff703e3d..c20901b82c 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -890,6 +890,7 @@ struct ATIR350State {
+     R300UsProgram us_prog;
+     uint64_t us_sig;
+     uint32_t us_out_fmt;        /* US_OUT_FMT_0 the decode was made with */
++    uint32_t us_vtx_fmt1;       /* VAP_OUTPUT_VTX_FMT_1 likewise */
+     uint64_t us_draws, us_refused;
+     /*
+      * The same program as GLSL, for the host-GPU backend, translated
+diff --git a/hw/display/ati_r350_us.c b/hw/display/ati_r350_us.c
+index e953e612e8..8ea06a8a5b 100644
+--- a/hw/display/ati_r350_us.c
++++ b/hw/display/ati_r350_us.c
+@@ -138,24 +138,37 @@ static void us_decode_alu(R300UsAlu *a, uint32_t rgb_addr, uint32_t rgb_inst,
+  * emits R300_TEXCOORDS coordinate sets and two colours, so COL_PTR 0
+  * and 1 are the two colour outputs and anything above them is refused.
+  *
+- * TEX_PTR is a pointer into that packet in FLOATS and a coordinate set
+- * occupies four of them, so the set an instruction routes is TEX_PTR/4.
+- * Mac OS X 10.5's compositor writes the whole eight-entry identity table
+- * -- TEX_PTR 0, 4, 8, 12, 16, 20, 24, 28 -- and RS_INST_COUNT says how
+- * many of the instructions above it are live; a multi-tap filter really
+- * does read six or seven of them. All of that used to be refused as
+- * `rasterizer attribute routing 0x1`.
++ * TEX_PTR is a pointer into that packet in FLOATS, and the sets are
++ * packed there with the component counts VAP_OUTPUT_VTX_FMT_1 declares:
++ * Mac OS X 10.5's compositor declares eight four-component sets and
++ * writes the identity table TEX_PTR 0, 4, 8, ... 28; a GLSL program
++ * with a vec4 coordinate and two vec3 varyings declares 4, 3, 3 and
++ * routes TEX_PTR 0, 4, 7. RS_INST_COUNT says how many of the
++ * instructions are live; a multi-tap filter reads six or seven.
+  *
+- * A TEX_PTR that is not a multiple of four would be a partial or
++ * A TEX_PTR that does not start a declared set would be a partial or
+  * misaligned route into the packet, which this model does not build, so
+  * it stays a gap rather than being rounded to a set.
+  */
+ static void us_decode_rs(R300UsRs *rs, R300UsGaps *gaps,
+                          uint32_t rs_inst_count, const uint32_t *rs_inst,
+-                         const uint32_t *rs_ip)
++                         const uint32_t *rs_ip, uint32_t vtx_fmt1)
+ {
+     unsigned n, ninst = (rs_inst_count & R300_RS_INST_COUNT_MASK) + 1;
+     unsigned ncol = 0;
++    unsigned set_ptr[R300_TEXCOORDS], ptr_sum = 0;
++
++    /*
++     * Where each set starts in the packet: the sets are packed with the
++     * component counts VAP_OUTPUT_VTX_FMT_1 declares. A zero register
++     * declares nothing, and each set is then taken as four floats.
++     */
++    for (n = 0; n < R300_TEXCOORDS; n++) {
++        unsigned cnt = (vtx_fmt1 >> (n * 3)) & 7;
++
++        set_ptr[n] = cnt ? ptr_sum : ~0u;
++        ptr_sum += cnt;
++    }
+ 
+     for (n = 0; n < R300_TEXCOORDS; n++) {
+         rs->tex_reg[n] = -1;
+@@ -181,8 +194,16 @@ static void us_decode_rs(R300UsRs *rs, R300UsGaps *gaps,
+                 continue;
+             }
+             ptr = rs_ip[id] & R300_RS_IP_TEX_PTR_MASK;
+-            set = ptr / 4;
+-            if (ptr % 4 || set >= R300_TEXCOORDS) {
++            if (vtx_fmt1) {
++                for (set = 0; set < R300_TEXCOORDS; set++) {
++                    if (set_ptr[set] == ptr) {
++                        break;
++                    }
++                }
++            } else {
++                set = ptr % 4 ? R300_TEXCOORDS : ptr / 4;
++            }
++            if (set >= R300_TEXCOORDS) {
+                 /* a coordinate set past the ones the vertex stage emits */
+                 us_gap_rs(gaps, 1);
+             } else if (rs->tex_reg[set] >= 0) {
+@@ -411,7 +432,7 @@ void r300_us_analyse(R300UsProgram *p,
+                      const uint32_t *a_addr, const uint32_t *a_inst,
+                      const float (*konst)[4],
+                      uint32_t rs_inst_count, const uint32_t *rs_inst,
+-                     const uint32_t *rs_ip)
++                     const uint32_t *rs_ip, uint32_t vtx_fmt1)
+ {
+     unsigned nlevel = us_config & R300_US_CFG_NLEVEL_MASK;
+     unsigned aoff = us_code_offset & R300_US_CO_ALU_OFFSET_MASK;
+@@ -565,7 +586,8 @@ void r300_us_analyse(R300UsProgram *p,
+             }
+         }
+     }
+-    us_decode_rs(&p->rs, &p->gaps, rs_inst_count, rs_inst, rs_ip);
++    us_decode_rs(&p->rs, &p->gaps, rs_inst_count, rs_inst, rs_ip,
++                 vtx_fmt1);
+     if (p->gaps.has_rs_route) {
+         p->expressible = false;
+     }
+diff --git a/hw/display/ati_r350_us.h b/hw/display/ati_r350_us.h
+index 76c8ccc754..bffc445ecf 100644
+--- a/hw/display/ati_r350_us.h
++++ b/hw/display/ati_r350_us.h
+@@ -405,7 +405,9 @@ typedef struct R300UsRegs {
+  * Decode the program the control words name. `alu_rgb_addr` and friends
+  * are the four 64-entry ALU banks and the 32-entry texture bank as the
+  * guest uploaded them; `konst` is US_ALU_CONST as 32 vectors of four
+- * floats; `rs_inst`/`rs_ip` are the rasterizer routing tables.
++ * floats; `rs_inst`/`rs_ip` are the rasterizer routing tables and
++ * `vtx_fmt1` is VAP_OUTPUT_VTX_FMT_1, the component count of each
++ * coordinate set in the rasterizer's input packet.
+  *
+  * Leaves `p->expressible` false, and names the reason in `p->gaps`, for
+  * anything the interpreter would not compute correctly -- a caller must
+@@ -420,7 +422,7 @@ void r300_us_analyse(R300UsProgram *p,
+                      const uint32_t *a_addr, const uint32_t *a_inst,
+                      const float (*konst)[4],
+                      uint32_t rs_inst_count, const uint32_t *rs_inst,
+-                     const uint32_t *rs_ip);
++                     const uint32_t *rs_ip, uint32_t vtx_fmt1);
+ 
+ /*
+  * Run the program. The caller has placed the interpolated colours, and
+-- 
+2.54.0 (Apple Git-157)
+

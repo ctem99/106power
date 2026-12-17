@@ -1,0 +1,94 @@
+From 86f0aa0f843dcde9eeb4a67b96253d075562a561 Mon Sep 17 00:00:00 2001
+From: "hsp.cat7@gmail.com" <hsp.cat7@gmail.com>
+Date: Fri, 10 Jul 2026 00:00:00 +0000
+Subject: [PATCH] hw/usb/hcd-ohci: Scope isochronous TD overrun check to the
+ same-page case
+
+ohci_service_iso_td() computed start_addr/end_addr for an isochronous
+TD's data buffer (each derived independently from either iso_td.bp or
+iso_td.be depending on which side of a page boundary the corresponding
+offset falls on) and then unconditionally rejected the TD as an
+overrun whenever start_addr > end_addr, before even checking whether
+the two addresses land on the same physical page.
+
+That numeric comparison is only meaningful when both addresses come
+from the same page. When start_offset and (relative_frame_number <
+frame_count ? next_offset - 1 : next_offset) fall in different pages,
+start_addr and end_addr are built from iso_td.bp and iso_td.be
+respectively - two independent, unrelated page addresses - so
+start_addr can legitimately be numerically greater than end_addr for
+a perfectly valid transfer. The unconditional check could spuriously
+reject such cross-page isochronous TDs.
+
+Move the start_addr > end_addr sanity check inside the branch that
+already establishes both addresses share a page, where the comparison
+is actually well-defined, and leave the cross-page branch to rely on
+its own length formula.
+
+Two related changes are intentionally not made here:
+
+  - It also relaxes the ohci_service_iso_td() completion path from
+    `assert(pkt->status != USB_RET_ASYNC)` to graceful
+    usb_device_flush_ep_queue() + return handling. Current qemu-master
+    carries an explicit upstream invariant for this (commit
+    7b1eba96aecac32d186d4c16b81c7b4681186844, "hw/usb/hcd-ohci: Assert
+    isochronous TDs are never deferred", suggested by Peter Maydell)
+    guaranteeing the USB core never returns USB_RET_ASYNC for an ISO
+    TD. Reintroducing the async-handling branch would just be dead
+    code by that guarantee, and if it were ever somehow exercised, the
+    source file's version frees pkt immediately after
+    usb_device_flush_ep_queue() with no confirmation the packet is
+    safe to release, which is a use-after-free risk rather than a fix.
+
+  - It also rewrites the FrameNumberOverflow interrupt condition in
+    ohci_frame_boundary() from `frame_number == 0x8000 ||
+    frame_number == 0` to an explicit old-vs-new bit-15 XOR toggle
+    check. That rewrite is not needed: frame_number is only ever
+    advanced by exactly +1 at that call site, so bit 15 can only
+    toggle 0->1 at the exact instant the counter becomes 0x8000 and
+    1->0 at the exact instant it wraps to 0, making the two forms
+    equivalent for the code as written. Separately, qemu-master
+    already carries this exact check upstream (commit
+    1b33ed1689a1055e8c7c0faa91795b2a7e434e2e, "hw/usb/hcd-ohci:
+    Implement frame number overflow event", BALATON Zoltan,
+    resolving https://gitlab.com/qemu-project/qemu/-/issues/3274 -
+    "This fixes usb-audio on mac99,via=pmu with MacOS 9"), so there is
+    nothing to apply here.
+
+Signed-off-by: hsp.cat7@gmail.com
+Origin: tools/qemu/cat7-qemu 86f0aa0f843dcde9eeb4a67b96253d075562a561
+---
+ hw/usb/hcd-ohci.c | 15 +++++++--------
+ 1 file changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/hw/usb/hcd-ohci.c b/hw/usb/hcd-ohci.c
+index 23990115ab..c5a51829e3 100644
+--- a/hw/usb/hcd-ohci.c
++++ b/hw/usb/hcd-ohci.c
+@@ -710,16 +710,15 @@ static int ohci_service_iso_td(OHCIState *ohci, struct ohci_ed *ed)
+         end_addr = next_offset;
+     }
+ 
+-    if (start_addr > end_addr) {
+-        trace_usb_ohci_iso_td_bad_cc_overrun(start_addr, end_addr);
+-        return 1;
+-    }
+-
+-    if ((start_addr & OHCI_PAGE_MASK) != (end_addr & OHCI_PAGE_MASK)) {
++    if ((start_addr & OHCI_PAGE_MASK) == (end_addr & OHCI_PAGE_MASK)) {
++        if (start_addr > end_addr) {
++            trace_usb_ohci_iso_td_bad_cc_overrun(start_addr, end_addr);
++            return 1;
++        }
++        len = end_addr - start_addr + 1;
++    } else {
+         len = (end_addr & OHCI_OFFSET_MASK) + 0x1001
+             - (start_addr & OHCI_OFFSET_MASK);
+-    } else {
+-        len = end_addr - start_addr + 1;
+     }
+     if (len > sizeof(buf)) {
+         len = sizeof(buf);
+-- 
+2.54.0 (Apple Git-157)
+

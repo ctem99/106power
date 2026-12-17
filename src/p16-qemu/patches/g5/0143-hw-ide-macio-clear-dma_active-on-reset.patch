@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 3 Oct 2026 07:16:59 +0200
+Subject: [PATCH] hw/ide/macio: clear dma_active on reset
+
+A DMA command still pending at reset left dma_active set, and the next
+DBDMA program completed without any command issued.
+
+From PowerEmu (Spartan0285/poweremu-qemu 56e6984).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 8693df0ffd19bf46c8aa43946d76496299b19856
+Ported: keeps 11.1.4's ide_bus_reset(), which takes no reset type (the argument is QEMU 11.2's)
+---
+ hw/ide/macio.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/hw/ide/macio.c b/hw/ide/macio.c
+index eaae9fdc4e..6fc49ce180 100644
+--- a/hw/ide/macio.c
++++ b/hw/ide/macio.c
+@@ -372,6 +372,7 @@ static void macio_ide_reset(DeviceState *dev)
+     MACIOIDEState *d = MACIO_IDE(dev);
+ 
+     ide_bus_reset(&d->bus);
++    d->dma_active = false;
+ }
+ 
+ static int ide_nop_int(const IDEDMA *dma, bool is_write)
+-- 
+2.54.0 (Apple Git-157)
+

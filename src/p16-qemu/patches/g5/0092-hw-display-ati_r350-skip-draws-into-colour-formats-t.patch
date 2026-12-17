@@ -1,0 +1,137 @@
+From 21b7f2965c7b8970c3e7465aac487f238392fe7c Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 27 Sep 2026 18:26:49 +0200
+Subject: [PATCH] hw/display/ati_r350: skip draws into colour formats the
+ rasteriser lacks
+
+r300_cb_bytes() gave 4 bytes per pixel to every format but I8 and the
+three 16-bit ones, so VYUY, YVYU and UV88 buffers were overrun and
+ARGB16161616/ARGB32323232 were under-sized. Give every COLORFORMAT its
+true size and drop a draw whose format cannot be stored, with a gap.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 21b7f2965c7b8970c3e7465aac487f238392fe7c
+---
+ hw/display/ati_r350.c      |  1 +
+ hw/display/ati_r350_3d.c   | 39 +++++++++++++++++++++++++++++++++-----
+ hw/display/ati_r350_int.h  |  1 +
+ hw/display/ati_r350_regs.h |  5 +++++
+ 4 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index c0b2014698..1338bf106c 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -4601,6 +4601,7 @@ static const char *const ati_r350_gap_names[R350_GAP_MAX] = {
+     [R350_GAP_FS_RS_ROUTE]  = "rasterizer attribute routing",
+     [R350_GAP_FS_OUT_FMT]   = "fragment output format",
+     [R350_GAP_ZB_FORMAT]    = "depth buffer format",
++    [R350_GAP_CB_FORMAT]    = "colour buffer format",
+ };
+ 
+ void ati_r350_note_gap(ATIR350State *s, ATIR350GapKind kind, unsigned idx)
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 484961b3b1..81f4ed056f 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -472,7 +472,7 @@ static inline uint32_t r300_ld32(ATIR350State *s, const R300DrawState *d,
+            ((uint32_t)d->vram[(addr + 3) ^ xr] << 24);
+ }
+ 
+-/* bytes per colour buffer pixel */
++/* bytes per colour buffer pixel, 0 for a reserved COLORFORMAT */
+ static unsigned r300_cb_bytes(unsigned fmt)
+ {
+     switch (fmt) {
+@@ -481,9 +481,33 @@ static unsigned r300_cb_bytes(unsigned fmt)
+     case R300_COLORFORMAT_ARGB1555:
+     case R300_COLORFORMAT_RGB565:
+     case R300_COLORFORMAT_ARGB4444:
++    case R300_COLORFORMAT_VYUY:
++    case R300_COLORFORMAT_YVYU:
++    case R300_COLORFORMAT_UV88:
+         return 2;
+-    default:
++    case R300_COLORFORMAT_ARGB8888:
+         return 4;
++    case R300_COLORFORMAT_ARGB16161616:
++        return 8;
++    case R300_COLORFORMAT_ARGB32323232:
++        return 16;
++    default:
++        return 0;
++    }
++}
++
++/* the formats r300_read_dst() and r300_write_dst() can store */
++static bool r300_cb_modelled(unsigned fmt)
++{
++    switch (fmt) {
++    case R300_COLORFORMAT_I8:
++    case R300_COLORFORMAT_ARGB1555:
++    case R300_COLORFORMAT_RGB565:
++    case R300_COLORFORMAT_ARGB4444:
++    case R300_COLORFORMAT_ARGB8888:
++        return true;
++    default:
++        return false;
+     }
+ }
+ 
+@@ -2890,6 +2914,14 @@ static bool r300_setup_draw(ATIR350State *s, R300DrawState *d,
+     bool vs_live = false;
+     unsigned i;
+ 
++    d->cb_fmt = (colorpitch >> R300_COLORFORMAT_SHIFT) &
++                R300_COLORFORMAT_MASK;
++    d->cb_bpp = r300_cb_bytes(d->cb_fmt);
++    if (!r300_cb_modelled(d->cb_fmt)) {
++        /* drawn as 32bpp it would overrun a narrower buffer */
++        ati_r350_note_gap(s, R350_GAP_CB_FORMAT, d->cb_fmt);
++        return false;
++    }
+     d->vram = memory_region_get_ram_ptr(&s->vram);
+     d->cb = d->vram;
+     d->cb_size = ATI_R350_VRAM_SIZE;
+@@ -2907,9 +2939,6 @@ static bool r300_setup_draw(ATIR350State *s, R300DrawState *d,
+         ati_r350_note_gap(s, R350_GAP_DEST_OFF_VRAM, 0);
+         return false;
+     }
+-    d->cb_fmt = (colorpitch >> R300_COLORFORMAT_SHIFT) &
+-                R300_COLORFORMAT_MASK;
+-    d->cb_bpp = r300_cb_bytes(d->cb_fmt);
+     {
+         static const uint8_t sel_shift[4] = { 24, 16, 8, 0 };
+ 
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 05ea8ce922..5622ed717b 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -112,6 +112,7 @@ typedef enum ATIR350GapKind {
+     R350_GAP_FS_RS_ROUTE,    /* rasterizer routes something we do not emit */
+     R350_GAP_FS_OUT_FMT,     /* US_OUT_FMT_0 pixel format not modelled */
+     R350_GAP_ZB_FORMAT,      /* ZB_FORMAT depth format not modelled */
++    R350_GAP_CB_FORMAT,      /* COLORFORMAT the rasteriser cannot store */
+     R350_GAP_MAX
+ } ATIR350GapKind;
+ 
+diff --git a/hw/display/ati_r350_regs.h b/hw/display/ati_r350_regs.h
+index f309e1f2bb..b6e6a5f5a6 100644
+--- a/hw/display/ati_r350_regs.h
++++ b/hw/display/ati_r350_regs.h
+@@ -1048,7 +1048,12 @@
+ #define R300_COLORFORMAT_ARGB1555     3
+ #define R300_COLORFORMAT_RGB565       4
+ #define R300_COLORFORMAT_ARGB8888     6
++#define R300_COLORFORMAT_ARGB32323232 7
+ #define R300_COLORFORMAT_I8           9
++#define R300_COLORFORMAT_ARGB16161616 10
++#define R300_COLORFORMAT_VYUY         11
++#define R300_COLORFORMAT_YVYU         12
++#define R300_COLORFORMAT_UV88         13
+ #define R300_COLORFORMAT_ARGB4444     15
+ /*
+  * Anti-aliasing resolve. With AARESOLVE_MODE set the colour buffer is
+-- 
+2.54.0 (Apple Git-157)
+

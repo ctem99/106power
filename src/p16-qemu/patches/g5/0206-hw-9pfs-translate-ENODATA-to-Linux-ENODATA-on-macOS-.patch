@@ -1,0 +1,27 @@
+From dd1ff679c5c12e401f54bd1b28d062ce2903ab5c Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 17 Oct 2026 23:18:22 +0200
+Subject: [PATCH] hw/9pfs: translate ENODATA to Linux ENODATA on macOS hosts
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu dd1ff679c5c12e401f54bd1b28d062ce2903ab5c
+---
+ hw/9pfs/9p-util.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/hw/9pfs/9p-util.h b/hw/9pfs/9p-util.h
+index f76f73960c..00983409cb 100644
+--- a/hw/9pfs/9p-util.h
++++ b/hw/9pfs/9p-util.h
+@@ -201,6 +201,8 @@ static inline int errno_to_dotl(int err) {
+         err = 40; /* ==ELOOP on Linux */
+     } else if (err == ENOATTR) {
+         err = 61; /* ==ENODATA on Linux */
++    } else if (err == ENODATA) {
++        err = 61; /* ==ENODATA on Linux */
+     } else if (err == ENOTSUP) {
+         err = 95; /* ==EOPNOTSUPP on Linux */
+     } else if (err == EOPNOTSUPP) {
+-- 
+2.54.0 (Apple Git-157)
+

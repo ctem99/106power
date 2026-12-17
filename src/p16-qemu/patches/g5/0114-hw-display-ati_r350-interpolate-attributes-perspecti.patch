@@ -1,0 +1,264 @@
+From 93b4a0b28cdf96e6449c89a3a6cfa55df4092b55 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 29 Sep 2026 07:17:54 +0200
+Subject: [PATCH] hw/display/ati_r350: interpolate attributes
+ perspective-correctly
+
+Colours and texture coordinates were interpolated linearly in screen
+space in both the software rasteriser and the GL backend, so textures
+on a surface seen in perspective bent along the triangle diagonal.
+The transform now leaves 1/w in the vertex and, where a triangle's
+corners differ in it, the attribute weights are divided by w and
+renormalised; depth stays screen-linear. Triangles with equal 1/w
+keep the previous weights exactly.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 93b4a0b28cdf96e6449c89a3a6cfa55df4092b55
+---
+ hw/display/ati_r350_3d.c | 64 ++++++++++++++++++++++++++++------------
+ hw/display/ati_r350_gl.c | 25 ++++++++++++----
+ hw/display/ati_r350_gl.h |  4 ++-
+ 3 files changed, 67 insertions(+), 26 deletions(-)
+
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index af0739bb3b..9ce82767d2 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -1253,6 +1253,7 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+     float a0, b0, c0, a1, b1, c1;
+     float tcinv[R300_TEXCOORDS][2] = { { 1.0f, 1.0f } };
+     bool flip, tl0, tl1, tl2, back;
++    bool persp = v0->w != v1->w || v1->w != v2->w;
+     int x0, y0, x1, y1, x, y;
+     unsigned n;
+ 
+@@ -1370,6 +1371,7 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+             float w1 = (dx1 * ry1 - dy1 * (px - v2->x)) * inv;
+             float w2e = (dx2 * ry2 - dy2 * (px - v0->x)) * inv;
+             float w2 = 1.0f - w0 - w1;
++            float pw0, pw1, pw2;
+             float cr, cg, cb, ca;
+             uint32_t addr;
+             uint32_t out;
+@@ -1440,16 +1442,33 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+                 }
+                 continue;
+             }
+-            cr = w0 * v0->r + w1 * v1->r + w2 * v2->r;
+-            cg = w0 * v0->g + w1 * v1->g + w2 * v2->g;
+-            cb = w0 * v0->b + w1 * v1->b + w2 * v2->b;
+-            ca = w0 * v0->a + w1 * v1->a + w2 * v2->a;
++            if (persp) {
++                /*
++                 * Attributes interpolate perspective-correctly: linear
++                 * in screen space divided by w, renormalised by the
++                 * interpolated 1/w (v->w). Z stays screen-linear.
++                 */
++                float q0 = w0 * v0->w, q1 = w1 * v1->w, q2 = w2 * v2->w;
++                float iq = 1.0f / (q0 + q1 + q2);
++
++                pw0 = q0 * iq;
++                pw1 = q1 * iq;
++                pw2 = q2 * iq;
++            } else {
++                pw0 = w0;
++                pw1 = w1;
++                pw2 = w2;
++            }
++            cr = pw0 * v0->r + pw1 * v1->r + pw2 * v2->r;
++            cg = pw0 * v0->g + pw1 * v1->g + pw2 * v2->g;
++            cb = pw0 * v0->b + pw1 * v1->b + pw2 * v2->b;
++            ca = pw0 * v0->a + pw1 * v1->a + pw2 * v2->a;
+             if (d->fs_run) {
+                 float tex[4], col[2][4], fsout[4];
+-                float ts = w0 * v0->tc[0][0] + w1 * v1->tc[0][0] +
+-                           w2 * v2->tc[0][0];
+-                float tt = w0 * v0->tc[0][1] + w1 * v1->tc[0][1] +
+-                           w2 * v2->tc[0][1];
++                float ts = pw0 * v0->tc[0][0] + pw1 * v1->tc[0][0] +
++                           pw2 * v2->tc[0][0];
++                float tt = pw0 * v0->tc[0][1] + pw1 * v1->tc[0][1] +
++                           pw2 * v2->tc[0][1];
+ 
+                 if (d->fs->fast) {
+                     /*
+@@ -1479,10 +1498,10 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+                 col[0][2] = cb;
+                 col[0][3] = ca;
+                 if (d->fs_col1) {
+-                    col[1][0] = w0 * v0->r1 + w1 * v1->r1 + w2 * v2->r1;
+-                    col[1][1] = w0 * v0->g1 + w1 * v1->g1 + w2 * v2->g1;
+-                    col[1][2] = w0 * v0->b1 + w1 * v1->b1 + w2 * v2->b1;
+-                    col[1][3] = w0 * v0->a1 + w1 * v1->a1 + w2 * v2->a1;
++                    col[1][0] = pw0 * v0->r1 + pw1 * v1->r1 + pw2 * v2->r1;
++                    col[1][1] = pw0 * v0->g1 + pw1 * v1->g1 + pw2 * v2->g1;
++                    col[1][2] = pw0 * v0->b1 + pw1 * v1->b1 + pw2 * v2->b1;
++                    col[1][3] = pw0 * v0->a1 + pw1 * v1->a1 + pw2 * v2->a1;
+                 } else {
+                     col[1][0] = col[1][1] = col[1][2] = col[1][3] = 0.0f;
+                 }
+@@ -1529,10 +1548,10 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+                     tc[0][2] = 0.0f;
+                     tc[0][3] = 1.0f;
+                     for (k = 1; k < d->ntc; k++) {
+-                        tc[k][0] = (w0 * v0->tc[k][0] + w1 * v1->tc[k][0] +
+-                                    w2 * v2->tc[k][0]) * tcinv[k][0];
+-                        tc[k][1] = (w0 * v0->tc[k][1] + w1 * v1->tc[k][1] +
+-                                    w2 * v2->tc[k][1]) * tcinv[k][1];
++                        tc[k][0] = (pw0 * v0->tc[k][0] + pw1 * v1->tc[k][0] +
++                                    pw2 * v2->tc[k][0]) * tcinv[k][0];
++                        tc[k][1] = (pw0 * v0->tc[k][1] + pw1 * v1->tc[k][1] +
++                                    pw2 * v2->tc[k][1]) * tcinv[k][1];
+                         tc[k][2] = 0.0f;
+                         tc[k][3] = 1.0f;
+                     }
+@@ -1545,9 +1564,9 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+                             continue;
+                         }
+                         for (c = 0; c < 4; c++) {
+-                            tc[k][c] = w0 * v0->tcr[k][c] +
+-                                       w1 * v1->tcr[k][c] +
+-                                       w2 * v2->tcr[k][c];
++                            tc[k][c] = pw0 * v0->tcr[k][c] +
++                                       pw1 * v1->tcr[k][c] +
++                                       pw2 * v2->tcr[k][c];
+                         }
+                     }
+                     r300_fs_frame(d, &f, tc, col);
+@@ -1717,6 +1736,7 @@ static void r300_xform_vtx(const ATIR350State *s, const R300DrawState *d,
+     float cx, cy, cz, cw;
+ 
+     if (!d->xform) {
++        v->w = 1.0f;
+         return;
+     }
+     if (clip) {
+@@ -1750,6 +1770,7 @@ static void r300_xform_vtx(const ATIR350State *s, const R300DrawState *d,
+         v->x = v->y = r300_vtx_nowhere;
+         return;
+     }
++    v->w = 1.0f / cw;
+     /*
+      * The viewport's scale and offset are enabled per component, and a
+      * guest that is already handing over screen coordinates turns the
+@@ -1787,6 +1808,9 @@ static void r300_xform_vtx(const ATIR350State *s, const R300DrawState *d,
+     if (!isfinite(v->x) || !isfinite(v->y)) {
+         v->x = v->y = r300_vtx_nowhere;
+     }
++    if (!isfinite(v->w) || v->w <= 0.0f) {
++        v->w = 1.0f;
++    }
+ }
+ 
+ /*
+@@ -5966,6 +5990,8 @@ static void r300_gl_vtx(float *v, const R300Vtx *me, const R300Vtx *t0,
+     v[31 + 8 * C] = t1->b1; v[32 + 8 * C] = t1->a1;
+     v[33 + 8 * C] = t2->r1; v[34 + 8 * C] = t2->g1;
+     v[35 + 8 * C] = t2->b1; v[36 + 8 * C] = t2->a1;
++    v[37 + 8 * C] = inv;
++    v[38 + 8 * C] = t0->w; v[39 + 8 * C] = t1->w; v[40 + 8 * C] = t2->w;
+ }
+ 
+ /*
+diff --git a/hw/display/ati_r350_gl.c b/hw/display/ati_r350_gl.c
+index 42296ead11..d7ad2e809c 100644
+--- a/hw/display/ati_r350_gl.c
++++ b/hw/display/ati_r350_gl.c
+@@ -784,7 +784,7 @@ static const char *vs_src =
+ "layout(location = 9) in vec2 a_t0;\n"
+ "layout(location = 10) in vec2 a_t1;\n"
+ "layout(location = 11) in vec2 a_t2;\n"
+-"layout(location = 12) in float a_inv;\n"
++"layout(location = 12) in vec4 a_inv;\n"
+ "layout(location = 13) in vec4 a_s0;\n"
+ "layout(location = 14) in vec4 a_s1;\n"
+ "layout(location = 15) in vec4 a_s2;\n"
+@@ -798,7 +798,7 @@ static const char *vs_src =
+ "flat out vec2 f_t0;\n"
+ "flat out vec2 f_t1;\n"
+ "flat out vec2 f_t2;\n"
+-"flat out float f_inv;\n"
++"flat out vec4 f_inv;\n"
+ "flat out vec4 f_s0;\n"
+ "flat out vec4 f_s1;\n"
+ "flat out vec4 f_s2;\n"
+@@ -808,7 +808,9 @@ static const char *vs_src =
+ "    float ny = (a_pos.y - u_rect.y) / u_rect.w * 2.0 - 1.0;\n"
+ /*
+  * w = 1 keeps GL's own interpolation affine, which is what the software
+- * rasterizer's screen-space barycentric weights already are.
++ * rasterizer's screen-space barycentric weights already are; the
++ * perspective correction is applied to those weights in the fragment
++ * stage, from each corner's 1/w.
+  */
+ "    gl_Position = vec4(nx, ny, 0.0, 1.0);\n"
+ "    f_p0 = a_p0; f_p1 = a_p1; f_p2 = a_p2;\n"
+@@ -849,7 +851,7 @@ static const char *fs_src =
+ "flat in vec2 f_t0;\n"
+ "flat in vec2 f_t1;\n"
+ "flat in vec2 f_t2;\n"
+-"flat in float f_inv;\n"
++"flat in vec4 f_inv;\n"
+ "flat in vec4 f_s0;\n"
+ "flat in vec4 f_s1;\n"
+ "flat in vec4 f_s2;\n"
+@@ -908,7 +910,7 @@ static const char *fs_src =
+  * r300_raster_tri()'s own weights, expression for expression, fusion
+  * included -- see the file comment.
+  */
+-"    precise float inv = f_inv;\n"
++"    precise float inv = f_inv.x;\n"
+ "    precise float px = gl_FragCoord.x + u_org.x;\n"
+ "    precise float py = gl_FragCoord.y + u_org.y;\n"
+ "    precise float q0 = (f_p2.y - f_p1.y) * (px - f_p1.x);\n"
+@@ -918,6 +920,17 @@ static const char *fs_src =
+ "    precise float w0 = d0 * inv;\n"
+ "    precise float w1 = d1 * inv;\n"
+ "    precise float w2 = 1.0 - w0 - w1;\n"
++/*
++ * Perspective-correct weights when the corners' 1/w differ, as
++ * r300_raster_tri() computes them.
++ */
++"    if (f_inv.y != f_inv.z || f_inv.z != f_inv.w) {\n"
++"        precise float pq0 = w0 * f_inv.y;\n"
++"        precise float pq1 = w1 * f_inv.z;\n"
++"        precise float pq2 = w2 * f_inv.w;\n"
++"        precise float iq = 1.0 / (pq0 + pq1 + pq2);\n"
++"        w0 = pq0 * iq; w1 = pq1 * iq; w2 = pq2 * iq;\n"
++"    }\n"
+ "    c = fma(vec4(w2), f_c2, fma(vec4(w1), f_c1, w0 * f_c0));\n"
+ /*
+  * Coordinate set 0, the only one a request carries -- a translated
+@@ -1290,7 +1303,7 @@ R350GlCtx *ati_r350_gl_open(const char **err)
+             { 6, 4, 12 + 2 * C }, { 7, 4, 16 + 2 * C }, { 8, 4, 20 + 2 * C },
+             { 9, 2 * C, 24 + 2 * C }, { 10, 2 * C, 24 + 4 * C },
+             { 11, 2 * C, 24 + 6 * C },
+-            { 12, 1, 24 + 8 * C },
++            { 12, 4, 37 + 8 * C },
+             { 13, 4, 25 + 8 * C }, { 14, 4, 29 + 8 * C },
+             { 15, 4, 33 + 8 * C },
+         };
+diff --git a/hw/display/ati_r350_gl.h b/hw/display/ati_r350_gl.h
+index f8efc8ef6c..5244633ab0 100644
+--- a/hw/display/ati_r350_gl.h
++++ b/hw/display/ati_r350_gl.h
+@@ -73,13 +73,15 @@
+  *   (24+2C)..(23+8C)  triangle vertex 0/1/2 coordinates, all sets each
+  *   (24+8C)           1.0f / signed area, computed on the HOST
+  *   (25+8C)..(36+8C)  triangle vertex 0/1/2 SECOND colours
++ *   (37+8C)           1.0f / signed area again
++ *   (38+8C)..(40+8C)  triangle vertex 0/1/2 1/w
+  *
+  * The second colour is the one a fragment program can add to the
+  * modulated texel -- Chess.app's specular term -- and it is carried at
+  * the corners like the first so the fragment stage interpolates it with
+  * the same weights.
+  */
+-#define R350_GL_VSTRIDE (37 + 8 * R350_GL_TEXCOORDS)
++#define R350_GL_VSTRIDE (41 + 8 * R350_GL_TEXCOORDS)
+ 
+ /*
+  * How many uploaded textures the backend keeps, plus one: slot
+-- 
+2.54.0 (Apple Git-157)
+

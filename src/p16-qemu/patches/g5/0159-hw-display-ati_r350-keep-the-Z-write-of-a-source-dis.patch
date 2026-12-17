@@ -1,0 +1,216 @@
+From 56b9ea9fb636b4d3fb8a3f4302dfd7a2bd85e291 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 4 Oct 2026 12:34:07 +0200
+Subject: [PATCH] hw/display/ati_r350: keep the Z write of a source-discarded
+ fragment on the GPU
+
+DISCARD_SRC_PIXELS skips only the colour write, after the depth and
+stencil test. On the GPU a discarded fragment of a draw that writes Z
+now writes its destination back unchanged, or adds nothing under the
+one-pass additive blend, and the draw is ordered as one that reads its
+destination.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 56b9ea9fb636b4d3fb8a3f4302dfd7a2bd85e291
+---
+ hw/display/ati_r350.c     |  1 -
+ hw/display/ati_r350_3d.c  | 14 ++++++++------
+ hw/display/ati_r350_gl.c  | 21 +++++++++++++++++----
+ hw/display/ati_r350_gl.h  |  7 +++++++
+ hw/display/ati_r350_int.h |  1 -
+ 5 files changed, 32 insertions(+), 12 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index b3a70e44bf..fc98b11357 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -5413,7 +5413,6 @@ static const char *const ati_r350_gl_fb_names[R350_GLF_MAX] = {
+     [R350_GLF_FSPROG]   = "fragment program refused",
+     [R350_GLF_CBFMT]    = "16bpp or GART colour buffer",
+     [R350_GLF_ZTEST]    = "depth or stencil test",
+-    [R350_GLF_ZDISCARD] = "source discard writing Z",
+ };
+ 
+ const char *ati_r350_gl_fb_name(ATIR350GlFallback why)
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 7eb2c209df..fce13c4108 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -7502,6 +7502,7 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+     bool gpuz = s->zb.z_en && r300_gl_zok(s);
+     bool zonly = !d->wmask;
+     bool twoside = gpuz && s->zb.s_en && s->zb.s_fb && !s->zb.z16;
++    bool dkeep;
+     unsigned cullw = (prim >= 4 && prim <= 7) || (prim >= 13 && prim <= 15)
+                      ? s->regs[R300_RE_CULL_CNTL >> 2] & 7 : 8;
+ 
+@@ -7546,11 +7547,10 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+     }
+     /*
+      * DISCARD_SRC_PIXELS skips the colour write after the depth test and
+-     * keeps the Z write; a GL discard drops both.
++     * keeps the Z write; a GL discard drops both, so the backend writes
++     * the destination back instead and the draw reads it like a blend.
+      */
+-    if (gpuz && !zonly && d->discard && r300_gl_zwrites(s)) {
+-        return r300_gl_fallback(s, R350_GLF_ZDISCARD, prim, nvtx);
+-    }
++    dkeep = gpuz && !zonly && d->discard && r300_gl_zwrites(s);
+     /*
+      * Assemble first: a primitive this path does not know is the
+      * commonest fallback and the cheapest one to detect. `vb`/`nvtx`
+@@ -7600,7 +7600,7 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+     if (!r300_gl_clip(d, &req.sx0, &req.sy0, &req.sx1, &req.sy1)) {
+         return r300_gl_fallback(s, R350_GLF_CLIPRULE, prim, nvtx);
+     }
+-    if (!zonly && d->blend && d->blend_read && ntri > 1) {
++    if (!zonly && ((d->blend && d->blend_read) || dkeep) && ntri > 1) {
+         npass = ntri > R300_GL_TRI_MAX
+                 ? 0 : r300_gl_passes(s, gvb, idx, ntri);
+         /*
+@@ -7611,7 +7611,8 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+          * and only under gl=fast, because the hand-off is a measured
+          * trade of accuracy for frame rate rather than a free win.
+          */
+-        if (s->gl_fast && npass != 1 && r300_gl_addblend(d)) {
++        if (s->gl_fast && npass != 1 && d->blend && d->blend_read &&
++            r300_gl_addblend(d)) {
+             req.add_blend = 1;
+             npass = 1;
+             s->gl_addblend++;
+@@ -7825,6 +7826,7 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+     }
+     if (gpuz) {
+         r300_gl_zreq(s, &req.z);
++        req.dkeep = dkeep;
+     }
+ 
+     if (s->gl_mode == R350_GL_VERIFY) {
+diff --git a/hw/display/ati_r350_gl.c b/hw/display/ati_r350_gl.c
+index 80cdbf823e..bd85439b42 100644
+--- a/hw/display/ati_r350_gl.c
++++ b/hw/display/ati_r350_gl.c
+@@ -786,7 +786,7 @@ typedef struct R350GlProg {
+     /* the general form's; -1 in a program of the simple form */
+     GLint u_txsize, u_txclamp, u_txtf, u_txen;
+     GLint u_tcbase, u_tcstride, u_tcinv, u_tcraw, u_lodany;
+-    GLint u_zscale, u_zonly;
++    GLint u_zscale, u_zonly, u_dkeep;
+ } R350GlProg;
+ 
+ /*
+@@ -1088,6 +1088,7 @@ static const char *fs_src =
+ "flat in vec4 f_z;\n"
+ "uniform float u_zscale;\n"
+ "uniform int u_zonly;\n"
++"uniform int u_dkeep;\n"
+ "uniform usampler2D u_tex;\n"
+ "uniform usampler2D u_dst;\n"
+ "uniform float u_n255[256];\n"
+@@ -1666,6 +1667,14 @@ static const char *fs_src =
+ "        else if (u_discard == 4) kill = a1;\n"
+ "        else if (u_discard == 5) kill = z1;\n"
+ "        else if (u_discard == 6) kill = a1 && z1;\n"
++"        if (kill && u_dkeep != 0) {\n"
++"#ifdef R350_ADD\n"
++"            o_col = vec4(0.25 / 255.0);\n"
++"#else\n"
++"            o_col = texelFetch(u_dst, ivec2(gl_FragCoord.xy), 0);\n"
++"#endif\n"
++"            return;\n"
++"        }\n"
+ "        if (kill) discard;\n"
+ "    }\n"
+ "#ifdef R350_ADD\n"
+@@ -1864,6 +1873,7 @@ static void gl_prog_locs(R350GlProg *p)
+     p->u_lodany = glGetUniformLocation(p->prog, "u_lodany");
+     p->u_zscale = glGetUniformLocation(p->prog, "u_zscale");
+     p->u_zonly = glGetUniformLocation(p->prog, "u_zonly");
++    p->u_dkeep = glGetUniformLocation(p->prog, "u_dkeep");
+ }
+ 
+ /*
+@@ -2366,7 +2376,7 @@ typedef struct R350GlUnit {
+     int tcbase;
+     R350GlGen ge;
+     R350GlZ z;
+-    int zonly;
++    int zonly, dkeep;
+ } R350GlUnit;
+ 
+ /* one unit's filter uniform: `filt`, then the border colour */
+@@ -2617,6 +2627,7 @@ static void gl_emit(R350GlCtx *g, const R350GlUnit *u, const R350GlUnit *prev)
+                 !!(u->wmask & 0x000000ff), !!(u->wmask & 0xff000000));
+     glUniform1f(p->u_zscale, gl_zscale(&u->z));
+     glUniform1i(p->u_zonly, u->zonly);
++    glUniform1i(p->u_dkeep, u->dkeep);
+     gl_zstate(g, &u->z);
+     glDrawArrays(GL_TRIANGLES, (GLint)u->first, (GLsizei)u->count);
+ }
+@@ -2740,7 +2751,7 @@ static void gl_enqueue_pass(R350GlCtx *g, const R350GlReq *r,
+         u->rx0 = u->sx0; u->ry0 = u->sy0;
+         u->rx1 = u->sx1; u->ry1 = u->sy1;
+     }
+-    u->reads = r->blend && r->blend_read;
++    u->reads = (r->blend && r->blend_read) || r->dkeep;
+     u->surf_w = r->surf_w;
+     u->surf_h = r->surf_h;
+     u->tex_slot = u->gen ? R350_GL_TEXSLOTS + 1 : slot;
+@@ -2770,6 +2781,7 @@ static void gl_enqueue_pass(R350GlCtx *g, const R350GlReq *r,
+     }
+     u->z = r->z;
+     u->zonly = r->zonly;
++    u->dkeep = r->dkeep;
+     u->wave = 0;
+     if (u->rx1 > u->rx0 && u->ry1 > u->ry0) {
+         for (k = 0; k < g->nq; k++) {
+@@ -3006,7 +3018,7 @@ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *r)
+      * uploaded them from the host for every draw, which the bench
+      * measures at 1.44 ms full screen against 0.074 ms for the copy.
+      */
+-    if (r->blend && r->blend_read && !r->add_blend) {
++    if (((r->blend && r->blend_read) || r->dkeep) && !r->add_blend) {
+         glActiveTexture(GL_TEXTURE1);
+         if (g->barrier) {
+             /*
+@@ -3095,6 +3107,7 @@ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *r)
+     glUniform4f(p->u_konst, r->k_r, r->k_g, r->k_b, r->k_a);
+     glUniform1f(p->u_zscale, gl_zscale(&r->z));
+     glUniform1i(p->u_zonly, r->zonly);
++    glUniform1i(p->u_dkeep, r->dkeep);
+ 
+     /*
+      * Scissor, the one cliprect it absorbed, AND the draw's rectangle.
+diff --git a/hw/display/ati_r350_gl.h b/hw/display/ati_r350_gl.h
+index 7cd5ad9451..d0fd057c25 100644
+--- a/hw/display/ati_r350_gl.h
++++ b/hw/display/ati_r350_gl.h
+@@ -272,6 +272,13 @@ typedef struct R350GlReq {
+     R350GlZ z;
+     int zonly;
+     uint32_t *zout;
++    /*
++     * DISCARD_SRC_PIXELS on a draw that writes Z: the device skips only
++     * the colour write, after the depth and stencil test. A discarded
++     * fragment then writes the destination back unchanged instead of
++     * being killed, so the draw reads its destination as a blend does.
++     */
++    int dkeep;
+ } R350GlReq;
+ 
+ typedef struct R350GlCtx R350GlCtx;
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 2e85e8af73..649654bdde 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -151,7 +151,6 @@ typedef enum ATIR350GlFallback {
+     R350_GLF_FSPROG,        /* fragment program the translator refused */
+     R350_GLF_CBFMT,         /* 16bpp or GART colour buffer */
+     R350_GLF_ZTEST,         /* depth or stencil test */
+-    R350_GLF_ZDISCARD,      /* source discard on a draw that writes Z */
+     R350_GLF_MAX
+ } ATIR350GlFallback;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

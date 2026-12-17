@@ -14,17 +14,25 @@
 #            build.sh does (config/scripts/switch-arch qemu-ppc && make build-verbose); its obj-ppc/openbios-qemu.elf
 #            replaces the tarball's pc-bios/openbios-ppc before configure, so the install's share/qemu/openbios-ppc is it.
 #            The series file cannot name openbios-ppc (its patches are not for the QEMU tree).
+#   G5       when the series names the folder g5 (the G5 machine series of cat7-qemu G5-openbios), the G5 machine's
+#            firmware is built too: G5_OPENBIOS_TREE at G5_OPENBIOS_COMMIT below (cat7-openbios G5-openbios,
+#            R/tools/openbios/_SOURCE.md line 14), taken with git archive into openbios-g5/ of the work folder and built
+#            in the same docker image the same way; its obj-ppc/openbios-qemu.elf is installed as share/qemu/
+#            openbios-ppc-g5, the name the series' hw/ppc/mac_newworld.c loads for the U3 machine (a 970 CPU) when no
+#            -bios is given (patches/g5/0003, its Ported line), while mac99 with a G4 keeps openbios-ppc.
 # Steps: the checks above; src/, build/ and install/ of the work folder removed and the tarball unpacked into src/; the
 # patches applied, each first tried with --dry-run, stopping at the first that does not apply; OpenBIOS patched, built
-# and put in place (above); configure with the options
+# and put in place (above); with g5, the G5 OpenBIOS built (above); configure with the options
 # of cat7-qemu G5-openbios README.rst "Building" (lines 64-69) for both targets and --prefix install/; make; make install;
 # install/BUILD.txt written (as /Volumes/osport/common/qemu-aos-arm64/BUILD.txt): the tarball's sha256, each patch's name,
 # sha256 and Origin line, the configure options, each binary's --version line and sha256, and with patches/openbios-ppc/
-# the docker image's id and the installed openbios-ppc's sha256.
+# the docker image's id and the installed openbios-ppc's sha256; with g5, the G5 OpenBIOS commit and the installed
+# openbios-ppc-g5's sha256.
 # Environment: P16_TARBALL names another tarball (still checked against TARBALL_SHA256), P16_SERIES another series file
 # (its folders under patches/ beside it); both for tests/p16/build.sh.
 # Needs: Xcode command line tools, Python 3.9 or later (QEMU's configure), and from Homebrew glib, pixman, pkgconf,
-# ninja and libslirp (--enable-slirp); with patches/openbios-ppc/, docker with the image OPENBIOS_IMAGE.
+# ninja and libslirp (--enable-slirp); with patches/openbios-ppc/ or g5, docker with the image OPENBIOS_IMAGE; with g5, git
+# and G5_OPENBIOS_TREE.
 # Exits 0 when the fork is built and BUILD.txt written; 1 when a check refuses or a step fails; 2 on a usage error.
 set -euo pipefail
 
@@ -34,6 +42,10 @@ CONFIGURE_OPTS=("--target-list=ppc-softmmu,ppc64-softmmu" --enable-cocoa --enabl
 BINARIES=(qemu-system-ppc qemu-system-ppc64)
 OPENBIOS_IMAGE=aos41femac/openbios-builder:bookworm
 OPENBIOS_FOLDER=openbios-ppc
+G5_FOLDER=g5
+G5_OPENBIOS_TREE=/Volumes/osport/resources/tools/openbios/cat7-openbios
+G5_OPENBIOS_COMMIT=de698b8e0edc03800dfe454dc369cc4d67a97866
+G5_FIRMWARE=openbios-ppc-g5
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -55,11 +67,13 @@ tar_sha=$(sha256 "$tarball")
 [ -f "$series" ] && [ -r "$series" ] || refuse "cannot read series $series"
 patch_root=$(cd "$(dirname "$series")" && pwd)/patches
 patches=()
+g5=0
 while IFS= read -r folder || [ -n "$folder" ]; do
   [ -n "$folder" ] || continue
   [[ $folder =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || refuse "series $series: '$folder' is not a folder name"
   [ "$folder" != "$OPENBIOS_FOLDER" ] || refuse "series $series names $OPENBIOS_FOLDER, whose patches are for roms/openbios"
   [ -d "$patch_root/$folder" ] || refuse "series $series names $folder, but $patch_root/$folder is not a folder"
+  [ "$folder" != "$G5_FOLDER" ] || g5=1
   found=0
   while IFS= read -r p; do
     patches+=("$folder/$p"); found=1
@@ -74,9 +88,15 @@ if [ -d "$patch_root/$OPENBIOS_FOLDER" ]; then
     ob_patches+=("$OPENBIOS_FOLDER/$p")
   done < <(cd "$patch_root/$OPENBIOS_FOLDER" && find . -maxdepth 1 -type f -name '*.patch' | sed 's|^\./||' | LC_ALL=C sort)
   [ ${#ob_patches[@]} -gt 0 ] || refuse "folder $patch_root/$OPENBIOS_FOLDER holds no *.patch file"
-  command -v docker >/dev/null || refuse "$OPENBIOS_FOLDER needs docker, which is not on PATH"
+fi
+if [ ${#ob_patches[@]} -gt 0 ] || [ $g5 -eq 1 ]; then
+  command -v docker >/dev/null || refuse "the OpenBIOS builds need docker, which is not on PATH"
   ob_image_id=$(docker image inspect "$OPENBIOS_IMAGE" --format '{{.Id}}' 2>/dev/null) \
-    || refuse "$OPENBIOS_FOLDER needs the docker image $OPENBIOS_IMAGE, which docker does not have"
+    || refuse "the OpenBIOS builds need the docker image $OPENBIOS_IMAGE, which docker does not have"
+fi
+if [ $g5 -eq 1 ]; then
+  git -C "$G5_OPENBIOS_TREE" cat-file -e "$G5_OPENBIOS_COMMIT^{commit}" 2>/dev/null \
+    || refuse "$G5_FOLDER needs commit $G5_OPENBIOS_COMMIT of $G5_OPENBIOS_TREE, which git cannot find"
 fi
 
 # The Origin line of a patch: the first "Origin: " line before the first line that starts a diff ("diff " or "--- ")
@@ -94,7 +114,7 @@ done
 
 # Unpack
 echo "build: tarball $tarball sha256 $tar_sha"
-rm -rf "$work/src" "$work/build" "$work/install"
+rm -rf "$work/src" "$work/build" "$work/install" "$work/openbios-g5"
 mkdir -p "$work/src" "$work/build"
 tar -xJf "$tarball" -C "$work/src" --strip-components=1
 [ -f "$work/src/configure" ] || refuse "the tarball did not unpack to a tree with configure"
@@ -132,11 +152,28 @@ if [ ${#ob_patches[@]} -gt 0 ]; then
   echo "build: pc-bios/openbios-ppc is the built $ob_elf, sha256 $(sha256 "$ob_elf")"
 fi
 
+# The G5 machine's OpenBIOS: cat7-openbios G5-openbios, taken with git archive and built in docker
+if [ $g5 -eq 1 ]; then
+  g5_src=$work/openbios-g5
+  mkdir -p "$g5_src"
+  git -C "$G5_OPENBIOS_TREE" archive "$G5_OPENBIOS_COMMIT" | tar -x -C "$g5_src"
+  [ -d "$g5_src/config/scripts" ] || refuse "git archive of $G5_OPENBIOS_COMMIT gave no OpenBIOS tree"
+  echo "build: G5 OpenBIOS $G5_OPENBIOS_TREE $G5_OPENBIOS_COMMIT in $OPENBIOS_IMAGE $ob_image_id"
+  docker run --rm --platform linux/amd64 -v "$g5_src:/src" -w /src "$OPENBIOS_IMAGE" \
+    sh -c 'config/scripts/switch-arch qemu-ppc && make build-verbose'
+  g5_elf=$g5_src/obj-ppc/openbios-qemu.elf
+  [ -s "$g5_elf" ] || refuse "the G5 OpenBIOS build made no $g5_elf"
+  echo "build: the G5 OpenBIOS is $g5_elf, sha256 $(sha256 "$g5_elf")"
+fi
+
 # Configure, build, install
 jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
 (cd "$work/build" && "$work/src/configure" "${CONFIGURE_OPTS[@]}" --prefix="$work/install")
 make -C "$work/build" -j"$jobs"
 make -C "$work/build" install
+if [ $g5 -eq 1 ]; then
+  cp "$g5_elf" "$work/install/share/qemu/$G5_FIRMWARE"
+fi
 
 # The record
 {
@@ -154,6 +191,12 @@ make -C "$work/build" install
     cmp -s "$installed" "$ob_elf" || refuse "make install did not install the built OpenBIOS as $installed"
     echo "openbios-ppc built from the tarball's roms/openbios with $OPENBIOS_FOLDER/ in $OPENBIOS_IMAGE $ob_image_id"
     echo "openbios-ppc sha256 $(sha256 "$installed")"
+  fi
+  if [ $g5 -eq 1 ]; then
+    g5_installed=$work/install/share/qemu/$G5_FIRMWARE
+    cmp -s "$g5_installed" "$g5_elf" || refuse "the G5 OpenBIOS is not installed as $g5_installed"
+    echo "$G5_FIRMWARE built from tools/openbios/cat7-openbios $G5_OPENBIOS_COMMIT (git archive) in $OPENBIOS_IMAGE $ob_image_id"
+    echo "$G5_FIRMWARE sha256 $(sha256 "$g5_installed")"
   fi
   echo "configure ${CONFIGURE_OPTS[*]} --prefix=$work/install"
   for b in "${BINARIES[@]}"; do

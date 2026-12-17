@@ -1,0 +1,94 @@
+From 4cf8e2931a7285dd1bb5af6636f7d420b6d73a4d Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 18:36:07 +0200
+Subject: [PATCH] hw/ide/macio: K2 ATA-100 DMA interrupt on its own MPIC input
+
+Apple's ATA driver treats every interrupt from its DMA source as a DMA
+completion. Sharing INTA with the drive, it saw the next command's
+transfer in flight, took it for a failed one and stopped the channel,
+which surfaced as I/O errors part-way through a Mac OS X install. INTA
+now carries the drive only; the DMA interrupt has MPIC input 0x0d.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 4cf8e2931a7285dd1bb5af6636f7d420b6d73a4d
+---
+ hw/ide/macio.c                | 11 ++++++++---
+ hw/ppc/mac_newworld.c         |  3 +++
+ include/hw/misc/macio/macio.h |  3 +++
+ 3 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/hw/ide/macio.c b/hw/ide/macio.c
+index 4cc58cab79..c03ccb9c7a 100644
+--- a/hw/ide/macio.c
++++ b/hw/ide/macio.c
+@@ -518,8 +518,10 @@ static const MemoryRegionOps k2_uata_fcr_ops = {
+ };
+ 
+ /*
+- * The drive and DMA interrupts share INTA. The drive's line is also the
+- * channel's s7, which Apple's driver waits on before a transfer ends.
++ * The drive interrupts on INTA, and its line is also the channel's s7,
++ * which Apple's driver waits on before a transfer ends. The DMA interrupt
++ * has an MPIC input of its own: Apple's driver runs its DMA-completion
++ * check whenever that source fires.
+  */
+ static void k2_uata_set_irq(void *opaque, int n, int level)
+ {
+@@ -528,8 +530,10 @@ static void k2_uata_set_irq(void *opaque, int n, int level)
+     s->irq_level[n] = level;
+     if (n == MACIO_IDE_PMAC_IDE_IRQ) {
+         DBDMA_set_devstat(&s->dbdma, 0, level ? 0x80 : 0);
++        pci_set_irq(PCI_DEVICE(s), level);
++    } else {
++        qemu_set_irq(s->dma_irq, level);
+     }
+-    pci_set_irq(PCI_DEVICE(s), s->irq_level[0] || s->irq_level[1]);
+ }
+ 
+ static void k2_uata_realize(PCIDevice *d, Error **errp)
+@@ -574,6 +578,7 @@ static void k2_uata_init(Object *obj)
+ 
+     object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
+     object_initialize_child(obj, "ide", &s->ide, TYPE_MACIO_IDE);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->dma_irq, "dma", 1);
+ }
+ 
+ void k2_uata_init_drives(K2UATAState *s, DriveInfo **hd_table)
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 902d0780d2..d10ca038c0 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -524,6 +524,9 @@ static void ppc_core99_init(MachineState *machine)
+         pci_realize_and_unref(uata, pci_bridge_get_sec_bus(
+                               U3_HT_HOST_BRIDGE(ht_dev)->k2[2]),
+                               &error_fatal);
++        qdev_connect_gpio_out_named(DEVICE(uata), "dma", 0,
++                                    qdev_get_gpio_in(pic_dev,
++                                                     K2_UATA_DMA_IRQ));
+         k2_uata_init_drives(K2_UATA(uata), uata_hd);
+     } else {
+         /* We only emulate 2 out of 3 IDE controllers for now */
+diff --git a/include/hw/misc/macio/macio.h b/include/hw/misc/macio/macio.h
+index 25dff13792..af5a6dcd35 100644
+--- a/include/hw/misc/macio/macio.h
++++ b/include/hw/misc/macio/macio.h
+@@ -102,6 +102,8 @@ void macio_ide_register_dma(MACIOIDEState *ide);
+ 
+ /* K2 ATA-100: a PCI function with its own DBDMA channel */
+ #define TYPE_K2_UATA "k2-uata"
++/* The K2 ATA-100's DMA interrupt, on an MPIC input of its own */
++#define K2_UATA_DMA_IRQ 0x0d
+ OBJECT_DECLARE_SIMPLE_TYPE(K2UATAState, K2_UATA)
+ 
+ struct K2UATAState {
+@@ -111,6 +113,7 @@ struct K2UATAState {
+     MemoryRegion fcr_mem;
+     uint32_t fcr;
+     bool irq_level[2];          /* DMA, IDE */
++    qemu_irq dma_irq;           /* separate MPIC source for the DMA interrupt */
+     DBDMAState dbdma;
+     MACIOIDEState ide;
+ };
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,341 @@
+From ddd97455cde96209ea3166c1f0219fb9d4a4be34 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 05:41:52 +0200
+Subject: [PATCH] hw/pci-host: U3 DART
+
+The U3 translates DMA from its AGP and HyperTransport buses through a
+table of 4 KiB page entries in memory, the DART. While it is disabled
+bus addresses are physical addresses.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu ddd97455cde96209ea3166c1f0219fb9d4a4be34
+---
+ hw/pci-host/meson.build       |   2 +-
+ hw/pci-host/trace-events      |   5 +
+ hw/pci-host/u3_dart.c         | 208 ++++++++++++++++++++++++++++++++++
+ hw/ppc/mac_newworld.c         |  10 ++
+ include/hw/pci-host/u3_dart.h |  33 ++++++
+ 5 files changed, 257 insertions(+), 1 deletion(-)
+ create mode 100644 hw/pci-host/u3_dart.c
+ create mode 100644 include/hw/pci-host/u3_dart.h
+
+diff --git a/hw/pci-host/meson.build b/hw/pci-host/meson.build
+index 3217e7e912..b98ca32c0a 100644
+--- a/hw/pci-host/meson.build
++++ b/hw/pci-host/meson.build
+@@ -20,7 +20,7 @@ pci_ss.add(when: 'CONFIG_PPC440_PCIX', if_true: files('ppc440_pcix.c'))
+ pci_ss.add(when: 'CONFIG_RAVEN_PCI', if_true: files('raven.c'))
+ pci_ss.add(when: 'CONFIG_GRACKLE_PCI', if_true: files('grackle.c'))
+ # NewWorld PowerMac
+-pci_ss.add(when: 'CONFIG_UNIN_PCI', if_true: files('uninorth.c'))
++pci_ss.add(when: 'CONFIG_UNIN_PCI', if_true: files('uninorth.c', 'u3_dart.c'))
+ # PowerPC E500 boards
+ pci_ss.add(when: 'CONFIG_PPCE500_PCI', if_true: files('ppce500.c'))
+ # AmigaOne
+diff --git a/hw/pci-host/trace-events b/hw/pci-host/trace-events
+index a6fd88c2c4..a1e1e99663 100644
+--- a/hw/pci-host/trace-events
++++ b/hw/pci-host/trace-events
+@@ -40,6 +40,11 @@ sabre_pci_config_read(uint64_t addr, uint64_t val) "addr 0x%"PRIx64" val 0x%"PRI
+ sabre_pci_set_irq(int irq_num, int level) "set irq_in %d level %d"
+ sabre_pci_set_obio_irq(int irq_num, int level) "set irq %d level %d"
+ 
++# u3_dart.c
++u3_dart_read(uint64_t addr, uint32_t val) "0x%02"PRIx64" -> 0x%08x"
++u3_dart_write(uint64_t addr, uint64_t val) "0x%02"PRIx64" <- 0x%08"PRIx64
++u3_dart_fault(uint64_t addr, uint32_t entry) "bus address 0x%"PRIx64" entry 0x%08x"
++
+ # uninorth.c
+ unin_set_irq(int irq_num, int level) "setting INT %d = %d"
+ unin_get_config_reg(uint32_t reg, uint32_t addr, uint32_t retval) "converted config space accessor 0x%"PRIx32 "/0x%"PRIx32 " -> 0x%"PRIx32
+diff --git a/hw/pci-host/u3_dart.c b/hw/pci-host/u3_dart.c
+new file mode 100644
+index 0000000000..0e2dd158ed
+--- /dev/null
++++ b/hw/pci-host/u3_dart.c
+@@ -0,0 +1,208 @@
++/*
++ * Apple U3 DART: the DMA address relocation table in front of memory
++ *
++ * While disabled, bus addresses are physical addresses. Enabled, bus page
++ * n is looked up in a table of 32-bit big-endian entries in memory:
++ * bit 31 valid, bits 23:0 the physical page.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/pci-host/u3_dart.h"
++#include "migration/vmstate.h"
++#include "system/address-spaces.h"
++#include "trace.h"
++
++#define DART_CNTL               0x00
++#define DART_EXCP               0x10
++
++#define DART_CNTL_BASE_SHIFT    12
++#define DART_CNTL_BASE_MASK     0xfffff
++#define DART_CNTL_FLUSHTLB      0x400
++#define DART_CNTL_ENABLE        0x200
++#define DART_CNTL_SIZE_MASK     0x1ff
++
++#define DART_ENTRY_VALID        0x80000000
++#define DART_ENTRY_RPN_MASK     0x00ffffff
++
++#define DART_PAGE_SHIFT         12
++#define DART_PAGE_MASK          ((1ULL << DART_PAGE_SHIFT) - 1)
++/* Table size is in pages of entries; 0 means the 512-page maximum */
++#define DART_ENTRIES_PER_PAGE   1024
++#define DART_MAX_TABLE_PAGES    512
++
++#define TYPE_U3_DART_IOMMU_MEMORY_REGION "u3-dart-iommu-memory-region"
++
++static IOMMUTLBEntry u3_dart_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
++                                       IOMMUAccessFlags flag, int iommu_idx)
++{
++    U3DARTState *s = container_of(iommu, U3DARTState, iommu);
++    IOMMUTLBEntry ret = {
++        .target_as = &address_space_memory,
++        .iova = addr & ~DART_PAGE_MASK,
++        .translated_addr = addr & ~DART_PAGE_MASK,
++        .addr_mask = DART_PAGE_MASK,
++        .perm = IOMMU_RW,
++    };
++    uint64_t page = addr >> DART_PAGE_SHIFT;
++    uint64_t pages, base;
++    uint32_t entry;
++
++    if (!(s->cntl & DART_CNTL_ENABLE)) {
++        return ret;
++    }
++
++    pages = s->cntl & DART_CNTL_SIZE_MASK;
++    if (!pages) {
++        pages = DART_MAX_TABLE_PAGES;
++    }
++    base = (uint64_t)((s->cntl >> DART_CNTL_BASE_SHIFT) &
++                      DART_CNTL_BASE_MASK) << DART_PAGE_SHIFT;
++
++    if (page >= pages * DART_ENTRIES_PER_PAGE) {
++        entry = 0;
++    } else {
++        entry = ldl_be_phys(&address_space_memory, base + page * 4);
++    }
++    if (!(entry & DART_ENTRY_VALID)) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "u3-dart: no mapping for bus address 0x%" HWADDR_PRIx
++                      "\n", addr);
++        trace_u3_dart_fault(addr, entry);
++        s->excp = page;
++        ret.perm = IOMMU_NONE;
++        return ret;
++    }
++    ret.translated_addr = (uint64_t)(entry & DART_ENTRY_RPN_MASK)
++                          << DART_PAGE_SHIFT;
++    return ret;
++}
++
++static uint64_t u3_dart_read(void *opaque, hwaddr addr, unsigned size)
++{
++    U3DARTState *s = opaque;
++    uint32_t val;
++
++    switch (addr) {
++    case DART_CNTL:
++        val = s->cntl;
++        break;
++    case DART_EXCP:
++        val = s->excp;
++        break;
++    default:
++        val = 0;
++        break;
++    }
++    trace_u3_dart_read(addr, val);
++    return val;
++}
++
++static void u3_dart_write(void *opaque, hwaddr addr, uint64_t val,
++                          unsigned size)
++{
++    U3DARTState *s = opaque;
++
++    trace_u3_dart_write(addr, val);
++    switch (addr) {
++    case DART_CNTL:
++        /* Translations are not cached, so a TLB flush completes at once */
++        s->cntl = val & ~DART_CNTL_FLUSHTLB;
++        break;
++    case DART_EXCP:
++        s->excp = 0;
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps u3_dart_ops = {
++    .read = u3_dart_read,
++    .write = u3_dart_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static AddressSpace *u3_dart_get_address_space(PCIBus *bus, void *opaque,
++                                               int devfn)
++{
++    U3DARTState *s = opaque;
++
++    return &s->as;
++}
++
++static const PCIIOMMUOps u3_dart_iommu_ops = {
++    .get_address_space = u3_dart_get_address_space,
++};
++
++void u3_dart_attach(U3DARTState *s, PCIBus *bus)
++{
++    pci_setup_iommu(bus, &u3_dart_iommu_ops, s);
++}
++
++static void u3_dart_reset(DeviceState *dev)
++{
++    U3DARTState *s = U3_DART(dev);
++
++    s->cntl = 0;
++    s->excp = 0;
++}
++
++static void u3_dart_init(Object *obj)
++{
++    U3DARTState *s = U3_DART(obj);
++
++    memory_region_init_io(&s->mem, obj, &u3_dart_ops, s, "u3-dart",
++                          U3_DART_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mem);
++    memory_region_init_iommu(&s->iommu, sizeof(s->iommu),
++                             TYPE_U3_DART_IOMMU_MEMORY_REGION, obj,
++                             "u3-dart-iommu", UINT64_MAX);
++    address_space_init(&s->as, MEMORY_REGION(&s->iommu), "u3-dart");
++}
++
++static const VMStateDescription vmstate_u3_dart = {
++    .name = TYPE_U3_DART,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(cntl, U3DARTState),
++        VMSTATE_UINT32(excp, U3DARTState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void u3_dart_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    device_class_set_legacy_reset(dc, u3_dart_reset);
++    dc->vmsd = &vmstate_u3_dart;
++}
++
++static void u3_dart_iommu_class_init(ObjectClass *oc, const void *data)
++{
++    IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(oc);
++
++    imrc->translate = u3_dart_translate;
++}
++
++static const TypeInfo u3_dart_types[] = {
++    {
++        .name          = TYPE_U3_DART,
++        .parent        = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(U3DARTState),
++        .instance_init = u3_dart_init,
++        .class_init    = u3_dart_class_init,
++    }, {
++        .name          = TYPE_U3_DART_IOMMU_MEMORY_REGION,
++        .parent        = TYPE_IOMMU_MEMORY_REGION,
++        .class_init    = u3_dart_iommu_class_init,
++    },
++};
++
++DEFINE_TYPES(u3_dart_types)
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 7ccbb53a13..eb5cc511dc 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -56,6 +56,7 @@
+ #include "hw/nvram/mac_nvram.h"
+ #include "hw/core/boards.h"
+ #include "hw/pci-host/uninorth.h"
++#include "hw/pci-host/u3_dart.h"
+ #include "hw/i2c/i2c.h"
+ #include "hw/input/adb.h"
+ #include "hw/ppc/mac_dbdma.h"
+@@ -194,6 +195,7 @@ static void ppc_core99_init(MachineState *machine)
+     DeviceState *dev, *pic_dev, *uninorth_pci_dev;
+     DeviceState *uninorth_internal_dev = NULL, *uninorth_agp_dev = NULL;
+     DeviceState *ht_dev = NULL;
++    DeviceState *dart;
+     SysBusDevice *unin_dev;
+     PCIBus *macio_bus;
+     PCIDevice *usb0, *usb1;
+@@ -372,6 +374,14 @@ static void ppc_core99_init(MachineState *machine)
+         ht_dev = qdev_new(TYPE_U3_HT_HOST_BRIDGE);
+         sysbus_realize_and_unref(SYS_BUS_DEVICE(ht_dev), &error_fatal);
+         u3_ht_map(SYS_BUS_DEVICE(ht_dev));
++
++        /* DMA from both host buses goes through the DART */
++        dart = qdev_new(TYPE_U3_DART);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(dart), &error_fatal);
++        sysbus_mmio_map(SYS_BUS_DEVICE(dart), 0, U3_DART_BASE);
++        u3_dart_attach(U3_DART(dart),
++                       PCI_HOST_BRIDGE(uninorth_pci_dev)->bus);
++        u3_dart_attach(U3_DART(dart), PCI_HOST_BRIDGE(ht_dev)->bus);
+     } else {
+         machine_arch = ARCH_MAC99;
+         /* Use values found on a real PowerMac */
+diff --git a/include/hw/pci-host/u3_dart.h b/include/hw/pci-host/u3_dart.h
+new file mode 100644
+index 0000000000..c7d436f90e
+--- /dev/null
++++ b/include/hw/pci-host/u3_dart.h
+@@ -0,0 +1,33 @@
++/*
++ * Apple U3 DART: the DMA address relocation table in front of memory
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_PCI_HOST_U3_DART_H
++#define HW_PCI_HOST_U3_DART_H
++
++#include "hw/pci/pci.h"
++#include "hw/core/sysbus.h"
++#include "system/memory.h"
++
++#define U3_DART_BASE        0xf8033000
++#define U3_DART_SIZE        0x7000
++
++#define TYPE_U3_DART "u3-dart"
++OBJECT_DECLARE_SIMPLE_TYPE(U3DARTState, U3_DART)
++
++struct U3DARTState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mem;
++    IOMMUMemoryRegion iommu;
++    AddressSpace as;
++    uint32_t cntl;
++    uint32_t excp;
++};
++
++/* DMA from devices on @bus goes through the DART */
++void u3_dart_attach(U3DARTState *s, PCIBus *bus);
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

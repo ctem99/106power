@@ -1,0 +1,104 @@
+From f9c087b6d45b57fcdc4c7dfa3a0211fd4de5b8d0 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 24 Oct 2026 20:55:56 +0200
+Subject: [PATCH] hw/ppc/mac_newworld: decr-cap-ms machine property for the
+ decrementer cap
+
+Replaces the QEMU_PPC_DECR_CAP_MS environment variable; applies to every
+CPU of the machine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu f9c087b6d45b57fcdc4c7dfa3a0211fd4de5b8d0
+---
+ hw/ppc/mac_newworld.c |  9 +++++++++
+ hw/ppc/ppc.c          | 21 ++++++---------------
+ include/hw/ppc/ppc.h  |  1 +
+ 3 files changed, 16 insertions(+), 15 deletions(-)
+
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index fff15d4052..3c58285c7c 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -117,6 +117,7 @@ struct Core99MachineState {
+     MachineState parent;
+ 
+     Core99ViaConfig via_config;
++    uint32_t decr_cap_ms;
+ };
+ 
+ static void fw_cfg_boot_set(void *opaque, const char *boot_device,
+@@ -220,6 +221,8 @@ static void ppc_core99_init(MachineState *machine)
+ 
+         /* Set time-base frequency to 100 Mhz */
+         cpu_ppc_tb_init(&cpus[i]->env, TBFREQ);
++        cpus[i]->env.tb_env->decr_cap_ns =
++            (int64_t)core99_machine->decr_cap_ms * SCALE_MS;
+ 
+         qemu_register_reset(ppc_core99_reset, cpus[i]);
+ 
+@@ -929,6 +932,12 @@ static void core99_instance_init(Object *obj)
+     object_property_set_description(obj, "via",
+                                     "Set VIA configuration. "
+                                     "Valid values are cuda, pmu and pmu-adb");
++
++    object_property_add_uint32_ptr(obj, "decr-cap-ms", &cms->decr_cap_ms,
++                                   OBJ_PROP_FLAG_READWRITE);
++    object_property_set_description(obj, "decr-cap-ms",
++                                    "Fire each CPU's decrementer timer at "
++                                    "least every N ms (0 = off)");
+ }
+ 
+ static const TypeInfo core99_machine_info = {
+diff --git a/hw/ppc/ppc.c b/hw/ppc/ppc.c
+index 2b62e79263..b905668f3f 100644
+--- a/hw/ppc/ppc.c
++++ b/hw/ppc/ppc.c
+@@ -844,27 +844,18 @@ static inline void cpu_ppc_hdecr_lower(PowerPCCPU *cpu)
+ }
+ 
+ /*
+- * QEMU_PPC_DECR_CAP_MS=<ms>: on 970 CPUs, fire the decrementer timer no
+- * later than that, raising an early decrementer interrupt. Mac OS X's
+- * pmap_unnest() signals a CPU and panics unless that CPU takes some
+- * interrupt within LockTimeOut (250 ms); when the signal merges into a wake
+- * IPI the CPU is already taking, none follows on an idle CPU whose
+- * decrementer is set far out. Under emulation that race is frequent with
+- * many CPUs. Mac OS X handles an early decrementer by re-arming it. The DEC
+- * value the guest reads is unchanged.
++ * Fire the decrementer timer no later than decr_cap_ns (0 = off). An idle
++ * Mac OS X CPU must take some interrupt within 250 ms of a pmap_unnest()
++ * signal, and Tiger leaves timers on secondaries unarmed until all CPUs are
++ * up. Mac OS X re-arms on an early decrementer; the DEC value is unchanged.
+  */
+ static int64_t ppc_decr_cap(PowerPCCPU *cpu, QEMUTimer *timer, int64_t now,
+                             int64_t expire)
+ {
+-    static int64_t cap_ns = -1;
++    int64_t cap_ns = cpu->env.tb_env->decr_cap_ns;
+ 
+-    if (cap_ns < 0) {
+-        const char *e = getenv("QEMU_PPC_DECR_CAP_MS");
+-
+-        cap_ns = e ? atoll(e) * SCALE_MS : 0;
+-    }
+     if (cap_ns > 0 && timer == cpu->env.tb_env->decr_timer &&
+-        cpu->env.excp_model == POWERPC_EXCP_970 && expire - now > cap_ns) {
++        expire - now > cap_ns) {
+         return now + cap_ns;
+     }
+     return expire;
+diff --git a/include/hw/ppc/ppc.h b/include/hw/ppc/ppc.h
+index 558f613a5f..56e1db88c1 100644
+--- a/include/hw/ppc/ppc.h
++++ b/include/hw/ppc/ppc.h
+@@ -31,6 +31,7 @@ struct ppc_tb_t {
+     uint64_t decr_next;    /* Tick for next decr interrupt    */
+     uint32_t decr_freq;    /* decrementer frequency           */
+     QEMUTimer *decr_timer;
++    int64_t decr_cap_ns;   /* fire decr timer no later than this, 0 = off */
+     /* Hypervisor decrementer management */
+     uint64_t hdecr_next;    /* Tick for next hdecr interrupt  */
+     QEMUTimer *hdecr_timer;
+-- 
+2.54.0 (Apple Git-157)
+

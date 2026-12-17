@@ -1,0 +1,135 @@
+From a5b4cd5f0d3550df42dad201803c54f4284f9ba7 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 27 Sep 2026 19:22:03 +0200
+Subject: [PATCH] hw/display/ati_r350: 3D_CLEAR_ZMASK clears the depth buffer
+
+The driver clears depth by zeroing Z-mask entries, which marks their
+tiles as ZB_DEPTHCLEARVALUE; the packet was accepted and ignored, so
+the depth buffer kept the previous frame. The depth buffer is kept
+uncompressed, so the clear writes the clear value into the tiles. One
+entry covers 32x16 pixels, row-major over ZB_ZMASK_PITCH.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu a5b4cd5f0d3550df42dad201803c54f4284f9ba7
+---
+ hw/display/ati_r350.c      | 11 ++++++++
+ hw/display/ati_r350_3d.c   | 53 ++++++++++++++++++++++++++++++++++++++
+ hw/display/ati_r350_int.h  |  2 ++
+ hw/display/ati_r350_regs.h |  2 ++
+ 4 files changed, 68 insertions(+)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 6f6d1369aa..83080067b8 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -3271,6 +3271,17 @@ static void ati_r350_pm4_parse(ATIR350State *s,
+             }
+             p->p3_param_idx++;
+             break;
++        case R300_PM4_OPCODE_CLEAR_ZMASK:
++            /* first dword, dword count, value */
++            if (p->p3_param_idx < 3) {
++                p->p3_params[p->p3_param_idx] = val;
++                if (p->p3_param_idx == 2) {
++                    ati_r350_r300_clear_zmask(s, p->p3_params[0],
++                                              p->p3_params[1], val);
++                }
++            }
++            p->p3_param_idx++;
++            break;
+         case R300_PM4_OPCODE_DRAW_VBUF_2:
+             /* single payload dword: VAP_VF_CNTL for an AOS-array draw */
+             if (p->p3_param_idx++ == 0) {
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 199b7cfba7..1393331b5c 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -674,6 +674,59 @@ static bool r300_zb_pixel(ATIR350State *s, const R300DrawState *d,
+     return pass;
+ }
+ 
++/*
++ * 3D_CLEAR_ZMASK. A zero entry marks its tiles cleared, which reads as
++ * ZB_DEPTHCLEARVALUE; the depth buffer here is kept uncompressed, so
++ * the clear writes that value into the tiles. One dword covers 32x16
++ * pixels (8x4 tiles of 4x4 on two pipes), row-major over
++ * ZB_ZMASK_PITCH pixels: a 640x480 clear is 600 dwords.
++ */
++void ati_r350_r300_clear_zmask(ATIR350State *s, uint32_t first, uint32_t n,
++                               uint32_t val)
++{
++    uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
++    uint32_t zp = s->regs[R300_ZB_DEPTHPITCH >> 2];
++    uint32_t clr = s->regs[R300_ZB_DEPTHCLEARVALUE >> 2];
++    unsigned bw = (s->regs[R300_ZB_ZMASK_PITCH >> 2] & 0x3fff) / 32;
++    unsigned smp = (s->regs[R300_GB_AA_CONFIG >> 2] & R300_AA_ENABLE) ? 2 : 1;
++    uint32_t i, off;
++    unsigned x, y, k;
++
++    if (val || !bw || !((zp >> 2) & 0xfff) ||
++        (s->regs[R300_ZB_FORMAT >> 2] & 0xf) != R300_ZB_FORMAT_24_8 ||
++        !ati_r350_mc_to_vram(s, s->regs[R300_ZB_DEPTHOFFSET >> 2] & ~0x1fu,
++                             &off)) {
++        return;
++    }
++    s->zb.off = off;
++    s->zb.pitch = ((zp >> 2) & 0xfff) * 4;
++    s->zb.macro = zp & R300_ZB_MACROTILE;
++    s->zb.micro = (zp >> R300_ZB_MICROTILE_SHIFT) & 3;
++    s->zb.aa = smp == 2;
++    n = MIN(n, 0x100000);
++    for (i = first; i < first + n; i++) {
++        unsigned bx = (i % bw) * 32, by = (i / bw) * 16;
++
++        for (y = by; y < by + 16; y++) {
++            for (x = bx; x < bx + 32; x++) {
++                for (k = 0; k < smp; k++) {
++                    uint32_t a = r300_zb_addr(s, x, y, k);
++                    unsigned xr;
++
++                    if (a + 4 > ATI_R350_VRAM_SIZE) {
++                        continue;
++                    }
++                    xr = ati_r350_vram_xor(s, a);
++                    vram[(a + 0) ^ xr] = clr & 0xff;
++                    vram[(a + 1) ^ xr] = (clr >> 8) & 0xff;
++                    vram[(a + 2) ^ xr] = (clr >> 16) & 0xff;
++                    vram[(a + 3) ^ xr] = (clr >> 24) & 0xff;
++                }
++            }
++        }
++    }
++}
++
+ /* the factor codes r300_blend_f() below actually implements */
+ static bool r300_blend_known(unsigned code)
+ {
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 05ea8ce922..fe98561a1d 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -1001,6 +1001,8 @@ static inline void ati_r350_gl_dirty(ATIR350State *s, uint32_t off,
+ /* ati_r350_3d.c */
+ void ati_r350_r300_draw_immd(ATIR350State *s, const uint32_t *dw, unsigned n);
+ void ati_r350_r300_draw_vbuf(ATIR350State *s, uint32_t vf);
++void ati_r350_r300_clear_zmask(ATIR350State *s, uint32_t first, uint32_t n,
++                               uint32_t val);
+ 
+ /* ati_r350.c MC-window translation, shared with the engines */
+ bool ati_r350_mc_to_vram(ATIR350State *s, uint32_t addr, uint32_t *off);
+diff --git a/hw/display/ati_r350_regs.h b/hw/display/ati_r350_regs.h
+index ad40d6d99c..ac7ee59980 100644
+--- a/hw/display/ati_r350_regs.h
++++ b/hw/display/ati_r350_regs.h
+@@ -1081,6 +1081,8 @@
+ #define R300_ZB_DEPTHPITCH            0x4f24
+ #define R300_ZB_MACROTILE             (1u << 16)
+ #define R300_ZB_MICROTILE_SHIFT       17
++#define R300_ZB_DEPTHCLEARVALUE       0x4f28
++#define R300_ZB_ZMASK_PITCH           0x4f34
+ /*
+  * The universal shader's control words and its six instruction banks.
+  * The banks are RAM holding many programs at once; US_CONFIG says how
+-- 
+2.54.0 (Apple Git-157)
+

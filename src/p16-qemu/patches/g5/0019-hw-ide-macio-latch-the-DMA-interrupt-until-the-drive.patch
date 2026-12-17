@@ -1,0 +1,62 @@
+From 54d5f5f5355ff30e129461c4f79c407854e67018 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 16:54:24 +0200
+Subject: [PATCH] hw/ide/macio: latch the DMA interrupt until the driver clears
+ it
+
+The DMA interrupt latches in bit 31 of the interrupt state register and
+its line stays up until the driver writes that bit to clear it, rather
+than following a DBDMA line that is never lowered.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 54d5f5f5355ff30e129461c4f79c407854e67018
+---
+ hw/ide/macio.c | 23 ++++++++++++++---------
+ 1 file changed, 14 insertions(+), 9 deletions(-)
+
+diff --git a/hw/ide/macio.c b/hw/ide/macio.c
+index bd2c81cf23..f320fe588d 100644
+--- a/hw/ide/macio.c
++++ b/hw/ide/macio.c
+@@ -338,6 +338,7 @@ static void pmac_ide_write(void *opaque, hwaddr addr, uint64_t val,
+         if (size == 4) {
+             if (val & 0x80000000u) {
+                 d->irq_reg &= 0x7fffffff;
++                qemu_set_irq(d->real_dma_irq, 0);
+             }
+         }
+         break;
+@@ -428,17 +429,21 @@ static void pmac_ide_irq(void *opaque, int n, int level)
+     MACIOIDEState *s = opaque;
+     uint32_t mask = 0x80000000u >> n;
+ 
+-    /* We need to reflect the IRQ state in the irq register */
+-    if (level) {
+-        s->irq_reg |= mask;
+-    } else {
+-        s->irq_reg &= ~mask;
+-    }
+-
++    /*
++     * The disk interrupt is an image of the drive's line. The DMA
++     * interrupt latches, and its line stays up until the driver clears
++     * the latch through the interrupt state register.
++     */
+     if (n) {
++        if (level) {
++            s->irq_reg |= mask;
++        } else {
++            s->irq_reg &= ~mask;
++        }
+         qemu_set_irq(s->real_ide_irq, level);
+-    } else {
+-        qemu_set_irq(s->real_dma_irq, level);
++    } else if (level) {
++        s->irq_reg |= mask;
++        qemu_set_irq(s->real_dma_irq, 1);
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

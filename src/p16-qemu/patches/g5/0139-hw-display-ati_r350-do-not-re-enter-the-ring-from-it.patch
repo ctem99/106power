@@ -1,0 +1,60 @@
+From 3615661932f50a8154f55f63fa45829c03695f8a Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 3 Oct 2026 06:54:36 +0200
+Subject: [PATCH] hw/display/ati_r350: do not re-enter the ring from its own
+ command stream
+
+A CP_RB_WPTR write fetched from the ring or an indirect buffer started
+a nested ring run that shared the outer run's packet state, so the
+outer packet's remaining payload was parsed as headers. The write now
+only moves the write pointer; the running loop picks it up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 3615661932f50a8154f55f63fa45829c03695f8a
+---
+ hw/display/ati_r350.c     | 6 +++++-
+ hw/display/ati_r350_int.h | 1 +
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index ad7633ed56..7a67c26643 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -2899,10 +2899,13 @@ static uint32_t ati_r350_pm4_read_ring(ATIR350State *s)
+  */
+ static void ati_r350_pm4_run(ATIR350State *s)
+ {
+-    if (!s->pm4_ring_dwords) {
++    /* a CP_RB_WPTR write from the command stream extends the running loop */
++    if (!s->pm4_ring_dwords || s->pm4_in_ring) {
+         return;
+     }
++    s->pm4_in_ring = true;
+     ati_r350_pm4_run_ring(s);
++    s->pm4_in_ring = false;
+     /*
+      * A whole ring is drained inside the guest store that kicked it, so
+      * this is the first moment the guest CPU could look at VRAM again --
+@@ -3957,6 +3960,7 @@ static void ati_r350_reset_hold(Object *obj, ResetType type)
+     s->pm4_wptr = 0;
+     s->pm4_buffer_addr = 0;
+     s->pm4_in_ib = false;
++    s->pm4_in_ring = false;
+     s->vga_ddc_sda = 1;
+     s->dvi_ddc_sda = 1;
+ }
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 4f4629b12b..e3ac93e4d2 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -484,6 +484,7 @@ struct ATIR350State {
+     uint32_t pm4_buffer_cntl;
+     uint32_t pm4_ring_dwords;  /* ring size decoded from CNTL, 0 = no ring */
+     bool pm4_in_ib;            /* fetching from the indirect buffer */
++    bool pm4_in_ring;          /* fetching from the ring */
+ 
+     /*
+      * CCE microcode store (PM4_MICROCODE_ADDR/RADDR/DATAH/DATAL):
+-- 
+2.54.0 (Apple Git-157)
+

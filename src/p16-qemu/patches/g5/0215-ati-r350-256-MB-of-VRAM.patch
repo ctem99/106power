@@ -1,0 +1,65 @@
+From 6c371422e49e585e1285640330d5687b749e661b Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 23 Oct 2026 07:40:43 +0200
+Subject: [PATCH] ati-r350: 256 MB of VRAM
+
+The 9800 XT and SE ROMs hard-code 256 MB and place the second head's
+frame buffer at 128 MB; with 128 MB its erase ran into the register BAR.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 6c371422e49e585e1285640330d5687b749e661b
+---
+ hw/display/ati_r350.c     |  2 +-
+ hw/display/ati_r350_int.h | 11 ++++++-----
+ 2 files changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 33e8e9557c..05d39eb48e 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -5107,7 +5107,7 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
+                                          &ati_r350_gfx_ops, s);
+ 
+     /*
+-     * BAR0: the 128MB linear frame-buffer aperture, all of it VRAM. The
++     * BAR0: the 256MB linear frame-buffer aperture, all of it VRAM. The
+      * ranges a SURFACE_CNTL byte swapper covers are overlaid with a
+      * swapping window (ati_r350_aper_remap()); the rest maps the RAM.
+      */
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index e4036f7237..77f50d05ac 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -7,7 +7,7 @@
+  * 128 register lineage for the display controller (CRTC/DAC/palette/
+  * cursor/I2C/GPIO), the 2D GUI engine (0x14xx), the scratch registers
+  * and the PM4 command-stream format, so all of that is inherited; what
+- * changes is the identity, the aperture layout (128MB frame buffer
++ * changes is the identity, the aperture layout (256MB frame buffer
+  * BAR, 64KB register BAR), the memory-controller address windows
+  * (MC_FB_LOCATION / MC_AGP_LOCATION -- engine and CP addresses are
+  * card addresses, not frame-buffer offsets), the CP ring (CP_RB_*,
+@@ -61,15 +61,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(ATIR350State, ATI_R350)
+  *   BAR2: 16KB memory, register aperture
+  *   Expansion ROM: 128KB
+  */
+-#define ATI_R350_APER_SIZE   (128 * 1024 * 1024)
++#define ATI_R350_APER_SIZE   (256 * 1024 * 1024)
+ /*
+- * 128MB: the retail 9800 Pro Mac Edition's memory (the "SE" and the
+- * OEM XT carry 256MB). The whole BAR0 aperture is the frame buffer --
++ * 256MB, as on the OEM 9800 XT and the retail "SE": their ROMs hard-code
++ * it and put the second head's frame buffer at half of it. The whole
++ * BAR0 aperture is the frame buffer --
+  * unlike the Rage 128 there is no second aperture image; the Radeon's
+  * byte swappers are SURFACE_CNTL's non-surface/surface swap bits.
+  * Quartz Extreme needs >= 16MB, Quartz 2D Extreme >= 64MB.
+  */
+-#define ATI_R350_VRAM_SIZE   (128 * 1024 * 1024)
++#define ATI_R350_VRAM_SIZE   (256 * 1024 * 1024)
+ /* live swapped ranges: eight surfaces and the gaps around them */
+ #define ATI_R350_SWAP_WINS   17
+ #define ATI_R350_MMIO_SIZE   (64 * 1024)
+-- 
+2.54.0 (Apple Git-157)
+

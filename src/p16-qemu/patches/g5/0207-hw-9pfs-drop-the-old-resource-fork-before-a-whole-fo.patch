@@ -1,0 +1,30 @@
+From 4b0a9f4c7d9749144e786f976065b07d1ba9a700 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 18 Oct 2026 01:27:26 +0200
+Subject: [PATCH] hw/9pfs: drop the old resource fork before a whole-fork write
+ on macOS hosts
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 4b0a9f4c7d9749144e786f976065b07d1ba9a700
+---
+ hw/9pfs/9p-macos-compat.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/hw/9pfs/9p-macos-compat.c b/hw/9pfs/9p-macos-compat.c
+index 32b6284d7d..b843d19849 100644
+--- a/hw/9pfs/9p-macos-compat.c
++++ b/hw/9pfs/9p-macos-compat.c
+@@ -1147,6 +1147,10 @@ ssize_t macos_set_resourcefork(int dirfd, const char *name,
+         if (buflen <= RSRC_XATTR_MAX_SIZE)
+ #endif
+         {
++#ifdef __APPLE__
++            /* macOS writes a fork in place: a longer old one keeps its tail */
++            removexattr_at(dirfd, name, XATTR_RESOURCEFORK_NAME);
++#endif
+             if (setxattr_at(dirfd, name, XATTR_RESOURCEFORK_NAME,
+                             buf, buflen, 0) == 0) {
+                 unlink_sidecar(dirfd, SIDECAR_RSRC_DIR, name);
+-- 
+2.54.0 (Apple Git-157)
+

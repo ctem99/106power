@@ -1,0 +1,64 @@
+From cd90a8847833b9fb69d8308a415f6d82343bd302 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 23 Oct 2026 07:40:43 +0200
+Subject: [PATCH] uninorth: second U3 AGP memory window at 0xf1000000
+
+A real U3H also decodes 0xf1000000-0xf1ffffff on the AGP bus.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu cd90a8847833b9fb69d8308a415f6d82343bd302
+---
+ hw/pci-host/uninorth.c         | 4 ++++
+ hw/ppc/mac_newworld.c          | 3 +++
+ include/hw/pci-host/uninorth.h | 1 +
+ 3 files changed, 8 insertions(+)
+
+diff --git a/hw/pci-host/uninorth.c b/hw/pci-host/uninorth.c
+index 82d147c7ac..6c273fe0b5 100644
+--- a/hw/pci-host/uninorth.c
++++ b/hw/pci-host/uninorth.c
+@@ -292,11 +292,15 @@ static void pci_u3_agp_init(Object *obj)
+     memory_region_init_alias(&s->pci_hole, OBJECT(s),
+                              "unin-pci-hole", &s->pci_mmio,
+                              0x90000000ULL, 0x10000000ULL);
++    memory_region_init_alias(&s->pci_hole2, OBJECT(s),
++                             "unin-pci-hole2", &s->pci_mmio,
++                             0xf1000000ULL, 0x01000000ULL);
+ 
+     sysbus_init_mmio(sbd, &h->conf_mem);
+     sysbus_init_mmio(sbd, &h->data_mem);
+     sysbus_init_mmio(sbd, &s->pci_hole);
+     sysbus_init_mmio(sbd, &s->pci_io);
++    sysbus_init_mmio(sbd, &s->pci_hole2);
+ 
+     qdev_init_gpio_out(DEVICE(obj), s->irqs, ARRAY_SIZE(s->irqs));
+ }
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index ae7eb74a3f..fff15d4052 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -387,6 +387,9 @@ static void ppc_core99_init(MachineState *machine)
+         /* PCI hole */
+         memory_region_add_subregion(get_system_memory(), 0x90000000,
+                                     sysbus_mmio_get_region(s, 2));
++        /* second AGP window: register and ROM BARs of a 256 MB card */
++        memory_region_add_subregion(get_system_memory(), 0xf1000000,
++                                    sysbus_mmio_get_region(s, 4));
+         /* Register 8 MB of ISA IO space */
+         memory_region_add_subregion(get_system_memory(), 0xf0000000,
+                                     sysbus_mmio_get_region(s, 3));
+diff --git a/include/hw/pci-host/uninorth.h b/include/hw/pci-host/uninorth.h
+index d84fdda8c3..8cf25b95cc 100644
+--- a/include/hw/pci-host/uninorth.h
++++ b/include/hw/pci-host/uninorth.h
+@@ -58,6 +58,7 @@ struct UNINHostState {
+     MemoryRegion pci_mmio;
+     MemoryRegion pci_hole;
+     MemoryRegion pci_io;
++    MemoryRegion pci_hole2;     /* U3 AGP: 0xf1000000, 16 MB */
+ 
+     /* U3 AGP GART */
+     uint32_t gart_base;
+-- 
+2.54.0 (Apple Git-157)
+

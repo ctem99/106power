@@ -1,0 +1,137 @@
+From 46c8e749604aba5b65964ff6cc2b1b4eca07f4d7 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 27 Sep 2026 09:16:29 +0200
+Subject: [PATCH] hw/display/ati_r350: look register names up only for enabled
+ traces
+
+Every PM4 register write and every MMIO access resolved the register's
+name by binary search whether or not a trace wanted it: 1.8% of the vCPU
+during an OpenGL benchmark. The AOS source trace also translated the
+array address on every draw.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 46c8e749604aba5b65964ff6cc2b1b4eca07f4d7
+---
+ hw/display/ati_r350.c    | 56 ++++++++++++++++++++++++++++------------
+ hw/display/ati_r350_3d.c | 15 ++++++-----
+ 2 files changed, 49 insertions(+), 22 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 3378f2815f..389a7d4329 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -2778,8 +2778,10 @@ static void ati_r350_pm4_parse(ATIR350State *s,
+     /* val is a data dword for the packet currently in flight */
+     switch (p->type) {
+     case 0:
+-        trace_ati_r350_pm4_reg(p->reg & 0xfffc,
+-                                  ati_r350_reg_name(p->reg & 0xfffc), val);
++        if (trace_event_get_state_backends(TRACE_ATI_R350_PM4_REG)) {
++            trace_ati_r350_pm4_reg(p->reg & 0xfffc,
++                                   ati_r350_reg_name(p->reg & 0xfffc), val);
++        }
+         ati_r350_reg_write32(s, p->reg & 0xfffc, val);
+         if (!p->one_reg) {
+             p->reg += 4;
+@@ -2787,12 +2789,16 @@ static void ati_r350_pm4_parse(ATIR350State *s,
+         break;
+     case 1:
+         if (p->remaining == 2) {
+-            trace_ati_r350_pm4_reg(p->p1_reg1 & 0xfffc,
+-                ati_r350_reg_name(p->p1_reg1 & 0xfffc), val);
++            if (trace_event_get_state_backends(TRACE_ATI_R350_PM4_REG)) {
++                trace_ati_r350_pm4_reg(p->p1_reg1 & 0xfffc,
++                    ati_r350_reg_name(p->p1_reg1 & 0xfffc), val);
++            }
+             ati_r350_reg_write32(s, p->p1_reg1 & 0xfffc, val);
+         } else {
+-            trace_ati_r350_pm4_reg(p->p1_reg2 & 0xfffc,
+-                ati_r350_reg_name(p->p1_reg2 & 0xfffc), val);
++            if (trace_event_get_state_backends(TRACE_ATI_R350_PM4_REG)) {
++                trace_ati_r350_pm4_reg(p->p1_reg2 & 0xfffc,
++                    ati_r350_reg_name(p->p1_reg2 & 0xfffc), val);
++            }
+             ati_r350_reg_write32(s, p->p1_reg2 & 0xfffc, val);
+         }
+         break;
+@@ -3240,11 +3246,14 @@ static uint64_t ati_r350_mmio_read(void *opaque, hwaddr addr,
+     uint32_t val = ati_r350_reg_read32(s, base);
+ 
+     val = extract32(val, (addr & 3) * 8, size * 8);
+-    if (ati_r350_reg_name(base)[0] == '?') {
+-        trace_ati_r350_unk_read(size, addr, val);
+-    } else {
+-        trace_ati_r350_reg_read(size, addr, ati_r350_reg_name(base),
+-                                   val);
++    if (trace_event_get_state_backends(TRACE_ATI_R350_UNK_READ) ||
++        trace_event_get_state_backends(TRACE_ATI_R350_REG_READ)) {
++        if (ati_r350_reg_name(base)[0] == '?') {
++            trace_ati_r350_unk_read(size, addr, val);
++        } else {
++            trace_ati_r350_reg_read(size, addr, ati_r350_reg_name(base),
++                                    val);
++        }
+     }
+     return val;
+ }
+@@ -3256,11 +3265,26 @@ static void ati_r350_mmio_write(void *opaque, hwaddr addr, uint64_t data,
+     uint32_t base = addr & 0xfffc;
+     uint32_t val = data;
+ 
+-    if (ati_r350_reg_name(base)[0] == '?') {
+-        trace_ati_r350_unk_write(size, addr, data);
+-    } else {
+-        trace_ati_r350_reg_write(size, addr, ati_r350_reg_name(base),
+-                                    data);
++    if (trace_event_get_state_backends(TRACE_ATI_R350_UNK_WRITE) ||
++        trace_event_get_state_backends(TRACE_ATI_R350_REG_WRITE)) {
++        if (ati_r350_reg_name(base)[0] == '?') {
++            trace_ati_r350_unk_write(size, addr, data);
++        } else {
++            trace_ati_r350_reg_write(size, addr, ati_r350_reg_name(base),
++                                     data);
++        }
++    }
++    if (s->engine_on) {
++        if (base == R350_CP_RB_WPTR && size == 4 && !(addr & 3)) {
++            s->regs[base >> 2] = val;
++            qatomic_store_release(&s->pm4_wptr, s->pm4_ring_dwords ?
++                                  val & (s->pm4_ring_dwords - 1) : val);
++            ati_r350_engine_kick(s);
++            return;
++        }
++        if (qatomic_read(&s->engine_busy) && ati_r350_engine_reg(base)) {
++            ati_r350_engine_wait(s);
++        }
+     }
+     if (size != 4 || (addr & 3)) {
+         /*
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 1cacdee79a..d281a49028 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -5552,12 +5552,15 @@ void ati_r350_r300_draw_vbuf(ATIR350State *s, uint32_t vf)
+                      * re-reading memory (which would change what the
+                      * trace observes).
+                      */
+-                    uint64_t target;
+-                    const char *win = ati_r350_mc_describe(s, addr[a],
+-                                                           &target);
+-
+-                    trace_ati_r350_3d_vbuf_aos_src(a, size[a], stride[a],
+-                                                   addr[a], win, target);
++                    if (trace_event_get_state_backends(
++                            TRACE_ATI_R350_3D_VBUF_AOS_SRC)) {
++                        uint64_t target;
++                        const char *win = ati_r350_mc_describe(s, addr[a],
++                                                               &target);
++
++                        trace_ati_r350_3d_vbuf_aos_src(a, size[a], stride[a],
++                                                       addr[a], win, target);
++                    }
+                     trace_ati_r350_3d_vbuf_aos_dw(a,
+                         n > base ? dw[base] : 0,
+                         n > base + 1 ? dw[base + 1] : 0,
+-- 
+2.54.0 (Apple Git-157)
+

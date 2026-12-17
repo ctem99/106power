@@ -1,0 +1,60 @@
+From a20cbc606e96e090815f4c6767c727bf9dccc44a Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 26 Sep 2026 19:49:33 +0200
+Subject: [PATCH] hw/display/ati_r350: vertex math op POWER_FUNC_FF
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu a20cbc606e96e090815f4c6767c727bf9dccc44a
+---
+ hw/display/ati_r350_pvs.c      | 7 +++++++
+ hw/display/ati_r350_pvs.h      | 1 +
+ hw/display/ati_r350_pvs_glsl.c | 3 +++
+ 3 files changed, 11 insertions(+)
+
+diff --git a/hw/display/ati_r350_pvs.c b/hw/display/ati_r350_pvs.c
+index 761b9f42cb..44f25a9dd5 100644
+--- a/hw/display/ati_r350_pvs.c
++++ b/hw/display/ati_r350_pvs.c
+@@ -175,6 +175,13 @@ static bool r300_pvs_math(unsigned opcode, const float a[4], const float b[4],
+     case R300_ME_MULTIPLY:
+         y = x * b[3];
+         break;
++    case R300_ME_POWER_FUNC_FF:
++        /* base in a.w, exponent in b.w; a negative base keeps its sign */
++        y = powf(fabsf(x), b[3]);
++        if (x < 0.0f) {
++            y = -y;
++        }
++        break;
+     case R300_ME_EXP_BASE2_FULL_DX:
+         y = exp2f(x);
+         break;
+diff --git a/hw/display/ati_r350_pvs.h b/hw/display/ati_r350_pvs.h
+index d46b7ced8f..ee7c9866b8 100644
+--- a/hw/display/ati_r350_pvs.h
++++ b/hw/display/ati_r350_pvs.h
+@@ -105,6 +105,7 @@
+ #define R300_ME_EXP_BASE2_DX          1
+ #define R300_ME_LOG_BASE2_DX          2
+ #define R300_ME_LIGHT_COEFF_DX        4
++#define R300_ME_POWER_FUNC_FF         5
+ #define R300_ME_RECIP_DX              6
+ #define R300_ME_RECIP_FF              7
+ #define R300_ME_RECIP_SQRT_DX         8
+diff --git a/hw/display/ati_r350_pvs_glsl.c b/hw/display/ati_r350_pvs_glsl.c
+index f5932f50f8..d79b1e0ce0 100644
+--- a/hw/display/ati_r350_pvs_glsl.c
++++ b/hw/display/ati_r350_pvs_glsl.c
+@@ -278,6 +278,9 @@ static bool pvs_math(PvsBuf *b, unsigned opcode)
+     case R300_ME_MULTIPLY:
+         y = "a.w * bb.w";
+         break;
++    case R300_ME_POWER_FUNC_FF:
++        y = "a.w < 0.0 ? -pvs_powf(-a.w, bb.w) : pvs_powf(a.w, bb.w)";
++        break;
+     case R300_ME_EXP_BASE2_FULL_DX:
+         y = "exp2(a.w)";
+         break;
+-- 
+2.54.0 (Apple Git-157)
+

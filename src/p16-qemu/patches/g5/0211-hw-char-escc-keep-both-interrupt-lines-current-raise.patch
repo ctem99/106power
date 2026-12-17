@@ -1,0 +1,54 @@
+From afdfd061b8688e67db62031ccb76b5d859837d32 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 22 Oct 2026 23:02:47 +0200
+Subject: [PATCH] hw/char/escc: keep both interrupt lines current, raise TX
+ only with TxIP
+
+Each line carries the state of both channels but only the caller's was
+updated, so the other could stay high. The TX interrupt was raised from
+txint even when RR3 had no TxIP, which happens when TxINT is enabled
+after polled output; the guest then finds nothing to service.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu afdfd061b8688e67db62031ccb76b5d859837d32
+---
+ hw/char/escc.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/hw/char/escc.c b/hw/char/escc.c
+index 7aae627fb4..bb66d9d348 100644
+--- a/hw/char/escc.c
++++ b/hw/char/escc.c
+@@ -254,9 +254,18 @@ static uint32_t get_queue(void *opaque)
+     return val;
+ }
+ 
++/* The channel's transmit interrupt pending bit; RR3 lives in channel A */
++static bool escc_txip(ESCCChannelState *s)
++{
++    if (s->chn == escc_chn_a) {
++        return s->rregs[R_INTR] & INTR_TXINTA;
++    }
++    return s->otherchn->rregs[R_INTR] & INTR_TXINTB;
++}
++
+ static int escc_update_irq_chn(ESCCChannelState *s)
+ {
+-    if ((((s->wregs[W_INTR] & INTR_TXINT) && (s->txint == 1)) ||
++    if ((((s->wregs[W_INTR] & INTR_TXINT) && escc_txip(s)) ||
+         /* tx ints enabled, pending */
+         ((((s->wregs[W_INTR] & INTR_RXMODEMSK) == INTR_RXINT1ST) ||
+         ((s->wregs[W_INTR] & INTR_RXMODEMSK) == INTR_RXINTALL)) &&
+@@ -278,7 +287,9 @@ static void escc_update_irq(ESCCChannelState *s)
+     irq |= escc_update_irq_chn(s->otherchn);
+ 
+     trace_escc_update_irq(irq);
++    /* Both lines carry the state of both channels; update them together */
+     qemu_set_irq(s->irq, irq);
++    qemu_set_irq(s->otherchn->irq, irq);
+ }
+ 
+ static void escc_reset_chn(ESCCChannelState *s)
+-- 
+2.54.0 (Apple Git-157)
+

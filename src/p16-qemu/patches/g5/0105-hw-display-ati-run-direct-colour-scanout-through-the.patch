@@ -1,0 +1,148 @@
+From 05cc2789e48e3c30645c319cac922db2f17bef91 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Mon, 28 Sep 2026 07:39:56 +0200
+Subject: [PATCH] hw/display/ati: run direct-colour scanout through the palette
+
+The Radeon DAC looks each component up in the palette in the 15/16/24/32
+bpp depths too: an 8-bit component at its own entry, a 5-bit one at
+c << 3 and a 6-bit one at c << 2. The VGA core converted the raw pixels,
+so the guest's gamma ramp was ignored. A device can now ask the VGA
+core for that lookup; it draws to a shadow surface while the palette is
+not an identity ramp and keeps the shared surface otherwise. The RV100
+palette resets to the identity.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 05cc2789e48e3c30645c319cac922db2f17bef91
+---
+ hw/display/ati.c     |  8 ++++++
+ hw/display/vga.c     | 58 ++++++++++++++++++++++++++++++++++++++++++++
+ hw/display/vga_int.h |  4 +++
+ 3 files changed, 70 insertions(+)
+
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+index b336b93f13..d9c766e60b 100644
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -2957,6 +2957,8 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
+     }
+     vga->vbe_legacy_mode_switch = true;
+     vga->vbe_keep_legacy_regs = true;
++    /* the Radeon DAC looks direct-colour components up in the palette */
++    vga->direct_palette = ati_is_rv100_family(s);
+     vga_init(vga, OBJECT(s), pci_address_space(dev),
+              pci_address_space_io(dev), true);
+     vga->con = qemu_graphic_console_create(DEVICE(s), 0, &ati_graphic_ops, s);
+@@ -3078,6 +3080,12 @@ static void ati_vga_reset(DeviceState *dev)
+     s->mode = VGA_MODE;
+     s->vga.big_endian_fb = s->vga.default_endian_fb;
+     s->vga.force_shadow = false;
++    if (s->vga.direct_palette) {
++        /* the direct-colour gamma ramp starts as the identity */
++        for (unsigned int i = 0; i < sizeof(s->vga.palette); i++) {
++            s->vga.palette[i] = i / 3;
++        }
++    }
+     s->cursor_width = 0;
+     s->cursor_height = 0;
+     s->cursor_mode = 0;
+diff --git a/hw/display/vga.c b/hw/display/vga.c
+index 36718cd653..e2838f809f 100644
+--- a/hw/display/vga.c
++++ b/hw/display/vga.c
+@@ -1108,6 +1108,57 @@ static int update_palette256(VGACommonState *s)
+     return full_update;
+ }
+ 
++/*
++ * The per-component lookup of direct-colour scanout: an 8-bit component
++ * selects its own entry, a 5-bit one entry c << 3, a 6-bit one c << 2,
++ * which is where the stock line functions put them. An identity ramp,
++ * 8-bit or 6-bit, is left out.
++ */
++static int update_direct_lut(VGACommonState *s)
++{
++    uint8_t lut[3][256];
++    bool identity = true;
++    int i, c;
++
++    for (i = 0; i < 256; i++) {
++        for (c = 0; c < 3; c++) {
++            uint8_t v = s->palette[i * 3 + c];
++
++            if (v != i && v != i >> 2) {
++                identity = false;
++            }
++            lut[c][i] = s->dac_8bit ? v : c6_to_8(v);
++        }
++    }
++    if (identity) {
++        if (!s->direct_lut_on) {
++            return 0;
++        }
++        s->direct_lut_on = false;
++        return 1;
++    }
++    if (s->direct_lut_on && !memcmp(lut, s->direct_lut, sizeof(lut))) {
++        return 0;
++    }
++    memcpy(s->direct_lut, lut, sizeof(lut));
++    s->direct_lut_on = true;
++    return 1;
++}
++
++static void vga_direct_lut_line(VGACommonState *s, uint8_t *d, int width)
++{
++    uint32_t *p = (uint32_t *)d;
++    int x;
++
++    for (x = 0; x < width; x++) {
++        uint32_t v = p[x];
++
++        p[x] = rgb_to_pixel32(s->direct_lut[0][(v >> 16) & 0xff],
++                              s->direct_lut[1][(v >> 8) & 0xff],
++                              s->direct_lut[2][v & 0xff]);
++    }
++}
++
+ static void vga_get_params(VGACommonState *s,
+                            VGADisplayParams *params)
+ {
+@@ -1644,6 +1695,10 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
+             break;
+         }
+     }
++    if (s->direct_palette && bits >= 16) {
++        full_update |= update_direct_lut(s);
++        force_shadow |= s->direct_lut_on;
++    }
+ 
+     /* Horizontal pel panning bit 3 is only used in text mode.  */
+     hpel = bits <= 8 ? s->params.hpel & 7 : 0;
+@@ -1805,6 +1860,9 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
+                 if (p) {
+                     memcpy(d, p, disp_width * sizeof(uint32_t));
+                 }
++                if (s->direct_lut_on && bits >= 16) {
++                    vga_direct_lut_line(s, d, disp_width);
++                }
+                 if (s->cursor_draw_line)
+                     s->cursor_draw_line(s, d, y);
+             }
+diff --git a/hw/display/vga_int.h b/hw/display/vga_int.h
+index db93570dd8..031294d725 100644
+--- a/hw/display/vga_int.h
++++ b/hw/display/vga_int.h
+@@ -145,6 +145,10 @@ typedef struct VGACommonState {
+     uint32_t last_depth; /* in bits */
+     bool last_byteswap;
+     bool force_shadow;
++    /* direct-colour pixels go through the palette, one entry per component */
++    bool direct_palette;
++    bool direct_lut_on;
++    uint8_t direct_lut[3][256];
+     uint8_t cursor_start, cursor_end;
+     bool cursor_visible_phase;
+     int64_t cursor_blink_time;
+-- 
+2.54.0 (Apple Git-157)
+

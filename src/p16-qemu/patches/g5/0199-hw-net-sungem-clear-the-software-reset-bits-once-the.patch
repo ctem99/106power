@@ -1,0 +1,32 @@
+From bf86a2a5d9d6d2a451522f93635dd01eb61e0624 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 13 Oct 2026 18:19:02 +0200
+Subject: [PATCH] hw/net/sungem: clear the software reset bits once the reset
+ is done
+
+The TX and RX reset bits of GREG_SWRST clear themselves on the chip.
+Only a combined reset cleared them, so a driver resetting one half and
+polling for the bit to drop, as OpenBSD's gem(4) does, timed out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu bf86a2a5d9d6d2a451522f93635dd01eb61e0624
+---
+ hw/net/sungem.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/hw/net/sungem.c b/hw/net/sungem.c
+index 308c2d0dbd..e453b269fa 100644
+--- a/hw/net/sungem.c
++++ b/hw/net/sungem.c
+@@ -879,6 +879,8 @@ static void sungem_mmio_greg_write(void *opaque, hwaddr addr, uint64_t val,
+         case GREG_SWRST_RXRST | GREG_SWRST_TXRST:
+             sungem_reset_all(s, false);
+         }
++        /* The reset bits clear themselves when the reset is done */
++        s->gregs[GREG_SWRST >> 2] &= ~(GREG_SWRST_TXRST | GREG_SWRST_RXRST);
+         break;
+     }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

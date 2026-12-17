@@ -1,0 +1,36 @@
+From 1c93aca2c567ded55ced3da9d9a429d96a502063 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Mon, 28 Sep 2026 07:57:37 +0200
+Subject: [PATCH] hw/display/vga: apply the direct-colour palette at 15bpp too
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 1c93aca2c567ded55ced3da9d9a429d96a502063
+---
+ hw/display/vga.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/vga.c b/hw/display/vga.c
+index e2838f809f..9d2116126d 100644
+--- a/hw/display/vga.c
++++ b/hw/display/vga.c
+@@ -1695,7 +1695,7 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
+             break;
+         }
+     }
+-    if (s->direct_palette && bits >= 16) {
++    if (s->direct_palette && bits >= 15) {
+         full_update |= update_direct_lut(s);
+         force_shadow |= s->direct_lut_on;
+     }
+@@ -1860,7 +1860,7 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
+                 if (p) {
+                     memcpy(d, p, disp_width * sizeof(uint32_t));
+                 }
+-                if (s->direct_lut_on && bits >= 16) {
++                if (s->direct_lut_on && bits >= 15) {
+                     vga_direct_lut_line(s, d, disp_width);
+                 }
+                 if (s->cursor_draw_line)
+-- 
+2.54.0 (Apple Git-157)
+

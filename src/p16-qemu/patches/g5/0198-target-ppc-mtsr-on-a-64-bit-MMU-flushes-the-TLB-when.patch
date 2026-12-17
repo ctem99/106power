@@ -1,0 +1,36 @@
+From 9a498ec5f66fb0483f5739fd702e5a4a45526dc1 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 13 Oct 2026 15:17:34 +0200
+Subject: [PATCH] target/ppc: mtsr on a 64-bit MMU flushes the TLB when the
+ segment changes
+
+QEMU's TLB is indexed by effective address only, so a segment register
+written through the SLB on the 970 kept serving translations of the old
+VSID after the next context synchronisation. A 32-bit kernel that
+switches user address spaces with mtsr ran a process on the previous
+one's pages. Request a local flush as the 32-bit MMU path does.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 9a498ec5f66fb0483f5739fd702e5a4a45526dc1
+---
+ target/ppc/mmu_helper.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index 27fa6e02a3..1da4e27fc9 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -369,6 +369,10 @@ void helper_store_sr(CPUPPCState *env, target_ulong srnum, target_ulong value)
+         /* flags = flags */
+         vsid |= ((value >> 27) & 0xf) << 8;
+ 
++        /* The TLB is not tagged by VSID, drop translations of the old one */
++        if (env->slb[srnum].esid != esid || env->slb[srnum].vsid != vsid) {
++            env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
++        }
+         ppc_store_slb(cpu, srnum, esid, vsid);
+     } else
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

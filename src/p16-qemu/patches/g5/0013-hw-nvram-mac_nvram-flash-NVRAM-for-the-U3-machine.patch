@@ -1,0 +1,215 @@
+From 382e0cc89100b88342da289cb52fc98d75244a78 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 12:05:32 +0200
+Subject: [PATCH] hw/nvram/mac_nvram: flash NVRAM for the U3 machine
+
+A G5's NVRAM is flat, byte-addressed flash: two 8 KB banks answering
+the Intel command set (erase 20/d0, program 40, status bit 0x80) that
+Apple firmware and Linux's Sharp/Micron driver use. Add that command
+interface as an opt-in flash mode, accept 64-bit reads, and give the
+U3 machine a 16 KB flat flash NVRAM that starts erased, telling the
+firmware through FW_CFG_PPC_NVRAM_FLAT. Linux's shutdown sync used to
+time out on every erase.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 382e0cc89100b88342da289cb52fc98d75244a78
+---
+ hw/nvram/mac_nvram.c         | 87 +++++++++++++++++++++++++++++++++++-
+ hw/ppc/mac_newworld.c        | 21 +++++++--
+ include/hw/nvram/mac_nvram.h |  5 +++
+ 3 files changed, 109 insertions(+), 4 deletions(-)
+
+diff --git a/hw/nvram/mac_nvram.c b/hw/nvram/mac_nvram.c
+index efadb3c943..4bd4e0f7c2 100644
+--- a/hw/nvram/mac_nvram.c
++++ b/hw/nvram/mac_nvram.c
+@@ -39,6 +39,83 @@
+ 
+ #define DEF_SYSTEM_SIZE 0xc10
+ 
++/*
++ * Flash NVRAM, Intel command set as used by Apple firmware and by the
++ * Sharp/Micron parts Linux drives:
++ *   erase: 20, d0 to the block, poll status bit 0x80, ff
++ *   write: 40, data to the byte, poll status, ff
++ * Erase granularity is 8 KB.
++ */
++#define NVRAM_FLASH_SECTOR   0x2000
++#define NVRAM_FLASH_READY    0x80
++
++enum {
++    NVRAM_FLASH_CMD_NONE        = 0x00,
++    NVRAM_FLASH_CMD_ERASE_SETUP = 0x20,
++    NVRAM_FLASH_CMD_PROGRAM     = 0x40,
++    NVRAM_FLASH_CMD_ERASE_CONF  = 0xd0,
++    NVRAM_FLASH_CMD_READ_ARRAY  = 0xff,
++};
++
++static void macio_nvram_flush(MacIONVRAMState *s, hwaddr addr, int len)
++{
++    if (s->blk) {
++        if (blk_pwrite(s->blk, addr, len, &s->data[addr], 0) < 0) {
++            error_report("%s: write of NVRAM data to backing store failed",
++                         blk_name(s->blk));
++        }
++    }
++}
++
++/* Returns true if the write was a command rather than plain data */
++static bool macio_nvram_flash_write(MacIONVRAMState *s, hwaddr addr,
++                                    uint8_t value)
++{
++    if (!s->flash) {
++        return false;
++    }
++
++    switch (s->flash_cmd) {
++    case NVRAM_FLASH_CMD_ERASE_SETUP:
++        s->flash_cmd = NVRAM_FLASH_CMD_NONE;
++        if (value == NVRAM_FLASH_CMD_ERASE_CONF) {
++            hwaddr base = addr & ~(hwaddr)(NVRAM_FLASH_SECTOR - 1);
++
++            memset(&s->data[base], 0xff, NVRAM_FLASH_SECTOR);
++            macio_nvram_flush(s, base, NVRAM_FLASH_SECTOR);
++            s->flash_status = NVRAM_FLASH_READY;
++        }
++        return true;
++
++    case NVRAM_FLASH_CMD_PROGRAM:
++        /* programming can only clear bits */
++        s->flash_cmd = NVRAM_FLASH_CMD_NONE;
++        s->data[addr] &= value;
++        macio_nvram_flush(s, addr, 1);
++        s->flash_status = NVRAM_FLASH_READY;
++        return true;
++
++    default:
++        break;
++    }
++
++    switch (value) {
++    case NVRAM_FLASH_CMD_ERASE_SETUP:
++    case NVRAM_FLASH_CMD_PROGRAM:
++        s->flash_cmd = value;
++        s->flash_status = 0;
++        break;
++    case NVRAM_FLASH_CMD_READ_ARRAY:
++        s->flash_cmd = NVRAM_FLASH_CMD_NONE;
++        s->flash_status = 0;
++        break;
++    default:
++        /* status and other commands leave the array untouched */
++        break;
++    }
++    return true;
++}
++
+ /* macio style NVRAM device */
+ static void macio_nvram_writeb(void *opaque, hwaddr addr,
+                                uint64_t value, unsigned size)
+@@ -47,6 +124,9 @@ static void macio_nvram_writeb(void *opaque, hwaddr addr,
+ 
+     addr = (addr >> s->it_shift) & (s->size - 1);
+     trace_macio_nvram_write(addr, value);
++    if (macio_nvram_flash_write(s, addr, value)) {
++        return;
++    }
+     s->data[addr] = value;
+     if (s->blk) {
+         if (blk_pwrite(s->blk, addr, 1, &s->data[addr], 0) < 0) {
+@@ -64,6 +144,10 @@ static uint64_t macio_nvram_readb(void *opaque, hwaddr addr,
+ 
+     addr = (addr >> s->it_shift) & (s->size - 1);
+     value = s->data[addr];
++    /* while a command is in flight the part answers with its status */
++    if (s->flash && s->flash_status) {
++        value = s->flash_status;
++    }
+     trace_macio_nvram_read(addr, value);
+ 
+     return value;
+@@ -73,7 +157,7 @@ static const MemoryRegionOps macio_nvram_ops = {
+     .read = macio_nvram_readb,
+     .write = macio_nvram_writeb,
+     .valid.min_access_size = 1,
+-    .valid.max_access_size = 4,
++    .valid.max_access_size = 8,
+     .impl.min_access_size = 1,
+     .impl.max_access_size = 1,
+     .endianness = DEVICE_BIG_ENDIAN,
+@@ -137,6 +221,7 @@ static void macio_nvram_unrealizefn(DeviceState *dev)
+ static const Property macio_nvram_properties[] = {
+     DEFINE_PROP_UINT32("size", MacIONVRAMState, size, 0),
+     DEFINE_PROP_UINT32("it_shift", MacIONVRAMState, it_shift, 0),
++    DEFINE_PROP_BOOL("flash", MacIONVRAMState, flash, false),
+     DEFINE_PROP_DRIVE("drive", MacIONVRAMState, blk),
+ };
+ 
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index e492a256ae..e50f5401fb 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -607,12 +607,25 @@ static void ppc_core99_init(MachineState *machine)
+         nvram_addr = 0xFFE00000;
+     }
+     dev = qdev_new(TYPE_MACIO_NVRAM);
+-    qdev_prop_set_uint32(dev, "size", MACIO_NVRAM_SIZE);
+-    qdev_prop_set_uint32(dev, "it_shift", 1);
++    if (machine_arch == ARCH_MAC99_U3) {
++        /* The G5's NVRAM is flat, two 8 KB flash banks */
++        qdev_prop_set_uint32(dev, "size", MACIO_NVRAM_FLASH_SIZE);
++        qdev_prop_set_uint32(dev, "it_shift", 0);
++        qdev_prop_set_bit(dev, "flash", true);
++    } else {
++        qdev_prop_set_uint32(dev, "size", MACIO_NVRAM_SIZE);
++        qdev_prop_set_uint32(dev, "it_shift", 1);
++    }
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, nvram_addr);
+     nvr = MACIO_NVRAM(dev);
+-    pmac_format_nvram_partition(nvr, MACIO_NVRAM_SIZE);
++    if (machine_arch == ARCH_MAC99_U3) {
++        /* erased flash reads all ones */
++        memset(nvr->data, 0xff, MACIO_NVRAM_FLASH_SIZE);
++        pmac_format_nvram_partition(nvr, MACIO_NVRAM_FLASH_SIZE);
++    } else {
++        pmac_format_nvram_partition(nvr, MACIO_NVRAM_SIZE);
++    }
+     /* No PCI init: the BIOS will do it */
+ 
+     dev = qdev_new(TYPE_FW_CFG_MEM);
+@@ -647,6 +660,8 @@ static void ppc_core99_init(MachineState *machine)
+     fw_cfg_add_i16(fw_cfg, FW_CFG_PPC_DEPTH, graphic_depth);
+ 
+     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_VIACONFIG, core99_machine->via_config);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_NVRAM_FLAT,
++                   machine_arch == ARCH_MAC99_U3);
+ 
+     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_IS_KVM, kvm_enabled());
+     if (kvm_enabled()) {
+diff --git a/include/hw/nvram/mac_nvram.h b/include/hw/nvram/mac_nvram.h
+index e023732822..41a30769a5 100644
+--- a/include/hw/nvram/mac_nvram.h
++++ b/include/hw/nvram/mac_nvram.h
+@@ -30,6 +30,8 @@
+ #include "hw/core/sysbus.h"
+ 
+ #define MACIO_NVRAM_SIZE 0x2000
++/* Two 8 KB flash banks, byte-addressed, as on a G5 */
++#define MACIO_NVRAM_FLASH_SIZE 0x4000
+ 
+ #define TYPE_MACIO_NVRAM "macio-nvram"
+ OBJECT_DECLARE_SIMPLE_TYPE(MacIONVRAMState, MACIO_NVRAM)
+@@ -41,6 +43,9 @@ struct MacIONVRAMState {
+ 
+     uint32_t size;
+     uint32_t it_shift;
++    bool flash;                 /* Intel-style flash command interface */
++    uint8_t flash_cmd;
++    uint8_t flash_status;
+ 
+     MemoryRegion mem;
+     uint8_t *data;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,360 @@
+From 25efdedf8d3cbd0ba7b5ef03f90b6ee0909976b9 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 08:22:33 +0200
+Subject: [PATCH] hw/display/ati: R100 AGP capability and AGP window
+
+agp=on gives a Radeon the Radeon 7000's AGP 2.0 capability at 0x58;
+agp=auto does so on an AGP bus. Off by default. Once AGP is enabled
+in it, engine accesses inside MC_AGP_LOCATION go to AGP_BASE plus the
+offset as AGP transactions, through the host bridge's GART.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 25efdedf8d3cbd0ba7b5ef03f90b6ee0909976b9
+---
+ hw/display/ati.c        | 70 ++++++++++++++++++++++++++++++++++++
+ hw/display/ati_3d.c     | 79 ++++++++++++++++++++++++++++-------------
+ hw/display/ati_int.h    |  4 +++
+ hw/display/trace-events |  1 +
+ 4 files changed, 130 insertions(+), 24 deletions(-)
+
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+index 3c123b3232..de1874765b 100644
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -47,6 +47,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "hw/pci/pci.h"
+ #include "hw/pci/pci_regs.h"
++#include "hw/pci/pci_bus.h"
+ #include "vga_regs.h"
+ #include "qemu/bswap.h"
+ #include "qemu/log.h"
+@@ -2735,6 +2736,60 @@ static const VMStateDescription vmstate_ati_vga = {
+     },
+ };
+ 
++/* Host bridges whose root bus is an AGP port */
++static bool ati_on_agp_bus(PCIDevice *dev)
++{
++    PCIBus *bus = pci_get_bus(dev);
++    Object *host;
++
++    if (!pci_bus_is_root(bus) || !bus->qbus.parent) {
++        return false;
++    }
++    host = OBJECT(bus->qbus.parent);
++    return object_dynamic_cast(host, "u3-agp-pcihost") ||
++           object_dynamic_cast(host, "uni-north-agp-pcihost");
++}
++
++/* Radeon 7000: AGP 2.0 at 0x58, RQ 48, SBA, fast writes, 1x/2x/4x */
++#define ATI_R100_AGP_CAP    0x58
++
++static bool ati_r100_agp_init(PCIDevice *dev, Error **errp)
++{
++    int cap = pci_add_capability(dev, PCI_CAP_ID_AGP, ATI_R100_AGP_CAP,
++                                 PCI_AGP_SIZEOF, errp);
++
++    if (cap < 0) {
++        return false;
++    }
++    pci_set_byte(dev->config + cap + PCI_AGP_VERSION, 0x20);
++    pci_set_long(dev->config + cap + PCI_AGP_STATUS,
++                 0x2f000000 | PCI_AGP_STATUS_SBA | PCI_AGP_STATUS_FW |
++                 PCI_AGP_STATUS_RATE4 | PCI_AGP_STATUS_RATE2 |
++                 PCI_AGP_STATUS_RATE1);
++    pci_set_long(dev->wmask + cap + PCI_AGP_COMMAND,
++                 0xff000000 | PCI_AGP_COMMAND_SBA | PCI_AGP_COMMAND_AGP |
++                 PCI_AGP_COMMAND_FW | PCI_AGP_COMMAND_RATE4 |
++                 PCI_AGP_COMMAND_RATE2 | PCI_AGP_COMMAND_RATE1);
++    return true;
++}
++
++/* AGP transactions go through the host bridge's "agp-gart" if it has one */
++static void ati_agp_attach(ATIVGAState *s)
++{
++    PCIBus *bus = pci_get_bus(&s->dev);
++    Object *mr;
++
++    if (!bus->qbus.parent) {
++        return;
++    }
++    mr = object_resolve_path_component(OBJECT(bus->qbus.parent),
++                                       "agp-gart[0]");
++    if (mr && object_dynamic_cast(mr, TYPE_MEMORY_REGION)) {
++        address_space_init(&s->agp_as, MEMORY_REGION(mr), "ati-agp");
++        s->agp_as_valid = true;
++    }
++}
++
+ static void ati_vga_realize(PCIDevice *dev, Error **errp)
+ {
+     ATIVGAState *s = ATI_VGA(dev);
+@@ -2798,6 +2853,15 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
+         pci_set_byte(dev->config + PCI_MIN_GNT, 0x08);
+     }
+ 
++    if (s->agp == ON_OFF_AUTO_ON ||
++        (s->agp == ON_OFF_AUTO_AUTO && ati_is_rv100_family(s) &&
++         ati_on_agp_bus(dev))) {
++        if (!ati_r100_agp_init(dev, errp)) {
++            return;
++        }
++        ati_agp_attach(s);
++    }
++
+     if (ati_is_rv100_family(s) && s->vga.vram_size_mb < 16) {
+         warn_report("Too small video memory for device id");
+         s->vga.vram_size_mb = 16;
+@@ -2955,6 +3019,10 @@ static void ati_vga_exit(PCIDevice *dev)
+     ATIVGAState *s = ATI_VGA(dev);
+ 
+     timer_del(&s->vblank_timer);
++    if (s->agp_as_valid) {
++        address_space_destroy(&s->agp_as);
++        s->agp_as_valid = false;
++    }
+     qemu_graphic_console_close(s->vga.con);
+     cursor_unref(s->cursor);
+     s->cursor = NULL;
+@@ -2965,6 +3033,8 @@ static void ati_vga_exit(PCIDevice *dev)
+ static const Property ati_vga_properties[] = {
+     DEFINE_PROP_UINT32("vgamem_mb", ATIVGAState, vga.vram_size_mb, 16),
+     DEFINE_PROP_STRING("model", ATIVGAState, model),
++    /* AGP capability: on, or auto for a Radeon on an AGP bus */
++    DEFINE_PROP_ON_OFF_AUTO("agp", ATIVGAState, agp, ON_OFF_AUTO_OFF),
+     DEFINE_PROP_UINT16("x-device-id", ATIVGAState, dev_id,
+                        PCI_DEVICE_ID_ATI_RAGE128_PF),
+     /* Position registers specify the cursor image origin. */
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index 21e04b5041..04e351404a 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -411,6 +411,30 @@ static bool r100_translate_gart(ATIVGAState *s, uint64_t address,
+     return true;
+ }
+ 
++/*
++ * The AGP window: MC_AGP_LOCATION gives its start and top in the card's
++ * address space (64 KB units, top in the high half), and AGP_BASE the
++ * bus address its start maps to. It decodes once the AGP handshake has
++ * set AGP_ENABLE in the card's AGP command register.
++ */
++static bool r100_agp_span(ATIVGAState *s, uint64_t address, uint64_t length,
++                          uint64_t *translated, uint64_t *span)
++{
++    ATI3DState *r = &s->r100_3d;
++    uint64_t start = (uint64_t)(r->mc_agp_location & 0xffffU) << 16;
++    uint64_t top = (uint64_t)(r->mc_agp_location >> 16) << 16 | 0xffffU;
++    uint8_t cap = pci_find_capability(&s->dev, PCI_CAP_ID_AGP);
++
++    if (!cap || !(pci_get_long(s->dev.config + cap + PCI_AGP_COMMAND) &
++                  PCI_AGP_COMMAND_AGP) ||
++        !length || top < start || address < start || address > top) {
++        return false;
++    }
++    *translated = (uint64_t)r->agp_base + (address - start);
++    *span = MIN(length, top - address + 1);
++    return true;
++}
++
+ static void r100_cap_span_at(uint64_t address, uint64_t boundary,
+                              uint64_t *span)
+ {
+@@ -420,19 +444,21 @@ static void r100_cap_span_at(uint64_t address, uint64_t boundary,
+ }
+ 
+ static bool r100_gpu_decode(ATIVGAState *s, uint64_t address,
+-                            uint64_t length, bool *vram,
++                            uint64_t length, AddressSpace **as,
+                             uint64_t *translated, uint64_t *span)
+ {
++    AddressSpace *bus_as = pci_get_address_space(&s->dev);
++
+     ATI3DState *r = &s->r100_3d;
+     uint64_t fb_start = (uint64_t)(r->mc_fb_location & 0xffffU) << 16;
+     uint64_t fb_top = (uint64_t)(r->mc_fb_location >> 16) << 16 | 0xffffU;
+ 
+     if (r100_programmed_vram_span(s, address, length, translated, span)) {
+-        *vram = true;
++        *as = NULL;
+         return true;
+     }
+     if (r100_in_gart(r, address)) {
+-        *vram = false;
++        *as = bus_as;
+         if (!r100_translate_gart(s, address, length, translated, span)) {
+             return false;
+         }
+@@ -441,8 +467,13 @@ static bool r100_gpu_decode(ATIVGAState *s, uint64_t address,
+         }
+         return true;
+     }
++    if (r100_agp_span(s, address, length, translated, span)) {
++        *as = s->agp_as_valid ? &s->agp_as : bus_as;
++        trace_ati_r100_agp_access(address, *translated, *span);
++        return true;
++    }
+     if (r100_zero_vram_span(s, address, length, translated, span)) {
+-        *vram = true;
++        *as = NULL;
+         if (r->aic_cntl & R100_PCIGART_TRANSLATE_EN) {
+             r100_cap_span_at(address, r->aic_lo_addr, span);
+         }
+@@ -451,7 +482,7 @@ static bool r100_gpu_decode(ATIVGAState *s, uint64_t address,
+     if (r->aic_cntl & R100_DIS_OUT_OF_PCI_GART_ACCESS) {
+         return false;
+     }
+-    *vram = false;
++    *as = bus_as;
+     *translated = address;
+     *span = length;
+     if (fb_top >= fb_start && s->vga.vram_size) {
+@@ -469,18 +500,18 @@ bool ati_r100_gpu_access_valid(ATIVGAState *s, uint64_t address,
+     uint64_t done = 0;
+     uint64_t translated;
+     uint64_t span;
+-    bool vram;
++    AddressSpace *as;
+ 
+     if (length > UINT64_MAX - address) {
+         return false;
+     }
+     while (done < length) {
+-        if (!r100_gpu_decode(s, address + done, length - done, &vram,
++        if (!r100_gpu_decode(s, address + done, length - done, &as,
+                              &translated, &span)) {
+             return false;
+         }
+-        if (!vram &&
+-            !dma_memory_valid(pci_get_address_space(&s->dev), translated,
++        if (as &&
++            !dma_memory_valid(as, translated,
+                               span, is_write ? DMA_DIRECTION_FROM_DEVICE :
+                                                DMA_DIRECTION_TO_DEVICE,
+                               MEMTXATTRS_UNSPECIFIED)) {
+@@ -506,24 +537,24 @@ bool ati_r100_gpu_ranges_overlap(ATIVGAState *s, uint64_t first,
+         uint64_t first_translated;
+         uint64_t first_span;
+         uint64_t second_done = 0;
+-        bool first_vram;
++        AddressSpace *first_as;
+ 
+         if (!r100_gpu_decode(s, first + first_done,
+-                             first_length - first_done, &first_vram,
++                             first_length - first_done, &first_as,
+                              &first_translated, &first_span)) {
+             return false;
+         }
+         while (second_done < second_length) {
+             uint64_t second_translated;
+             uint64_t second_span;
+-            bool second_vram;
++            AddressSpace *second_as;
+ 
+             if (!r100_gpu_decode(s, second + second_done,
+-                                 second_length - second_done, &second_vram,
++                                 second_length - second_done, &second_as,
+                                  &second_translated, &second_span)) {
+                 return false;
+             }
+-            if (first_vram == second_vram &&
++            if (first_as == second_as &&
+                 first_translated < second_translated + second_span &&
+                 second_translated < first_translated + first_span) {
+                 *overlap = true;
+@@ -543,20 +574,20 @@ bool ati_r100_gpu_read(ATIVGAState *s, uint64_t address, void *buf,
+     uint64_t done = 0;
+     uint64_t translated;
+     uint64_t span;
+-    bool vram;
++    AddressSpace *as;
+ 
+     if (length > UINT64_MAX - address) {
+         return false;
+     }
+     while (done < length) {
+-        if (!r100_gpu_decode(s, address + done, length - done, &vram,
++        if (!r100_gpu_decode(s, address + done, length - done, &as,
+                              &translated, &span)) {
+             return false;
+         }
+-        if (vram) {
++        if (!as) {
+             memcpy(out + done, s->vga.vram_ptr + translated, span);
+-        } else if (pci_dma_read(&s->dev, translated, out + done,
+-                                span) != MEMTX_OK) {
++        } else if (dma_memory_read(as, translated, out + done, span,
++                                   MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+             return false;
+         }
+         done += span;
+@@ -619,17 +650,17 @@ static bool r100_gpu_write(ATIVGAState *s, uint64_t address, const void *buf,
+     uint64_t done = 0;
+     uint64_t translated;
+     uint64_t span;
+-    bool vram;
++    AddressSpace *as;
+ 
+     if (length > UINT64_MAX - address) {
+         return false;
+     }
+     while (done < length) {
+-        if (!r100_gpu_decode(s, address + done, length - done, &vram,
++        if (!r100_gpu_decode(s, address + done, length - done, &as,
+                              &translated, &span)) {
+             return false;
+         }
+-        if (vram) {
++        if (!as) {
+             memcpy(s->vga.vram_ptr + translated, in + done, span);
+             if (dirty) {
+                 if (batch) {
+@@ -638,8 +669,8 @@ static bool r100_gpu_write(ATIVGAState *s, uint64_t address, const void *buf,
+                     memory_region_set_dirty(&s->vga.vram, translated, span);
+                 }
+             }
+-        } else if (pci_dma_write(&s->dev, translated, in + done,
+-                                 span) != MEMTX_OK) {
++        } else if (dma_memory_write(as, translated, in + done, span,
++                                    MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+             return false;
+         }
+         done += span;
+diff --git a/hw/display/ati_int.h b/hw/display/ati_int.h
+index fbba97f118..44ac6043d1 100644
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -17,6 +17,7 @@
+ #include "migration/vmstate.h"
+ #include "vga_int.h"
+ #include "qom/object.h"
++#include "qapi/qapi-types-common.h"
+ 
+ /*#define DEBUG_ATI*/
+ 
+@@ -224,6 +225,9 @@ struct ATIVGAState {
+     PCIDevice dev;
+     VGACommonState vga;
+     char *model;
++    OnOffAuto agp;
++    AddressSpace agp_as;        /* AGP transactions, via the host's GART */
++    bool agp_as_valid;
+     uint16_t dev_id;
+     uint8_t mode;
+     uint8_t use_pixman;
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 5df792cb50..6ffe6f303a 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -148,6 +148,7 @@ ati_mm_read(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%
+ ati_mm_write(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 " %s <- 0x%"PRIx64
+ 
+ # ati_3d.c
++ati_r100_agp_access(uint64_t addr, uint64_t bus, uint64_t len) "card 0x%"PRIx64" bus 0x%"PRIx64" len 0x%"PRIx64
+ ati_cp_packet3_unknown(unsigned int opcode, unsigned int count, uint32_t word0, uint32_t word1, uint32_t word2, uint32_t word3) "opcode=0x%x count=%u first=0x%08"PRIx32",0x%08"PRIx32",0x%08"PRIx32",0x%08"PRIx32
+ 
+ # artist.c
+-- 
+2.54.0 (Apple Git-157)
+

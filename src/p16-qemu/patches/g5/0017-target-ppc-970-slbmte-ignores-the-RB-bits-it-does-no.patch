@@ -1,0 +1,44 @@
+From be6882163487c25d2e84902286595b63fce2fa15 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 16:54:24 +0200
+Subject: [PATCH] target/ppc: 970 slbmte ignores the RB bits it does not decode
+
+Mac OS X leaves the faulting address's low bits in RB; the 970 takes
+only the ESID, the valid bit and the index into its 64-entry SLB, where
+the strict check raised a program exception.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu be6882163487c25d2e84902286595b63fce2fa15
+---
+ target/ppc/mmu-hash64.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/target/ppc/mmu-hash64.c b/target/ppc/mmu-hash64.c
+index 322755713c..c84382af75 100644
+--- a/target/ppc/mmu-hash64.c
++++ b/target/ppc/mmu-hash64.c
+@@ -342,8 +342,20 @@ static int ppc_find_slb_vsid(PowerPCCPU *cpu, target_ulong rb,
+ void helper_SLBMTE(CPUPPCState *env, target_ulong rb, target_ulong rs)
+ {
+     PowerPCCPU *cpu = env_archcpu(env);
++    target_ulong slot = rb & 0xfff;
++    target_ulong esid = rb & ~0xfffULL;
+ 
+-    if (ppc_store_slb(cpu, rb & 0xfff, rb & ~0xfffULL, rs) < 0) {
++    /*
++     * Mac OS X, which runs on real 970s, leaves the faulting address's
++     * low bits in RB, so on the 970 decode only the ESID, the valid bit
++     * and the index bits of its 64-entry SLB.
++     */
++    if (env->mmu_model == POWERPC_MMU_64B) {
++        slot &= cpu->hash64_opts->slb_size - 1;
++        esid &= SLB_ESID_ESID | SLB_ESID_V;
++    }
++
++    if (ppc_store_slb(cpu, slot, esid, rs) < 0) {
+         raise_exception_err_ra(env, POWERPC_EXCP_PROGRAM,
+                                POWERPC_EXCP_INVAL, GETPC());
+     }
+-- 
+2.54.0 (Apple Git-157)
+

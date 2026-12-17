@@ -1,0 +1,1065 @@
+From 68a569caa8420397f52f5be29a29c2949414c6ee Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 4 Oct 2026 19:46:00 +0200
+Subject: [PATCH] hw/display/ati_r350: occlusion counter (ZB_ZPASS_DATA,
+ ZB_ZPASS_ADDR)
+
+ZB_ZPASS_DATA sets the count of samples passing the depth and stencil
+test; ZB_ZPASS_ADDR stores it for each pipe SU_REG_DEST selects, pipe 0
+the count and any other pipe zero, swapped by ZB_DEPTHPITCH DEPTHENDIAN.
+Counting runs from the reset to the first dump.
+
+The software rasterizer counts the fragments passing TEXKILL, the alpha
+test and the depth and stencil test, times the samples a pixel has. GL
+draws are counted with GL_SAMPLES_PASSED queries; a DISCARD_SRC_PIXELS
+kill writes the destination back instead of discarding. A dump that
+needs the GPU's count is stored at the end of the ring run, indirect
+buffer or FIFO push, or at a fence. ZB_ZPASS_DATA reads the count.
+
+gl-zpass=off draws counted draws in software. gl=verify counts every
+GL draw both ways and reports disagreements in gl-stats.
+
+Counting in the rasterizer and the register semantics follow lyons88's
+g5-metal branch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 68a569caa8420397f52f5be29a29c2949414c6ee
+---
+ hw/display/ati_r350.c      |  43 ++++++
+ hw/display/ati_r350_3d.c   | 300 +++++++++++++++++++++++++++++++++++--
+ hw/display/ati_r350_gl.c   | 181 +++++++++++++++++++++-
+ hw/display/ati_r350_gl.h   |  22 +++
+ hw/display/ati_r350_int.h  |  42 ++++++
+ hw/display/ati_r350_regs.h |  12 ++
+ hw/display/trace-events    |   5 +
+ 7 files changed, 595 insertions(+), 10 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index e67d5f12f0..9be2b714c6 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -1388,6 +1388,9 @@ static uint32_t ati_r350_reg_read32(ATIR350State *s, uint32_t base)
+             val |= R350_CUR_LOCK;
+         }
+         break;
++    case R300_ZB_ZPASS_DATA:
++        val = ati_r350_zpass_read(s);
++        break;
+     case R350_MM_DATA:
+         val = 0;
+         if (s->regs[R350_MM_INDEX >> 2] & R350_MM_APER) {
+@@ -2256,10 +2259,19 @@ static void ati_r350_reg_write32(ATIR350State *s, uint32_t base,
+         if (ati_r350_on_engine()) {
+             /* a fence: what was drawn before it is in VRAM first */
+             ati_r350_gl_release(s, R350_GLR_FENCE);
++            ati_r350_zpass_settle(s);
+         }
+         qatomic_store_release(&s->regs[base >> 2], val);
+         ati_r350_scratch_writeback(s, (base - R350_SCRATCH_REG_BASE) >> 2);
+         break;
++    case R300_ZB_ZPASS_DATA:
++        s->regs[base >> 2] = val;
++        ati_r350_zpass_reset(s, val);
++        break;
++    case R300_ZB_ZPASS_ADDR:
++        s->regs[base >> 2] = val;
++        ati_r350_zpass_dump(s, val & ~3u);
++        break;
+     case R300_VAP_PVS_UPLOAD_ADDRESS:
+         s->regs[base >> 2] = val;
+         s->pvs_upload_addr = val;
+@@ -3156,6 +3168,7 @@ static void ati_r350_pm4_run(ATIR350State *s)
+      * the command processor thread, may act on the write-back at once.
+      */
+     ati_r350_gl_release(s, R350_GLR_RING);
++    ati_r350_zpass_settle(s);
+     ati_r350_cp_rptr_writeback(s);
+ }
+ 
+@@ -3690,6 +3703,7 @@ static void ati_r350_pm4_fifo_push(ATIR350State *s, uint32_t val)
+ {
+     ati_r350_pm4_parse(s, &s->pm4_fifo, val);
+     ati_r350_gl_release(s, R350_GLR_FIFO);
++    ati_r350_zpass_settle(s);
+ }
+ 
+ /*
+@@ -3766,6 +3780,7 @@ static void ati_r350_pm4_indirect(ATIR350State *s, uint32_t offset,
+      */
+     if (!ati_r350_on_engine()) {
+         ati_r350_gl_release(s, R350_GLR_IB);
++        ati_r350_zpass_settle(s);
+     }
+ }
+ 
+@@ -4577,6 +4592,7 @@ static void ati_r350_reset_hold(Object *obj, ResetType type)
+     }
+     /* the surface descriptors are about to go: resolve the target first */
+     ati_r350_gl_reset(s);
++    ati_r350_zpass_drop(s);
+     if (s->zg_on) {
+         ati_r350_zguard_set(s, 0, 0, 0, 0);
+     }
+@@ -4643,6 +4659,7 @@ static void ati_r350_reset_hold(Object *obj, ResetType type)
+     s->regs[R350_MC_AGP_LOCATION >> 2] = 0xffffffc0;
+     s->regs[R350_MEM_CNTL >> 2] = R350_MEM_NUM_CHANNELS_256;
+     s->regs[R350_CP_RB_CNTL >> 2] = R350_RB_NO_UPDATE;
++    s->regs[R300_SU_REG_DEST >> 2] = 0xf;
+     s->pm4_buffer_cntl = R350_RB_NO_UPDATE;
+     s->pm4_ring_dwords = 0;
+     s->pm4_rptr = 0;
+@@ -5434,6 +5451,8 @@ static const Property ati_r350_properties[] = {
+      * BUFFER" in ati_r350_3d.c). Off sends them to the software path.
+      */
+     DEFINE_PROP_BOOL("gl-depth", ATIR350State, gl_depth, true),
++    /* occlusion-queried draws: counted on the GPU, or off = software */
++    DEFINE_PROP_BOOL("gl-zpass", ATIR350State, gl_zpass, true),
+     /*
+      * Keep the GPU's depth buffer across releases and write it back only
+      * when something reads it; off writes it back at every release.
+@@ -5470,6 +5489,7 @@ static const char *const ati_r350_gap_names[R350_GAP_MAX] = {
+     [R350_GAP_CB_FORMAT]    = "colour buffer format",
+     [R350_GAP_VS_ADDR_MODE] = "vertex operand address mode",
+     [R350_GAP_UCP]          = "user clip planes",
++    [R350_GAP_ZPASS]        = "occlusion counter use",
+ };
+ 
+ void ati_r350_note_gap(ATIR350State *s, ATIR350GapKind kind, unsigned idx)
+@@ -5570,6 +5590,7 @@ static const char *const ati_r350_gl_fb_names[R350_GLF_MAX] = {
+     [R350_GLF_FSPROG]   = "fragment program refused",
+     [R350_GLF_CBFMT]    = "16bpp or GART colour buffer",
+     [R350_GLF_ZTEST]    = "depth or stencil test",
++    [R350_GLF_ZPASS]    = "occlusion query (gl-zpass=off)",
+ };
+ 
+ const char *ati_r350_gl_fb_name(ATIR350GlFallback why)
+@@ -5685,6 +5706,26 @@ static char *ati_r350_get_engine(Object *obj, Error **errp)
+                            s->engine_claim_busy);
+ }
+ 
++/* the occlusion counter's line of `gl-stats` */
++static void ati_r350_zpass_stats(ATIR350State *s, GString *out)
++{
++    g_string_append_printf(out, "\nocclusion counter: %" PRIu64 " resets, %"
++                           PRIu64 " dumps (%" PRIu64 " waited for the GPU), %"
++                           PRIu64 " reads; counted %" PRIu64 " draws on the "
++                           "GPU, %" PRIu64 " in software (%" PRIu64
++                           " by gl-zpass=off)",
++                           s->zq_resets, s->zq_dumps, s->zq_deferred,
++                           s->zq_reads, s->zq_gldraws, s->zq_swdraws,
++                           s->zq_offdraws);
++    if (s->zq_v_draws) {
++        g_string_append_printf(out, "\nverify occlusion %" PRIu64 " draws, %"
++                               PRIu64 " counted differently; samples "
++                               "software %" PRIu64 ", GPU %" PRIu64,
++                               s->zq_v_draws, s->zq_v_bad, s->zq_v_sw,
++                               s->zq_v_gl);
++    }
++}
++
+ static char *ati_r350_get_gl(Object *obj, Error **errp)
+ {
+     ATIR350State *s = ATI_R350(obj);
+@@ -5694,6 +5735,7 @@ static char *ati_r350_get_gl(Object *obj, Error **errp)
+ 
+     if (!s->gl_ctx) {
+         g_string_append(out, "off");
++        ati_r350_zpass_stats(s, out);
+         return g_string_free(out, FALSE);
+     }
+     for (k = 0; k < R350_GLF_MAX; k++) {
+@@ -5911,6 +5953,7 @@ static char *ati_r350_get_gl(Object *obj, Error **errp)
+                                    : 100.0,
+                                s->gl_vz_cover_px, s->gl_vz_cover);
+     }
++    ati_r350_zpass_stats(s, out);
+     return g_string_free(out, FALSE);
+ }
+ 
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 89d25aba8f..d4f86d2c6c 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -215,6 +215,9 @@ typedef struct R300DrawState {
+     uint32_t cb_card;
+     unsigned cb_xr;
+     bool cb_host;
++    /* count the samples passing the depth test, zq_spp to a pixel */
++    bool zq;
++    unsigned zq_spp;
+ } R300DrawState;
+ 
+ /*
+@@ -1787,6 +1790,7 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+     bool persp = v0->w != v1->w || v1->w != v2->w;
+     int x0, y0, x1, y1, x, y;
+     unsigned n;
++    uint64_t zqn = 0;
+ 
+     if (area == 0.0f) {
+         return;
+@@ -1960,10 +1964,11 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+             }
+             if (!d->wmask) {
+                 /* depth-only pass: nothing to shade */
+-                if (s->zb.z_en) {
++                if (!s->zb.z_en ||
+                     r300_zb_pixel(s, d, x, y,
+                                   w0 * v0->z + w1 * v1->z + w2 * v2->z,
+-                                  back);
++                                  back)) {
++                    zqn++;
+                 }
+                 continue;
+             }
+@@ -2203,6 +2208,7 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+                                back)) {
+                 continue;
+             }
++            zqn++;
+             if (d->discard) {
+                 /*
+                  * DISCARD_SRC_PIXELS: skip the colour write for source
+@@ -2300,6 +2306,9 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+             memory_region_set_dirty(&s->vram, lo, hi - lo);
+         }
+     }
++    if (zqn && d->zq) {
++        qatomic_add(&s->zq_draw, zqn * d->zq_spp);
++    }
+ }
+ 
+ /*
+@@ -6797,6 +6806,211 @@ void ati_r350_gl_wrote(ATIR350State *s, uint32_t off, uint32_t len)
+     }
+ }
+ 
++/*
++ * ZPASS COUNTER
++ *
++ * The hardware counts the samples that pass the depth and stencil test
++ * (R3xx_3D_Registers ZB_ZPASS_DATA, ZB_ZPASS_ADDR). Writing ZB_ZPASS_DATA
++ * sets the count; writing a dword address to ZB_ZPASS_ADDR makes each
++ * pipe SU_REG_DEST selects store its own count there. A driver resets
++ * the count before a query's draws, then selects each pipe in turn and
++ * has it store to its own dword, and adds the dwords up; the stores
++ * follow the Z buffer's DEPTHENDIAN swap (Mesa r300_emit_query_start,
++ * r300_emit_query_end_frag_pipes, r300_get_query_result).
++ *
++ * Which bit is the second pipe differs: the register guide and Mesa
++ * name bit 3, Apple's Tiger driver selects pipe i with bit i and reads
++ * 1 << 1. One count stands for every pipe here: P0 stores it and any
++ * other pipe stores zero, so the sum is right; with P0 among several
++ * selected P0's is stored. The driver presets each pipe's dword to ~0
++ * and waits for all of them, so every selected pipe must store. Draws
++ * count from the reset to the first dump (zq_on). A dump of a count that
++ * was drawn into, uncounted, since the previous dump is a gap.
++ *
++ * A software draw adds what r300_raster_tri() passes: the fragments that
++ * survive TEXKILL, the alpha test and the depth and stencil test, times
++ * the samples a pixel has. A GL draw is counted by the backend's
++ * occlusion queries over the same fragments: its program discards what
++ * r300_raster_tri() rejects before the test, and a DISCARD_SRC_PIXELS
++ * kill, which the hardware applies after the test, writes the
++ * destination back instead of discarding (dkeep). A multisampled draw
++ * stays in software while counted.
++ *
++ * A dump with no GL draw counted since the reset is stored at once. One
++ * that needs the GPU's count is queued in zq_pend with the backend's
++ * tickets at the reset and at the dump, and stored by
++ * ati_r350_zpass_settle() at the next point the guest can look: the end
++ * of a ring run or of an indirect buffer, a FIFO push, a fence. Those
++ * points have just given the render target back, so the queries have
++ * finished. Everything here runs on the thread that has the engine, as
++ * the register writes do; the backend is used under gl_tex_lock and the
++ * stores go out after it is dropped, as the scratch write-back does. No
++ * lock is added.
++ */
++static void r300_zq_store(ATIR350State *s, uint32_t addr, uint32_t val,
++                          unsigned swap)
++{
++    uint32_t v = val;
++
++    switch (swap) {
++    case 1:
++        v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
++        break;
++    case 2:
++        v = bswap32(v);
++        break;
++    case 3:
++        v = (v << 16) | (v >> 16);
++        break;
++    }
++    trace_ati_r350_zpass_store(addr, val, swap);
++    ati_r350_mc_write32(s, addr, v);
++}
++
++/* the backend's sum at a reset's ticket, remembered for its other dumps */
++static bool r300_zq_base(ATIR350State *s, uint64_t t0, uint64_t *p0)
++{
++    if (s->zq_cv && s->zq_ct == t0) {
++        *p0 = s->zq_cp;
++        return true;
++    }
++    if (!ati_r350_gl_zq_sum(s->gl_ctx, t0, true, p0)) {
++        return false;
++    }
++    s->zq_cv = true;
++    s->zq_ct = t0;
++    s->zq_cp = *p0;
++    return true;
++}
++
++static uint64_t r300_zq_mark(ATIR350State *s)
++{
++    uint64_t t;
++
++    if (!s->gl_ctx) {
++        return 0;
++    }
++    qemu_rec_mutex_lock(&s->gl_tex_lock);
++    t = ati_r350_gl_zq_mark(s->gl_ctx);
++    qemu_rec_mutex_unlock(&s->gl_tex_lock);
++    return t;
++}
++
++void ati_r350_zpass_reset(ATIR350State *s, uint32_t val)
++{
++    s->zq_resets++;
++    s->zq_base = val;
++    s->zq_sw = 0;
++    s->zq_on = true;
++    s->zq_late = false;
++    s->zq_gl = false;
++    s->zq_t0 = r300_zq_mark(s);
++    trace_ati_r350_zpass_reset(val, s->zq_t0);
++}
++
++void ati_r350_zpass_dump(ATIR350State *s, uint32_t addr)
++{
++    uint32_t dest = s->regs[R300_SU_REG_DEST >> 2];
++    unsigned swap = (s->regs[R300_ZB_DEPTHPITCH >> 2] >>
++                     R300_ZB_DEPTHENDIAN_SHIFT) & 3;
++    uint32_t part = s->zq_base + (uint32_t)s->zq_sw;
++
++    s->zq_dumps++;
++    if (!s->zq_on && s->zq_late) {
++        ati_r350_note_gap(s, R350_GAP_ZPASS, 0);
++    }
++    s->zq_on = false;
++    s->zq_late = false;
++    trace_ati_r350_zpass_dump(addr, dest, part, s->zq_gl);
++    if (!(dest & 0xf)) {
++        return;
++    }
++    if (!(dest & R300_SU_REG_DEST_P0)) {
++        r300_zq_store(s, addr, 0, swap);
++        return;
++    }
++    if (!s->zq_gl) {
++        r300_zq_store(s, addr, part, swap);
++        return;
++    }
++    if (s->zq_npend == R350_ZQ_PEND) {
++        ati_r350_zpass_settle(s);
++    }
++    s->zq_pend[s->zq_npend++] = (typeof(s->zq_pend[0])) {
++        .addr = addr, .part = part, .swap = swap,
++        .t0 = s->zq_t0, .t = r300_zq_mark(s),
++    };
++    s->zq_deferred++;
++}
++
++void ati_r350_zpass_settle(ATIR350State *s)
++{
++    uint32_t val[R350_ZQ_PEND];
++    unsigned n = s->zq_npend, i;
++    uint64_t p0, p1;
++    bool claimed;
++
++    if (!n && !(s->zq_on && s->zq_gl)) {
++        return;
++    }
++    if (!ati_r350_gl_enter(s, &claimed)) {
++        return;         /* the command processor's; it settles at its end */
++    }
++    qemu_rec_mutex_lock(&s->gl_tex_lock);
++    for (i = 0; i < n; i++) {
++        val[i] = s->zq_pend[i].part;
++        if (r300_zq_base(s, s->zq_pend[i].t0, &p0) &&
++            ati_r350_gl_zq_sum(s->gl_ctx, s->zq_pend[i].t, true, &p1)) {
++            val[i] += (uint32_t)(p1 - p0);
++        } else {
++            trace_ati_r350_zpass_lost(s->zq_pend[i].t0, s->zq_pend[i].t);
++        }
++    }
++    s->zq_npend = 0;
++    if (s->zq_on && s->zq_gl && r300_zq_base(s, s->zq_t0, &p0)) {
++        /* sum what has finished, so the queries do not pile up */
++        ati_r350_gl_zq_sum(s->gl_ctx, ati_r350_gl_zq_mark(s->gl_ctx),
++                           false, &p1);
++    }
++    qemu_rec_mutex_unlock(&s->gl_tex_lock);
++    ati_r350_gl_leave(s, claimed);
++    for (i = 0; i < n; i++) {
++        r300_zq_store(s, s->zq_pend[i].addr, val[i], s->zq_pend[i].swap);
++    }
++}
++
++uint32_t ati_r350_zpass_read(ATIR350State *s)
++{
++    uint32_t val = s->zq_base + (uint32_t)s->zq_sw;
++    uint64_t p0, p1;
++    bool claimed;
++
++    s->zq_reads++;
++    ati_r350_zpass_settle(s);
++    if (s->zq_gl && ati_r350_gl_enter(s, &claimed)) {
++        qemu_rec_mutex_lock(&s->gl_tex_lock);
++        if (r300_zq_base(s, s->zq_t0, &p0) &&
++            ati_r350_gl_zq_sum(s->gl_ctx, ati_r350_gl_zq_mark(s->gl_ctx),
++                               true, &p1)) {
++            val += (uint32_t)(p1 - p0);
++        }
++        qemu_rec_mutex_unlock(&s->gl_tex_lock);
++        ati_r350_gl_leave(s, claimed);
++    }
++    return val;
++}
++
++void ati_r350_zpass_drop(ATIR350State *s)
++{
++    s->zq_npend = 0;
++    s->zq_on = false;
++    s->zq_late = false;
++    s->zq_gl = false;
++    s->zq_cv = false;
++    s->zq_base = 0;
++    s->zq_sw = 0;
++}
++
+ /*
+  * Make `d`'s colour buffer the resident target and make sure the GPU
+  * holds the rectangle this draw is about to blend against. Growing the
+@@ -8182,6 +8396,7 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+     size_t rect_sz, texels = 0;
+     bool sc_empty = false, gen;
+     unsigned tcs = 0;
++    uint32_t zq_gl = 0;
+     /*
+      * The depth test on the GPU, against the resident depth buffer, and
+      * whether the draw shades at all: a pass with every colour channel
+@@ -8255,7 +8470,8 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+      * keeps the Z write; a GL discard drops both, so the backend writes
+      * the destination back instead and the draw reads it like a blend.
+      */
+-    dkeep = gpuz && !zonly && d->discard && r300_gl_zwrites(s);
++    dkeep = !zonly && d->discard &&
++            ((gpuz && r300_gl_zwrites(s)) || d->zq);
+     /*
+      * Assemble first: a primitive this path does not know is the
+      * commonest fallback and the cheapest one to detect. `vb`/`nvtx`
+@@ -8537,7 +8753,13 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+     }
+     if (gpuz) {
+         r300_gl_zreq(s, &req.z);
+-        req.dkeep = dkeep;
++    }
++    req.dkeep = dkeep;
++    /* see "ZPASS COUNTER"; gl=verify reads this draw's count back */
++    if (s->gl_mode == R350_GL_VERIFY) {
++        req.zq_out = d->zq ? &zq_gl : NULL;
++    } else {
++        req.zq = d->zq;
+     }
+ 
+     if (s->gl_mode == R350_GL_VERIFY) {
+@@ -8577,10 +8799,24 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+          * dropped, unwritten, the moment the rasterizer changes VRAM
+          * underneath it.
+          */
++        uint64_t zq0 = qatomic_read(&s->zq_draw);
++
+         r300_raster_prims(s, d, vb, nvtx, prim);
+         if (!zonly) {
+             r300_gl_verify(s, d, prim, ntri, xr, x0, y0, w, h);
+         }
++        if (req.zq_out) {
++            uint64_t sw = qatomic_read(&s->zq_draw) - zq0;
++            uint64_t gl = (uint64_t)zq_gl * d->zq_spp;
++
++            s->zq_v_draws++;
++            s->zq_v_sw += sw;
++            s->zq_v_gl += gl;
++            if (sw != gl) {
++                s->zq_v_bad++;
++                trace_ati_r350_zpass_verify(prim, sw, gl, x0, y0, x1, y1);
++            }
++        }
+         r300_gl_discard(s);
+         if (gpuz) {
+             /* the software path wrote the Z buffer in VRAM too */
+@@ -9132,9 +9368,9 @@ static void r300_run_prims(ATIR350State *s, R300DrawState *d,
+     qemu_rec_mutex_unlock(&s->gl_tex_lock);
+ }
+ 
+-static void r300_run_prims_locked(ATIR350State *s, R300DrawState *d,
+-                                  const R300Vtx *vb, unsigned nvtx,
+-                                  unsigned prim)
++static void r300_run_prims_draw(ATIR350State *s, R300DrawState *d,
++                                const R300Vtx *vb, unsigned nvtx,
++                                unsigned prim)
+ {
+     int zr[4];
+ 
+@@ -9174,17 +9410,30 @@ static void r300_run_prims_locked(ATIR350State *s, R300DrawState *d,
+     if (s->gl_ctx && nvtx &&
+         (d->wmask || (s->zb.z_en && r300_gl_zok(s)))) {
+         bool gpuz = s->zb.z_en && r300_gl_zok(s);
+-        R300GlOutcome o = r300_gl_prims(s, d, vb, nvtx, prim);
++        R300GlOutcome o;
+ 
++        if (s->zq_on && (!s->gl_zpass || d->zq_spp != 1)) {
++            /* counted, and the GPU may not count it */
++            s->zq_offdraws++;
++            o = r300_gl_fallback(s, R350_GLF_ZPASS, prim, nvtx);
++        } else {
++            o = r300_gl_prims(s, d, vb, nvtx, prim);
++        }
+         if (o == R300_GL_DRAWN) {
++            if (s->zq_on && s->gl_mode != R350_GL_VERIFY) {
++                s->zq_gl = true;
++                s->zq_gldraws++;
++            }
+             /*
+              * The backend rendered the colour. Without the GPU's depth
+              * buffer the Z buffer is the CPU's to read, so the depth
+-             * still goes through the software path, shading nothing.
++             * still goes through the software path, shading nothing --
++             * and counting nothing: the draw is counted already.
+              */
+             if (!gpuz && s->zb.z_en && s->zb.z_wr) {
+                 r300_gl_zback(s, R350_GLZD_SOFT);
+                 d->wmask = 0;
++                d->zq = false;
+                 r300_raster_prims(s, d, vb, nvtx, prim);
+             }
+             return;
+@@ -9213,6 +9462,39 @@ static void r300_run_prims_locked(ATIR350State *s, R300DrawState *d,
+     r300_gl_zsoft_after(s, zr);
+ }
+ 
++/* samples a pixel has under GB_AA_CONFIG: 2, 3, 4 or 6 with AA on */
++static unsigned r300_aa_samples(const ATIR350State *s)
++{
++    static const uint8_t n[4] = { 2, 3, 4, 6 };
++    uint32_t aa = s->regs[R300_GB_AA_CONFIG >> 2];
++
++    return aa & R300_AA_ENABLE ? n[(aa >> 1) & 3] : 1;
++}
++
++/* one draw, and its samples into the occlusion counter */
++static void r300_run_prims_locked(ATIR350State *s, R300DrawState *d,
++                                  const R300Vtx *vb, unsigned nvtx,
++                                  unsigned prim)
++{
++    bool zq = s->zq_on;
++    uint64_t gld = s->zq_gldraws;
++
++    /* gl=verify counts every draw both ways */
++    d->zq = zq || (s->gl_ctx && s->gl_mode == R350_GL_VERIFY);
++    d->zq_spp = r300_aa_samples(s);
++    qatomic_set(&s->zq_draw, 0);
++    r300_run_prims_draw(s, d, vb, nvtx, prim);
++    if (!nvtx) {
++        return;
++    }
++    if (zq) {
++        s->zq_sw += qatomic_read(&s->zq_draw);
++        s->zq_swdraws += s->zq_gldraws == gld;
++    } else {
++        s->zq_late = true;
++    }
++}
++
+ /*
+  * 3D_DRAW_IMMD_2: dw[0] is VAP_VF_CNTL (primitive type, walk mode,
+  * vertex count), the rest is vertex data laid out VAP_VTX_SIZE dwords
+diff --git a/hw/display/ati_r350_gl.c b/hw/display/ati_r350_gl.c
+index c148fb8761..c2006ff0e1 100644
+--- a/hw/display/ati_r350_gl.c
++++ b/hw/display/ati_r350_gl.c
+@@ -304,6 +304,9 @@ typedef ptrdiff_t GLsizeiptr;
+ #define GL_NUM_EXTENSIONS               0x821D
+ #define GL_RGBA32F                      0x8814
+ #define GL_TEXTURE_BUFFER               0x8C2A
++#define GL_SAMPLES_PASSED               0x8914
++#define GL_QUERY_RESULT                 0x8866
++#define GL_QUERY_RESULT_AVAILABLE       0x8867
+ #define GL_MAX_TEXTURE_BUFFER_SIZE      0x8C2B
+ 
+ /* GL 1.1: opengl32.dll's own exports */
+@@ -389,6 +392,11 @@ static void (APIENTRY *glUseProgram)(GLuint);
+ static void (APIENTRY *glVertexAttribPointer)(GLuint, GLint, GLenum,
+                                               GLboolean, GLsizei,
+                                               const void *);
++static void (APIENTRY *glGenQueries)(GLsizei, GLuint *);
++static void (APIENTRY *glDeleteQueries)(GLsizei, const GLuint *);
++static void (APIENTRY *glBeginQuery)(GLenum, GLuint);
++static void (APIENTRY *glEndQuery)(GLenum);
++static void (APIENTRY *glGetQueryObjectuiv)(GLuint, GLenum, GLuint *);
+ 
+ typedef void (APIENTRY *R350GlProc)(void);
+ 
+@@ -464,6 +472,11 @@ static const struct {
+     R350_GL_PROC(glTexBuffer),
+     R350_GL_PROC(glUseProgram),
+     R350_GL_PROC(glVertexAttribPointer),
++    R350_GL_PROC(glGenQueries),
++    R350_GL_PROC(glDeleteQueries),
++    R350_GL_PROC(glBeginQuery),
++    R350_GL_PROC(glEndQuery),
++    R350_GL_PROC(glGetQueryObjectuiv),
+ };
+ 
+ /*
+@@ -875,11 +888,59 @@ struct R350GlCtx {
+     float *qt;
+     size_t nqt, qt_cap;
+     size_t tc_max;                      /* texels a buffer texture holds */
++    /*
++     * Occlusion counting; see ati_r350_gl_zq_mark(). `zq_q` holds the
++     * issued queries not yet summed, oldest first from `zq_head`;
++     * `zq_done` of the `zq_issued` have been, adding up to `zq_sum`.
++     * `zq_free` keeps summed query objects for reuse, `zq_one` is the
++     * query a verify draw reads back at once, and `q_zq` counts the
++     * queued units that are counted.
++     */
++    GLuint *zq_q, *zq_free;
++    size_t zq_head, zq_n, zq_cap, zq_nfree, zq_free_cap;
++    bool zq_open;
++    uint64_t zq_issued, zq_done, zq_sum;
++    GLuint zq_one;
++    unsigned q_zq;
+     char desc[128];
+ };
+ 
+ static void gl_flush_queue(R350GlCtx *g);
+ 
++/* begin an occlusion query that adds to the running count */
++static void gl_zq_begin(R350GlCtx *g)
++{
++    GLuint q;
++
++    if (g->zq_nfree) {
++        q = g->zq_free[--g->zq_nfree];
++    } else {
++        glGenQueries(1, &q);
++    }
++    if (g->zq_head + g->zq_n == g->zq_cap) {
++        if (g->zq_head) {
++            memmove(g->zq_q, g->zq_q + g->zq_head, g->zq_n * sizeof(GLuint));
++            g->zq_head = 0;
++        }
++        if (g->zq_n == g->zq_cap) {
++            g->zq_cap = MAX(g->zq_cap * 2, 64);
++            g->zq_q = g_renew(GLuint, g->zq_q, g->zq_cap);
++        }
++    }
++    g->zq_q[g->zq_head + g->zq_n++] = q;
++    glBeginQuery(GL_SAMPLES_PASSED, q);
++    g->zq_open = true;
++}
++
++static void gl_zq_end(R350GlCtx *g)
++{
++    if (g->zq_open) {
++        glEndQuery(GL_SAMPLES_PASSED);
++        g->zq_open = false;
++        g->zq_issued++;
++    }
++}
++
+ /*
+  * Attaching a texture to the framebuffer ends the render pass on this
+  * host even when it is the one already attached, and a pass is a Metal
+@@ -2112,8 +2173,19 @@ void ati_r350_gl_close(R350GlCtx *g)
+         }
+         glDeleteProgram(g->ui2n);
+         glDeleteProgram(g->n2ui);
++        if (g->zq_n) {
++            glDeleteQueries(g->zq_n, g->zq_q + g->zq_head);
++        }
++        if (g->zq_nfree) {
++            glDeleteQueries(g->zq_nfree, g->zq_free);
++        }
++        if (g->zq_one) {
++            glDeleteQueries(1, &g->zq_one);
++        }
+         r350_gl_plat_close(&g->plat);
+     }
++    g_free(g->zq_q);
++    g_free(g->zq_free);
+     g_free(g->stage);
+     g_free(g->q);
+     g_free(g->qv);
+@@ -2413,6 +2485,7 @@ typedef struct R350GlUnit {
+     R350GlGen ge;
+     R350GlZ z;
+     int zonly, dkeep;
++    int zq;
+ } R350GlUnit;
+ 
+ /* one unit's filter uniform: `filt`, then the border colour */
+@@ -2711,12 +2784,18 @@ static void gl_flush_queue(R350GlCtx *g)
+             const R350GlUnit *u = &g->q[k];
+ 
+             if (u->wave == w) {
++                if (u->zq && !g->zq_open) {
++                    gl_zq_begin(g);
++                } else if (!u->zq && g->zq_open) {
++                    gl_zq_end(g);
++                }
+                 gl_emit(g, u, prev);
+                 gl_wrote(g, u->rx0, u->ry0, u->rx1, u->ry1);
+                 prev = u;
+             }
+         }
+     }
++    gl_zq_end(g);
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     glDisable(GL_SCISSOR_TEST);
+     gl_zstate(g, NULL);
+@@ -2726,6 +2805,7 @@ static void gl_flush_queue(R350GlCtx *g)
+     g->nq = 0;
+     g->nqv = 0;
+     g->nqt = 0;
++    g->q_zq = 0;
+     g->q_prebarrier = false;
+ }
+ 
+@@ -2823,6 +2903,8 @@ static void gl_enqueue_pass(R350GlCtx *g, const R350GlReq *r,
+     u->z = r->z;
+     u->zonly = r->zonly;
+     u->dkeep = r->dkeep;
++    u->zq = r->zq;
++    g->q_zq += u->zq != 0;
+     u->wave = 0;
+     if (u->rx1 > u->rx0 && u->ry1 > u->ry0) {
+         for (k = 0; k < g->nq; k++) {
+@@ -3003,6 +3085,59 @@ bool ati_r350_gl_zclear(R350GlCtx *g, int x0, int y0, int w, int h,
+     return ok;
+ }
+ 
++uint64_t ati_r350_gl_zq_mark(R350GlCtx *g)
++{
++    if (!g) {
++        return 0;
++    }
++    if (g->q_zq) {
++        r350_gl_makecurrent(&g->plat);
++        gl_flush_queue(g);
++        r350_gl_done(&g->plat);
++    }
++    return g->zq_issued;
++}
++
++bool ati_r350_gl_zq_sum(R350GlCtx *g, uint64_t ticket, bool wait,
++                        uint64_t *sum)
++{
++    bool ok = true;
++
++    if (!g || ticket < g->zq_done || ticket > g->zq_issued) {
++        return false;
++    }
++    if (ticket > g->zq_done) {
++        r350_gl_makecurrent(&g->plat);
++        while (g->zq_done < ticket) {
++            GLuint q = g->zq_q[g->zq_head], n = 0;
++
++            if (!wait) {
++                glGetQueryObjectuiv(q, GL_QUERY_RESULT_AVAILABLE, &n);
++                if (!n) {
++                    ok = false;
++                    break;
++                }
++            }
++            glGetQueryObjectuiv(q, GL_QUERY_RESULT, &n);
++            g->zq_sum += n;
++            g->zq_done++;
++            g->zq_head++;
++            g->zq_n--;
++            if (g->zq_nfree == g->zq_free_cap) {
++                g->zq_free_cap = MAX(g->zq_free_cap * 2, 64);
++                g->zq_free = g_renew(GLuint, g->zq_free, g->zq_free_cap);
++            }
++            g->zq_free[g->zq_nfree++] = q;
++        }
++        if (!g->zq_n) {
++            g->zq_head = 0;
++        }
++        r350_gl_done(&g->plat);
++    }
++    *sum = g->zq_sum;
++    return ok;
++}
++
+ void ati_r350_gl_tex_forget(R350GlCtx *g, unsigned slot)
+ {
+     if (!g || slot >= R350_GL_TEXSLOTS) {
+@@ -3020,6 +3155,32 @@ void ati_r350_gl_tex_forget(R350GlCtx *g, unsigned slot)
+     r350_gl_done(&g->plat);
+ }
+ 
++/* the occlusion query around one request's own draws */
++static void gl_zq_draw_begin(R350GlCtx *g, const R350GlReq *r)
++{
++    if (r->zq_out) {
++        if (!g->zq_one) {
++            glGenQueries(1, &g->zq_one);
++        }
++        glBeginQuery(GL_SAMPLES_PASSED, g->zq_one);
++    } else if (r->zq) {
++        gl_zq_begin(g);
++    }
++}
++
++static void gl_zq_draw_end(R350GlCtx *g, const R350GlReq *r)
++{
++    if (r->zq_out) {
++        GLuint n = 0;
++
++        glEndQuery(GL_SAMPLES_PASSED);
++        glGetQueryObjectuiv(g->zq_one, GL_QUERY_RESULT, &n);
++        *r->zq_out = n;
++    } else if (r->zq) {
++        gl_zq_end(g);
++    }
++}
++
+ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *r)
+ {
+     const R350GlProg *p;
+@@ -3040,7 +3201,7 @@ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *r)
+      * comment.
+      */
+     r350_gl_makecurrent(&g->plat);
+-    if (g->barrier && !r->add_blend && !r->out) {
++    if (g->barrier && !r->add_blend && !r->out && !r->zq_out) {
+         ok = gl_enqueue(g, r);
+         r350_gl_done(&g->plat);
+         return ok;
+@@ -3223,7 +3384,9 @@ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *r)
+         glBlendEquation(GL_FUNC_ADD);
+         glBlendFunc(GL_ONE, GL_ONE);
+         gl_zstate(g, &r->z);
++        gl_zq_draw_begin(g, r);
+         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)r->nvert);
++        gl_zq_draw_end(g, r);
+         gl_zstate(g, NULL);
+         glDisable(GL_BLEND);
+ 
+@@ -3244,6 +3407,7 @@ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *r)
+         unsigned k;
+ 
+         gl_zstate(g, &r->z);
++        gl_zq_draw_begin(g, r);
+         for (k = 0; k < r->npass; k++) {
+             if (k && g->barrier) {
+                 gl_barrier(g);
+@@ -3257,9 +3421,12 @@ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *r)
+             glDrawArrays(GL_TRIANGLES, (GLint)r->pass[k],
+                          (GLsizei)(r->pass[k + 1] - r->pass[k]));
+         }
++        gl_zq_draw_end(g, r);
+     } else {
+         gl_zstate(g, &r->z);
++        gl_zq_draw_begin(g, r);
+         glDrawArrays(GL_TRIANGLES, 0, (GLsizei)r->nvert);
++        gl_zq_draw_end(g, r);
+     }
+     gl_zstate(g, NULL);
+     if (r->out) {
+@@ -3319,6 +3486,18 @@ void ati_r350_gl_tex_forget(R350GlCtx *g, unsigned slot)
+ {
+ }
+ 
++uint64_t ati_r350_gl_zq_mark(R350GlCtx *g)
++{
++    return 0;
++}
++
++bool ati_r350_gl_zq_sum(R350GlCtx *g, uint64_t ticket, bool wait,
++                        uint64_t *sum)
++{
++    *sum = 0;
++    return ticket == 0;
++}
++
+ bool ati_r350_gl_depth(R350GlCtx *g)
+ {
+     return false;
+diff --git a/hw/display/ati_r350_gl.h b/hw/display/ati_r350_gl.h
+index 452d786f86..481c937bfe 100644
+--- a/hw/display/ati_r350_gl.h
++++ b/hw/display/ati_r350_gl.h
+@@ -283,6 +283,15 @@ typedef struct R350GlReq {
+      * being killed, so the draw reads its destination as a blend does.
+      */
+     int dkeep;
++    /*
++     * Occlusion counting. `zq` adds the samples this draw passes -- the
++     * fragments that survive the program, the alpha test and the depth
++     * and stencil test -- to the backend's running count; see
++     * ati_r350_gl_zq_mark(). `zq_out`, for gl=verify, receives this
++     * draw's own count instead, read back at once.
++     */
++    int zq;
++    uint32_t *zq_out;
+ } R350GlReq;
+ 
+ typedef struct R350GlCtx R350GlCtx;
+@@ -339,6 +348,19 @@ bool ati_r350_gl_zclear(R350GlCtx *g, int x0, int y0, int w, int h,
+  */
+ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *req);
+ 
++/*
++ * The running occlusion count. The samples of counted draws are summed by
++ * host occlusion queries issued in submission order. mark() closes the
++ * queries over everything submitted so far and returns a TICKET, the
++ * number of queries issued. sum() gives the samples of every counted
++ * draw before `ticket`: with `wait` it waits for the GPU, without it it
++ * returns false while the GPU has not finished them. Tickets are summed
++ * in non-decreasing order; one below the last summed is refused.
++ */
++uint64_t ati_r350_gl_zq_mark(R350GlCtx *g);
++bool ati_r350_gl_zq_sum(R350GlCtx *g, uint64_t ticket, bool wait,
++                        uint64_t *sum);
++
+ /* release the storage of a cached texture slot; the slot reads as empty */
+ void ati_r350_gl_tex_forget(R350GlCtx *g, unsigned slot);
+ 
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index aefca7183e..ffcf31dc8e 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -114,11 +114,15 @@ typedef enum ATIR350GapKind {
+     R350_GAP_CB_FORMAT,      /* COLORFORMAT the rasteriser cannot store */
+     R350_GAP_VS_ADDR_MODE,   /* PVS operand addressing mode not modelled */
+     R350_GAP_UCP,            /* VAP_CLIP_CNTL user clip planes enabled */
++    R350_GAP_ZPASS,          /* occlusion counter use not modelled */
+     R350_GAP_MAX
+ } ATIR350GapKind;
+ 
+ #define R350_GAP_SLOTS 256
+ 
++/* dumps of the occlusion counter waiting for the GPU's count */
++#define R350_ZQ_PEND 16
++
+ /*
+  * How the "gl" property is set: whether the host-GPU backend renders a
+  * draw, and whether the software rasterizer runs alongside it as a
+@@ -152,6 +156,7 @@ typedef enum ATIR350GlFallback {
+     R350_GLF_FSPROG,        /* fragment program the translator refused */
+     R350_GLF_CBFMT,         /* 16bpp or GART colour buffer */
+     R350_GLF_ZTEST,         /* depth or stencil test */
++    R350_GLF_ZPASS,         /* counted by an occlusion query, gl-zpass=off */
+     R350_GLF_MAX
+ } ATIR350GlFallback;
+ 
+@@ -824,6 +829,31 @@ struct ATIR350State {
+     uint64_t gl_zclr_px;        /* cleared on the GPU only */
+     /* gl=verify over the depth buffer, classed as the colour is */
+     uint64_t gl_vz_draws, gl_vz_px, gl_vz_diff, gl_vz_cover_px, gl_vz_cover;
++    /*
++     * The occlusion counter (ZB_ZPASS_DATA, ZB_ZPASS_ADDR); the rules
++     * are at "ZPASS COUNTER" in ati_r350_3d.c. Engine state, except
++     * zq_draw, which the raster threads add to.
++     */
++    bool gl_zpass;              /* "gl-zpass": count queried draws on the GPU */
++    bool zq_on;                 /* reset since the last dump: counting */
++    bool zq_late;               /* drawn uncounted since the last dump */
++    bool zq_gl;                 /* GL counted a draw since the reset */
++    uint32_t zq_base;           /* the value ZB_ZPASS_DATA was given */
++    uint64_t zq_sw;             /* software samples since the reset */
++    uint64_t zq_draw;           /* the current draw's software samples */
++    uint64_t zq_t0;             /* backend ticket at the reset */
++    bool zq_cv;                 /* zq_cp is the backend's sum at zq_ct */
++    uint64_t zq_ct, zq_cp;
++    struct {
++        uint32_t addr, part;    /* where, and base + software samples */
++        unsigned swap;          /* ZB_DEPTHPITCH DEPTHENDIAN */
++        uint64_t t0, t;         /* backend tickets: reset, dump */
++    } zq_pend[R350_ZQ_PEND];
++    unsigned zq_npend;
++    uint64_t zq_resets, zq_dumps, zq_deferred, zq_gldraws, zq_swdraws;
++    uint64_t zq_offdraws, zq_reads;
++    /* gl=verify: each draw counted both ways */
++    uint64_t zq_v_draws, zq_v_bad, zq_v_sw, zq_v_gl;
+     /*
+      * Decoded textures, keyed on everything the decode depends on.
+      *
+@@ -1115,6 +1145,18 @@ const char *ati_r350_gl_rel_name(ATIR350GlRel why);
+ /* the 2D sub-tally's row label -- see ATIR350Gl2dPath */
+ const char *ati_r350_gl_2d_path_name(ATIR350Gl2dPath path);
+ 
++/*
++ * The occlusion counter; see "ZPASS COUNTER" in ati_r350_3d.c. Called
++ * by the thread that has the engine: the ZB_ZPASS_DATA and ZB_ZPASS_ADDR
++ * writes, a ZB_ZPASS_DATA read, the guest-visible points where pending
++ * dumps must have landed (settle), and reset.
++ */
++void ati_r350_zpass_reset(ATIR350State *s, uint32_t val);
++void ati_r350_zpass_dump(ATIR350State *s, uint32_t addr);
++uint32_t ati_r350_zpass_read(ATIR350State *s);
++void ati_r350_zpass_settle(ATIR350State *s);
++void ati_r350_zpass_drop(ATIR350State *s);
++
+ /*
+  * The display refresh has just snapshotted and CLEARED the VGA dirty
+  * bitmap, which is the one thing the decoded-texture cache reads to
+diff --git a/hw/display/ati_r350_regs.h b/hw/display/ati_r350_regs.h
+index 976513327b..39fc5e2c33 100644
+--- a/hw/display/ati_r350_regs.h
++++ b/hw/display/ati_r350_regs.h
+@@ -1156,8 +1156,20 @@
+ #define R300_ZB_DEPTHPITCH            0x4f24
+ #define R300_ZB_MACROTILE             (1u << 16)
+ #define R300_ZB_MICROTILE_SHIFT       17
++#define R300_ZB_DEPTHENDIAN_SHIFT     19    /* none, word, dword, half */
+ #define R300_ZB_DEPTHCLEARVALUE       0x4f28
+ #define R300_ZB_ZMASK_PITCH           0x4f34
++/*
++ * The occlusion counter. Writing ZB_ZPASS_DATA sets the count of samples
++ * that passed the depth and stencil test; writing a dword address to
++ * ZB_ZPASS_ADDR makes each pipe SU_REG_DEST selects store its count
++ * there, in the Z buffer's DEPTHENDIAN byte order. SU_REG_DEST bit 0
++ * selects pipe 0; its reset value 0xf selects every pipe.
++ */
++#define R300_SU_REG_DEST              0x42c8
++#define R300_SU_REG_DEST_P0           (1u << 0)
++#define R300_ZB_ZPASS_DATA            0x4f58
++#define R300_ZB_ZPASS_ADDR            0x4f5c
+ /* SU_CULL_MODE: cull front, cull back, front face clockwise */
+ #define R300_RE_CULL_CNTL             0x42b8
+ /*
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index da9ffbbfcd..8f9b5162dd 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -312,6 +312,11 @@ ati_r350_3d_cap(uint32_t idx, uint32_t prim, uint32_t nvtx, int x0, int y0, int
+ ati_r350_3d_gl(uint32_t prim, uint32_t nvtx, int x0, int y0, int x1, int y1, uint32_t ntri) "R300 gl draw prim=%u nvtx=%u rect(%d,%d)-(%d,%d) tris=%u"
+ ati_r350_3d_gl_fallback(const char *why, uint32_t prim, uint32_t nvtx) "R300 gl fallback %s prim=%u nvtx=%u"
+ ati_r350_3d_gl_verify(uint32_t prim, uint32_t px, uint32_t diff, uint32_t maxd, int x0, int y0, int x1, int y1) "R300 gl verify prim=%u px=%u differing=%u max=%u rect(%d,%d)-(%d,%d)"
++ati_r350_zpass_verify(uint32_t prim, uint64_t sw, uint64_t gl, int x0, int y0, int x1, int y1) "R300 zpass verify prim=%u software=%" PRIu64 " gpu=%" PRIu64 " rect(%d,%d)-(%d,%d)"
++ati_r350_zpass_reset(uint32_t val, uint64_t ticket) "ZB_ZPASS_DATA <- %u ticket=%" PRIu64
++ati_r350_zpass_dump(uint32_t addr, uint32_t dest, uint32_t part, int gl) "ZB_ZPASS_ADDR <- 0x%08x SU_REG_DEST=0x%x software count %u gpu-counted=%d"
++ati_r350_zpass_store(uint32_t addr, uint32_t val, unsigned swap) "zpass store 0x%08x <- %u swap=%u"
++ati_r350_zpass_lost(uint64_t t0, uint64_t t) "zpass gpu count unavailable tickets %" PRIu64 "..%" PRIu64
+ ati_r350_gl_open(const char *desc) "R300 gl backend: %s"
+ ati_r350_fs_program(uint32_t afirst, uint32_t nalu, uint32_t tfirst, uint32_t ntex, uint32_t nregs, int texdst, int col0, int col1, int ok) "R300 fs program alu %u+%u tex %u+%u regs=%u texdst=%d col=(%d,%d) ok=%d"
+ ati_r350_us_glsl(uint32_t afirst, uint32_t nalu, int ok, uint32_t bytes, int slot) "R300 us->glsl alu %u+%u ok=%d bytes=%u slot=%d"
+-- 
+2.54.0 (Apple Git-157)
+

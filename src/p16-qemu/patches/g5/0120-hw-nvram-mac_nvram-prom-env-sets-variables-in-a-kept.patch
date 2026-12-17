@@ -1,0 +1,154 @@
+From 2018379c75792a4622461d37d5c13aec0669d710 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 29 Sep 2026 15:42:47 +0200
+Subject: [PATCH] hw/nvram/mac_nvram: -prom-env sets variables in a kept G5
+ NVRAM
+
+The G5's nvram.img keeps its contents across starts, so -prom-env
+reached only a freshly formatted NVRAM. Its variables now replace those
+of the same name in the "common" partition of the live bank at every
+start; the others keep their saved values.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 2018379c75792a4622461d37d5c13aec0669d710
+---
+ hw/nvram/mac_nvram.c         | 79 ++++++++++++++++++++++++++++++++++++
+ hw/ppc/mac_newworld.c        |  6 ++-
+ include/hw/nvram/mac_nvram.h |  1 +
+ 3 files changed, 85 insertions(+), 1 deletion(-)
+
+diff --git a/hw/nvram/mac_nvram.c b/hw/nvram/mac_nvram.c
+index 954af21935..bc8c9f41bb 100644
+--- a/hw/nvram/mac_nvram.c
++++ b/hw/nvram/mac_nvram.c
+@@ -34,6 +34,7 @@
+ #include "qemu/cutils.h"
+ #include "qemu/module.h"
+ #include "qemu/error-report.h"
++#include "system/system.h"
+ #include "qobject/qdict.h"
+ #include "trace.h"
+ #include <zlib.h> /* for adler32 */
+@@ -383,6 +384,84 @@ bool pmac_nvram_core99_valid(MacIONVRAMState *nvr)
+     return common;
+ }
+ 
++/* True if the -prom-env list sets the variable of the "name=value" var */
++static bool prom_env_sets(const char *var)
++{
++    const char *eq = strchr(var, '=');
++    unsigned int i;
++
++    for (i = 0; eq && i < nb_prom_envs; i++) {
++        if (!strncmp(prom_envs[i], var, eq - var + 1)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/*
++ * Set the -prom-env variables in the "common" partition of the live bank
++ * of a valid Core99 NVRAM, in place of any of the same name.
++ */
++void pmac_nvram_core99_set_prom_env(MacIONVRAMState *nvr)
++{
++    g_autofree uint8_t *buf = NULL;
++    uint32_t gen_a, gen_b, off, len, size, pos, p, n;
++    uint8_t *bank, *vars;
++    unsigned int i;
++
++    if (!nb_prom_envs || !pmac_nvram_core99_valid(nvr)) {
++        return;
++    }
++    gen_a = core99_bank_generation(nvr->data);
++    gen_b = core99_bank_generation(nvr->data + MACIO_NVRAM_SIZE);
++    bank = nvr->data + (gen_a > gen_b ? 0 : MACIO_NVRAM_SIZE);
++    for (off = 0; ; off += len) {
++        len = chrp_partition_len(&bank[off]);
++        if (bank[off] == CHRP_NVPART_SYSTEM &&
++            !strncmp((const char *)&bank[off + 4], "common", 12)) {
++            break;
++        }
++    }
++    vars = &bank[off + sizeof(ChrpNvramPartHdr)];
++    size = len - sizeof(ChrpNvramPartHdr);
++    buf = g_malloc0(size);
++
++    pos = 0;
++    for (p = 0; p < size && vars[p]; p += n + 1) {
++        n = strnlen((const char *)&vars[p], size - p);
++        if (n == size - p) {
++            break;
++        }
++        if (prom_env_sets((const char *)&vars[p])) {
++            continue;
++        }
++        if (pos + n + 1 >= size) {
++            goto full;
++        }
++        memcpy(&buf[pos], &vars[p], n + 1);
++        pos += n + 1;
++    }
++    for (i = 0; i < nb_prom_envs; i++) {
++        n = strlen(prom_envs[i]);
++        if (pos + n + 1 >= size) {
++            goto full;
++        }
++        memcpy(&buf[pos], prom_envs[i], n + 1);
++        pos += n + 1;
++    }
++
++    memcpy(vars, buf, size);
++    stl_be_p(&bank[16], adler32(1, &bank[20], MACIO_NVRAM_SIZE - 20));
++    if (nvr->blk && blk_pwrite(nvr->blk, bank - nvr->data, MACIO_NVRAM_SIZE,
++                               bank, 0) < 0) {
++        error_report("%s: write of NVRAM failed", blk_name(nvr->blk));
++    }
++    return;
++
++full:
++    warn_report("NVRAM has no room for the -prom-env variables");
++}
++
+ /*
+  * Open, creating it erased if absent or empty, a default NVRAM backing
+  * file. A file of any other size is left alone and NULL returned.
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 6c2c301566..d269e86ea4 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -698,13 +698,17 @@ static void ppc_core99_init(MachineState *machine)
+     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, nvram_addr);
+     nvr = MACIO_NVRAM(dev);
+     if (machine_arch == ARCH_MAC99_U3) {
+-        /* Keep what the file holds unless the firmware could not use it */
++        /*
++         * Keep what the file holds unless the firmware could not use it;
++         * -prom-env variables override the saved ones
++         */
+         if (!pmac_nvram_core99_valid(nvr)) {
+             if (nvr->blk && nvr->data[0] != 0xff) {
+                 warn_report("NVRAM image holds no valid bank, reformatting it");
+             }
+             pmac_format_nvram_core99(nvr);
+         }
++        pmac_nvram_core99_set_prom_env(nvr);
+     } else {
+         pmac_format_nvram_partition(nvr, MACIO_NVRAM_SIZE);
+     }
+diff --git a/include/hw/nvram/mac_nvram.h b/include/hw/nvram/mac_nvram.h
+index 80cc6f8ab2..e485df9c4f 100644
+--- a/include/hw/nvram/mac_nvram.h
++++ b/include/hw/nvram/mac_nvram.h
+@@ -55,6 +55,7 @@ struct MacIONVRAMState {
+ void pmac_format_nvram_partition(MacIONVRAMState *nvr, int len);
+ void pmac_format_nvram_core99(MacIONVRAMState *nvr);
+ bool pmac_nvram_core99_valid(MacIONVRAMState *nvr);
++void pmac_nvram_core99_set_prom_env(MacIONVRAMState *nvr);
+ BlockBackend *macio_nvram_default_blk(const char *filename, uint32_t size,
+                                       uint8_t fill);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

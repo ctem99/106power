@@ -1,0 +1,103 @@
+From 5d9185b4c2a3bd0defeaeb73fbaaa37c2b3b7edb Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 09:16:01 +0200
+Subject: [PATCH] hw/display/ati: R100 2D microtiles at 8 and 16 bpp
+
+A microtile is 32 bytes: 8x4 pixels at 8bpp, 8x2 at 16bpp, 4x2 at
+32bpp, the layout the texture unit already reads. Mac OS X uploads
+microtiled 8bpp mipmaps with the 2D engine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 5d9185b4c2a3bd0defeaeb73fbaaa37c2b3b7edb
+---
+ hw/display/ati_2d.c  | 10 +++++++---
+ hw/display/ati_3d.c  | 17 +++++++++++++++++
+ hw/display/ati_int.h |  1 +
+ 3 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/hw/display/ati_2d.c b/hw/display/ati_2d.c
+index 1a8a4b069b..bc292e47a4 100644
+--- a/hw/display/ati_2d.c
++++ b/hw/display/ati_2d.c
+@@ -422,8 +422,9 @@ static bool ati_2d_prepare_surface(ATIVGAState *s, const ATI2DCtx *ctx,
+             for (unsigned int col = 0; col < rect->width * bypp; ) {
+                 uint64_t offset, physical;
+                 uint32_t xbyte = rect->x * bypp + col;
++                unsigned int run = ati_2d_tile_run(bypp, tile);
+                 unsigned int count = MIN(rect->width * bypp - col,
+-                                         16 - (xbyte & 15));
++                                         run - (xbyte & (run - 1)));
+ 
+                 if (!ati_2d_tile_offset(s, address, stride, bypp, tile, xbyte,
+                                         rect->y + row, &offset) ||
+@@ -1205,7 +1206,9 @@ static bool ati_2d_tiled_access(ATIVGAState *s, const ATI2DCtx *ctx,
+ 
+     for (uint64_t done = 0; done < length; ) {
+         uint64_t offset, physical;
+-        unsigned int count = MIN(length - done, 16 - ((xbyte + done) & 15));
++        unsigned int run = ati_2d_tile_run(ctx->bpp / 8, tile);
++        unsigned int count = MIN(length - done,
++                                 run - ((xbyte + done) & (run - 1)));
+ 
+         if (!ati_2d_tile_offset(s, address, stride, ctx->bpp / 8, tile,
+                                 xbyte + done, y, &offset)) {
+@@ -1407,7 +1410,8 @@ static bool ati_2d_surface_vram_bounds(const ATI2DCtx *ctx, bool source,
+     for (unsigned int y = 0; y < rect->height; y++) {
+         for (unsigned int done = 0; done < bytes; ) {
+             unsigned int x = rect->x * cpp + done;
+-            unsigned int length = MIN(bytes - done, 16 - (x & 15));
++            unsigned int run = ati_2d_tile_run(cpp, tile);
++            unsigned int length = MIN(bytes - done, run - (x & (run - 1)));
+             uint64_t offset, physical;
+ 
+             if (!ati_2d_tile_offset(ctx->s, address, stride, cpp, tile,
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index f775e06545..9a80b2f5b1 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -1476,6 +1476,12 @@ static R100Color r100_decode_yuv422(const uint8_t pair[4],
+     };
+ }
+ 
++/* Bytes of a tiled row that stay contiguous in memory */
++unsigned int ati_2d_tile_run(unsigned int cpp, unsigned int tile)
++{
++    return tile == 2 && cpp == 1 ? 8 : 16;
++}
++
+ /*
+  * Byte coordinates keep the macro layout independent of pixel depth.  The
+  * returned offset is relative to base, which also selects the Radeon macro
+@@ -1496,6 +1502,17 @@ bool ati_2d_tile_offset(const ATIVGAState *s, uint32_t base, uint32_t pitch,
+     }
+     if (s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_PF) {
+         return false;
++    } else if (tile == 2 && cpp < 4) {
++        /* 32-byte microtiles: 8bpp 8x4, 16bpp 8x2 */
++        unsigned int row_bytes = cpp == 1 ? 8 : 16;
++        unsigned int rows = 32 / row_bytes;
++
++        if (pitch % row_bytes) {
++            return false;
++        }
++        address = (uint64_t)(y / rows) * pitch * rows +
++                  (uint64_t)(xbyte / row_bytes) * 32 +
++                  (y % rows) * row_bytes + xbyte % row_bytes;
+     } else if (tile & 2) {
+         /* R100 destination microtiles use two rows of sixteen bytes. */
+         if (cpp != 4 || (pitch & 127)) {
+diff --git a/hw/display/ati_int.h b/hw/display/ati_int.h
+index a026b42c5b..a9e5214520 100644
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -305,6 +305,7 @@ static inline bool ati_has_rv100_3d(const ATIVGAState *s)
+ 
+ const char *ati_reg_name(int num);
+ 
++unsigned int ati_2d_tile_run(unsigned int cpp, unsigned int tile);
+ bool ati_2d_tile_offset(const ATIVGAState *s, uint32_t base, uint32_t pitch,
+                          unsigned int cpp, unsigned int tile,
+                          uint32_t xbyte, uint32_t y, uint64_t *offset);
+-- 
+2.54.0 (Apple Git-157)
+

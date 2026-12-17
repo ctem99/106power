@@ -1,0 +1,48 @@
+From 626f78925aa882902ce9b9516d821fd9972690b0 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Wed, 14 Oct 2026 08:08:17 +0200
+Subject: [PATCH] hw/net/sungem: stop receiving when the RX ring is empty
+
+The device owns descriptors from the completion index up to kick - 1, so
+there are none when the two are equal. The old check stopped only one
+short of kick and treated an equal pair as a free ring: a frame arriving
+after RX DMA was enabled but before the first kick ran the completion
+index past kick and wrote frames to the zeroed buffer addresses of
+descriptors the driver had not posted, i.e. to physical page 0. Deliver
+queued frames once a kick posts buffers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 626f78925aa882902ce9b9516d821fd9972690b0
+---
+ hw/net/sungem.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/hw/net/sungem.c b/hw/net/sungem.c
+index e453b269fa..1c522028e5 100644
+--- a/hw/net/sungem.c
++++ b/hw/net/sungem.c
+@@ -440,9 +440,10 @@ static void sungem_tx_kick(SunGEMState *s)
+     sungem_update_status(s, GREG_STAT_TXALL, true);
+ }
+ 
++/* Descriptors done..kick-1 belong to the device; none when they meet */
+ static bool sungem_rx_full(SunGEMState *s, uint32_t kick, uint32_t done)
+ {
+-    return kick == ((done + 1) & s->rx_mask);
++    return (kick & s->rx_mask) == (done & s->rx_mask);
+ }
+ 
+ static bool sungem_can_receive(NetClientState *nc)
+@@ -1035,6 +1036,9 @@ static void sungem_mmio_rxdma_write(void *opaque, hwaddr addr, uint64_t val,
+     switch (addr) {
+     case RXDMA_KICK:
+         trace_sungem_rx_kick(val);
++        if (sungem_can_receive(qemu_get_queue(s->nic))) {
++            qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        }
+         break;
+     case RXDMA_CFG:
+         sungem_update_masks(s);
+-- 
+2.54.0 (Apple Git-157)
+

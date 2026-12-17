@@ -1,0 +1,35 @@
+From 3929dbe07ee06c468238386a095f7390656f484d Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Mon, 5 Oct 2026 14:40:12 +0200
+Subject: [PATCH] hw/display/ati_r350_gl: offset the coordinate block per pass
+
+A general-form draw split into several passes is issued as one
+glDrawArrays per pass, and gl_PrimitiveID restarts at 0 in each, so
+every pass after the first read the coordinates of the first
+triangles. Set u_tcbase to the first triangle of the pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 3929dbe07ee06c468238386a095f7390656f484d
+---
+ hw/display/ati_r350_gl.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/hw/display/ati_r350_gl.c b/hw/display/ati_r350_gl.c
+index 2afa92cac7..5183a8e2d4 100644
+--- a/hw/display/ati_r350_gl.c
++++ b/hw/display/ati_r350_gl.c
+@@ -3964,6 +3964,11 @@ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *r)
+                                     r->x0, r->y0, r->w, r->h);
+                 glActiveTexture(GL_TEXTURE0);
+             }
++            if (r->tcx) {
++                /* gl_PrimitiveID restarts at 0 in every draw call */
++                glUniform1i(p->u_tcbase,
++                            (GLint)(r->pass[k] / 3 * r->tc_stride));
++            }
+             glDrawArrays(GL_TRIANGLES, (GLint)r->pass[k],
+                          (GLsizei)(r->pass[k + 1] - r->pass[k]));
+         }
+-- 
+2.54.0 (Apple Git-157)
+

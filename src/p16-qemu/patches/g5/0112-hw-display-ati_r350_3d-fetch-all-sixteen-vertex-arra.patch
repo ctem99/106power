@@ -1,0 +1,73 @@
+From 359370d04536033a45fc3ceebc5ae2158b92e041 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 29 Sep 2026 07:17:05 +0200
+Subject: [PATCH] hw/display/ati_r350_3d: fetch all sixteen vertex arrays
+
+Only four bound arrays and four stream elements were fetched, and a
+vertex was capped at sixteen dwords. A vertex program reading a fifth
+attribute (position, normal, tangent and two coordinate sets) got the
+(0,0,0,1) default for it. The hardware binds sixteen arrays into
+sixteen input registers of up to four dwords.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 359370d04536033a45fc3ceebc5ae2158b92e041
+---
+ hw/display/ati_r350_3d.c   | 6 +++---
+ hw/display/ati_r350_regs.h | 9 +++++----
+ 2 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 55cf77b4d7..a0f5b81452 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -6663,7 +6663,7 @@ static void r300_draw_aos(ATIR350State *s, uint32_t vf, const uint16_t *idx)
+             nfetch = MAX(nfetch, idx[i] + 1u);
+         }
+     }
+-    if (!nvtx || !vsize || vsize > 16) {
++    if (!nvtx || !vsize || vsize > R300_VTX_DWORDS_MAX) {
+         trace_ati_r350_3d_skip(vf, vsize, nvtx);
+         return;
+     }
+@@ -6698,7 +6698,7 @@ static void r300_draw_aos(ATIR350State *s, uint32_t vf, const uint16_t *idx)
+         uint32_t *arr[R300_AOS_MAX] = { NULL };
+         size_t span[R300_AOS_MAX], total = 0;
+         R300TexSrc ts[R300_TEXCOORDS];
+-        uint32_t dw[16];
++        uint32_t dw[R300_VTX_DWORDS_MAX];
+ 
+         /*
+          * Each array outside VRAM is fetched whole before the walk; VRAM
+@@ -6735,7 +6735,7 @@ static void r300_draw_aos(ATIR350State *s, uint32_t vf, const uint16_t *idx)
+             for (a = 0; a < narr; a++) {
+                 unsigned base = n;
+ 
+-                for (c = 0; c < size[a] && n < 16; c++) {
++                for (c = 0; c < size[a] && n < R300_VTX_DWORDS_MAX; c++) {
+                     uint32_t card = addr[a] + (vi * stride[a] + c) * 4;
+                     uint32_t val = arr[a] ? arr[a][vi * stride[a] + c]
+                                           : ati_r350_mc_read32(s, card);
+diff --git a/hw/display/ati_r350_regs.h b/hw/display/ati_r350_regs.h
+index dd6508f446..4e7662cb69 100644
+--- a/hw/display/ati_r350_regs.h
++++ b/hw/display/ati_r350_regs.h
+@@ -1169,11 +1169,12 @@
+ #define R300_VAP_AOS_STRIDE_MASK      0x7f    /* dwords to the next vertex */
+ #define R300_VAP_AOS_ODD_SHIFT        16      /* the pair's second array */
+ /*
+- * How many of them this model fetches. The hardware allows sixteen;
+- * four covers every layout seen in a capture and keeps one vertex
+- * program input register per array, which is what the inputs are.
++ * How many of them this model fetches: all sixteen the hardware allows,
++ * one vertex program input register per array.
+  */
+-#define R300_AOS_MAX                  4
++#define R300_AOS_MAX                  16
++/* dwords of one fetched vertex: sixteen elements of up to four */
++#define R300_VTX_DWORDS_MAX           64
+ #define R300_VAP_PVS_UPLOAD_ADDRESS   0x2200
+ /*
+  * UPLOAD_ADDRESS is a vector index into the vertex shader's storage:
+-- 
+2.54.0 (Apple Git-157)
+

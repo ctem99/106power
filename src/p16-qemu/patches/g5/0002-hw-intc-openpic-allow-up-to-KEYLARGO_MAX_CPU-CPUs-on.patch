@@ -1,0 +1,31 @@
+From ea07f58e32ba294e11ff58d5c25f09fed08242b8 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 06:53:29 +0200
+Subject: [PATCH] hw/intc/openpic: allow up to KEYLARGO_MAX_CPU CPUs on
+ KeyLargo
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu ea07f58e32ba294e11ff58d5c25f09fed08242b8
+---
+ hw/intc/openpic.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/hw/intc/openpic.c b/hw/intc/openpic.c
+index 99d2a1e65e..48450ee836 100644
+--- a/hw/intc/openpic.c
++++ b/hw/intc/openpic.c
+@@ -1581,8 +1581,9 @@ static void openpic_realize(DeviceState *dev, Error **errp)
+         opp->brr1 = -1;
+         opp->mpic_mode_mask = GCR_MODE_MIXED;
+ 
+-        if (opp->nb_cpus != 1) {
+-            error_setg(errp, "Only UP supported today");
++        if (opp->nb_cpus > KEYLARGO_MAX_CPU) {
++            error_setg(errp, "KeyLargo OpenPIC supports at most %d CPUs",
++                       KEYLARGO_MAX_CPU);
+             return;
+         }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

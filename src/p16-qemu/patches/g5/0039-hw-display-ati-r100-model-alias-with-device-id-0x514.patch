@@ -1,0 +1,65 @@
+From 3e77cab915ed822c10345053b5abc3130e425f77 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 01:01:49 +0200
+Subject: [PATCH] hw/display/ati: r100 model alias with device id 0x5144
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 3e77cab915ed822c10345053b5abc3130e425f77
+---
+ hw/display/ati.c     | 3 ++-
+ hw/display/ati_int.h | 6 +++++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+index d5910b34f9..7b17758dbc 100644
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -83,6 +83,7 @@ static const struct {
+ } ati_model_aliases[] = {
+     { "rage128p", PCI_DEVICE_ID_ATI_RAGE128_PF },
+     { "rv100", PCI_DEVICE_ID_ATI_RADEON_QY },
++    { "r100", PCI_DEVICE_ID_ATI_RADEON_QD },
+     { "es1000", PCI_DEVICE_ID_ATI_ES1000 },
+ };
+ 
+@@ -2733,7 +2734,7 @@ static void ati_vga_realize(PCIDevice *dev, Error **errp)
+     if (s->dev_id != PCI_DEVICE_ID_ATI_RAGE128_PF &&
+         !ati_is_rv100_family(s)) {
+         error_setg(errp, "Unknown ATI VGA device id, "
+-                   "only 0x5046, 0x5159 and 0x515e are supported");
++                   "only 0x5046, 0x5144, 0x5159 and 0x515e are supported");
+         return;
+     }
+     pci_set_word(dev->config + PCI_DEVICE_ID, s->dev_id);
+diff --git a/hw/display/ati_int.h b/hw/display/ati_int.h
+index 093f8715d0..d577db21e2 100644
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -31,6 +31,8 @@
+ #define PCI_DEVICE_ID_ATI_RAGE128_PF 0x5046
+ /* Radeon RV100 (VE) */
+ #define PCI_DEVICE_ID_ATI_RADEON_QY 0x5159
++/* R100 Radeon QD; hardware TCL not modelled */
++#define PCI_DEVICE_ID_ATI_RADEON_QD 0x5144
+ /* Radeon RN50 / ES1000 */
+ #define PCI_DEVICE_ID_ATI_ES1000 0x515e
+ 
+@@ -280,12 +282,14 @@ struct ATIVGAState {
+ static inline bool ati_is_rv100_family(const ATIVGAState *s)
+ {
+     return s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY ||
++           s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QD ||
+            s->dev_id == PCI_DEVICE_ID_ATI_ES1000;
+ }
+ 
+ static inline bool ati_has_rv100_3d(const ATIVGAState *s)
+ {
+-    return s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY;
++    return s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QY ||
++           s->dev_id == PCI_DEVICE_ID_ATI_RADEON_QD;
+ }
+ 
+ const char *ati_reg_name(int num);
+-- 
+2.54.0 (Apple Git-157)
+

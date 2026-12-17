@@ -1,0 +1,41 @@
+From 989b50012ea249802e3c6fcff6d13e50e06a85f2 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 26 Sep 2026 19:49:33 +0200
+Subject: [PATCH] hw/display/ati_r350: indirect buffers up to 2^23 dwords
+
+CP_IB_BUFSZ is 23 bits wide. The ppc64 GL driver dispatches
+130K-dword indirect buffers; the 64K limit dropped them whole.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 989b50012ea249802e3c6fcff6d13e50e06a85f2
+---
+ hw/display/ati_r350.c | 6 +-----
+ 1 file changed, 1 insertion(+), 5 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index ce36759df0..f8d91baf25 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -1910,7 +1910,7 @@ static void ati_r350_reg_write32(ATIR350State *s, uint32_t base,
+     case R350_CP_IB_BUFSZ:
+         s->regs[base >> 2] = val;
+         ati_r350_pm4_indirect(s, s->regs[R350_CP_IB_BASE >> 2] & ~3u,
+-                              val & 0x1ffff);
++                              val & 0x7fffff);
+         break;
+     case R350_PM4_MICROCODE_ADDR:
+         s->pm4_ucode_waddr = val & (R350_PM4_MICROCODE_WORDS - 1);
+@@ -3206,10 +3206,6 @@ static void ati_r350_pm4_indirect(ATIR350State *s, uint32_t offset,
+ 
+     trace_ati_r350_pm4_indirect(offset, dwords,
+         dwords ? ati_r350_mc_read32(s, offset) : 0);
+-    if (dwords > 0x10000) {
+-        /* bogus size -- a real IB is at most a few KB */
+-        return;
+-    }
+     for (i = 0; i < dwords; i++) {
+         uint32_t val = ati_r350_mc_read32(s, offset + i * 4);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

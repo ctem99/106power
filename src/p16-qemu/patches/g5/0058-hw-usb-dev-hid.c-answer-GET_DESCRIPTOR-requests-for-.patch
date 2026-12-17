@@ -1,0 +1,60 @@
+From 5ebf90889bea36143311a6d1089628ac4333b6d3 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 8 Aug 2026 23:51:40 +0200
+Subject: [PATCH] hw/usb/dev-hid.c: answer GET_DESCRIPTOR requests for the HID
+ class descriptor itself
+
+Mac OS X 10.0/10.1's USB stack requests the HID class descriptor (type
+0x21) explicitly during device enumeration, separately from its Report
+sub-descriptor (type 0x22, already handled). QEMU's generic USB
+descriptor framework (hw/usb/desc.c) only answers standard
+Device/Configuration/String descriptor requests, so this interface-level
+class-specific request fell through to the unhandled default case and
+STALLed -- stalling the whole device out during enumeration, which is
+why the mouse (and keyboard) never worked under these two OS versions.
+
+The fix serves the raw HID descriptor bytes already present as the
+interface's first "other" descriptor (the same data block
+0xff85dfc0-style capability descriptors elsewhere in this project use
+as their template -- here just a real, standard USB HID descriptor,
+9 bytes, already defined per-device in desc_iface_mouse/tablet/keyboard).
+
+User-verified: USB mouse now works under a fresh OS X 10.0.3 boot on
+PowerMac3,4, previously a longstanding, unresolved issue.
+Origin: tools/qemu/cat7-qemu 5ebf90889bea36143311a6d1089628ac4333b6d3
+---
+ hw/usb/dev-hid.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/hw/usb/dev-hid.c b/hw/usb/dev-hid.c
+index ae19d60203..b917dae08d 100644
+--- a/hw/usb/dev-hid.c
++++ b/hw/usb/dev-hid.c
+@@ -588,6 +588,24 @@ static void usb_hid_handle_control(USBDevice *dev, USBPacket *p,
+         /* hid specific requests */
+     case InterfaceRequest | USB_REQ_GET_DESCRIPTOR:
+         switch (value >> 8) {
++        case USB_DT_HID:
++            /*
++             * The HID class descriptor itself (as opposed to its Report
++             * sub-descriptor, case 0x22 below) -- Mac OS X 10.0/10.1's USB
++             * stack requests this explicitly during enumeration, and stalls
++             * out the whole device if it isn't answered. It's the first
++             * "other" descriptor attached to this interface.
++             */
++            if (dev->config && dev->config->nif &&
++                dev->config->ifs[0].ndesc &&
++                dev->config->ifs[0].descs[0].data) {
++                const uint8_t *hid_desc = dev->config->ifs[0].descs[0].data;
++                int hid_len = MIN(hid_desc[0], length);
++                memcpy(data, hid_desc, hid_len);
++                p->actual_length = hid_len;
++                break;
++            }
++            goto fail;
+         case 0x22:
+             if (hs->kind == HID_MOUSE) {
+                 memcpy(data, qemu_mouse_hid_report_descriptor,
+-- 
+2.54.0 (Apple Git-157)
+

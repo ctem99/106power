@@ -1,0 +1,91 @@
+From 3d2256944ef5c82ac7eeaf1bbc63053cc7cbdf84 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 4 Oct 2026 07:34:40 +0200
+Subject: [PATCH] accel/tcg: take the BQL for MMIO only when the region needs
+ it
+
+A region marked with memory_region_enable_lockless_io() was still
+dispatched with the BQL held under TCG; only the physmem path honoured
+the flag. The load and store slow paths now skip the BQL for such
+regions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 3d2256944ef5c82ac7eeaf1bbc63053cc7cbdf84
+---
+ accel/tcg/cputlb.c | 18 ++++++++++++------
+ 1 file changed, 12 insertions(+), 6 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 7f7c208ba1..aaa1729f22 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1920,6 +1920,12 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+  * We don't bother with this widened value for SOFTMMU_CODE_ACCESS.
+  */
+ 
++/* The BQL around a device access, unless the region does its own locking. */
++static inline BQLLockAuto *mmio_bql_lock(MemoryRegion *mr)
++{
++    return mr->lockless_io ? NULL : bql_auto_lock(__FILE__, __LINE__);
++}
++
+ /**
+  * do_ld_mmio_beN:
+  * @cpu: generic cpu state
+@@ -1929,7 +1935,7 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
+  * @size: number of bytes
+  * @mmu_idx: virtual address context
+  * @ra: return address into tcg generated code, or 0
+- * Context: BQL held
++ * Context: BQL held, unless the region is lockless_io
+  *
+  * Load @size bytes from @addr, which is memory-mapped i/o.
+  * The bytes are concatenated in big-endian order with @ret_be.
+@@ -1981,7 +1987,7 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
+-    BQL_LOCK_GUARD();
++    g_autoptr(BQLLockAuto) bql G_GNUC_UNUSED = mmio_bql_lock(mr);
+     return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                            type, ra, mr, mr_offset);
+ }
+@@ -2000,7 +2006,7 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
+-    BQL_LOCK_GUARD();
++    g_autoptr(BQLLockAuto) bql G_GNUC_UNUSED = mmio_bql_lock(mr);
+     a = int_ld_mmio_beN(cpu, full, ret_be, addr, size - 8, mmu_idx,
+                         MMU_DATA_LOAD, ra, mr, mr_offset);
+     b = int_ld_mmio_beN(cpu, full, ret_be, addr + size - 8, 8, mmu_idx,
+@@ -2442,7 +2448,7 @@ static Int128 do_ld16_mmu(CPUState *cpu, vaddr addr,
+  * @size: number of bytes
+  * @mmu_idx: virtual address context
+  * @ra: return address into tcg generated code, or 0
+- * Context: BQL held
++ * Context: BQL held, unless the region is lockless_io
+  *
+  * Store @size bytes at @addr, which is memory-mapped i/o.
+  * The bytes to store are extracted in little-endian order from @val_le;
+@@ -2495,7 +2501,7 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
+-    BQL_LOCK_GUARD();
++    g_autoptr(BQLLockAuto) bql G_GNUC_UNUSED = mmio_bql_lock(mr);
+     return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+                            ra, mr, mr_offset);
+ }
+@@ -2513,7 +2519,7 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
+     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+     mr = section->mr;
+ 
+-    BQL_LOCK_GUARD();
++    g_autoptr(BQLLockAuto) bql G_GNUC_UNUSED = mmio_bql_lock(mr);
+     int_st_mmio_leN(cpu, full, int128_getlo(val_le), addr, 8,
+                     mmu_idx, ra, mr, mr_offset);
+     return int_st_mmio_leN(cpu, full, int128_gethi(val_le), addr + 8,
+-- 
+2.54.0 (Apple Git-157)
+

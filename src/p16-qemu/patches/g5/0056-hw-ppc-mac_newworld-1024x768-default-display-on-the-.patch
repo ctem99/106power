@@ -1,0 +1,31 @@
+From 9ea89aa7081000f60714bd3cc14c553d517f0bf9 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 26 Sep 2026 06:14:43 +0200
+Subject: [PATCH] hw/ppc/mac_newworld: 1024x768 default display on the U3
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 9ea89aa7081000f60714bd3cc14c553d517f0bf9
+---
+ hw/ppc/mac_newworld.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index dd54ce2b92..5ee8d53aa0 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -625,10 +625,10 @@ static void ppc_core99_init(MachineState *machine)
+     pci_vga_init(pci_bus);
+ 
+     if (!graphic_width) {
+-        graphic_width = 800;
++        graphic_width = machine_arch == ARCH_MAC99_U3 ? 1024 : 800;
+     }
+     if (!graphic_height) {
+-        graphic_height = 600;
++        graphic_height = machine_arch == ARCH_MAC99_U3 ? 768 : 600;
+     }
+     if (!graphic_depth) {
+         graphic_depth = 32;
+-- 
+2.54.0 (Apple Git-157)
+

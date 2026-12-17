@@ -1,0 +1,63 @@
+From 6fa31cdc6629573ff04bcd3ed492fc6f5656a79a Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Wed, 23 Sep 2026 12:11:00 +0200
+Subject: [PATCH] hw/ide/atapi: return the full INQUIRY allocation length
+
+cmd_inquiry() ended the data phase after the 36-byte standard page even
+when the guest asked for more. Mac OS X DP4's AppleUltra66ATA sizes its
+buffer from the allocation length it sent (96); a short data-in transfer
+is then rewritten to kIOReturnUnderrun after the command has already
+completed, and the ATAPI nub is dropped with nothing logged, so the CD
+never appears and the kernel waits for a root device forever.
+
+Zero-pad the standard page to the requested length. buf[4] still reports
+the true additional length, and the EVPD pages are unchanged.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 6fa31cdc6629573ff04bcd3ed492fc6f5656a79a
+---
+ hw/ide/atapi.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/hw/ide/atapi.c b/hw/ide/atapi.c
+index e845e9326b..bee4485bc1 100644
+--- a/hw/ide/atapi.c
++++ b/hw/ide/atapi.c
+@@ -701,6 +701,7 @@ static void cmd_inquiry(IDEState *s, uint8_t *buf)
+     unsigned idx = 0;
+     unsigned size_idx;
+     unsigned preamble_len;
++    unsigned pad_to = 0;
+ 
+     /* If the EVPD (Enable Vital Product Data) bit is set in byte 1,
+      * we are being asked for a specific page of info indicated by byte 2. */
+@@ -805,10 +806,26 @@ static void cmd_inquiry(IDEState *s, uint8_t *buf)
+         padstr8(buf + 16, 16, "QEMU DVD-ROM");
+         padstr8(buf + 32, 4, s->version);
+         idx = 36;
++        /*
++         * Return the full allocation length, zero-padded past the
++         * 36-byte standard page, as real drives do. Transferring only
++         * the bytes we populate is spec-legal, but a driver that sized
++         * its buffer from the allocation length can treat the short
++         * data phase as an error after the fact: the command completes
++         * normally, then the transferred count is compared against the
++         * requested one and rewritten to an underrun status, so the
++         * device is dropped with nothing logged. buf[size_idx] still
++         * reports the true additional length.
++         */
++        pad_to = max_len;
+     }
+ 
+  out:
+     buf[size_idx] = idx - preamble_len;
++    if (pad_to > idx) {
++        memset(buf + idx, 0, pad_to - idx);
++        idx = pad_to;
++    }
+     ide_atapi_cmd_reply(s, idx, max_len);
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

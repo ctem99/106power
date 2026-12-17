@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 06:53:29 +0200
+Subject: [PATCH] hw/misc/macio/gpio: KeyLargo CPU soft-reset lines
+
+extint-gpio3/4/15/16 are the CPU0-3 soft-reset lines. Every write to
+them propagates to an output line. The CPU1-3 aliases are only active
+up to the nb-cpus property; on boards without those CPUs the pins
+carry other functions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu d7f7a848aae2c45cd403f0d40647e24614b0a4c4
+Ported: keeps 11.1.4's nmi_monitor_handler hook (the NMI interface of QEMU 11.2 is not in 11.1.4)
+---
+ hw/misc/macio/gpio.c         | 34 ++++++++++++++++++++++++++++++----
+ include/hw/misc/macio/gpio.h | 13 ++++++++++++-
+ 2 files changed, 42 insertions(+), 5 deletions(-)
+
+diff --git a/hw/misc/macio/gpio.c b/hw/misc/macio/gpio.c
+index 1a7c534d65..737b36e0fa 100644
+--- a/hw/misc/macio/gpio.c
++++ b/hw/misc/macio/gpio.c
+@@ -56,7 +56,9 @@ void macio_set_gpio(MacIOGPIOState *s, uint32_t gpio, bool state)
+         new_reg |= IN_DATA;
+     }
+ 
+-    if (new_reg == s->gpio_regs[gpio]) {
++    /* CPU soft-reset lines propagate every write, changed or not */
++    if (gpio != 3 && gpio != 4 && gpio != 15 && gpio != 16 &&
++        new_reg == s->gpio_regs[gpio]) {
+         return;
+     }
+ 
+@@ -71,7 +73,11 @@ void macio_set_gpio(MacIOGPIOState *s, uint32_t gpio, bool state)
+ 
+     switch (gpio) {
+     case 1:
+-        /* Level low */
++    case 3:
++    case 4:
++    case 15:
++    case 16:
++        /* Level low; 3/4/15/16 are the CPU0-3 soft-reset lines */
+         if (!state) {
+             trace_macio_gpio_irq_assert(gpio);
+             qemu_irq_raise(s->gpio_extirqs[gpio]);
+@@ -120,7 +126,19 @@ static void macio_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+             ibit = s->gpio_regs[addr] & IN_DATA;
+         }
+ 
+-        s->gpio_regs[addr] = value | ibit;
++        /* Pins of absent CPUs carry other functions (e.g. speaker id) */
++        if (s->nb_cpus > 1 &&
++            addr == (KL_GPIO_RESET_CPU1 - KEYLARGO_GPIO_EXTINT_0)) {
++            macio_set_gpio(s, 4, !(value & OUT_ENABLE) || (ibit != 0));
++        } else if (s->nb_cpus > 2 &&
++                   addr == (KL_GPIO_RESET_CPU2 - KEYLARGO_GPIO_EXTINT_0)) {
++            macio_set_gpio(s, 15, !(value & OUT_ENABLE) || (ibit != 0));
++        } else if (s->nb_cpus > 3 &&
++                   addr == (KL_GPIO_RESET_CPU3 - KEYLARGO_GPIO_EXTINT_0)) {
++            macio_set_gpio(s, 16, !(value & OUT_ENABLE) || (ibit != 0));
++        } else {
++            s->gpio_regs[addr] = value | ibit;
++        }
+     }
+ }
+ 
+@@ -160,7 +178,7 @@ static void macio_gpio_init(Object *obj)
+     MacIOGPIOState *s = MACIO_GPIO(obj);
+     int i;
+ 
+-    for (i = 0; i < 10; i++) {
++    for (i = 0; i < KEYLARGO_GPIO_EXTINT_CNT; i++) {
+         sysbus_init_irq(sbd, &s->gpio_extirqs[i]);
+     }
+ 
+@@ -169,6 +187,10 @@ static void macio_gpio_init(Object *obj)
+     sysbus_init_mmio(sbd, &s->gpiomem);
+ }
+ 
++static const Property macio_gpio_properties[] = {
++    DEFINE_PROP_UINT32("nb-cpus", MacIOGPIOState, nb_cpus, 1),
++};
++
+ static const VMStateDescription vmstate_macio_gpio = {
+     .name = "macio_gpio",
+     .version_id = 0,
+@@ -186,6 +208,9 @@ static void macio_gpio_reset(DeviceState *dev)
+ 
+     /* GPIO 1 is up by default */
+     macio_set_gpio(s, 1, true);
++
++    /* CPU0 runs; CPU1-3 stay in reset until the guest releases them */
++    macio_set_gpio(s, 3, true);
+ }
+ 
+ static void macio_gpio_nmi(NMIState *n, int cpu_index, Error **errp)
+@@ -201,6 +226,7 @@ static void macio_gpio_class_init(ObjectClass *oc, const void *data)
+ 
+     device_class_set_legacy_reset(dc, macio_gpio_reset);
+     dc->vmsd = &vmstate_macio_gpio;
++    device_class_set_props(dc, macio_gpio_properties);
+     nc->nmi_monitor_handler = macio_gpio_nmi;
+ }
+ 
+diff --git a/include/hw/misc/macio/gpio.h b/include/hw/misc/macio/gpio.h
+index 157ea0659b..b219f7eb54 100644
+--- a/include/hw/misc/macio/gpio.h
++++ b/include/hw/misc/macio/gpio.h
+@@ -30,6 +30,16 @@
+ #include "hw/core/sysbus.h"
+ #include "qom/object.h"
+ 
++#define KEYLARGO_GPIO_EXTINT_CNT 18
++
++/* KeyLargo GPIO register offsets used for SMP CPU reset control */
++#define KEYLARGO_GPIO_EXTINT_0        0x58
++
++#define KL_GPIO_RESET_CPU0             (KEYLARGO_GPIO_EXTINT_0 + 0x03)
++#define KL_GPIO_RESET_CPU1             (KEYLARGO_GPIO_EXTINT_0 + 0x04)
++#define KL_GPIO_RESET_CPU2             (KEYLARGO_GPIO_EXTINT_0 + 0x0f)
++#define KL_GPIO_RESET_CPU3             (KEYLARGO_GPIO_EXTINT_0 + 0x10)
++
+ #define TYPE_MACIO_GPIO "macio-gpio"
+ OBJECT_DECLARE_SIMPLE_TYPE(MacIOGPIOState, MACIO_GPIO)
+ 
+@@ -39,9 +49,10 @@ struct MacIOGPIOState {
+     /*< public >*/
+ 
+     MemoryRegion gpiomem;
+-    qemu_irq gpio_extirqs[10];
++    qemu_irq gpio_extirqs[KEYLARGO_GPIO_EXTINT_CNT];
+     uint8_t gpio_levels[8];
+     uint8_t gpio_regs[36]; /* XXX Check count */
++    uint32_t nb_cpus;
+ };
+ 
+ void macio_set_gpio(MacIOGPIOState *s, uint32_t gpio, bool state);
+-- 
+2.54.0 (Apple Git-157)
+

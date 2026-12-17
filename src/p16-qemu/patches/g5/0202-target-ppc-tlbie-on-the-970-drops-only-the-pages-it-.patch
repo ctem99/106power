@@ -1,0 +1,317 @@
+From 70668cf600a27eec2b582daaa687f5d844420a2a Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Wed, 14 Oct 2026 22:27:53 +0200
+Subject: [PATCH] target/ppc: tlbie on the 970 drops only the pages it names
+
+A tlbie on the 64-bit bridge MMU flushed the whole TLB of every CPU at
+the next ptesync or sync, waiting for all of them. Before ISA 2.06 RB
+holds the page within the segment and the low 20 bits of the VSID. The
+pending pages are kept per CPU; at completion each CPU drops them in
+the segments whose VSID matches, and only CPUs holding such a segment
+or a dropped one are flushed and waited for. In 32-bit mode, where RB
+carries no VSID bits, every segment matches.
+
+An SLB entry overwritten in place drops the TLB of its CPU, as the TLB
+is not tagged by VSID.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 70668cf600a27eec2b582daaa687f5d844420a2a
+---
+ target/ppc/cpu.h         |   6 ++
+ target/ppc/helper_regs.c |  46 +++++++++++---
+ target/ppc/mmu-hash64.c  | 134 +++++++++++++++++++++++++++++++++++++++
+ target/ppc/mmu-hash64.h  |   1 +
+ target/ppc/mmu_helper.c  |  12 +++-
+ 5 files changed, 190 insertions(+), 9 deletions(-)
+
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 2dbb800893..9d316c2c1f 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1343,6 +1343,12 @@ struct CPUArchState {
+     uint32_t tlb_need_flush; /* Delayed flush needed */
+ #define TLB_NEED_LOCAL_FLUSH   0x1
+ #define TLB_NEED_GLOBAL_FLUSH  0x2
++#define TLB_NEED_PAGES_FLUSH   0x4 /* the tlbie pages below */
++#if defined(TARGET_PPC64)
++#define TLBIE_PAGES_MAX        16
++    uint32_t tlbie_pages_nb; /* > TLBIE_PAGES_MAX: too many, flush all */
++    target_ulong tlbie_pages[TLBIE_PAGES_MAX];
++#endif
+ #endif
+ 
+     /* Other registers */
+diff --git a/target/ppc/helper_regs.c b/target/ppc/helper_regs.c
+index 86620b230f..51ee9e7152 100644
+--- a/target/ppc/helper_regs.c
++++ b/target/ppc/helper_regs.c
+@@ -28,6 +28,7 @@
+ #include "cpu-models.h"
+ #include "spr_common.h"
+ #include "internal.h"
++#include "mmu-hash64.h"
+ 
+ /* Swap temporary saved registers with GPRs */
+ void hreg_swap_gpr_tgpr(CPUPPCState *env)
+@@ -381,20 +382,49 @@ void store_40x_sler(CPUPPCState *env, uint32_t val)
+ void check_tlb_flush(CPUPPCState *env, bool global)
+ {
+     CPUState *cs = env_cpu(env);
++    uint32_t need = env->tlb_need_flush;
++    uint32_t keep = need & TLB_NEED_GLOBAL_FLUSH ?
++                    need & (TLB_NEED_GLOBAL_FLUSH | TLB_NEED_PAGES_FLUSH) : 0;
+ 
+-    /* Handle global flushes first */
+-    if (global && (env->tlb_need_flush & TLB_NEED_GLOBAL_FLUSH)) {
+-        env->tlb_need_flush &= ~TLB_NEED_GLOBAL_FLUSH;
+-        env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
+-        tlb_flush_all_cpus_synced(cs);
++#if defined(TARGET_PPC64)
++    /* tlbie on the 970: only the translations of the pages it names */
++    if ((need & TLB_NEED_PAGES_FLUSH) &&
++        env->tlbie_pages_nb <= TLBIE_PAGES_MAX) {
++        if (global && (need & TLB_NEED_GLOBAL_FLUSH)) {
++            if (need & TLB_NEED_LOCAL_FLUSH) {
++                tlb_flush(cs);
++            }
++            ppc_hash64_tlbie_pages(env_archcpu(env), true);
++            keep = 0;
++        } else if (need & TLB_NEED_LOCAL_FLUSH) {
++            tlb_flush(cs);
++        } else {
++            ppc_hash64_tlbie_pages(env_archcpu(env), false);
++        }
++        /* A tlbie on another CPU reads the flags: clear them after */
++        qatomic_set(&env->tlb_need_flush, keep);
++        if (!keep) {
++            env->tlbie_pages_nb = 0;
++        }
+         return;
+     }
++#endif
+ 
+-    /* Then handle local ones */
+-    if (env->tlb_need_flush & TLB_NEED_LOCAL_FLUSH) {
+-        env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
++    /* Handle global flushes first */
++    if (global && (need & TLB_NEED_GLOBAL_FLUSH)) {
++        tlb_flush_all_cpus_synced(cs);
++        keep = 0;
++    } else if (need & (TLB_NEED_LOCAL_FLUSH | TLB_NEED_PAGES_FLUSH)) {
+         tlb_flush(cs);
++    } else {
++        return;
+     }
++    qatomic_set(&env->tlb_need_flush, keep);
++#if defined(TARGET_PPC64)
++    if (!keep) {
++        env->tlbie_pages_nb = 0;
++    }
++#endif
+ }
+ #endif /* !CONFIG_USER_ONLY */
+ 
+diff --git a/target/ppc/mmu-hash64.c b/target/ppc/mmu-hash64.c
+index c84382af75..0bf8c9a8be 100644
+--- a/target/ppc/mmu-hash64.c
++++ b/target/ppc/mmu-hash64.c
+@@ -20,6 +20,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/units.h"
+ #include "cpu.h"
++#include "exec/cputlb.h"
+ #include "exec/page-protection.h"
+ #include "exec/target_page.h"
+ #include "qemu/error-report.h"
+@@ -279,6 +280,15 @@ int ppc_store_slb(PowerPCCPU *cpu, target_ulong slot,
+         return -1;
+     }
+ 
++    /*
++     * The TLB is not tagged by VSID: drop what an overwritten entry
++     * translated. A tlbie on another CPU reads the flag after the SLB.
++     */
++    if ((slb->esid & SLB_ESID_V) && (slb->esid != esid || slb->vsid != vsid)) {
++        qatomic_set(&env->tlb_need_flush,
++                    env->tlb_need_flush | TLB_NEED_LOCAL_FLUSH);
++        smp_wmb(); /* pairs with smp_rmb() in ppc_hash64_tlbie_pages() */
++    }
+     slb->esid = esid;
+     slb->vsid = vsid;
+     slb->sps = sps;
+@@ -1228,6 +1238,130 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
+     return true;
+ }
+ 
++/*
++ * Before ISA 2.06 tlbie RB holds bits 16-63 of the virtual address: the
++ * page within the segment and the low 20 bits of the VSID. In 32-bit mode
++ * only the page is known. Find the segments of @cpu whose VSID matches
++ * and, when @flush (on @cpu's own thread), drop the page's translations
++ * in them; returns whether there was one.
++ */
++static bool hash64_tlbie_cpu(PowerPCCPU *cpu, const target_ulong *rbs,
++                             unsigned nb, bool flush)
++{
++    CPUPPCState *env = &cpu->env;
++    CPUState *cs = CPU(cpu);
++    bool hit = false;
++    unsigned i;
++    int n;
++
++    for (i = 0; i < nb; i++) {
++        uint64_t rb = rbs[i];
++        uint64_t mask = rb >> 32 ? 0xfffff : 0;
++        uint64_t key = (rb >> SEGMENT_SHIFT_256M) & mask;
++        uint64_t page = rb & ~SEGMENT_MASK_256M & TARGET_PAGE_MASK;
++
++        for (n = 0; n < cpu->hash64_opts->slb_size; n++) {
++            ppc_slb_t *slb = &env->slb[n];
++            uint64_t esid = qatomic_read(&slb->esid);
++            uint64_t vsid = qatomic_read(&slb->vsid);
++            const PPCHash64SegmentPageSizes *sps = qatomic_read(&slb->sps);
++            unsigned shift;
++            vaddr ea;
++
++            if (!(esid & SLB_ESID_V)) {
++                continue;
++            }
++            if ((vsid & SLB_VSID_B) == SLB_VSID_B_256M &&
++                ((vsid & SLB_VSID_VSID) >> SLB_VSID_SHIFT & mask) != key) {
++                continue;
++            }
++            if (!flush) {
++                return true;
++            }
++            hit = true;
++            if ((vsid & SLB_VSID_B) != SLB_VSID_B_256M) {
++                tlb_flush(cs);
++                return true;
++            }
++            ea = (esid & SLB_ESID_ESID) | page;
++            shift = sps ? sps->page_shift : TARGET_PAGE_BITS;
++            if (shift > TARGET_PAGE_BITS) {
++                tlb_flush_range_by_mmuidx(cs, ea & ~((1ULL << shift) - 1),
++                                          1ULL << shift,
++                                          (1 << NB_MMU_MODES) - 1,
++                                          TARGET_LONG_BITS);
++            } else {
++                tlb_flush_page(cs, ea);
++            }
++        }
++    }
++    return hit;
++}
++
++typedef struct Hash64TlbiePages {
++    unsigned nb;
++    target_ulong rbs[TLBIE_PAGES_MAX];
++} Hash64TlbiePages;
++
++static void hash64_tlbie_work(CPUState *cs, run_on_cpu_data data)
++{
++    Hash64TlbiePages *p = data.host_ptr;
++    PowerPCCPU *cpu = POWERPC_CPU(cs);
++
++    if (cpu->env.tlb_need_flush & TLB_NEED_LOCAL_FLUSH) {
++        tlb_flush(cs);
++    } else {
++        hash64_tlbie_cpu(cpu, p->rbs, p->nb, true);
++    }
++    g_free(p);
++}
++
++static void hash64_tlbie_sync(CPUState *cs, run_on_cpu_data data)
++{
++}
++
++/*
++ * Complete the tlbie pages of @cpu: in its own TLB and, when @global, in
++ * the TLBs of the CPUs that hold one of their segments, the issuing CPU
++ * then waiting for them as for a broadcast flush.
++ */
++void ppc_hash64_tlbie_pages(PowerPCCPU *cpu, bool global)
++{
++    CPUPPCState *env = &cpu->env;
++    CPUState *src = CPU(cpu), *cs;
++    bool remote = false;
++
++    hash64_tlbie_cpu(cpu, env->tlbie_pages, env->tlbie_pages_nb, true);
++    if (!global) {
++        return;
++    }
++    CPU_FOREACH(cs) {
++        PowerPCCPU *other = POWERPC_CPU(cs);
++        Hash64TlbiePages *p;
++
++        if (cs == src) {
++            continue;
++        }
++        if (!hash64_tlbie_cpu(other, env->tlbie_pages, env->tlbie_pages_nb,
++                              false)) {
++            /* A segment it dropped may still be in its TLB */
++            smp_rmb(); /* pairs with smp_wmb() in ppc_store_slb() */
++            if (!(qatomic_read(&other->env.tlb_need_flush) &
++                  TLB_NEED_LOCAL_FLUSH)) {
++                continue;
++            }
++        }
++        p = g_new(Hash64TlbiePages, 1);
++        p->nb = env->tlbie_pages_nb;
++        memcpy(p->rbs, env->tlbie_pages, sizeof(p->rbs[0]) * p->nb);
++        async_run_on_cpu(cs, hash64_tlbie_work, RUN_ON_CPU_HOST_PTR(p));
++        remote = true;
++    }
++    if (remote) {
++        async_safe_run_on_cpu(src, hash64_tlbie_sync, RUN_ON_CPU_NULL);
++    }
++}
++
+ void ppc_hash64_tlb_flush_hpte(PowerPCCPU *cpu, target_ulong ptex,
+                                target_ulong pte0, target_ulong pte1)
+ {
+diff --git a/target/ppc/mmu-hash64.h b/target/ppc/mmu-hash64.h
+index ae8d4b37ae..a192f0cb7d 100644
+--- a/target/ppc/mmu-hash64.h
++++ b/target/ppc/mmu-hash64.h
+@@ -10,6 +10,7 @@ int ppc_store_slb(PowerPCCPU *cpu, target_ulong slot,
+ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
+                       hwaddr *raddrp, int *psizep, int *protp, int mmu_idx,
+                       bool guest_visible);
++void ppc_hash64_tlbie_pages(PowerPCCPU *cpu, bool global);
+ void ppc_hash64_tlb_flush_hpte(PowerPCCPU *cpu,
+                                target_ulong pte_index,
+                                target_ulong pte0, target_ulong pte1);
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index 1da4e27fc9..c18dbff54d 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -252,6 +252,7 @@ void ppc_tlb_invalidate_all(CPUPPCState *env)
+ #if defined(TARGET_PPC64)
+     if (mmu_is_64bit(env->mmu_model)) {
+         env->tlb_need_flush = 0;
++        env->tlbie_pages_nb = 0;
+         tlb_flush(env_cpu(env));
+     } else
+ #endif /* defined(TARGET_PPC64) */
+@@ -291,7 +292,16 @@ void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)
+ #if !defined(FLUSH_ALL_TLBS)
+     addr &= TARGET_PAGE_MASK;
+ #if defined(TARGET_PPC64)
+-    if (mmu_is_64bit(env->mmu_model)) {
++    if (env->mmu_model == POWERPC_MMU_64B) {
++        /* Before ISA 2.06 RB holds the low 48 bits of the virtual address */
++        if (env->tlbie_pages_nb < TLBIE_PAGES_MAX) {
++            env->tlbie_pages[env->tlbie_pages_nb] = addr;
++        }
++        if (env->tlbie_pages_nb <= TLBIE_PAGES_MAX) {
++            env->tlbie_pages_nb++;
++        }
++        env->tlb_need_flush |= TLB_NEED_PAGES_FLUSH;
++    } else if (mmu_is_64bit(env->mmu_model)) {
+         /* tlbie invalidate TLBs for all segments */
+         /*
+          * XXX: given the fact that there are too many segments to invalidate,
+-- 
+2.54.0 (Apple Git-157)
+

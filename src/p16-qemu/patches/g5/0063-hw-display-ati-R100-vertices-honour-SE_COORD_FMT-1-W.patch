@@ -1,0 +1,85 @@
+From 58b254ff27864570d24f1fd27ab9808950af3b2b Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 26 Sep 2026 08:29:15 +0200
+Subject: [PATCH] hw/display/ati: R100 vertices honour SE_COORD_FMT 1/W0
+ pre-multiplication
+
+X, Y, Z and each texture coordinate set are multiplied by 1/W0 unless
+SE_COORD_FMT says they already are; W0 holds 1/W unless
+VTX_W0_IS_NOT_1_OVER_W0. The viewport transform no longer divides.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 58b254ff27864570d24f1fd27ab9808950af3b2b
+---
+ hw/display/ati_3d.c   | 26 ++++++++++++++++++++++----
+ hw/display/ati_regs.h |  4 ++++
+ 2 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index 36186819a8..3d9ecbea96 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -929,22 +929,40 @@ static bool r100_parse_vertex(const uint32_t *words, unsigned int count,
+ static void r100_transform_vertex(ATIVGAState *s, R100Vertex *v)
+ {
+     uint32_t se_cntl = r100_context_read(&s->r100_3d, R100_SE_CNTL);
+-    float reciprocal_w = v->w != 0.0f ? 1.0f / v->w : 1.0f;
++    uint32_t coord_fmt = r100_context_read(&s->r100_3d, R100_SE_COORD_FMT);
++    float one_over_w0 = v->w;
+ 
++    if (coord_fmt & R100_VTX_W0_IS_NOT_1_OVER_W0) {
++        one_over_w0 = v->w != 0.0f ? 1.0f / v->w : 1.0f;
++    }
++    if (!(coord_fmt & R100_VTX_XY_PRE_MULT_1_OVER_W0)) {
++        v->x *= one_over_w0;
++        v->y *= one_over_w0;
++    }
++    if (!(coord_fmt & R100_VTX_Z_PRE_MULT_1_OVER_W0)) {
++        v->z *= one_over_w0;
++    }
++    for (unsigned int unit = 0; unit < 3; unit++) {
++        if (!(coord_fmt & R100_VTX_ST_PRE_MULT_1_OVER_W0(unit))) {
++            v->s[unit] *= one_over_w0;
++            v->t[unit] *= one_over_w0;
++            v->q[unit] *= one_over_w0;
++        }
++    }
+     if (se_cntl & R100_VPORT_XY_XFORM_ENABLE) {
+-        v->x = v->x * reciprocal_w *
++        v->x = v->x *
+                r100_float(r100_context_read(&s->r100_3d,
+                                              R100_SE_VPORT_XSCALE)) +
+                r100_float(r100_context_read(&s->r100_3d,
+                                              R100_SE_VPORT_XOFFSET));
+-        v->y = v->y * reciprocal_w *
++        v->y = v->y *
+                r100_float(r100_context_read(&s->r100_3d,
+                                              R100_SE_VPORT_YSCALE)) +
+                r100_float(r100_context_read(&s->r100_3d,
+                                              R100_SE_VPORT_YOFFSET));
+     }
+     if (se_cntl & R100_VPORT_Z_XFORM_ENABLE) {
+-        v->z = v->z * reciprocal_w *
++        v->z = v->z *
+                r100_float(r100_context_read(&s->r100_3d,
+                                              R100_SE_VPORT_ZSCALE)) +
+                r100_float(r100_context_read(&s->r100_3d,
+diff --git a/hw/display/ati_regs.h b/hw/display/ati_regs.h
+index d9f742a863..3cee768908 100644
+--- a/hw/display/ati_regs.h
++++ b/hw/display/ati_regs.h
+@@ -524,7 +524,11 @@
+ #define R100_TXFILTER_MIRROR_CLAMP_GL           7
+ #define R100_TXFILTER_BORDER_MODE_D3D            BIT(31)
+ #define R100_VTX_ST0_NONPARAMETRIC              BIT(8)
++#define R100_VTX_XY_PRE_MULT_1_OVER_W0           BIT(0)
++#define R100_VTX_Z_PRE_MULT_1_OVER_W0            BIT(1)
+ #define R100_VTX_ST_NONPARAMETRIC(unit)          BIT(8 + (unit))
++#define R100_VTX_W0_IS_NOT_1_OVER_W0             BIT(16)
++#define R100_VTX_ST_PRE_MULT_1_OVER_W0(unit)     BIT(17 + 2 * (unit))
+ #define R100_VPORT_XY_XFORM_ENABLE              BIT(24)
+ #define R100_VPORT_Z_XFORM_ENABLE               BIT(25)
+ 
+-- 
+2.54.0 (Apple Git-157)
+

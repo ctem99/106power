@@ -1,0 +1,417 @@
+From 4f695d7bb3085c4e876e711925a7dd69d783e87d Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 4 Oct 2026 10:23:55 +0200
+Subject: [PATCH] hw/display/ati_r350: DXT1/DXT3/DXT5 textures
+
+TX_FORMAT1 codes 0x0f/0x10/0x11. Blocks are 4x4 texels, 8 or 16 bytes,
+little-endian fields, read through the same swappers as a 32bpp texel
+(aperture swapper in VRAM, TX_OFFSET swap over the bus). Rows of blocks
+are padded to 32 bytes unless TXPITCH is enabled, levels are packed,
+and the tile bits do not apply.
+
+R3xx does not permute compressed texels, so the decoded R, G, B, A are
+used whatever component the select names; ZERO and ONE still apply.
+This is the reading under which both Mac OS X's selects (DXT1
+(1,Z,Y,X), DXT3/5 (X,W,Z,Y)) and Mesa's (W,X,Y,Z) give correct colours.
+
+The software sampler keeps a small per-thread cache of decoded blocks,
+valid for one draw. The GL path decodes whole blocks to RGBA8 and
+uploads them through the existing texture cache.
+
+Based on the DXT support in lyons88's g5-metal branch
+(github.com/lyons88/qemu-g5).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 4f695d7bb3085c4e876e711925a7dd69d783e87d
+---
+ hw/display/ati_r350_3d.c   | 167 ++++++++++++++++++++++++++++++++++++-
+ hw/display/ati_r350_regs.h |   3 +
+ hw/display/ati_r350_us.h   |  82 ++++++++++++++++++
+ 3 files changed, 248 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 4eaa63d5fe..60964fc37f 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -90,6 +90,7 @@ typedef struct R300TexUnit {
+     unsigned clamp_s, clamp_t;  /* TX_FILTER0 clamp modes (0 = repeat) */
+     unsigned lanes;         /* TX_OFFSET ENDIAN_SWAP as a byte-lane xor */
+     unsigned yuv;           /* 4:2:2 only: YUV_TO_RGB, SWAP_YUV in bit 2 */
++    unsigned dxt;           /* 1, 3 or 5 for S3TC; `pitch` is per block row */
+     /*
+      * Filtering. A unit with `filt` clear samples one texel of level 0
+      * through r300_sample_tex() exactly as before; see r300_tex_filter()
+@@ -196,6 +197,7 @@ typedef struct R300DrawState {
+     unsigned ntc;
+     /* sets read by no LD/PROJ/LODBIAS: the frame gets tcr, all four */
+     unsigned tc_raw;
++    uint32_t tgen;          /* this draw's key for decoded texel blocks */
+     float flat_r, flat_g, flat_b, flat_a;
+     uint8_t *vram;
+     /*
+@@ -626,6 +628,58 @@ static uint32_t r300_tex_at(ATIR350State *s, const R300DrawState *d,
+     return r300_lane_xor32(r300_tex_bus32(s, unit, addr), u->lanes);
+ }
+ 
++/*
++ * One S3TC block, its dwords read as a 32bpp texel's are: through the
++ * aperture swapper in VRAM, through the TX_OFFSET swap over the bus.
++ */
++static void r300_dxt_block(ATIR350State *s, const R300DrawState *d,
++                           unsigned unit, uint32_t a, uint32_t out[16])
++{
++    const R300TexUnit *u = &d->tex[unit];
++    unsigned bs = r300_dxt_block_bytes(u->dxt), k;
++    uint8_t b[16];
++
++    for (k = 0; k < bs; k += 4) {
++        uint32_t v = r300_tex_at(s, d, unit, a + k);
++
++        b[k] = v;
++        b[k + 1] = v >> 8;
++        b[k + 2] = v >> 16;
++        b[k + 3] = v >> 24;
++    }
++    r300_dxt_decode(u->dxt, b, out);
++}
++
++/* decoded blocks, per thread, valid for one draw */
++#define R300_DXT_TC 64
++
++typedef struct R300DxtTc {
++    uint32_t gen, a;
++    unsigned dxt;
++    uint32_t t[16];
++} R300DxtTc;
++
++static __thread R300DxtTc r300_dxt_tc[R300_DXT_TC];
++
++/* texel (i, j) of the S3TC image at `base` with `pitch` bytes per block row */
++static uint32_t r300_dxt_texel(ATIR350State *s, const R300DrawState *d,
++                               unsigned unit, uint32_t base, uint32_t pitch,
++                               int i, int j)
++{
++    const R300TexUnit *u = &d->tex[unit];
++    uint32_t a = base + (uint32_t)(j >> 2) * pitch +
++                 (uint32_t)(i >> 2) * r300_dxt_block_bytes(u->dxt);
++    R300DxtTc *c = &r300_dxt_tc[((a >> 3) ^ (a >> 11)) & (R300_DXT_TC - 1)];
++
++    if (c->gen != d->tgen || c->a != a || c->dxt != u->dxt) {
++        r300_dxt_block(s, d, unit, a, c->t);
++        c->gen = d->tgen;
++        c->a = a;
++        c->dxt = u->dxt;
++    }
++    return c->t[(j & 3) * 4 + (i & 3)];
++}
++
+ static uint32_t r300_sample_tex(ATIR350State *s, const R300DrawState *d,
+                                 unsigned unit, int tx, int ty)
+ {
+@@ -654,6 +708,9 @@ static uint32_t r300_sample_tex(ATIR350State *s, const R300DrawState *d,
+     } else {
+         ty = MIN(MAX(ty, 0), u->h - 1);
+     }
++    if (u->dxt) {
++        return r300_dxt_texel(s, d, unit, u->off, u->pitch, tx, ty);
++    }
+     return r300_tex_at(s, d, unit, u->off + (uint32_t)ty * u->pitch +
+                                    (uint32_t)tx * (u->bpp / 8));
+ }
+@@ -740,6 +797,9 @@ static inline uint32_t r300_tex_lvl_texel(ATIR350State *s,
+     if (i < 0 || j < 0) {
+         return u->border;
+     }
++    if (u->dxt) {
++        return r300_dxt_texel(s, d, unit, u->loff[l], u->lpitch[l], i, j);
++    }
+     return r300_tex_at(s, d, unit, u->loff[l] + (uint32_t)j * u->lpitch[l] +
+                                    (uint32_t)i * (u->bpp / 8));
+ }
+@@ -3729,9 +3789,31 @@ static void r300_tex_filter_setup(ATIR350State *s, R300TexUnit *u,
+         u->lpitch[l] = l ? ROUND_UP(w, aw) * bytes : u->pitch;
+         a += ROUND_UP(w, aw) * bytes * ROUND_UP(h, ah);
+     }
++    if (u->dxt) {
++        /*
++         * Rows of 4x4 blocks, each row padded to 32 bytes, levels packed
++         * one after another; the tile bits do not apply (Mesa
++         * r300_texture_desc.c: compressed strides, untiled).
++         */
++        a = u->off;
++        for (l = 0; l <= u->last; l++) {
++            uint32_t bw = (uint32_t)(u->lw[l] + 3) / 4;
++            uint32_t bh = (uint32_t)(u->lh[l] + 3) / 4;
++
++            u->loff[l] = a;
++            u->lpitch[l] = l ? ROUND_UP(bw * r300_dxt_block_bytes(u->dxt), 32)
++                             : u->pitch;
++            a += u->lpitch[l] * bh;
++        }
++    }
+     /* one level is addressed, and cached, exactly as before */
+     u->nlev = u->filt ? u->last + 1 : 1;
+-    u->chain = u->nlev > 1 ? a - u->off : (uint32_t)u->h * u->pitch;
++    if (u->dxt) {
++        u->chain = u->nlev > 1 ? a - u->off
++                               : (uint32_t)(u->h + 3) / 4 * u->pitch;
++    } else {
++        u->chain = u->nlev > 1 ? a - u->off : (uint32_t)u->h * u->pitch;
++    }
+     u->ltexels = 0;
+     for (l = 0; l < u->nlev; l++) {
+         u->ltexels += (size_t)u->lw[l] * u->lh[l];
+@@ -3775,6 +3857,7 @@ static void r300_tex_setup(ATIR350State *s, R300DrawState *d, unsigned unit)
+      */
+     u->code = txcode;
+     u->yuv = 0;
++    u->dxt = 0;
+     switch (txcode) {
+     case R300_TX_FMT_8:
+         u->bpp = 8;
+@@ -3798,6 +3881,14 @@ static void r300_tex_setup(ATIR350State *s, R300DrawState *d, unsigned unit)
+     case R300_TX_FMT_8_8_8_8:
+         u->bpp = 32;
+         break;
++    case R300_TX_FMT_DXT1:
++    case R300_TX_FMT_DXT3:
++    case R300_TX_FMT_DXT5:
++        /* decoded to 32-bit XYZW texels; see r300_dxt_decode() */
++        u->bpp = 32;
++        u->dxt = txcode == R300_TX_FMT_DXT1 ? 1 :
++                 txcode == R300_TX_FMT_DXT3 ? 3 : 5;
++        break;
+     default:
+         /* the rest are being read as if their components were bytes */
+         u->bpp = 32;
+@@ -3824,6 +3915,16 @@ static void r300_tex_setup(ATIR350State *s, R300DrawState *d, unsigned unit)
+         if (u->en && u->sel[ch] > R300_TX_SEL_ONE) {
+             ati_r350_note_gap(s, R350_GAP_TEX_SWIZZLE, u->sel[ch]);
+         }
++        /*
++         * R3xx does not permute compressed texels (Mesa r300_screen.c,
++         * texture_swizzle; DXTC_SWIZZLE_ENABLE is R400 and later): the
++         * block's own R, G, B, A come out whatever component the select
++         * names, and only the constants apply. Mac OS X selects DXT1 as
++         * (1, Z, Y, X) and DXT3/5 as (X, W, Z, Y); Mesa as (W, X, Y, Z).
++         */
++        if (u->dxt && u->sel[ch] < R300_TX_SEL_ZERO) {
++            u->sel[ch] = R300_TX_SEL_W - ch;
++        }
+     }
+     u->clamp_s = filt0 & 7;
+     u->clamp_t = (filt0 >> 3) & 7;
+@@ -3831,7 +3932,16 @@ static void r300_tex_setup(ATIR350State *s, R300DrawState *d, unsigned unit)
+      * The pitch register only applies when TX_FORMAT0 says so;
+      * otherwise rows are exactly the texture's width.
+      */
+-    if (txfmt0 & R300_TX_PITCH_EN) {
++    if (u->dxt) {
++        /* bytes per row of blocks; TXPITCH counts texels */
++        unsigned bs = r300_dxt_block_bytes(u->dxt);
++
++        if (txfmt0 & R300_TX_PITCH_EN) {
++            u->pitch = ((txfmt2 & 0x3fff) + 4) / 4 * bs;
++        } else {
++            u->pitch = ROUND_UP((uint32_t)(u->w + 3) / 4 * bs, 32);
++        }
++    } else if (txfmt0 & R300_TX_PITCH_EN) {
+         u->pitch = ((txfmt2 & 0x3fff) + 1) * (u->bpp / 8);
+     } else {
+         u->pitch = (uint32_t)u->w * (u->bpp / 8);
+@@ -4168,6 +4278,14 @@ static bool r300_setup_draw(ATIR350State *s, R300DrawState *d,
+         d->af_ref = (af & 0xff) / 255.0f;
+     }
+     d->lod_any = false;
++    {
++        static uint32_t tgen;
++
++        d->tgen = qatomic_fetch_inc(&tgen) + 1;
++        if (!d->tgen) {
++            d->tgen = qatomic_fetch_inc(&tgen) + 1;
++        }
++    }
+     for (i = 0; i < R300_TEX_UNITS; i++) {
+         r300_tex_setup(s, d, i);
+         d->lod_any |= d->tex[i].en && d->tex[i].need_lod;
+@@ -4588,7 +4706,9 @@ static bool r300_raster_prepare(ATIR350State *s, R300Raster *q,
+         if (t->w <= 0 || t->h <= 0) {
+             return false;
+         }
+-        len = (uint32_t)(t->h - 1) * t->pitch + (uint32_t)t->w * (t->bpp / 8);
++        len = t->dxt ? t->chain
++                     : (uint32_t)(t->h - 1) * t->pitch +
++                       (uint32_t)t->w * (t->bpp / 8);
+         if (ati_r350_mc_to_vram(s, t->off, &first) &&
+             ati_r350_mc_to_vram(s, t->off + len - 1, &last) &&
+             last == first + len - 1) {
+@@ -6502,7 +6622,7 @@ static bool r300_gl_decode_tex32(ATIR350State *s, const R300DrawState *d,
+     g_autofree uint32_t *row = NULL;
+     int tx, ty;
+ 
+-    if (u->bpp != 32 || u->w <= 0 || u->h <= 0) {
++    if (u->bpp != 32 || u->dxt || u->w <= 0 || u->h <= 0) {
+         return false;
+     }
+     row = g_new(uint32_t, u->w);
+@@ -6541,6 +6661,36 @@ static bool r300_gl_decode_tex32(ATIR350State *s, const R300DrawState *d,
+     return true;
+ }
+ 
++/* an S3TC level a block at a time, `lw` x `lh` texels into `p` */
++static void r300_gl_decode_dxt(ATIR350State *s, const R300DrawState *d,
++                               unsigned unit, uint32_t base, uint32_t pitch,
++                               int lw, int lh, uint8_t *p)
++{
++    const R300TexUnit *u = &d->tex[unit];
++    unsigned bs = r300_dxt_block_bytes(u->dxt);
++    int bx, by, x, y;
++
++    for (by = 0; by < lh; by += 4) {
++        for (bx = 0; bx < lw; bx += 4) {
++            uint32_t t[16];
++
++            r300_dxt_block(s, d, unit, base + (uint32_t)(by >> 2) * pitch +
++                                       (uint32_t)(bx >> 2) * bs, t);
++            for (y = 0; y < 4 && by + y < lh; y++) {
++                for (x = 0; x < 4 && bx + x < lw; x++) {
++                    uint32_t texel = t[y * 4 + x];
++                    uint8_t *q = p + ((size_t)(by + y) * lw + bx + x) * 4;
++
++                    q[0] = r300_texel_byte(u, texel, 1);
++                    q[1] = r300_texel_byte(u, texel, 2);
++                    q[2] = r300_texel_byte(u, texel, 3);
++                    q[3] = r300_texel_byte(u, texel, 0);
++                }
++            }
++        }
++    }
++}
++
+ static void r300_gl_decode_tex(ATIR350State *s, const R300DrawState *d,
+                                unsigned unit, uint8_t *rgba)
+ {
+@@ -6549,6 +6699,15 @@ static void r300_gl_decode_tex(ATIR350State *s, const R300DrawState *d,
+     unsigned l;
+     int tx, ty;
+ 
++    if (u->dxt) {
++        for (l = 0, p = rgba; l < u->nlev; l++) {
++            r300_gl_decode_dxt(s, d, unit, u->loff[l], u->lpitch[l],
++                               u->lw[l], u->lh[l], p);
++            p += (size_t)u->lw[l] * u->lh[l] * 4;
++        }
++        return;
++    }
++
+     /* the levels after the first, one after another behind it */
+     for (l = 1; l < u->nlev; l++) {
+         for (ty = 0; ty < u->lh[l]; ty++) {
+diff --git a/hw/display/ati_r350_regs.h b/hw/display/ati_r350_regs.h
+index 68d4a2c70f..d82b4ff348 100644
+--- a/hw/display/ati_r350_regs.h
++++ b/hw/display/ati_r350_regs.h
+@@ -1007,6 +1007,9 @@
+ #define R300_TX_FMT_1_5_5_5           0x0b    /* X[4:0] Y[9:5] Z[14:10] W[15] */
+ #define R300_TX_FMT_8_8_8_8           0x0c    /* four, X the low byte */
+ #define R300_TX_FMT_16_16_16_16       0x0e    /* four 16-bit, X the low half */
++#define R300_TX_FMT_DXT1              0x0f    /* S3TC 4x4 blocks, 8 bytes */
++#define R300_TX_FMT_DXT3              0x10    /* 16 bytes, explicit alpha */
++#define R300_TX_FMT_DXT5              0x11    /* 16 bytes, interpolated alpha */
+ #define R300_TX_FMT_VYUY422           0x14    /* Y0 U Y1 V, Y0 the low byte */
+ #define R300_TX_FMT_YVYU422           0x15    /* U Y0 V Y1, U the low byte */
+ #define R300_TX_FORMAT1_SEL_SHIFT     9       /* A, then R, G, B */
+diff --git a/hw/display/ati_r350_us.h b/hw/display/ati_r350_us.h
+index 92ba042fac..aff958afd9 100644
+--- a/hw/display/ati_r350_us.h
++++ b/hw/display/ati_r350_us.h
+@@ -557,4 +557,86 @@ static inline void r300_us_run_fast(const R300UsProgram *p,
+  */
+ bool r300_us_glsl(const R300UsProgram *p, char *buf, size_t cap);
+ 
++/*
++ * S3TC, TX_FORMAT1 TXFORMAT 0x0f/0x10/0x11 (Mesa r300_reg.h
++ * R300_TX_FORMAT_DXT1/3/5). A block is 4x4 texels, 8 bytes for DXT1 and
++ * 16 for DXT3/5, read as a byte stream in ascending address order with
++ * multi-byte fields little-endian.
++ *
++ * Output texels are packed X = blue, Y = green, Z = red, W = alpha, one
++ * byte each from the low lane: the component numbering of the 5_6_5
++ * endpoint words (X in bits 4:0).
++ */
++static inline unsigned r300_dxt_block_bytes(unsigned dxt)
++{
++    return dxt == 1 ? 8 : 16;
++}
++
++static inline void r300_dxt_565(uint32_t c, uint32_t rgb[3])
++{
++    uint32_t r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
++
++    rgb[0] = (r << 3) | (r >> 2);
++    rgb[1] = (g << 2) | (g >> 4);
++    rgb[2] = (b << 3) | (b >> 2);
++}
++
++static inline void r300_dxt_decode(unsigned dxt, const uint8_t *b,
++                                   uint32_t out[16])
++{
++    const uint8_t *cb = dxt == 1 ? b : b + 8;
++    uint32_t c0 = cb[0] | (cb[1] << 8), c1 = cb[2] | (cb[3] << 8);
++    uint32_t idx = cb[4] | (cb[5] << 8) | (cb[6] << 16) |
++                   ((uint32_t)cb[7] << 24);
++    uint32_t pal[4][3], pa[4] = { 255, 255, 255, 255 }, apal[8];
++    uint64_t abits = 0;
++    unsigned k, t;
++
++    r300_dxt_565(c0, pal[0]);
++    r300_dxt_565(c1, pal[1]);
++    for (k = 0; k < 3; k++) {
++        if (dxt != 1 || c0 > c1) {
++            pal[2][k] = (2 * pal[0][k] + pal[1][k]) / 3;
++            pal[3][k] = (pal[0][k] + 2 * pal[1][k]) / 3;
++        } else {
++            pal[2][k] = (pal[0][k] + pal[1][k]) / 2;
++            pal[3][k] = 0;
++        }
++    }
++    if (dxt == 1 && c0 <= c1) {
++        pa[3] = 0;
++    }
++    if (dxt == 5) {
++        uint32_t a0 = b[0], a1 = b[1];
++
++        for (k = 0; k < 6; k++) {
++            abits |= (uint64_t)b[2 + k] << (8 * k);
++        }
++        apal[0] = a0;
++        apal[1] = a1;
++        for (k = 2; k < 8; k++) {
++            if (a0 > a1) {
++                apal[k] = ((8 - k) * a0 + (k - 1) * a1) / 7;
++            } else if (k < 6) {
++                apal[k] = ((6 - k) * a0 + (k - 1) * a1) / 5;
++            } else {
++                apal[k] = k == 6 ? 0 : 255;
++            }
++        }
++    }
++    for (t = 0; t < 16; t++) {
++        uint32_t a;
++
++        k = (idx >> (2 * t)) & 3;
++        if (dxt == 1) {
++            a = pa[k];
++        } else if (dxt == 3) {
++            a = ((b[t >> 1] >> ((t & 1) * 4)) & 15) * 17;
++        } else {
++            a = apal[(abits >> (3 * t)) & 7];
++        }
++        out[t] = pal[k][2] | (pal[k][1] << 8) | (pal[k][0] << 16) | (a << 24);
++    }
++}
++
+ #endif /* ATI_R350_US_H */
+-- 
+2.54.0 (Apple Git-157)
+

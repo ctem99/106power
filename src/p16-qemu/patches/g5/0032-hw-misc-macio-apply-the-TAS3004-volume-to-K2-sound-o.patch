@@ -1,0 +1,141 @@
+From 4c9d8c6ff99457fbaa7a3eade21b51dd48d353d3 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 00:16:35 +0200
+Subject: [PATCH] hw/misc/macio: apply the TAS3004 volume to K2 sound output
+
+VOL holds an 8.16 gain per channel; analog power-down silences the
+output.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 4c9d8c6ff99457fbaa7a3eade21b51dd48d353d3
+---
+ hw/misc/macio/k2_sound.c        | 34 +++++++++++++++++++++++++++++----
+ hw/misc/macio/tas3004.c         | 25 ++++++++++++------------
+ include/hw/misc/macio/tas3004.h |  4 ++--
+ 3 files changed, 44 insertions(+), 19 deletions(-)
+
+diff --git a/hw/misc/macio/k2_sound.c b/hw/misc/macio/k2_sound.c
+index b93973e64f..4b1a4a2885 100644
+--- a/hw/misc/macio/k2_sound.c
++++ b/hw/misc/macio/k2_sound.c
+@@ -14,6 +14,7 @@
+ #include "hw/misc/macio/tas3004.h"
+ #include "hw/ppc/mac_dbdma.h"
+ #include "system/dma.h"
++#include "qemu/bswap.h"
+ #include "trace.h"
+ 
+ #define I2S_REG_INT_CTL             0x00
+@@ -191,6 +192,34 @@ static const MemoryRegionOps k2_i2s_ops = {
+     .valid = { .min_access_size = 1, .max_access_size = 4 },
+ };
+ 
++/* Scale big-endian stereo frames by the codec gain, saturating */
++static void k2_i2s_apply_gain(K2SoundState *s, uint8_t *buf, int len)
++{
++    uint32_t gain[2] = { 0x10000, 0x10000 };
++    int fb = s->voice_frame_bytes;
++    int ss = fb / 2;
++    int i;
++
++    if (s->codec) {
++        tas3004_gain(s->codec, &gain[0], &gain[1]);
++    }
++    if (gain[0] == 0x10000 && gain[1] == 0x10000) {
++        return;
++    }
++    for (i = 0; i + ss <= len; i += ss) {
++        uint32_t g = gain[(i / ss) & 1];
++        int64_t v;
++
++        if (ss == 2) {
++            v = ((int64_t)(int16_t)lduw_be_p(buf + i) * g) >> 16;
++            stw_be_p(buf + i, MIN(MAX(v, INT16_MIN), INT16_MAX));
++        } else {
++            v = ((int64_t)(int32_t)ldl_be_p(buf + i) * g) >> 16;
++            stl_be_p(buf + i, MIN(MAX(v, INT32_MIN), INT32_MAX));
++        }
++    }
++}
++
+ /* An active voice that writes nothing stalls the shared mixer */
+ static void k2_i2s_write_silence(K2SoundState *s, int avail)
+ {
+@@ -215,7 +244,6 @@ static void k2_i2s_audio_cb(void *opaque, int avail)
+ {
+     K2SoundState *s = opaque;
+     int fb = s->voice_frame_bytes;
+-    bool muted = s->codec && tas3004_muted(s->codec);
+ 
+     if (s->fifo_count == 0) {
+         s->prebuffering = true;
+@@ -248,9 +276,7 @@ static void k2_i2s_audio_cb(void *opaque, int avail)
+             s->fifo_rptr = (s->fifo_rptr + 1) % sizeof(s->out_fifo);
+         }
+         s->fifo_count -= chunk;
+-        if (muted) {
+-            memset(staging, 0, chunk);
+-        }
++        k2_i2s_apply_gain(s, staging, chunk);
+         written = audio_be_write(s->audio_be, s->voice, staging, chunk);
+         written -= written % fb;
+         avail -= written;
+diff --git a/hw/misc/macio/tas3004.c b/hw/misc/macio/tas3004.c
+index 1d0302b3fc..a66bd24d00 100644
+--- a/hw/misc/macio/tas3004.c
++++ b/hw/misc/macio/tas3004.c
+@@ -76,25 +76,24 @@ static uint8_t tas3004_recv(I2CSlave *i2c)
+     return val;
+ }
+ 
+-/* Before a driver sets the volume, the reset value must not mute. */
+-bool tas3004_muted(I2CSlave *i2c)
++/*
++ * Per-channel output gain, 8.16 fixed point (unity 0x10000). Until a
++ * driver sets the volume the codec passes audio at unity; analog
++ * power-down silences it.
++ */
++void tas3004_gain(I2CSlave *i2c, uint32_t *left, uint32_t *right)
+ {
+     TAS3004State *s = TAS3004(i2c);
+     const uint8_t *vol = &s->regs[TAS3004_VOL * TAS3004_MAX_REG_LEN];
+-    int i;
+ 
+     if (s->regs[TAS3004_ACR * TAS3004_MAX_REG_LEN] & TAS3004_ACR_APD) {
+-        return true;
+-    }
+-    if (!s->vol_written) {
+-        return false;
+-    }
+-    for (i = 0; i < 6; i++) {
+-        if (vol[i]) {
+-            return false;
+-        }
++        *left = *right = 0;
++    } else if (!s->vol_written) {
++        *left = *right = 0x10000;
++    } else {
++        *left = vol[0] << 16 | vol[1] << 8 | vol[2];
++        *right = vol[3] << 16 | vol[4] << 8 | vol[5];
+     }
+-    return true;
+ }
+ 
+ static void tas3004_reset(DeviceState *dev)
+diff --git a/include/hw/misc/macio/tas3004.h b/include/hw/misc/macio/tas3004.h
+index bf5cabc56c..018650816f 100644
+--- a/include/hw/misc/macio/tas3004.h
++++ b/include/hw/misc/macio/tas3004.h
+@@ -14,7 +14,7 @@
+ 
+ #include "hw/i2c/i2c.h"
+ 
+-/* Output silenced: volume programmed to zero, or analog power-down */
+-bool tas3004_muted(I2CSlave *i2c);
++/* Output gain per channel, 8.16 fixed point */
++void tas3004_gain(I2CSlave *i2c, uint32_t *left, uint32_t *right);
+ 
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

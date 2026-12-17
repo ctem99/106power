@@ -1,0 +1,42 @@
+From 7acb1ddd9d9701f894ce65cc963c29cf4f4ff9de Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 3 Oct 2026 07:16:59 +0200
+Subject: [PATCH] hw/ppc: freeze the time base at its current value
+
+cpu_ppc_tb_stop() stored the offsets while tb_freq was still set, so
+the frozen time base read tb - vmclk * freq instead of tb, and
+cpu_ppc_tb_start() resumed from that value.  Clear tb_freq first.
+Nothing drives TBEN yet.
+
+From PowerEmu (Spartan0285/poweremu-qemu d3a7435).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 7acb1ddd9d9701f894ce65cc963c29cf4f4ff9de
+---
+ hw/ppc/ppc.c | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/hw/ppc/ppc.c b/hw/ppc/ppc.c
+index b123b4cc1c..7416bff975 100644
+--- a/hw/ppc/ppc.c
++++ b/hw/ppc/ppc.c
+@@ -690,13 +690,11 @@ static void cpu_ppc_tb_stop (CPUPPCState *env)
+         tb = cpu_ppc_get_tb(tb_env, vmclk, tb_env->tb_offset);
+         /* Get the alternate time base */
+         atb = cpu_ppc_get_tb(tb_env, vmclk, tb_env->atb_offset);
+-        /* Store the time base value (ie compute the current offset) */
+-        cpu_ppc_store_tb(tb_env, vmclk, &tb_env->tb_offset, tb);
+-        /* Store the alternate time base value (compute the current offset) */
+-        cpu_ppc_store_tb(tb_env, vmclk, &tb_env->atb_offset, atb);
+         /* Set the time base frequency to zero */
+         tb_env->tb_freq = 0;
+-        /* Now, the time bases are frozen to tb_offset / atb_offset value */
++        /* With no frequency the offsets hold the frozen time base values */
++        cpu_ppc_store_tb(tb_env, vmclk, &tb_env->tb_offset, tb);
++        cpu_ppc_store_tb(tb_env, vmclk, &tb_env->atb_offset, atb);
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

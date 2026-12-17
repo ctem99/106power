@@ -1,0 +1,55 @@
+From f21983ada1947d02cd4e2069d4e65829c838dd34 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 29 Sep 2026 15:23:16 +0200
+Subject: [PATCH] hw/ppc/mac_newworld: up to four CPUs on the U3
+
+K2 GPIOs 0x73 and 0x74 release CPU2 and CPU3, after 0x71 and 0x72
+for CPU0 and CPU1. Mac OS X starts them once the firmware provides
+the timebase-enable platform function.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu f21983ada1947d02cd4e2069d4e65829c838dd34
+---
+ hw/misc/macio/gpio.c  | 6 ++++--
+ hw/ppc/mac_newworld.c | 5 -----
+ 2 files changed, 4 insertions(+), 7 deletions(-)
+
+diff --git a/hw/misc/macio/gpio.c b/hw/misc/macio/gpio.c
+index 916ac50434..7b7e3abe50 100644
+--- a/hw/misc/macio/gpio.c
++++ b/hw/misc/macio/gpio.c
+@@ -40,11 +40,13 @@ enum MacioGPIORegisterBits {
+     OUT_ENABLE = 4,
+ };
+ 
+-/* Soft-reset registers of CPU0-3; the K2 has two CPUs */
++/* Soft-reset registers of CPU0-3 */
+ static const uint8_t keylargo_cpu_reset[MACIO_GPIO_MAX_CPUS] = {
+     0x5b, 0x5c, 0x67, 0x68
+ };
+-static const uint8_t k2_cpu_reset[MACIO_GPIO_MAX_CPUS] = { 0x71, 0x72 };
++static const uint8_t k2_cpu_reset[MACIO_GPIO_MAX_CPUS] = {
++    0x71, 0x72, 0x73, 0x74
++};
+ 
+ void macio_set_gpio(MacIOGPIOState *s, uint32_t gpio, bool state)
+ {
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 0e53daf84e..6c2c301566 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -451,11 +451,6 @@ static void ppc_core99_init(MachineState *machine)
+                      machine->smp.cpus);
+         exit(1);
+     }
+-    /* The K2 has soft-reset lines for two CPUs */
+-    if (machine_arch == ARCH_MAC99_U3 && machine->smp.cpus > 2) {
+-        error_report("mac99: a 970 machine takes at most 2 CPUs");
+-        exit(1);
+-    }
+ 
+     /* init basic PC hardware */
+     pci_bus = PCI_HOST_BRIDGE(uninorth_pci_dev)->bus;
+-- 
+2.54.0 (Apple Git-157)
+

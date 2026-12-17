@@ -1,0 +1,407 @@
+From 196ac46f17c3e49d06a3deed703fb3aee15de96e Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 4 Oct 2026 18:36:54 +0200
+Subject: [PATCH] hw/display/ati_r350_gl: hashed texture cache with 256 slots
+
+The decoded-texture cache keeps up to 256 entries, found through a hash
+on the decode key, and bounds the decoded bytes at 128 MiB, dropping the
+least recently used first together with the backend's copy. The
+validity rules are unchanged.
+
+gl-texcache-slots selects the number of entries; 0 or 32 keeps the
+linear 32-entry cache.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 196ac46f17c3e49d06a3deed703fb3aee15de96e
+---
+ hw/display/ati_r350.c     |  22 +++++++
+ hw/display/ati_r350_3d.c  | 131 +++++++++++++++++++++++++++++++++++---
+ hw/display/ati_r350_gl.c  |  21 ++++++
+ hw/display/ati_r350_gl.h  |  16 +++--
+ hw/display/ati_r350_int.h |  27 ++++++--
+ 5 files changed, 194 insertions(+), 23 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index caba98abe1..fd8fd8d579 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -5019,6 +5019,19 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
+             return;
+         }
+     }
++    if (s->gl_tex_slots > R300_GL_TEXCACHE ||
++        (s->gl_tex_slots && s->gl_tex_slots < R300_GL_TEXCACHE_OLD)) {
++        error_setg(errp, "gl-texcache-slots must be 0 or %u to %u (got %u)",
++                   R300_GL_TEXCACHE_OLD, R300_GL_TEXCACHE, s->gl_tex_slots);
++        return;
++    }
++    s->gl_tex_n = s->gl_tex_slots ? s->gl_tex_slots : R300_GL_TEXCACHE_OLD;
++    s->gl_tex_hashed = s->gl_tex_n > R300_GL_TEXCACHE_OLD;
++    memset(s->gl_tex_bucket, 0xff, sizeof(s->gl_tex_bucket));
++    for (unsigned k = 0; k < R300_GL_TEXCACHE; k++) {
++        s->gl_tex[k].hb = R300_GL_TEXNIL;
++        s->gl_tex[k].hnext = R300_GL_TEXNIL;
++    }
+ 
+     memory_region_init_io(&s->mmio, obj, &ati_r350_mmio_ops, s,
+                           "ati-r350-mmio", ATI_R350_MMIO_SIZE);
+@@ -5277,6 +5290,11 @@ static const Property ati_r350_properties[] = {
+      * cache lifetime block in ati_r350_3d.c.
+      */
+     DEFINE_PROP_STRING("gl-texlife", ATIR350State, gl_texlife_path),
++    /*
++     * Decoded textures kept: 0 or 32 is the linear 32-entry cache, up to
++     * 256 a hashed one bounded by R300_GL_TEXCACHE_BYTES.
++     */
++    DEFINE_PROP_UINT32("gl-texcache-slots", ATIR350State, gl_tex_slots, 256),
+     /*
+      * Depth- and stencil-tested draws on the host GPU, against a copy of
+      * the Z buffer kept beside the colour target ("GL-OWNED DEPTH
+@@ -5593,6 +5611,10 @@ static char *ati_r350_get_gl(Object *obj, Error **errp)
+                              ? "never (CONTROL: invalidation OFF)" : "dirty",
+                            s->gl_tex_noadmit, s->gl_tex_stale,
+                            s->gl_tex_wrote, s->gl_tex_over, s->gl_tex_evict);
++    g_string_append_printf(out, "\n  slots %u %s, %zu KiB held, %" PRIu64
++                           " dropped for space", s->gl_tex_n,
++                           s->gl_tex_hashed ? "hashed" : "linear",
++                           s->gl_tex_bytes >> 10, s->gl_tex_trim);
+     /*
+      * WHICH hook ended each residency. "the target is not staying
+      * resident" is a symptom whose cure depends entirely on which rule
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 7e82ac6ff8..e498d475fd 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -6176,7 +6176,7 @@ static void r300_gl_texdrop(ATIR350State *s)
+ {
+     unsigned k;
+ 
+-    for (k = 0; k < R300_GL_TEXCACHE; k++) {
++    for (k = 0; k < s->gl_tex_n; k++) {
+         s->gl_tex[k].live = false;
+         s->gl_tex[k].up = false;
+     }
+@@ -6371,7 +6371,7 @@ void ati_r350_gl_epoch_apply(ATIR350State *s)
+     qemu_mutex_unlock(&s->scan_lock);
+ 
+     s->gl_epoch++;
+-    for (k = 0; k < R300_GL_TEXCACHE; k++) {
++    for (k = 0; k < s->gl_tex_n; k++) {
+         unsigned long p0;
+         bool stale = false;
+ 
+@@ -6476,7 +6476,7 @@ void ati_r350_gl_wrote(ATIR350State *s, uint32_t off, uint32_t len)
+ 
+     qemu_rec_mutex_lock(&s->gl_tex_lock);
+     for (k = 0; s->gl_texlife != R350_TEXLIFE_NEVER &&
+-                k < R300_GL_TEXCACHE; k++) {
++                k < s->gl_tex_n; k++) {
+         if (s->gl_tex[k].live && off < s->gl_tex[k].off + s->gl_tex[k].len &&
+             off + len > s->gl_tex[k].off) {
+             s->gl_tex_wrote++;
+@@ -6537,7 +6537,7 @@ static bool r300_gl_bind(ATIR350State *s, const R300DrawState *d,
+         r300_gl_zdrop(s);
+     }
+     for (i = 0; s->gl_texlife != R350_TEXLIFE_NEVER &&
+-                i < R300_GL_TEXCACHE; i++) {
++                i < s->gl_tex_n; i++) {
+         /* rendering into a range some cached texture came from */
+         if (s->gl_tex[i].live &&
+             d->dst_off + (uint32_t)y0 * d->dst_pitch <
+@@ -7390,12 +7390,82 @@ static bool r300_gl_tex_same(const ATIR350State *s, unsigned k,
+            s->gl_tex[k].lay == u->loff[u->nlev - 1] - u->off;
+ }
+ 
++static unsigned r300_gl_tex_hash(const R300TexUnit *u, uint32_t off,
++                                 uint32_t len)
++{
++    uint32_t h = off * 0x9e3779b1u;
++
++    h ^= len * 0x85ebca6bu;
++    h ^= (((uint32_t)u->w << 16) ^ (uint32_t)u->h ^ (u->code << 8)) *
++         0xc2b2ae35u;
++    h ^= h >> 15;
++    return h & (R300_GL_TEXHASH - 1);
++}
++
++static void r300_gl_tex_unhash(ATIR350State *s, unsigned k)
++{
++    uint16_t *p;
++
++    if (s->gl_tex[k].hb == R300_GL_TEXNIL) {
++        return;
++    }
++    for (p = &s->gl_tex_bucket[s->gl_tex[k].hb]; *p != R300_GL_TEXNIL;
++         p = &s->gl_tex[*p].hnext) {
++        if (*p == k) {
++            *p = s->gl_tex[k].hnext;
++            break;
++        }
++    }
++    s->gl_tex[k].hb = R300_GL_TEXNIL;
++}
++
++/*
++ * Hold the decoded bytes under R300_GL_TEXCACHE_BYTES: free the least
++ * recently used buffers, dead ones first, never one this draw uses.
++ * The backend's copy goes with each, so its memory is bounded alike.
++ */
++static void r300_gl_tex_trim(ATIR350State *s)
++{
++    while (s->gl_tex_bytes > R300_GL_TEXCACHE_BYTES) {
++        unsigned k, j = R300_GL_TEXNIL;
++
++        for (k = 0; k < s->gl_tex_n; k++) {
++            if (!s->gl_tex[k].sz || s->gl_tex[k].used > s->gl_tex_pin) {
++                continue;
++            }
++            if (j == R300_GL_TEXNIL ||
++                (s->gl_tex[j].live && !s->gl_tex[k].live) ||
++                (s->gl_tex[j].live == s->gl_tex[k].live &&
++                 s->gl_tex[k].used < s->gl_tex[j].used)) {
++                j = k;
++            }
++        }
++        if (j == R300_GL_TEXNIL) {
++            return;
++        }
++        s->gl_tex_trim += s->gl_tex[j].live;
++        s->gl_tex_bytes -= s->gl_tex[j].sz;
++        g_free(s->gl_tex[j].rgba);
++        s->gl_tex[j].rgba = NULL;
++        s->gl_tex[j].sz = 0;
++        s->gl_tex[j].live = false;
++        s->gl_tex[j].up = false;
++        r300_gl_tex_unhash(s, j);
++        ati_r350_gl_tex_forget(s->gl_ctx, j);
++    }
++}
++
+ /*
+  * The decoded texture for this draw: from the cache when the same bytes
+- * were decoded the same way inside this burst, and decoded into the
+- * least recently used entry otherwise. A texture that does not resolve
+- * to a uniformly swapped range of VRAM is decoded into the scratch
+- * buffer and not cached -- there would be no range to invalidate it on.
++ * were decoded the same way and have not been written since, and decoded
++ * into the least recently used entry otherwise. A texture that does not
++ * resolve to a uniformly swapped range of VRAM is decoded into the
++ * scratch buffer and not cached -- there would be no range to invalidate
++ * it on.
++ *
++ * With gl-texcache-slots at 32 the entries are scanned in order, as they
++ * always were. Above that, a hash on the decode key finds the candidate
++ * and the scan runs only on a miss, to pick the victim.
+  */
+ static const uint8_t *r300_gl_texture(ATIR350State *s, const R300DrawState *d,
+                                       unsigned unit, unsigned *slot,
+@@ -7403,7 +7473,7 @@ static const uint8_t *r300_gl_texture(ATIR350State *s, const R300DrawState *d,
+ {
+     const R300TexUnit *u = &d->tex[unit];
+     uint32_t off, len;
+-    unsigned k, victim = 0, xr = 0;
++    unsigned k, victim = 0, xr = 0, hb = R300_GL_TEXNIL;
+     size_t need = u->ltexels * 4;
+ 
+     *slot = R350_GL_TEXSLOTS;           /* the scratch: uploaded every time */
+@@ -7425,7 +7495,38 @@ static const uint8_t *r300_gl_texture(ATIR350State *s, const R300DrawState *d,
+         r300_gl_decode_tex(s, d, unit, s->gl_texbuf);
+         return s->gl_texbuf;
+     }
+-    for (k = 0; k < R300_GL_TEXCACHE; k++) {
++    if (s->gl_tex_hashed) {
++        hb = r300_gl_tex_hash(u, off, len);
++        for (k = s->gl_tex_bucket[hb]; k != R300_GL_TEXNIL;
++             k = s->gl_tex[k].hnext) {
++            if (r300_gl_tex_same(s, k, u, off, len, xr)) {
++                break;
++            }
++        }
++        if (k != R300_GL_TEXNIL && !r300_gl_tex_current(s, k)) {
++            /* the dirty guard, on the entry this draw would use */
++            s->gl_tex[k].live = false;
++            s->gl_tex[k].up = false;
++            s->gl_tex_stale++;
++        } else if (k != R300_GL_TEXNIL) {
++            s->gl_tex[k].used = ++s->gl_tex_seq;
++            s->gl_tex_hit++;
++            *slot = k;
++            *fresh = !s->gl_tex[k].up;
++            s->gl_tex[k].up = true;
++            return s->gl_tex[k].rgba;
++        }
++        for (k = 0; k < s->gl_tex_n; k++) {
++            if (!s->gl_tex[k].live) {
++                victim = k;
++            } else if (s->gl_tex[victim].live &&
++                       s->gl_tex[k].used < s->gl_tex[victim].used) {
++                victim = k;
++            }
++        }
++        goto decode;
++    }
++    for (k = 0; k < s->gl_tex_n; k++) {
+         /*
+          * The dirty guard is applied to the entry this draw is about to
+          * USE, and only to that one -- an entry nobody matches cannot
+@@ -7460,9 +7561,11 @@ static const uint8_t *r300_gl_texture(ATIR350State *s, const R300DrawState *d,
+             victim = k;
+         }
+     }
++decode:
+     s->gl_tex_miss++;
+     if (need > s->gl_tex[victim].sz) {
+         s->gl_tex[victim].rgba = g_realloc(s->gl_tex[victim].rgba, need);
++        s->gl_tex_bytes += need - s->gl_tex[victim].sz;
+         s->gl_tex[victim].sz = need;
+     }
+     r300_gl_decode_tex(s, d, unit, s->gl_tex[victim].rgba);
+@@ -7498,6 +7601,13 @@ static const uint8_t *r300_gl_texture(ATIR350State *s, const R300DrawState *d,
+     s->gl_tex_noadmit += !s->gl_tex[victim].live;
+     s->gl_tex[victim].up = true;
+     s->gl_tex_any |= s->gl_tex[victim].live;
++    if (s->gl_tex_hashed) {
++        r300_gl_tex_unhash(s, victim);
++        s->gl_tex[victim].hb = hb;
++        s->gl_tex[victim].hnext = s->gl_tex_bucket[hb];
++        s->gl_tex_bucket[hb] = victim;
++        r300_gl_tex_trim(s);
++    }
+     *slot = victim;
+     *fresh = 1;
+     return s->gl_tex[victim].rgba;
+@@ -8034,6 +8144,7 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+             r300_gl_tcx(s->gl_tcx + (size_t)i * tcs * 4, d->ntc, t0, t1, t2);
+         }
+     }
++    s->gl_tex_pin = s->gl_tex_seq;
+     for (i = 0; i < R300_TEX_UNITS; i++) {
+         if (d->tex[i].en && !zonly) {
+             texbuf[i] = r300_gl_texture(s, d, i, &texslot[i], &texfresh[i]);
+diff --git a/hw/display/ati_r350_gl.c b/hw/display/ati_r350_gl.c
+index 0f32b67822..c148fb8761 100644
+--- a/hw/display/ati_r350_gl.c
++++ b/hw/display/ati_r350_gl.c
+@@ -3003,6 +3003,23 @@ bool ati_r350_gl_zclear(R350GlCtx *g, int x0, int y0, int w, int h,
+     return ok;
+ }
+ 
++void ati_r350_gl_tex_forget(R350GlCtx *g, unsigned slot)
++{
++    if (!g || slot >= R350_GL_TEXSLOTS) {
++        return;
++    }
++    r350_gl_makecurrent(&g->plat);
++    if (gl_queue_uses_slot(g, slot)) {
++        gl_flush_queue(g);
++    }
++    glDeleteTextures(1, &g->tex[slot]);
++    glGenTextures(1, &g->tex[slot]);
++    g->tex_w[slot] = g->tex_h[slot] = 0;
++    g->tex_nl[slot] = 0;
++    g->tex_cb[slot] = 0;
++    r350_gl_done(&g->plat);
++}
++
+ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *r)
+ {
+     const R350GlProg *p;
+@@ -3298,6 +3315,10 @@ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *req)
+     return false;
+ }
+ 
++void ati_r350_gl_tex_forget(R350GlCtx *g, unsigned slot)
++{
++}
++
+ bool ati_r350_gl_depth(R350GlCtx *g)
+ {
+     return false;
+diff --git a/hw/display/ati_r350_gl.h b/hw/display/ati_r350_gl.h
+index 0855ea76b5..452d786f86 100644
+--- a/hw/display/ati_r350_gl.h
++++ b/hw/display/ati_r350_gl.h
+@@ -83,17 +83,16 @@
+ #define R350_GL_VSTRIDE (45 + 8 * R350_GL_TEXCOORDS)
+ 
+ /*
+- * How many uploaded textures the backend keeps, plus one: slot
++ * How many uploaded textures the backend can keep, plus one: slot
+  * R350_GL_TEXSLOTS is a scratch the caller uses for a texture it is not
+  * tracking, and it is uploaded every time. See R350GlReq.tex_slot.
++ * The device uses as many of these as its gl-texcache-slots property
++ * says and bounds their total size (R300_GL_TEXCACHE_BYTES).
+  *
+- * MEASURED, not guessed: at 8 a live Flurry session reported 620 of its
+- * 2546 decodes as entries the LRU had evicted -- the second largest
+- * miss class after the ones a writer killed. The device-side cache
+- * bounds each entry at R300_GL_TEXCACHE_MAX texels, so this many slots
+- * is a bounded worst case rather than an open-ended allocation.
++ * At 8 a Flurry session reported 620 of its 2546 decodes as LRU
++ * evictions; at 32 a Quake III timedemo reported 133004 of 134782.
+  */
+-#define R350_GL_TEXSLOTS 32
++#define R350_GL_TEXSLOTS 256
+ 
+ /* US_ALU_CONST vectors a translated fragment program may name */
+ #define R350_GL_USK 32
+@@ -340,6 +339,9 @@ bool ati_r350_gl_zclear(R350GlCtx *g, int x0, int y0, int w, int h,
+  */
+ bool ati_r350_gl_draw(R350GlCtx *g, const R350GlReq *req);
+ 
++/* release the storage of a cached texture slot; the slot reads as empty */
++void ati_r350_gl_tex_forget(R350GlCtx *g, unsigned slot);
++
+ /* a one-line description of the backend actually in use, for `qom-get gl` */
+ const char *ati_r350_gl_describe(R350GlCtx *g);
+ 
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 818e018079..c5d2326dea 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -231,13 +231,19 @@ typedef enum ATIR350GlTexLife {
+ #define R300_GL_PASS_MAX    128
+ 
+ /*
+- * How many decoded textures are kept, and the largest one kept. Eight
+- * entries of at most a megabyte of RGBA each: enough for a compositor
+- * frame's window tiles, and bounded so a guest cannot make the device
+- * allocate without limit.
++ * The decoded-texture cache: at most R300_GL_TEXCACHE entries (the
++ * gl-texcache-slots property picks how many are used), each at most
++ * R300_GL_TEXCACHE_MAX texels per face. With more than the classic 32
++ * slots, lookups go through a hash on the decode key and the decoded
++ * bytes are bounded by R300_GL_TEXCACHE_BYTES, least recently used
++ * first, so a guest cannot make the device allocate without limit.
+  */
+-#define R300_GL_TEXCACHE     R350_GL_TEXSLOTS
+-#define R300_GL_TEXCACHE_MAX (256 * 1024)
++#define R300_GL_TEXCACHE       R350_GL_TEXSLOTS
++#define R300_GL_TEXCACHE_OLD   32
++#define R300_GL_TEXCACHE_MAX   (256 * 1024)
++#define R300_GL_TEXCACHE_BYTES (128u << 20)
++#define R300_GL_TEXHASH        512
++#define R300_GL_TEXNIL         0xffff
+ 
+ /*
+  * The guard on a cached entry (see r300_gl_tex_current()) walks the
+@@ -815,7 +821,16 @@ struct ATIR350State {
+         unsigned npg;               /* host pages the range spans */
+         bool live;                  /* the decoded bytes are current */
+         bool up;                    /* ... and the backend has them too */
++        uint16_t hb;                /* hash bucket, or R300_GL_TEXNIL */
++        uint16_t hnext;             /* next entry in that bucket */
+     } gl_tex[R300_GL_TEXCACHE];
++    uint32_t gl_tex_slots;      /* "gl-texcache-slots" */
++    unsigned gl_tex_n;          /* entries in use */
++    bool gl_tex_hashed;         /* hash lookup and byte bound */
++    uint16_t gl_tex_bucket[R300_GL_TEXHASH];
++    size_t gl_tex_bytes;        /* decoded bytes held */
++    uint64_t gl_tex_pin;        /* entries used after this are this draw's */
++    uint64_t gl_tex_trim;       /* live entries dropped for the byte bound */
+     uint64_t gl_tex_seq, gl_tex_hit, gl_tex_miss;
+     uint64_t gl_tex_stale;      /* entries the dirty guard killed */
+     /*
+-- 
+2.54.0 (Apple Git-157)
+

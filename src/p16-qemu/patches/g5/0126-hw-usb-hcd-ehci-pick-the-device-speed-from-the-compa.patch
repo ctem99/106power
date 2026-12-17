@@ -1,0 +1,33 @@
+From 8c8764f7d4fadbdde101271e761211dc6c13e869 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 1 Oct 2026 06:10:46 +0200
+Subject: [PATCH] hw/usb/hcd-ehci: pick the device speed from the companion
+ port
+
+A device on a port owned by a companion controller kept the speed
+picked for the EHCI port, so a high-speed capable device was handed to
+the OHCI/UHCI with its high-speed descriptors.  Pick the speed again
+from the companion port's speed mask.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 8c8764f7d4fadbdde101271e761211dc6c13e869
+---
+ hw/usb/hcd-ehci.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/hw/usb/hcd-ehci.c b/hw/usb/hcd-ehci.c
+index 451a918e9f..9f72d8b3c1 100644
+--- a/hw/usb/hcd-ehci.c
++++ b/hw/usb/hcd-ehci.c
+@@ -751,6 +751,8 @@ static void ehci_attach(USBPort *port)
+     if (*portsc & PORTSC_POWNER) {
+         USBPort *companion = s->companion_ports[port->index];
+         companion->dev = port->dev;
++        /* The companion runs the device at full or low speed */
++        usb_pick_speed(companion);
+         companion->ops->attach(companion);
+         return;
+     }
+-- 
+2.54.0 (Apple Git-157)
+

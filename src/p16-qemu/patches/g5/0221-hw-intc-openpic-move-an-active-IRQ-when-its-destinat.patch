@@ -1,0 +1,72 @@
+From 3edd4060a6518d9d28b1781254c4526329bddeb9 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 25 Oct 2026 07:46:37 +0100
+Subject: [PATCH] hw/intc/openpic: move an active IRQ when its destination
+ changes
+
+A guest IDR write left the IRQ raised on the old CPU, which then
+acked it after it had gone inactive: "openpic_iack: bad raised IRQ".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 3edd4060a6518d9d28b1781254c4526329bddeb9
+---
+ hw/intc/openpic.c | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/hw/intc/openpic.c b/hw/intc/openpic.c
+index 6ead792b55..c1c5bd2fa3 100644
+--- a/hw/intc/openpic.c
++++ b/hw/intc/openpic.c
+@@ -539,6 +539,31 @@ static inline void write_IRQreg_idr(OpenPICState *opp, int n_IRQ, uint32_t val)
+     }
+ }
+ 
++/* Guest IDR write: an active INT source moves to its new destinations */
++static void openpic_write_idr(OpenPICState *opp, int n_IRQ, uint32_t val)
++{
++    IRQSource *src = &opp->src[n_IRQ];
++    uint32_t old_destmask = src->destmask;
++    int old_output = src->output;
++    int i;
++
++    write_IRQreg_idr(opp, n_IRQ, val);
++
++    if (!(src->ivpr & IVPR_ACTIVITY_MASK) ||
++        old_output != OPENPIC_OUTPUT_INT || src->output != OPENPIC_OUTPUT_INT ||
++        src->destmask == old_destmask) {
++        return;
++    }
++
++    for (i = 0; i < opp->nb_cpus; i++) {
++        if (old_destmask & (1 << i)) {
++            IRQ_local_pipe(opp, i, n_IRQ, false, true);
++        }
++    }
++    src->ivpr &= ~IVPR_ACTIVITY_MASK;
++    openpic_update_irq(opp, n_IRQ);
++}
++
+ static inline void write_IRQreg_ilr(OpenPICState *opp, int n_IRQ, uint32_t val)
+ {
+     if (opp->flags & OPENPIC_FLAG_ILR) {
+@@ -873,7 +898,7 @@ static void openpic_tmr_write(void *opaque, hwaddr addr, uint64_t val,
+         write_IRQreg_ivpr(opp, opp->irq_tim0 + idx, val);
+         break;
+     case 0x30: /* TDR */
+-        write_IRQreg_idr(opp, opp->irq_tim0 + idx, val);
++        openpic_write_idr(opp, opp->irq_tim0 + idx, val);
+         break;
+     }
+ }
+@@ -952,7 +977,7 @@ static void openpic_src_write(void *opaque, hwaddr addr, uint64_t val,
+         write_IRQreg_ivpr(opp, idx, val);
+         break;
+     case 0x10:
+-        write_IRQreg_idr(opp, idx, val);
++        openpic_write_idr(opp, idx, val);
+         break;
+     case 0x18:
+         write_IRQreg_ilr(opp, idx, val);
+-- 
+2.54.0 (Apple Git-157)
+

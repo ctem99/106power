@@ -1,0 +1,36 @@
+From eecd315dc1331334ae8ad49d200fdbabaf3baacd Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 27 Sep 2026 11:03:27 +0200
+Subject: [PATCH] hw/display/ati_r350: allow register access while another vCPU
+ waits for the engine
+
+A register access waiting for the command processor releases the BQL.
+The memory re-entrancy guard dropped accesses from other vCPUs in that
+window, losing cursor, interrupt and engine register traffic.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu eecd315dc1331334ae8ad49d200fdbabaf3baacd
+---
+ hw/display/ati_r350.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 17dc26cbe4..4abf890a40 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -4330,6 +4330,12 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
+      */
+     memory_region_init_io(&s->io, obj, &ati_r350_mmio_ops, s,
+                           "ati-r350-io", ATI_R350_IO_SIZE);
++    /*
++     * A register access waiting for the command processor releases the
++     * BQL; another vCPU may access the registers meanwhile.
++     */
++    s->mmio.disable_reentrancy_guard = true;
++    s->io.disable_reentrancy_guard = true;
+ 
+     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
+                      PCI_BASE_ADDRESS_MEM_PREFETCH, &s->aper);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,62 @@
+From 5a568647150aca29412ae1db2b445003d6b074af Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 1 Oct 2026 19:20:44 +0200
+Subject: [PATCH] hw/display/ati_r350: correct the 4:2:2 texel byte order
+
+TX_FMT_VYUY422 is Y0 U Y1 V from the low byte and TX_FMT_YVYU422 is
+U Y0 V Y1, as in the R5xx guide's C_VYUY and C_YVYU layouts. The two
+were exchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 5a568647150aca29412ae1db2b445003d6b074af
+---
+ hw/display/ati_r350_3d.c   | 13 +++++--------
+ hw/display/ati_r350_regs.h |  4 ++--
+ 2 files changed, 7 insertions(+), 10 deletions(-)
+
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 58cac97a24..8677a186fd 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -496,18 +496,15 @@ static inline uint32_t r300_texel_yuv(unsigned mode, int y, int cb, int cr,
+ 
+ /*
+  * One texel of a 4:2:2 pair, from the pair's dword with the lowest
+- * address in the low byte: each texel is a 16-bit unit, VYUY with Y in
+- * its high byte and YVYU with Y in its low byte, U in the first unit
+- * and V in the second. Mac OS X uploads GL_UNSIGNED_SHORT_8_8_APPLE
+- * (chroma in the high byte) through the 16-bit host swap and samples
+- * it as YVYU, and the _REV type as VYUY. Both texels of a pair take its
+- * U and V. Filtering blends texels after the conversion, so chroma is
+- * interpolated between pairs.
++ * address in the low byte. VYUY is Y0 U Y1 V and YVYU is U Y0 V Y1 from
++ * the low byte up (R5xx acceleration guide, C_VYUY / C_YVYU). Both
++ * texels of a pair take its U and V. Filtering blends texels after the
++ * conversion, so chroma is interpolated between pairs.
+  */
+ static inline uint32_t r300_texel_422(const R300TexUnit *u, uint32_t p,
+                                       bool odd)
+ {
+-    unsigned sh = u->code == R300_TX_FMT_VYUY422 ? 8 : 0;
++    unsigned sh = u->code == R300_TX_FMT_VYUY422 ? 0 : 8;
+ 
+     return r300_texel_yuv(u->yuv, (p >> (sh + (odd ? 16 : 0))) & 0xff,
+                           (p >> (8 - sh)) & 0xff, (p >> (24 - sh)) & 0xff,
+diff --git a/hw/display/ati_r350_regs.h b/hw/display/ati_r350_regs.h
+index 4bc1d94b6e..68d4a2c70f 100644
+--- a/hw/display/ati_r350_regs.h
++++ b/hw/display/ati_r350_regs.h
+@@ -1007,8 +1007,8 @@
+ #define R300_TX_FMT_1_5_5_5           0x0b    /* X[4:0] Y[9:5] Z[14:10] W[15] */
+ #define R300_TX_FMT_8_8_8_8           0x0c    /* four, X the low byte */
+ #define R300_TX_FMT_16_16_16_16       0x0e    /* four 16-bit, X the low half */
+-#define R300_TX_FMT_VYUY422           0x14    /* U Y0 V Y1, U the low byte */
+-#define R300_TX_FMT_YVYU422           0x15    /* Y0 U Y1 V, Y0 the low byte */
++#define R300_TX_FMT_VYUY422           0x14    /* Y0 U Y1 V, Y0 the low byte */
++#define R300_TX_FMT_YVYU422           0x15    /* U Y0 V Y1, U the low byte */
+ #define R300_TX_FORMAT1_SEL_SHIFT     9       /* A, then R, G, B */
+ #define R300_TX_FORMAT1_SEL_MASK      0x7
+ #define R300_TX_SEL_X                 0
+-- 
+2.54.0 (Apple Git-157)
+

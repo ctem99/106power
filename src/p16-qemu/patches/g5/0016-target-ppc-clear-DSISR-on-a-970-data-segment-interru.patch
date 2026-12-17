@@ -1,0 +1,37 @@
+From f5a14746990af15db3208d4d0e03bc555ec6a677 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 16:54:24 +0200
+Subject: [PATCH] target/ppc: clear DSISR on a 970 data segment interrupt
+
+Mac OS X reads DSISR there and took a previous fault's no-PTE bit to
+mean the segment was already mapped, faulting on the same address for
+ever.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu f5a14746990af15db3208d4d0e03bc555ec6a677
+---
+ target/ppc/mmu-hash64.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/target/ppc/mmu-hash64.c b/target/ppc/mmu-hash64.c
+index 2c33d98001..322755713c 100644
+--- a/target/ppc/mmu-hash64.c
++++ b/target/ppc/mmu-hash64.c
+@@ -1093,6 +1093,14 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
+             cs->exception_index = POWERPC_EXCP_DSEG;
+             env->error_code = 0;
+             env->spr[SPR_DAR] = eaddr;
++            /*
++             * Mac OS X reads DSISR on a 970 data segment interrupt and
++             * takes a stale "no PTE" bit to mean the segment is already
++             * mapped, so do not leave the previous fault's value there.
++             */
++            if (env->excp_model == POWERPC_EXCP_970) {
++                env->spr[SPR_DSISR] = 0;
++            }
+             break;
+         default:
+             g_assert_not_reached();
+-- 
+2.54.0 (Apple Git-157)
+

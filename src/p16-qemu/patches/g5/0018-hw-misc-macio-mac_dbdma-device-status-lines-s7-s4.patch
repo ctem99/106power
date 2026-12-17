@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 16:54:24 +0200
+Subject: [PATCH] hw/misc/macio/mac_dbdma: device status lines s7-s4
+
+A device publishes ChannelStatus[7:4] with DBDMA_set_devstat(); only
+on such a channel do Wait/Branch/Int conditions compare all eight
+bits, elsewhere the low nibble as before. Publishing also restarts a
+channel parked on a wait.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 41be1dd634f20427e50e8b62d3663a8490146fc5
+Ported: the Wait/Branch/Int conditions keep the screamer series' compare of all eight status bits on every channel (its 0017-screamer-read-guest-audio-at-the-sample-rate.patch); devstat_sel_mask() is not added
+---
+ hw/misc/macio/mac_dbdma.c  | 17 +++++++++++++++++
+ include/hw/ppc/mac_dbdma.h |  2 ++
+ 2 files changed, 19 insertions(+)
+
+diff --git a/hw/misc/macio/mac_dbdma.c b/hw/misc/macio/mac_dbdma.c
+index ed2499e0cd..1a84f1daed 100644
+--- a/hw/misc/macio/mac_dbdma.c
++++ b/hw/misc/macio/mac_dbdma.c
+@@ -540,6 +540,23 @@ static void DBDMA_run_bh(void *opaque)
+     DBDMA_DPRINTF("<- DBDMA_run_bh\n");
+ }
+ 
++/* Publish a device's status lines s7-s0 for the channel it owns */
++void DBDMA_set_devstat(void *dbdma, int nchan, uint8_t devstat)
++{
++    DBDMAState *s = dbdma;
++    DBDMA_channel *ch = &s->channels[nchan];
++    uint32_t old = ch->regs[DBDMA_STATUS];
++
++    ch->devstat_driven = true;
++    ch->regs[DBDMA_STATUS] = (old & ~(uint32_t)DEVSTAT) | devstat;
++
++    /* let a channel parked on a wait continue now */
++    if (ch->regs[DBDMA_STATUS] != old &&
++        (ch->regs[DBDMA_STATUS] & RUN) && (ch->regs[DBDMA_STATUS] & ACTIVE)) {
++        DBDMA_kick(s);
++    }
++}
++
+ void DBDMA_kick(DBDMAState *dbdma)
+ {
+     qemu_bh_schedule(dbdma->bh);
+diff --git a/include/hw/ppc/mac_dbdma.h b/include/hw/ppc/mac_dbdma.h
+index e6697ab057..3026cc2c6f 100644
+--- a/include/hw/ppc/mac_dbdma.h
++++ b/include/hw/ppc/mac_dbdma.h
+@@ -158,6 +158,7 @@ typedef struct DBDMA_channel {
+     void (*clock)(void *opaque);
+     bool waiting;
+     dbdma_cmd current;
++    bool devstat_driven;        /* device publishes s7-s4 */
+ } DBDMA_channel;
+ 
+ struct DBDMAState {
+@@ -184,5 +185,6 @@ DBDMA_channel *DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
+ bool DBDMA_channel_running(DBDMA_channel *ch);
+ void DBDMA_run_channel(DBDMA_channel *ch);
+ void DBDMA_kick(DBDMAState *dbdma);
++void DBDMA_set_devstat(void *dbdma, int nchan, uint8_t devstat);
+ 
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

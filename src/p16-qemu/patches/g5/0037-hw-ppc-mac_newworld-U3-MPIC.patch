@@ -1,0 +1,57 @@
+From 74d33ad8301ae92f9158b694504e5b9c585a44d5 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 06:28:12 +0200
+Subject: [PATCH] hw/ppc/mac_newworld: U3 MPIC
+
+The U3 has an MPIC of its own at 0xf8040000, cascaded into input 0x38
+of the K2 MPIC. Its window spans the HT self registers, which take
+precedence.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 74d33ad8301ae92f9158b694504e5b9c585a44d5
+---
+ hw/ppc/mac_newworld.c          | 12 ++++++++++++
+ include/hw/pci-host/uninorth.h |  4 ++++
+ 2 files changed, 16 insertions(+)
+
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 0445e9a2ee..a942cd93f9 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -489,6 +489,18 @@ static void ppc_core99_init(MachineState *machine)
+         for (i = 0; i < U3_HT_NUM_IRQS; i++) {
+             qdev_connect_gpio_out(ht_dev, i, qdev_get_gpio_in(pic_dev, i));
+         }
++
++        /*
++         * U3 MPIC, cascaded into the K2 MPIC. Its window also spans the
++         * HT self registers, which take precedence.
++         */
++        dev = qdev_new(TYPE_OPENPIC);
++        qdev_prop_set_uint32(dev, "model", OPENPIC_MODEL_KEYLARGO);
++        qdev_prop_set_bit(dev, "big-endian", true);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, U3_MPIC_BASE, -1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(dev), OPENPIC_OUTPUT_INT,
++                           qdev_get_gpio_in(pic_dev, U3_MPIC_CASCADE_IRQ));
+     }
+ 
+     /* TODO: additional PCI buses only wired up for 32-bit machines */
+diff --git a/include/hw/pci-host/uninorth.h b/include/hw/pci-host/uninorth.h
+index 99ff3cf565..fc64c039b6 100644
+--- a/include/hw/pci-host/uninorth.h
++++ b/include/hw/pci-host/uninorth.h
+@@ -77,6 +77,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(UNINState, UNI_NORTH)
+ #define U3_HT_IO_BASE       0xf4000000
+ #define U3_HT_IO_SIZE       0x00400000
+ #define U3_HT_SELF_BASE     0xf8070000
++
++/* U3 MPIC and its input on the K2 MPIC */
++#define U3_MPIC_BASE        0xf8040000
++#define U3_MPIC_CASCADE_IRQ 0x38
+ #define U3_HT_SELF_SIZE     0x1000
+ #define U3_HT_NUM_IRQS      64
+ 
+-- 
+2.54.0 (Apple Git-157)
+

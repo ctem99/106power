@@ -1,0 +1,192 @@
+From 96380e80418fd9fb61eec375719e07682334312f Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Mon, 28 Sep 2026 07:36:02 +0200
+Subject: [PATCH] hw/display/ati_2d: pixel sizes for DP datatypes 7-15
+
+The destination datatype table covered only codes 2-6, so a blit or
+host-data transfer to RGB332, Y8, RGB8, VYUY/YVYU422, AYUV444 or
+ARGB4444 ran with bpp 0 and was dropped. The CP 2D packets now use the
+same table. The stretch blit filters ARGB4444 by 4-bit channel and
+refuses packed 4:2:2.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 96380e80418fd9fb61eec375719e07682334312f
+---
+ hw/display/ati_2d.c  | 45 +++++++++++++++++++++++++++++++-------------
+ hw/display/ati_3d.c  | 30 ++++++++---------------------
+ hw/display/ati_int.h |  1 +
+ 3 files changed, 41 insertions(+), 35 deletions(-)
+
+diff --git a/hw/display/ati_2d.c b/hw/display/ati_2d.c
+index bc292e47a4..463a174064 100644
+--- a/hw/display/ati_2d.c
++++ b/hw/display/ati_2d.c
+@@ -15,27 +15,42 @@
+ #include "ui/console.h"
+ #include "ui/rect.h"
+ 
+-static int ati_bpp_from_datatype(const ATIVGAState *s)
++/* DP datatype code to bits per pixel, 0 for no such 2D format */
++unsigned int ati_2d_datatype_bpp(unsigned int datatype, bool bpp24)
+ {
+-    switch (s->regs.dp_datatype & 0xf) {
++    switch (datatype) {
+     case 2:
++    case 7:                     /* RGB332 */
++    case 8:                     /* Y8 */
++    case 9:                     /* RGB8 */
+         return 8;
+     case 3:
+     case 4:
++    case 11:                    /* VYUY422 */
++    case 12:                    /* YVYU422 */
++    case 15:                    /* ARGB4444 */
+         return 16;
+     case 5:
+-        if (s->dev_id == PCI_DEVICE_ID_ATI_RAGE128_PF) {
+-            return 24;
+-        }
+-        break;
++        return bpp24 ? 24 : 0;
+     case 6:
++    case 14:                    /* AYUV444 */
+         return 32;
+     default:
+-        break;
++        return 0;
++    }
++}
++
++static int ati_bpp_from_datatype(const ATIVGAState *s)
++{
++    unsigned int datatype = s->regs.dp_datatype & 0xf;
++    unsigned int bpp = ati_2d_datatype_bpp(datatype,
++                                           s->dev_id ==
++                                           PCI_DEVICE_ID_ATI_RAGE128_PF);
++
++    if (!bpp) {
++        qemu_log_mask(LOG_UNIMP, "Unknown dst datatype %d\n", datatype);
+     }
+-    qemu_log_mask(LOG_UNIMP, "Unknown dst datatype %d\n",
+-                  s->regs.dp_datatype & 0xf);
+-    return 0;
++    return bpp;
+ }
+ 
+ static uint32_t ati_pixel_mask(unsigned int bpp)
+@@ -2392,9 +2407,11 @@ static uint32_t ati_2d_scale_blend(uint32_t a, uint32_t b,
+     uint32_t result = 0;
+     unsigned int shift = 0;
+ 
+-    while (shift < (datatype == 3 ? 15 : datatype == 4 ? 16 : 32)) {
++    while (shift < (datatype == 3 ? 15 : datatype == 4 ||
++                    datatype == 15 ? 16 : 32)) {
+         unsigned int bits = datatype == 3 ? 5 :
+-                            datatype == 4 ? (shift == 5 ? 6 : 5) : 8;
++                            datatype == 4 ? (shift == 5 ? 6 : 5) :
++                            datatype == 15 ? 4 : 8;
+         uint32_t mask = (1U << bits) - 1;
+         uint64_t top = ((a >> shift) & mask) * (65536 - fx) +
+                        ((b >> shift) & mask) * fx;
+@@ -2428,7 +2445,9 @@ static void ati_2d_stretch(ATIVGAState *s)
+         (uint64_t)sw * sh > ATI_2D_MAX_PIXELS ||
+         (uint64_t)dw * dh > ATI_2D_MAX_PIXELS ||
+         ((s->regs.scale_3d_datatype & 15) &&
+-         (s->regs.scale_3d_datatype & 15) != datatype)) {
++         (s->regs.scale_3d_datatype & 15) != datatype) ||
++        /* packed 4:2:2 pixels do not filter channel by channel */
++        datatype == 11 || datatype == 12) {
+         return;
+     }
+     setup_2d_blt_ctx(s, &ctx);
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index b13ec22d50..b2bbebda51 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -4606,18 +4606,8 @@ static bool r100_bitblt_brush_dwords(uint32_t gui, unsigned int *dwords)
+         *dwords = 3;
+         return true;
+     case 10:
+-        switch (dst_type) {
+-        case 2:
+-            bytes_per_pixel = 1;
+-            break;
+-        case 3:
+-        case 4:
+-            bytes_per_pixel = 2;
+-            break;
+-        case 6:
+-            bytes_per_pixel = 4;
+-            break;
+-        default:
++        bytes_per_pixel = ati_2d_datatype_bpp(dst_type, false) / 8;
++        if (!bytes_per_pixel) {
+             return false;
+         }
+         *dwords = 16 * bytes_per_pixel;
+@@ -4653,7 +4643,7 @@ static bool r100_2d_settings_info(const uint32_t *payload,
+     settings->gui = payload[0];
+     dst_type = extract32(settings->gui, 8, 4);
+     settings->brush = extract32(settings->gui, 4, 4);
+-    if ((dst_type != 2 && dst_type != 3 && dst_type != 4 && dst_type != 6) ||
++    if (!ati_2d_datatype_bpp(dst_type, false) ||
+         !r100_bitblt_brush_dwords(settings->gui,
+                                   &settings->brush_dwords)) {
+         return false;
+@@ -4927,7 +4917,8 @@ static bool r100_nextchar(ATIVGAState *s, const uint32_t *payload,
+ {
+     uint32_t source = s->regs.dp_mix & DP_SRC_SOURCE;
+     uint32_t source_type = s->regs.dp_datatype & DP_SRC_DATATYPE;
+-    uint32_t destination_type = s->regs.dp_datatype & DP_DST_DATATYPE;
++    unsigned int destination_bpp =
++        ati_2d_datatype_bpp(s->regs.dp_datatype & DP_DST_DATATYPE, false);
+     uint64_t row_bits;
+     unsigned int width;
+     unsigned int height;
+@@ -4937,7 +4928,7 @@ static bool r100_nextchar(ATIVGAState *s, const uint32_t *payload,
+         (source != DP_SRC_HOST && source != DP_SRC_HOST_BYTEALIGN) ||
+         (source_type != SRC_MONO_FRGD_BKGD &&
+          source_type != SRC_MONO_FRGD && source_type != SRC_COLOR) ||
+-        destination_type < DST_8BPP || destination_type > DST_32BPP) {
++        !destination_bpp) {
+         return false;
+     }
+     width = extract32(payload[1], 0, 14);
+@@ -4946,11 +4937,7 @@ static bool r100_nextchar(ATIVGAState *s, const uint32_t *payload,
+         return false;
+     }
+     if (source_type == SRC_COLOR) {
+-        unsigned int bytes_per_pixel = destination_type == DST_8BPP ? 1 :
+-                                       destination_type <= DST_16BPP ? 2 :
+-                                       destination_type == DST_24BPP ? 3 : 4;
+-
+-        row_bits = (uint64_t)width * bytes_per_pixel * 8;
++        row_bits = (uint64_t)width * destination_bpp;
+     } else {
+         row_bits = source == DP_SRC_HOST_BYTEALIGN ?
+                    QEMU_ALIGN_UP(width, 8) : width;
+@@ -5105,8 +5092,7 @@ static bool r100_hostdata_blt(ATIVGAState *s, const uint32_t *payload,
+     datatype = s->regs.dp_datatype;
+     mix = s->regs.dp_mix;
+     guicntl = s->regs.rbbm_guicntl;
+-    dst_bits = extract32(settings.gui, 8, 4);
+-    dst_bits = dst_bits == 6 ? 32 : dst_bits == 2 ? 8 : 16;
++    dst_bits = ati_2d_datatype_bpp(extract32(settings.gui, 8, 4), false);
+     if (indexed) {
+         /* Expanded pixels use the existing ROP/clipping/write-mask path. */
+         s->regs.dp_datatype =
+diff --git a/hw/display/ati_int.h b/hw/display/ati_int.h
+index f805e0fff9..7d193db669 100644
+--- a/hw/display/ati_int.h
++++ b/hw/display/ati_int.h
+@@ -352,6 +352,7 @@ bool ati_2d_reg_read(ATIVGAState *s, hwaddr addr, uint64_t *value,
+                      unsigned int size);
+ bool ati_2d_reg_write(ATIVGAState *s, hwaddr addr, uint64_t value,
+                       unsigned int size);
++unsigned int ati_2d_datatype_bpp(unsigned int datatype, bool bpp24);
+ void ati_2d_complete(ATIVGAState *s);
+ void ati_2d_blt(ATIVGAState *s);
+ void ati_2d_polyline(ATIVGAState *s, const uint32_t *points,
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,373 @@
+From 3285df6fd702d51274386f9a3af1e6b07d570cbb Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 07:52:25 +0200
+Subject: [PATCH] hw/pci-host/uninorth: U3 HyperTransport host bridge
+
+The U3 decodes a second PCI domain onto HyperTransport: a
+configuration window at 0xf2000000 (type 0 at devfn << 8 | reg, type 1
+at 0x01000000 + bus << 16), I/O at 0xf4000000, the host's own
+configuration space at 0xf8070000 with one register every four bytes,
+and memory at 0x80000000, 0xa0000000-0xefffffff and
+0xfa000000-0xfeffffff as reported by its decode register. The host is
+106b:0057 at devfn 0. Root bus interrupt numbers are MPIC inputs.
+
+The U3 AGP host keeps 0x90000000-0x9fffffff, with its I/O at
+0xf0000000.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 3285df6fd702d51274386f9a3af1e6b07d570cbb
+---
+ hw/pci-host/uninorth.c         | 191 ++++++++++++++++++++++++++++++++-
+ hw/ppc/mac_newworld.c          |  15 ++-
+ include/hw/pci-host/uninorth.h |  25 +++++
+ include/hw/pci/pci_ids.h       |   1 +
+ 4 files changed, 229 insertions(+), 3 deletions(-)
+
+diff --git a/hw/pci-host/uninorth.c b/hw/pci-host/uninorth.c
+index d324e7c12d..29f029b2aa 100644
+--- a/hw/pci-host/uninorth.c
++++ b/hw/pci-host/uninorth.c
+@@ -29,6 +29,7 @@
+ #include "hw/pci/pci_device.h"
+ #include "hw/pci/pci_host.h"
+ #include "hw/pci-host/uninorth.h"
++#include "system/address-spaces.h"
+ #include "trace.h"
+ 
+ static int pci_unin_map_irq(PCIDevice *pci_dev, int irq_num)
+@@ -198,7 +199,7 @@ static void pci_u3_agp_init(Object *obj)
+ 
+     memory_region_init_alias(&s->pci_hole, OBJECT(s),
+                              "unin-pci-hole", &s->pci_mmio,
+-                             0x80000000ULL, 0x70000000ULL);
++                             0x90000000ULL, 0x10000000ULL);
+ 
+     sysbus_init_mmio(sbd, &h->conf_mem);
+     sysbus_init_mmio(sbd, &h->data_mem);
+@@ -208,6 +209,144 @@ static void pci_u3_agp_init(Object *obj)
+     qdev_init_gpio_out(DEVICE(obj), s->irqs, ARRAY_SIZE(s->irqs));
+ }
+ 
++/*
++ * HyperTransport configuration window: type 0 cycles at devfn << 8 | reg,
++ * type 1 cycles at 0x01000000 + (bus << 16 | devfn << 8 | reg).
++ */
++static uint32_t u3_ht_cfg_addr(hwaddr addr)
++{
++    if (addr & 0x01000000) {
++        return addr & 0x00ffffff;
++    }
++    return addr & 0xffff;
++}
++
++static uint64_t u3_ht_cfg_read(void *opaque, hwaddr addr, unsigned len)
++{
++    PCIHostState *h = opaque;
++
++    return pci_data_read(h->bus, u3_ht_cfg_addr(addr), len);
++}
++
++static void u3_ht_cfg_write(void *opaque, hwaddr addr, uint64_t val,
++                            unsigned len)
++{
++    PCIHostState *h = opaque;
++
++    pci_data_write(h->bus, u3_ht_cfg_addr(addr), val, len);
++}
++
++static const MemoryRegionOps u3_ht_cfg_ops = {
++    .read = u3_ht_cfg_read,
++    .write = u3_ht_cfg_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* The host's own configuration space, one register every four bytes */
++static uint64_t u3_ht_self_read(void *opaque, hwaddr addr, unsigned len)
++{
++    PCIDevice *d = opaque;
++
++    return pci_host_config_read_common(d, addr >> 2, PCI_CONFIG_SPACE_SIZE,
++                                       len);
++}
++
++static void u3_ht_self_write(void *opaque, hwaddr addr, uint64_t val,
++                             unsigned len)
++{
++    PCIDevice *d = opaque;
++
++    pci_host_config_write_common(d, addr >> 2, PCI_CONFIG_SPACE_SIZE,
++                                 val, len);
++}
++
++static const MemoryRegionOps u3_ht_self_ops = {
++    .read = u3_ht_self_read,
++    .write = u3_ht_self_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/*
++ * HyperTransport interrupts reach the MPIC input named by the device's
++ * bridge; a root bus interrupt number is an MPIC input.
++ */
++static int u3_ht_map_irq(PCIDevice *pci_dev, int irq_num)
++{
++    return irq_num;
++}
++
++static void u3_ht_set_irq(void *opaque, int irq_num, int level)
++{
++    U3HTHostState *s = opaque;
++
++    qemu_set_irq(s->irqs[irq_num], level);
++}
++
++/* Memory decoded to HyperTransport, as in the host's decode register */
++static const struct {
++    hwaddr base;
++    hwaddr size;
++} u3_ht_mem_windows[3] = {
++    { 0x80000000, 0x10000000 },
++    { 0xa0000000, 0x50000000 },
++    { 0xfa000000, 0x05000000 },
++};
++
++static void pci_u3_ht_realize(DeviceState *dev, Error **errp)
++{
++    U3HTHostState *s = U3_HT_HOST_BRIDGE(dev);
++    PCIHostState *h = PCI_HOST_BRIDGE(dev);
++    PCIDevice *d;
++
++    h->bus = pci_register_root_bus(dev, NULL,
++                                   u3_ht_set_irq, u3_ht_map_irq,
++                                   s,
++                                   &s->pci_mmio,
++                                   &s->pci_io,
++                                   PCI_DEVFN(0, 0), U3_HT_NUM_IRQS,
++                                   TYPE_PCI_BUS);
++
++    d = pci_create_simple(h->bus, PCI_DEVFN(0, 0), "u3-ht");
++    memory_region_init_io(&s->self, OBJECT(s), &u3_ht_self_ops, d,
++                          "u3-ht-self", U3_HT_SELF_SIZE);
++}
++
++static void pci_u3_ht_init(Object *obj)
++{
++    U3HTHostState *s = U3_HT_HOST_BRIDGE(obj);
++    int i;
++
++    memory_region_init_io(&s->cfg, obj, &u3_ht_cfg_ops, obj,
++                          "u3-ht-cfg", U3_HT_CFG_SIZE);
++    memory_region_init(&s->pci_mmio, obj, "u3-ht-mmio", 0x100000000ULL);
++    memory_region_init_io(&s->pci_io, obj, &unassigned_io_ops, obj,
++                          "u3-ht-io", U3_HT_IO_SIZE);
++    for (i = 0; i < ARRAY_SIZE(u3_ht_mem_windows); i++) {
++        memory_region_init_alias(&s->mem_win[i], obj, "u3-ht-mem",
++                                 &s->pci_mmio, u3_ht_mem_windows[i].base,
++                                 u3_ht_mem_windows[i].size);
++    }
++
++    qdev_init_gpio_out(DEVICE(obj), s->irqs, ARRAY_SIZE(s->irqs));
++}
++
++void u3_ht_map(SysBusDevice *sbd)
++{
++    U3HTHostState *s = U3_HT_HOST_BRIDGE(sbd);
++    MemoryRegion *sysmem = get_system_memory();
++    int i;
++
++    memory_region_add_subregion(sysmem, U3_HT_CFG_BASE, &s->cfg);
++    memory_region_add_subregion(sysmem, U3_HT_SELF_BASE, &s->self);
++    memory_region_add_subregion(sysmem, U3_HT_IO_BASE, &s->pci_io);
++    for (i = 0; i < ARRAY_SIZE(u3_ht_mem_windows); i++) {
++        memory_region_add_subregion(sysmem, u3_ht_mem_windows[i].base,
++                                    &s->mem_win[i]);
++    }
++}
++
+ static void pci_unin_agp_realize(DeviceState *dev, Error **errp)
+ {
+     UNINHostState *s = UNI_NORTH_AGP_HOST_BRIDGE(dev);
+@@ -304,6 +443,15 @@ static void u3_agp_pci_host_realize(PCIDevice *d, Error **errp)
+     d->config[PCI_LATENCY_TIMER] = 0x10;
+ }
+ 
++/* Decode register: 16M at 0xfa000000-0xfeffffff, 256M at 0x8 and 0xa-0xe */
++#define U3_HT_DECODE    0x003f00be
++
++static void u3_ht_pci_host_realize(PCIDevice *d, Error **errp)
++{
++    pci_set_long(d->config + 0x80, U3_HT_DECODE);
++    pci_set_long(d->wmask + 0x80, 0);
++}
++
+ static void unin_internal_pci_host_realize(PCIDevice *d, Error **errp)
+ {
+     d->config[PCI_CACHE_LINE_SIZE] = 0x08;
+@@ -367,6 +515,30 @@ static const TypeInfo u3_agp_pci_host_info = {
+     },
+ };
+ 
++static void u3_ht_pci_host_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    k->realize   = u3_ht_pci_host_realize;
++    k->vendor_id = PCI_VENDOR_ID_APPLE;
++    k->device_id = PCI_DEVICE_ID_APPLE_U3_HT;
++    k->revision  = 0x00;
++    k->class_id  = PCI_CLASS_BRIDGE_HOST;
++    dc->user_creatable = false;
++}
++
++static const TypeInfo u3_ht_pci_host_info = {
++    .name = "u3-ht",
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(PCIDevice),
++    .class_init = u3_ht_pci_host_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
+ static void unin_agp_pci_host_class_init(ObjectClass *klass, const void *data)
+ {
+     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+@@ -454,6 +626,21 @@ static void pci_u3_agp_class_init(ObjectClass *klass, const void *data)
+     dc->realize = pci_u3_agp_realize;
+ }
+ 
++static void pci_u3_ht_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = pci_u3_ht_realize;
++}
++
++static const TypeInfo pci_u3_ht_info = {
++    .name          = TYPE_U3_HT_HOST_BRIDGE,
++    .parent        = TYPE_PCI_HOST_BRIDGE,
++    .instance_size = sizeof(U3HTHostState),
++    .instance_init = pci_u3_ht_init,
++    .class_init    = pci_u3_ht_class_init,
++};
++
+ static const TypeInfo pci_u3_agp_info = {
+     .name          = TYPE_U3_AGP_HOST_BRIDGE,
+     .parent        = TYPE_PCI_HOST_BRIDGE,
+@@ -557,11 +744,13 @@ static void unin_register_types(void)
+ {
+     type_register_static(&unin_main_pci_host_info);
+     type_register_static(&u3_agp_pci_host_info);
++    type_register_static(&u3_ht_pci_host_info);
+     type_register_static(&unin_agp_pci_host_info);
+     type_register_static(&unin_internal_pci_host_info);
+ 
+     type_register_static(&pci_unin_main_info);
+     type_register_static(&pci_u3_agp_info);
++    type_register_static(&pci_u3_ht_info);
+     type_register_static(&pci_unin_agp_info);
+     type_register_static(&pci_unin_internal_info);
+ 
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 4b8e6dc0ed..e3d8ae79ee 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -192,6 +192,7 @@ static void ppc_core99_init(MachineState *machine)
+     SysBusDevice *s;
+     DeviceState *dev, *pic_dev, *uninorth_pci_dev;
+     DeviceState *uninorth_internal_dev = NULL, *uninorth_agp_dev = NULL;
++    DeviceState *ht_dev;
+     hwaddr nvram_addr = 0xFFF04000;
+     uint64_t tbfreq = kvm_enabled() ? kvmppc_get_tbfreq() : TBFREQ;
+ 
+@@ -350,11 +351,16 @@ static void ppc_core99_init(MachineState *machine)
+         sysbus_mmio_map(s, 0, 0xf0800000);
+         sysbus_mmio_map(s, 1, 0xf0c00000);
+         /* PCI hole */
+-        memory_region_add_subregion(get_system_memory(), 0x80000000,
++        memory_region_add_subregion(get_system_memory(), 0x90000000,
+                                     sysbus_mmio_get_region(s, 2));
+         /* Register 8 MB of ISA IO space */
+-        memory_region_add_subregion(get_system_memory(), 0xf2000000,
++        memory_region_add_subregion(get_system_memory(), 0xf0000000,
+                                     sysbus_mmio_get_region(s, 3));
++
++        /* HyperTransport */
++        ht_dev = qdev_new(TYPE_U3_HT_HOST_BRIDGE);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(ht_dev), &error_fatal);
++        u3_ht_map(SYS_BUS_DEVICE(ht_dev));
+     } else {
+         machine_arch = ARCH_MAC99;
+         /* Use values found on a real PowerMac */
+@@ -427,6 +433,11 @@ static void ppc_core99_init(MachineState *machine)
+         qdev_connect_gpio_out(uninorth_pci_dev, i,
+                               qdev_get_gpio_in(pic_dev, 0x1b + i));
+     }
++    if (machine_arch == ARCH_MAC99_U3) {
++        for (i = 0; i < U3_HT_NUM_IRQS; i++) {
++            qdev_connect_gpio_out(ht_dev, i, qdev_get_gpio_in(pic_dev, i));
++        }
++    }
+ 
+     /* TODO: additional PCI buses only wired up for 32-bit machines */
+     if (PPC_INPUT(env) != PPC_FLAGS_INPUT_970) {
+diff --git a/include/hw/pci-host/uninorth.h b/include/hw/pci-host/uninorth.h
+index afebd6133c..abf28f9d39 100644
+--- a/include/hw/pci-host/uninorth.h
++++ b/include/hw/pci-host/uninorth.h
+@@ -36,6 +36,7 @@
+ #define TYPE_UNI_NORTH_AGP_HOST_BRIDGE "uni-north-agp-pcihost"
+ #define TYPE_UNI_NORTH_INTERNAL_PCI_HOST_BRIDGE "uni-north-internal-pci-pcihost"
+ #define TYPE_U3_AGP_HOST_BRIDGE "u3-agp-pcihost"
++#define TYPE_U3_HT_HOST_BRIDGE "u3-ht-pcihost"
+ 
+ typedef struct UNINHostState UNINHostState;
+ DECLARE_INSTANCE_CHECKER(UNINHostState, UNI_NORTH_PCI_HOST_BRIDGE,
+@@ -67,4 +68,28 @@ struct UNINState {
+ #define TYPE_UNI_NORTH "uni-north"
+ OBJECT_DECLARE_SIMPLE_TYPE(UNINState, UNI_NORTH)
+ 
++/* U3 HyperTransport host */
++#define U3_HT_CFG_BASE      0xf2000000
++#define U3_HT_CFG_SIZE      0x02000000
++#define U3_HT_IO_BASE       0xf4000000
++#define U3_HT_IO_SIZE       0x00400000
++#define U3_HT_SELF_BASE     0xf8070000
++#define U3_HT_SELF_SIZE     0x1000
++#define U3_HT_NUM_IRQS      64
++
++OBJECT_DECLARE_SIMPLE_TYPE(U3HTHostState, U3_HT_HOST_BRIDGE)
++
++struct U3HTHostState {
++    PCIHostState parent_obj;
++
++    qemu_irq irqs[U3_HT_NUM_IRQS];
++    MemoryRegion cfg;
++    MemoryRegion self;
++    MemoryRegion pci_mmio;
++    MemoryRegion pci_io;
++    MemoryRegion mem_win[3];
++};
++
++void u3_ht_map(SysBusDevice *sbd);
++
+ #endif /* UNINORTH_H */
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index 870fc51b66..181f824eaf 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -190,6 +190,7 @@
+ #define PCI_VENDOR_ID_APPLE              0x106b
+ #define PCI_DEVICE_ID_APPLE_UNI_N_AGP    0x0020
+ #define PCI_DEVICE_ID_APPLE_U3_AGP       0x004b
++#define PCI_DEVICE_ID_APPLE_U3_HT        0x0057
+ #define PCI_DEVICE_ID_APPLE_K2_MACIO     0x0041
+ #define PCI_DEVICE_ID_APPLE_UNI_N_GMAC   0x0021
+ #define PCI_DEVICE_ID_APPLE_VIRTIO_BLK   0x1a00
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,107 @@
+From 39f614bcfb9534f51b6fa5adb07800ba40ffeec0 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 3 Oct 2026 06:54:37 +0200
+Subject: [PATCH] hw/display/ati_r350: honour RB_RPTR_WR_ENA for CP_RB_RPTR_WR
+
+CP_RB_RPTR_WR moved the read pointer at once and unconditionally, and
+CP_RB_RPTR, which is read-only, was writable. CP_RB_RPTR_WR is now held
+and transferred to the read pointer on the next CP_RB_WPTR write while
+CP_RB_CNTL.RB_RPTR_WR_ENA is set; the transfer drops any packet split
+across the old position and writes the new pointer back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 39f614bcfb9534f51b6fa5adb07800ba40ffeec0
+---
+ hw/display/ati_r350.c   | 38 ++++++++++++++++++++++++++++++++++++--
+ hw/display/trace-events |  2 ++
+ 2 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 7a67c26643..3bd7d45a6b 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -1673,6 +1673,7 @@ static uint32_t ati_r350_reg_read32(ATIR350State *s, uint32_t base)
+ static void ati_r350_bm_gui_run(ATIR350State *s, uint32_t table);
+ static void ati_r350_pm4_run(ATIR350State *s);
+ static void ati_r350_pm4_run_ring(ATIR350State *s);
++static void ati_r350_cp_rptr_load(ATIR350State *s);
+ static void ati_r350_scratch_writeback(ATIR350State *s, unsigned n);
+ static void ati_r350_pm4_fifo_push(ATIR350State *s, uint32_t val);
+ static void ati_r350_pm4_indirect(ATIR350State *s, uint32_t offset,
+@@ -1977,11 +1978,20 @@ static void ati_r350_reg_write32(ATIR350State *s, uint32_t base,
+         break;
+     }
+     case R350_CP_RB_RPTR:
++        /* read-only */
++        trace_ati_r350_cp_rptr_ignored("CP_RB_RPTR", val,
++                                       s->regs[R350_CP_RB_CNTL >> 2]);
++        break;
+     case R350_CP_RB_RPTR_WR:
+-        s->pm4_rptr = s->pm4_ring_dwords ?
+-                      val & (s->pm4_ring_dwords - 1) : val;
++        /* moved into CP_RB_RPTR by a CP_RB_WPTR write, if RB_RPTR_WR_ENA */
++        s->regs[base >> 2] = val & 0x7fffff;
++        if (!(s->regs[R350_CP_RB_CNTL >> 2] & R350_RB_RPTR_WR_ENA)) {
++            trace_ati_r350_cp_rptr_ignored("CP_RB_RPTR_WR", val,
++                                           s->regs[R350_CP_RB_CNTL >> 2]);
++        }
+         break;
+     case R350_CP_RB_WPTR:
++        ati_r350_cp_rptr_load(s);
+         s->pm4_wptr = s->pm4_ring_dwords ?
+                       val & (s->pm4_ring_dwords - 1) : val;
+         s->regs[base >> 2] = val;
+@@ -2862,6 +2872,26 @@ static void ati_r350_cp_rptr_writeback(ATIR350State *s)
+     }
+ }
+ 
++/*
++ * With CP_RB_CNTL.RB_RPTR_WR_ENA set, a CP_RB_WPTR write first moves
++ * CP_RB_RPTR_WR into the read pointer: the ring reset sequence.
++ */
++static void ati_r350_cp_rptr_load(ATIR350State *s)
++{
++    uint32_t old = s->pm4_rptr;
++    uint32_t val = s->regs[R350_CP_RB_RPTR_WR >> 2];
++
++    if (!(s->regs[R350_CP_RB_CNTL >> 2] & R350_RB_RPTR_WR_ENA)) {
++        return;
++    }
++    qatomic_set(&s->pm4_rptr, s->pm4_ring_dwords ?
++                val & (s->pm4_ring_dwords - 1) : val);
++    /* a packet split across the old position is not continued */
++    s->pm4_ring.remaining = 0;
++    trace_ati_r350_cp_rptr_load(old, s->pm4_rptr);
++    ati_r350_cp_rptr_writeback(s);
++}
++
+ static void ati_r350_scratch_writeback(ATIR350State *s, unsigned n)
+ {
+     uint32_t umsk = s->regs[R350_SCRATCH_UMSK >> 2];
+@@ -3741,6 +3771,10 @@ static void ati_r350_mmio_write(void *opaque, hwaddr addr, uint64_t data,
+     }
+     if (s->engine_on) {
+         if (base == R350_CP_RB_WPTR && size == 4 && !(addr & 3)) {
++            if (s->regs[R350_CP_RB_CNTL >> 2] & R350_RB_RPTR_WR_ENA) {
++                ati_r350_engine_wait(s);
++                ati_r350_cp_rptr_load(s);
++            }
+             s->regs[base >> 2] = val;
+             qatomic_store_release(&s->pm4_wptr, s->pm4_ring_dwords ?
+                                   val & (s->pm4_ring_dwords - 1) : val);
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 17363fcadd..da9ffbbfcd 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -292,6 +292,8 @@ ati_r350_monidb(int64_t ns, uint32_t raw, uint32_t y) "t=%"PRId64" GPIO_MONIDB p
+ ati_r350_monidb_wr(int64_t ns, uint32_t val) "t=%"PRId64" GPIO_MONIDB write val=0x%08x"
+ ati_r350_cp_rb_cntl(uint32_t val, uint32_t dwords, int noupdate, uint32_t swap) "CP_RB_CNTL 0x%08x ring %u dwords no_update=%d buf_swap=%u"
+ ati_r350_cp_reg(const char *name, uint32_t val) "%s = 0x%08x"
++ati_r350_cp_rptr_load(uint32_t old, uint32_t rptr) "CP_RB_RPTR %u -> %u (CP_RB_RPTR_WR)"
++ati_r350_cp_rptr_ignored(const char *name, uint32_t val, uint32_t cntl) "%s = 0x%08x ignored, CP_RB_CNTL 0x%08x"
+ ati_r350_mc_ind(uint32_t idx, uint32_t val) "MC_IND[0x%02x] = 0x%08x"
+ ati_r350_surface(const char *name, uint32_t val) "%s = 0x%08x"
+ ati_r350_ddc_pad(uint32_t reg, uint32_t val, int scl, int sda, int sda_in) "pad 0x%x = 0x%08x scl=%d sda=%d -> sda_in=%d"
+-- 
+2.54.0 (Apple Git-157)
+

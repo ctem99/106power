@@ -1,0 +1,54 @@
+From 64ce9d8c942cfdce42dac69ffc8750d0cea23022 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 27 Sep 2026 17:16:04 +0200
+Subject: [PATCH] hw/display/ati_r350: re-decode the fragment program when
+ US_OUT_FMT_0 changes
+
+The output component select is decoded into the program's output
+permutation, and the same program runs with different selects.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 64ce9d8c942cfdce42dac69ffc8750d0cea23022
+---
+ hw/display/ati_r350_3d.c  | 6 ++++++
+ hw/display/ati_r350_int.h | 1 +
+ 2 files changed, 7 insertions(+)
+
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 3f5836c51b..1f792f5059 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -2495,12 +2495,18 @@ static bool r300_fs_setup(ATIR350State *s, R300DrawState *d)
+      * missed, so US_CODE_OFFSET -- the register whose whole purpose is
+      * to move a program rather than rewrite it in place -- is in the
+      * signature, and every write into an ALU or texture bank clears it.
++     * US_OUT_FMT_0 is compared as well: its component select is decoded
++     * into the program's output permutation, and the same program is
++     * run with different selects (a glyph cache copied out to an I8
++     * buffer selects alpha for every component).
+      */
+     sig = 1 | ((uint64_t)regs[R300_US_CONFIG >> 2] << 1) |
+           ((uint64_t)(regs[R300_US_CODE_OFFSET >> 2] & 0xffffff) << 25);
+     if (sig != s->us_sig ||
++        regs[R300_US_OUT_FMT_0 >> 2] != s->us_out_fmt ||
+         p->nregs != (regs[R300_US_PIXSIZE >> 2] & 0x1f) + 1) {
+         s->us_sig = sig;
++        s->us_out_fmt = regs[R300_US_OUT_FMT_0 >> 2];
+         for (i = 0; i < R300_US_CONSTS; i++) {
+             unsigned k = (R300_PFS_PARAM_0_X >> 2) + i * 4;
+ 
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 45fddec058..05ea8ce922 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -864,6 +864,7 @@ struct ATIR350State {
+      */
+     R300UsProgram us_prog;
+     uint64_t us_sig;
++    uint32_t us_out_fmt;        /* US_OUT_FMT_0 the decode was made with */
+     uint64_t us_draws, us_refused;
+     /*
+      * The same program as GLSL, for the host-GPU backend, translated
+-- 
+2.54.0 (Apple Git-157)
+

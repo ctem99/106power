@@ -1,0 +1,59 @@
+From fbc68c6f8ebcbd3f5cc0d633b1e6ab8a962db632 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Mon, 5 Oct 2026 15:36:20 +0200
+Subject: [PATCH] hw/display/ati_r350_3d: shade an indexed vertex once
+
+An indexed draw ran the vertex stage once per index. Shade each
+distinct vertex once and copy the result for repeated indices.
+
+Based on lyons88/qemu-g5 1b7b802744
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu fbc68c6f8ebcbd3f5cc0d633b1e6ab8a962db632
+---
+ hw/display/ati_r350_3d.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 0d5b3095ce..159d218d6e 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -10212,6 +10212,8 @@ static void r300_draw_aos(ATIR350State *s, uint32_t vf, const uint16_t *idx)
+         g_autofree R300Vtx *vb = g_new(R300Vtx, nvtx);
+         g_autofree float *cp = g_new(float, (size_t)nvtx * 4);
+         g_autofree uint32_t *pre = NULL;
++        /* with indices: the position of each vertex's first shading */
++        g_autofree int32_t *first = idx ? g_new(int32_t, nfetch) : NULL;
+         uint32_t *arr[R300_AOS_MAX] = { NULL };
+         size_t span[R300_AOS_MAX], total = 0;
+         /*
+@@ -10268,6 +10270,9 @@ static void r300_draw_aos(ATIR350State *s, uint32_t vf, const uint16_t *idx)
+             }
+         }
+         r300_texcoord_src(&d, vsize, pos, ts);
++        if (first) {
++            memset(first, 0xff, (size_t)nfetch * sizeof(*first));
++        }
+         for (i = 0; i < nvtx; i++) {
+             unsigned n = 0;
+             unsigned vi = idx ? idx[i] : i;
+@@ -10321,6 +10326,16 @@ static void r300_draw_aos(ATIR350State *s, uint32_t vf, const uint16_t *idx)
+                         n > base + 3 ? dw[base + 3] : 0);
+                 }
+             }
++            if (first && first[vi] >= 0) {
++                /* shaded already: a vertex is a function of its dwords */
++                vb[i] = vb[first[vi]];
++                memcpy(&cp[i * 4], &cp[(size_t)first[vi] * 4],
++                       4 * sizeof(float));
++                continue;
++            }
++            if (first) {
++                first[vi] = i;
++            }
+             r300_load_vtx(&d, &fmt, dw, vsize, pos, &vb[i]);
+             r300_attr_texcoord(&d, &fmt, dw, ts, &vb[i]);
+             if (i == 0 && d.textured) {
+-- 
+2.54.0 (Apple Git-157)
+

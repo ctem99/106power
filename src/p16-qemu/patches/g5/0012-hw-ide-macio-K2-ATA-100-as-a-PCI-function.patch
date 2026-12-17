@@ -1,0 +1,297 @@
+From 66307b5ccdb6ab37aadfa23c87ef8236a4d71f98 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 08:48:15 +0200
+Subject: [PATCH] hw/ide/macio: K2 ATA-100 as a PCI function
+
+The K2's ATA-100 is a PCI device (106b:0043) rather than a mac-io cell:
+one BAR with feature control at 0, a DBDMA channel at 0x1000 and the
+taskfile at 0x2000. On the U3 machine it sits behind the third K2
+HT-PCI bridge, interrupting on MPIC 0x27, and takes the first two IDE
+drives; the K2 mac-io has no IDE cells.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 66307b5ccdb6ab37aadfa23c87ef8236a4d71f98
+---
+ hw/ide/macio.c                | 118 ++++++++++++++++++++++++++++++++++
+ hw/misc/macio/macio.c         |  33 ++++++----
+ hw/ppc/mac_newworld.c         |  36 +++++++++--
+ include/hw/misc/macio/macio.h |  16 +++++
+ include/hw/pci/pci_ids.h      |   1 +
+ 5 files changed, 187 insertions(+), 17 deletions(-)
+
+diff --git a/hw/ide/macio.c b/hw/ide/macio.c
+index 40fb4f3b4f..bd2c81cf23 100644
+--- a/hw/ide/macio.c
++++ b/hw/ide/macio.c
+@@ -32,6 +32,8 @@
+ #include "hw/misc/macio/macio.h"
+ #include "system/block-backend.h"
+ #include "system/dma.h"
++#include "hw/pci/pci_device.h"
++#include "qapi/error.h"
+ 
+ #include "ide-internal.h"
+ 
+@@ -482,9 +484,125 @@ static const TypeInfo macio_ide_type_info = {
+     .class_init = macio_ide_class_init,
+ };
+ 
++/*
++ * K2 ATA-100 BAR: feature control at 0, DBDMA at 0x1000, taskfile at
++ * 0x2000.
++ */
++static uint64_t k2_uata_fcr_read(void *opaque, hwaddr addr, unsigned size)
++{
++    K2UATAState *s = opaque;
++
++    return addr ? 0 : s->fcr;
++}
++
++static void k2_uata_fcr_write(void *opaque, hwaddr addr, uint64_t val,
++                              unsigned size)
++{
++    K2UATAState *s = opaque;
++
++    if (!addr) {
++        s->fcr = val;
++    }
++}
++
++static const MemoryRegionOps k2_uata_fcr_ops = {
++    .read = k2_uata_fcr_read,
++    .write = k2_uata_fcr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void k2_uata_set_irq(void *opaque, int n, int level)
++{
++    pci_set_irq(PCI_DEVICE(opaque), level);
++}
++
++static void k2_uata_realize(PCIDevice *d, Error **errp)
++{
++    K2UATAState *s = K2_UATA(d);
++    SysBusDevice *sbd;
++
++    pci_config_set_interrupt_pin(d->config, 1);
++
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->dbdma), errp)) {
++        return;
++    }
++
++    qdev_prop_set_uint32(DEVICE(&s->ide), "channel", 0);
++    object_property_set_link(OBJECT(&s->ide), "dbdma", OBJECT(&s->dbdma),
++                             &error_abort);
++    macio_ide_register_dma(&s->ide);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->ide), errp)) {
++        return;
++    }
++    sbd = SYS_BUS_DEVICE(&s->ide);
++    sysbus_connect_irq(sbd, 0, qemu_allocate_irq(k2_uata_set_irq, s, 0));
++
++    memory_region_init(&s->bar, OBJECT(s), "k2-uata", 0x4000);
++    memory_region_init_io(&s->fcr_mem, OBJECT(s), &k2_uata_fcr_ops, s,
++                          "k2-uata-fcr", 0x1000);
++    memory_region_add_subregion(&s->bar, 0x0000, &s->fcr_mem);
++    memory_region_add_subregion(&s->bar, 0x1000,
++                                sysbus_mmio_get_region(
++                                    SYS_BUS_DEVICE(&s->dbdma), 0));
++    memory_region_add_subregion(&s->bar, 0x2000, &s->ide.mem);
++    pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar);
++}
++
++static void k2_uata_init(Object *obj)
++{
++    K2UATAState *s = K2_UATA(obj);
++
++    object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
++    object_initialize_child(obj, "ide", &s->ide, TYPE_MACIO_IDE);
++}
++
++void k2_uata_init_drives(K2UATAState *s, DriveInfo **hd_table)
++{
++    macio_ide_init_drives(&s->ide, hd_table);
++}
++
++static const VMStateDescription vmstate_k2_uata = {
++    .name = "k2-uata",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, K2UATAState),
++        VMSTATE_UINT32(fcr, K2UATAState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void k2_uata_class_init(ObjectClass *oc, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(oc);
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    k->realize = k2_uata_realize;
++    k->vendor_id = PCI_VENDOR_ID_APPLE;
++    k->device_id = PCI_DEVICE_ID_APPLE_K2_ATA100;
++    k->class_id = PCI_CLASS_OTHERS << 8;
++    dc->vmsd = &vmstate_k2_uata;
++    dc->user_creatable = false;
++    set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
++}
++
++static const TypeInfo k2_uata_type_info = {
++    .name = TYPE_K2_UATA,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(K2UATAState),
++    .instance_init = k2_uata_init,
++    .class_init = k2_uata_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
+ static void macio_ide_register_types(void)
+ {
+     type_register_static(&macio_ide_type_info);
++    type_register_static(&k2_uata_type_info);
+ }
+ 
+ /* hd_table must contain 2 block drivers */
+diff --git a/hw/misc/macio/macio.c b/hw/misc/macio/macio.c
+index dbc0565629..bfdceccacf 100644
+--- a/hw/misc/macio/macio.c
++++ b/hw/misc/macio/macio.c
+@@ -289,19 +289,28 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
+     sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev,
+                        ns->k2 ? K2_ESCCA_IRQ : NEWWORLD_ESCCA_IRQ));
+ 
+-    /* IDE buses */
+-    if (!macio_realize_ide(s, &ns->ide[0],
+-                           qdev_get_gpio_in(pic_dev, NEWWORLD_IDE0_IRQ),
+-                           qdev_get_gpio_in(pic_dev, NEWWORLD_IDE0_DMA_IRQ),
+-                           0x16, errp)) {
+-        return;
+-    }
++    /* IDE buses; the K2's ATA is a separate PCI function */
++    if (ns->k2) {
++        memory_region_del_subregion(&s->bar, &ns->ide[0].mem);
++        memory_region_del_subregion(&s->bar, &ns->ide[1].mem);
++        object_unparent(OBJECT(&ns->ide[0]));
++        object_unparent(OBJECT(&ns->ide[1]));
++    } else {
++        if (!macio_realize_ide(s, &ns->ide[0],
++                               qdev_get_gpio_in(pic_dev, NEWWORLD_IDE0_IRQ),
++                               qdev_get_gpio_in(pic_dev,
++                                                NEWWORLD_IDE0_DMA_IRQ),
++                               0x16, errp)) {
++            return;
++        }
+ 
+-    if (!macio_realize_ide(s, &ns->ide[1],
+-                           qdev_get_gpio_in(pic_dev, NEWWORLD_IDE1_IRQ),
+-                           qdev_get_gpio_in(pic_dev, NEWWORLD_IDE1_DMA_IRQ),
+-                           0x1a, errp)) {
+-        return;
++        if (!macio_realize_ide(s, &ns->ide[1],
++                               qdev_get_gpio_in(pic_dev, NEWWORLD_IDE1_IRQ),
++                               qdev_get_gpio_in(pic_dev,
++                                                NEWWORLD_IDE1_DMA_IRQ),
++                               0x1a, errp)) {
++            return;
++        }
+     }
+ 
+     /* Timer */
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 33aaec09b1..e492a256ae 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -491,14 +491,40 @@ static void ppc_core99_init(MachineState *machine)
+     }
+     g_free(cpus);
+ 
+-    /* We only emulate 2 out of 3 IDE controllers for now */
+     ide_drive_get(hd, ARRAY_SIZE(hd));
+ 
+-    macio_ide = MACIO_IDE(object_resolve_path_component(macio, "ide[0]"));
+-    macio_ide_init_drives(macio_ide, hd);
++    if (machine_arch == ARCH_MAC99_U3) {
++        /*
++         * The K2 ATA-100, behind the third HT-PCI bridge, takes the first
++         * two IDE drives as master and slave, as a G5's optical drive
++         * shares it with a disk.
++         */
++        DriveInfo *uata_hd[MAX_IDE_DEVS] = {};
++        PCIDevice *uata;
++
++        for (i = 0, j = 0; i < ARRAY_SIZE(hd); i++) {
++            if (!hd[i]) {
++                continue;
++            }
++            if (j == MAX_IDE_DEVS) {
++                error_report("mac99: the K2 ATA-100 takes two IDE drives");
++                exit(1);
++            }
++            uata_hd[j++] = hd[i];
++        }
++        uata = pci_new(PCI_DEVFN(13, 0), TYPE_K2_UATA);
++        pci_realize_and_unref(uata, pci_bridge_get_sec_bus(
++                              U3_HT_HOST_BRIDGE(ht_dev)->k2[2]),
++                              &error_fatal);
++        k2_uata_init_drives(K2_UATA(uata), uata_hd);
++    } else {
++        /* We only emulate 2 out of 3 IDE controllers for now */
++        macio_ide = MACIO_IDE(object_resolve_path_component(macio, "ide[0]"));
++        macio_ide_init_drives(macio_ide, hd);
+ 
+-    macio_ide = MACIO_IDE(object_resolve_path_component(macio, "ide[1]"));
+-    macio_ide_init_drives(macio_ide, &hd[MAX_IDE_DEVS]);
++        macio_ide = MACIO_IDE(object_resolve_path_component(macio, "ide[1]"));
++        macio_ide_init_drives(macio_ide, &hd[MAX_IDE_DEVS]);
++    }
+ 
+     if (has_adb) {
+         if (has_pmu) {
+diff --git a/include/hw/misc/macio/macio.h b/include/hw/misc/macio/macio.h
+index de360bddad..39c6430370 100644
+--- a/include/hw/misc/macio/macio.h
++++ b/include/hw/misc/macio/macio.h
+@@ -100,6 +100,22 @@ struct MACIOIDEState {
+ void macio_ide_init_drives(MACIOIDEState *ide, DriveInfo **hd_table);
+ void macio_ide_register_dma(MACIOIDEState *ide);
+ 
++/* K2 ATA-100: a PCI function with its own DBDMA channel */
++#define TYPE_K2_UATA "k2-uata"
++OBJECT_DECLARE_SIMPLE_TYPE(K2UATAState, K2_UATA)
++
++struct K2UATAState {
++    PCIDevice parent_obj;
++
++    MemoryRegion bar;
++    MemoryRegion fcr_mem;
++    uint32_t fcr;
++    DBDMAState dbdma;
++    MACIOIDEState ide;
++};
++
++void k2_uata_init_drives(K2UATAState *s, DriveInfo **hd_table);
++
+ #define TYPE_MACIO "macio"
+ OBJECT_DECLARE_SIMPLE_TYPE(MacIOState, MACIO)
+ 
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index fca54a744d..cf9418ab6d 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -196,6 +196,7 @@
+ #define PCI_DEVICE_ID_APPLE_K2_MACIO     0x0041
+ #define PCI_DEVICE_ID_APPLE_K2_USB       0x0040
+ #define PCI_DEVICE_ID_APPLE_K2_GMAC      0x004c
++#define PCI_DEVICE_ID_APPLE_K2_ATA100    0x0043
+ #define PCI_DEVICE_ID_APPLE_UNI_N_GMAC   0x0021
+ #define PCI_DEVICE_ID_APPLE_VIRTIO_BLK   0x1a00
+ 
+-- 
+2.54.0 (Apple Git-157)
+

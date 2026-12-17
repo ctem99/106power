@@ -1,0 +1,35 @@
+From eb010c229af4aaff93852bc366c07389347155a9 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 3 Oct 2026 07:16:59 +0200
+Subject: [PATCH] hw/input/adb: stop autopoll on bus reset
+
+Bus reset cleared autopoll_enabled but left the autopoll timer
+running, so it kept polling the devices for the next firmware.  It
+also left autopoll_blocked set when the reset came in the middle of a
+CUDA or PMU command: a CUDA RESET_SYSTEM resets the machine before the
+host reads its reply.  Clear both.
+
+From PowerEmu (Spartan0285/poweremu-qemu 56e6984).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu eb010c229af4aaff93852bc366c07389347155a9
+---
+ hw/input/adb.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/hw/input/adb.c b/hw/input/adb.c
+index 29c09c7559..8eea4db67b 100644
+--- a/hw/input/adb.c
++++ b/hw/input/adb.c
+@@ -238,6 +238,8 @@ static void adb_bus_reset_hold(Object *obj, ResetType type)
+     adb_bus->autopoll_enabled = false;
+     adb_bus->autopoll_mask = 0xffff;
+     adb_bus->autopoll_rate_ms = 20;
++    adb_bus->autopoll_blocked = false;
++    timer_del(adb_bus->autopoll_timer);
+ }
+ 
+ static void adb_bus_realize(BusState *qbus, Error **errp)
+-- 
+2.54.0 (Apple Git-157)
+

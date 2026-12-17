@@ -1,0 +1,1457 @@
+From a4c32d8a08648bcc0e7c29f2adb87dfadc578856 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 6 Oct 2026 13:42:08 +0200
+Subject: [PATCH] hw/display/ati_r350: byte-swap host accesses at the aperture
+
+The SURFACE_CNTL / SURFACEn byte swappers act on host accesses through
+the frame buffer aperture; VRAM holds chip-native little-endian data
+and the engines, the CP and the CRTC read it unswapped.
+
+Overlay the swapped aperture ranges with an I/O window that steers the
+byte lanes of CPU loads and stores, and drop the swap from every VRAM
+consumer: scanout, cursor, 2D engine, 3D rasteriser, Z buffer, texture
+and vertex fetch, GL target transfers. With the swap on the consumer
+side, a surface programmed after the frame buffer was drawn turned a
+correct desktop into wrong colours.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu a4c32d8a08648bcc0e7c29f2adb87dfadc578856
+---
+ hw/display/ati_r350.c     | 311 +++++++++++++++++++++-----------------
+ hw/display/ati_r350_2d.c  |  36 ++---
+ hw/display/ati_r350_3d.c  | 266 ++++++--------------------------
+ hw/display/ati_r350_int.h |  48 ++----
+ 4 files changed, 245 insertions(+), 416 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 30f5aed687..c5ddbd10d3 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -166,9 +166,9 @@ static void ati_r350_maybe_capture_mode(ATIR350State *s)
+ 
+ /*
+  * All drawing converts through an allocated 32bpp surface. VRAM bytes
+- * are decoded CHIP-NATIVE LITTLE-ENDIAN: with the aperture-1 byte
+- * swapper actually modeled (see ati_r350_aper1_ops), a big-endian
+- * Mac guest's pixels land in VRAM in the chip's own layout, exactly
++ * are decoded CHIP-NATIVE LITTLE-ENDIAN: the aperture byte swapper
++ * (see ati_r350_swap_ops) puts a big-endian Mac guest's pixels into
++ * VRAM in the chip's own layout, exactly
+  * as on real hardware (verified live against Mac OS 9's lavender
+  * desktop: bytes 9c 63 63 00 = LE B,G,R,X -- decoding them big-endian
+  * was what tinted the desktop olive-green once the swapper existed;
+@@ -176,16 +176,14 @@ static void ati_r350_maybe_capture_mode(ATIR350State *s)
+  * missing swapper and the wrong decode cancelled out).
+  */
+ /*
+- * SURFACE_CNTL byte swappers. On real silicon a big-endian CPU store
+- * through the aperture is byte-swapped on its way into VRAM (16- or
+- * 32-bit wide, per the NONSURF_AP0_SWP bits, or per surface for the
+- * eight SURFACEn ranges), so that the chip's little-endian consumers --
+- * CRTC, 2D engine, CP -- see little-endian data. VRAM here is a plain
+- * RAM region (stores land unswapped, for speed), so the swap is applied
+- * on the consumer side instead: every reader/writer of VRAM bytes XORs
+- * the byte address with the lane mask returned here, which is exactly
+- * how the hardware's swapper is built (byte-lane steering). Mode 1 =
+- * 16-bit swap = XOR 1, mode 3 = 32-bit swap = XOR 3.
++ * SURFACE_CNTL byte swappers. They sit on the host side of the frame
++ * buffer aperture: a big-endian CPU access through the aperture is
++ * byte-lane steered on its way to and from VRAM (16- or 32-bit wide, per
++ * the NONSURF_AP0_SWP bits, or per surface for the eight SURFACEn
++ * ranges), so VRAM holds chip-native little-endian data whatever the
++ * swap mode was at the time. The engines, the CP and the CRTC see VRAM
++ * unswapped. Mode 1 = 16-bit swap = byte-lane XOR 1, mode 3 = 32-bit
++ * swap = XOR 3.
+  */
+ static unsigned ati_r350_swap_bits(uint32_t info)
+ {
+@@ -194,8 +192,8 @@ static unsigned ati_r350_swap_bits(uint32_t info)
+ }
+ 
+ /*
+- * Walk the surfaces for `off` and, with the answer, the range of
+- * offsets that provably share it.
++ * Walk the surfaces for aperture offset `off` and, with the answer, the
++ * range of offsets that provably share it.
+  *
+  * The surface that wins is the first one containing `off`, so the
+  * answer holds across that surface's own bounds -- minus whatever an
+@@ -204,6 +202,10 @@ static unsigned ati_r350_swap_bits(uint32_t info)
+  * lies on. Surfaces after the winner cannot change anything inside the
+  * winner's bounds, so the walk stops there. With no surface at all the
+  * range is bounded only by the surfaces that were stepped over.
++ *
++ * The bounds are aperture offsets, not card addresses (Mac OS 9's ndrv
++ * declares its frame buffer as SURFACE7 = 0x10000..0x13bfff while
++ * MC_FB_LOCATION puts it at card address 0x90010000).
+  */
+ static void ati_r350_swap_resolve(ATIR350State *s, uint32_t off,
+                                   ATIR350SwapMemo *m)
+@@ -240,80 +242,135 @@ static void ati_r350_swap_resolve(ATIR350State *s, uint32_t off,
+     m->valid = true;
+ }
+ 
+-/* the memo ati_r350_vram_xor() uses on this thread; NULL = the display's */
+-static __thread ATIR350SwapMemo *ati_r350_thread_memo;
++/* the aperture's byte-lane xor at `off`; called with the BQL */
++unsigned ati_r350_aper_xor(ATIR350State *s, uint32_t off)
++{
++    ATIR350SwapMemo *m = &s->swap;
+ 
+-void ati_r350_swap_memo_bind(ATIR350SwapMemo *memo)
++    if (!m->valid || off < m->lo || off > m->hi) {
++        ati_r350_swap_resolve(s, off, m);
++    }
++    return m->val;
++}
++
++/*
++ * Lay the swapping window over every aperture range whose swap mode is
++ * not zero, leaving the rest a plain RAM mapping. Called with the BQL
++ * whenever a surface register changes.
++ */
++static void ati_r350_aper_remap(ATIR350State *s)
+ {
+-    ati_r350_thread_memo = memo;
++    ATIR350SwapMemo m;
++    uint64_t off = 0;
++    unsigned n = 0, i;
++    uint32_t lo[ATI_R350_SWAP_WINS], len[ATI_R350_SWAP_WINS];
++
++    s->swap.valid = false;
++    while (off < ATI_R350_VRAM_SIZE) {
++        uint64_t end;
++
++        ati_r350_swap_resolve(s, off, &m);
++        end = MIN((uint64_t)m.hi + 1, ATI_R350_VRAM_SIZE);
++        if (m.val) {
++            if (n && (uint64_t)lo[n - 1] + len[n - 1] == off) {
++                len[n - 1] += end - off;
++            } else if (n < ATI_R350_SWAP_WINS) {
++                lo[n] = off;
++                len[n] = end - off;
++                n++;
++            }
++        }
++        off = end;
++    }
++    memory_region_transaction_begin();
++    for (i = 0; i < ATI_R350_SWAP_WINS; i++) {
++        MemoryRegion *w = &s->swap_win[i];
++
++        memory_region_set_enabled(w, false);
++        if (i < n) {
++            memory_region_set_alias_offset(w, lo[i]);
++            memory_region_set_size(w, len[i]);
++            memory_region_set_address(w, lo[i]);
++            memory_region_set_enabled(w, true);
++        }
++    }
++    memory_region_transaction_commit();
+ }
+ 
+-unsigned ati_r350_vram_xor(ATIR350State *s, uint32_t off)
++/* a big-endian host access of `size` bytes at aperture offset `off` */
++static uint64_t ati_r350_aper_ld(ATIR350State *s, uint32_t off,
++                                 unsigned size)
+ {
+-    /*
+-     * The surfaces' bounds are FRAME-BUFFER APERTURE OFFSETS, not card
+-     * addresses: the swapper sits on the host-access side of the
+-     * aperture. Observed live under Mac OS 9: the ndrv declares its
+-     * 640x480x32 frame buffer as SURFACE7 = 0x10000..0x13bfff while
+-     * DISPLAY_BASE_ADDR / MC_FB_LOCATION put the same buffer at card
+-     * address 0x90010000 -- comparing against the card address matched
+-     * nothing, so no swap was applied and white came out yellow.
+-     *
+-     * The walk itself is memoised, one memo per thread that resolves:
+-     * the display, the command processor and each raster worker run
+-     * concurrently. The answer is identical either way.
+-     */
+-    ATIR350SwapMemo *m = ati_r350_thread_memo;
+-    uint32_t gen = qatomic_read(&s->swap_gen);
++    const uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
++    unsigned xr = ati_r350_aper_xor(s, off), i;
++    uint64_t val = 0;
+ 
+-    if (!m) {
+-        m = &s->swap;
++    if (off + size > ATI_R350_VRAM_SIZE) {
++        return 0;
+     }
+-    if (!m->valid || m->gen != gen || off < m->lo || off > m->hi) {
+-        ati_r350_swap_resolve(s, off, m);
+-        m->gen = gen;
++    if (size == 4 && !(off & 3) && xr == 3) {
++        return ldl_le_p(vram + off);
+     }
+-    return m->val;
++    for (i = 0; i < size; i++) {
++        val = (val << 8) | vram[(off + i) ^ xr];
++    }
++    return val;
+ }
+ 
+-unsigned ati_r350_vram_xor_range(ATIR350State *s, uint32_t off,
+-                                 uint32_t *lo, uint32_t *hi)
++static void ati_r350_aper_st(ATIR350State *s, uint32_t off, uint64_t data,
++                             unsigned size)
+ {
+-    ATIR350SwapMemo m;
++    uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
++    unsigned xr = ati_r350_aper_xor(s, off), i;
+ 
+-    ati_r350_swap_resolve(s, off, &m);
+-    *lo = m.lo;
+-    *hi = m.hi;
+-    return m.val;
++    if (off + size > ATI_R350_VRAM_SIZE) {
++        return;
++    }
++    if (size == 4 && !(off & 3) && xr == 3) {
++        stl_le_p(vram + off, data);
++    } else {
++        for (i = 0; i < size; i++) {
++            vram[(off + size - 1 - i) ^ xr] = data >> (8 * i);
++        }
++    }
++    memory_region_set_dirty(&s->vram, off & ~3u, ((off + size + 3) & ~3u) -
++                            (off & ~3u));
+ }
+ 
+-/* the lane xor for every byte of [off, off + len); false if it varies */
+-bool ati_r350_vram_xor_span(ATIR350State *s, uint32_t off, uint32_t len,
+-                            unsigned *xr)
++static uint64_t ati_r350_swap_read(void *opaque, hwaddr addr, unsigned size)
+ {
+-    ATIR350SwapMemo m;
++    return ati_r350_aper_ld(opaque, addr, size);
++}
+ 
+-    ati_r350_swap_resolve(s, off, &m);
+-    if ((uint64_t)off + (len ? len : 1) - 1 > m.hi) {
+-        return false;
+-    }
+-    *xr = m.val;
+-    return true;
++static void ati_r350_swap_write(void *opaque, hwaddr addr, uint64_t data,
++                                unsigned size)
++{
++    ati_r350_aper_st(opaque, addr, data, size);
+ }
+ 
++static const MemoryRegionOps ati_r350_swap_ops = {
++    .read = ati_r350_swap_read,
++    .write = ati_r350_swap_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++        .unaligned = true,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++        .unaligned = true,
++    },
++};
++
+ uint32_t ati_r350_vram_ld32(ATIR350State *s, uint32_t off)
+ {
+-    const uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+-    unsigned xr;
+-
+     if (off + 4 > ATI_R350_VRAM_SIZE) {
+         return 0;
+     }
+-    xr = ati_r350_vram_xor(s, off);
+-    return (uint32_t)vram[off ^ xr] |
+-           ((uint32_t)vram[(off + 1) ^ xr] << 8) |
+-           ((uint32_t)vram[(off + 2) ^ xr] << 16) |
+-           ((uint32_t)vram[(off + 3) ^ xr] << 24);
++    return ldl_le_p((const uint8_t *)memory_region_get_ram_ptr(&s->vram) +
++                    off);
+ }
+ 
+ static uint32_t *ati_r350_draw_row(const ATIR350DispJob *j, int y)
+@@ -327,14 +384,13 @@ static void ati_r350_draw_8bpp(const ATIR350DispJob *j)
+     const ATIR350Mode *mode = &j->mode;
+     const uint8_t *src = j->vram + mode->fb_offset;
+     const uint8_t (*pal)[3] = j->pal;
+-    unsigned xr = j->xr;
+     uint32_t *dst;
+     int x, y;
+ 
+     for (y = 0; y < mode->height; y++) {
+         dst = ati_r350_draw_row(j, y);
+         for (x = 0; x < mode->width; x++) {
+-            uint8_t idx = src[x ^ xr];
++            uint8_t idx = src[x];
+             dst[x] = 0xff000000u |
+                      ((uint32_t)pal[idx][0] << 16) |
+                      ((uint32_t)pal[idx][1] << 8) |
+@@ -377,7 +433,6 @@ static void ati_r350_draw_16bpp(const ATIR350DispJob *j, bool rgb565)
+     const ATIR350Mode *mode = &j->mode;
+     const uint8_t *src = j->vram + mode->fb_offset;
+     const uint8_t (*pal)[3] = j->pal;
+-    unsigned xr = j->xr;
+     bool lut = !ati_r350_palette_identity(pal);
+     uint32_t *dst;
+     int x, y;
+@@ -385,8 +440,8 @@ static void ati_r350_draw_16bpp(const ATIR350DispJob *j, bool rgb565)
+     for (y = 0; y < mode->height; y++) {
+         dst = ati_r350_draw_row(j, y);
+         for (x = 0; x < mode->width; x++) {
+-            uint16_t pixel = ((uint16_t)src[(2 * x + 1) ^ xr] << 8) |
+-                             src[(2 * x) ^ xr];
++            uint16_t pixel = ((uint16_t)src[2 * x + 1] << 8) |
++                             src[2 * x];
+             uint8_t r, g, b;
+ 
+             if (rgb565) {
+@@ -419,7 +474,6 @@ static void ati_r350_draw_32bpp(const ATIR350DispJob *j)
+     const ATIR350Mode *mode = &j->mode;
+     const uint8_t *src = j->vram + mode->fb_offset;
+     const uint8_t (*pal)[3] = j->pal;
+-    unsigned xr = j->xr;
+     uint32_t *dst;
+     int x, y;
+ 
+@@ -435,9 +489,9 @@ static void ati_r350_draw_32bpp(const ATIR350DispJob *j)
+              * only becomes the Aqua blue through the LUT).
+              */
+             dst[x] = 0xff000000u |
+-                     ((uint32_t)pal[src[(4 * x + 2) ^ xr]][0] << 16) |
+-                     ((uint32_t)pal[src[(4 * x + 1) ^ xr]][1] << 8) |
+-                     pal[src[(4 * x) ^ xr]][2];
++                     ((uint32_t)pal[src[4 * x + 2]][0] << 16) |
++                     ((uint32_t)pal[src[4 * x + 1]][1] << 8) |
++                     pal[src[4 * x]][2];
+         }
+         src += mode->pitch;
+     }
+@@ -448,7 +502,6 @@ static void ati_r350_draw_24bpp(const ATIR350DispJob *j)
+     const ATIR350Mode *mode = &j->mode;
+     const uint8_t *src = j->vram + mode->fb_offset;
+     const uint8_t (*pal)[3] = j->pal;
+-    unsigned xr = j->xr;
+     uint32_t *dst;
+     int x, y;
+ 
+@@ -458,9 +511,9 @@ static void ati_r350_draw_24bpp(const ATIR350DispJob *j)
+             /* chip-native little-endian: B,G,R in VRAM; palette RAM
+              * doubles as the per-channel gamma LUT, as in 32bpp */
+             dst[x] = 0xff000000u |
+-                     ((uint32_t)pal[src[(3 * x + 2) ^ xr]][0] << 16) |
+-                     ((uint32_t)pal[src[(3 * x + 1) ^ xr]][1] << 8) |
+-                     pal[src[(3 * x) ^ xr]][2];
++                     ((uint32_t)pal[src[3 * x + 2]][0] << 16) |
++                     ((uint32_t)pal[src[3 * x + 1]][1] << 8) |
++                     pal[src[3 * x]][2];
+         }
+         src += mode->pitch;
+     }
+@@ -1073,7 +1126,6 @@ static void ati_r350_disp_post(ATIR350State *s, const ATIR350Mode *mode)
+     j->mode = *mode;
+     j->ds = qemu_console_surface(s->con);
+     j->vram = memory_region_get_ram_ptr(&s->vram);
+-    j->xr = s->draw_xr;
+     memcpy(j->palette, s->palette, sizeof(j->palette));
+     j->pal = (const uint8_t (*)[3])j->palette;
+     qemu_mutex_lock(&s->disp_lock);
+@@ -1108,7 +1160,6 @@ static bool ati_r350_update_async(ATIR350State *s)
+     }
+     s->force_redraw = false;
+     ati_r350_vram_peek(s, &mode);
+-    s->draw_xr = (int)ati_r350_vram_xor(s, mode.fb_offset);
+     ati_r350_disp_post(s, &mode);
+     return false;
+ }
+@@ -1226,11 +1277,9 @@ static bool ati_r350_update_display(void *opaque)
+     }
+     s->force_redraw = false;
+     ati_r350_vram_peek(s, &mode);
+-    s->draw_xr = (int)ati_r350_vram_xor(s, mode.fb_offset);
+     j.mode = mode;
+     j.ds = qemu_console_surface(s->con);
+     j.vram = memory_region_get_ram_ptr(&s->vram);
+-    j.xr = s->draw_xr;
+     j.pal = (const uint8_t (*)[3])s->palette;
+     ati_r350_draw(&j);
+     ati_r350_cursor_apply(s);
+@@ -2379,8 +2428,7 @@ static void ati_r350_reg_write32(ATIR350State *s, uint32_t base,
+     case R350_SURFACE_CNTL:
+     case R350_SURFACE0_LOWER_BOUND ... R350_SURFACE7_INFO:
+         s->regs[base >> 2] = val;
+-        /* the memoised walks are now stale */
+-        qatomic_set(&s->swap_gen, s->swap_gen + 1);
++        ati_r350_aper_remap(s);
+         s->force_redraw = true;
+         trace_ati_r350_surface(ati_r350_reg_name(base), val);
+         break;
+@@ -3902,7 +3950,6 @@ static __thread bool ati_r350_engine_ctx;
+  */
+ static __thread unsigned ati_r350_claim_depth;
+ static __thread bool ati_r350_claim_kick;
+-static __thread ATIR350SwapMemo *ati_r350_claim_memo;
+ 
+ bool ati_r350_on_engine(void)
+ {
+@@ -3987,8 +4034,6 @@ static void ati_r350_engine_take(ATIR350State *s)
+     s->engine_claims++;
+     qatomic_store_release(&s->engine_busy, true);
+     ati_r350_claim_depth = 1;
+-    ati_r350_claim_memo = ati_r350_thread_memo;
+-    ati_r350_thread_memo = &s->cswap;
+ }
+ 
+ /*
+@@ -4060,7 +4105,6 @@ static void ati_r350_engine_unclaim(ATIR350State *s, bool kick)
+     }
+     kick |= ati_r350_claim_kick;
+     ati_r350_claim_kick = false;
+-    ati_r350_thread_memo = ati_r350_claim_memo;
+     qemu_mutex_lock(&s->engine_lock);
+     s->engine_claimed = false;
+     if (kick) {
+@@ -4159,7 +4203,6 @@ static void *ati_r350_engine_thread(void *opaque)
+ 
+     rcu_register_thread();
+     ati_r350_engine_ctx = true;
+-    ati_r350_swap_memo_bind(&s->eswap);
+     ati_r350_gl_hold(true);
+     qemu_mutex_lock(&s->engine_lock);
+     for (;;) {
+@@ -4424,25 +4467,16 @@ static const MemoryRegionOps ati_r350_mmio_ops = {
+ 
+ /*
+  * Diagnostic window over part of aperture 0 (see the fillwatch fields).
+- * Aperture 0 applies no endian swap, so this has to behave exactly like
+- * the RAM alias it replaces: on a big-endian guest a store's most
+- * significant byte lands at the lowest address, which is what writing
+- * lane i as byte (size-1-i) of a DEVICE_BIG_ENDIAN access does.
++ * It has to behave exactly like the aperture it replaces, swapper
++ * included.
+  */
+ static uint64_t ati_r350_fillwatch_read(void *opaque, hwaddr addr,
+                                            unsigned size)
+ {
+     ATIR350State *s = opaque;
+-    const uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+     uint32_t base = s->fillwatch_off + (uint32_t)addr;
+-    uint64_t val = 0;
+-    unsigned i;
++    uint64_t val = ati_r350_aper_ld(s, base, size);
+ 
+-    for (i = 0; i < size; i++) {
+-        if (base + i < ATI_R350_VRAM_SIZE) {
+-            val |= (uint64_t)vram[base + i] << (8 * (size - 1 - i));
+-        }
+-    }
+     trace_ati_r350_fillwatch_rd(base, size, val);
+     return val;
+ }
+@@ -4451,16 +4485,9 @@ static void ati_r350_fillwatch_write(void *opaque, hwaddr addr,
+                                         uint64_t data, unsigned size)
+ {
+     ATIR350State *s = opaque;
+-    uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+     uint32_t base = s->fillwatch_off + (uint32_t)addr;
+-    unsigned i;
+ 
+-    for (i = 0; i < size; i++) {
+-        if (base + i < ATI_R350_VRAM_SIZE) {
+-            vram[base + i] = (data >> (8 * (size - 1 - i))) & 0xff;
+-        }
+-    }
+-    memory_region_set_dirty(&s->vram, base & ~7ull, 8);
++    ati_r350_aper_st(s, base, data, size);
+ 
+     /*
+      * Coalesce. A strided fill writes each row as one contiguous run and
+@@ -4571,35 +4598,24 @@ static uint64_t ati_r350_zguard_read(void *opaque, hwaddr addr,
+                                      unsigned size)
+ {
+     ATIR350State *s = opaque;
+-    const uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+-    uint64_t val = 0;
+-    unsigned i;
+ 
+     if (addr + size > ATI_R350_VRAM_SIZE) {
+         return 0;
+     }
+     ati_r350_zguard_hit(s, addr, size);
+-    for (i = 0; i < size; i++) {
+-        val |= (uint64_t)vram[addr + i] << (8 * (size - 1 - i));
+-    }
+-    return val;
++    return ati_r350_aper_ld(s, addr, size);
+ }
+ 
+ static void ati_r350_zguard_write(void *opaque, hwaddr addr,
+                                   uint64_t data, unsigned size)
+ {
+     ATIR350State *s = opaque;
+-    uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+-    unsigned i;
+ 
+     if (addr + size > ATI_R350_VRAM_SIZE) {
+         return;
+     }
+     ati_r350_zguard_hit(s, addr, size);
+-    for (i = 0; i < size; i++) {
+-        vram[addr + i] = (data >> (8 * (size - 1 - i))) & 0xff;
+-    }
+-    memory_region_set_dirty(&s->vram, addr, size);
++    ati_r350_aper_st(s, addr, data, size);
+ }
+ 
+ static const MemoryRegionOps ati_r350_zguard_ops = {
+@@ -4640,8 +4656,7 @@ static void ati_r350_reset_hold(Object *obj, ResetType type)
+     memset(s->plls, 0, sizeof(s->plls));
+     ati_r350_palette_reset(s);
+     /* the surface registers just went */
+-    qatomic_set(&s->swap_gen, s->swap_gen + 1);
+-    s->draw_xr = -1;                /* nothing has been drawn with any */
++    ati_r350_aper_remap(s);
+     s->dac_wr_index = 0;
+     s->dac_rd_index = 0;
+     s->i2c_offset = 0;
+@@ -4788,7 +4803,7 @@ static void ati_r350_cursor_apply(ATIR350State *s)
+     const uint8_t *src;
+     uint32_t sum = 0;
+     QEMUCursor *c;
+-    unsigned row, px, xr;
++    unsigned row, px;
+     int x, y;
+ 
+     if (!s->con) {
+@@ -4826,7 +4841,6 @@ static void ati_r350_cursor_apply(ATIR350State *s)
+     /* the sprite could be sitting inside a target the GPU still holds */
+     ati_r350_gl_touch(s, vram_off, (uint32_t)image_bytes);
+     src = (const uint8_t *)memory_region_get_ram_ptr(&s->vram) + vram_off;
+-    xr = ati_r350_vram_xor(s, vram_off);
+ 
+     /*
+      * CUR_HORZ_OFF says which column of the map is drawn at CUR_HORZ_POSN,
+@@ -4858,7 +4872,7 @@ static void ati_r350_cursor_apply(ATIR350State *s)
+      */
+     sum = 0x811c9dc5u ^ vram_off;
+     for (row = 0; row < image_bytes; row++) {
+-        sum = (sum ^ src[row ^ xr]) * 0x01000193u;
++        sum = (sum ^ src[row]) * 0x01000193u;
+     }
+     sum ^= clr0 ^ clr1 ^ (uint32_t)horz_off ^ ((uint32_t)vert_off << 8) ^
+            ((uint32_t)cur_mode << 16);
+@@ -4896,8 +4910,7 @@ static void ati_r350_cursor_apply(ATIR350State *s)
+ 
+         for (row = 0; row < R350_CUR_HEIGHT; row++) {
+             for (byte = 0; byte < 8; byte++) {
+-                and_ones += ctpop8(src[(row * R350_CUR_ROW_BYTES + byte)
+-                                       ^ xr]);
++                and_ones += ctpop8(src[row * R350_CUR_ROW_BYTES + byte]);
+             }
+         }
+         if (and_ones < R350_CUR_WIDTH * R350_CUR_HEIGHT / 8) {
+@@ -4947,8 +4960,8 @@ static void ati_r350_cursor_apply(ATIR350State *s)
+             } else {
+                 const uint8_t *line = src + row * row_bytes;
+                 unsigned bit = 7 - (px & 7);
+-                unsigned and_bit = (line[(px >> 3) ^ xr] >> bit) & 1;
+-                unsigned xor_bit = (line[(8 + (px >> 3)) ^ xr] >> bit) & 1;
++                unsigned and_bit = (line[px >> 3] >> bit) & 1;
++                unsigned xor_bit = (line[8 + (px >> 3)] >> bit) & 1;
+ 
+                 if (!and_bit) {
+                     val = xor_bit ? clr1 : clr0;
+@@ -4974,8 +4987,8 @@ static void ati_r350_cursor_apply(ATIR350State *s)
+             unsigned i;
+ 
+             for (i = 0; i < 8; i++) {
+-                hi = (hi << 8) | src[(row * 16 + i) ^ xr];
+-                lo = (lo << 8) | src[(row * 16 + 8 + i) ^ xr];
++                hi = (hi << 8) | src[row * 16 + i];
++                lo = (lo << 8) | src[row * 16 + 8 + i];
+             }
+             trace_ati_r350_cursor_dump(offs, row * 16, hi, lo);
+         }
+@@ -5077,9 +5090,8 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
+ 
+     /*
+      * BAR0: the 128MB linear frame-buffer aperture, all of it VRAM. The
+-     * Radeon's big-endian support is the SURFACE_CNTL byte swappers,
+-     * honoured by every consumer of VRAM bytes (ati_r350_vram_xor())
+-     * rather than by trapping CPU stores.
++     * ranges a SURFACE_CNTL byte swapper covers are overlaid with a
++     * swapping window (ati_r350_aper_remap()); the rest maps the RAM.
+      */
+     memory_region_init(&s->aper, obj, "ati-r350-aper",
+                        ATI_R350_APER_SIZE);
+@@ -5095,6 +5107,14 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
+      */
+     memory_region_set_log(&s->vram, true, DIRTY_MEMORY_VGA);
+     memory_region_add_subregion(&s->aper, 0, &s->vram);
++    memory_region_init_io(&s->swap_io, obj, &ati_r350_swap_ops, s,
++                          "ati-r350-aper-swap", ATI_R350_VRAM_SIZE);
++    for (int i = 0; i < ATI_R350_SWAP_WINS; i++) {
++        memory_region_init_alias(&s->swap_win[i], obj, "ati-r350-swap-win",
++                                 &s->swap_io, 0, ATI_R350_VRAM_SIZE);
++        memory_region_set_enabled(&s->swap_win[i], false);
++        memory_region_add_subregion_overlap(&s->aper, 0, &s->swap_win[i], 1);
++    }
+     /*
+      * Optional diagnostic overlay on aperture 0 (see the fillwatch fields
+      * in the header). Higher priority than the RAM alias underneath, so
+@@ -5107,7 +5127,7 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
+                               &ati_r350_fillwatch_ops, s,
+                               "ati-r350-fillwatch", s->fillwatch_size);
+         memory_region_add_subregion_overlap(&s->aper, s->fillwatch_off,
+-                                            &s->vram_watch, 1);
++                                            &s->vram_watch, 3);
+     }
+ 
+     /*
+@@ -5434,11 +5454,18 @@ static int ati_r350_pre_save(void *opaque)
+     return 0;
+ }
+ 
++static int ati_r350_post_load(void *opaque, int version_id)
++{
++    ati_r350_aper_remap(opaque);
++    return 0;
++}
++
+ static const VMStateDescription vmstate_ati_r350 = {
+     .name = "ati-radeon9800",
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .pre_save = ati_r350_pre_save,
++    .post_load = ati_r350_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_PCI_DEVICE(parent_obj, ATIR350State),
+         VMSTATE_UINT32_ARRAY(regs, ATIR350State, ATI_R350_NUM_REGS),
+@@ -6076,8 +6103,8 @@ static char *ati_r350_get_scanout(Object *obj, Error **errp)
+         "crtc: %ux%u bpp=%u pitch=%u fb_offset=0x%x valid_seen=%d\n"
+         "crtc_offset_reg: 0x%x  crtc_pitch_reg: 0x%x  display_dis: %d\n"
+         "auto_fb: valid=%d %ux%u bpp=%u fb_offset=0x%x\n"
+-        "swapper: xr now %u for fb_offset (SURFACE_CNTL=0x%08x), "
+-        "xr at last redraw %d, force_redraw=%d\n"
++        "aperture swap at fb_offset: xor %u (SURFACE_CNTL=0x%08x), "
++        "force_redraw=%d\n"
+         "activity: %d/%d blocks live, longest run %d blocks at 0x%x\n"
+         "async display: %s, frames %" PRIu64 ", deferred ticks %" PRIu64,
+         s->auto_fb_overriding ? "activity heuristic (CRTC overridden)"
+@@ -6090,8 +6117,8 @@ static char *ati_r350_get_scanout(Object *obj, Error **errp)
+         (s->regs[R350_CRTC_EXT_CNTL >> 2] & R350_CRTC_DISPLAY_DIS) != 0,
+         s->auto_fb_valid, s->auto_fb_mode.width, s->auto_fb_mode.height,
+         s->auto_fb_mode.bpp, s->auto_fb_mode.fb_offset,
+-        ati_r350_vram_xor(s, s->mode.fb_offset),
+-        s->regs[R350_SURFACE_CNTL >> 2], s->draw_xr, s->force_redraw,
++        ati_r350_aper_xor(s, s->mode.fb_offset),
++        s->regs[R350_SURFACE_CNTL >> 2], s->force_redraw,
+         active, nblocks, best,
+         best_start < 0 ? 0 : best_start * ATI_R350_FB_SCAN_BLOCK,
+         s->disp_on ? "on" : "off", s->disp_frames, s->disp_deferred);
+diff --git a/hw/display/ati_r350_2d.c b/hw/display/ati_r350_2d.c
+index 4332afca15..d8803f1106 100644
+--- a/hw/display/ati_r350_2d.c
++++ b/hw/display/ati_r350_2d.c
+@@ -89,7 +89,7 @@ static int ati_r350_bpp_from_dp_datatype(ATIR350State *s)
+ 
+ /*
+  * One of this chip's four-code byte-swap fields as a byte-lane XOR, in
+- * the same encoding ati_r350_vram_xor() returns: 32-bit swap reverses
++ * the same encoding ati_r350_aper_xor() returns: 32-bit swap reverses
+  * all four lanes, 16-bit swap reverses each pair, half-dword swaps the
+  * two halves.
+  */
+@@ -134,7 +134,6 @@ static uint32_t ati_r350_2d_read_pixel(ATIR350State *s, uint32_t offset,
+ {
+     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+     uint32_t addr = offset + (uint32_t)y * stride + (uint32_t)x * (bpp / 8);
+-    unsigned xr;
+ 
+     if (x < 0 || y < 0) {
+         return 0;
+@@ -162,7 +161,7 @@ static uint32_t ati_r350_2d_read_pixel(ATIR350State *s, uint32_t offset,
+          *     compositor's TX_FORMAT component select declares.
+          *
+          * Modelled the same way as every other swapper on this chip: as
+-         * an XOR on the byte lane, exactly like ati_r350_vram_xor().
++         * an XOR on the byte lane, exactly like ati_r350_aper_xor().
+          * Hard-coding the 32-bit swap here was right for CoreGraphics
+          * and wrong for the GL driver -- it is why Chess.app's wood
+          * board came out red with green and blue exchanged. The 8bpp
+@@ -197,19 +196,15 @@ static uint32_t ati_r350_2d_read_pixel(ATIR350State *s, uint32_t offset,
+             return 0;
+         }
+     }
+-    xr = ati_r350_vram_xor(s, addr);
+     switch (bpp) {
+     case 8:
+-        return vram[addr ^ xr];
++        return vram[addr];
+     case 16:
+-        return vram[addr ^ xr] | ((uint32_t)vram[(addr + 1) ^ xr] << 8);
++        return lduw_le_p(vram + addr);
+     case 24:
+-        return ((uint32_t)vram[(addr + 2) ^ xr] << 16) |
+-               ((uint32_t)vram[(addr + 1) ^ xr] << 8) | vram[addr ^ xr];
++        return ((uint32_t)vram[addr + 2] << 16) | lduw_le_p(vram + addr);
+     case 32:
+-        return vram[addr ^ xr] | ((uint32_t)vram[(addr + 1) ^ xr] << 8) |
+-               ((uint32_t)vram[(addr + 2) ^ xr] << 16) |
+-               ((uint32_t)vram[(addr + 3) ^ xr] << 24);
++        return ldl_le_p(vram + addr);
+     default:
+         return 0;
+     }
+@@ -221,7 +216,6 @@ static void ati_r350_2d_write_pixel(ATIR350State *s, uint32_t offset,
+ {
+     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+     uint32_t addr = offset + (uint32_t)y * stride + (uint32_t)x * (bpp / 8);
+-    unsigned xr;
+ 
+     if (x < 0 || y < 0) {
+         return;
+@@ -250,19 +244,18 @@ static void ati_r350_2d_write_pixel(ATIR350State *s, uint32_t offset,
+     if (addr >= 0xd000 && addr < 0xe000) {
+         trace_ati_r350_pixwatch(addr, color, bpp);
+     }
+-    xr = ati_r350_vram_xor(s, addr);
+     switch (bpp) {
+     case 32:
+-        vram[(addr + 3) ^ xr] = (color >> 24) & 0xff;
++        vram[addr + 3] = (color >> 24) & 0xff;
+         /* fall through */
+     case 24:
+-        vram[(addr + 2) ^ xr] = (color >> 16) & 0xff;
++        vram[addr + 2] = (color >> 16) & 0xff;
+         /* fall through */
+     case 16:
+-        vram[(addr + 1) ^ xr] = (color >> 8) & 0xff;
++        vram[addr + 1] = (color >> 8) & 0xff;
+         /* fall through */
+     case 8:
+-        vram[addr ^ xr] = color & 0xff;
++        vram[addr] = color & 0xff;
+         break;
+     default:
+         break;
+@@ -467,12 +460,11 @@ static bool ati_r350_2d_page_in_row(ATIR350State *s, uint32_t src_stride,
+         for (k = 0; k < m; k++) {
+             uint32_t dw = buf[k];
+             uint32_t a = (uint32_t)dst + (i + k) * 4;
+-            unsigned xr = ati_r350_vram_xor(s, a);
+ 
+-            vram[a ^ xr] = (dw >> ((0 ^ sxr) * 8)) & 0xff;
+-            vram[(a + 1) ^ xr] = (dw >> ((1 ^ sxr) * 8)) & 0xff;
+-            vram[(a + 2) ^ xr] = (dw >> ((2 ^ sxr) * 8)) & 0xff;
+-            vram[(a + 3) ^ xr] = (dw >> ((3 ^ sxr) * 8)) & 0xff;
++            vram[a] = (dw >> ((0 ^ sxr) * 8)) & 0xff;
++            vram[a + 1] = (dw >> ((1 ^ sxr) * 8)) & 0xff;
++            vram[a + 2] = (dw >> ((2 ^ sxr) * 8)) & 0xff;
++            vram[a + 3] = (dw >> ((3 ^ sxr) * 8)) & 0xff;
+         }
+     }
+     memory_region_set_dirty(&s->vram, dst & ~7ull,
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 159d218d6e..f80d67afab 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -216,27 +216,19 @@ typedef struct R300DrawState {
+     uint32_t cb_card;
+     unsigned cb_xr;
+     bool cb_host;
+-    /*
+-     * The aperture lane xor at the VRAM colour and Z buffers, resolved
+-     * once per draw: `cb_sv` holds for offsets in [cb_slo, cb_shi],
+-     * `zb_sv` for [zb_slo, zb_shi]. An empty range resolves per access.
+-     */
+-    unsigned cb_sv, zb_sv;
+-    uint32_t cb_slo, cb_shi, zb_slo, zb_shi;
+     /* d->vs with its operands decoded, for the per-vertex loop; or NULL */
+     const R300PvsCompiled *vsc;
+     /* count the samples passing the depth test, zq_spp to a pixel */
+     bool zq;
+     unsigned zq_spp;
+     /*
+-     * A texture unit's whole mip chain as one contiguous, uniformly
+-     * swapped VRAM range, when it is one: a texel is then read straight
+-     * from it instead of through the memory controller and the swapper.
++     * A texture unit's whole mip chain as one contiguous VRAM range,
++     * when it is one: a texel is then read straight from it instead of
++     * through the memory controller.
+      */
+     struct {
+         bool ok;
+         uint32_t off, len;
+-        unsigned xr;
+     } tvx[R300_TEX_UNITS];
+ } R300DrawState;
+ 
+@@ -324,7 +316,6 @@ typedef struct R300RasterWorker {
+     QemuThread thread;
+     QemuSemaphore start;
+     uint32_t job;               /* the job it was last woken for */
+-    ATIR350SwapMemo memo;
+ } R300RasterWorker;
+ 
+ /* a batch is flushed at this many triangles even inside its packet */
+@@ -584,16 +575,6 @@ static inline uint32_t r300_lane_xor32(uint32_t v, unsigned x)
+     }
+ }
+ 
+-/* a VRAM dword with the swapper already resolved */
+-static inline uint32_t r300_ld32x(const R300DrawState *d, uint32_t addr,
+-                                  unsigned xr)
+-{
+-    return (uint32_t)d->vram[addr ^ xr] |
+-           ((uint32_t)d->vram[(addr + 1) ^ xr] << 8) |
+-           ((uint32_t)d->vram[(addr + 2) ^ xr] << 16) |
+-           ((uint32_t)d->vram[(addr + 3) ^ xr] << 24);
+-}
+-
+ /* the texel at card address `addr`, in the unit's format */
+ static uint32_t r300_tex_at(ATIR350State *s, const R300DrawState *d,
+                             unsigned unit, uint32_t addr)
+@@ -603,15 +584,13 @@ static uint32_t r300_tex_at(ATIR350State *s, const R300DrawState *d,
+ 
+     if (d->tvx[unit].ok && addr - u->off < d->tvx[unit].len) {
+         /* the resolved chain: the bytes the paths below would read */
+-        unsigned x = d->tvx[unit].xr;
+         uint32_t o = d->tvx[unit].off + (addr - u->off);
+ 
+         switch (u->bpp) {
+         case 8:
+-            return d->vram[o ^ (x & 3)];
++            return d->vram[o];
+         case 16: {
+-            uint32_t v = (uint32_t)d->vram[o ^ x] |
+-                         ((uint32_t)d->vram[(o + 1) ^ x] << 8);
++            uint32_t v = lduw_le_p(d->vram + o);
+ 
+             switch (u->code) {
+             case R300_TX_FMT_1_5_5_5:
+@@ -625,12 +604,12 @@ static uint32_t r300_tex_at(ATIR350State *s, const R300DrawState *d,
+             }
+         }
+         case 64:
+-            lo = r300_ld32x(d, o, x);
+-            hi = r300_ld32x(d, o + 4, x);
++            lo = ldl_le_p(d->vram + o);
++            hi = ldl_le_p(d->vram + o + 4);
+             return u->code == R300_TX_FMT_16F_16F_16F_16F
+                    ? r300_texel_16fx4(lo, hi) : r300_texel_16x4(lo, hi);
+         default:
+-            return r300_ld32x(d, o, x);
++            return ldl_le_p(d->vram + o);
+         }
+     }
+     if (u->bpp == 8) {
+@@ -641,8 +620,7 @@ static uint32_t r300_tex_at(ATIR350State *s, const R300DrawState *d,
+             if (off + 1 > ATI_R350_VRAM_SIZE) {
+                 return 0;
+             }
+-            a = ((uint8_t *)memory_region_get_ram_ptr(&s->vram))
+-                [off ^ (ati_r350_vram_xor(s, off) & 3)];
++            a = ((uint8_t *)memory_region_get_ram_ptr(&s->vram))[off];
+         } else {
+             a = (r300_tex_bus32(s, unit, addr & ~3u) >>
+                  (((addr ^ u->lanes) & 3) * 8)) & 0xff;
+@@ -652,18 +630,14 @@ static uint32_t r300_tex_at(ATIR350State *s, const R300DrawState *d,
+     if (u->bpp == 16) {
+         /*
+          * One 16-bit unit per texel, assembled from its two bytes in
+-         * ascending address order. The byte lanes go through the same
+-         * aperture swapper as every other VRAM read -- a 32-bit swapper
+-         * reverses the lanes of a halfword just as it does for the 2D
+-         * engine's 16bpp path. TX_FMT_8_8 is then already in the packed
+-         * shape (X the low byte, Y the high one); TX_FMT_1_5_5_5 has to
+-         * have its components spread into their own lanes.
++         * ascending address order. TX_FMT_8_8 is then already in the
++         * packed shape (X the low byte, Y the high one); TX_FMT_1_5_5_5
++         * has to have its components spread into their own lanes.
+          */
+-        unsigned xr;
+         uint32_t v;
+ 
+         if (r300_tex_yuv422(u->code)) {
+-            /* the pair's dword, through the same swapper */
++            /* the pair's dword */
+             if (!ati_r350_mc_to_vram(s, addr & ~3u, &off)) {
+                 v = r300_lane_xor32(r300_tex_bus32(s, unit, addr & ~3u),
+                                     u->lanes);
+@@ -678,9 +652,7 @@ static uint32_t r300_tex_at(ATIR350State *s, const R300DrawState *d,
+         } else if (off + 2 > ATI_R350_VRAM_SIZE) {
+             return 0;
+         } else {
+-            xr = ati_r350_vram_xor(s, off);
+-            v = (uint32_t)d->vram[off ^ xr] |
+-                ((uint32_t)d->vram[(off + 1) ^ xr] << 8);
++            v = lduw_le_p(d->vram + off);
+         }
+         switch (u->code) {
+         case R300_TX_FMT_1_5_5_5:
+@@ -724,8 +696,8 @@ static uint32_t r300_tex_at(ATIR350State *s, const R300DrawState *d,
+ }
+ 
+ /*
+- * One S3TC block, its dwords read as a 32bpp texel's are: through the
+- * aperture swapper in VRAM, through the TX_OFFSET swap over the bus.
++ * One S3TC block, its dwords read as a 32bpp texel's are: straight from
++ * VRAM, through the TX_OFFSET swap over the bus.
+  */
+ static void r300_dxt_block(ATIR350State *s, const R300DrawState *d,
+                            unsigned unit, uint32_t a, uint32_t out[16])
+@@ -1089,20 +1061,15 @@ static float r300_texel_chan(const R300TexUnit *u, uint32_t texel,
+ }
+ 
+ /*
+- * A VRAM dword through the aperture swapper, from the pointer the draw
+- * already holds. ati_r350_vram_ld32() resolves the RAM pointer on every
++ * A VRAM dword, from the pointer the draw already holds.
++ * ati_r350_vram_ld32() resolves the RAM pointer on every
+  * call, which is real work to repeat for each of the two or three
+  * fetches a single pixel can make.
+  */
+ static inline uint32_t r300_ld32(ATIR350State *s, const R300DrawState *d,
+                                  uint32_t addr)
+ {
+-    unsigned xr = ati_r350_vram_xor(s, addr);
+-
+-    return (uint32_t)d->vram[addr ^ xr] |
+-           ((uint32_t)d->vram[(addr + 1) ^ xr] << 8) |
+-           ((uint32_t)d->vram[(addr + 2) ^ xr] << 16) |
+-           ((uint32_t)d->vram[(addr + 3) ^ xr] << 24);
++    return ldl_le_p(d->vram + addr);
+ }
+ 
+ /* bytes per colour buffer pixel, 0 for a reserved COLORFORMAT */
+@@ -1224,23 +1191,7 @@ static float r300_cb_dec16(const R300DrawState *d, uint16_t v)
+ static inline unsigned r300_cb_xor(ATIR350State *s, const R300DrawState *d,
+                                    uint32_t addr)
+ {
+-    if (d->cb_host) {
+-        return d->cb_xr;
+-    }
+-    if (addr >= d->cb_slo && addr <= d->cb_shi) {
+-        return d->cb_sv;
+-    }
+-    return ati_r350_vram_xor(s, addr);
+-}
+-
+-/* ... and the Z buffer's */
+-static inline unsigned r300_zb_xor(ATIR350State *s, const R300DrawState *d,
+-                                   uint32_t addr)
+-{
+-    if (addr >= d->zb_slo && addr <= d->zb_shi) {
+-        return d->zb_sv;
+-    }
+-    return ati_r350_vram_xor(s, addr);
++    return d->cb_host ? d->cb_xr : 0;
+ }
+ 
+ static uint32_t r300_cb_ld32(ATIR350State *s, const R300DrawState *d,
+@@ -1394,15 +1345,6 @@ static void r300_write_dst(ATIR350State *s, const R300DrawState *d,
+     d->cb[(addr + 3) ^ xr] = (argb >> 24) & 0xff;
+ }
+ 
+-static void r300_st32x(const R300DrawState *d, uint32_t addr, uint32_t val,
+-                       unsigned xr)
+-{
+-    d->vram[(addr + 0) ^ xr] = val & 0xff;
+-    d->vram[(addr + 1) ^ xr] = (val >> 8) & 0xff;
+-    d->vram[(addr + 2) ^ xr] = (val >> 16) & 0xff;
+-    d->vram[(addr + 3) ^ xr] = (val >> 24) & 0xff;
+-}
+-
+ /*
+  * Z buffer addressing. The guest reads the depth buffer back through
+  * the aperture (Chess.app picks a square that way), so the layout is
+@@ -1496,7 +1438,6 @@ static bool r300_zb_pixel(ATIR350State *s, const R300DrawState *d,
+     uint32_t addr = r300_zb_addr(s, x, y, 0);
+     uint32_t old, znew, zold, sold, snew, val;
+     bool zpass, spass = true;
+-    unsigned xr;
+ 
+     if (s->zb.z16) {
+         /*
+@@ -1508,24 +1449,18 @@ static bool r300_zb_pixel(ATIR350State *s, const R300DrawState *d,
+         if (addr + 2 > ATI_R350_VRAM_SIZE) {
+             return true;
+         }
+-        xr = r300_zb_xor(s, d, addr);
+-        zold = d->vram[addr ^ xr] | (uint32_t)d->vram[(addr + 1) ^ xr] << 8;
++        zold = lduw_le_p(d->vram + addr);
+         znew = (uint32_t)(MIN(MAX(zf, 0.0f), 1.0f) * 65535.0f);
+         zpass = !s->zb.z_test || r300_zs_cmp(s->zb.zsc & 7, znew, zold);
+         if (zpass && s->zb.z_wr && znew != zold) {
+-            d->vram[addr ^ xr] = znew & 0xff;
+-            d->vram[(addr + 1) ^ xr] = znew >> 8;
++            stw_le_p(d->vram + addr, znew);
+         }
+         return zpass;
+     }
+     if (addr + 4 > ATI_R350_VRAM_SIZE) {
+         return true;
+     }
+-    xr = r300_zb_xor(s, d, addr);
+-    old = (uint32_t)d->vram[addr ^ xr] |
+-          ((uint32_t)d->vram[(addr + 1) ^ xr] << 8) |
+-          ((uint32_t)d->vram[(addr + 2) ^ xr] << 16) |
+-          ((uint32_t)d->vram[(addr + 3) ^ xr] << 24);
++    old = ldl_le_p(d->vram + addr);
+     zold = old >> 8;
+     sold = old & 0xff;
+     snew = sold;
+@@ -1547,11 +1482,11 @@ static bool r300_zb_pixel(ATIR350State *s, const R300DrawState *d,
+     }
+     if (znew != zold || snew != sold) {
+         val = (znew << 8) | snew;
+-        r300_st32x(d, addr, val, xr);
++        stl_le_p(d->vram + addr, val);
+         if (s->zb.aa) {
+             addr = r300_zb_addr(s, x, y, 1);
+             if (addr + 4 <= ATI_R350_VRAM_SIZE) {
+-                r300_st32x(d, addr, val, r300_zb_xor(s, d, addr));
++                stl_le_p(d->vram + addr, val);
+             }
+         }
+     }
+@@ -1598,24 +1533,6 @@ static void r300_zclear_run(ATIR350State *s, const R300ZClear *c,
+     uint32_t i, off;
+     unsigned x, y, k;
+     int keep[4];
+-    /*
+-     * The swapper over the range last resolved, and the cleared word as
+-     * it is stored under each lane xor: a 24-bit sample is then one
+-     * aligned store, with one surface walk per range instead of one per
+-     * sample.
+-     */
+-    uint32_t xlo = 1, xhi = 0, word[4];
+-    unsigned xr = 0;
+-
+-    for (k = 0; k < 4; k++) {
+-        uint8_t b[4];
+-        unsigned j;
+-
+-        for (j = 0; j < 4; j++) {
+-            b[j ^ k] = clr >> (j * 8);
+-        }
+-        memcpy(&word[k], b, 4);
+-    }
+     if (!bw || !((zp >> 2) & 0xfff) ||
+         (c->zfmt != R300_ZB_FORMAT_24_8 && c->zfmt != R300_ZB_FORMAT_16) ||
+         !ati_r350_mc_to_vram(s, c->zoff, &off)) {
+@@ -1649,11 +1566,7 @@ static void r300_zclear_run(ATIR350State *s, const R300ZClear *c,
+                     if (a + 2 > ATI_R350_VRAM_SIZE) {
+                         continue;
+                     }
+-                    if (a < xlo || a > xhi) {
+-                        xr = ati_r350_vram_xor_range(s, a, &xlo, &xhi);
+-                    }
+-                    vram[a ^ xr] = clr & 0xff;
+-                    vram[(a + 1) ^ xr] = (clr >> 8) & 0xff;
++                    stw_le_p(vram + a, clr);
+                     continue;
+                 }
+                 for (k = 0; k < smp; k++) {
+@@ -1662,17 +1575,7 @@ static void r300_zclear_run(ATIR350State *s, const R300ZClear *c,
+                     if (a + 4 > ATI_R350_VRAM_SIZE) {
+                         continue;
+                     }
+-                    if (a < xlo || a > xhi) {
+-                        xr = ati_r350_vram_xor_range(s, a, &xlo, &xhi);
+-                    }
+-                    if (!(a & 3)) {
+-                        memcpy(vram + a, &word[xr], 4);
+-                        continue;
+-                    }
+-                    vram[(a + 0) ^ xr] = clr & 0xff;
+-                    vram[(a + 1) ^ xr] = (clr >> 8) & 0xff;
+-                    vram[(a + 2) ^ xr] = (clr >> 16) & 0xff;
+-                    vram[(a + 3) ^ xr] = (clr >> 24) & 0xff;
++                    stl_le_p(vram + a, clr);
+                 }
+             }
+         }
+@@ -5089,11 +4992,6 @@ static bool r300_setup_draw(ATIR350State *s, R300DrawState *d,
+      */
+     trace_ati_r350_3d_cb(d->dst_off, d->dst_pitch, d->wmask, d->resolve,
+                          d->res_off, d->res_pitch);
+-    /*
+-     * The swapper over the colour and Z buffers, resolved here once
+-     * instead of for every pixel. The surface registers cannot change
+-     * before the draw is done.
+-     */
+     {
+         unsigned tu;
+ 
+@@ -5107,9 +5005,7 @@ static bool r300_setup_draw(ATIR350State *s, R300DrawState *d,
+                 ati_r350_mc_to_vram(s, u->off, &o0) &&
+                 ati_r350_mc_to_vram(s, u->off + u->chain - 1, &o1) &&
+                 o1 == o0 + u->chain - 1 &&
+-                (uint64_t)o0 + u->chain + 8 <= ATI_R350_VRAM_SIZE &&
+-                ati_r350_vram_xor_span(s, o0, u->chain + 8,
+-                                       &d->tvx[tu].xr)) {
++                (uint64_t)o0 + u->chain + 8 <= ATI_R350_VRAM_SIZE) {
+                 d->tvx[tu].ok = true;
+                 d->tvx[tu].off = o0;
+                 d->tvx[tu].len = u->chain;
+@@ -5124,17 +5020,6 @@ static bool r300_setup_draw(ATIR350State *s, R300DrawState *d,
+         r300_pvs_compile(&d->vs, s->pvs_cc);
+         d->vsc = s->pvs_cc;
+     }
+-    d->cb_slo = d->zb_slo = 1;
+-    d->cb_shi = d->zb_shi = 0;
+-    d->cb_sv = d->zb_sv = 0;
+-    if (!d->cb_host) {
+-        d->cb_sv = ati_r350_vram_xor_range(s, d->dst_off, &d->cb_slo,
+-                                           &d->cb_shi);
+-    }
+-    if (s->zb.z_en) {
+-        d->zb_sv = ati_r350_vram_xor_range(s, s->zb.off, &d->zb_slo,
+-                                           &d->zb_shi);
+-    }
+     return true;
+ }
+ 
+@@ -5193,7 +5078,6 @@ static void *r300_raster_thread(void *opaque)
+ 
+     /* stripes resolve VRAM and mark it dirty inside RCU read sections */
+     rcu_register_thread();
+-    ati_r350_swap_memo_bind(&w->memo);
+     for (;;) {
+         qemu_sem_wait(&w->start);
+         if (qatomic_read(&q->quit)) {
+@@ -5753,30 +5637,6 @@ static uint32_t r300_cap_hash(const uint8_t *p, uint32_t len)
+     return h;
+ }
+ 
+-/*
+- * A record carries one swapper xor per region, so a region the swapper
+- * does not treat uniformly cannot be represented and its draw is skipped
+- * rather than recorded wrong. Surface descriptors cover contiguous
+- * multi-page ranges, so a stride well under a page settles it.
+- */
+-static bool r300_cap_xor(ATIR350State *s, uint32_t off, uint32_t len,
+-                         unsigned *xr)
+-{
+-    unsigned v = ati_r350_vram_xor(s, off);
+-    uint32_t i;
+-
+-    for (i = 256; i < len; i += 256) {
+-        if (ati_r350_vram_xor(s, off + i) != v) {
+-            return false;
+-        }
+-    }
+-    if (len && ati_r350_vram_xor(s, off + len - 1) != v) {
+-        return false;
+-    }
+-    *xr = v;
+-    return true;
+-}
+-
+ /*
+  * Where this draw can write: the pixels whose centres the primitive's
+  * own bounding box holds, within R300_CAP_EPS, then clipped exactly the
+@@ -5935,10 +5795,7 @@ static void r300_cap_draw(ATIR350State *s, R300DrawState *d,
+      */
+     if (d->resolve || d->cb_bpp != 4 || d->cb_host ||
+         !r300_cap_rect(s, d, vb, nvtx, prim, &x0, &y0, &x1, &y1, NULL) ||
+-        (uint32_t)(x1 - x0) * (uint32_t)(y1 - y0) > s->cap_max_px ||
+-        !r300_cap_xor(s, d->dst_off + (uint32_t)y0 * d->dst_pitch,
+-                      (uint32_t)(y1 - 1 - y0) * d->dst_pitch +
+-                      (uint32_t)x1 * 4, &dxr)) {
++        (uint32_t)(x1 - x0) * (uint32_t)(y1 - y0) > s->cap_max_px) {
+         s->cap_skipped++;
+         r300_raster_prims(s, d, vb, nvtx, prim);
+         return;
+@@ -5960,8 +5817,7 @@ static void r300_cap_draw(ATIR350State *s, R300DrawState *d,
+         len = tu->pitch * (uint32_t)tu->h;
+         if (!len || !ati_r350_mc_to_vram(s, tu->off, &off) ||
+             !ati_r350_mc_to_vram(s, tu->off + len - 1, &last) ||
+-            last != off + len - 1 ||
+-            !r300_cap_xor(s, off, len, &h.tex[u].xor)) {
++            last != off + len - 1) {
+             s->cap_skipped++;
+             r300_raster_prims(s, d, vb, nvtx, prim);
+             return;
+@@ -6208,7 +6064,7 @@ static void r300_gl_discard(ATIR350State *s)
+  * beside the colour target (ati_r350_gl_zseed() and friends). It is a
+  * copy of the Z buffer r300_zb_pixel() works on, one word per pixel as
+  * that function reads it -- (z24 << 8) | stencil from sample 0 at
+- * r300_zaddr() under the swapper, or the linear 16-bit Z -- and the
++ * r300_zaddr(), or the linear 16-bit Z -- and the
+  * backend never sees the tiling.
+  *
+  * RESIDENT. While a draw uses it the copy follows the colour target's
+@@ -6302,15 +6158,13 @@ static bool r300_gl_zload(ATIR350State *s, const uint8_t *vram,
+                           unsigned x, unsigned y, uint32_t *v)
+ {
+     uint32_t a;
+-    unsigned xr;
+ 
+     if (s->gl_z_z16) {
+         a = s->gl_z_off + ((uint32_t)y * s->gl_z_pitch + x) * 2;
+         if (a + 2 > ATI_R350_VRAM_SIZE) {
+             return false;
+         }
+-        xr = ati_r350_vram_xor(s, a);
+-        *v = vram[a ^ xr] | (uint32_t)vram[(a + 1) ^ xr] << 8;
++        *v = lduw_le_p(vram + a);
+         return true;
+     }
+     a = r300_zaddr(s->gl_z_off, s->gl_z_pitch, s->gl_z_macro, s->gl_z_micro,
+@@ -6318,25 +6172,20 @@ static bool r300_gl_zload(ATIR350State *s, const uint8_t *vram,
+     if (a + 4 > ATI_R350_VRAM_SIZE) {
+         return false;
+     }
+-    xr = ati_r350_vram_xor(s, a);
+-    *v = (uint32_t)vram[a ^ xr] | (uint32_t)vram[(a + 1) ^ xr] << 8 |
+-         (uint32_t)vram[(a + 2) ^ xr] << 16 |
+-         (uint32_t)vram[(a + 3) ^ xr] << 24;
++    *v = ldl_le_p(vram + a);
+     return true;
+ }
+ 
+ static void r300_gl_zstore(ATIR350State *s, uint8_t *vram,
+                            unsigned x, unsigned y, uint32_t v)
+ {
+-    unsigned k, xr;
++    unsigned k;
+     uint32_t a;
+ 
+     if (s->gl_z_z16) {
+         a = s->gl_z_off + ((uint32_t)y * s->gl_z_pitch + x) * 2;
+         if (a + 2 <= ATI_R350_VRAM_SIZE) {
+-            xr = ati_r350_vram_xor(s, a);
+-            vram[a ^ xr] = v & 0xff;
+-            vram[(a + 1) ^ xr] = (v >> 8) & 0xff;
++            stw_le_p(vram + a, v);
+         }
+         return;
+     }
+@@ -6346,11 +6195,7 @@ static void r300_gl_zstore(ATIR350State *s, uint8_t *vram,
+         if (a + 4 > ATI_R350_VRAM_SIZE) {
+             continue;
+         }
+-        xr = ati_r350_vram_xor(s, a);
+-        vram[(a + 0) ^ xr] = v & 0xff;
+-        vram[(a + 1) ^ xr] = (v >> 8) & 0xff;
+-        vram[(a + 2) ^ xr] = (v >> 16) & 0xff;
+-        vram[(a + 3) ^ xr] = (v >> 24) & 0xff;
++        stl_le_p(vram + a, v);
+     }
+ }
+ 
+@@ -8125,8 +7970,8 @@ static void r300_gl_rd_rect(const R300DrawState *d, unsigned xr,
+ 
+ /*
+  * The texture, decoded by the device's OWN r300_sample_tex() and
+- * r300_texel_chan(): format decode, bytes per texel, the aperture
+- * swapper and the four-way TX_FORMAT1 component select all included.
++ * r300_texel_chan(): format decode, bytes per texel and the four-way
++ * TX_FORMAT1 component select all included.
+  * Both paths therefore share the sampler exactly, and what gl=verify
+  * measures is the rasterization, not the texture unit.
+  *
+@@ -8450,8 +8295,7 @@ static const uint8_t *r300_gl_texture(ATIR350State *s, const R300DrawState *d,
+         !u->pitch || !len ||
+         !ati_r350_mc_to_vram(s, u->off, &off) ||
+         (uint64_t)off + len > ATI_R350_VRAM_SIZE ||
+-        r300_gl_pages(s, off, len) > R300_GL_DIRTY_PAGES ||
+-        !r300_cap_xor(s, off, len, &xr)) {
++        r300_gl_pages(s, off, len) > R300_GL_DIRTY_PAGES) {
+         s->gl_tex_miss++;
+         r300_gl_decode_tex(s, d, unit, s->gl_texbuf);
+         return s->gl_texbuf;
+@@ -9033,11 +8877,6 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+         (uint64_t)x1 * 4 > ATI_R350_VRAM_SIZE) {
+         return r300_gl_fallback(s, R350_GLF_VRAMEND, prim, nvtx);
+     }
+-    if (!r300_cap_xor(s, d->dst_off + (uint32_t)y0 * d->dst_pitch,
+-                      (uint32_t)(y1 - 1 - y0) * d->dst_pitch +
+-                      (uint32_t)x1 * 4, &xr)) {
+-        return r300_gl_fallback(s, R350_GLF_XOR, prim, nvtx);
+-    }
+     for (i = 0; i < R300_TEX_UNITS; i++) {
+         size_t n;
+ 
+@@ -10081,11 +9920,10 @@ void ati_r350_r300_draw_immd(ATIR350State *s, const uint32_t *dw, unsigned n)
+  * 3 = half-dword). A big-endian host uses it to leave vertex arrays in
+  * memory in its native order.
+  *
+- * It only has to be applied on the way out of system memory here. VRAM
+- * in this model stores what the CPU wrote and folds the frame-buffer
+- * aperture's byte swapper into every VRAM reader instead
+- * (ati_r350_vram_xor), so a VRAM-resident array has already been put
+- * right by the time the fetch returns and swapping again would undo it.
++ * It only has to be applied on the way out of system memory here. A
++ * VRAM-resident array was put into chip-native order by the frame
++ * buffer aperture's byte swapper when the CPU wrote it, and swapping
++ * again would undo it.
+  */
+ static uint32_t r300_vc_swap(uint32_t val, unsigned mode)
+ {
+@@ -10217,15 +10055,13 @@ static void r300_draw_aos(ATIR350State *s, uint32_t vf, const uint16_t *idx)
+         uint32_t *arr[R300_AOS_MAX] = { NULL };
+         size_t span[R300_AOS_MAX], total = 0;
+         /*
+-         * A VRAM array that is one contiguous, uniformly swapped range is
+-         * read straight out of VRAM: one coherency touch and one swapper
+-         * lookup for the array instead of a memory-controller walk, a
+-         * touch and a lookup per dword.
++         * A VRAM array that is one contiguous range is read straight out
++         * of VRAM: one coherency touch for the array instead of a
++         * memory-controller walk and a touch per dword.
+          */
+         const uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+         bool vp[R300_AOS_MAX] = { false };
+         uint32_t voff[R300_AOS_MAX] = { 0 };
+-        unsigned vxr[R300_AOS_MAX] = { 0 };
+         R300TexSrc ts[R300_TEXCOORDS];
+         uint32_t dw[R300_VTX_DWORDS_MAX];
+ 
+@@ -10247,9 +10083,7 @@ static void r300_draw_aos(ATIR350State *s, uint32_t vf, const uint16_t *idx)
+                     ati_r350_mc_to_vram(s, addr[a] +
+                                         (uint32_t)(span[a] - 1) * 4, &end) &&
+                     end == off + (uint32_t)(span[a] - 1) * 4 &&
+-                    (uint64_t)off + span[a] * 4 <= ATI_R350_VRAM_SIZE &&
+-                    ati_r350_vram_xor_span(s, off, (uint32_t)span[a] * 4,
+-                                           &vxr[a])) {
++                    (uint64_t)off + span[a] * 4 <= ATI_R350_VRAM_SIZE) {
+                     ati_r350_gl_touch(s, off, (uint32_t)span[a] * 4);
+                     vp[a] = true;
+                     voff[a] = off;
+@@ -10286,12 +10120,8 @@ static void r300_draw_aos(ATIR350State *s, uint32_t vf, const uint16_t *idx)
+                     if (vp[a]) {
+                         /* VRAM: the VC swap never applies there */
+                         uint32_t o = voff[a] + (vi * stride[a] + c) * 4;
+-                        unsigned x = vxr[a];
+ 
+-                        dw[n++] = (uint32_t)vram[o ^ x] |
+-                                  (uint32_t)vram[(o + 1) ^ x] << 8 |
+-                                  (uint32_t)vram[(o + 2) ^ x] << 16 |
+-                                  (uint32_t)vram[(o + 3) ^ x] << 24;
++                        dw[n++] = ldl_le_p(vram + o);
+                         continue;
+                     }
+                     card = addr[a] + (vi * stride[a] + c) * 4;
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 68124f592f..7333b18357 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -70,6 +70,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ATIR350State, ATI_R350)
+  * Quartz Extreme needs >= 16MB, Quartz 2D Extreme >= 64MB.
+  */
+ #define ATI_R350_VRAM_SIZE   (128 * 1024 * 1024)
++/* live swapped ranges: eight surfaces and the gaps around them */
++#define ATI_R350_SWAP_WINS   17
+ #define ATI_R350_MMIO_SIZE   (64 * 1024)
+ #define ATI_R350_IO_SIZE     256
+ #define ATI_R350_NUM_REGS    (ATI_R350_MMIO_SIZE / 4)
+@@ -288,17 +290,12 @@ typedef struct ATIR350PM4Parser {
+ } ATIR350PM4Parser;
+ 
+ /*
+- * Memo for ati_r350_vram_xor(). Resolving the swapper means walking
+- * eight surface descriptors, three registers each, and the software
+- * rasterizer asks two or three times for every pixel it touches -- which
+- * is why the surface walk sat second and third in a profile of a stalled
+- * guest. `lo`..`hi` is the offset range over which the walk provably
+- * cannot give a different answer than `val`, so a hit costs two
+- * comparisons. A memo belongs to one thread.
++ * Memo for ati_r350_aper_xor(): `lo`..`hi` is the aperture offset range
++ * over which the surface walk provably cannot give a different answer
++ * than `val`, so a hit costs two comparisons.
+  */
+ typedef struct ATIR350SwapMemo {
+     uint32_t lo, hi;
+-    uint32_t gen;               /* the device's swap_gen it was resolved at */
+     unsigned val;
+     bool valid;
+ } ATIR350SwapMemo;
+@@ -320,7 +317,6 @@ typedef struct ATIR350DispJob {
+     ATIR350Mode mode;
+     struct DisplaySurface *ds;
+     const uint8_t *vram;
+-    unsigned xr;
+     const uint8_t (*pal)[3];    /* palette, or the device's own */
+     uint8_t palette[256][3];
+ } ATIR350DispJob;
+@@ -345,14 +341,10 @@ struct ATIR350State {
+ 
+     uint32_t regs[ATI_R350_NUM_REGS];
+     uint32_t plls[ATI_R350_NUM_PLLS];
+-    /*
+-     * Memos for ati_r350_vram_xor(): the display's, and the command
+-     * processor thread's. Raster workers keep their own. Any write to a
+-     * surface register bumps `swap_gen`, which stales all of them.
+-     */
++    /* the aperture swapper: memo, and windows over swapped ranges */
+     ATIR350SwapMemo swap;
+-    ATIR350SwapMemo eswap;
+-    uint32_t swap_gen;
++    MemoryRegion swap_io;
++    MemoryRegion swap_win[ATI_R350_SWAP_WINS];
+     /*
+      * Command processor thread. A CPU write of CP_RB_WPTR records the
+      * pointer and wakes it; see "COMMAND PROCESSOR THREAD" in ati_r350.c.
+@@ -378,7 +370,6 @@ struct ATIR350State {
+     bool lockless;              /* in effect: needs the engine thread */
+     bool engine_claimed;
+     QemuCond engine_claim_cond;
+-    ATIR350SwapMemo cswap;      /* the claimant's ati_r350_vram_xor() memo */
+     uint64_t engine_claims, engine_claim_waits, engine_claim_wait_us;
+     uint64_t engine_claim_busy;
+     /* the decoded-texture cache, held by the draw path */
+@@ -706,7 +697,6 @@ struct ATIR350State {
+     char *cap_path;
+     FILE *cap_fp;
+     bool cap_arm;               /* record at all: a settable QOM property */
+-    int draw_xr;                /* swapper xor the LAST redraw used */
+     uint32_t cap_max;           /* records to take before closing the file */
+     uint32_t cap_max_px;        /* skip a draw whose rectangle exceeds this */
+     uint32_t cap_index;         /* records written so far */
+@@ -1202,8 +1192,6 @@ bool ati_r350_zguard_arm(ATIR350State *s, uint32_t lo, uint32_t hi,
+ bool ati_r350_gl_zguard(ATIR350State *s, uint32_t off, unsigned len);
+ 
+ bool ati_r350_on_engine(void);
+-/* ati_r350_vram_xor() on this thread uses `memo` from now on */
+-void ati_r350_swap_memo_bind(ATIR350SwapMemo *memo);
+ void ati_r350_engine_wait(ATIR350State *s);
+ 
+ /*
+@@ -1279,21 +1267,13 @@ bool ati_r350_host_data_flush(ATIR350State *s);
+  */
+ void ati_r350_host_cursor(int x, int y, bool on);
+ /*
+- * Byte-lane XOR that turns a raw VRAM byte offset into the byte a
+- * little-endian consumer (CRTC, 2D engine, CP) sees there, given the
+- * SURFACE_CNTL / SURFACEn swappers in force at that address: 0 = no
+- * swap, 1 = 16-bit swap, 3 = 32-bit swap. See ati_r350_vram_xor().
+- */
+-unsigned ati_r350_vram_xor(ATIR350State *s, uint32_t off);
+-/*
+- * The same lane XOR, and the inclusive offset range [*lo, *hi] around
+- * `off` over which ati_r350_vram_xor() returns it while the surface
+- * registers stay as they are.
++ * Byte-lane XOR the SURFACE_CNTL / SURFACEn swappers apply to a host
++ * access at frame-buffer aperture offset `off`: 0 = no swap, 1 = 16-bit
++ * swap, 3 = 32-bit swap. VRAM itself is chip-native; nothing but the
++ * aperture swaps.
+  */
+-unsigned ati_r350_vram_xor_range(ATIR350State *s, uint32_t off,
+-                                 uint32_t *lo, uint32_t *hi);
+-bool ati_r350_vram_xor_span(ATIR350State *s, uint32_t off, uint32_t len,
+-                            unsigned *xr);
++unsigned ati_r350_aper_xor(ATIR350State *s, uint32_t off);
++/* a chip-native little-endian VRAM dword */
+ uint32_t ati_r350_vram_ld32(ATIR350State *s, uint32_t off);
+ 
+ #endif /* ATI_R350_INT_H */
+-- 
+2.54.0 (Apple Git-157)
+

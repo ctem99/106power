@@ -1,0 +1,45 @@
+From e677c351f616ad7f5d63b032310ed34e6deb65ea Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 23 Oct 2026 07:40:29 +0200
+Subject: [PATCH] ati-vga: complete P2PLL updates at once
+
+Clear P2PLL_REF_DIV's ATOMIC_UPDATE_R, as for the PPLL; Linux waits
+on it when it sets a CRTC2 mode. P2PLL_DIV_0 is 0x2c.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu e677c351f616ad7f5d63b032310ed34e6deb65ea
+---
+ hw/display/ati.c      | 3 +++
+ hw/display/ati_regs.h | 2 +-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati.c b/hw/display/ati.c
+index b9ad10e890..e206a225ef 100644
+--- a/hw/display/ati.c
++++ b/hw/display/ati.c
+@@ -1021,6 +1021,9 @@ static void ati_pll_write(ATIVGAState *s, hwaddr addr, uint64_t data,
+                  (PPLL_ATOMIC_UPDATE_EN | PPLL_VGA_ATOMIC_UPDATE_EN))) {
+         ati_pll_commit(s);
+         ati_crtc_start(s);
++    } else if (index == P2PLL_REF_DIV) {
++        /* CRTC2 is not scanned out; its PLL update completes at once */
++        s->regs.pll[index] &= ~PPLL_ATOMIC_UPDATE_R;
+     }
+ }
+ 
+diff --git a/hw/display/ati_regs.h b/hw/display/ati_regs.h
+index 589b67b7c3..b3a9c12dec 100644
+--- a/hw/display/ati_regs.h
++++ b/hw/display/ati_regs.h
+@@ -681,7 +681,7 @@
+ #define PLL_TEST_CNTL                           0x13
+ #define P2PLL_CNTL                              0x2a
+ #define P2PLL_REF_DIV                           0x2b
+-#define P2PLL_DIV_0                             0x2b
++#define P2PLL_DIV_0                             0x2c
+ #define POWER_MANAGEMENT                        0x2f
+ 
+ /* Radeon R100/RV100 clock registers differ from the Rage128 aliases above. */
+-- 
+2.54.0 (Apple Git-157)
+

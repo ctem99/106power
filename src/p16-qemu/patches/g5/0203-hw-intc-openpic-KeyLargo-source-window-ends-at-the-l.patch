@@ -1,0 +1,62 @@
+From aa881faeeb97b263ae965599163b551100a9bb61 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 17 Oct 2026 11:30:54 +0200
+Subject: [PATCH] hw/intc/openpic: KeyLargo source window ends at the last
+ external source
+
+QEMU keeps the KeyLargo IPIs and timers in src[] after the 64 external
+sources, and the source window decoded them too. NetBSD disables every
+source up to its IPI vector through that window, which masked its IPI
+channel and hung SMP boots.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu aa881faeeb97b263ae965599163b551100a9bb61
+---
+ hw/intc/openpic.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/hw/intc/openpic.c b/hw/intc/openpic.c
+index fa74f94407..6ead792b55 100644
+--- a/hw/intc/openpic.c
++++ b/hw/intc/openpic.c
+@@ -921,6 +921,17 @@ out:
+     return retval;
+ }
+ 
++/*
++ * The KeyLargo source window holds the 64 external sources only. The IPIs
++ * and timers that follow them in src[] have their own registers; guests
++ * that disable every "source" up to their IPI vector (NetBSD) must not
++ * reach them through here.
++ */
++static bool openpic_src_exists(OpenPICState *opp, int idx)
++{
++    return opp->model != OPENPIC_MODEL_KEYLARGO || idx < opp->irq_ipi0;
++}
++
+ static void openpic_src_write(void *opaque, hwaddr addr, uint64_t val,
+                               unsigned len)
+ {
+@@ -932,6 +943,9 @@ static void openpic_src_write(void *opaque, hwaddr addr, uint64_t val,
+ 
+     addr = addr & 0xffff;
+     idx = addr >> 5;
++    if (!openpic_src_exists(opp, idx)) {
++        return;
++    }
+ 
+     switch (addr & 0x1f) {
+     case 0x00:
+@@ -957,6 +971,9 @@ static uint64_t openpic_src_read(void *opaque, uint64_t addr, unsigned len)
+ 
+     addr = addr & 0xffff;
+     idx = addr >> 5;
++    if (!openpic_src_exists(opp, idx)) {
++        return 0;
++    }
+ 
+     switch (addr & 0x1f) {
+     case 0x00:
+-- 
+2.54.0 (Apple Git-157)
+

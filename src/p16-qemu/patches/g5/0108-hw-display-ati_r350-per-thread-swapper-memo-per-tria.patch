@@ -1,0 +1,393 @@
+From a3349c7489404573caf3fcbb47da20562ae44a55 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Mon, 28 Sep 2026 08:15:16 +0200
+Subject: [PATCH] hw/display/ati_r350: per-thread swapper memo, per-triangle
+ cull word
+
+The swapper memo was chosen by whether the caller is the command
+processor thread, so any other thread resolving VRAM byte order would
+share the display's. Each thread now binds its own memo, staled by a
+surface-register generation count.
+
+The rasteriser read the cull word from device state that the strip
+walk rewrote per triangle. It is now a parameter of the triangle, and
+a triangle can be drawn over a range of rows.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu a3349c7489404573caf3fcbb47da20562ae44a55
+---
+ hw/display/ati_r350.c     | 56 +++++++++++++++++--------------
+ hw/display/ati_r350_3d.c  | 70 +++++++++++++++++++++++++--------------
+ hw/display/ati_r350_int.h | 40 +++++++++++++---------
+ 3 files changed, 100 insertions(+), 66 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 41080ba152..74b0cb63d4 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -206,13 +206,12 @@ static unsigned ati_r350_swap_bits(uint32_t info)
+  * range is bounded only by the surfaces that were stepped over.
+  */
+ static void ati_r350_swap_resolve(ATIR350State *s, uint32_t off,
+-                                  uint32_t *swap_lo, uint32_t *swap_hi,
+-                                  unsigned *swap_val, bool *swap_valid)
++                                  ATIR350SwapMemo *m)
+ {
+     uint32_t lo_bound = 0, hi_bound = UINT32_MAX;
+     int i;
+ 
+-    *swap_val = ati_r350_swap_bits(s->regs[R350_SURFACE_CNTL >> 2]);
++    m->val = ati_r350_swap_bits(s->regs[R350_SURFACE_CNTL >> 2]);
+     for (i = 0; i < 8; i++) {
+         uint32_t lo = s->regs[(R350_SURFACE0_LOWER_BOUND +
+                                i * R350_SURFACE_STRIDE) >> 2];
+@@ -223,7 +222,7 @@ static void ati_r350_swap_resolve(ATIR350State *s, uint32_t off,
+             continue;               /* not a live surface */
+         }
+         if (off >= lo && off <= hi) {
+-            *swap_val = ati_r350_swap_bits(
++            m->val = ati_r350_swap_bits(
+                 s->regs[(R350_SURFACE0_INFO + i * R350_SURFACE_STRIDE) >> 2]);
+             lo_bound = MAX(lo_bound, lo);
+             hi_bound = MIN(hi_bound, hi);
+@@ -236,9 +235,17 @@ static void ati_r350_swap_resolve(ATIR350State *s, uint32_t off,
+             lo_bound = MAX(lo_bound, hi + 1);
+         }
+     }
+-    *swap_lo = lo_bound;
+-    *swap_hi = hi_bound;
+-    *swap_valid = true;
++    m->lo = lo_bound;
++    m->hi = hi_bound;
++    m->valid = true;
++}
++
++/* the memo ati_r350_vram_xor() uses on this thread; NULL = the display's */
++static __thread ATIR350SwapMemo *ati_r350_thread_memo;
++
++void ati_r350_swap_memo_bind(ATIR350SwapMemo *memo)
++{
++    ati_r350_thread_memo = memo;
+ }
+ 
+ unsigned ati_r350_vram_xor(ATIR350State *s, uint32_t off)
+@@ -252,23 +259,21 @@ unsigned ati_r350_vram_xor(ATIR350State *s, uint32_t off)
+      * address 0x90010000 -- comparing against the card address matched
+      * nothing, so no swap was applied and white came out yellow.
+      *
+-     * The walk itself is memoised: see the comment on `swap_lo` in the
+-     * state. The answer is identical either way -- what the memo saves
+-     * is repeating a 24-register scan for every pixel of every span.
++     * The walk itself is memoised, one memo per thread that resolves:
++     * the display, the command processor and each raster worker run
++     * concurrently. The answer is identical either way.
+      */
+-    if (ati_r350_on_engine()) {
+-        /* its own memo: the display resolves concurrently */
+-        if (!s->eswap_valid || off < s->eswap_lo || off > s->eswap_hi) {
+-            ati_r350_swap_resolve(s, off, &s->eswap_lo, &s->eswap_hi,
+-                                  &s->eswap_val, &s->eswap_valid);
+-        }
+-        return s->eswap_val;
++    ATIR350SwapMemo *m = ati_r350_thread_memo;
++    uint32_t gen = qatomic_read(&s->swap_gen);
++
++    if (!m) {
++        m = &s->swap;
+     }
+-    if (!s->swap_valid || off < s->swap_lo || off > s->swap_hi) {
+-        ati_r350_swap_resolve(s, off, &s->swap_lo, &s->swap_hi,
+-                              &s->swap_val, &s->swap_valid);
++    if (!m->valid || m->gen != gen || off < m->lo || off > m->hi) {
++        ati_r350_swap_resolve(s, off, m);
++        m->gen = gen;
+     }
+-    return s->swap_val;
++    return m->val;
+ }
+ 
+ uint32_t ati_r350_vram_ld32(ATIR350State *s, uint32_t off)
+@@ -2091,8 +2096,8 @@ static void ati_r350_reg_write32(ATIR350State *s, uint32_t base,
+     case R350_SURFACE_CNTL:
+     case R350_SURFACE0_LOWER_BOUND ... R350_SURFACE7_INFO:
+         s->regs[base >> 2] = val;
+-        s->swap_valid = false;      /* the memoised walk is now stale */
+-        s->eswap_valid = false;
++        /* the memoised walks are now stale */
++        qatomic_set(&s->swap_gen, s->swap_gen + 1);
+         s->force_redraw = true;
+         trace_ati_r350_surface(ati_r350_reg_name(base), val);
+         break;
+@@ -3572,6 +3577,7 @@ static void *ati_r350_engine_thread(void *opaque)
+ 
+     rcu_register_thread();
+     ati_r350_engine_ctx = true;
++    ati_r350_swap_memo_bind(&s->eswap);
+     qemu_mutex_lock(&s->engine_lock);
+     for (;;) {
+         while (!s->engine_kick && !s->engine_quit) {
+@@ -3833,8 +3839,8 @@ static void ati_r350_reset_hold(Object *obj, ResetType type)
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->plls, 0, sizeof(s->plls));
+     ati_r350_palette_reset(s);
+-    s->swap_valid = false;          /* the surface registers just went */
+-    s->eswap_valid = false;
++    /* the surface registers just went */
++    qatomic_set(&s->swap_gen, s->swap_gen + 1);
+     s->draw_xr = -1;                /* nothing has been drawn with any */
+     s->dac_wr_index = 0;
+     s->dac_rd_index = 0;
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index da2163e876..34fcf39ffd 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -1110,9 +1110,16 @@ static inline bool r300_back_face(unsigned cull, float area)
+     return !(cull & 8) && cw != !!(cull & 4);
+ }
+ 
++/*
++ * One triangle, over the screen rows [ylo, yhi] only. `cull` is the
++ * r300_back_face() word for this triangle. Every pixel depends on the
++ * triangle and on nothing but its own position, so drawing the rows in
++ * pieces draws exactly the pixels drawing them at once does.
++ */
+ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+                             const R300Vtx *v0, const R300Vtx *v1,
+-                            const R300Vtx *v2)
++                            const R300Vtx *v2, unsigned cull,
++                            int ylo, int yhi)
+ {
+     float area = r300_edge(v0, v1, v2->x, v2->y);
+     float inv, dx0, dy0, dx1, dy1, dx2, dy2;
+@@ -1125,8 +1132,8 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+     if (area == 0.0f) {
+         return;
+     }
+-    back = r300_back_face(s->zb.cull, area);
+-    if (s->zb.cull & (back ? 2 : 1)) {
++    back = r300_back_face(cull, area);
++    if (cull & (back ? 2 : 1)) {
+         return;
+     }
+     /*
+@@ -1205,6 +1212,10 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+      * helpers is the real limit beyond that */
+     x1 = MIN(x1, MIN(d->sc_x1 + 1, 8191));
+     y1 = MIN(y1, MIN(d->sc_y1 + 1, 8191));
++    y0 = MAX(y0, ylo);
++    if (yhi < y1) {
++        y1 = yhi + 1;
++    }
+ 
+     for (y = y0; y < y1; y++) {
+         float py = y + 0.5f;
+@@ -3597,13 +3608,22 @@ static bool r300_setup_draw(ATIR350State *s, R300DrawState *d,
+     return true;
+ }
+ 
++/* one triangle of a primitive, all of its rows */
++static void r300_tri(ATIR350State *s, const R300DrawState *d,
++                     const R300Vtx *v0, const R300Vtx *v1, const R300Vtx *v2,
++                     unsigned cull)
++{
++    r300_raster_tri(s, d, v0, v1, v2, cull, INT_MIN, INT_MAX);
++}
++
+ /*
+  * One line segment, expanded to a quad a pixel wide across its own
+  * direction and handed to the triangle rasterizer so it picks up the
+  * same texturing, blending and clipping as everything else.
+  */
+ static void r300_raster_line(ATIR350State *s, const R300DrawState *d,
+-                             const R300Vtx *a, const R300Vtx *b)
++                             const R300Vtx *a, const R300Vtx *b,
++                             unsigned cull)
+ {
+     float dx = b->x - a->x, dy = b->y - a->y;
+     float len = sqrtf(dx * dx + dy * dy);
+@@ -3624,18 +3644,18 @@ static void r300_raster_line(ATIR350State *s, const R300DrawState *d,
+     q[1].x = b->x + nx; q[1].y = b->y + ny;
+     q[2].x = b->x - nx; q[2].y = b->y - ny;
+     q[3].x = a->x - nx; q[3].y = a->y - ny;
+-    r300_raster_tri(s, d, &q[0], &q[1], &q[2]);
+-    r300_raster_tri(s, d, &q[0], &q[2], &q[3]);
++    r300_tri(s, d, &q[0], &q[1], &q[2], cull);
++    r300_tri(s, d, &q[0], &q[2], &q[3], cull);
+ }
+ 
+ static void r300_raster_prims(ATIR350State *s, R300DrawState *d,
+                               const R300Vtx *vb, unsigned nvtx, unsigned prim)
+ {
+     unsigned i;
+-
+     /* points, lines and rectangles are never culled and always front */
+-    s->zb.cull = (prim >= 4 && prim <= 7) || (prim >= 13 && prim <= 15)
+-                 ? s->regs[R300_RE_CULL_CNTL >> 2] & 7 : 8;
++    unsigned cull = (prim >= 4 && prim <= 7) || (prim >= 13 && prim <= 15)
++                    ? s->regs[R300_RE_CULL_CNTL >> 2] & 7 : 8;
++
+     switch (prim) {
+     case 1:     /* point list -- WindowServer's screen composites are
+                  * point SPRITES: RE_POINTSIZE gives the width/height
+@@ -3696,46 +3716,46 @@ static void r300_raster_prims(ATIR350State *s, R300DrawState *d,
+             q[2].tc[0][0] = s1; q[2].tc[0][1] = t1;
+             q[3].x = q[0].x; q[3].y = q[2].y;
+             q[3].tc[0][0] = s0; q[3].tc[0][1] = t1;
+-            r300_raster_tri(s, d, &q[0], &q[1], &q[2]);
+-            r300_raster_tri(s, d, &q[0], &q[2], &q[3]);
++            r300_tri(s, d, &q[0], &q[1], &q[2], cull);
++            r300_tri(s, d, &q[0], &q[2], &q[3], cull);
+         }
+         break;
+     }
+     case 2:     /* line list */
+         for (i = 0; i + 2 <= nvtx; i += 2) {
+-            r300_raster_line(s, d, &vb[i], &vb[i + 1]);
++            r300_raster_line(s, d, &vb[i], &vb[i + 1], cull);
+         }
+         break;
+     case 3:     /* line strip */
+         for (i = 1; i < nvtx; i++) {
+-            r300_raster_line(s, d, &vb[i - 1], &vb[i]);
++            r300_raster_line(s, d, &vb[i - 1], &vb[i], cull);
+         }
+         break;
+     case 12:    /* line loop: a strip that closes back on itself */
+         for (i = 1; i < nvtx; i++) {
+-            r300_raster_line(s, d, &vb[i - 1], &vb[i]);
++            r300_raster_line(s, d, &vb[i - 1], &vb[i], cull);
+         }
+         if (nvtx > 2) {
+-            r300_raster_line(s, d, &vb[nvtx - 1], &vb[0]);
++            r300_raster_line(s, d, &vb[nvtx - 1], &vb[0], cull);
+         }
+         break;
+     case 4:     /* triangle list */
+     case 7:     /* TRI_TYPE2: a triangle list with its own vertex
+                  * routing; the assembly into triangles is the same */
+         for (i = 0; i + 3 <= nvtx; i += 3) {
+-            r300_raster_tri(s, d, &vb[i], &vb[i + 1], &vb[i + 2]);
++            r300_tri(s, d, &vb[i], &vb[i + 1], &vb[i + 2], cull);
+         }
+         break;
+     case 5:     /* triangle fan */
+     case 15:    /* polygon: fan-assembled, convex by definition here */
+         for (i = 2; i < nvtx; i++) {
+-            r300_raster_tri(s, d, &vb[0], &vb[i - 1], &vb[i]);
++            r300_tri(s, d, &vb[0], &vb[i - 1], &vb[i], cull);
+         }
+         break;
+     case 6:     /* triangle strip: every second triangle is wound backwards */
+         for (i = 2; i < nvtx; i++) {
+-            s->zb.cull = (s->zb.cull & ~16u) | (i & 1) << 4;
+-            r300_raster_tri(s, d, &vb[i - 2], &vb[i - 1], &vb[i]);
++            r300_tri(s, d, &vb[i - 2], &vb[i - 1], &vb[i],
++                     (cull & ~16u) | (i & 1) << 4);
+         }
+         break;
+     case 8:     /* rectangle list: three corners, fourth implied */
+@@ -3758,22 +3778,22 @@ static void r300_raster_prims(ATIR350State *s, R300DrawState *d,
+                                    vb[i + 2].tcr[k][c] - vb[i].tcr[k][c];
+                 }
+             }
+-            r300_raster_tri(s, d, &vb[i], &vb[i + 1], &vb[i + 2]);
+-            r300_raster_tri(s, d, &vb[i + 1], &v3, &vb[i + 2]);
++            r300_tri(s, d, &vb[i], &vb[i + 1], &vb[i + 2], cull);
++            r300_tri(s, d, &vb[i + 1], &v3, &vb[i + 2], cull);
+         }
+         break;
+     case 14:    /* quad strip: each further vertex pair closes a quad
+                  * against the previous pair (Chess.app draws its board
+                  * and pieces almost entirely out of these) */
+         for (i = 2; i + 2 <= nvtx; i += 2) {
+-            r300_raster_tri(s, d, &vb[i - 2], &vb[i - 1], &vb[i + 1]);
+-            r300_raster_tri(s, d, &vb[i - 2], &vb[i + 1], &vb[i]);
++            r300_tri(s, d, &vb[i - 2], &vb[i - 1], &vb[i + 1], cull);
++            r300_tri(s, d, &vb[i - 2], &vb[i + 1], &vb[i], cull);
+         }
+         break;
+     case 13:    /* quad list */
+         for (i = 0; i + 4 <= nvtx; i += 4) {
+-            r300_raster_tri(s, d, &vb[i], &vb[i + 1], &vb[i + 2]);
+-            r300_raster_tri(s, d, &vb[i], &vb[i + 2], &vb[i + 3]);
++            r300_tri(s, d, &vb[i], &vb[i + 1], &vb[i + 2], cull);
++            r300_tri(s, d, &vb[i], &vb[i + 2], &vb[i + 3], cull);
+         }
+         break;
+     default:
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 6147af9932..de41d896bb 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -261,6 +261,22 @@ typedef struct ATIR350PM4Parser {
+     uint32_t p3_total;       /* payload dwords the packet3 declared */
+ } ATIR350PM4Parser;
+ 
++/*
++ * Memo for ati_r350_vram_xor(). Resolving the swapper means walking
++ * eight surface descriptors, three registers each, and the software
++ * rasterizer asks two or three times for every pixel it touches -- which
++ * is why the surface walk sat second and third in a profile of a stalled
++ * guest. `lo`..`hi` is the offset range over which the walk provably
++ * cannot give a different answer than `val`, so a hit costs two
++ * comparisons. A memo belongs to one thread.
++ */
++typedef struct ATIR350SwapMemo {
++    uint32_t lo, hi;
++    uint32_t gen;               /* the device's swap_gen it was resolved at */
++    unsigned val;
++    bool valid;
++} ATIR350SwapMemo;
++
+ typedef struct ATIR350Mode {
+     uint32_t width;
+     uint32_t height;
+@@ -284,22 +300,13 @@ struct ATIR350State {
+     uint32_t regs[ATI_R350_NUM_REGS];
+     uint32_t plls[ATI_R350_NUM_PLLS];
+     /*
+-     * Memo for ati_r350_vram_xor(). Resolving the swapper means walking
+-     * eight surface descriptors, three registers each, and the software
+-     * rasterizer asks two or three times for every pixel it touches --
+-     * which is why the surface walk sat second and third in a profile of
+-     * a stalled guest. `swap_lo`..`swap_hi` is the offset range over
+-     * which the walk provably cannot give a different answer than
+-     * `swap_val`, so a hit costs two comparisons. Any write to a surface
+-     * register clears `swap_valid`.
++     * Memos for ati_r350_vram_xor(): the display's, and the command
++     * processor thread's. Raster workers keep their own. Any write to a
++     * surface register bumps `swap_gen`, which stales all of them.
+      */
+-    uint32_t swap_lo, swap_hi;
+-    unsigned swap_val;
+-    bool swap_valid;
+-    /* the same memo for the command processor thread */
+-    uint32_t eswap_lo, eswap_hi;
+-    unsigned eswap_val;
+-    bool eswap_valid;
++    ATIR350SwapMemo swap;
++    ATIR350SwapMemo eswap;
++    uint32_t swap_gen;
+     /*
+      * Command processor thread. A CPU write of CP_RB_WPTR records the
+      * pointer and wakes it; see "COMMAND PROCESSOR THREAD" in ati_r350.c.
+@@ -832,7 +839,6 @@ struct ATIR350State {
+         bool s_fb;          /* ZB_CNTL STENCIL_FRONT_BACK */
+         uint32_t zsc;       /* ZB_ZSTENCILCNTL */
+         uint8_t s_ref, s_mask, s_wmask;     /* ZB_STENCILREFMASK */
+-        unsigned cull;      /* RE_CULL_CNTL, for the primitive in hand */
+         bool vte_zs, vte_zo;    /* VAP_VTE_CNTL z scale/offset enables */
+         unsigned zfunc;     /* ZB_ZSTENCILCNTL ZFUNC */
+         uint32_t off;       /* VRAM byte offset, 0x20-aligned */
+@@ -975,6 +981,8 @@ void ati_r350_gl_epoch(ATIR350State *s, DirtyBitmapSnapshot *snap);
+ bool ati_r350_gl_admit(ATIR350State *s, uint32_t off, uint32_t len);
+ 
+ bool ati_r350_on_engine(void);
++/* ati_r350_vram_xor() on this thread uses `memo` from now on */
++void ati_r350_swap_memo_bind(ATIR350SwapMemo *memo);
+ void ati_r350_engine_wait(ATIR350State *s);
+ 
+ /*
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,32 @@
+From 69fbbbd5147ad613b58f8ea11a5c959766d77300 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 21:25:41 +0200
+Subject: [PATCH] target/ppc: sc 1 sets MSR[HV] only where there is hypervisor
+ state
+
+On a 970 in Apple mode, which has none, it is a plain system call; the
+HV bit it set failed the MSR mask check and aborted QEMU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 69fbbbd5147ad613b58f8ea11a5c959766d77300
+---
+ target/ppc/excp_helper.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index ba706f3d11..8de8fce779 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -1562,7 +1562,8 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
+             /* ISAv3.1 puts LEV into SRR1 */
+             msr |= lev << 20;
+         }
+-        if (lev == 1) {
++        /* sc 1 enters the hypervisor only where there is one (not a 970) */
++        if (lev == 1 && (env->msr_mask & MSR_HVB)) {
+             new_msr |= (target_ulong)MSR_HVB;
+         }
+         break;
+-- 
+2.54.0 (Apple Git-157)
+

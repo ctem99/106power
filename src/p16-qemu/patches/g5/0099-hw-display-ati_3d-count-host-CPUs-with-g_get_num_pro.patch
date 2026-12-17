@@ -1,0 +1,30 @@
+From 9f10783e911509470e02f304795fb69eebe4147c Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Mon, 28 Sep 2026 05:53:52 +0200
+Subject: [PATCH] hw/display/ati_3d: count host CPUs with
+ g_get_num_processors()
+
+sysconf(_SC_NPROCESSORS_ONLN) does not exist on Windows.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 9f10783e911509470e02f304795fb69eebe4147c
+---
+ hw/display/ati_3d.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index 35586e6a70..1445ab8e2c 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -3672,7 +3672,7 @@ void ati_3d_raster_init(ATIVGAState *s)
+     R100Raster *q;
+ 
+     if (!want) {
+-        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
++        unsigned cpus = g_get_num_processors();
+ 
+         /* leave the vCPUs and the main loop room */
+         want = cpus > 2 ? cpus / 2 : 1;
+-- 
+2.54.0 (Apple Git-157)
+

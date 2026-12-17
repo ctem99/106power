@@ -1,0 +1,43 @@
+From 57a36d8e0a841b7b94769237ce573f58518931f7 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Mon, 5 Oct 2026 08:56:52 +0200
+Subject: [PATCH] target/ppc: detect AltiVec tininess before rounding
+
+vec_status used the default after-rounding tininess and flush-to-zero
+detection, so with VSCR[NJ] set a result that is below the smallest
+normal before rounding but rounds up to it was kept instead of being
+flushed: vmaddfp 0x00fffffe * 0x3f000001 + 0 gave 0x00800000.
+
+Set before-rounding tininess and flush-to-zero detection on vec_status,
+as is already done for fp_status. VSCR has no underflow flag, so Java
+mode results are unchanged.
+
+Based on poweremu-qemu 1908980.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 57a36d8e0a841b7b94769237ce573f58518931f7
+---
+ target/ppc/cpu_init.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 083ea86722..d7771a40cf 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -7345,6 +7345,13 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+                               &env->fp_status);
+     /* Similarly for flush-to-zero */
+     set_float_ftz_detection(float_ftz_before_rounding, &env->fp_status);
++    /*
++     * AltiVec non-Java mode flushes a result that is tiny before rounding
++     * to zero, even if it rounds to the smallest normal.
++     */
++    set_float_detect_tininess(float_tininess_before_rounding,
++                              &env->vec_status);
++    set_float_ftz_detection(float_ftz_before_rounding, &env->vec_status);
+ 
+     /*
+      * PowerPC propagation rules:
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,119 @@
+From d79e2ebf16915c5371ae5ff14635f6ea9a9a6705 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 27 Sep 2026 01:30:13 +0200
+Subject: [PATCH] hw/display/ati_r350: reset keeps the GL target extent and
+ clears the scanout state
+
+Reset zeroed gl_tex_w/gl_tex_h while the backend kept its grow-only
+colour buffer, so after a warm reboot ati_r350_gl_target() never
+reported a grow, req.surf_w/surf_h stayed 0 and every offloaded draw
+ran under an empty viewport: the flush wrote the seed back and the
+framebuffer never changed. Keep the extent, drop the decoded textures,
+and return the scanout heuristics, hardware cursor latch, PM4 packet
+framing and host-data accumulator to their cold-boot values.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu d79e2ebf16915c5371ae5ff14635f6ea9a9a6705
+---
+ hw/display/ati_r350.c     | 37 ++++++++++++++++++++++++++++++++-----
+ hw/display/ati_r350_3d.c  | 15 +++++++++++++++
+ hw/display/ati_r350_int.h |  2 ++
+ 3 files changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 94b26d13e0..3378f2815f 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -3400,11 +3400,8 @@ static void ati_r350_reset_hold(Object *obj, ResetType type)
+ {
+     ATIR350State *s = ATI_R350(obj);
+ 
+-    if (s->gl_ctx) {
+-        /* the surface descriptors are about to go: resolve it first */
+-        ati_r350_gl_release(s, R350_GLR_RESET);
+-        s->gl_tex_w = s->gl_tex_h = 0;
+-    }
++    /* the surface descriptors are about to go: resolve the target first */
++    ati_r350_gl_reset(s);
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->plls, 0, sizeof(s->plls));
+     memset(s->palette, 0, sizeof(s->palette));
+@@ -3417,6 +3414,36 @@ static void ati_r350_reset_hold(Object *obj, ResetType type)
+     s->i2c_data_pos = 0;
+     s->mode_dirty = true;
+ 
++    /* scanout bookkeeping back to what a cold boot starts from */
++    memset(&s->mode, 0, sizeof(s->mode));
++    memset(&s->crtc_mode, 0, sizeof(s->crtc_mode));
++    s->have_valid_mode = false;
++    memset(s->fb_scan_activity, 0, sizeof(s->fb_scan_activity));
++    memset(s->fb_block_pending, 0, sizeof(s->fb_block_pending));
++    s->fb_scan_counter = 0;
++    s->auto_fb_valid = false;
++    s->auto_fb_pending_valid = false;
++    s->auto_fb_overriding = false;
++    s->force_redraw = true;
++
++    /* CRTC_GEN_CNTL just lost CUR_EN: take the sprite down with it */
++    if (s->hw_cursor_on) {
++        s->hw_cursor_on = false;
++        if (s->con) {
++            qemu_console_set_mouse(s->con, 0, 0, false);
++        }
++    }
++    s->hw_cursor_sum = 0;
++    s->cur_lock = false;
++
++    /* command-stream framing and the host-data accumulator */
++    memset(&s->pm4_fifo, 0, sizeof(s->pm4_fifo));
++    memset(&s->pm4_ring, 0, sizeof(s->pm4_ring));
++    s->pm4_ucode_waddr = 0;
++    s->pm4_ucode_raddr = 0;
++    s->host_data_active = false;
++    memset(&s->hd, 0, sizeof(s->hd));
++
+     /* Documented non-zero reset defaults (RRG-G04500-C) */
+     s->regs[R350_DAC_CNTL >> 2] = 0x2 |                 /* PS2 output level */
+                                   R350_DAC_CMP_EN |
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index a17e8b8927..1cacdee79a 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -3992,6 +3992,21 @@ void ati_r350_gl_release(ATIR350State *s, ATIR350GlRel why)
+     s->gl_rel_px[why] += s->gl_flush_px - px;
+ }
+ 
++/*
++ * Device reset. The target goes back and the decoded textures are
++ * dropped. The backend keeps its grow-only colour buffer, and
++ * gl_tex_w/gl_tex_h must keep describing it: zeroing them here left
++ * ati_r350_gl_target() answering "big enough" without ever reporting a
++ * grow, so req.surf_w/surf_h stayed 0 and every offloaded draw after a
++ * warm reboot ran under glViewport(0, 0, 0, 0) -- the flush then wrote
++ * the untouched seed back and the framebuffer never changed.
++ */
++void ati_r350_gl_reset(ATIR350State *s)
++{
++    ati_r350_gl_release(s, R350_GLR_RESET);
++    r300_gl_texdrop(s);
++}
++
+ /*
+  * A READER of this range: it must see VRAM as the engine left it, so a
+  * resident target overlapping it is flushed and given back. Decoded
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index d5f1ecbe98..00b345c2ff 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -909,6 +909,8 @@ const char *ati_r350_gl_fb_name(ATIR350GlFallback why);
+  * is resident, which is always the case with the default gl=off.
+  */
+ void ati_r350_gl_release(ATIR350State *s, ATIR350GlRel why);
++/* reset: give the target back and drop the decoded textures */
++void ati_r350_gl_reset(ATIR350State *s);
+ void ati_r350_gl_sync(ATIR350State *s, uint32_t off, uint32_t len);
+ void ati_r350_gl_wrote(ATIR350State *s, uint32_t off, uint32_t len);
+ const char *ati_r350_gl_rel_name(ATIR350GlRel why);
+-- 
+2.54.0 (Apple Git-157)
+

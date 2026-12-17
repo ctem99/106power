@@ -1,0 +1,100 @@
+From d661c153127f7367f716a9b946443c91cf8ebf48 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 08:30:18 +0200
+Subject: [PATCH] hw/ppc/mac_newworld: K2 USB, GMAC and ESCC as on the K2
+
+The K2 has two USB controllers (106b:0040, devices 8 and 9) and a GMAC
+of its own (106b:004c) whose PHY is at MII address 1, and its ESCC
+channels interrupt on MPIC 0x16 (A) and 0x17 (B).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu d661c153127f7367f716a9b946443c91cf8ebf48
+---
+ hw/misc/macio/macio.c         |  6 ++++--
+ hw/ppc/mac_newworld.c         | 14 +++++++++++++-
+ include/hw/misc/macio/macio.h |  2 ++
+ 3 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/hw/misc/macio/macio.c b/hw/misc/macio/macio.c
+index 3905c9cf7a..dbc0565629 100644
+--- a/hw/misc/macio/macio.c
++++ b/hw/misc/macio/macio.c
+@@ -284,8 +284,10 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
+                                 sysbus_mmio_get_region(sbd, 0));
+ 
+     sbd = SYS_BUS_DEVICE(&s->escc);
+-    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev, NEWWORLD_ESCCB_IRQ));
+-    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev, NEWWORLD_ESCCA_IRQ));
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev,
++                       ns->k2 ? K2_ESCCB_IRQ : NEWWORLD_ESCCB_IRQ));
++    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev,
++                       ns->k2 ? K2_ESCCA_IRQ : NEWWORLD_ESCCA_IRQ));
+ 
+     /* IDE buses */
+     if (!macio_realize_ide(s, &ns->ide[0],
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index cc61f34875..33aaec09b1 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -194,6 +194,7 @@ static void ppc_core99_init(MachineState *machine)
+     DeviceState *uninorth_internal_dev = NULL, *uninorth_agp_dev = NULL;
+     DeviceState *ht_dev = NULL;
+     PCIBus *macio_bus;
++    PCIDevice *usb0, *usb1;
+     int macio_devfn;
+     hwaddr nvram_addr = 0xFFF04000;
+     uint64_t tbfreq = kvm_enabled() ? kvmppc_get_tbfreq() : TBFREQ;
+@@ -516,7 +517,8 @@ static void ppc_core99_init(MachineState *machine)
+ 
+     if (machine->usb) {
+         if (machine_arch == ARCH_MAC99_U3) {
+-            pci_create_simple(macio_bus, PCI_DEVFN(8, 0), "pci-ohci");
++            usb0 = pci_create_simple(macio_bus, PCI_DEVFN(8, 0), "pci-ohci");
++            pci_config_set_device_id(usb0->config, PCI_DEVICE_ID_APPLE_K2_USB);
+         } else {
+             pci_create_simple(pci_bus, -1, "pci-ohci");
+         }
+@@ -531,6 +533,12 @@ static void ppc_core99_init(MachineState *machine)
+             usb_create_simple(usb_bus, "usb-kbd");
+             usb_create_simple(usb_bus, "usb-mouse");
+         }
++
++        /* The K2 has a second USB controller */
++        if (machine_arch == ARCH_MAC99_U3) {
++            usb1 = pci_create_simple(macio_bus, PCI_DEVFN(9, 0), "pci-ohci");
++            pci_config_set_device_id(usb1->config, PCI_DEVICE_ID_APPLE_K2_USB);
++        }
+     }
+ 
+     pci_vga_init(pci_bus);
+@@ -552,10 +560,14 @@ static void ppc_core99_init(MachineState *machine)
+         /* The K2 GMAC is behind the fourth HT-PCI bridge */
+         PCIDevice *gmac = pci_new(PCI_DEVFN(15, 0), mc->default_nic);
+ 
++        /* The K2 GMAC's PHY is at MII address 1 */
++        qdev_prop_set_uint32(DEVICE(gmac), "phy_addr", 1);
+         if (qemu_configure_nic_device(DEVICE(gmac), true, NULL)) {
+             pci_realize_and_unref(gmac, pci_bridge_get_sec_bus(
+                                   U3_HT_HOST_BRIDGE(ht_dev)->k2[3]),
+                                   &error_fatal);
++            pci_config_set_device_id(gmac->config,
++                                     PCI_DEVICE_ID_APPLE_K2_GMAC);
+         } else {
+             object_unref(OBJECT(gmac));
+         }
+diff --git a/include/hw/misc/macio/macio.h b/include/hw/misc/macio/macio.h
+index 98fa0f8b5f..de360bddad 100644
+--- a/include/hw/misc/macio/macio.h
++++ b/include/hw/misc/macio/macio.h
+@@ -52,6 +52,8 @@
+ #define NEWWORLD_PMU_IRQ       0x19
+ #define NEWWORLD_ESCCB_IRQ     0x24
+ #define NEWWORLD_ESCCA_IRQ     0x25
++#define K2_ESCCB_IRQ           0x17
++#define K2_ESCCA_IRQ           0x16
+ #define NEWWORLD_IDE0_IRQ      0xd
+ #define NEWWORLD_IDE0_DMA_IRQ  0x2
+ #define NEWWORLD_IDE1_IRQ      0xe
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,94 @@
+From a8043846aad708c78afaf6b124f6d8c89c5e402d Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 07:36:58 +0200
+Subject: [PATCH] hw/pci-host/uninorth: U3 AGP slot interrupt on MPIC 0x30
+
+A PowerMac7,2's AGP bus interrupt-map has one entry: device 0x10 on
+MPIC input 0x30. The default swizzle put a card there on 0x1b, which
+USB0 also uses.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu a8043846aad708c78afaf6b124f6d8c89c5e402d
+---
+ hw/pci-host/uninorth.c         | 14 ++++++++++++--
+ hw/ppc/mac_newworld.c          |  2 ++
+ include/hw/pci-host/uninorth.h |  8 +++++++-
+ 3 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/hw/pci-host/uninorth.c b/hw/pci-host/uninorth.c
+index 90c08512ac..9e57b7f1d4 100644
+--- a/hw/pci-host/uninorth.c
++++ b/hw/pci-host/uninorth.c
+@@ -40,6 +40,15 @@ static int pci_unin_map_irq(PCIDevice *pci_dev, int irq_num)
+     return (irq_num + (pci_dev->devfn >> 3)) & 3;
+ }
+ 
++/* The U3 AGP slot, device 0x10, has an interrupt line of its own */
++static int pci_u3_agp_map_irq(PCIDevice *pci_dev, int irq_num)
++{
++    if (PCI_SLOT(pci_dev->devfn) == U3_AGP_SLOT) {
++        return U3_AGP_SLOT_IRQ_LINE;
++    }
++    return pci_unin_map_irq(pci_dev, irq_num);
++}
++
+ static void pci_unin_set_irq(void *opaque, int irq_num, int level)
+ {
+     UNINHostState *s = opaque;
+@@ -174,11 +183,12 @@ static void pci_u3_agp_realize(DeviceState *dev, Error **errp)
+     PCIHostState *h = PCI_HOST_BRIDGE(dev);
+ 
+     h->bus = pci_register_root_bus(dev, NULL,
+-                                   pci_unin_set_irq, pci_unin_map_irq,
++                                   pci_unin_set_irq, pci_u3_agp_map_irq,
+                                    s,
+                                    &s->pci_mmio,
+                                    &s->pci_io,
+-                                   PCI_DEVFN(11, 0), 4, TYPE_PCI_BUS);
++                                   PCI_DEVFN(11, 0), U3_AGP_NUM_IRQS,
++                                   TYPE_PCI_BUS);
+ 
+     pci_create_simple(h->bus, PCI_DEVFN(11, 0), "u3-agp");
+ }
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index a942cd93f9..ef0a0bb966 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -486,6 +486,8 @@ static void ppc_core99_init(MachineState *machine)
+                               qdev_get_gpio_in(pic_dev, 0x1b + i));
+     }
+     if (machine_arch == ARCH_MAC99_U3) {
++        qdev_connect_gpio_out(uninorth_pci_dev, U3_AGP_SLOT_IRQ_LINE,
++                              qdev_get_gpio_in(pic_dev, U3_AGP_SLOT_IRQ));
+         for (i = 0; i < U3_HT_NUM_IRQS; i++) {
+             qdev_connect_gpio_out(ht_dev, i, qdev_get_gpio_in(pic_dev, i));
+         }
+diff --git a/include/hw/pci-host/uninorth.h b/include/hw/pci-host/uninorth.h
+index fc64c039b6..5e608fac2b 100644
+--- a/include/hw/pci-host/uninorth.h
++++ b/include/hw/pci-host/uninorth.h
+@@ -54,7 +54,7 @@ struct UNINHostState {
+     PCIHostState parent_obj;
+ 
+     uint32_t ofw_addr;
+-    qemu_irq irqs[4];
++    qemu_irq irqs[5];
+     MemoryRegion pci_mmio;
+     MemoryRegion pci_hole;
+     MemoryRegion pci_io;
+@@ -71,6 +71,12 @@ struct UNINState {
+ #define TYPE_UNI_NORTH "uni-north"
+ OBJECT_DECLARE_SIMPLE_TYPE(UNINState, UNI_NORTH)
+ 
++/* U3 AGP: lines 0-3 swizzle, line 4 is the AGP slot's own on MPIC 0x30 */
++#define U3_AGP_SLOT             0x10
++#define U3_AGP_SLOT_IRQ_LINE    4
++#define U3_AGP_SLOT_IRQ         0x30
++#define U3_AGP_NUM_IRQS         5
++
+ /* U3 HyperTransport host */
+ #define U3_HT_CFG_BASE      0xf2000000
+ #define U3_HT_CFG_SIZE      0x02000000
+-- 
+2.54.0 (Apple Git-157)
+

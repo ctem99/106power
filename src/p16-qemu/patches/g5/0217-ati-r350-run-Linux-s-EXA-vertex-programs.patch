@@ -1,0 +1,142 @@
+From e8d8d34f959c567e5680f6440afb998e4d239bfb Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 23 Oct 2026 10:55:58 +0200
+Subject: [PATCH] ati-r350: run Linux's EXA vertex programs
+
+Accept vertex-program data on VAP_PVS_VECTOR_DATA_REG (0x2204), the
+32-bit port the X driver uses, and run a draw's program when it is
+whole and its viewport scale is off, not only with a 4x4 matrix in the
+constants. Refresh the register audit table.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu e8d8d34f959c567e5680f6440afb998e4d239bfb
+---
+ hw/display/ati_r350.c       |  1 +
+ hw/display/ati_r350_3d.c    | 39 +++++++++++++++++++++++++------------
+ hw/display/ati_r350_audit.h | 18 ++++++++---------
+ hw/display/ati_r350_regs.h  |  2 ++
+ 4 files changed, 39 insertions(+), 21 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index fcb3c154b4..75b965532e 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -2440,6 +2440,7 @@ static void ati_r350_reg_write32(ATIR350State *s, uint32_t base,
+         s->pvs_upload_addr = val;
+         s->pvs_upload_cnt = 0;
+         break;
++    case R300_VAP_PVS_VECTOR_DATA:
+     case R300_VAP_PVS_UPLOAD_DATA:
+         s->regs[base >> 2] = val;
+         if (s->pvs_upload_addr >= R300_PVS_UCP_START) {
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index c153f1b1bd..bc5b3ae9a1 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -4601,18 +4601,33 @@ static bool r300_setup_draw(ATIR350State *s, R300DrawState *d,
+         d->tex_attr[i] = -1;
+     }
+     memset(&d->vs, 0, sizeof(d->vs));
+-    if (!(s->regs[R300_VAP_CNTL_STATUS >> 2] & R300_VAP_PVS_BYPASS) &&
+-        s->pvs_const_dwords >= 16 &&
+-        r300_f32(s->regs[R300_SE_VPORT_XSCALE >> 2]) != 0.0f) {
+-        r300_pvs_out_layout(s->regs[R300_VAP_OUTPUT_VTX_FMT_0 >> 2],
+-                            &first_color, &ncolor, &first_tex);
+-        r300_pvs_analyse(&d->vs, s->pvs_code, s->pvs_code_slot_valid,
+-                         R300_PVS_CODE_SLOTS,
+-                         s->pvs_const, R300_PVS_CONST_SLOTS,
+-                         s->regs[R300_VAP_PVS_CODE_CNTL_0 >> 2],
+-                         s->regs[R300_VAP_PVS_CONST_CNTL >> 2],
+-                         first_tex);
+-        vs_live = true;
++    {
++        bool tcl = !(s->regs[R300_VAP_CNTL_STATUS >> 2] & R300_VAP_PVS_BYPASS);
++        bool xs = r300_f32(s->regs[R300_SE_VPORT_XSCALE >> 2]) != 0.0f;
++        /* a full matrix and a viewport: the program or its stand-in */
++        bool mat = tcl && s->pvs_const_dwords >= 16 && xs;
++        /*
++         * Linux's EXA programs take two constants per texture and turn
++         * the viewport off: such a draw runs when its program is whole.
++         */
++        bool prog = tcl && s->pvs_code_dwords &&
++                    (xs || !(s->regs[R300_VAP_VTE_CNTL >> 2] &
++                             R300_VTE_VPORT_X_SCALE_ENA));
++
++        if (mat || prog) {
++            r300_pvs_out_layout(s->regs[R300_VAP_OUTPUT_VTX_FMT_0 >> 2],
++                                &first_color, &ncolor, &first_tex);
++            r300_pvs_analyse(&d->vs, s->pvs_code, s->pvs_code_slot_valid,
++                             R300_PVS_CODE_SLOTS,
++                             s->pvs_const, R300_PVS_CONST_SLOTS,
++                             s->regs[R300_VAP_PVS_CODE_CNTL_0 >> 2],
++                             s->regs[R300_VAP_PVS_CONST_CNTL >> 2],
++                             first_tex);
++            vs_live = mat || d->vs.valid;
++            if (!vs_live) {
++                memset(&d->vs, 0, sizeof(d->vs));
++            }
++        }
+     }
+     /*
+      * A VERTEX EIGHT DWORDS WIDE IS NOT THE ONLY VERTEX THAT CARRIES A
+diff --git a/hw/display/ati_r350_audit.h b/hw/display/ati_r350_audit.h
+index 47bc8383a9..398b6f1b14 100644
+--- a/hw/display/ati_r350_audit.h
++++ b/hw/display/ati_r350_audit.h
+@@ -11,18 +11,18 @@
+ 
+ #define R350_REG_AUDIT_LIMIT 0x6000
+ static const uint32_t ati_r350_reg_consumed[192] = {
+-    0x0ff3785f, 0x760077f0, 0x101d801f, 0xc0000002, 0x1f008a3d, 0x00000000,
++    0x0ff3f97f, 0x760077f0, 0x901d901f, 0xc1900002, 0x1f008a3f, 0x00000000,
+     0x00000001, 0x00000000, 0x00000001, 0x00000000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x3003c0fb, 0x41f10000, 0x00000000, 0x00000000,
+-    0x00000000, 0x00000000, 0x00100000, 0x00000000, 0x8000000f, 0x00000000,
++    0x00000000, 0x00000000, 0x00100000, 0x00001000, 0x8000000f, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00010000, 0x00000000,
+     0x00000001, 0x00000000, 0x00000003, 0x00000000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x80000000, 0xe800edfe, 0x00000001,
+-    0x00000000, 0xffe01974, 0x00af0000, 0x3f1f0000, 0x00010800, 0x01ff0000,
++    0x00000000, 0xfff01974, 0x00af0000, 0x3f1f0000, 0x00010800, 0x01ff0000,
+     0x00000000, 0x00000000, 0x00000000, 0x000033c0, 0x00000100, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x0000010f, 0x00022000, 0x00000fc0,
+-    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00013030,
+-    0x0ff10000, 0x01800000, 0x00000005, 0x00300000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00010000, 0x00013031,
++    0x0ff10000, 0x01800000, 0x00000f87, 0x00300000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+@@ -32,12 +32,12 @@ static const uint32_t ati_r350_reg_consumed[192] = {
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+-    0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000002, 0x00000000,
+-    0x0000008f, 0x00000000, 0x0ffffff2, 0x031ff000, 0x0000ffff, 0xffffffff,
+-    0xffffffff, 0x00000000, 0xfffffff7, 0xffff02ff, 0xffffffff, 0xffffffff,
++    0x00000000, 0x00000000, 0x00000100, 0x00000000, 0x00000002, 0x00000000,
++    0x0000008f, 0x00044000, 0x0ffffff2, 0x031ff000, 0x0001ffff, 0xffffffff,
++    0xffffffff, 0x00010000, 0xfffffff7, 0xffff02ff, 0xffffffff, 0xffffffff,
+     0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x0000ffff,
+     0x00000000, 0x00200000, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+-    0x0000441e, 0x00000007, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x0000441e, 0x00000007, 0x00c02717, 0x00000000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+diff --git a/hw/display/ati_r350_regs.h b/hw/display/ati_r350_regs.h
+index 713bb052b5..3e5fbb74c8 100644
+--- a/hw/display/ati_r350_regs.h
++++ b/hw/display/ati_r350_regs.h
+@@ -1263,6 +1263,8 @@
+ #define R300_PVS_UCP_START            0x400
+ #define R300_PVS_CLIP_WRAP            7
+ #define R300_VAP_PVS_UPLOAD_DATA      0x2208
++/* the 32-bit port into the same memory, through the same counter */
++#define R300_VAP_PVS_VECTOR_DATA      0x2204
+ /*
+  * Which instruction slots the program in force occupies (FIRST [9:0],
+  * LAST [29:20]) and where its constants begin (CONST_BASE_OFFSET [7:0],
+-- 
+2.54.0 (Apple Git-157)
+

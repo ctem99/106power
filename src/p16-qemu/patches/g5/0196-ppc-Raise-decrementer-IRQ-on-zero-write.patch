@@ -1,0 +1,47 @@
+From 453d56e9860e379f8c6d2d7457f7565843c8d6b4 Mon Sep 17 00:00:00 2001
+From: "Kirill A. Korinsky" <kirill@korins.ky>
+Date: Thu, 1 Oct 2026 19:01:35 -0400
+Subject: [PATCH] ppc: Raise decrementer IRQ on zero write
+
+OpenBSD writes zero to an edge triggered decrementer, then enters idle
+expecting its interrupt. QEMU defers the already due edge to a timer at
+the current virtual time, leaving the guest stalled.
+
+Signed-off-by: Kirill A. Korinsky <kirill@korins.ky>
+Tested-by: Anushree Mathur <anushree.mathur@linux.ibm.com>
+Tested-by: Mark Cave-Ayland <mark.cave-ayland@ilande.co.uk>
+Suggested-by: Amit Machhiwal <amachhiw@linux.ibm.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 453d56e9860e379f8c6d2d7457f7565843c8d6b4
+---
+ hw/ppc/ppc.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/hw/ppc/ppc.c b/hw/ppc/ppc.c
+index 7416bff975..df1b2d29e8 100644
+--- a/hw/ppc/ppc.c
++++ b/hw/ppc/ppc.c
+@@ -883,6 +883,7 @@ static void __cpu_ppc_store_decr(PowerPCCPU *cpu, int64_t now, uint64_t *nextp,
+      * an edge interrupt, so raise it here too.
+      */
+     if (((flags & PPC_DECR_UNDERFLOW_LEVEL) && signed_value < 0) ||
++        ((flags & PPC_DECR_ZERO_TRIGGERED) && value == 0) ||
+         ((flags & PPC_DECR_UNDERFLOW_TRIGGERED) && signed_value < 0
+           && signed_decr >= 0)) {
+         (*raise_excp)(cpu);
+@@ -1102,6 +1103,12 @@ void cpu_ppc_tb_init(CPUPPCState *env, uint32_t freq)
+     if (is_book3s_arch2x(env)) {
+         /* All Book3S 64bit CPUs implement level based DEC logic */
+         tb_env->flags |= PPC_DECR_UNDERFLOW_LEVEL;
++    } else {
++        /*
++         * Classic 32-bit edge-triggered decrementer: zero write fires
++         * immediately
++         */
++        tb_env->flags |= PPC_DECR_ZERO_TRIGGERED;
+     }
+     /* Create new timer */
+     tb_env->decr_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+-- 
+2.54.0 (Apple Git-157)
+

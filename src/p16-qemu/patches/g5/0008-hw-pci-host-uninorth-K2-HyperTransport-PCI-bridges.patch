@@ -1,0 +1,205 @@
+From 04465e2d782c5a3a05e7150f068523af1edca117 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 07:59:48 +0200
+Subject: [PATCH] hw/pci-host/uninorth: K2 HyperTransport-PCI bridges
+
+The K2 sits on HyperTransport as five PCI-PCI bridges, 106b:0045 to
+106b:0049, at HT devices 3 to 7. Each delivers its slots' interrupts to
+fixed MPIC inputs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 04465e2d782c5a3a05e7150f068523af1edca117
+---
+ hw/pci-host/uninorth.c         | 95 ++++++++++++++++++++++++++++++++++
+ include/hw/pci-host/uninorth.h |  7 +++
+ include/hw/pci/pci_ids.h       |  1 +
+ 3 files changed, 103 insertions(+)
+
+diff --git a/hw/pci-host/uninorth.c b/hw/pci-host/uninorth.c
+index 29f029b2aa..9837a5af91 100644
+--- a/hw/pci-host/uninorth.c
++++ b/hw/pci-host/uninorth.c
+@@ -30,6 +30,9 @@
+ #include "hw/pci/pci_host.h"
+ #include "hw/pci-host/uninorth.h"
+ #include "system/address-spaces.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "migration/vmstate.h"
+ #include "trace.h"
+ 
+ static int pci_unin_map_irq(PCIDevice *pci_dev, int irq_num)
+@@ -284,6 +287,35 @@ static void u3_ht_set_irq(void *opaque, int irq_num, int level)
+     qemu_set_irq(s->irqs[irq_num], level);
+ }
+ 
++/* MPIC inputs of the devices behind each K2 bridge, by slot */
++static const struct {
++    int slot;
++    int irq;
++} k2_ht_pci_irqs[K2_HT_PCI_NUM][2] = {
++    { { 8, 0x1b }, { 9, 0x1c } },           /* USB0, USB1 */
++    { { 11, 0x3f } },                       /* USB2 */
++    { { 13, 0x27 }, { 14, 0x28 } },         /* ATA-100, FireWire */
++    { { 15, 0x29 } },                       /* GMAC */
++    { { 12, 0x11 } },                       /* SATA */
++};
++
++static int k2_ht_pci_map_irq(PCIDevice *pci_dev, int irq_num)
++{
++    PCIDevice *br = pci_bridge_get_device(pci_get_bus(pci_dev));
++    int n = PCI_SLOT(br->devfn) - K2_HT_PCI_FIRST_SLOT;
++    int slot = PCI_SLOT(pci_dev->devfn);
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(k2_ht_pci_irqs[n]); i++) {
++        if (k2_ht_pci_irqs[n][i].irq && k2_ht_pci_irqs[n][i].slot == slot) {
++            return k2_ht_pci_irqs[n][i].irq;
++        }
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "K2 HT-PCI: no interrupt for slot %d\n",
++                  slot);
++    return 0;
++}
++
+ /* Memory decoded to HyperTransport, as in the host's decode register */
+ static const struct {
+     hwaddr base;
+@@ -299,6 +331,7 @@ static void pci_u3_ht_realize(DeviceState *dev, Error **errp)
+     U3HTHostState *s = U3_HT_HOST_BRIDGE(dev);
+     PCIHostState *h = PCI_HOST_BRIDGE(dev);
+     PCIDevice *d;
++    int i;
+ 
+     h->bus = pci_register_root_bus(dev, NULL,
+                                    u3_ht_set_irq, u3_ht_map_irq,
+@@ -311,6 +344,18 @@ static void pci_u3_ht_realize(DeviceState *dev, Error **errp)
+     d = pci_create_simple(h->bus, PCI_DEVFN(0, 0), "u3-ht");
+     memory_region_init_io(&s->self, OBJECT(s), &u3_ht_self_ops, d,
+                           "u3-ht-self", U3_HT_SELF_SIZE);
++
++    for (i = 0; i < K2_HT_PCI_NUM; i++) {
++        g_autofree char *name = g_strdup_printf("k2-pci%d", i + 1);
++
++        d = pci_new(PCI_DEVFN(K2_HT_PCI_FIRST_SLOT + i, 0),
++                    TYPE_K2_HT_PCI_BRIDGE);
++        qdev_prop_set_uint16(DEVICE(d), "device-id",
++                             PCI_DEVICE_ID_APPLE_K2_HT_PCI_1 + i);
++        s->k2[i] = PCI_BRIDGE(d);
++        pci_bridge_map_irq(s->k2[i], name, k2_ht_pci_map_irq);
++        pci_realize_and_unref(d, h->bus, &error_fatal);
++    }
+ }
+ 
+ static void pci_u3_ht_init(Object *obj)
+@@ -539,6 +584,55 @@ static const TypeInfo u3_ht_pci_host_info = {
+     },
+ };
+ 
++typedef struct K2HTPCIBridge {
++    PCIBridge parent_obj;
++
++    uint16_t device_id;
++} K2HTPCIBridge;
++
++OBJECT_DECLARE_SIMPLE_TYPE(K2HTPCIBridge, K2_HT_PCI_BRIDGE)
++
++static void k2_ht_pci_bridge_realize(PCIDevice *d, Error **errp)
++{
++    K2HTPCIBridge *br = K2_HT_PCI_BRIDGE(d);
++
++    pci_bridge_initfn(d, TYPE_PCI_BUS);
++    pci_config_set_device_id(d->config, br->device_id);
++}
++
++static const Property k2_ht_pci_bridge_properties[] = {
++    DEFINE_PROP_UINT16("device-id", K2HTPCIBridge, device_id,
++                       PCI_DEVICE_ID_APPLE_K2_HT_PCI_1),
++};
++
++static void k2_ht_pci_bridge_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    k->realize = k2_ht_pci_bridge_realize;
++    k->exit = pci_bridge_exitfn;
++    k->vendor_id = PCI_VENDOR_ID_APPLE;
++    k->device_id = PCI_DEVICE_ID_APPLE_K2_HT_PCI_1;
++    k->config_write = pci_bridge_write_config;
++    device_class_set_legacy_reset(dc, pci_bridge_reset);
++    device_class_set_props(dc, k2_ht_pci_bridge_properties);
++    dc->vmsd = &vmstate_pci_device;
++    dc->user_creatable = false;
++    set_bit(DEVICE_CATEGORY_BRIDGE, dc->categories);
++}
++
++static const TypeInfo k2_ht_pci_bridge_info = {
++    .name          = TYPE_K2_HT_PCI_BRIDGE,
++    .parent        = TYPE_PCI_BRIDGE,
++    .instance_size = sizeof(K2HTPCIBridge),
++    .class_init    = k2_ht_pci_bridge_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
+ static void unin_agp_pci_host_class_init(ObjectClass *klass, const void *data)
+ {
+     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+@@ -745,6 +839,7 @@ static void unin_register_types(void)
+     type_register_static(&unin_main_pci_host_info);
+     type_register_static(&u3_agp_pci_host_info);
+     type_register_static(&u3_ht_pci_host_info);
++    type_register_static(&k2_ht_pci_bridge_info);
+     type_register_static(&unin_agp_pci_host_info);
+     type_register_static(&unin_internal_pci_host_info);
+ 
+diff --git a/include/hw/pci-host/uninorth.h b/include/hw/pci-host/uninorth.h
+index abf28f9d39..54b16522df 100644
+--- a/include/hw/pci-host/uninorth.h
++++ b/include/hw/pci-host/uninorth.h
+@@ -26,6 +26,7 @@
+ #define UNINORTH_H
+ 
+ #include "hw/pci/pci_host.h"
++#include "hw/pci/pci_bridge.h"
+ #include "qom/object.h"
+ 
+ /* UniNorth version */
+@@ -77,6 +78,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(UNINState, UNI_NORTH)
+ #define U3_HT_SELF_SIZE     0x1000
+ #define U3_HT_NUM_IRQS      64
+ 
++/* K2 HyperTransport-PCI bridges, at HT devices 3-7 */
++#define K2_HT_PCI_FIRST_SLOT 3
++#define K2_HT_PCI_NUM       5
++#define TYPE_K2_HT_PCI_BRIDGE "k2-ht-pci-bridge"
++
+ OBJECT_DECLARE_SIMPLE_TYPE(U3HTHostState, U3_HT_HOST_BRIDGE)
+ 
+ struct U3HTHostState {
+@@ -88,6 +94,7 @@ struct U3HTHostState {
+     MemoryRegion pci_mmio;
+     MemoryRegion pci_io;
+     MemoryRegion mem_win[3];
++    PCIBridge *k2[K2_HT_PCI_NUM];
+ };
+ 
+ void u3_ht_map(SysBusDevice *sbd);
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index 181f824eaf..c47ce23883 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -191,6 +191,7 @@
+ #define PCI_DEVICE_ID_APPLE_UNI_N_AGP    0x0020
+ #define PCI_DEVICE_ID_APPLE_U3_AGP       0x004b
+ #define PCI_DEVICE_ID_APPLE_U3_HT        0x0057
++#define PCI_DEVICE_ID_APPLE_K2_HT_PCI_1  0x0045
+ #define PCI_DEVICE_ID_APPLE_K2_MACIO     0x0041
+ #define PCI_DEVICE_ID_APPLE_UNI_N_GMAC   0x0021
+ #define PCI_DEVICE_ID_APPLE_VIRTIO_BLK   0x1a00
+-- 
+2.54.0 (Apple Git-157)
+

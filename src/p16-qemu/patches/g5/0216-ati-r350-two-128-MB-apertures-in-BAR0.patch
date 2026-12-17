@@ -1,0 +1,384 @@
+From 50430446aca2180a651ceb099d00bbbdf6562f19 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 23 Oct 2026 08:51:48 +0200
+Subject: [PATCH] ati-r350: two 128 MB apertures in BAR0
+
+CONFIG_APER_SIZE is 128 MB and BAR0 holds two apertures: aperture 1
+shows the low VRAM with its own byte swap, or the high VRAM with
+HOST_PATH_CNTL.HDP_APER_CNTL. CONFIG_APER_1_BASE reports it. The 9800
+Pro ROM puts head A there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 50430446aca2180a651ceb099d00bbbdf6562f19
+---
+ hw/display/ati_r350.c      | 150 +++++++++++++++++++++++++++++++------
+ hw/display/ati_r350_int.h  |  25 +++++--
+ hw/display/ati_r350_regs.h |   2 +
+ 3 files changed, 146 insertions(+), 31 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 05d39eb48e..fcb3c154b4 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -185,10 +185,11 @@ static void ati_r350_maybe_capture_mode(ATIR350State *s)
+  * unswapped. Mode 1 = 16-bit swap = byte-lane XOR 1, mode 3 = 32-bit
+  * swap = XOR 3.
+  */
+-static unsigned ati_r350_swap_bits(uint32_t info)
++static unsigned ati_r350_swap_bits(uint32_t info, int ap)
+ {
+-    return (info & R350_NONSURF_AP0_SWP_32BPP) ? 3 :
+-           (info & R350_NONSURF_AP0_SWP_16BPP) ? 1 : 0;
++    unsigned f = info >> (ap ? 22 : 20);
++
++    return (f & 2) ? 3 : (f & 1) ? 1 : 0;
+ }
+ 
+ /*
+@@ -208,12 +209,12 @@ static unsigned ati_r350_swap_bits(uint32_t info)
+  * MC_FB_LOCATION puts it at card address 0x90010000).
+  */
+ static void ati_r350_swap_resolve(ATIR350State *s, uint32_t off,
+-                                  ATIR350SwapMemo *m)
++                                  ATIR350SwapMemo *m, int ap)
+ {
+     uint32_t lo_bound = 0, hi_bound = UINT32_MAX;
+     int i;
+ 
+-    m->val = ati_r350_swap_bits(s->regs[R350_SURFACE_CNTL >> 2]);
++    m->val = ati_r350_swap_bits(s->regs[R350_SURFACE_CNTL >> 2], ap);
+     for (i = 0; i < 8; i++) {
+         uint32_t lo = s->regs[(R350_SURFACE0_LOWER_BOUND +
+                                i * R350_SURFACE_STRIDE) >> 2];
+@@ -225,7 +226,8 @@ static void ati_r350_swap_resolve(ATIR350State *s, uint32_t off,
+         }
+         if (off >= lo && off <= hi) {
+             m->val = ati_r350_swap_bits(
+-                s->regs[(R350_SURFACE0_INFO + i * R350_SURFACE_STRIDE) >> 2]);
++                s->regs[(R350_SURFACE0_INFO + i * R350_SURFACE_STRIDE) >> 2],
++                ap);
+             lo_bound = MAX(lo_bound, lo);
+             hi_bound = MIN(hi_bound, hi);
+             break;
+@@ -248,11 +250,54 @@ unsigned ati_r350_aper_xor(ATIR350State *s, uint32_t off)
+     ATIR350SwapMemo *m = &s->swap;
+ 
+     if (!m->valid || off < m->lo || off > m->hi) {
+-        ati_r350_swap_resolve(s, off, m);
++        ati_r350_swap_resolve(s, off, m, 0);
++    }
++    return m->val;
++}
++
++/* the same for aperture 1, at aperture offset `off` */
++static unsigned ati_r350_aper1_xor(ATIR350State *s, uint32_t off)
++{
++    ATIR350SwapMemo *m = &s->swap1;
++
++    if (!m->valid || off < m->lo || off > m->hi) {
++        ati_r350_swap_resolve(s, off, m, 1);
+     }
+     return m->val;
+ }
+ 
++/* the VRAM offset aperture 1 starts at */
++static uint32_t ati_r350_aper1_base(ATIR350State *s)
++{
++    return (s->regs[R350_HOST_PATH_CNTL >> 2] & R350_HDP_APER_CNTL) ?
++           ATI_R350_APER_SIZE : 0;
++}
++
++/*
++ * Point aperture 1 at its VRAM and lay its swapper over all of it while
++ * any aperture-1 swap mode is set. Called with the BQL.
++ */
++static void ati_r350_aper1_update(ATIR350State *s)
++{
++    bool swap = ati_r350_swap_bits(s->regs[R350_SURFACE_CNTL >> 2], 1);
++    int i;
++
++    for (i = 0; i < 8 && !swap; i++) {
++        uint32_t lo = s->regs[(R350_SURFACE0_LOWER_BOUND +
++                               i * R350_SURFACE_STRIDE) >> 2];
++        uint32_t hi = s->regs[(R350_SURFACE0_UPPER_BOUND +
++                               i * R350_SURFACE_STRIDE) >> 2];
++
++        swap = hi > lo && ati_r350_swap_bits(
++            s->regs[(R350_SURFACE0_INFO + i * R350_SURFACE_STRIDE) >> 2], 1);
++    }
++    s->swap1.valid = false;
++    memory_region_transaction_begin();
++    memory_region_set_alias_offset(&s->aper1_ram, ati_r350_aper1_base(s));
++    memory_region_set_enabled(&s->aper1_swap, swap);
++    memory_region_transaction_commit();
++}
++
+ /*
+  * Lay the swapping window over every aperture range whose swap mode is
+  * not zero, leaving the rest a plain RAM mapping. Called with the BQL
+@@ -269,7 +314,7 @@ static void ati_r350_aper_remap(ATIR350State *s)
+     while (off < ATI_R350_VRAM_SIZE) {
+         uint64_t end;
+ 
+-        ati_r350_swap_resolve(s, off, &m);
++        ati_r350_swap_resolve(s, off, &m, 0);
+         end = MIN((uint64_t)m.hi + 1, ATI_R350_VRAM_SIZE);
+         if (m.val) {
+             if (n && (uint64_t)lo[n - 1] + len[n - 1] == off) {
+@@ -295,14 +340,15 @@ static void ati_r350_aper_remap(ATIR350State *s)
+         }
+     }
+     memory_region_transaction_commit();
++    ati_r350_aper1_update(s);
+ }
+ 
+ /* a big-endian host access of `size` bytes at aperture offset `off` */
+ static uint64_t ati_r350_aper_ld(ATIR350State *s, uint32_t off,
+-                                 unsigned size)
++                                 unsigned size, unsigned xr)
+ {
+     const uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+-    unsigned xr = ati_r350_aper_xor(s, off), i;
++    unsigned i;
+     uint64_t val = 0;
+ 
+     if (off + size > ATI_R350_VRAM_SIZE) {
+@@ -318,10 +364,10 @@ static uint64_t ati_r350_aper_ld(ATIR350State *s, uint32_t off,
+ }
+ 
+ static void ati_r350_aper_st(ATIR350State *s, uint32_t off, uint64_t data,
+-                             unsigned size)
++                             unsigned size, unsigned xr)
+ {
+     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+-    unsigned xr = ati_r350_aper_xor(s, off), i;
++    unsigned i;
+ 
+     if (off + size > ATI_R350_VRAM_SIZE) {
+         return;
+@@ -339,13 +385,34 @@ static void ati_r350_aper_st(ATIR350State *s, uint32_t off, uint64_t data,
+ 
+ static uint64_t ati_r350_swap_read(void *opaque, hwaddr addr, unsigned size)
+ {
+-    return ati_r350_aper_ld(opaque, addr, size);
++    ATIR350State *s = opaque;
++
++    return ati_r350_aper_ld(s, addr, size, ati_r350_aper_xor(s, addr));
+ }
+ 
+ static void ati_r350_swap_write(void *opaque, hwaddr addr, uint64_t data,
+                                 unsigned size)
+ {
+-    ati_r350_aper_st(opaque, addr, data, size);
++    ATIR350State *s = opaque;
++
++    ati_r350_aper_st(s, addr, data, size, ati_r350_aper_xor(s, addr));
++}
++
++static uint64_t ati_r350_swap1_read(void *opaque, hwaddr addr, unsigned size)
++{
++    ATIR350State *s = opaque;
++
++    return ati_r350_aper_ld(s, ati_r350_aper1_base(s) + addr, size,
++                            ati_r350_aper1_xor(s, addr));
++}
++
++static void ati_r350_swap1_write(void *opaque, hwaddr addr, uint64_t data,
++                                 unsigned size)
++{
++    ATIR350State *s = opaque;
++
++    ati_r350_aper_st(s, ati_r350_aper1_base(s) + addr, data, size,
++                     ati_r350_aper1_xor(s, addr));
+ }
+ 
+ static const MemoryRegionOps ati_r350_swap_ops = {
+@@ -364,6 +431,22 @@ static const MemoryRegionOps ati_r350_swap_ops = {
+     },
+ };
+ 
++static const MemoryRegionOps ati_r350_swap1_ops = {
++    .read = ati_r350_swap1_read,
++    .write = ati_r350_swap1_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++        .unaligned = true,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++        .unaligned = true,
++    },
++};
++
+ uint32_t ati_r350_vram_ld32(ATIR350State *s, uint32_t off)
+ {
+     if (off + 4 > ATI_R350_VRAM_SIZE) {
+@@ -1790,7 +1873,8 @@ static uint32_t ati_r350_reg_read32(ATIR350State *s, uint32_t base)
+               PCI_BASE_ADDRESS_MEM_MASK;
+         break;
+     case R350_CONFIG_APER_1_BASE:
+-        val = 0;
++        val = (pci_get_long(dev->config + PCI_BASE_ADDRESS_0) &
++               PCI_BASE_ADDRESS_MEM_MASK) + ATI_R350_APER_SIZE;
+         break;
+     case R350_CONFIG_APER_SIZE:
+         val = ATI_R350_APER_SIZE;
+@@ -2430,6 +2514,10 @@ static void ati_r350_reg_write32(ATIR350State *s, uint32_t base,
+         s->force_redraw = true;
+         s->dac_wr_index++;
+         break;
++    case R350_HOST_PATH_CNTL:
++        s->regs[base >> 2] = val;
++        ati_r350_aper1_update(s);
++        break;
+     case R350_SURFACE_CNTL:
+     case R350_SURFACE0_LOWER_BOUND ... R350_SURFACE7_INFO:
+         s->regs[base >> 2] = val;
+@@ -4492,7 +4580,8 @@ static uint64_t ati_r350_fillwatch_read(void *opaque, hwaddr addr,
+ {
+     ATIR350State *s = opaque;
+     uint32_t base = s->fillwatch_off + (uint32_t)addr;
+-    uint64_t val = ati_r350_aper_ld(s, base, size);
++    uint64_t val = ati_r350_aper_ld(s, base, size,
++                                    ati_r350_aper_xor(s, base));
+ 
+     trace_ati_r350_fillwatch_rd(base, size, val);
+     return val;
+@@ -4504,7 +4593,7 @@ static void ati_r350_fillwatch_write(void *opaque, hwaddr addr,
+     ATIR350State *s = opaque;
+     uint32_t base = s->fillwatch_off + (uint32_t)addr;
+ 
+-    ati_r350_aper_st(s, base, data, size);
++    ati_r350_aper_st(s, base, data, size, ati_r350_aper_xor(s, base));
+ 
+     /*
+      * Coalesce. A strided fill writes each row as one contiguous run and
+@@ -4620,7 +4709,7 @@ static uint64_t ati_r350_zguard_read(void *opaque, hwaddr addr,
+         return 0;
+     }
+     ati_r350_zguard_hit(s, addr, size);
+-    return ati_r350_aper_ld(s, addr, size);
++    return ati_r350_aper_ld(s, addr, size, ati_r350_aper_xor(s, addr));
+ }
+ 
+ static void ati_r350_zguard_write(void *opaque, hwaddr addr,
+@@ -4632,7 +4721,7 @@ static void ati_r350_zguard_write(void *opaque, hwaddr addr,
+         return;
+     }
+     ati_r350_zguard_hit(s, addr, size);
+-    ati_r350_aper_st(s, addr, data, size);
++    ati_r350_aper_st(s, addr, data, size, ati_r350_aper_xor(s, addr));
+ }
+ 
+ static const MemoryRegionOps ati_r350_zguard_ops = {
+@@ -5107,12 +5196,12 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
+                                          &ati_r350_gfx_ops, s);
+ 
+     /*
+-     * BAR0: the 256MB linear frame-buffer aperture, all of it VRAM. The
+-     * ranges a SURFACE_CNTL byte swapper covers are overlaid with a
+-     * swapping window (ati_r350_aper_remap()); the rest maps the RAM.
++     * All of VRAM, linear. The ranges an aperture-0 byte swapper covers
++     * are overlaid with a swapping window (ati_r350_aper_remap()); the
++     * rest maps the RAM. BAR0's aperture 0 is its low part.
+      */
+     memory_region_init(&s->aper, obj, "ati-r350-aper",
+-                       ATI_R350_APER_SIZE);
++                       ATI_R350_VRAM_SIZE);
+     memory_region_init_ram(&s->vram, obj, "ati-r350-vram",
+                            ATI_R350_VRAM_SIZE, &error_fatal);
+     /*
+@@ -5298,8 +5387,21 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
+     s->mmio.disable_reentrancy_guard = true;
+     s->io.disable_reentrancy_guard = true;
+ 
++    memory_region_init(&s->bar0, obj, "ati-r350-bar0", ATI_R350_BAR0_SIZE);
++    memory_region_init_alias(&s->aper0, obj, "ati-r350-aper0", &s->aper, 0,
++                             ATI_R350_APER_SIZE);
++    memory_region_add_subregion(&s->bar0, 0, &s->aper0);
++    memory_region_init(&s->aper1, obj, "ati-r350-aper1", ATI_R350_APER_SIZE);
++    memory_region_init_alias(&s->aper1_ram, obj, "ati-r350-aper1-ram",
++                             &s->vram, 0, ATI_R350_APER_SIZE);
++    memory_region_add_subregion(&s->aper1, 0, &s->aper1_ram);
++    memory_region_init_io(&s->aper1_swap, obj, &ati_r350_swap1_ops, s,
++                          "ati-r350-aper1-swap", ATI_R350_APER_SIZE);
++    memory_region_set_enabled(&s->aper1_swap, false);
++    memory_region_add_subregion_overlap(&s->aper1, 0, &s->aper1_swap, 1);
++    memory_region_add_subregion(&s->bar0, ATI_R350_APER_SIZE, &s->aper1);
+     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
+-                     PCI_BASE_ADDRESS_MEM_PREFETCH, &s->aper);
++                     PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar0);
+     pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_IO, &s->io);
+     pci_register_bar(dev, 2, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
+ 
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 77f50d05ac..6ca21acad9 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -61,13 +61,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(ATIR350State, ATI_R350)
+  *   BAR2: 16KB memory, register aperture
+  *   Expansion ROM: 128KB
+  */
+-#define ATI_R350_APER_SIZE   (256 * 1024 * 1024)
++/*
++ * CONFIG_APER_SIZE. BAR0 holds two apertures of this size: aperture 0
++ * shows the low VRAM, aperture 1 the same VRAM with its own byte swap,
++ * or the high VRAM when HOST_PATH_CNTL.HDP_APER_CNTL is set. The Mac
++ * ROMs map twice this size; the 9800 Pro ROM puts head A in aperture 1.
++ */
++#define ATI_R350_APER_SIZE   (128 * 1024 * 1024)
++#define ATI_R350_BAR0_SIZE   (2 * ATI_R350_APER_SIZE)
+ /*
+  * 256MB, as on the OEM 9800 XT and the retail "SE": their ROMs hard-code
+- * it and put the second head's frame buffer at half of it. The whole
+- * BAR0 aperture is the frame buffer --
+- * unlike the Rage 128 there is no second aperture image; the Radeon's
+- * byte swappers are SURFACE_CNTL's non-surface/surface swap bits.
++ * it and put the second head's frame buffer at half of it. The byte
++ * swappers are SURFACE_CNTL's and SURFACEn_INFO's per-aperture bits.
+  * Quartz Extreme needs >= 16MB, Quartz 2D Extreme >= 64MB.
+  */
+ #define ATI_R350_VRAM_SIZE   (256 * 1024 * 1024)
+@@ -332,8 +337,13 @@ enum {
+ struct ATIR350State {
+     PCIDevice parent_obj;
+ 
+-    MemoryRegion aper;        /* BAR0: 64MB aperture container */
+-    MemoryRegion vram;        /* 16MB of real VRAM at aperture offset 0 */
++    MemoryRegion bar0;        /* BAR0: apertures 0 and 1 */
++    MemoryRegion aper;        /* all of VRAM, linear, with swap windows */
++    MemoryRegion aper0;       /* aperture 0: the low part of aper */
++    MemoryRegion aper1;       /* aperture 1 */
++    MemoryRegion aper1_ram;   /* its VRAM, low or high */
++    MemoryRegion aper1_swap;  /* its byte swapper */
++    MemoryRegion vram;
+     MemoryRegion mmio;        /* BAR2: 16KB register file */
+     MemoryRegion io;          /* BAR1: 256-byte I/O register window */
+     AddressSpace agp_as;      /* AGP transactions, via the host's GART */
+@@ -344,6 +354,7 @@ struct ATIR350State {
+     uint32_t plls[ATI_R350_NUM_PLLS];
+     /* the aperture swapper: memo, and windows over swapped ranges */
+     ATIR350SwapMemo swap;
++    ATIR350SwapMemo swap1;    /* aperture 1 */
+     MemoryRegion swap_io;
+     MemoryRegion swap_win[ATI_R350_SWAP_WINS];
+     /*
+diff --git a/hw/display/ati_r350_regs.h b/hw/display/ati_r350_regs.h
+index 566431e31b..713bb052b5 100644
+--- a/hw/display/ati_r350_regs.h
++++ b/hw/display/ati_r350_regs.h
+@@ -914,6 +914,8 @@
+ #define R350_NONSURF_AP0_SWP_32BPP   (1u << 21)
+ #define R350_NONSURF_AP1_SWP_16BPP   (1u << 22)
+ #define R350_NONSURF_AP1_SWP_32BPP   (1u << 23)
++/* HOST_PATH_CNTL: aperture 1 shows the VRAM above aperture 0 */
++#define R350_HDP_APER_CNTL           (1u << 23)
+ /* CP_RB_CNTL */
+ #define R350_RB_BUFSZ_MASK           0x3f       /* log2(ring size in qwords) */
+ #define R350_BUF_SWAP_MASK           (3u << 16)
+-- 
+2.54.0 (Apple Git-157)
+

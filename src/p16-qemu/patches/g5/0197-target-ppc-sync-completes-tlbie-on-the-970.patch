@@ -1,0 +1,75 @@
+From 1a05bc17c76fca7302771ae372d9a5c27319994f Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 13 Oct 2026 15:03:55 +0200
+Subject: [PATCH] target/ppc: sync completes tlbie on the 970
+
+On 64-bit CPUs a pending tlbie was flushed only at ptesync or a context
+synchronising event. Before ISA 2.05 a heavyweight sync also completes
+it, and 32-bit kernels on the 970 bridge use tlbie, tlbsync, sync. Their
+next access through a just remapped page still used the old translation;
+OpenBSD clearing its boot entropy through one remapped window zeroed the
+first page three times instead of the following pages.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 1a05bc17c76fca7302771ae372d9a5c27319994f
+---
+ target/ppc/translate.c               | 20 ++++++++++++++++++++
+ target/ppc/translate/misc-impl.c.inc |  9 +++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index bfd172bd92..cbd8d29dec 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -2498,8 +2498,28 @@ static inline void gen_check_tlb_flush(DisasContext *ctx, bool global)
+         ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+     }
+ }
++
++/* Complete a pending TLB flush, leaving the TB only when one was pending */
++static inline void gen_check_pending_tlb_flush(DisasContext *ctx)
++{
++    TCGv_i32 t;
++    TCGLabel *l;
++
++    if (!ctx->lazy_tlb_flush) {
++        return;
++    }
++    l = gen_new_label();
++    t = tcg_temp_new_i32();
++    tcg_gen_ld_i32(t, tcg_env, offsetof(CPUPPCState, tlb_need_flush));
++    tcg_gen_brcondi_i32(TCG_COND_EQ, t, 0, l);
++    gen_helper_check_tlb_flush_global(tcg_env);
++    gen_update_nip(ctx, ctx->base.pc_next);
++    tcg_gen_exit_tb(NULL, 0);
++    gen_set_label(l);
++}
+ #else
+ static inline void gen_check_tlb_flush(DisasContext *ctx, bool global) { }
++static inline void gen_check_pending_tlb_flush(DisasContext *ctx) { }
+ #endif
+ 
+ #if defined(TARGET_PPC64)
+diff --git a/target/ppc/translate/misc-impl.c.inc b/target/ppc/translate/misc-impl.c.inc
+index 8144dbb1a1..b3f54bc7c1 100644
+--- a/target/ppc/translate/misc-impl.c.inc
++++ b/target/ppc/translate/misc-impl.c.inc
+@@ -76,6 +76,15 @@ static bool trans_SYNC(DisasContext *ctx, arg_X_sync *a)
+ 
+     tcg_gen_mb(bar | TCG_BAR_SC);
+ 
++    /*
++     * Before ISA 2.05 (970, POWER5) a heavyweight sync also completes a
++     * tlbie; 32-bit kernels on the 64-bit bridge never issue ptesync.
++     */
++    if (!sc && l == 0 && (ctx->insns_flags & PPC_64B) &&
++        !(ctx->insns_flags2 & PPC2_ISA205) && !ctx->pr) {
++        gen_check_pending_tlb_flush(ctx);
++    }
++
+     return true;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

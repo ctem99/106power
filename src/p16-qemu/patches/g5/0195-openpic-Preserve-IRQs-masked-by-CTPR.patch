@@ -1,0 +1,56 @@
+From 28d52aa6821188c8ef770c87a965110b72d032d1 Mon Sep 17 00:00:00 2001
+From: "Kirill A. Korinsky" <kirill@korins.ky>
+Date: Thu, 1 Oct 2026 19:01:39 -0400
+Subject: [PATCH] openpic: Preserve IRQs masked by CTPR
+
+OpenBSD exposes this by raising CTPR while handling interrupts. If an
+edge remains pending when EOI lowers the servicing priority, QEMU
+reasserts INT without checking CTPR; IACK then returns the spurious
+vector and consumes the masked edge before CTPR permits delivery.
+
+Signed-off-by: Kirill A. Korinsky <kirill@korins.ky>
+Tested-by: Anushree Mathur <anushree.mathur@linux.ibm.com>
+Tested-by: Mark Cave-Ayland <mark.cave-ayland@ilande.co.uk>
+Reviewed-by: Amit Machhiwal <amachhiw@linux.ibm.com>
+Reviewed-by: Mark Cave-Ayland <mark.cave-ayland@ilande.co.uk>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 28d52aa6821188c8ef770c87a965110b72d032d1
+---
+ hw/intc/openpic.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/hw/intc/openpic.c b/hw/intc/openpic.c
+index 3dac03659d..fa74f94407 100644
+--- a/hw/intc/openpic.c
++++ b/hw/intc/openpic.c
+@@ -1130,8 +1130,9 @@ static void openpic_cpu_write_internal(void *opaque, hwaddr addr,
+         n_IRQ = IRQ_get_next(opp, &dst->raised);
+         if (n_IRQ != -1) {
+             src = &opp->src[n_IRQ];
+-            if (s_IRQ == -1 ||
+-                IVPR_PRIORITY(src->ivpr) > dst->servicing.priority) {
++            if (IVPR_PRIORITY(src->ivpr) > dst->ctpr &&
++                (s_IRQ == -1 ||
++                 IVPR_PRIORITY(src->ivpr) > dst->servicing.priority)) {
+                 DPRINTF("Raise OpenPIC INT output cpu %d irq %d",
+                         idx, n_IRQ);
+                 qemu_irq_raise(opp->dst[idx].irqs[OPENPIC_OUTPUT_INT]);
+@@ -1167,12 +1168,13 @@ static uint32_t openpic_iack(OpenPICState *opp, IRQDest *dst, int cpu)
+     }
+ 
+     src = &opp->src[irq];
+-    if (!(src->ivpr & IVPR_ACTIVITY_MASK) ||
+-            !(IVPR_PRIORITY(src->ivpr) > dst->ctpr)) {
++    if (!(src->ivpr & IVPR_ACTIVITY_MASK)) {
+         error_report("%s: bad raised IRQ %d ctpr %d ivpr 0x%08x",
+                 __func__, irq, dst->ctpr, src->ivpr);
+         openpic_update_irq(opp, irq);
+         retval = opp->spve;
++    } else if (IVPR_PRIORITY(src->ivpr) <= dst->ctpr) {
++        return opp->spve;
+     } else {
+         /* IRQ enter servicing state */
+         IRQ_setbit(&dst->servicing, irq);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,46 @@
+From 5c3c20811256cf570224c9683340d21c495358b0 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 27 Sep 2026 13:52:52 +0200
+Subject: [PATCH] hw/display/ati_r350: take the VRAM dirty snapshot outside the
+ texture lock
+
+Under TCG the snapshot waits for every vCPU to leave its translation
+block. The display refresh held gl_tex_lock across it, while a draw or
+blit waited for that lock: on a vCPU with the synchronous engine, or on
+the command processor thread with a vCPU waiting for the engine. The
+main loop, the vCPUs and the command processor deadlocked.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 5c3c20811256cf570224c9683340d21c495358b0
+---
+ hw/display/ati_r350.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index 4abf890a40..6f6d1369aa 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -650,11 +650,18 @@ static DirtyBitmapSnapshot *ati_r350_take_dirty(ATIR350State *s)
+     DirtyBitmapSnapshot *snap;
+     int i;
+ 
+-    /* the draw path claims dirty bits for textures; see gl_tex_lock */
+-    QEMU_LOCK_GUARD(&s->gl_tex_lock);
++    /*
++     * Not under gl_tex_lock: under TCG the snapshot waits for every vCPU
++     * to finish its translation block, and a vCPU may be waiting for the
++     * command processor thread, which may be waiting for that lock. The
++     * bitmap operations are atomic; a range admitted in between is at
++     * worst dropped again by gl_epoch().
++     */
+     snap = memory_region_snapshot_and_clear_dirty(&s->vram, 0,
+                                                    ATI_R350_VRAM_SIZE,
+                                                    DIRTY_MEMORY_VGA);
++    /* the draw path claims dirty bits for textures; see gl_tex_lock */
++    QEMU_LOCK_GUARD(&s->gl_tex_lock);
+     for (i = 0; i < nblocks; i++) {
+         if (!s->fb_block_pending[i] &&
+             memory_region_snapshot_get_dirty(&s->vram, snap,
+-- 
+2.54.0 (Apple Git-157)
+

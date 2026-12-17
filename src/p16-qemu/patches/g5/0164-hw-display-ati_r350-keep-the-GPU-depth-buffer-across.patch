@@ -1,0 +1,857 @@
+From 57652cc907fc5cf902ab91d595424f8d29850eb9 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 4 Oct 2026 18:45:12 +0200
+Subject: [PATCH] hw/display/ati_r350: keep the GPU depth buffer across
+ releases
+
+The GPU's copy of the Z buffer stays resident and newer than VRAM across
+releases instead of being written back at each one. Guest CPU accesses
+to it are trapped by an MMIO window laid over its pages at a release
+after which the guest may run; an access to the Z bytes writes the copy
+back and lifts the window. The 2D engine, CP and MM_DATA readers write
+it back through the existing sync hooks, the software path writes it
+back or drops it, and a colour draw into its range drops it.
+3D_CLEAR_ZMASK leaves VRAM inside the kept copy's seeded rectangle to
+the GPU.
+
+gl-depth-resident=off writes the copy back at every release as before.
+gl-stats counts kept releases, traps and the reasons a copy was dropped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 57652cc907fc5cf902ab91d595424f8d29850eb9
+---
+ hw/display/ati_r350.c     | 163 +++++++++++++++++++++
+ hw/display/ati_r350_2d.c  |   6 +-
+ hw/display/ati_r350_3d.c  | 294 +++++++++++++++++++++++++++++++++-----
+ hw/display/ati_r350_int.h |  42 +++++-
+ 4 files changed, 466 insertions(+), 39 deletions(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index fd8fd8d579..e67d5f12f0 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -4444,6 +4444,126 @@ static const MemoryRegionOps ati_r350_fillwatch_ops = {
+     },
+ };
+ 
++/*
++ * The DEPTH GUARD: a window over aperture 0 laid over the pages of a
++ * depth buffer the host GPU holds newer than VRAM (gl-depth-resident;
++ * see "GL-OWNED DEPTH BUFFER" in ati_r350_3d.c). Every guest CPU access
++ * there comes here instead of reaching RAM. One that touches the Z
++ * bytes writes the GPU's copy back first and lifts the guard; the access
++ * itself is then done on VRAM exactly as the RAM it replaces would, so
++ * a byte lands where a store through aperture 0 puts it (see
++ * ati_r350_fillwatch_read()).
++ */
++static void ati_r350_zguard_set(ATIR350State *s, uint32_t lo, uint32_t hi,
++                                uint32_t zlo, uint32_t zhi)
++{
++    memory_region_transaction_begin();
++    if (hi > lo) {
++        memory_region_set_enabled(&s->zg_win, false);
++        memory_region_set_alias_offset(&s->zg_win, lo);
++        memory_region_set_size(&s->zg_win, hi - lo);
++        memory_region_set_address(&s->zg_win, lo);
++    }
++    memory_region_set_enabled(&s->zg_win, hi > lo);
++    memory_region_transaction_commit();
++    s->zg_on = hi > lo;
++    s->zg_lo = lo;
++    s->zg_hi = hi;
++    s->zg_zlo = zlo;
++    s->zg_zhi = zhi;
++}
++
++bool ati_r350_zguard_arm(ATIR350State *s, uint32_t lo, uint32_t hi,
++                         uint32_t zlo, uint32_t zhi)
++{
++    bool bql = !bql_locked();
++
++    if (!s->zg_ready || hi <= lo || hi > ATI_R350_VRAM_SIZE) {
++        return false;
++    }
++    if (bql) {
++        bql_lock();
++    }
++    ati_r350_zguard_set(s, lo, hi, zlo, zhi);
++    if (bql) {
++        bql_unlock();
++    }
++    return true;
++}
++
++/* the BQL is held: this is an ordinary MMIO region */
++static void ati_r350_zguard_hit(ATIR350State *s, uint32_t off, unsigned len)
++{
++    bool lift;
++
++    if (!s->zg_on || off + len <= s->zg_zlo || off >= s->zg_zhi) {
++        return;
++    }
++    if (s->lockless) {
++        ati_r350_engine_claim(s);
++    } else {
++        ati_r350_engine_wait(s);
++    }
++    lift = ati_r350_gl_zguard(s, off, len);
++    if (lift && s->zg_on) {
++        ati_r350_zguard_set(s, 0, 0, 0, 0);
++    }
++    if (s->lockless) {
++        ati_r350_engine_unclaim(s, false);
++    }
++}
++
++static uint64_t ati_r350_zguard_read(void *opaque, hwaddr addr,
++                                     unsigned size)
++{
++    ATIR350State *s = opaque;
++    const uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
++    uint64_t val = 0;
++    unsigned i;
++
++    if (addr + size > ATI_R350_VRAM_SIZE) {
++        return 0;
++    }
++    ati_r350_zguard_hit(s, addr, size);
++    for (i = 0; i < size; i++) {
++        val |= (uint64_t)vram[addr + i] << (8 * (size - 1 - i));
++    }
++    return val;
++}
++
++static void ati_r350_zguard_write(void *opaque, hwaddr addr,
++                                  uint64_t data, unsigned size)
++{
++    ATIR350State *s = opaque;
++    uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
++    unsigned i;
++
++    if (addr + size > ATI_R350_VRAM_SIZE) {
++        return;
++    }
++    ati_r350_zguard_hit(s, addr, size);
++    for (i = 0; i < size; i++) {
++        vram[addr + i] = (data >> (8 * (size - 1 - i))) & 0xff;
++    }
++    memory_region_set_dirty(&s->vram, addr, size);
++}
++
++static const MemoryRegionOps ati_r350_zguard_ops = {
++    .read = ati_r350_zguard_read,
++    .write = ati_r350_zguard_write,
++    .endianness = DEVICE_BIG_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++        .unaligned = true,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 8,
++        .unaligned = true,
++    },
++};
++
+ /* ---------------------------------------------------------------- */
+ 
+ static void ati_r350_reset_hold(Object *obj, ResetType type)
+@@ -4457,6 +4577,9 @@ static void ati_r350_reset_hold(Object *obj, ResetType type)
+     }
+     /* the surface descriptors are about to go: resolve the target first */
+     ati_r350_gl_reset(s);
++    if (s->zg_on) {
++        ati_r350_zguard_set(s, 0, 0, 0, 0);
++    }
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->plls, 0, sizeof(s->plls));
+     ati_r350_palette_reset(s);
+@@ -5033,6 +5156,16 @@ static void ati_r350_realize(PCIDevice *dev, Error **errp)
+         s->gl_tex[k].hnext = R300_GL_TEXNIL;
+     }
+ 
++    if (s->gl_ctx && s->gl_zlazy) {
++        memory_region_init_io(&s->zg_io, obj, &ati_r350_zguard_ops, s,
++                              "ati-r350-zguard", ATI_R350_VRAM_SIZE);
++        memory_region_init_alias(&s->zg_win, obj, "ati-r350-zguard-win",
++                                 &s->zg_io, 0, qemu_target_page_size());
++        memory_region_set_enabled(&s->zg_win, false);
++        memory_region_add_subregion_overlap(&s->aper, 0, &s->zg_win, 2);
++        s->zg_ready = true;
++    }
++
+     memory_region_init_io(&s->mmio, obj, &ati_r350_mmio_ops, s,
+                           "ati-r350-mmio", ATI_R350_MMIO_SIZE);
+     /*
+@@ -5301,6 +5434,11 @@ static const Property ati_r350_properties[] = {
+      * BUFFER" in ati_r350_3d.c). Off sends them to the software path.
+      */
+     DEFINE_PROP_BOOL("gl-depth", ATIR350State, gl_depth, true),
++    /*
++     * Keep the GPU's depth buffer across releases and write it back only
++     * when something reads it; off writes it back at every release.
++     */
++    DEFINE_PROP_BOOL("gl-depth-resident", ATIR350State, gl_zlazy, true),
+     /* threads a draw's rows are split across: 0 = auto, 1 = serial */
+     DEFINE_PROP_UINT32("raster-threads", ATIR350State, raster_threads, 0),
+     DEFINE_PROP_UINT64("x-raster-split", ATIR350State, raster_tri_split, 0),
+@@ -5672,6 +5810,31 @@ static char *ati_r350_get_gl(Object *obj, Error **errp)
+                                s->gl_zdrawn, s->gl_zflushes, s->gl_zflush_px,
+                                s->gl_zseed_px, s->gl_zclears, s->gl_zkept,
+                                s->gl_zstale, s->gl_zdropped);
++        g_string_append_printf(out, "\n  resident %s: kept unwritten across "
++                               "%" PRIu64 " releases, guard laid %" PRIu64
++                               ", CPU accesses trapped %" PRIu64 " (%" PRIu64
++                               " wrote back), %" PRIu64 " px cleared on the "
++                               "GPU only",
++                               s->gl_zlazy ? "on" : "off", s->gl_zlazy_rel,
++                               s->gl_zg_arms, s->gl_zg_traps, s->gl_zg_back,
++                               s->gl_zclr_px);
++        for (k = 0; k < R350_GLZD_MAX; k++) {
++            static const char *const zd[R350_GLZD_MAX] = {
++                [R350_GLZD_PARK] = "not kept at a release",
++                [R350_GLZD_STALE] = "kept, then stale",
++                [R350_GLZD_OTHER] = "another depth buffer or drawn into",
++                [R350_GLZD_SOFT] = "software path",
++                [R350_GLZD_WRITER] = "2D, CP or MM_DATA write",
++                [R350_GLZD_GUARD] = "guest CPU access",
++                [R350_GLZD_RESET] = "reset, backend or grown target",
++                [R350_GLZD_VERIFY] = "gl=verify",
++            };
++
++            if (s->gl_zdrop_why[k]) {
++                g_string_append_printf(out, "\n  dropped by %s: %" PRIu64,
++                                       zd[k], s->gl_zdrop_why[k]);
++            }
++        }
+     }
+     if (s->gl_addblend) {
+         /*
+diff --git a/hw/display/ati_r350_2d.c b/hw/display/ati_r350_2d.c
+index 16a761eea8..4332afca15 100644
+--- a/hw/display/ati_r350_2d.c
++++ b/hw/display/ati_r350_2d.c
+@@ -830,7 +830,7 @@ static void ati_r350_2d_scale_run(ATIR350State *s,
+      * `src_bpp`, which is why this sits after the datatype switch rather
+      * than at the top; nothing above reads VRAM.
+      */
+-    if (unlikely(s->gl_res || s->gl_tex_any)) {
++    if (unlikely(s->gl_res || s->gl_tex_any || s->gl_zres)) {
+         bool was_res = s->gl_res;
+         uint64_t px0 = s->gl_flush_px;
+         uint32_t rows = (((uint32_t)op->h * op->y_inc) >> 12) + 1;
+@@ -1010,7 +1010,7 @@ void ati_r350_2d_blt(ATIR350State *s)
+      * the last row the blit can reach -- because too wide only costs a
+      * flush, while too narrow is the silent kind of wrong.
+      */
+-    if (unlikely(s->gl_res || s->gl_tex_any)) {
++    if (unlikely(s->gl_res || s->gl_tex_any || s->gl_zres)) {
+         int bpp = ati_r350_bpp_from_dp_datatype(s);
+         uint32_t ds = s->dst_pitch_bytes ? s->dst_pitch : s->dst_pitch * bpp;
+         uint32_t ss = s->src_pitch_bytes ? s->src_pitch : s->src_pitch * bpp;
+@@ -1169,7 +1169,7 @@ bool ati_r350_host_data_flush(ATIR350State *s)
+      * transfer, not this chunk, because `dst_y`/`dst_height` are the
+      * transfer's and the chunk position is only where it has got to.
+      */
+-    if (unlikely(s->gl_res || s->gl_tex_any)) {
++    if (unlikely(s->gl_res || s->gl_tex_any || s->gl_zres)) {
+         bool was_res = s->gl_res;
+         uint64_t px0 = s->gl_flush_px;
+ 
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index e498d475fd..7109b26b13 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -1320,7 +1320,7 @@ static bool r300_zb_pixel(ATIR350State *s, const R300DrawState *d,
+  * ZB_ZMASK_PITCH pixels: a 640x480 clear is 600 dwords.
+  */
+ static bool r300_gl_zclear(ATIR350State *s, uint32_t first, uint32_t n,
+-                           unsigned bw, uint32_t clr);
++                           unsigned bw, uint32_t clr, int *keep);
+ 
+ void ati_r350_r300_clear_zmask(ATIR350State *s, uint32_t first, uint32_t n,
+                                uint32_t val)
+@@ -1333,6 +1333,7 @@ void ati_r350_r300_clear_zmask(ATIR350State *s, uint32_t first, uint32_t n,
+     unsigned zfmt = s->regs[R300_ZB_FORMAT >> 2] & 0xf;
+     uint32_t i, off;
+     unsigned x, y, k;
++    int keep[4];
+ 
+     if (val || !bw || !((zp >> 2) & 0xfff) ||
+         (zfmt != R300_ZB_FORMAT_24_8 && zfmt != R300_ZB_FORMAT_16) ||
+@@ -1347,13 +1348,20 @@ void ati_r350_r300_clear_zmask(ATIR350State *s, uint32_t first, uint32_t n,
+     s->zb.aa = smp == 2;
+     s->zb.z16 = zfmt == R300_ZB_FORMAT_16;
+     n = MIN(n, 0x100000);
+-    /* a GPU copy of this buffer is cleared alike; any other goes back */
+-    r300_gl_zclear(s, first, n, bw, s->zb.z16 ? clr & 0xffff : clr);
++    /*
++     * A GPU copy of this buffer is cleared alike; any other goes back.
++     * Inside `keep` the copy is newer and VRAM is left to it.
++     */
++    r300_gl_zclear(s, first, n, bw, s->zb.z16 ? clr & 0xffff : clr, keep);
+     for (i = first; i < first + n; i++) {
+         unsigned bx = (i % bw) * 32, by = (i / bw) * 16;
+ 
+         for (y = by; y < by + 16; y++) {
+             for (x = bx; x < bx + 32; x++) {
++                if ((int)x >= keep[0] && (int)x < keep[2] &&
++                    (int)y >= keep[1] && (int)y < keep[3]) {
++                    continue;
++                }
+                 if (s->zb.z16) {
+                     /* the linear layout r300_zb_pixel() uses */
+                     uint32_t a = off + (y * s->zb.pitch + x) * 2;
+@@ -5796,6 +5804,37 @@ static void r300_gl_discard(ATIR350State *s)
+  * stores do not: the depth buffer is not displayed. A copy is never
+  * parked under gl=verify, where the software path owns VRAM, nor when
+  * the texture cache does not use the dirty bitmap (gl-texlife).
++ *
++ * KEPT UNWRITTEN (gl-depth-resident=on, the default). Nothing outside
++ * the 3D engine reads a depth buffer except to pick, so the write-back
++ * at every release is replaced by one at the first READ, and the copy
++ * stays newer than VRAM across releases. Every reader is then a hook:
++ *
++ *   the guest CPU            the DEPTH GUARD (ati_r350.c): an MMIO
++ *                            window over the copy's pages, laid at a
++ *                            release after which the guest may run
++ *                            (r300_gl_zkeep()). An access to the Z bytes
++ *                            writes the copy back, drops it and lifts
++ *                            the guard; then the access is done on VRAM.
++ *                            The release that lays the guard still
++ *                            writes back, because each vCPU drops its
++ *                            TLB entries for those pages only at its
++ *                            next exit; the deferral starts after it.
++ *   the 2D engine, MM_DATA,  ati_r350_gl_sync() writes the copy back
++ *   CP fetches, sampling     and keeps it; ati_r350_gl_wrote() drops it
++ *   the software rasterizer  r300_gl_zsoft(): written back when the test
++ *                            is on, dropped when the draw writes Z or
++ *                            its colour lands in the copy's bytes
++ *   a draw rendering colour  r300_gl_bind()
++ *   into the copy's bytes
++ *   3D_CLEAR_ZMASK           cleared on the GPU; VRAM inside the seeded
++ *                            rectangle is left to the copy, which is
++ *                            newer there (r300_gl_zclear()'s `keep`)
++ *
++ * Behind the guard the dirty bitmap says nothing the guard does not, so
++ * r300_gl_zepoch() ignores it there. A release before the guard is laid
++ * (a target change or a fallback inside a burst) writes back and parks
++ * as above. gl=verify never keeps a copy unwritten.
+  */
+ static bool r300_gl_zspan(ATIR350State *s, uint32_t *lo, uint32_t *hi)
+ {
+@@ -5932,9 +5971,10 @@ static void r300_gl_zflush(ATIR350State *s)
+ }
+ 
+ /* forget the GPU's copy, WITHOUT writing it back */
+-static void r300_gl_zdrop(ATIR350State *s)
++static void r300_gl_zdrop(ATIR350State *s, ATIR350GlZDrop why)
+ {
+     s->gl_zdropped += s->gl_zres;
++    s->gl_zdrop_why[why] += s->gl_zres;
+     s->gl_zres = false;
+     s->gl_zpark = false;
+     s->gl_ztaint = false;
+@@ -5943,11 +5983,11 @@ static void r300_gl_zdrop(ATIR350State *s)
+ }
+ 
+ /* back into VRAM and forgotten: before anything else works on the buffer */
+-static void r300_gl_zback(ATIR350State *s)
++static void r300_gl_zback(ATIR350State *s, ATIR350GlZDrop why)
+ {
+     if (s->gl_zres) {
+         r300_gl_zflush(s);
+-        r300_gl_zdrop(s);
++        r300_gl_zdrop(s, why);
+     }
+ }
+ 
+@@ -5968,17 +6008,17 @@ static void r300_gl_zpark(ATIR350State *s)
+     }
+     if (s->gl_mode == R350_GL_VERIFY || s->gl_ztaint ||
+         s->gl_texlife != R350_TEXLIFE_DIRTY || !r300_gl_zspan(s, &lo, &hi)) {
+-        r300_gl_zdrop(s);
++        r300_gl_zdrop(s, R350_GLZD_PARK);
+         return;
+     }
+     npg = r300_gl_pages(s, lo, hi - lo);
+     if (npg > R300_GL_ZPARK_PAGES || r300_gl_range_dirty(s, lo, npg)) {
+-        r300_gl_zdrop(s);
++        r300_gl_zdrop(s, R350_GLZD_PARK);
+         return;
+     }
+     smp_mb(); /* the bits before scan_seq; pairs with the refresh */
+     if (qatomic_read(&s->scan_seq) & 1) {
+-        r300_gl_zdrop(s);
++        r300_gl_zdrop(s, R350_GLZD_PARK);
+         return;
+     }
+     s->gl_zpark = true;
+@@ -6003,6 +6043,12 @@ static bool r300_gl_zcurrent(ATIR350State *s)
+     return s->gl_zres && s->gl_zepoch == s->gl_epoch;
+ }
+ 
++/* the depth guard traps every access to [lo, hi) */
++static bool r300_gl_zguarded(const ATIR350State *s, uint32_t lo, uint32_t hi)
++{
++    return s->zg_on && s->zg_zlo <= lo && hi <= s->zg_zhi;
++}
++
+ /* the dirty pages a refresh handed over, against the copy; tex lock held */
+ static void r300_gl_zepoch(ATIR350State *s, const unsigned long *pages)
+ {
+@@ -6012,12 +6058,17 @@ static void r300_gl_zepoch(ATIR350State *s, const unsigned long *pages)
+     if (!r300_gl_zspan(s, &lo, &hi)) {
+         return;
+     }
++    if (r300_gl_zguarded(s, lo, hi)) {
++        /* the guard saw every CPU access to these pages */
++        s->gl_zepoch = s->gl_epoch;
++        return;
++    }
+     p1 = ((uint64_t)hi + (1u << s->gl_pgbits) - 1) >> s->gl_pgbits;
+     for (p = lo >> s->gl_pgbits; p < p1; p++) {
+         if (test_bit(p, pages)) {
+             if (s->gl_zpark) {
+                 s->gl_zstale++;
+-                r300_gl_zdrop(s);
++                r300_gl_zdrop(s, R350_GLZD_STALE);
+             } else {
+                 s->gl_ztaint = true;
+             }
+@@ -6034,6 +6085,130 @@ static bool r300_gl_zsame(const ATIR350State *s)
+            s->gl_z_aa == s->zb.aa && s->gl_z_z16 == s->zb.z16;
+ }
+ 
++/* a release after which the guest CPU may run */
++static bool r300_gl_rel_guest(ATIR350GlRel why)
++{
++    return why == R350_GLR_SCANOUT || why == R350_GLR_RING ||
++           why == R350_GLR_IB || why == R350_GLR_FIFO ||
++           why == R350_GLR_FENCE;
++}
++
++/*
++ * gl-depth-resident: may the copy stay on the GPU, unwritten, across
++ * this release? Only behind the guard. Laying the guard down is a
++ * memory transaction whose TLB flush reaches each vCPU at its next
++ * exit, so the release that lays it writes the copy back as before and
++ * the deferral starts at the next one.
++ */
++static bool r300_gl_zkeep(ATIR350State *s, ATIR350GlRel why)
++{
++    uint64_t pg = (uint64_t)1 << s->gl_pgbits;
++    uint32_t lo, hi;
++
++    if (!s->gl_zlazy || s->gl_mode == R350_GL_VERIFY ||
++        !r300_gl_zspan(s, &lo, &hi)) {
++        return false;
++    }
++    if (r300_gl_zguarded(s, lo, hi)) {
++        s->gl_zlazy_rel++;
++        return true;
++    }
++    if (!r300_gl_rel_guest(why)) {
++        return false;
++    }
++    r300_gl_zflush(s);
++    if (!s->gl_zres ||
++        !ati_r350_zguard_arm(s, lo & ~(pg - 1), ROUND_UP((uint64_t)hi, pg),
++                             lo, hi)) {
++        return false;
++    }
++    s->gl_zg_arms++;
++    s->gl_ztaint = false;
++    return true;
++}
++
++/* the colour target is being given back: what becomes of the depth copy */
++static void r300_gl_zrelease(ATIR350State *s, ATIR350GlRel why)
++{
++    if (!s->gl_zres) {
++        return;
++    }
++    if (why == R350_GLR_RESET || why == R350_GLR_BACKEND ||
++        why == R350_GLR_2D) {
++        r300_gl_zback(s, R350_GLZD_RESET);
++        return;
++    }
++    if (r300_gl_zkeep(s, why)) {
++        return;
++    }
++    r300_gl_zflush(s);
++    r300_gl_zpark(s);
++}
++
++/*
++ * The software path is about to run a draw: it reads the Z buffer in
++ * VRAM when the test is on and writes it when the draw changes it.
++ * With the copy kept across releases, colour stores into its range
++ * are writers too.
++ */
++static bool r300_gl_zwrites(const ATIR350State *s);
++
++static void r300_gl_zsoft(ATIR350State *s, const R300DrawState *d,
++                          const R300Vtx *vb, unsigned nvtx, unsigned prim)
++{
++    uint32_t lo, hi;
++    int x0, y0, x1, y1;
++    bool empty;
++
++    if (!s->gl_zres) {
++        return;
++    }
++    if (s->zb.z_en) {
++        r300_gl_zflush(s);
++        if (r300_gl_zwrites(s)) {
++            r300_gl_zdrop(s, R350_GLZD_SOFT);
++        }
++        return;
++    }
++    if (!s->gl_zlazy || !r300_gl_zspan(s, &lo, &hi) || !nvtx) {
++        return;
++    }
++    if (!r300_cap_rect(s, d, vb, nvtx, prim, &x0, &y0, &x1, &y1, &empty)) {
++        if (empty) {
++            return;
++        }
++        y0 = MAX(d->sc_y0, 0);
++        y1 = d->sc_y1 + 1;
++    }
++    if (y1 > y0 && d->dst_off + (uint64_t)y0 * d->dst_pitch < hi &&
++        d->dst_off + (uint64_t)y1 * d->dst_pitch > lo) {
++        r300_gl_zback(s, R350_GLZD_SOFT);
++    }
++}
++
++/*
++ * The guest CPU is about to access [off, off+len) through the depth
++ * guard, with the engine held. An access to the copy's bytes writes it
++ * back and gives it up, so the access then sees exactly what the
++ * software path would have left; one to the rest of a guarded page
++ * changes nothing. True when the guard can be lifted.
++ */
++bool ati_r350_gl_zguard(ATIR350State *s, uint32_t off, unsigned len)
++{
++    uint32_t lo, hi;
++
++    if (!s->gl_zres || !r300_gl_zspan(s, &lo, &hi)) {
++        return true;
++    }
++    if (off + len <= lo || off >= hi) {
++        return false;
++    }
++    s->gl_zg_traps++;
++    s->gl_zg_back += s->gl_zdx1 > s->gl_zdx0 && s->gl_zdy1 > s->gl_zdy0;
++    r300_gl_zback(s, R350_GLZD_GUARD);
++    return true;
++}
++
+ /* seed [x0,x1) x [y0,y1) of the depth buffer from VRAM */
+ static bool r300_gl_zseed(ATIR350State *s, int x0, int y0, int x1, int y1)
+ {
+@@ -6066,7 +6241,8 @@ static bool r300_gl_zbind(ATIR350State *s, int x0, int y0, int x1, int y1)
+     unsigned k, n = 0;
+ 
+     if (s->gl_zres && !r300_gl_zsame(s)) {
+-        r300_gl_zback(s);               /* another depth buffer entirely */
++        /* another depth buffer entirely */
++        r300_gl_zback(s, R350_GLZD_OTHER);
+     }
+     if (s->gl_zres && s->gl_zpark) {
+         if (r300_gl_zcurrent(s)) {
+@@ -6074,7 +6250,7 @@ static bool r300_gl_zbind(ATIR350State *s, int x0, int y0, int x1, int y1)
+             s->gl_zkept++;
+         } else {
+             s->gl_zstale += s->gl_zres;
+-            r300_gl_zdrop(s);
++            r300_gl_zdrop(s, R350_GLZD_STALE);
+         }
+     }
+     if (!s->gl_zres) {
+@@ -6112,7 +6288,7 @@ static bool r300_gl_zbind(ATIR350State *s, int x0, int y0, int x1, int y1)
+     for (k = 0; k < n; k++) {
+         if (!r300_gl_zseed(s, strip[k].x0, strip[k].y0,
+                            strip[k].x1, strip[k].y1)) {
+-            r300_gl_zback(s);
++            r300_gl_zback(s, R350_GLZD_RESET);
+             return false;
+         }
+     }
+@@ -6127,17 +6303,25 @@ static bool r300_gl_zbind(ATIR350State *s, int x0, int y0, int x1, int y1)
+  * merged into one rectangle. A copy of another buffer, or one a clear
+  * fails on, goes back first so it cannot later overwrite the cleared
+  * words. False when there was nothing to clear on the GPU.
++ *
++ * A copy kept behind the depth guard is newer than VRAM wherever the
++ * clear covers its seeded rectangle, so there the caller leaves VRAM
++ * alone: *keep is set to that rectangle, and the drawn one grows over
++ * the cleared tiles inside it. Otherwise *keep is empty.
+  */
+ static bool r300_gl_zclear(ATIR350State *s, uint32_t first, uint32_t n,
+-                           unsigned bw, uint32_t clr)
++                           unsigned bw, uint32_t clr, int *keep)
+ {
+-    uint32_t i = first, end = first + n;
++    uint32_t i = first, end = first + n, lo, hi;
++    int cx0, cy0, cx1, cy1;
+ 
++    keep[0] = keep[1] = keep[2] = keep[3] = 0;
+     if (!s->gl_zres || !s->gl_ctx) {
+         return false;
+     }
+     if (!r300_gl_zsame(s) || s->gl_mode == R350_GL_VERIFY) {
+-        r300_gl_zback(s);
++        r300_gl_zback(s, s->gl_mode == R350_GL_VERIFY ? R350_GLZD_VERIFY
++                                                      : R350_GLZD_OTHER);
+         return false;
+     }
+     while (i < end) {
+@@ -6157,12 +6341,45 @@ static bool r300_gl_zclear(ATIR350State *s, uint32_t first, uint32_t n,
+         if (x1 > x0 && y1 > y0 &&
+             !ati_r350_gl_zclear(s->gl_ctx, x0, y0, x1 - x0, y1 - y0, clr,
+                                 s->gl_z_z16 ? 2 : 1)) {
+-            r300_gl_zback(s);
++            r300_gl_zback(s, R350_GLZD_RESET);
+             return false;
+         }
+         i += rows * cnt;
+     }
+     s->gl_zclears++;
++    if (!s->gl_zlazy || !n || !r300_gl_zspan(s, &lo, &hi) ||
++        !r300_gl_zguarded(s, lo, hi)) {
++        return true;
++    }
++    /* the cleared tiles' bounding box, inside the seeded rectangle */
++    cy0 = (first / bw) * 16;
++    cy1 = ((end - 1) / bw + 1) * 16;
++    if ((end - 1) / bw > first / bw) {
++        cx0 = 0;
++        cx1 = bw * 32;
++    } else {
++        cx0 = (first % bw) * 32;
++        cx1 = ((end - 1) % bw + 1) * 32;
++    }
++    cx0 = MAX(cx0, s->gl_zvx0);
++    cy0 = MAX(cy0, s->gl_zvy0);
++    cx1 = MIN(cx1, s->gl_zvx1);
++    cy1 = MIN(cy1, s->gl_zvy1);
++    if (cx1 <= cx0 || cy1 <= cy0) {
++        return true;
++    }
++    if (s->gl_zdx1 <= s->gl_zdx0 || s->gl_zdy1 <= s->gl_zdy0) {
++        s->gl_zdx0 = cx0; s->gl_zdy0 = cy0;
++        s->gl_zdx1 = cx1; s->gl_zdy1 = cy1;
++    } else {
++        s->gl_zdx0 = MIN(s->gl_zdx0, cx0);
++        s->gl_zdy0 = MIN(s->gl_zdy0, cy0);
++        s->gl_zdx1 = MAX(s->gl_zdx1, cx1);
++        s->gl_zdy1 = MAX(s->gl_zdy1, cy1);
++    }
++    keep[0] = s->gl_zvx0; keep[1] = s->gl_zvy0;
++    keep[2] = s->gl_zvx1; keep[3] = s->gl_zvy1;
++    s->gl_zclr_px += (uint64_t)(cx1 - cx0) * (cy1 - cy0);
+     return true;
+ }
+ 
+@@ -6412,13 +6629,7 @@ void ati_r350_gl_release(ATIR350State *s, ATIR350GlRel why)
+         r300_gl_texdrop(s);
+     }
+     if (s->gl_res) {
+-        r300_gl_zflush(s);
+-        if (why == R350_GLR_RESET || why == R350_GLR_BACKEND ||
+-            why == R350_GLR_2D) {
+-            r300_gl_zdrop(s);
+-        } else {
+-            r300_gl_zpark(s);
+-        }
++        r300_gl_zrelease(s, why);
+         px = s->gl_flush_px;
+         r300_gl_flush(s);
+         r300_gl_discard(s);
+@@ -6442,7 +6653,7 @@ void ati_r350_gl_reset(ATIR350State *s)
+ {
+     ati_r350_gl_release(s, R350_GLR_RESET);
+     r300_gl_texdrop(s);
+-    r300_gl_zdrop(s);
++    r300_gl_zdrop(s, R350_GLZD_RESET);
+ }
+ 
+ /*
+@@ -6462,10 +6673,14 @@ void ati_r350_gl_sync(ATIR350State *s, uint32_t off, uint32_t len)
+         return;
+     }
+     if ((r300_gl_span(s, &lo, &hi) && off + len > lo && off < hi) ||
+-        (s->gl_res && r300_gl_zspan(s, &lo, &hi) &&
++        (!s->gl_zlazy && s->gl_res && r300_gl_zspan(s, &lo, &hi) &&
+          off + len > lo && off < hi)) {
+         ati_r350_gl_release(s, R350_GLR_READ);
+     }
++    if (s->gl_zres && r300_gl_zspan(s, &lo, &hi) &&
++        off + len > lo && off < hi) {
++        r300_gl_zflush(s);              /* a kept copy stays */
++    }
+     ati_r350_gl_leave(s, claimed);
+ }
+ 
+@@ -6493,7 +6708,7 @@ void ati_r350_gl_wrote(ATIR350State *s, uint32_t off, uint32_t len)
+         /* written back by the sync above if it was newer; now stale */
+         if (ati_r350_gl_enter(s, &claimed)) {
+             if (r300_gl_zspan(s, &lo, &hi) && off + len > lo && off < hi) {
+-                r300_gl_zback(s);
++                r300_gl_zback(s, R350_GLZD_WRITER);
+             }
+             ati_r350_gl_leave(s, claimed);
+         }
+@@ -6534,7 +6749,7 @@ static bool r300_gl_bind(ATIR350State *s, const R300DrawState *d,
+         s->gl_tex_w = MAX(x1, s->gl_tex_w);
+         s->gl_tex_h = MAX(y1, s->gl_tex_h);
+         r300_gl_discard(s);
+-        r300_gl_zdrop(s);
++        r300_gl_zdrop(s, R350_GLZD_RESET);
+     }
+     for (i = 0; s->gl_texlife != R350_TEXLIFE_NEVER &&
+                 i < s->gl_tex_n; i++) {
+@@ -6548,6 +6763,16 @@ static bool r300_gl_bind(ATIR350State *s, const R300DrawState *d,
+             s->gl_tex[i].up = false;
+         }
+     }
++    if (s->gl_zlazy && s->gl_zres) {
++        uint32_t zlo, zhi;
++
++        /* rendering into the bytes of the depth copy */
++        if (r300_gl_zspan(s, &zlo, &zhi) &&
++            d->dst_off + (uint64_t)y0 * d->dst_pitch < zhi &&
++            d->dst_off + (uint64_t)y1 * d->dst_pitch > zlo) {
++            r300_gl_zback(s, R350_GLZD_OTHER);
++        }
++    }
+     s->gl_res = true;
+     s->gl_res_off = d->dst_off;
+     s->gl_res_pitch = d->dst_pitch;
+@@ -8278,7 +8503,7 @@ static R300GlOutcome r300_gl_prims(ATIR350State *s, R300DrawState *d,
+         if (gpuz) {
+             /* the software path wrote the Z buffer in VRAM too */
+             r300_gl_zverify(s, x0, y0, w, h);
+-            r300_gl_zdrop(s);
++            r300_gl_zdrop(s, R350_GLZD_VERIFY);
+         }
+         return R300_GL_DRAWN;
+     }
+@@ -8839,7 +9064,7 @@ static void r300_run_prims_locked(ATIR350State *s, R300DrawState *d,
+      * target back first. Chess's compositor does exactly this -- it
+      * samples the resolve buffer the board was rendered into.
+      */
+-    if (unlikely(s->gl_res)) {
++    if (unlikely(s->gl_res || s->gl_zres)) {
+         unsigned u;
+ 
+         for (u = 0; u < R300_TEX_UNITS; u++) {
+@@ -8857,6 +9082,7 @@ static void r300_run_prims_locked(ATIR350State *s, R300DrawState *d,
+     }
+     if (s->cap_fp && s->cap_arm && nvtx) {
+         ati_r350_gl_release(s, R350_GLR_FALLBACK);
++        r300_gl_zsoft(s, d, vb, nvtx, prim);
+         r300_cap_draw(s, d, vb, nvtx, prim);
+         return;
+     }
+@@ -8872,7 +9098,7 @@ static void r300_run_prims_locked(ATIR350State *s, R300DrawState *d,
+              * still goes through the software path, shading nothing.
+              */
+             if (!gpuz && s->zb.z_en && s->zb.z_wr) {
+-                r300_gl_zback(s);
++                r300_gl_zback(s, R350_GLZD_SOFT);
+                 d->wmask = 0;
+                 r300_raster_prims(s, d, vb, nvtx, prim);
+             }
+@@ -8892,10 +9118,8 @@ static void r300_run_prims_locked(ATIR350State *s, R300DrawState *d,
+     }
+     /* the software rasterizer writes VRAM the GPU copy shadows */
+     ati_r350_gl_release(s, R350_GLR_FALLBACK);
+-    if (s->gl_zres && r300_gl_zwrites(s)) {
+-        /* ... and the depth buffer the parked one does */
+-        r300_gl_zdrop(s);
+-    }
++    /* ... and reads or writes the depth buffer a kept one does */
++    r300_gl_zsoft(s, d, vb, nvtx, prim);
+     if (d->cb_host) {
+         r300_raster_gart(s, d, vb, nvtx, prim);
+         return;
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index c5d2326dea..aefca7183e 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -178,6 +178,19 @@ typedef enum ATIR350GlRel {
+     R350_GLR_MAX
+ } ATIR350GlRel;
+ 
++/* why the GPU's copy of the depth buffer was given up */
++typedef enum ATIR350GlZDrop {
++    R350_GLZD_PARK,         /* could not be kept across a release */
++    R350_GLZD_STALE,        /* kept, then VRAM under it changed */
++    R350_GLZD_OTHER,        /* another depth buffer, or drawn into */
++    R350_GLZD_SOFT,         /* the software path wrote Z */
++    R350_GLZD_WRITER,       /* 2D engine, CP or MM_DATA wrote its range */
++    R350_GLZD_GUARD,        /* the guest CPU touched it */
++    R350_GLZD_RESET,        /* reset, backend failure, target grown */
++    R350_GLZD_VERIFY,       /* gl=verify */
++    R350_GLZD_MAX
++} ATIR350GlZDrop;
++
+ /*
+  * WHICH 2D path ended the residency. R350_GLR_2D above lumps three
+  * unrelated operations together, and they call for opposite fixes: a
+@@ -794,6 +807,21 @@ struct ATIR350State {
+     size_t gl_zstage_n, gl_zv_n;
+     uint64_t gl_zdrawn, gl_zflushes, gl_zflush_px, gl_zseed_px;
+     uint64_t gl_zclears, gl_zkept, gl_zstale, gl_zdropped;
++    uint64_t gl_zdrop_why[R350_GLZD_MAX];
++    /*
++     * "gl-depth-resident": the copy stays on the GPU across releases and
++     * goes back to VRAM only when something reads it. The guest CPU's
++     * accesses are trapped by the DEPTH GUARD, a window over the
++     * aperture at [zg_lo, zg_hi) laid over the Z buffer's pages; zg_zlo
++     * and zg_zhi are the Z bytes inside it. Changed with the BQL and the
++     * engine both held. See "GL-OWNED DEPTH BUFFER".
++     */
++    bool gl_zlazy;
++    bool zg_ready, zg_on;
++    MemoryRegion zg_io, zg_win;
++    uint32_t zg_lo, zg_hi, zg_zlo, zg_zhi;
++    uint64_t gl_zlazy_rel, gl_zg_arms, gl_zg_traps, gl_zg_back;
++    uint64_t gl_zclr_px;        /* cleared on the GPU only */
+     /* gl=verify over the depth buffer, classed as the colour is */
+     uint64_t gl_vz_draws, gl_vz_px, gl_vz_diff, gl_vz_cover_px, gl_vz_cover;
+     /*
+@@ -1108,6 +1136,18 @@ void ati_r350_gl_epoch_apply(ATIR350State *s);
+  */
+ bool ati_r350_gl_admit(ATIR350State *s, uint32_t off, uint32_t len);
+ 
++/*
++ * The depth guard (see "GL-OWNED DEPTH BUFFER" in ati_r350_3d.c).
++ * ati_r350_zguard_arm() lays it over [lo, hi), page aligned, taking the
++ * BQL if the caller does not hold it; the engine must be this thread's.
++ * ati_r350_gl_zguard() is the trap's half in the draw code: the guest
++ * CPU is about to access [off, off+len), the engine is held, and it
++ * returns true when the guard has nothing left to watch.
++ */
++bool ati_r350_zguard_arm(ATIR350State *s, uint32_t lo, uint32_t hi,
++                         uint32_t zlo, uint32_t zhi);
++bool ati_r350_gl_zguard(ATIR350State *s, uint32_t off, unsigned len);
++
+ bool ati_r350_on_engine(void);
+ /* ati_r350_vram_xor() on this thread uses `memo` from now on */
+ void ati_r350_swap_memo_bind(ATIR350SwapMemo *memo);
+@@ -1128,7 +1168,7 @@ void ati_r350_gl_leave(ATIR350State *s, bool claimed);
+ static inline void ati_r350_gl_touch(ATIR350State *s, uint32_t off,
+                                      uint32_t len)
+ {
+-    if (unlikely(s->gl_res)) {
++    if (unlikely(s->gl_res || s->gl_zres)) {
+         ati_r350_gl_sync(s, off, len);
+     }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

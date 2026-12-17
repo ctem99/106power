@@ -1,0 +1,59 @@
+From 6ec8de0ded88c3e7be6ac2a84779de0a19478e57 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 27 Sep 2026 19:49:37 +0200
+Subject: [PATCH] hw/display/ati_r350: RB3D discard does not skip the depth
+ test
+
+DISCARD_SRC_PIXELS is a blender decision and the blender runs after
+the depth and stencil test: a discarded fragment keeps its Z and
+stencil writes and only skips the colour write.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 6ec8de0ded88c3e7be6ac2a84779de0a19478e57
+---
+ hw/display/ati_r350_3d.c | 20 +++++++++++---------
+ 1 file changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 4dee971f6d..1e409e5d25 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -1382,11 +1382,19 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+                     continue;
+                 }
+             }
++            if (s->zb.z_en &&
++                !r300_zb_pixel(s, d, x, y,
++                               w0 * v0->z + w1 * v1->z + w2 * v2->z,
++                               back)) {
++                continue;
++            }
+             if (d->discard) {
+                 /*
+-                 * DISCARD_SRC_PIXELS: kill the fragment outright for
+-                 * source values that could not change the destination
+-                 * under the configured blend, before it costs a read.
++                 * DISCARD_SRC_PIXELS: skip the colour write for source
++                 * values that could not change the destination under
++                 * the configured blend, before it costs a read. The
++                 * blender runs after the depth and stencil test, so a
++                 * discarded fragment still writes Z.
+                  */
+                 bool a_zero = ca == 0.0f, a_one = ca == 1.0f;
+                 bool rgb_black = cr == 0.0f && cg == 0.0f && cb == 0.0f;
+@@ -1420,12 +1428,6 @@ static void r300_raster_tri(ATIR350State *s, const R300DrawState *d,
+                     continue;
+                 }
+             }
+-            if (s->zb.z_en &&
+-                !r300_zb_pixel(s, d, x, y,
+-                               w0 * v0->z + w1 * v1->z + w2 * v2->z,
+-                               back)) {
+-                continue;
+-            }
+             if (d->blend) {
+                 /*
+                  * READ_ENABLE clear means the blender does not fetch
+-- 
+2.54.0 (Apple Git-157)
+

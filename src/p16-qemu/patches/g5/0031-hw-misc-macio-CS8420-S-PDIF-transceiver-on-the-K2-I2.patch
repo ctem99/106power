@@ -1,0 +1,233 @@
+From b313007b9f051d6e3c8086686c9c4c1466e073d4 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 00:16:35 +0200
+Subject: [PATCH] hw/misc/macio: CS8420 S/PDIF transceiver on the K2 I2C bus
+
+The PowerMac7,x sound hardware has a CS8420 at address 0x10 next to
+the TAS3004. Mac OS X identifies it by its ID register, and when it
+does not answer drops the TAS3004 driver along with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu b313007b9f051d6e3c8086686c9c4c1466e073d4
+---
+ hw/misc/macio/cs8420.c         | 127 +++++++++++++++++++++++++++++++++
+ hw/misc/macio/macio.c          |   4 +-
+ hw/misc/macio/meson.build      |   2 +-
+ hw/misc/macio/trace-events     |   3 +
+ include/hw/misc/macio/cs8420.h |  15 ++++
+ 5 files changed, 149 insertions(+), 2 deletions(-)
+ create mode 100644 hw/misc/macio/cs8420.c
+ create mode 100644 include/hw/misc/macio/cs8420.h
+
+diff --git a/hw/misc/macio/cs8420.c b/hw/misc/macio/cs8420.c
+new file mode 100644
+index 0000000000..73b81d3a03
+--- /dev/null
++++ b/hw/misc/macio/cs8420.c
+@@ -0,0 +1,127 @@
++/*
++ * Cirrus Logic CS8420 digital audio sample rate converter / S/PDIF
++ * transceiver ("Topaz") on the K2 I2C bus
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/i2c/i2c.h"
++#include "hw/misc/macio/cs8420.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "trace.h"
++
++#define CS8420_MAP_INCR     0x80
++#define CS8420_MAP_MASK     0x7f
++#define CS8420_ID_VERSION   0x7f
++/* ID 0001, revision 1 */
++#define CS8420_ID           0x11
++
++OBJECT_DECLARE_SIMPLE_TYPE(CS8420State, CS8420)
++
++struct CS8420State {
++    I2CSlave parent_obj;
++
++    uint8_t map;
++    bool map_set;
++    uint8_t regs[0x80];
++};
++
++/* The first byte of a write sets the memory address pointer */
++static int cs8420_event(I2CSlave *i2c, enum i2c_event event)
++{
++    CS8420State *s = CS8420(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->map_set = false;
++    }
++    return 0;
++}
++
++static void cs8420_advance(CS8420State *s)
++{
++    s->map = (s->map & CS8420_MAP_INCR) |
++             ((s->map + 1) & CS8420_MAP_MASK);
++}
++
++static int cs8420_send(I2CSlave *i2c, uint8_t data)
++{
++    CS8420State *s = CS8420(i2c);
++    uint8_t reg;
++
++    if (!s->map_set) {
++        s->map = data;
++        s->map_set = true;
++        return 0;
++    }
++    reg = s->map & CS8420_MAP_MASK;
++    trace_cs8420_write(reg, data);
++    if (reg != CS8420_ID_VERSION) {
++        s->regs[reg] = data;
++    }
++    if (s->map & CS8420_MAP_INCR) {
++        cs8420_advance(s);
++    }
++    return 0;
++}
++
++static uint8_t cs8420_recv(I2CSlave *i2c)
++{
++    CS8420State *s = CS8420(i2c);
++    uint8_t val = s->regs[s->map & CS8420_MAP_MASK];
++
++    if (s->map & CS8420_MAP_INCR) {
++        cs8420_advance(s);
++    }
++    return val;
++}
++
++static void cs8420_reset(DeviceState *dev)
++{
++    CS8420State *s = CS8420(dev);
++
++    s->map = 0;
++    s->map_set = false;
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[CS8420_ID_VERSION] = CS8420_ID;
++}
++
++static const VMStateDescription vmstate_cs8420 = {
++    .name = TYPE_CS8420,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, CS8420State),
++        VMSTATE_UINT8(map, CS8420State),
++        VMSTATE_BOOL(map_set, CS8420State),
++        VMSTATE_BUFFER(regs, CS8420State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void cs8420_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
++
++    k->event = cs8420_event;
++    k->send = cs8420_send;
++    k->recv = cs8420_recv;
++    device_class_set_legacy_reset(dc, cs8420_reset);
++    dc->vmsd = &vmstate_cs8420;
++}
++
++static const TypeInfo cs8420_info = {
++    .name          = TYPE_CS8420,
++    .parent        = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(CS8420State),
++    .class_init    = cs8420_class_init,
++};
++
++static void cs8420_register_types(void)
++{
++    type_register_static(&cs8420_info);
++}
++
++type_init(cs8420_register_types)
+diff --git a/hw/misc/macio/macio.c b/hw/misc/macio/macio.c
+index 3a2826c6aa..c0ae0d032c 100644
+--- a/hw/misc/macio/macio.c
++++ b/hw/misc/macio/macio.c
+@@ -34,6 +34,7 @@
+ #include "hw/char/escc.h"
+ #include "hw/misc/macio/macio.h"
+ #include "hw/misc/macio/tas3004.h"
++#include "hw/misc/macio/cs8420.h"
+ #include "hw/i2c/i2c.h"
+ #include "hw/intc/heathrow_pic.h"
+ #include "trace.h"
+@@ -291,7 +292,7 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
+     sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev,
+                        ns->k2 ? K2_ESCCA_IRQ : NEWWORLD_ESCCA_IRQ));
+ 
+-    /* K2 I2C with the TAS3004 equalizer, FCRs and the I2S-a cell */
++    /* K2 I2C with the TAS3004 and CS8420, FCRs and the I2S-a cell */
+     if (ns->k2) {
+         if (!audio_be_check(&ns->audio_be, errp)) {
+             return;
+@@ -304,6 +305,7 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
+         ns->sound.audio_be = ns->audio_be;
+         ns->sound.codec = i2c_slave_create_simple(ns->i2c.bus, TYPE_TAS3004,
+                                                   TAS3004_I2C_ADDR);
++        i2c_slave_create_simple(ns->i2c.bus, TYPE_CS8420, CS8420_I2C_ADDR);
+         k2_sound_register_dma(&ns->sound, &s->dbdma,
+                               qdev_get_gpio_in(pic_dev, K2_I2S_TX_DMA_IRQ),
+                               qdev_get_gpio_in(pic_dev, K2_I2S_RX_DMA_IRQ));
+diff --git a/hw/misc/macio/meson.build b/hw/misc/macio/meson.build
+index c390e2ad06..651ac56652 100644
+--- a/hw/misc/macio/meson.build
++++ b/hw/misc/macio/meson.build
+@@ -5,6 +5,6 @@ macio_ss.add(when: 'CONFIG_MACIO_GPIO', if_true: files('gpio.c'))
+ macio_ss.add(when: 'CONFIG_MAC_DBDMA', if_true: files('mac_dbdma.c'))
+ macio_ss.add(when: 'CONFIG_MAC_PMU', if_true: files('pmu.c'))
+ macio_ss.add(when: 'CONFIG_KEYWEST_I2C', if_true: files('keywest_i2c.c'))
+-macio_ss.add(when: 'CONFIG_TAS3004', if_true: files('tas3004.c', 'k2_sound.c'))
++macio_ss.add(when: 'CONFIG_TAS3004', if_true: files('tas3004.c', 'cs8420.c', 'k2_sound.c'))
+ 
+ system_ss.add_all(when: 'CONFIG_MACIO', if_true: macio_ss)
+diff --git a/hw/misc/macio/trace-events b/hw/misc/macio/trace-events
+index 07e6390c18..0662a4885d 100644
+--- a/hw/misc/macio/trace-events
++++ b/hw/misc/macio/trace-events
+@@ -49,6 +49,9 @@ keywest_i2c_write(const char *n, uint64_t addr, uint32_t val) "%s W reg=0x%02"PR
+ # tas3004.c
+ tas3004_write(uint8_t subaddr, int pos, uint8_t val) "reg=0x%02x byte %d = 0x%02x"
+ 
++# cs8420.c
++cs8420_write(uint8_t reg, uint8_t val) "reg=0x%02x = 0x%02x"
++
+ # k2_sound.c
+ k2_fcr_read(uint32_t addr, uint32_t val) "0x%02x -> 0x%08x"
+ k2_fcr_write(uint32_t addr, uint32_t val) "0x%02x <- 0x%08x"
+diff --git a/include/hw/misc/macio/cs8420.h b/include/hw/misc/macio/cs8420.h
+new file mode 100644
+index 0000000000..0a2d829f56
+--- /dev/null
++++ b/include/hw/misc/macio/cs8420.h
+@@ -0,0 +1,15 @@
++/*
++ * Cirrus Logic CS8420 S/PDIF transceiver
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_MACIO_CS8420_H
++#define HW_MISC_MACIO_CS8420_H
++
++#define TYPE_CS8420 "cs8420"
++
++/* 7-bit I2C address on the K2 bus */
++#define CS8420_I2C_ADDR 0x10
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,45 @@
+From b37aa21f5022689577033aac153d585a50f64b58 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 26 Sep 2026 06:14:37 +0200
+Subject: [PATCH] hw/ppc/mac_newworld: PowerMac7,3 clock and bus frequencies
+
+The U3 machine reported the G4's 900 MHz CPU and 100 MHz bus. Use a
+2.0 GHz 970 with its processor bus at half the core clock, as on a
+PowerMac7,3. The timebase rate is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu b37aa21f5022689577033aac153d585a50f64b58
+---
+ hw/ppc/mac_newworld.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 36de83a258..dd54ce2b92 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -85,6 +85,9 @@
+ #define TBFREQ (25UL * 1000UL * 1000UL)
+ #define CLOCKFREQ (900UL * 1000UL * 1000UL)
+ #define BUSFREQ (100UL * 1000UL * 1000UL)
++/* PowerMac7,3: 2.0 GHz 970, processor bus at half the core clock */
++#define U3_CLOCKFREQ (2000UL * 1000UL * 1000UL)
++#define U3_BUSFREQ (1000UL * 1000UL * 1000UL)
+ 
+ #define NDRV_VGA_FILENAME "qemu_vga.ndrv"
+ 
+@@ -726,8 +729,10 @@ static void ppc_core99_init(MachineState *machine)
+     }
+     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_TBFREQ, tbfreq);
+     /* Mac OS X requires a "known good" clock-frequency value; pass it one. */
+-    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_CLOCKFREQ, CLOCKFREQ);
+-    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_BUSFREQ, BUSFREQ);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_CLOCKFREQ,
++                   machine_arch == ARCH_MAC99_U3 ? U3_CLOCKFREQ : CLOCKFREQ);
++    fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_BUSFREQ,
++                   machine_arch == ARCH_MAC99_U3 ? U3_BUSFREQ : BUSFREQ);
+     fw_cfg_add_i32(fw_cfg, FW_CFG_PPC_NVRAM_ADDR, nvram_addr);
+ 
+     /* MacOS NDRV VGA driver */
+-- 
+2.54.0 (Apple Git-157)
+

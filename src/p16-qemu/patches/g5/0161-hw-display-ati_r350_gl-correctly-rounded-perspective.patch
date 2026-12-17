@@ -1,0 +1,42 @@
+From 7124114d9602fc02faa748b92673c59211d65acf Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 4 Oct 2026 12:59:19 +0200
+Subject: [PATCH] hw/display/ati_r350_gl: correctly rounded perspective
+ reciprocal
+
+GLSL division is not correctly rounded; 1/x differed from the CPU's in
+about a fifth of cases on this host and moved perspective-interpolated
+colours and texture coordinates. One Newton step on the fma residual
+gives the rounded value.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 7124114d9602fc02faa748b92673c59211d65acf
+---
+ hw/display/ati_r350_gl.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati_r350_gl.c b/hw/display/ati_r350_gl.c
+index 1fe3d3b3d6..d066953bcb 100644
+--- a/hw/display/ati_r350_gl.c
++++ b/hw/display/ati_r350_gl.c
+@@ -1512,7 +1512,16 @@ static const char *fs_src =
+ "        precise float pq0 = w0 * f_inv.y;\n"
+ "        precise float pq1 = w1 * f_inv.z;\n"
+ "        precise float pq2 = w2 * f_inv.w;\n"
+-"        iq = 1.0 / (pq0 + pq1 + pq2);\n"
++"        precise float qs = pq0 + pq1 + pq2;\n"
++/*
++ * GLSL division is not correctly rounded, and here it decides a texel.
++ * One Newton step on the fma residual gives the rounded reciprocal; an
++ * infinite one is kept as it is.
++ */
++"        iq = 1.0 / qs;\n"
++"        precise float qe = fma(-qs, iq, 1.0);\n"
++"        precise float qr = fma(iq, qe, iq);\n"
++"        if (!isnan(qr)) iq = qr;\n"
+ "        w0 = pq0 * iq; w1 = pq1 * iq; w2 = pq2 * iq;\n"
+ "    }\n"
+ /*
+-- 
+2.54.0 (Apple Git-157)
+

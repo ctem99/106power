@@ -1,0 +1,80 @@
+From 72dc35c061a20dc0cc274e048e14e36012516191 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Thu, 24 Sep 2026 07:23:14 +0200
+Subject: [PATCH] hw/misc/macio: K2 PCI identity on the U3 machine
+
+A K2 mac-io is 106b:0041, revision 0x60 on the PowerMac7,3; the U3
+machine presented the KeyLargo's 106b:0022, revision 0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 72dc35c061a20dc0cc274e048e14e36012516191
+---
+ hw/misc/macio/macio.c         | 6 ++++++
+ hw/ppc/mac_newworld.c         | 1 +
+ include/hw/misc/macio/macio.h | 1 +
+ include/hw/pci/pci_ids.h      | 1 +
+ 4 files changed, 9 insertions(+)
+
+diff --git a/hw/misc/macio/macio.c b/hw/misc/macio/macio.c
+index 2813705c03..3905c9cf7a 100644
+--- a/hw/misc/macio/macio.c
++++ b/hw/misc/macio/macio.c
+@@ -271,6 +271,11 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
+         return;
+     }
+ 
++    if (ns->k2) {
++        pci_config_set_device_id(d->config, PCI_DEVICE_ID_APPLE_K2_MACIO);
++        pci_config_set_revision(d->config, 0x60);
++    }
++
+     /* OpenPIC */
+     qdev_prop_set_uint32(pic_dev, "model", OPENPIC_MODEL_KEYLARGO);
+     sbd = SYS_BUS_DEVICE(&ns->pic);
+@@ -408,6 +413,7 @@ static const VMStateDescription vmstate_macio_newworld = {
+ static const Property macio_newworld_properties[] = {
+     DEFINE_PROP_BOOL("has-pmu", NewWorldMacIOState, has_pmu, false),
+     DEFINE_PROP_BOOL("has-adb", NewWorldMacIOState, has_adb, false),
++    DEFINE_PROP_BOOL("k2", NewWorldMacIOState, k2, false),
+ };
+ 
+ static void macio_newworld_class_init(ObjectClass *oc, const void *data)
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index df421f0ea4..4b8e6dc0ed 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -409,6 +409,7 @@ static void ppc_core99_init(MachineState *machine)
+     qdev_prop_set_uint64(dev, "frequency", tbfreq);
+     qdev_prop_set_bit(dev, "has-pmu", has_pmu);
+     qdev_prop_set_bit(dev, "has-adb", has_adb);
++    qdev_prop_set_bit(dev, "k2", machine_arch == ARCH_MAC99_U3);
+ 
+     dev = DEVICE(object_resolve_path_component(macio, "escc"));
+     qdev_prop_set_chr(dev, "chrA", serial_hd(0));
+diff --git a/include/hw/misc/macio/macio.h b/include/hw/misc/macio/macio.h
+index 16aa95b876..98fa0f8b5f 100644
+--- a/include/hw/misc/macio/macio.h
++++ b/include/hw/misc/macio/macio.h
+@@ -139,6 +139,7 @@ struct NewWorldMacIOState {
+ 
+     bool has_pmu;
+     bool has_adb;
++    bool k2;
+     OpenPICState pic;
+     MACIOIDEState ide[2];
+     MacIOGPIOState gpio;
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index 16034aaa2c..870fc51b66 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -190,6 +190,7 @@
+ #define PCI_VENDOR_ID_APPLE              0x106b
+ #define PCI_DEVICE_ID_APPLE_UNI_N_AGP    0x0020
+ #define PCI_DEVICE_ID_APPLE_U3_AGP       0x004b
++#define PCI_DEVICE_ID_APPLE_K2_MACIO     0x0041
+ #define PCI_DEVICE_ID_APPLE_UNI_N_GMAC   0x0021
+ #define PCI_DEVICE_ID_APPLE_VIRTIO_BLK   0x1a00
+ 
+-- 
+2.54.0 (Apple Git-157)
+

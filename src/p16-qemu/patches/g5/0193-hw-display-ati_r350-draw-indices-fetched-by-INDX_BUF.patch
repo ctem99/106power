@@ -1,0 +1,164 @@
+From 0029d84c18644514b8588e6bbac16ba74bc404a5 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sun, 11 Oct 2026 07:57:59 +0200
+Subject: [PATCH] hw/display/ati_r350: draw indices fetched by INDX_BUFFER
+
+INDX_BUFFER was discarded as unimplemented, and the 3D_DRAW_INDX_2
+ahead of it carries no inline indices, so the draw was lost. The
+packet names VAP_PORT_IDX0, a card address and a dword count; the
+indices are read from there and drawn as inline ones are.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 0029d84c18644514b8588e6bbac16ba74bc404a5
+---
+ hw/display/ati_r350.c      | 13 +++++++++++++
+ hw/display/ati_r350_3d.c   | 34 +++++++++++++++++++++++++++++++++-
+ hw/display/ati_r350_int.h  |  4 ++++
+ hw/display/ati_r350_regs.h |  2 ++
+ hw/display/trace-events    |  1 +
+ 5 files changed, 53 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati_r350.c b/hw/display/ati_r350.c
+index c5ddbd10d3..a60d32d73c 100644
+--- a/hw/display/ati_r350.c
++++ b/hw/display/ati_r350.c
+@@ -3344,6 +3344,7 @@ static void ati_r350_pm4_parse(ATIR350State *s,
+                 p->p3_opcode != R300_PM4_OPCODE_LOAD_VBPNTR &&
+                 p->p3_opcode != R300_PM4_OPCODE_DRAW_IMMD_2 &&
+                 p->p3_opcode != R300_PM4_OPCODE_DRAW_INDX_2 &&
++                p->p3_opcode != R300_PM4_OPCODE_INDX_BUFFER &&
+                 p->p3_opcode != R300_PM4_OPCODE_DRAW_VBUF_2) {
+                 trace_ati_r350_pm4_unimp(p->p3_opcode, p->remaining);
+                 ati_r350_note_gap(s, R350_GAP_P3_OPCODE, p->p3_opcode);
+@@ -3723,6 +3724,17 @@ static void ati_r350_pm4_parse(ATIR350State *s,
+             }
+             p->p3_param_idx++;
+             break;
++        case R300_PM4_OPCODE_INDX_BUFFER:
++            /* port register, card address, dword count */
++            if (p->p3_param_idx < 3) {
++                p->p3_params[p->p3_param_idx] = val;
++                if (p->p3_param_idx == 2) {
++                    ati_r350_r300_indx_buffer(s, p->p3_params[0],
++                                              p->p3_params[1], val);
++                }
++            }
++            p->p3_param_idx++;
++            break;
+         case R300_PM4_OPCODE_DRAW_VBUF_2:
+             /* single payload dword: VAP_VF_CNTL for an AOS-array draw */
+             if (p->p3_param_idx++ == 0) {
+@@ -4690,6 +4702,7 @@ static void ati_r350_reset_hold(Object *obj, ResetType type)
+     /* command-stream framing and the host-data accumulator */
+     memset(&s->pm4_fifo, 0, sizeof(s->pm4_fifo));
+     memset(&s->pm4_ring, 0, sizeof(s->pm4_ring));
++    s->r300_indx_vf = 0;
+     s->pm4_ucode_waddr = 0;
+     s->pm4_ucode_raddr = 0;
+     s->host_data_active = false;
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 17825b03f6..c153f1b1bd 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -10237,7 +10237,7 @@ void ati_r350_r300_draw_vbuf(ATIR350State *s, uint32_t vf)
+  * 3D_DRAW_INDX_2: VAP_VF_CNTL (PRIM_WALK=1, NUM_VERTICES = the index
+  * count) followed by the indices into the arrays bound for DRAW_VBUF_2,
+  * two 16-bit indices per dword, low half first, or one per dword with
+- * VAP_VF_CNTL.INDEX_SIZE set.
++ * VAP_VF_CNTL.INDEX_SIZE set. Without them an INDX_BUFFER follows.
+  */
+ void ati_r350_r300_draw_indx(ATIR350State *s, const uint32_t *dw, unsigned n)
+ {
+@@ -10255,6 +10255,10 @@ void ati_r350_r300_draw_indx(ATIR350State *s, const uint32_t *dw, unsigned n)
+         trace_ati_r350_3d_skip(vf, 0, n);
+         return;
+     }
++    if (n == 1) {
++        s->r300_indx_vf = vf;
++        return;
++    }
+     if ((idx32 ? nidx : (nidx + 1) / 2) > n - 1) {
+         trace_ati_r350_3d_skip(vf, 0, n);
+         return;
+@@ -10269,3 +10273,31 @@ void ati_r350_r300_draw_indx(ATIR350State *s, const uint32_t *dw, unsigned n)
+                            nidx > 2 ? idx[2] : 0, nidx > 3 ? idx[3] : 0);
+     r300_draw_aos(s, vf, idx);
+ }
++
++/*
++ * INDX_BUFFER: the indices of the preceding 3D_DRAW_INDX_2, `n` dwords
++ * the engine fetches from card address `addr` into VAP_PORT_IDX0.
++ */
++void ati_r350_r300_indx_buffer(ATIR350State *s, uint32_t port, uint32_t addr,
++                               uint32_t n)
++{
++    uint32_t vf = s->r300_indx_vf;
++    g_autofree uint32_t *dw = NULL;
++
++    if (trace_event_get_state_backends(TRACE_ATI_R350_3D_INDX_BUF)) {
++        uint64_t target;
++        const char *win = ati_r350_mc_describe(s, addr, &target);
++
++        trace_ati_r350_3d_indx_buf(port, addr, n, win, target);
++    }
++    s->r300_indx_vf = 0;
++    if ((port & 0xffff) != R300_VAP_PORT_IDX0 >> 2 || !vf || !n ||
++        n > 0x10000) {
++        trace_ati_r350_3d_skip(vf, 0, n);
++        return;
++    }
++    dw = g_new(uint32_t, n + 1);
++    dw[0] = vf;
++    ati_r350_mc_read_block(s, addr, dw + 1, n);
++    ati_r350_r300_draw_indx(s, dw, n + 1);
++}
+diff --git a/hw/display/ati_r350_int.h b/hw/display/ati_r350_int.h
+index 7333b18357..a01c1d6432 100644
+--- a/hw/display/ati_r350_int.h
++++ b/hw/display/ati_r350_int.h
+@@ -1085,6 +1085,8 @@ struct ATIR350State {
+      * is lost, like the 2D host-data accumulator above.
+      */
+     uint32_t r300_immd[16384];
++    /* VAP_VF_CNTL of a 3D_DRAW_INDX_2 waiting for its INDX_BUFFER */
++    uint32_t r300_indx_vf;
+ };
+ 
+ 
+@@ -1227,6 +1229,8 @@ static inline void ati_r350_gl_dirty(ATIR350State *s, uint32_t off,
+ void ati_r350_r300_draw_immd(ATIR350State *s, const uint32_t *dw, unsigned n);
+ void ati_r350_r300_draw_vbuf(ATIR350State *s, uint32_t vf);
+ void ati_r350_r300_draw_indx(ATIR350State *s, const uint32_t *dw, unsigned n);
++void ati_r350_r300_indx_buffer(ATIR350State *s, uint32_t port, uint32_t addr,
++                               uint32_t n);
+ void ati_r350_r300_clear_zmask(ATIR350State *s, uint32_t first, uint32_t n,
+                                uint32_t val);
+ void ati_r350_raster_init(ATIR350State *s);
+diff --git a/hw/display/ati_r350_regs.h b/hw/display/ati_r350_regs.h
+index c12c8e9e1b..566431e31b 100644
+--- a/hw/display/ati_r350_regs.h
++++ b/hw/display/ati_r350_regs.h
+@@ -952,6 +952,8 @@
+ #define R300_PM4_OPCODE_DRAW_VBUF_2   0x34
+ #define R300_PM4_OPCODE_DRAW_IMMD_2   0x35
+ #define R300_PM4_OPCODE_DRAW_INDX_2   0x36
++/* INDX_BUFFER writes the fetched indices to this port */
++#define R300_VAP_PORT_IDX0            0x2040
+ /* VAP_VF_CNTL.INDEX_SIZE: DRAW_INDX_2 indices are 32 bits, not 16 */
+ #define R300_VF_CNTL_INDEX_SIZE_32    (1u << 11)
+ /*
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 8f9b5162dd..00f62a60f2 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -299,6 +299,7 @@ ati_r350_surface(const char *name, uint32_t val) "%s = 0x%08x"
+ ati_r350_ddc_pad(uint32_t reg, uint32_t val, int scl, int sda, int sda_in) "pad 0x%x = 0x%08x scl=%d sda=%d -> sda_in=%d"
+ ati_r350_3d_draw(uint32_t prim, uint32_t nvtx, uint32_t vsize, uint32_t dst, uint32_t pitch, int textured, int blend, uint32_t tex) "R300 draw prim=%u nvtx=%u vsize=%u dst=0x%x pitch=%u tex?%d blend?%d tex_off=0x%x"
+ ati_r350_3d_indx(uint32_t vf, uint32_t n, uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3) "R300 indexed draw vf_cntl=0x%08x indices=%u first %u %u %u %u"
++ati_r350_3d_indx_buf(uint32_t port, uint32_t addr, uint32_t n, const char *win, uint64_t target) "R300 index buffer port=0x%08x card=0x%08x dwords=%u -> %s 0x%" PRIx64
+ ati_r350_3d_skip(uint32_t vf, uint32_t vsize, uint32_t info) "R300 draw skipped vf_cntl=0x%08x vsize=%u info=0x%x"
+ ati_r350_3d_vbuf_vtx(int32_t x, int32_t y, int32_t s, int32_t t) "R300 vbuf last-vtx x=%d y=%d s=%d t=%d (x1000)"
+ ati_r350_3d_rect(uint32_t dst, int x0, int y0, int x1, int y1, int s0, int t0, int s1, int t1) "R300 draw -> dst=0x%x rect(%d,%d)-(%d,%d) tex(%d,%d)-(%d,%d)"
+-- 
+2.54.0 (Apple Git-157)
+

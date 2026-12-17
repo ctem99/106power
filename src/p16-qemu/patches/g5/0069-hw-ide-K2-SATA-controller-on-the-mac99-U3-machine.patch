@@ -1,0 +1,615 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Sat, 26 Sep 2026 20:18:40 +0200
+Subject: [PATCH] hw/ide: K2 SATA controller on the mac99 U3 machine
+
+ServerWorks 1166:0240 at HT pci@7 slot 12, prog-if 0x8f, BAR5 8 KB
+MMIO: four 256-byte port blocks with the taskfile 4 bytes apart,
+bus-master IDE at 0x30, SStatus/SError/SControl at 0x40, SICR/SIM/MDIO
+at 0x80 and the per-port interrupt status word at 0x1f80.  Ports A and
+B carry one IDE bus each; the other two blocks only answer their SCR
+registers, DET 4, as on the real card.  INTA on MPIC source 0, the
+device tree's "interrupts 0 1".
+
+IDE drive 0 and CD-ROMs stay on the K2 ATA-100; other hard disks go
+to SATA ports A and B, then to the ATA-100's free slot.  -device
+ide-hd,bus=sata.N attaches a drive to a port directly.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu f70706e3e9768bcf4f2a83a9e88a0a86f2733b73
+Ported: 11.1.4's ide_bus_reset() takes no reset type (the argument is QEMU 11.2's)
+---
+ hw/ide/Kconfig           |   4 +
+ hw/ide/k2-sata.c         | 385 +++++++++++++++++++++++++++++++++++++++
+ hw/ide/meson.build       |   1 +
+ hw/ide/trace-events      |   4 +
+ hw/pci-host/uninorth.c   |   2 +-
+ hw/ppc/Kconfig           |   1 +
+ hw/ppc/mac_newworld.c    |  32 +++-
+ include/hw/ide/k2-sata.h |  38 ++++
+ include/hw/pci/pci_ids.h |   3 +
+ 9 files changed, 461 insertions(+), 9 deletions(-)
+ create mode 100644 hw/ide/k2-sata.c
+ create mode 100644 include/hw/ide/k2-sata.h
+
+diff --git a/hw/ide/Kconfig b/hw/ide/Kconfig
+index b55507b836..07e6d4f185 100644
+--- a/hw/ide/Kconfig
++++ b/hw/ide/Kconfig
+@@ -62,6 +62,10 @@ config IDE_SII3112
+     bool
+     select IDE_PCI
+ 
++config IDE_K2_SATA
++    bool
++    select IDE_PCI
++
+ config IDE_CF
+     bool
+     default y if IDE_BUS
+diff --git a/hw/ide/k2-sata.c b/hw/ide/k2-sata.c
+new file mode 100644
+index 0000000000..6b9464064b
+--- /dev/null
++++ b/hw/ide/k2-sata.c
+@@ -0,0 +1,385 @@
++/*
++ * ServerWorks/Broadcom K2 SATA controller, as found on the PowerMac G5
++ *
++ * BAR5 is 8 KB of MMIO: one 256-byte block per port, the taskfile
++ * registers 4 bytes apart, a bus-master IDE block at 0x30, the SATA
++ * status/error/control registers at 0x40 and interrupt control at 0x80.
++ * Four blocks answer; only the first two have a connector.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/pci/pci.h"
++#include "hw/ide/k2-sata.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "ide-internal.h"
++#include "trace.h"
++
++#define K2_SATA_PORT_SHIFT      8
++
++#define K2_SATA_TF_DATA         0x00
++#define K2_SATA_TF_CMDSTAT      0x1c
++#define K2_SATA_TF_CTL          0x20
++#define K2_SATA_BMDMA_CMD       0x30
++#define K2_SATA_BMDMA_STATUS    0x31    /* also read and written at 0x32 */
++#define K2_SATA_BMDMA_PRD       0x34
++#define K2_SATA_SSTATUS         0x40
++#define K2_SATA_SERROR          0x44
++#define K2_SATA_SCONTROL        0x48
++#define K2_SATA_SICR1           0x80
++#define K2_SATA_SICR2           0x84
++#define K2_SATA_SIM             0x88
++#define K2_SATA_MDIO            0x8c
++#define K2_SATA_MDIO_DONE       0x8000
++
++/* One bit per port: its drive's interrupt line is asserted */
++#define K2_SATA_INT_STATUS      0x1f80
++
++#define K2_SATA_SSTATUS_LINK_UP 0x113   /* device present, Gen1, active */
++#define K2_SATA_SSTATUS_OFFLINE 0x4     /* no device: the phy stays offline */
++#define K2_SATA_SCONTROL_DET    0xf
++#define K2_SATA_DET_RESET       1
++
++static bool k2_sata_port_present(K2SATAState *s, int port)
++{
++    return port < K2_SATA_NUM_PORTS &&
++           s->parent_obj.bus[port].ifs[0].blk != NULL;
++}
++
++/*
++ * Drivers write the LBA48 taskfile as 16-bit values, the previous
++ * (HOB) byte in the upper half, and read it back the same way.
++ */
++static uint32_t k2_sata_tf_read(IDEBus *bus, int reg, unsigned size)
++{
++    uint8_t cmd = bus->cmd;
++    uint32_t val;
++
++    if (size == 1) {
++        return ide_ioport_read(bus, reg);
++    }
++    bus->cmd = cmd & ~IDE_CTRL_HOB;
++    val = ide_ioport_read(bus, reg);
++    bus->cmd = cmd | IDE_CTRL_HOB;
++    val |= ide_ioport_read(bus, reg) << 8;
++    bus->cmd = cmd;
++    return val;
++}
++
++static void k2_sata_tf_write(IDEBus *bus, int reg, uint64_t val,
++                             unsigned size)
++{
++    if (size > 1) {
++        ide_ioport_write(bus, reg, (val >> 8) & 0xff);
++    }
++    ide_ioport_write(bus, reg, val & 0xff);
++}
++
++static uint64_t k2_sata_bmdma_read(BMDMAState *bm, hwaddr off, unsigned size)
++{
++    uint64_t val = 0;
++    int i;
++
++    for (i = size - 1; i >= 0; i--) {
++        uint8_t b;
++
++        switch (off + i) {
++        case 0:
++            b = bm->cmd;
++            break;
++        case 1:
++        case 2:
++            b = bm->status;
++            break;
++        default:
++            b = 0;
++        }
++        val = (val << 8) | b;
++    }
++    return val;
++}
++
++static void k2_sata_bmdma_write(BMDMAState *bm, hwaddr off, uint64_t val,
++                                unsigned size)
++{
++    int i;
++
++    for (i = 0; i < size; i++, val >>= 8) {
++        switch (off + i) {
++        case 0:
++            bmdma_cmd_writeb(bm, val & 0xff);
++            break;
++        case 1:
++        case 2:
++            bmdma_status_writeb(bm, val & 0xff);
++            break;
++        }
++    }
++}
++
++static uint64_t k2_sata_mmio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    K2SATAState *s = opaque;
++    int port = addr >> K2_SATA_PORT_SHIFT;
++    hwaddr off = addr & ((1 << K2_SATA_PORT_SHIFT) - 1);
++    IDEBus *bus;
++    uint64_t val = 0;
++
++    if (addr == K2_SATA_INT_STATUS) {
++        val = s->irq_pending;
++        goto out;
++    }
++    if (port >= K2_SATA_NUM_REGS) {
++        goto out;
++    }
++    bus = port < K2_SATA_NUM_PORTS ? &s->parent_obj.bus[port] : NULL;
++
++    if (off < K2_SATA_SSTATUS && !bus) {
++        goto out;
++    }
++    switch (off) {
++    case K2_SATA_TF_DATA:
++        if (size == 1) {
++            val = ide_ioport_read(bus, 0);
++        } else if (size == 2) {
++            val = ide_data_readw(bus, 0);
++        } else {
++            val = ide_data_readl(bus, 0);
++        }
++        break;
++    case 0x04 ... 0x18:
++        val = k2_sata_tf_read(bus, off >> 2, size);
++        break;
++    case K2_SATA_TF_CMDSTAT:
++        val = ide_ioport_read(bus, 7);
++        break;
++    case K2_SATA_TF_CTL:
++        val = ide_status_read(bus, 0);
++        break;
++    case K2_SATA_BMDMA_CMD ... K2_SATA_BMDMA_CMD + 3:
++        val = k2_sata_bmdma_read(&s->parent_obj.bmdma[port],
++                                 off - K2_SATA_BMDMA_CMD, size);
++        break;
++    case K2_SATA_BMDMA_PRD ... K2_SATA_BMDMA_PRD + 3:
++        val = bmdma_addr_ioport_ops.read(&s->parent_obj.bmdma[port],
++                                         off - K2_SATA_BMDMA_PRD, size);
++        break;
++    case K2_SATA_SSTATUS:
++        val = k2_sata_port_present(s, port) ? K2_SATA_SSTATUS_LINK_UP
++                                            : K2_SATA_SSTATUS_OFFLINE;
++        break;
++    case K2_SATA_SERROR:
++        val = s->serror[port];
++        break;
++    case K2_SATA_SCONTROL:
++        val = s->scontrol[port];
++        break;
++    case K2_SATA_SICR1:
++        val = s->sicr1[port];
++        break;
++    case K2_SATA_SICR2:
++        val = s->sicr2[port];
++        break;
++    case K2_SATA_SIM:
++        val = s->sim[port];
++        break;
++    case K2_SATA_MDIO:
++        val = s->mdio[port] | K2_SATA_MDIO_DONE;
++        break;
++    }
++out:
++    trace_k2_sata_mmio_read(addr, size, val);
++    return val;
++}
++
++static void k2_sata_mmio_write(void *opaque, hwaddr addr, uint64_t val,
++                               unsigned size)
++{
++    K2SATAState *s = opaque;
++    int port = addr >> K2_SATA_PORT_SHIFT;
++    hwaddr off = addr & ((1 << K2_SATA_PORT_SHIFT) - 1);
++    IDEBus *bus;
++
++    trace_k2_sata_mmio_write(addr, size, val);
++    if (port >= K2_SATA_NUM_REGS) {
++        return;
++    }
++    bus = port < K2_SATA_NUM_PORTS ? &s->parent_obj.bus[port] : NULL;
++
++    if (off < K2_SATA_SSTATUS && !bus) {
++        return;
++    }
++    switch (off) {
++    case K2_SATA_TF_DATA:
++        if (size == 2) {
++            ide_data_writew(bus, 0, val);
++        } else if (size == 4) {
++            ide_data_writel(bus, 0, val);
++        }
++        break;
++    case 0x04 ... 0x18:
++        k2_sata_tf_write(bus, off >> 2, val, size);
++        break;
++    case K2_SATA_TF_CMDSTAT:
++        ide_ioport_write(bus, 7, val & 0xff);
++        break;
++    case K2_SATA_TF_CTL:
++        ide_ctrl_write(bus, 0, val & 0xff);
++        break;
++    case K2_SATA_BMDMA_CMD ... K2_SATA_BMDMA_CMD + 3:
++        k2_sata_bmdma_write(&s->parent_obj.bmdma[port],
++                            off - K2_SATA_BMDMA_CMD, val, size);
++        break;
++    case K2_SATA_BMDMA_PRD ... K2_SATA_BMDMA_PRD + 3:
++        bmdma_addr_ioport_ops.write(&s->parent_obj.bmdma[port],
++                                    off - K2_SATA_BMDMA_PRD, val, size);
++        break;
++    case K2_SATA_SERROR:
++        s->serror[port] &= ~val;
++        break;
++    case K2_SATA_SCONTROL:
++        s->scontrol[port] = val;
++        /* COMRESET: the drive resets and runs its diagnostic */
++        if (bus && (val & K2_SATA_SCONTROL_DET) == K2_SATA_DET_RESET) {
++            ide_ctrl_write(bus, 0, bus->cmd | IDE_CTRL_RESET);
++        }
++        break;
++    case K2_SATA_SICR1:
++        s->sicr1[port] = val;
++        break;
++    case K2_SATA_SICR2:
++        s->sicr2[port] = val;
++        break;
++    case K2_SATA_SIM:
++        s->sim[port] = val;
++        break;
++    case K2_SATA_MDIO:
++        s->mdio[port] = val;
++        break;
++    }
++}
++
++static const MemoryRegionOps k2_sata_mmio_ops = {
++    .read = k2_sata_mmio_read,
++    .write = k2_sata_mmio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void k2_sata_set_irq(void *opaque, int port, int level)
++{
++    K2SATAState *s = opaque;
++
++    s->irq_pending = deposit32(s->irq_pending, port, 1, level != 0);
++    pci_set_irq(PCI_DEVICE(s), s->irq_pending != 0);
++}
++
++static void k2_sata_reset(DeviceState *dev)
++{
++    K2SATAState *s = K2_SATA(dev);
++    int i;
++
++    for (i = 0; i < K2_SATA_NUM_PORTS; i++) {
++        ide_bus_reset(&s->parent_obj.bus[i]);
++    }
++    for (i = 0; i < K2_SATA_NUM_REGS; i++) {
++        s->serror[i] = 0;
++        s->scontrol[i] = 0;
++        s->sicr1[i] = 0;
++        s->sicr2[i] = 0;
++        s->sim[i] = 0;
++        s->mdio[i] = 0;
++    }
++}
++
++static void k2_sata_realize(PCIDevice *dev, Error **errp)
++{
++    K2SATAState *s = K2_SATA(dev);
++    PCIIDEState *d = PCI_IDE(dev);
++    DeviceState *ds = DEVICE(dev);
++    int i;
++
++    pci_config_set_prog_interface(dev->config, 0x8f);
++    pci_config_set_interrupt_pin(dev->config, 1);
++
++    memory_region_init_io(&s->mmio, OBJECT(s), &k2_sata_mmio_ops, s,
++                          "k2-sata", 0x2000);
++    pci_register_bar(dev, 5, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
++
++    qdev_init_gpio_in(ds, k2_sata_set_irq, K2_SATA_NUM_PORTS);
++    for (i = 0; i < K2_SATA_NUM_PORTS; i++) {
++        g_autofree char *name = g_strdup_printf("sata.%d", i);
++
++        qbus_init(&d->bus[i], sizeof(d->bus[i]), TYPE_IDE_BUS, ds, name);
++        d->bus[i].bus_id = i;
++        d->bus[i].max_units = 1;
++        ide_bus_init_output_irq(&d->bus[i], qdev_get_gpio_in(ds, i));
++        bmdma_init(&d->bus[i], &d->bmdma[i], d);
++        ide_bus_register_restart_cb(&d->bus[i]);
++    }
++}
++
++void k2_sata_init_drives(K2SATAState *s, DriveInfo **hd_table)
++{
++    int i;
++
++    for (i = 0; i < K2_SATA_NUM_PORTS; i++) {
++        if (hd_table[i]) {
++            ide_bus_create_drive(&s->parent_obj.bus[i], 0, hd_table[i]);
++        }
++    }
++}
++
++static const VMStateDescription vmstate_k2_sata = {
++    .name = "k2-sata",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT(parent_obj, K2SATAState, 0, vmstate_ide_pci,
++                       PCIIDEState),
++        VMSTATE_UINT32_ARRAY(serror, K2SATAState, K2_SATA_NUM_REGS),
++        VMSTATE_UINT32_ARRAY(scontrol, K2SATAState, K2_SATA_NUM_REGS),
++        VMSTATE_UINT32_ARRAY(sicr1, K2SATAState, K2_SATA_NUM_REGS),
++        VMSTATE_UINT32_ARRAY(sicr2, K2SATAState, K2_SATA_NUM_REGS),
++        VMSTATE_UINT32_ARRAY(sim, K2SATAState, K2_SATA_NUM_REGS),
++        VMSTATE_UINT32_ARRAY(mdio, K2SATAState, K2_SATA_NUM_REGS),
++        VMSTATE_UINT32(irq_pending, K2SATAState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void k2_sata_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(oc);
++
++    k->realize = k2_sata_realize;
++    k->vendor_id = PCI_VENDOR_ID_SERVERWORKS;
++    k->device_id = PCI_DEVICE_ID_SERVERWORKS_K2_SATA;
++    k->subsystem_vendor_id = PCI_VENDOR_ID_SERVERWORKS;
++    k->subsystem_id = PCI_DEVICE_ID_SERVERWORKS_K2_SATA;
++    k->class_id = PCI_CLASS_STORAGE_IDE;
++    device_class_set_legacy_reset(dc, k2_sata_reset);
++    dc->vmsd = &vmstate_k2_sata;
++    dc->desc = "K2 SATA controller";
++    dc->user_creatable = false;
++    set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
++}
++
++static const TypeInfo k2_sata_type_info = {
++    .name = TYPE_K2_SATA,
++    .parent = TYPE_PCI_IDE,
++    .instance_size = sizeof(K2SATAState),
++    .class_init = k2_sata_class_init,
++};
++
++static void k2_sata_register_types(void)
++{
++    type_register_static(&k2_sata_type_info);
++}
++
++type_init(k2_sata_register_types)
+diff --git a/hw/ide/meson.build b/hw/ide/meson.build
+index ddd7066040..2966f92e28 100644
+--- a/hw/ide/meson.build
++++ b/hw/ide/meson.build
+@@ -14,3 +14,4 @@ system_ss.add(when: 'CONFIG_IDE_PCI', if_true: files('pci.c'))
+ system_ss.add(when: 'CONFIG_IDE_PIIX', if_true: files('piix.c', 'ioport.c'))
+ system_ss.add(when: 'CONFIG_IDE_SII3112', if_true: files('sii3112.c'))
+ system_ss.add(when: 'CONFIG_IDE_VIA', if_true: files('via.c'))
++system_ss.add(when: 'CONFIG_IDE_K2_SATA', if_true: files('k2-sata.c'))
+diff --git a/hw/ide/trace-events b/hw/ide/trace-events
+index b38ac7a2ed..302797ea36 100644
+--- a/hw/ide/trace-events
++++ b/hw/ide/trace-events
+@@ -1,5 +1,9 @@
+ # See docs/devel/tracing.rst for syntax documentation.
+ 
++# k2-sata.c
++k2_sata_mmio_read(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
++k2_sata_mmio_write(uint64_t addr, unsigned size, uint64_t val) "addr 0x%"PRIx64" size %u val 0x%"PRIx64
++
+ # core.c
+ # portio
+ ide_ioport_read(uint32_t addr, const char *reg, uint32_t val, void *bus, void *s)  "IDE PIO rd @ 0x%"PRIx32" (%s); val 0x%02"PRIx32"; bus %p IDEState %p"
+diff --git a/hw/pci-host/uninorth.c b/hw/pci-host/uninorth.c
+index 84cf3369d3..82d147c7ac 100644
+--- a/hw/pci-host/uninorth.c
++++ b/hw/pci-host/uninorth.c
+@@ -388,7 +388,7 @@ static const struct {
+     { 4, 11, 0x3f },                        /* USB2 */
+     { 5, 13, 0x27 }, { 5, 14, 0x28 },       /* ATA-100, FireWire */
+     { 6, 15, 0x29 },                        /* GMAC */
+-    { 7, 12, 0x11 },                        /* SATA */
++    { 7, 12, 0x00 },                        /* SATA */
+ };
+ 
+ static int u3_ht_pci_map_irq(PCIDevice *pci_dev, int irq_num)
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index e3aecafa9f..ae17461645 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -145,6 +145,7 @@ config MAC_NEWWORLD
+     select ADB
+     select MACIO
+     select MACIO_GPIO
++    select IDE_K2_SATA
+     select MAC_PMU
+     select KEYWEST_I2C
+     select TAS3004
+diff --git a/hw/ppc/mac_newworld.c b/hw/ppc/mac_newworld.c
+index 7a4cf235c0..16d40e85aa 100644
+--- a/hw/ppc/mac_newworld.c
++++ b/hw/ppc/mac_newworld.c
+@@ -66,6 +66,7 @@
+ #include "hw/nvram/fw_cfg.h"
+ #include "hw/char/escc.h"
+ #include "hw/misc/macio/macio.h"
++#include "hw/ide/k2-sata.h"
+ #include "hw/ppc/openpic.h"
+ #include "hw/core/loader.h"
+ #include "hw/core/fw-path-provider.h"
+@@ -553,23 +554,32 @@ static void ppc_core99_init(MachineState *machine)
+ 
+     if (machine_arch == ARCH_MAC99_U3) {
+         /*
+-         * The K2 ATA-100, behind the third HT-PCI bridge, takes the first
+-         * two IDE drives as master and slave, as a G5's optical drive
+-         * shares it with a disk.
++         * As on a G5, the K2 ATA-100 behind the third HT-PCI bridge
++         * holds the optical drives, and the K2 SATA behind the fifth the
++         * hard disks.  IDE drive 0 stays on the ATA-100 so that existing
++         * command lines keep their system disk; the other hard disks go
++         * to SATA ports A and B, then to the ATA-100's free slot.  Drives
++         * given with -device ide-hd,bus=sata.N land where they say.
+          */
+         DriveInfo *uata_hd[MAX_IDE_DEVS] = {};
+-        PCIDevice *uata;
++        DriveInfo *sata_hd[K2_SATA_NUM_PORTS] = {};
++        PCIDevice *uata, *sata;
++        int nuata = 0, nsata = 0;
+ 
+-        for (i = 0, j = 0; i < ARRAY_SIZE(hd); i++) {
++        for (i = 0; i < ARRAY_SIZE(hd); i++) {
+             if (!hd[i]) {
+                 continue;
+             }
+-            if (j == MAX_IDE_DEVS) {
+-                error_report("mac99: the K2 ATA-100 takes two IDE drives");
++            if (i > 0 && !hd[i]->media_cd && nsata < K2_SATA_NUM_PORTS) {
++                sata_hd[nsata++] = hd[i];
++            } else if (nuata < MAX_IDE_DEVS) {
++                uata_hd[nuata++] = hd[i];
++            } else {
++                error_report("mac99: no IDE slot left for drive %d", i);
+                 exit(1);
+             }
+-            uata_hd[j++] = hd[i];
+         }
++
+         uata = pci_new(PCI_DEVFN(13, 0), TYPE_K2_UATA);
+         pci_realize_and_unref(uata, pci_bridge_get_sec_bus(
+                               U3_HT_HOST_BRIDGE(ht_dev)->k2[2]),
+@@ -578,6 +588,12 @@ static void ppc_core99_init(MachineState *machine)
+                                     qdev_get_gpio_in(pic_dev,
+                                                      K2_UATA_DMA_IRQ));
+         k2_uata_init_drives(K2_UATA(uata), uata_hd);
++
++        sata = pci_new(PCI_DEVFN(12, 0), TYPE_K2_SATA);
++        pci_realize_and_unref(sata, pci_bridge_get_sec_bus(
++                              U3_HT_HOST_BRIDGE(ht_dev)->k2[4]),
++                              &error_fatal);
++        k2_sata_init_drives(K2_SATA(sata), sata_hd);
+     } else {
+         /* We only emulate 2 out of 3 IDE controllers for now */
+         macio_ide = MACIO_IDE(object_resolve_path_component(macio, "ide[0]"));
+diff --git a/include/hw/ide/k2-sata.h b/include/hw/ide/k2-sata.h
+new file mode 100644
+index 0000000000..bec0b44bdb
+--- /dev/null
++++ b/include/hw/ide/k2-sata.h
+@@ -0,0 +1,38 @@
++/*
++ * ServerWorks/Broadcom K2 SATA controller
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#ifndef HW_IDE_K2_SATA_H
++#define HW_IDE_K2_SATA_H
++
++#include "hw/ide/pci.h"
++#include "qom/object.h"
++
++#define TYPE_K2_SATA "k2-sata"
++OBJECT_DECLARE_SIMPLE_TYPE(K2SATAState, K2_SATA)
++
++/* Ports with a SATA connector */
++#define K2_SATA_NUM_PORTS 2
++/* Ports with a register block */
++#define K2_SATA_NUM_REGS 4
++
++struct K2SATAState {
++    PCIIDEState parent_obj;
++
++    MemoryRegion mmio;
++    uint32_t serror[K2_SATA_NUM_REGS];
++    uint32_t scontrol[K2_SATA_NUM_REGS];
++    uint32_t sicr1[K2_SATA_NUM_REGS];
++    uint32_t sicr2[K2_SATA_NUM_REGS];
++    uint32_t sim[K2_SATA_NUM_REGS];
++    uint32_t mdio[K2_SATA_NUM_REGS];
++    uint32_t irq_pending;
++};
++
++/* hd_table holds one drive per port */
++void k2_sata_init_drives(K2SATAState *s, DriveInfo **hd_table);
++
++#endif
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index cf9418ab6d..6c2ccd543d 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -298,6 +298,9 @@
+ 
+ #define PCI_VENDOR_ID_NVIDIA             0x10de
+ 
++#define PCI_VENDOR_ID_SERVERWORKS        0x1166
++#define PCI_DEVICE_ID_SERVERWORKS_K2_SATA 0x0240
++
+ #define PCI_VENDOR_ID_ASPEED             0x1A03
+ 
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

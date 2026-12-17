@@ -1,0 +1,180 @@
+From 838727fb4f67e6d98487e04fbfcd68b5797cf039 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 05:41:38 +0200
+Subject: [PATCH] hw/misc/macio: DBDMA through the owning PCI function's
+ address space
+
+DBDMA descriptors and data buffers hold bus addresses; resolve them in
+the IOMMU address space of the mac-io or ATA function that owns the
+engine rather than in system memory.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 838727fb4f67e6d98487e04fbfcd68b5797cf039
+---
+ hw/ide/macio.c             |  7 ++++---
+ hw/misc/macio/k2_sound.c   |  4 ++--
+ hw/misc/macio/mac_dbdma.c  | 19 +++++++++++++++----
+ hw/misc/macio/macio.c      |  1 +
+ include/hw/ppc/mac_dbdma.h |  2 ++
+ 5 files changed, 24 insertions(+), 9 deletions(-)
+
+diff --git a/hw/ide/macio.c b/hw/ide/macio.c
+index c03ccb9c7a..8bda1c5764 100644
+--- a/hw/ide/macio.c
++++ b/hw/ide/macio.c
+@@ -98,7 +98,7 @@ static void pmac_ide_atapi_transfer_cb(void *opaque, int ret)
+     if (s->lba == -1) {
+         /* Non-block ATAPI transfer - just copy to RAM */
+         s->io_buffer_size = MIN(s->io_buffer_size, io->len);
+-        dma_memory_write(&address_space_memory, io->addr, s->io_buffer,
++        dma_memory_write(io->as, io->addr, s->io_buffer,
+                          s->io_buffer_size, MEMTXATTRS_UNSPECIFIED);
+         io->len = 0;
+         ide_atapi_cmd_ok(s);
+@@ -110,7 +110,7 @@ static void pmac_ide_atapi_transfer_cb(void *opaque, int ret)
+     offset = ((int64_t)s->lba << 11) + s->io_buffer_index;
+ 
+     qemu_sglist_init(&s->sg, DEVICE(m), io->len / MACIO_PAGE_SIZE + 1,
+-                     &address_space_memory);
++                     io->as);
+     qemu_sglist_add(&s->sg, io->addr, io->len);
+     s->io_buffer_size -= io->len;
+     s->io_buffer_index += io->len;
+@@ -173,7 +173,7 @@ static void pmac_ide_transfer_cb(void *opaque, int ret)
+     offset = (ide_get_sector(s) << 9) + s->io_buffer_index;
+ 
+     qemu_sglist_init(&s->sg, DEVICE(m), io->len / MACIO_PAGE_SIZE + 1,
+-                     &address_space_memory);
++                     io->as);
+     qemu_sglist_add(&s->sg, io->addr, io->len);
+     s->io_buffer_size -= io->len;
+     s->io_buffer_index += io->len;
+@@ -546,6 +546,7 @@ static void k2_uata_realize(PCIDevice *d, Error **errp)
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->dbdma), errp)) {
+         return;
+     }
++    DBDMA_set_address_space(&s->dbdma, pci_device_iommu_address_space(d));
+ 
+     qdev_prop_set_uint32(DEVICE(&s->ide), "channel", 0);
+     object_property_set_link(OBJECT(&s->ide), "dbdma", OBJECT(&s->dbdma),
+diff --git a/hw/misc/macio/k2_sound.c b/hw/misc/macio/k2_sound.c
+index 4b1a4a2885..0bdec84faf 100644
+--- a/hw/misc/macio/k2_sound.c
++++ b/hw/misc/macio/k2_sound.c
+@@ -321,7 +321,7 @@ static void k2_i2s_tap_out(K2SoundState *s, DBDMA_io *io, int rate)
+         int len = MIN(remaining, (int)sizeof(buf));
+         int i;
+ 
+-        dma_memory_read(&address_space_memory, addr, buf, len,
++        dma_memory_read(io->as, addr, buf, len,
+                         MEMTXATTRS_UNSPECIFIED);
+         for (i = 0; i < len && s->fifo_count < sizeof(s->out_fifo); i++) {
+             s->out_fifo[s->fifo_wptr] = buf[i];
+@@ -359,7 +359,7 @@ static void k2_i2s_dma_rw(DBDMA_io *io)
+         s->walk_frames += frames;
+         k2_i2s_tap_out(s, io, rate);
+     } else {
+-        dma_memory_set(&address_space_memory, io->addr, 0, io->len,
++        dma_memory_set(io->as, io->addr, 0, io->len,
+                        MEMTXATTRS_UNSPECIFIED);
+     }
+ 
+diff --git a/hw/misc/macio/mac_dbdma.c b/hw/misc/macio/mac_dbdma.c
+index 7fac064850..dae3fa4f73 100644
+--- a/hw/misc/macio/mac_dbdma.c
++++ b/hw/misc/macio/mac_dbdma.c
+@@ -93,7 +93,7 @@ static void dbdma_cmdptr_load(DBDMA_channel *ch)
+ {
+     DBDMA_DPRINTFCH(ch, "dbdma_cmdptr_load 0x%08x\n",
+                     ch->regs[DBDMA_CMDPTR_LO]);
+-    dma_memory_read(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
++    dma_memory_read(ch->io.as, ch->regs[DBDMA_CMDPTR_LO],
+                     &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
+ }
+ 
+@@ -103,7 +103,7 @@ static void dbdma_cmdptr_save(DBDMA_channel *ch)
+                     ch->regs[DBDMA_CMDPTR_LO],
+                     le16_to_cpu(ch->current.xfer_status),
+                     le16_to_cpu(ch->current.res_count));
+-    dma_memory_write(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
++    dma_memory_write(ch->io.as, ch->regs[DBDMA_CMDPTR_LO],
+                      &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
+ }
+ 
+@@ -382,7 +382,7 @@ static void load_word(DBDMA_channel *ch, int key, uint32_t addr,
+         return;
+     }
+ 
+-    dma_memory_read(&address_space_memory, addr, &current->cmd_dep, len,
++    dma_memory_read(ch->io.as, addr, &current->cmd_dep, len,
+                     MEMTXATTRS_UNSPECIFIED);
+ 
+     if (conditional_wait(ch))
+@@ -415,7 +415,7 @@ static void store_word(DBDMA_channel *ch, int key, uint32_t addr,
+         return;
+     }
+ 
+-    dma_memory_write(&address_space_memory, addr, &current->cmd_dep, len,
++    dma_memory_write(ch->io.as, addr, &current->cmd_dep, len,
+                      MEMTXATTRS_UNSPECIFIED);
+ 
+     if (conditional_wait(ch))
+@@ -608,6 +608,16 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
+     ch->io.opaque = opaque;
+ }
+ 
++/* Bus addresses of every channel resolve in @as */
++void DBDMA_set_address_space(DBDMAState *dbdma, AddressSpace *as)
++{
++    int i;
++
++    for (i = 0; i < DBDMA_CHANNELS; i++) {
++        dbdma->channels[i].io.as = as;
++    }
++}
++
+ static void dbdma_control_write(DBDMA_channel *ch)
+ {
+     uint16_t mask, value;
+@@ -955,6 +965,7 @@ static void mac_dbdma_init(Object *obj)
+         ch->flush = dbdma_unassigned_flush;
+         ch->channel = i;
+         ch->io.channel = ch;
++        ch->io.as = &address_space_memory;
+     }
+ 
+     memory_region_init_io(&s->mem, obj, &dbdma_ops, s, "dbdma", 0x1000);
+diff --git a/hw/misc/macio/macio.c b/hw/misc/macio/macio.c
+index c0ae0d032c..2aa4f8df03 100644
+--- a/hw/misc/macio/macio.c
++++ b/hw/misc/macio/macio.c
+@@ -104,6 +104,7 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
+     sbd = SYS_BUS_DEVICE(&s->dbdma);
+     memory_region_add_subregion(&s->bar, 0x08000,
+                                 sysbus_mmio_get_region(sbd, 0));
++    DBDMA_set_address_space(&s->dbdma, pci_device_iommu_address_space(d));
+ 
+     qdev_prop_set_uint32(DEVICE(&s->escc), "disabled", 0);
+     qdev_prop_set_uint32(DEVICE(&s->escc), "frequency", ESCC_CLOCK);
+diff --git a/include/hw/ppc/mac_dbdma.h b/include/hw/ppc/mac_dbdma.h
+index 3169521e4b..21aee7d475 100644
+--- a/include/hw/ppc/mac_dbdma.h
++++ b/include/hw/ppc/mac_dbdma.h
+@@ -37,6 +37,7 @@ typedef void (*DBDMA_end)(DBDMA_io *io);
+ struct DBDMA_io {
+     void *opaque;
+     void *channel;
++    AddressSpace *as;           /* where the channel's bus addresses go */
+     hwaddr addr;
+     int len;
+     int is_last;
+@@ -176,5 +177,6 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
+                             void *opaque);
+ void DBDMA_kick(DBDMAState *dbdma);
+ void DBDMA_set_devstat(void *dbdma, int nchan, uint8_t devstat);
++void DBDMA_set_address_space(DBDMAState *dbdma, AddressSpace *as);
+ 
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

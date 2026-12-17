@@ -1,0 +1,44 @@
+From eaffccace16f60bb42e107a4f2c94c7fd1bcc3a4 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 13 Oct 2026 13:56:51 +0200
+Subject: [PATCH] target/ppc: mfsr and mfsrin on 64-bit MMUs read the SLB
+
+As on the 970, return the VSID and protection bits of the SLB entry for
+that segment in the segment register format mtsr takes, instead of 0.
+OpenBSD/macppc saves the firmware's segment registers with mfsrin and
+restores them around every client interface call.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu eaffccace16f60bb42e107a4f2c94c7fd1bcc3a4
+---
+ target/ppc/mmu_helper.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/target/ppc/mmu_helper.c b/target/ppc/mmu_helper.c
+index ac60705402..27fa6e02a3 100644
+--- a/target/ppc/mmu_helper.c
++++ b/target/ppc/mmu_helper.c
+@@ -332,7 +332,19 @@ target_ulong helper_load_sr(CPUPPCState *env, target_ulong sr_num)
+ {
+ #if defined(TARGET_PPC64)
+     if (mmu_is_64bit(env->mmu_model)) {
+-        /* XXX */
++        PowerPCCPU *cpu = env_archcpu(env);
++        uint64_t esid = ((uint64_t)(sr_num & 0xf) << 28) | SLB_ESID_V;
++        int n;
++
++        /* The SLB entry for that segment, in the format helper_store_sr takes */
++        for (n = 0; n < cpu->hash64_opts->slb_size; n++) {
++            ppc_slb_t *slb = &env->slb[n];
++
++            if (slb->esid == esid) {
++                return ((slb->vsid >> SLB_VSID_SHIFT) & 0xfffffff) |
++                       (((slb->vsid >> 8) & 0xf) << 27);
++            }
++        }
+         return 0;
+     }
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

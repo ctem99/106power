@@ -1,0 +1,52 @@
+From 7d56527536eb37f06deb611817e19ba997b8638b Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Wed, 14 Oct 2026 07:58:38 +0200
+Subject: [PATCH] hw/misc/macio/mac_dbdma: ignore the unimplemented channel
+ registers
+
+A channel window is 0x80 bytes but only the first 16 registers exist;
+accesses at 0x40-0x7f indexed past regs[] and overwrote the channel's
+irq and DMA address space pointer. Ignore writes there, read 0 and log
+a guest error.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 7d56527536eb37f06deb611817e19ba997b8638b
+---
+ hw/misc/macio/mac_dbdma.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/hw/misc/macio/mac_dbdma.c b/hw/misc/macio/mac_dbdma.c
+index dae3fa4f73..5c1eaae7d1 100644
+--- a/hw/misc/macio/mac_dbdma.c
++++ b/hw/misc/macio/mac_dbdma.c
+@@ -757,6 +757,13 @@ static void dbdma_write(void *opaque, hwaddr addr,
+     DBDMA_DPRINTFCH(ch, "channel 0x%x reg 0x%x\n",
+                     (uint32_t)addr >> DBDMA_CHANNEL_SHIFT, reg);
+ 
++    if (reg >= DBDMA_REGS) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "dbdma: write to unimplemented register 0x%"
++                      HWADDR_PRIx " <= 0x%08" PRIx64 "\n", addr, value);
++        return;
++    }
++
+     /* cmdptr cannot be modified if channel is ACTIVE */
+ 
+     if (reg == DBDMA_CMDPTR_LO && (ch->regs[DBDMA_STATUS] & ACTIVE)) {
+@@ -804,6 +811,13 @@ static uint64_t dbdma_read(void *opaque, hwaddr addr,
+     DBDMA_channel *ch = &s->channels[channel];
+     int reg = (addr - (channel << DBDMA_CHANNEL_SHIFT)) >> 2;
+ 
++    if (reg >= DBDMA_REGS) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "dbdma: read from unimplemented register 0x%"
++                      HWADDR_PRIx "\n", addr);
++        return 0;
++    }
++
+     value = ch->regs[reg];
+ 
+     switch(reg) {
+-- 
+2.54.0 (Apple Git-157)
+

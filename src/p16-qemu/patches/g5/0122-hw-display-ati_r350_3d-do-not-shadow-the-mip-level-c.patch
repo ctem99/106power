@@ -1,0 +1,40 @@
+From 4f5df28ae248a0f787edad8655daafa35fd20958 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Tue, 29 Sep 2026 23:19:54 +0200
+Subject: [PATCH] hw/display/ati_r350_3d: do not shadow the mip-level cursor
+
+The level-0 texel pointer in r300_gl_decode_tex reused the name of the
+function's mip-level cursor, which GCC's -Wshadow=compatible-local
+rejects.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 4f5df28ae248a0f787edad8655daafa35fd20958
+---
+ hw/display/ati_r350_3d.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/ati_r350_3d.c b/hw/display/ati_r350_3d.c
+index 87eb2899d3..55ad3bf54c 100644
+--- a/hw/display/ati_r350_3d.c
++++ b/hw/display/ati_r350_3d.c
+@@ -6420,12 +6420,12 @@ static void r300_gl_decode_tex(ATIR350State *s, const R300DrawState *d,
+     for (ty = 0; ty < u->h; ty++) {
+         for (tx = 0; tx < u->w; tx++) {
+             uint32_t texel = r300_sample_tex(s, d, unit, tx, ty);
+-            uint8_t *p = rgba + ((size_t)ty * u->w + tx) * 4;
++            uint8_t *px = rgba + ((size_t)ty * u->w + tx) * 4;
+ 
+-            p[0] = (uint8_t)(r300_texel_chan(u, texel, 1) * 255.0f + 0.5f);
+-            p[1] = (uint8_t)(r300_texel_chan(u, texel, 2) * 255.0f + 0.5f);
+-            p[2] = (uint8_t)(r300_texel_chan(u, texel, 3) * 255.0f + 0.5f);
+-            p[3] = (uint8_t)(r300_texel_chan(u, texel, 0) * 255.0f + 0.5f);
++            px[0] = (uint8_t)(r300_texel_chan(u, texel, 1) * 255.0f + 0.5f);
++            px[1] = (uint8_t)(r300_texel_chan(u, texel, 2) * 255.0f + 0.5f);
++            px[2] = (uint8_t)(r300_texel_chan(u, texel, 3) * 255.0f + 0.5f);
++            px[3] = (uint8_t)(r300_texel_chan(u, texel, 0) * 255.0f + 0.5f);
+         }
+     }
+ }
+-- 
+2.54.0 (Apple Git-157)
+

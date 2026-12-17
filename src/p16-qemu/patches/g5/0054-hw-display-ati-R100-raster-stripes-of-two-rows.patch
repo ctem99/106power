@@ -1,0 +1,32 @@
+From 622255437c90b066021b3089eaf696c002331941 Mon Sep 17 00:00:00 2001
+From: cat7 <hsp.cat7@gmail.com>
+Date: Fri, 25 Sep 2026 22:58:20 +0200
+Subject: [PATCH] hw/display/ati: R100 raster stripes of two rows
+
+The submitting thread waits for the last stripe taken; at eight rows
+that tail was a fifth of its time on Flurry's sprite packets. Stripes
+are now two rows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/cat7-qemu 622255437c90b066021b3089eaf696c002331941
+---
+ hw/display/ati_3d.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ati_3d.c b/hw/display/ati_3d.c
+index 8fab31162c..00699ffad8 100644
+--- a/hw/display/ati_3d.c
++++ b/hw/display/ati_3d.c
+@@ -3221,7 +3221,8 @@ static void r100_triangle_rows(ATIVGAState *s, const R100Tri *tri,
+  * depth and textures all lie in local VRAM are split; everything else is
+  * drawn where it stands.
+  */
+-#define R100_RASTER_STRIPE_SHIFT 3
++/* small stripes keep the last one short: its drawer is waited for */
++#define R100_RASTER_STRIPE_SHIFT 1
+ #define R100_RASTER_MAX_THREADS 8
+ #define R100_RASTER_MIN_PX 4096
+ 
+-- 
+2.54.0 (Apple Git-157)
+
