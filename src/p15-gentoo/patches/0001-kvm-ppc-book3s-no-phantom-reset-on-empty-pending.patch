@@ -1,0 +1,11 @@
+--- a/arch/powerpc/kvm/book3s.c
++++ b/arch/powerpc/kvm/book3s.c
+@@ -401,7 +401,7 @@
+ 	if (vcpu->arch.pending_exceptions)
+ 		printk(KERN_EMERG "KVM: Check pending: %lx\n", vcpu->arch.pending_exceptions);
+ #endif
+-	priority = __ffs(*pending);
++	priority = *pending ? __ffs(*pending) : BOOK3S_IRQPRIO_MAX;
+ 	while (priority < BOOK3S_IRQPRIO_MAX) {
+ 		if (kvmppc_book3s_irqprio_deliver(vcpu, priority) &&
+ 		    clear_irqprio(vcpu, priority)) {
