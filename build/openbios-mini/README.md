@@ -1,19 +1,55 @@
 # Build/openbios-mini: status in this project
 
-Written 2026-11-02, when this tree was repurposed to Mac OS X on the IBM S822 (see `the project's records`).
+Written 2026-11-02, when this tree was repurposed to Mac OS X on the IBM S822 (see `the project's records`); the `powernv` mode added
+2026-12-17.
 
 **What this is.** The earlier AmigaOS project's step S22: 9 patches under `CONFIG_MINIG4`. They make OpenBIOS on qemu
 `mac99` present a Mac Mini G4 (`PowerMac10,2`) device tree, so that the AmigaOS loaders could run against it. It is
 built from either OpenBIOS tree in the corpus (`RUN.md` §1–2).
 
-**What it is in this project:** a template for the per-board patch structure, for phase C of
-`ProjectInst/002_Phase_Plan.md`. It is not a firmware for this project, and nothing here targets POWER8 or OPAL.
+**What it is in this project:** the template for the per-board patch structure, and, through `patches/powernv/`, the
+base of phase C's firmware layer: OpenBIOS for PowerNV, a 32-bit big-endian OpenBIOS target that the P6 payload carries
+and enters under skiboot (OPAL) on qemu powernv8 and the S822.
+
+## Modes of build.sh
+
+`./build.sh [mini|upstream|baseline|powernv]` exports the base tree with `git archive` into `work/<mode>/src` (an earlier
+`work/<mode>` is moved to `work/<mode>.prev.<pid>`), applies the mode's patches, builds in Docker and copies the image to
+`out/`; the log is `logs/build_<mode>.log`. `work/`, `out/` and the logs are git-ignored.
+
+| Mode | Base | Patches | `switch-arch` target | Output |
+|---|---|---|---|---|
+| `mini` (default) | osx360-openbios `d6f664856e18` (R/os/src/macosx/osx360/osx360-openbios) | `patches/*.patch` (0001–0009) | `qemu-ppc` | `out/openbios-ppc` |
+| `upstream` | OpenBIOS `e5ac46dd24e6` (R/tools/openbios/openbios) | `patches/*.patch` | `qemu-ppc` | `out/openbios-ppc-upstream` |
+| `baseline` | osx360-openbios `d6f664856e18` | none | `qemu-ppc` | `out/openbios-ppc-baseline` |
+| `powernv` | osx360-openbios `d6f664856e18` | 0001–0005 and 0007 (not the AmigaOS-only 0006, 0008, 0009), then `patches/powernv/*.patch` | `powernv-ppc` | `out/openbios-powernv.elf` |
+
+Docker: image `aos41femac/openbios-builder:bookworm` from `docker/Dockerfile` (on this Mac:
+`sha256:83e6ccd58dabb8402cf1e6408ac16ea4baca9247edf0de2904d1275376cb39be`; powerpc-linux-gnu-gcc 12.2.0, GNU ld 2.40,
+2026-12-17), run under OrbStack; build.sh starts OrbStack's daemon (`orb start`) when `docker info` fails.
+
+build.sh applies the patches with `GIT_CEILING_DIRECTORIES` set: `git apply` run inside this project's repository skipped
+every path ("Skipped patch") and the build went on unpatched; with it, every path applies (tests/p6/openbios_build.sh
+checks the logs).
+
+Test: `tests/p6/openbios_build.sh` builds `powernv` from a clean `work/` and `mini` once and checks the output
+(records under `runs/P6/openbios_build/`).
+
+## Patches
 
 | Item | State |
 |---|---|
-| `patches/0001`–`0005` | The Mini identity and tree: root model/compatible, the PCI presentation, `ata-6`/`kauai-ata`, nodes and aliases. A template for presenting an Apple-shaped tree. |
-| `patches/0006`, `0008`, `0009` | **AmigaOS-loader-specific:** the loaders' `load-base` and heap defaults, 128 disk file handles for `slb_v2`, and a low-memory reservation for bboot. Do not carry them over unread. |
-| `patches/0007` | A client-interface call trace option. Possibly useful for watching a BootX-like client [gk]. |
-| `build.sh` | Builds in Docker image `aos41femac/openbios-builder:bookworm` from `docker/Dockerfile`. Neither Docker nor that image exists on this Mac (2026-11-02). It writes `work/` and `logs/`, which were moved to `To-Be-Deleted/` and are recreated on the next run. |
+| `patches/0001`–`0005` | The Mini identity and tree: root model/compatible, the PCI presentation, `ata-6`/`kauai-ata`, nodes and aliases. A template for presenting an Apple-shaped tree. All under `CONFIG_MINIG4`, which only `ppc_config.xml` sets: in the `powernv` build they compile to nothing. |
+| `patches/0006`, `0008`, `0009` | **AmigaOS-loader-specific:** the loaders' `load-base` and heap defaults, 128 disk file handles for `slb_v2`, and a low-memory reservation for bboot. Not carried into `powernv`. |
+| `patches/0007` | A client-interface call trace option (under `CONFIG_MINIG4`). Possibly useful for watching a BootX-like client [gk]. |
+| `patches/powernv/0001` | `arch/ppc/powernv`, made from osx360's `arch/ppc/xbox360`: linked at 0x20800000 inside the range skiboot leaves to a payload (0x20000000 + 0x08000000, skiboot `include/mem-map.h` lines 139–140); SLB entries and a hash table as xbox360's `ofmem.c`, with POWER8's tlbie (MSR[SF] set around it, RB = VA) and PTE update order (Power ISA 2.07B); vectors copied from 0x100 on; the entry table at the image base + 0x10 (`powernv.h`) with the payload's console hooks, RAM size, initramfs, FDT, timebase and reserved ranges; `/console` (ttya) on the hooks; no Xenon devices. |
+| `patches/powernv/0002` | Build plumbing: `switch-arch powernv-ppc`, `config/examples/ppc_powernv_config.xml`, `arch/ppc/build.xml` rules, `drivers/timer.c` and the `is_apple` declarations for `CONFIG_POWERNV`. |
+| `patches/powernv/0003`–`0006` | Taken from the G5 OpenBIOS branches where the xbox360 target lacked it, each naming its origin commit: the whole 256 KiB hash table cleared (cat7-openbios `7d6cfda`), the vectors mapped 1:1 (cat7-openbios `216927e`), `/chosen cpu` (cat7-openbios `06f97da`), the timebase rate taken before anything waits (evanboonie-openbios `f3326d6`). Not taken: HID5 32-byte `dcbz` for an XCOFF client (evanboonie `c17b8c5`), a client-start matter of the kernel-load step, where D29 carries 32-byte `dcbz` in xnu's source; the 970MP `ppc_defs` entry (evanboonie `0e85a09`) and the U3/K2 nodes, which belong to `arch/ppc/qemu`'s CPU table and tree, not this target; cat7 `c2a34a8` (own memory without the client's SDR1), since this target places its memory at link-time addresses. |
+
+## Outputs
+
+| Item | State |
+|---|---|
 | `out/openbios-ppc`, `-upstream`, `-baseline`, `-s11` | 32-bit big-endian PowerPC OpenBIOS images for qemu `mac99`, built for the AmigaOS bench (`file`: ELF 32-bit MSB PowerPC). Not registered for this project's use. |
+| `out/openbios-powernv.elf` | OpenBIOS for PowerNV: ELF 32-bit MSB PowerPC, one load segment at 0x20800000, entry `_entry`; the image the P6 payload carries. |
 | `RUN.md` | The earlier project's run record: AmigaOS loader runs and the patch description (§2). The run logs, screenshots, scripts and evidence it cites are in `To-Be-Deleted/Build/openbios-mini/`. |

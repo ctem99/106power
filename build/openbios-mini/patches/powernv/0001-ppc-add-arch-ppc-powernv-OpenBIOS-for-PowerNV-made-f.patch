@@ -1,0 +1,3257 @@
+From 0f0ade3649dae071e478190f7a3f792c4a9031a6 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Thu, 17 Dec 2026 11:50:57 +0300
+Subject: [PATCH 1/6] ppc: add arch/ppc/powernv, OpenBIOS for PowerNV, made
+ from arch/ppc/xbox360
+
+A 32-bit big-endian OpenBIOS target that a 64-bit payload under skiboot
+(OPAL) carries at its link address and enters in 32-bit mode with MSR[HV]
+set, as skiboot's start_kernel32 enters a 32-bit payload (skiboot
+asm/head.S lines 1105-1127). Made from osx360-openbios arch/ppc/xbox360
+(d6f6648): start.S, switch.S, ldscript, init.c, ofmem.c, methods.c,
+context.c, console.c, tree.fs, with kernel.c, main.c, mmutypes.h,
+context.h, xbox360.c/.h/.fs as powernv.c/.h/.fs.
+
+Memory: linked at 0x20800000, inside the range skiboot leaves to a payload,
+KERNEL_LOAD_BASE 0x20000000 + KERNEL_LOAD_SIZE 0x08000000 (skiboot HEAD
+0c32c70b9, include/mem-map.h lines 139-140, core/init.c lines 341-344; the
+initramfs follows at 0x28000000, mem-map.h line 142, QEMU hw/ppc/pnv.c
+lines 76-79). Image 0x20800000-_end, malloc heap to the hash table at
+0x20c00000, OpenBIOS's memory ends at 0x20d00000; ldscript asserts it.
+
+MMU: as the xbox360 target's ofmem.c, 16 SLB entries for 4 GB (VSID 0x400
++ segment) and a hash table filled from the DSI and ISI handlers, with
+these changes for POWER8 (Power ISA 2.07B, Book III-S):
+- tlbie needs MSR[SF] = 1 (p. 929), and RB holds VA 14:65, not the EA
+  (p. 928): powernv_tlbie (start.S) sets 64-bit mode around ptesync,
+  tlbie, eieio, tlbsync, ptesync;
+- a valid PTE is taken out before reuse (V cleared, ptesync, tlbie of its
+  VA rebuilt from the AVA and the PTEG index), and a new PTE is written
+  doubleword 1 first, eieio, then doubleword 0 with V, then ptesync
+  (5.10);
+- the lookup for an existing translation compares the PTE's avpn field
+  with avpn >> 7 (the xbox360 code compared it with avpn and never
+  matched);
+- SLB RS and RB are zero-extended before slbmte, so ESIDs 8-15 are not
+  sign-extended in the 64-bit registers.
+
+Entry: the image is not copied (the payload places it); the exception
+vectors are copied from 0x100 on to real 0x100, 0x0-0xff staying skiboot's
+(skiboot core/init.c lines 871-880). MSR[HV] stays set: mtmsr and mtmsrd
+with L=0 leave it alone (Power ISA 2.07B, Book III-S p. 887).
+
+The entry table (powernv.h, at the image base + 0x10, 0xb8 bytes,
+big-endian): magic 0x504e4f46 "PNOF" and version 1 set by OpenBIOS; the
+payload fills console_write and console_read (addresses of 32-bit
+SysV-ABI functions int f(char *buf, int len), returning bytes moved, 0 for
+none now, negative on error), ram_size, initrd_start, initrd_size, fdt
+(skiboot's tree), timebase_freq and up to 8 reserved ranges (skiboot's
+memory, the payload's image), all claimed at start with the initramfs.
+The payload enters at the ELF entry _entry or at the image base (a branch
+to _entry); no register carries anything in. powernv_call_hook (start.S)
+calls a hook in real mode (MSR[IR,DR] clear) on OpenBIOS's stack, which is
+mapped 1:1.
+
+Console: the hooks, as /console (device_type serial, alias ttya), the
+input and output device. No Xenon devices: no GPU, SMC, PCI, EHCI, USB,
+IDE, Xenos or interrupt controller, no power-off or reset words, no BootX
+patching (the kernel is started by the layer, a later patch). The root has
+no model or compatible and /cpus one node, PowerPC,POWER8 (skiboot's name,
+hdata/cpu-common.c line 80), with the PVR and the timebase (default
+512000000, hdata/cpu-common.c line 165): the 970-class tree comes in later
+patches.
+---
+ arch/ppc/powernv/console.c  | 102 ++++++++
+ arch/ppc/powernv/context.c  | 171 ++++++++++++
+ arch/ppc/powernv/context.h  |  35 +++
+ arch/ppc/powernv/init.c     | 369 ++++++++++++++++++++++++++
+ arch/ppc/powernv/kernel.c   | 110 ++++++++
+ arch/ppc/powernv/kernel.h   |  42 +++
+ arch/ppc/powernv/ldscript   |  74 ++++++
+ arch/ppc/powernv/main.c     |  52 ++++
+ arch/ppc/powernv/methods.c  | 350 +++++++++++++++++++++++++
+ arch/ppc/powernv/mmutypes.h |  97 +++++++
+ arch/ppc/powernv/ofmem.c    | 507 +++++++++++++++++++++++++++++++++++
+ arch/ppc/powernv/powernv.c  | 105 ++++++++
+ arch/ppc/powernv/powernv.fs | 150 +++++++++++
+ arch/ppc/powernv/powernv.h  | 109 ++++++++
+ arch/ppc/powernv/start.S    | 510 ++++++++++++++++++++++++++++++++++++
+ arch/ppc/powernv/switch.S   | 144 ++++++++++
+ arch/ppc/powernv/tree.fs    | 126 +++++++++
+ 17 files changed, 3053 insertions(+)
+ create mode 100644 arch/ppc/powernv/console.c
+ create mode 100644 arch/ppc/powernv/context.c
+ create mode 100644 arch/ppc/powernv/context.h
+ create mode 100644 arch/ppc/powernv/init.c
+ create mode 100644 arch/ppc/powernv/kernel.c
+ create mode 100644 arch/ppc/powernv/kernel.h
+ create mode 100644 arch/ppc/powernv/ldscript
+ create mode 100644 arch/ppc/powernv/main.c
+ create mode 100644 arch/ppc/powernv/methods.c
+ create mode 100644 arch/ppc/powernv/mmutypes.h
+ create mode 100644 arch/ppc/powernv/ofmem.c
+ create mode 100644 arch/ppc/powernv/powernv.c
+ create mode 100644 arch/ppc/powernv/powernv.fs
+ create mode 100644 arch/ppc/powernv/powernv.h
+ create mode 100644 arch/ppc/powernv/start.S
+ create mode 100644 arch/ppc/powernv/switch.S
+ create mode 100644 arch/ppc/powernv/tree.fs
+
+diff --git a/arch/ppc/powernv/console.c b/arch/ppc/powernv/console.c
+new file mode 100644
+index 0000000..16a2f73
+--- /dev/null
++++ b/arch/ppc/powernv/console.c
+@@ -0,0 +1,102 @@
++/*
++ *      <console.c>
++ *
++ *      OpenBIOS for PowerNV: the console through the payload's hooks
++ *
++ *   Made from arch/ppc/xbox360/console.c (Copyright (C) 2026 John Davis),
++ *   whose frame buffer console is replaced by the write and read hooks of
++ *   the entry table (powernv.h); the payload serves them with
++ *   OPAL_CONSOLE_WRITE and OPAL_CONSOLE_READ.
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   as published by the Free Software Foundation
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libopenbios/console.h"
++#include "drivers/drivers.h"
++#include "powernv.h"
++
++#ifdef CONFIG_DEBUG_CONSOLE
++
++/* tries of a hook that moves nothing before the output is dropped */
++#define POWERNV_WRITE_TRIES	100000
++
++static int pending = -1;	/* a character read ahead by availchar */
++
++static void
++powernv_write(const char *buf, int len)
++{
++    unsigned long hook = powernv_table.console_write;
++    int tries = POWERNV_WRITE_TRIES;
++
++    if (!hook)
++        return;
++    while (len > 0 && tries > 0) {
++        int n = powernv_call_hook(hook, (unsigned long)buf, len);
++
++        if (n < 0)
++            return;
++        if (n == 0) {
++            tries--;
++            continue;
++        }
++        if (n > len)
++            n = len;
++        buf += n;
++        len -= n;
++    }
++}
++
++static int
++powernv_putchar(int c)
++{
++    char ch = c;
++
++    if (ch == '\n')
++        powernv_write("\r\n", 2);
++    else
++        powernv_write(&ch, 1);
++    return c;
++}
++
++static int
++powernv_availchar(void)
++{
++    unsigned long hook = powernv_table.console_read;
++    char ch;
++
++    if (pending >= 0)
++        return 1;
++    if (!hook)
++        return 0;
++    if (powernv_call_hook(hook, (unsigned long)&ch, 1) == 1) {
++        pending = (unsigned char)ch;
++        return 1;
++    }
++    return 0;
++}
++
++/* waits for a character, as the other OpenBIOS consoles do */
++static int
++powernv_getchar(void)
++{
++    int c;
++
++    while (!powernv_availchar())
++        ;
++    c = pending;
++    pending = -1;
++    return c;
++}
++
++struct _console_ops powernv_console_ops = {
++	.putchar = powernv_putchar,
++	.availchar = powernv_availchar,
++	.getchar = powernv_getchar
++};
++
++#endif	// CONFIG_DEBUG_CONSOLE
+diff --git a/arch/ppc/powernv/context.c b/arch/ppc/powernv/context.c
+new file mode 100644
+index 0000000..3f8a712
+--- /dev/null
++++ b/arch/ppc/powernv/context.c
+@@ -0,0 +1,171 @@
++/*
++ * context switching
++ * 2003-10 by SONE Takeshi
++ *
++ * Residual data portions:
++ *     Copyright (c) 2004-2005 Jocelyn Mayer
++ *
++ * OpenBIOS for PowerNV: made from arch/ppc/xbox360/context.c, without its
++ * BootX patching (the kernel is started by the layer itself, not by BootX).
++ */
++
++#include "config.h"
++#include "kernel/kernel.h"
++#include "context.h"
++#include "arch/ppc/processor.h"
++#include "arch/ppc/residual.h"
++#include "drivers/drivers.h"
++#include "libopenbios/bindings.h"
++#include "libopenbios/ofmem.h"
++#include "libopenbios/initprogram.h"
++#include "libopenbios/sys_info.h"
++
++
++#define MAIN_STACK_SIZE 16384
++#define IMAGE_STACK_SIZE 4096*2
++
++#define debug printk
++
++static void start_main(void); /* forward decl. */
++void __exit_context(void); /* assembly routine */
++
++void entry(void);
++void of_client_callback(void);
++
++/*
++ * Main context structure
++ * It is placed at the bottom of our stack, and loaded by assembly routine
++ * to start us up.
++ */
++static struct context main_ctx = {
++    .pc = (unsigned long) start_main,
++    .return_addr = (unsigned long) __exit_context,
++};
++
++/* This is used by assembly routine to load/store the context which
++ * it is to switch/switched.  */
++struct context * volatile __context = &main_ctx;
++
++/* Client program context */
++static struct context *client_ctx;
++
++/* Stack for loaded ELF image */
++static uint8_t image_stack[IMAGE_STACK_SIZE];
++
++/* Pointer to startup context (physical address) */
++unsigned long __boot_ctx;
++
++/*
++ * Main starter
++ * This is the C function that runs first.
++ */
++static void start_main(void)
++{
++    /* Save startup context, so we can refer to it later.
++     * We have to keep it in physical address since we will relocate. */
++    __boot_ctx = virt_to_phys(__context);
++
++    /* Set up client context */
++    client_ctx = init_context(image_stack, sizeof image_stack, 1);
++    __context = client_ctx;
++
++    /* Start the real fun */
++    entry();
++
++    /* Returning from here should jump to __exit_context */
++    __context = boot_ctx;
++}
++
++/* Setup a new context using the given stack.
++ */
++struct context *
++init_context(uint8_t *stack, uint32_t stack_size, int num_params)
++{
++    struct context *ctx;
++
++    ctx = (struct context *)
++	(stack + stack_size - (sizeof(*ctx) + num_params*sizeof(unsigned long)));
++    memset(ctx, 0, sizeof(*ctx));
++
++    /* Fill in reasonable default for flat memory model */
++    ctx->sp = virt_to_phys(SP_LOC(ctx));
++    ctx->return_addr = virt_to_phys(__exit_context);
++
++    return ctx;
++}
++
++/* init-program */
++int
++arch_init_program(void)
++{
++    volatile struct context *ctx = __context;
++    ucell entry, param;
++
++    /* According to IEEE 1275, PPC bindings:
++     *
++     *    MSR = FP, ME + (DR|IR)
++     *    r1 = stack (32 K + 32 bytes link area above)
++     *    r5 = client interface handler
++     *    r6 = address of client program arguments (unused)
++     *    r7 = length of client program arguments (unused)
++     *
++     *    Yaboot and Linux use r3 and r4 for initrd address and size
++     *    PReP machines use r3 and r4 for residual data and load image
++     */
++
++    ctx->regs[REG_R5] = (unsigned long)of_client_callback;
++    ctx->regs[REG_R6] = 0;
++    ctx->regs[REG_R7] = 0;
++
++    /* Override the stack in the default context: the OpenBSD bootloader
++       fails soon after setting up virt to phys mappings with the default
++       stack. My best guess is that this is because the malloc() heap
++       doesn't have a 1:1 virt to phys mapping. So for the moment we use
++       the original (pre-context) location just under the MMU hash table
++       (SDR1) which is mapped 1:1 and makes the bootloader happy. */
++   // ctx->sp = mfsdr1() - 32768 - 65536; // TODO: Needs to be looked at
++
++    /* Set param */
++    feval("load-state >ls.param @");
++    param = POP();
++    ctx->param[0] = param;
++
++    /* Set entry point */
++    feval("load-state >ls.entry @");
++    entry = POP();
++    ctx->pc = entry;
++
++
++    return 0;
++}
++
++/* Switch to another context. */
++struct context *switch_to(struct context *ctx)
++{
++    volatile struct context *save;
++    struct context *ret;
++    unsigned int lr;
++
++    debug("switching to new context: pc %lX\n", ctx->pc);
++    save = __context;
++    __context = ctx;
++
++    asm __volatile__ ("mflr %%r9\n\t"
++                      "stw %%r9, %0\n\t"
++                      "bl __switch_context\n\t"
++                      "lwz %%r9, %0\n\t"
++                      "mtlr %%r9\n\t" : "=m" (lr) : "m" (lr) : "%r9" );
++
++    ret = __context;
++    __context = (struct context *)save;
++    return ret;
++}
++
++/* Start ELF Boot image */
++unsigned int start_elf(void)
++{
++    volatile struct context *ctx = __context;
++
++    ctx = switch_to((struct context *)ctx);
++    return ctx->regs[REG_R3];
++}
+diff --git a/arch/ppc/powernv/context.h b/arch/ppc/powernv/context.h
+new file mode 100644
+index 0000000..7cf9da8
+--- /dev/null
++++ b/arch/ppc/powernv/context.h
+@@ -0,0 +1,35 @@
++#ifndef PPC_CONTEXT_H
++#define PPC_CONTEXT_H
++
++struct context {
++#define SP_LOC(ctx) (&(ctx)->sp)
++    unsigned long _sp;
++    unsigned long return_addr;
++    unsigned long sp;
++    unsigned long pc;
++    /* General registers */
++    unsigned long regs[34];
++#define REG_R3 3
++#define REG_R4 7
++#define REG_R5 8
++#define REG_R6 9
++#define REG_R7 10
++    /* Flags */
++    /* Optional stack contents */
++    unsigned long param[0];
++};
++
++/* Create a new context in the given stack */
++struct context *
++init_context(uint8_t *stack, uint32_t stack_size, int num_param);
++
++/* Switch context */
++struct context *switch_to(struct context *);
++
++/* Holds physical address of boot context */
++extern unsigned long __boot_ctx;
++
++/* This can always be safely used to refer to the boot context */
++#define boot_ctx ((struct context *) phys_to_virt(__boot_ctx))
++
++#endif /* PPC_CONTEXT_H */
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+new file mode 100644
+index 0000000..bb3bf6b
+--- /dev/null
++++ b/arch/ppc/powernv/init.c
+@@ -0,0 +1,369 @@
++/*
++ *   Creation Date: <2004/08/28 18:38:22 greg>
++ *   Time-stamp: <2004/08/28 18:38:22 greg>
++ *
++ *	<init.c>
++ *
++ *	Initialization for PowerNV (OpenBIOS under skiboot/OPAL)
++ *
++ *	Made from arch/ppc/xbox360/init.c: no Xenon devices (GPU, SMC, PCI,
++ *	EHCI, interrupt controller); memory and timebase from the entry table
++ *	(powernv.h); the console is the payload's hooks, as /console (ttya).
++ *
++ *   Copyright (C) 2004 Greg Watson
++ *   Copyright (C) 2005 Stefan Reinauer
++ *   Copyright (C) 2026 John Davis
++ *
++ *   based on mol/init.c:
++ *
++ *   Copyright (C) 1999, 2000, 2001, 2002, 2003, 2004 Samuel & David Rydh
++ *      (samuel@ibrium.se, dary@lindesign.se)
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   as published by the Free Software Foundation
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/openbios.h"
++#include "libopenbios/bindings.h"
++#include "libopenbios/console.h"
++#include "arch/common/nvram.h"
++#include "drivers/drivers.h"
++#include "powernv/powernv.h"
++#include "libopenbios/ofmem.h"
++#include "openbios-version.h"
++#include "libc/byteorder.h"
++#include "libc/vsprintf.h"
++#define NO_QEMU_PROTOS
++#include "arch/ppc/processor.h"
++
++#include "../../drivers/timer.h" // TODO
++
++
++extern void unexpected_excep(int vector);
++
++void
++unexpected_excep(int vector)
++{
++    unsigned long nip;
++    asm volatile("mfsrr0 %0" : "=r" (nip) : );
++    printk("openbios panic: Unexpected exception %x at %lx\n", vector, nip);
++    for (;;) {
++    }
++}
++
++extern void __divide_error(void);
++
++void
++__divide_error(void)
++{
++    return;
++}
++
++unsigned long isa_io_base;
++
++extern struct _console_ops powernv_console_ops;
++
++int is_apple(void)
++{
++    return 1;
++}
++
++int is_oldworld(void)
++{
++    return 0;
++}
++
++int is_newworld(void)
++{
++    return 1;
++}
++
++void
++entry(void)
++{
++    /* no ISA I/O space */
++    isa_io_base = 0;
++
++#ifdef CONFIG_DEBUG_CONSOLE
++    init_console(powernv_console_ops);
++#endif
++
++    ofmem_init();
++    initialize_forth();
++    /* won't return */
++
++    printk("of_startup returned!\n");
++    for (;;) {
++    }
++}
++
++/* -- phys.lo ... phys.hi */
++static void
++push_physaddr(phys_addr_t value)
++{
++    PUSH(value);
++}
++
++/* From drivers/timer.c */
++extern unsigned long timer_freq;
++
++/* /memory: the RAM OpenBIOS manages; the 970-class tree replaces it */
++static void
++memory_powernv_init(void)
++{
++    ofmem_t *ofmem = ofmem_arch_get_private();
++
++    push_str("/memory");
++    fword("find-device");
++
++    push_physaddr(0);
++    fword("encode-phys");
++
++    PUSH(ofmem->ramsize);
++    fword("encode-int");
++    fword("encode+");
++    push_str("reg");
++    fword("property");
++}
++
++/* One CPU node, the boot thread, under skiboot's name for it; the
++   970-class tree replaces it */
++static void
++cpu_powernv_init(void)
++{
++    push_str("/cpus");
++    fword("find-device");
++
++    fword("new-device");
++
++    push_str(POWERNV_CPU_NAME);
++    fword("device-name");
++
++    push_str("cpu");
++    fword("device-type");
++
++    PUSH(mfpvr());
++    fword("encode-int");
++    push_str("cpu-version");
++    fword("property");
++
++    timer_freq = powernv_table.timebase_freq ? powernv_table.timebase_freq
++                                             : POWERNV_TIMEBASE_FREQ;
++    PUSH(timer_freq);
++    fword("encode-int");
++    push_str("timebase-frequency");
++    fword("property");
++
++    push_str("running");
++    fword("encode-string");
++    push_str("state");
++    fword("property");
++
++    PUSH(0);
++    fword("encode-int");
++    push_str("reg");
++    fword("property");
++
++    fword("finish-device");
++}
++
++
++static void arch_go(void);
++
++static void
++arch_go(void)
++{
++    /* Insert copyright property for MacOS 9 and below */
++    if (find_dev("/rom/macos")) {
++        fword("insert-copyright-property");
++    }
++}
++
++/*
++ *  filll        ( addr bytes quad -- )
++ */
++
++static void ffilll(void)
++{
++    const u32 longval = POP();
++    u32 bytes = POP();
++    u32 *laddr = (u32 *)cell2pointer(POP());
++    u32 len;
++
++    for (len = 0; len < bytes / sizeof(u32); len++) {
++        *laddr++ = longval;
++    }
++}
++
++/*
++ * adler32        ( adler buf len -- checksum )
++ *
++ * Adapted from Mark Adler's original implementation (zlib license)
++ *
++ * Both OS 9 and BootX require this word for payload validation.
++ */
++
++#define DO1(buf,i)  {s1 += buf[i]; s2 += s1;}
++#define DO2(buf,i)  DO1(buf,i); DO1(buf,i+1);
++#define DO4(buf,i)  DO2(buf,i); DO2(buf,i+2);
++#define DO8(buf,i)  DO4(buf,i); DO4(buf,i+4);
++#define DO16(buf)   DO8(buf,0); DO8(buf,8);
++
++static void adler32(void)
++{
++    uint32_t len = (uint32_t)POP();
++    char *buf = (char *)POP();
++    uint32_t adler = (uint32_t)POP();
++
++    if (buf == NULL) {
++        RET(-1);
++    }
++
++    uint32_t base = 65521;
++    uint32_t nmax = 5552;
++
++    uint32_t s1 = adler & 0xffff;
++    uint32_t s2 = (adler >> 16) & 0xffff;
++
++    uint32_t k;
++    while (len > 0) {
++        k = (len < nmax ? len : nmax);
++        len -= k;
++
++        while (k >= 16) {
++            DO16(buf);
++            buf += 16;
++            k -= 16;
++        }
++        if (k != 0) {
++            do {
++                s1 += *buf++;
++                s2 += s1;
++            } while (--k);
++        }
++
++        s1 %= base;
++        s2 %= base;
++    }
++
++    RET(s2 << 16 | s1);
++}
++
++/* ( size -- virt ) */
++static void
++dma_alloc(void)
++{
++    ucell size = POP();
++    ucell addr;
++    int ret;
++
++    ret = ofmem_posix_memalign((void *)&addr, size, PAGE_SIZE);
++
++    if (ret) {
++        PUSH(0);
++    } else {
++        PUSH(addr);
++    }
++}
++
++/* ( virt size cacheable? -- devaddr ) */
++static void
++dma_map_in(void)
++{
++    POP();
++    POP();
++    ucell va = POP();
++    PUSH(va);
++}
++
++/* ( virt devaddr size -- ) */
++static void
++dma_sync(void)
++{
++    ucell size = POP();
++    POP();
++    ucell virt = POP();
++
++    flush_dcache_range(cell2pointer(virt), cell2pointer(virt + size));
++    flush_icache_range(cell2pointer(virt), cell2pointer(virt + size));
++}
++
++void
++arch_of_init(void)
++{
++    char buf[256];
++    const char *stdin_path, *stdout_path;
++    ofmem_t *ofmem = ofmem_arch_get_private();
++    ucell load_base;
++
++    openbios_init();
++    modules_init();
++    setup_timers();
++
++    bind_func("ppc-dma-alloc", dma_alloc);
++    feval("['] ppc-dma-alloc to (dma-alloc)");
++    bind_func("ppc-dma-map-in", dma_map_in);
++    feval("['] ppc-dma-map-in to (dma-map-in)");
++    bind_func("ppc-dma-sync", dma_sync);
++    feval("['] ppc-dma-sync to (dma-sync)");
++
++    printk("\n");
++    printk("=============================================================\n");
++    printk(PROGRAM_NAME " " OPENBIOS_VERSION_STR " [%s]\n",
++           OPENBIOS_BUILD_DATE);
++
++    printk("Memory: %dM\n", ofmem->ramsize / 1024 / 1024);
++
++    //
++    // Create the device tree info.
++    //
++    memory_powernv_init();
++    cpu_powernv_init();
++    printk("%s PVR 0x%X\n", POWERNV_CPU_NAME, mfpvr());
++
++    snprintf(buf, sizeof(buf), "/cpus/%s", POWERNV_CPU_NAME);
++    ofmem_register(find_dev("/memory"), find_dev(buf));
++    node_methods_init(buf);
++
++    /* the console of the payload's hooks (tree.fs, methods.c) */
++    stdin_path = "ttya";
++    stdout_path = "ttya";
++
++    /* Set up other properties */
++
++    push_str("/chosen");
++    fword("find-device");
++
++    push_str(stdin_path);
++    fword("pathres-resolve-aliases");
++    push_str("input-device");
++    fword("$setenv");
++
++    push_str(stdout_path);
++    fword("pathres-resolve-aliases");
++    push_str("output-device");
++    fword("$setenv");
++
++    fword("activate-tty-interface");
++
++    device_end();
++
++    /* Implementation of filll word (required by BootX) */
++    bind_func("filll", ffilll);
++
++    /* Implementation of adler32 word (required by OS 9, BootX) */
++    bind_func("(adler32)", adler32);
++
++    bind_func("platform-boot", boot);
++    bind_func("(arch-go)", arch_go);
++
++    /* Allocate 8MB memory at load-base */
++    fword("load-base");
++    load_base = POP();
++    ofmem_claim_phys(load_base, 0x800000, 0);
++    ofmem_claim_virt(load_base, 0x800000, 0);
++    ofmem_map(load_base, load_base, 0x800000, 0);
++}
+diff --git a/arch/ppc/powernv/kernel.c b/arch/ppc/powernv/kernel.c
+new file mode 100644
+index 0000000..ed762e9
+--- /dev/null
++++ b/arch/ppc/powernv/kernel.c
+@@ -0,0 +1,110 @@
++/*
++ *   Creation Date: <2003/10/25 14:07:17 samuel>
++ *   Time-stamp: <2004/08/28 17:48:19 stepan>
++ *
++ *	<kernel.c>
++ *
++ *   Copyright (C) 2003, 2004 Samuel Rydh (samuel@ibrium.se)
++ *   Copyright (C) 2003, 2004 Stefan Reinauer
++ *
++ *   Based upon unix.c (from OpenBIOS):
++ *
++ *   Copyright (C) 2003 Patrick Mauritz, Stefan Reinauer
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "dict.h"
++#include "libopenbios/bindings.h"
++#include "kernel/stack.h"
++#include "kernel/kernel.h"
++#include "libc/string.h"
++#include "kernel.h"
++
++#define MEMORY_SIZE	(256*1024)	/* 256K ram for hosted system */
++/* 384K for the dictionary  */
++#define DICTIONARY_SIZE (384 * 1024 / sizeof(ucell))
++#define DICTIONARY_BASE ((ucell)((char *)&forth_dictionary))
++#define DICTIONARY_SECTION
++
++static ucell forth_dictionary[DICTIONARY_SIZE] DICTIONARY_SECTION = {
++#include "powernv-dict.h"
++};
++
++static ucell 		*memory;
++
++/************************************************************************/
++/*	F U N C T I O N S						*/
++/************************************************************************/
++
++int
++forth_segv_handler( char *segv_addr )
++{
++	ucell addr = 0xdeadbeef;
++
++	if( PC >= pointer2cell(dict) && PC <= pointer2cell(dict) + dicthead )
++		addr = *(ucell *)cell2pointer(PC);
++
++	printk("panic: segmentation violation at 0x%p\n", segv_addr);
++	printk("dict=0x%p here=0x%p(dict+0x%x) pc=0x%x(dict+0x%x)\n",
++	       dict, (char*)dict + dicthead, dicthead,
++	       PC, PC - pointer2cell(dict));
++	printk("dstackcnt=%d rstackcnt=%d instruction=%x\n",
++	       dstackcnt, rstackcnt, addr);
++
++#ifdef DEBUG_DSTACK
++	printdstack();
++#endif
++#ifdef DEBUG_RSTACK
++	printrstack();
++#endif
++	return -1;
++}
++
++/*
++ * allocate memory and prepare engine for memory management.
++ */
++
++static void
++init_memory( void )
++{
++	memory = malloc(MEMORY_SIZE);
++	if( !memory )
++		panic("panic: not enough memory on host system.\n");
++
++	/* we push start and end of memory to the stack
++	 * so that it can be used by the forth word QUIT
++	 * to initialize the memory allocator
++	 */
++
++	PUSH( pointer2cell(memory) );
++	PUSH( pointer2cell(memory) + MEMORY_SIZE );
++}
++
++int
++initialize_forth( void )
++{
++        dict = (unsigned char *)forth_dictionary;
++        dicthead = (ucell)FORTH_DICTIONARY_END;
++        last = (ucell *)((unsigned char *)forth_dictionary +
++                         FORTH_DICTIONARY_LAST);
++        dictlimit = sizeof(forth_dictionary);
++
++	forth_init();
++
++	PUSH_xt( bind_noname_func(arch_of_init) );
++	fword("PREPOST-initializer");
++
++	PC = (ucell)findword("initialize-of");
++	if( PC ) {
++		init_memory();
++		enterforth((xt_t)PC);
++		free( memory );
++	}
++	free( dict );
++	return 0;
++}
+diff --git a/arch/ppc/powernv/kernel.h b/arch/ppc/powernv/kernel.h
+new file mode 100644
+index 0000000..0ded835
+--- /dev/null
++++ b/arch/ppc/powernv/kernel.h
+@@ -0,0 +1,42 @@
++/*
++ *   Creation Date: <2004/08/28 17:50:12 stepan>
++ *   Time-stamp: <2004/08/28 17:50:12 stepan>
++ *
++ *	<kernel.h>
++ *
++ *   Copyright (C) 2004 Stefan Reinauer
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#ifndef __KERNEL_H__
++#define __KERNEL_H__
++
++/* misc.c */
++extern void		fatal_error( const char *str );
++extern void		exit( int status ) __attribute__ ((noreturn));
++
++/* start.S */
++extern void 		flush_icache_range( char *start, char *stop );
++extern void 		flush_dcache_range( char *start, char *stop );
++extern char		of_rtas_start[], of_rtas_end[];
++
++/* methods.c */
++extern void		node_methods_init( const char *cpuname );
++
++/* main.c */
++extern void 		boot( void );
++
++/* init.c */
++extern void		entry( void );
++extern void 		arch_of_init( void );
++extern int		get_bool_res( const char *str );
++
++/* tree.c */
++extern void		devtree_init( void );
++
++
++#endif   /* __KERNEL_H__ */
+diff --git a/arch/ppc/powernv/ldscript b/arch/ppc/powernv/ldscript
+new file mode 100644
+index 0000000..005e7e5
+--- /dev/null
++++ b/arch/ppc/powernv/ldscript
+@@ -0,0 +1,74 @@
++OUTPUT_FORMAT(elf32-powerpc)
++OUTPUT_ARCH(powerpc:common)
++ENTRY(_entry)
++
++/* OpenBIOS for PowerNV, made from arch/ppc/xbox360/ldscript.
++ *
++ * The image is linked where the payload carries it, inside the range skiboot
++ * leaves to a payload: KERNEL_LOAD_BASE 0x20000000, KERNEL_LOAD_SIZE
++ * 0x08000000 (skiboot include/mem-map.h lines 139-140). powernv.h has the
++ * layout; the numbers here are the same.
++ */
++PAYLOAD_BASE = 0x20000000;
++PAYLOAD_END = 0x28000000;
++
++BASE_ADDR = 0x20800000;		/* vectors and the entry table */
++TEXT_ADDR = 0x20808000;		/* past the vectors */
++HASH_BASE = 0x20c00000;		/* the hash table; the heap ends here */
++HEAP_MIN = 0x00100000;		/* at least 1 MiB of malloc heap */
++OF_END = 0x20d00000;
++
++CSTACK_SIZE = 32768;	/* client stack size */
++
++SECTIONS
++{
++    . = BASE_ADDR;
++    _start = .;
++
++    .text.vectors ALIGN(4096): {
++        *(.text.vectors)
++    }
++    ASSERT(. <= TEXT_ADDR, "the vectors run into .text")
++
++    . = TEXT_ADDR;
++    /* Normal sections */
++    .text ALIGN(4096): {
++        *(.text)
++        *(.text.*)
++    }
++
++    .rodata ALIGN(4096): {
++        _rodata = .;
++        *(.rodata)
++        *(.rodata.*)
++        *(.note.ELFBoot)
++    }
++    .data ALIGN(4096): {
++        _data = .;
++        *(.data)
++        *(.data.*)
++        _edata = .;
++    }
++
++    .bss ALIGN(4096): {
++        _bss = .;
++        *(.sbss)
++        *(.sbss.*)
++        *(.bss)
++        *(.bss.*)
++        *(COMMON)
++        _ebss = .;
++    }
++
++    . = ALIGN(4096);
++    _end = .;
++
++    ASSERT(_start == BASE_ADDR, "the image does not start at BASE_ADDR")
++    ASSERT(_end + HEAP_MIN <= HASH_BASE, "less than HEAP_MIN of heap below the hash table")
++    ASSERT(BASE_ADDR >= PAYLOAD_BASE && OF_END <= PAYLOAD_END, "OpenBIOS outside the payload range")
++
++    /* We discard .note sections other than .note.ELFBoot,
++     * because some versions of GCC generates useless ones. */
++
++    /DISCARD/ : { *(.comment*) *(.note.*) }
++}
+diff --git a/arch/ppc/powernv/main.c b/arch/ppc/powernv/main.c
+new file mode 100644
+index 0000000..6dcd643
+--- /dev/null
++++ b/arch/ppc/powernv/main.c
+@@ -0,0 +1,52 @@
++/*
++ *   Creation Date: <2002/10/02 22:24:24 samuel>
++ *   Time-stamp: <2004/03/27 01:57:55 samuel>
++ *
++ *	<main.c>
++ *
++ *
++ *
++ *   Copyright (C) 2002, 2003, 2004 Samuel Rydh (samuel@ibrium.se)
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   as published by the Free Software Foundation
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libopenbios/elf_load.h"
++#include "arch/common/nvram.h"
++#include "packages/nvram.h"
++#include "libc/diskio.h"
++#include "libc/vsprintf.h"
++#include "kernel.h"
++#include "drivers/drivers.h"
++#include "libopenbios/ofmem.h"
++#include "libopenbios/initprogram.h"
++#include "context.h"
++#define NO_QEMU_PROTOS
++
++//#define DEBUG_QEMU
++
++#ifdef DEBUG_QEMU
++#define SUBSYS_DPRINTF(subsys, fmt, args...) \
++    do { printk("%s - %s: " fmt, subsys, __func__ , ##args); } while (0)
++#else
++#define SUBSYS_DPRINTF(subsys, fmt, args...) \
++    do { } while (0)
++#endif
++#define CHRP_DPRINTF(fmt, args...) SUBSYS_DPRINTF("CHRP", fmt, ##args)
++#define ELF_DPRINTF(fmt, args...) SUBSYS_DPRINTF("ELF", fmt, ##args)
++#define NEWWORLD_DPRINTF(fmt, args...) SUBSYS_DPRINTF("NEWWORLD", fmt, ##args)
++
++/************************************************************************/
++/*	entry								*/
++/************************************************************************/
++
++void
++boot( void )
++{
++    fword("update-chosen");
++}
+diff --git a/arch/ppc/powernv/methods.c b/arch/ppc/powernv/methods.c
+new file mode 100644
+index 0000000..a6cb663
+--- /dev/null
++++ b/arch/ppc/powernv/methods.c
+@@ -0,0 +1,350 @@
++/*
++ *   Creation Date: <2004/08/28 18:38:22 greg>
++ *   Time-stamp: <2004/08/28 18:38:22 greg>
++ *
++ *	<methods.c>
++ *
++ *	Misc device node methods
++ *
++ *   Copyright (C) 2004 Greg Watson
++ *
++ *   OpenBIOS for PowerNV: made from arch/ppc/xbox360/methods.c; quiesce has
++ *   no Mac OS X patching, USB or IDE to stop, and /console (ttya) carries
++ *   the payload's console hooks.
++ *
++ *   Based on MOL specific code which is
++ *
++ *   Copyright (C) 2003, 2004 Samuel Rydh (samuel@ibrium.se)
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "drivers/drivers.h"
++#include "libc/string.h"
++#include "libopenbios/ofmem.h"
++#include "arch/ppc/processor.h"
++#include "powernv/powernv.h"
++
++/************************************************************************/
++/*	RTAS (run-time abstraction services)				*/
++/************************************************************************/
++
++#ifdef CONFIG_RTAS
++DECLARE_NODE( rtas, INSTALL_OPEN, 0, "+/rtas" );
++
++/* ( physbase -- rtas_callback ) */
++static void
++rtas_instantiate( void )
++{
++    ucell physbase = POP();
++    ucell s=0x1000, size = (ucell)of_rtas_end - (ucell)of_rtas_start;
++    unsigned long virt;
++
++    while( s < size )
++        s += 0x1000;
++    virt = ofmem_claim_virt( 0, s, 0x1000 );
++    ofmem_map( physbase, virt, s, -1 );
++    memcpy( (char*)virt, of_rtas_start, size );
++
++    printk("RTAS instantiated at %08x\n", physbase );
++    flush_icache_range( (char*)virt, (char*)virt + size );
++
++    PUSH( physbase );
++}
++
++NODE_METHODS( rtas ) = {
++    { "instantiate",	rtas_instantiate },
++    { "instantiate-rtas",	rtas_instantiate },
++};
++#endif
++
++
++/************************************************************************/
++/*	tty								*/
++/************************************************************************/
++
++DECLARE_NODE( tty, INSTALL_OPEN, 0, "/packages/terminal-emulator" );
++
++/* ( addr len -- actual ) */
++static void
++tty_read( void )
++{
++    int ch, len = POP();
++    char *p = (char*)cell2pointer(POP());
++    int ret=0;
++
++    if( len > 0 ) {
++        ret = 1;
++        ch = getchar();
++        if( ch >= 0 ) {
++            *p = ch;
++        } else {
++            ret = 0;
++        }
++    }
++    PUSH( ret );
++}
++
++/* ( addr len -- actual ) */
++static void
++tty_write( void )
++{
++    int i, len = POP();
++    char *p = (char*)cell2pointer(POP());
++    for( i=0; i<len; i++ )
++        putchar( *p++ );
++    RET( len );
++}
++
++NODE_METHODS( tty ) = {
++    { "read",	tty_read	},
++    { "write",	tty_write	},
++};
++
++/************************************************************************/
++/*	/console: the payload's console hooks (console.c)		*/
++/************************************************************************/
++
++DECLARE_NODE( console, INSTALL_OPEN, 0, "/console" );
++
++/* ( addr len -- actual ): what is there now, without waiting */
++static void
++console_read( void )
++{
++    int len = POP();
++    char *p = (char*)cell2pointer(POP());
++    int ret = 0;
++
++    while( ret < len && availchar() ) {
++        p[ret++] = getchar();
++    }
++    PUSH( ret );
++}
++
++NODE_METHODS( console ) = {
++    { "read",	console_read	},
++    { "write",	tty_write	},
++};
++
++/************************************************************************/
++/*	client interface 'quiesce'					*/
++/************************************************************************/
++
++DECLARE_NODE( ciface, 0, 0, "+/openprom/client-services" );
++
++/* ( -- ) */
++static void
++ciface_quiesce( unsigned long args[], unsigned long ret[] )
++{
++    printk("OF quiesce was called\n");
++}
++
++/* ( -- ms ) */
++/* From drivers/timer.c */
++extern unsigned long timer_freq;
++
++static void
++ciface_milliseconds( unsigned long args[], unsigned long ret[] )
++{
++    unsigned long tbu, tbl, temp;
++    unsigned long long ticks, msecs;
++
++    asm volatile(
++        "1:\n"
++        "mftbu  %2\n"
++        "mftb   %0\n"
++        "mftbu  %1\n"
++        "cmpw   %2,%1\n"
++        "bne    1b\n"
++        : "=r"(tbl), "=r"(tbu), "=r"(temp)
++        :
++        : "cc");
++
++    ticks = (((unsigned long long)tbu) << 32) | (unsigned long long)tbl;
++    msecs = (1000 * ticks) / timer_freq;
++    PUSH( msecs );
++}
++
++
++NODE_METHODS( ciface ) = {
++    { "quiesce",		ciface_quiesce		},
++    { "milliseconds",	ciface_milliseconds	},
++};
++
++
++/************************************************************************/
++/*	MMU/memory methods						*/
++/************************************************************************/
++
++DECLARE_NODE( memory, INSTALL_OPEN, 0, "/memory" );
++DECLARE_UNNAMED_NODE( mmu, INSTALL_OPEN, 0 );
++DECLARE_NODE( mmu_ciface, 0, 0, "+/openprom/client-services" );
++
++
++/* ( [phys] size align --- base ) */
++static void
++mem_claim( void )
++{
++    ucell align = POP();
++    ucell size = POP();
++    phys_addr_t phys = -1;
++
++    if (!align) {
++        phys = POP();
++    }
++
++    phys = ofmem_claim_phys(phys, size, align);
++
++    PUSH(phys);
++}
++
++/* ( phys size --- ) */
++static void
++mem_release( void )
++{
++    POP(); POP();
++}
++
++/* ( [virt] size align --- base ) */
++static void
++mmu_claim( void )
++{
++    ucell align = POP();
++    ucell size = POP();
++    ucell virt = -1;
++
++    if (!align) {
++        virt = POP();
++    }
++
++    virt = ofmem_claim_virt(virt, size, align);
++
++    PUSH(virt);
++}
++
++/* ( virt size --- ) */
++static void
++mmu_release( void )
++{
++    POP(); POP();
++}
++
++/* ( phys virt size mode -- [ret???] ) */
++static void
++mmu_map( void )
++{
++    ucell mode = POP();
++    ucell size = POP();
++    ucell virt = POP();
++    ucell phys = POP();
++    ucell ret;
++
++    /* printk("mmu_map: %x %x %x %x\n", phys, virt, size, mode ); */
++    ret = ofmem_map( phys, virt, size, mode );
++
++    if( ret ) {
++        printk("MMU: map failure\n");
++        throw( -13 );
++        return;
++    }
++}
++
++/* ( virt size -- ) */
++static void
++mmu_unmap( void )
++{
++    POP(); POP();
++}
++
++/* ( virt -- false | phys mode true ) */
++static void
++mmu_translate( void )
++{
++    ucell mode;
++    ucell virt = POP();
++    ucell phys = ofmem_translate( virt, &mode );
++
++    if( phys == -1 ) {
++        PUSH( 0 );
++    } else {
++        PUSH( phys );
++                PUSH( mode );
++        PUSH( -1 );
++    }
++}
++
++/* ( virt size align -- baseaddr|-1 ) */
++static void
++ciface_claim( void )
++{
++	ucell align = POP();
++	ucell size = POP();
++	ucell virt = POP();
++	ucell ret = ofmem_claim( virt, size, align );
++
++	/* printk("ciface_claim: %08x %08x %x\n", virt, size, align ); */
++	PUSH( ret );
++}
++
++/* ( virt size -- ) */
++static void
++ciface_release( void )
++{
++    ucell size = POP();
++    ucell virt = POP();
++    ofmem_release(virt, size);
++}
++
++
++NODE_METHODS( memory ) = {
++    { "claim",		mem_claim		},
++    { "release",		mem_release		},
++};
++
++NODE_METHODS( mmu ) = {
++    { "claim",		mmu_claim		},
++    { "release",		mmu_release		},
++    { "map",		mmu_map			},
++    { "unmap",		mmu_unmap		},
++    { "translate",		mmu_translate		},
++};
++
++NODE_METHODS( mmu_ciface ) = {
++    { "cif-claim",		ciface_claim		},
++    { "cif-release",	ciface_release		},
++};
++
++
++/************************************************************************/
++/*	init								*/
++/************************************************************************/
++
++void
++node_methods_init( const char *cpuname )
++{
++    phandle_t chosen, ph;
++#ifdef CONFIG_RTAS
++    if (is_newworld()) {
++        REGISTER_NODE( rtas );
++    }
++#endif
++    REGISTER_NODE( ciface );
++    REGISTER_NODE( memory );
++    REGISTER_NODE_METHODS( mmu, cpuname );
++    REGISTER_NODE( mmu_ciface );
++    REGISTER_NODE( tty );
++    REGISTER_NODE( console );
++
++    chosen = find_dev("/chosen");
++    if (chosen) {
++        push_str(cpuname);
++        fword("open-dev");
++        ph = POP();
++        set_int_property(chosen, "mmu", ph);
++    }
++}
+diff --git a/arch/ppc/powernv/mmutypes.h b/arch/ppc/powernv/mmutypes.h
+new file mode 100644
+index 0000000..58d7bd7
+--- /dev/null
++++ b/arch/ppc/powernv/mmutypes.h
+@@ -0,0 +1,97 @@
++/*
++ *   Creation Date: <2002/01/13 13:53:14 samuel>
++ *   Time-stamp: <2002/01/27 19:56:11 samuel>
++ *
++ *	<mmutypes.h>
++ *
++ *	MMU definitions
++ *
++ *   Most of these declarations originate from the Linux Kernel
++ *
++ *   Copyright (C) 2002 Samuel Rydh (samuel@ibrium.se)
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   as published by the Free Software Foundation
++ *
++ */
++
++#ifndef _H_MMUTYPES
++#define _H_MMUTYPES
++
++/* Hardware Page Table Entry */
++typedef struct mPTE {
++    unsigned long v:1;	/* Entry is valid */
++    unsigned long vsid:24;	/* Virtual segment identifier */
++    unsigned long h:1;	/* Hash algorithm indicator */
++    unsigned long api:6;	/* Abbreviated page index */
++
++    unsigned long rpn:20;	/* Real (physical) page number */
++    unsigned long    :3;	/* Unused */
++    unsigned long r:1;	/* Referenced */
++    unsigned long c:1;	/* Changed */
++    unsigned long w:1;	/* Write-thru cache mode */
++    unsigned long i:1;	/* Cache inhibited */
++    unsigned long m:1;	/* Memory coherence */
++    unsigned long g:1;	/* Guarded */
++    unsigned long  :1;	/* Unused */
++    unsigned long pp:2;	/* Page protection */
++} mPTE_t;
++
++typedef struct mPTE_64 {
++    uint32_t avpn_low;	/* Abbreviated Virtual Page Number (unused) */
++    uint32_t avpn:25;	/* Abbreviated Virtual Page Number */
++    uint32_t sw:4;		/* Software Use */
++    uint32_t  :1;		/* Reserved */
++    uint32_t h:1;		/* Hash algorithm indicator */
++    uint32_t v:1;		/* Entry is valid */
++
++    uint32_t    :2;		/* Reserved */
++    uint64_t rpn:50;	/* Real (physical) page number */
++    uint32_t    :2;		/* Reserved */
++    uint32_t ac:1;		/* Address Compare*/
++    uint32_t r:1;		/* Referenced */
++    uint32_t c:1;		/* Changed */
++    uint32_t w:1;		/* Write-thru cache mode */
++    uint32_t i:1;		/* Cache inhibited */
++    uint32_t m:1;		/* Memory coherence */
++    uint32_t g:1;		/* Guarded */
++    uint32_t n:1;		/* No-Execute */
++    uint32_t pp:2;		/* Page protection */
++} mPTE_64_t;
++
++typedef struct _mBATU {		/* Upper part of BAT (all except 601) */
++        unsigned long bepi:15;	/* Effective page index (virtual address) */
++        unsigned long :4;	/* Unused */
++        unsigned long bl:11;	/* Block size mask */
++        unsigned long vs:1;	/* Supervisor valid */
++        unsigned long vp:1;	/* User valid */
++} mBATU;
++
++typedef struct _mBATL {		/* Lower part of BAT (all except 601) */
++        unsigned long brpn:15;	/* Real page index (physical address) */
++        unsigned long :10;	/* Unused */
++        unsigned long w:1;	/* Write-thru cache */
++        unsigned long i:1;	/* Cache inhibit */
++        unsigned long m:1;	/* Memory coherence */
++        unsigned long g:1;	/* Guarded (MBZ in IBAT) */
++        unsigned long :1;	/* Unused */
++        unsigned long pp:2;	/* Page access protections */
++} mBATL;
++
++typedef struct _mBAT {
++        mBATU batu;		/* Upper register */
++        mBATL batl;		/* Lower register */
++} mBAT;
++
++typedef struct _mSEGREG {
++        unsigned long t:1;      /* Normal or I/O  type */
++        unsigned long ks:1;     /* Supervisor 'key' (normally 0) */
++        unsigned long kp:1;     /* User 'key' (normally 1) */
++        unsigned long n:1;      /* No-execute */
++        unsigned long :4;       /* Unused */
++        unsigned long vsid:24;  /* Virtual Segment Identifier */
++} mSEGREG;
++
++
++#endif   /* _H_MMUTYPES */
+diff --git a/arch/ppc/powernv/ofmem.c b/arch/ppc/powernv/ofmem.c
+new file mode 100644
+index 0000000..4a7f906
+--- /dev/null
++++ b/arch/ppc/powernv/ofmem.c
+@@ -0,0 +1,507 @@
++/*
++ *   Creation Date: <1999/11/07 19:02:11 samuel>
++ *   Time-stamp: <2004/01/07 19:42:36 samuel>
++ *
++ *	<ofmem.c>
++ *
++ *	OF Memory manager
++ *
++ *   Copyright (C) 1999-2004 Samuel Rydh (samuel@ibrium.se)
++ *   Copyright (C) 2004 Stefan Reinauer
++ *
++ *   OpenBIOS for PowerNV: made from arch/ppc/xbox360/ofmem.c (SLB entries
++ *   and a hash table, as there), with the memory layout of powernv.h and the
++ *   tlbie and PTE update order of POWER8 (Power ISA 2.07B).
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   as published by the Free Software Foundation
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libc/string.h"
++#include "libopenbios/ofmem.h"
++#include "kernel.h"
++#include "mmutypes.h"
++#include "asm/processor.h"
++#include "powernv.h"
++
++#define BIT(n)		(1U << (31 - (n)))
++
++/* called from assembly */
++extern void dsi_exception(void);
++extern void isi_exception(void);
++extern void setup_mmu(void);
++
++/****************************************************************
++ * Memory usage (before of_quiesce is called)
++ *
++ *			Physical
++ *
++ *	0x00000000	Exception vectors (0x0-0xff: skiboot's)
++ *	0x00004000	Free space
++ *	0x20000000	the payload (claimed through the entry table)
++ *	0x20800000	Open Firmware (us), POWERNV_OF_BASE
++ *	  _end		malloc heap
++ *	0x20c00000	Hash table, POWERNV_HASH_BASE
++ *	0x20d00000	Free space, POWERNV_OF_END
++ *	0x30000000	skiboot (claimed through the entry table)
++ *
++ ****************************************************************/
++
++#define HASH_BITS		15
++#define HASH_SIZE		(2 << HASH_BITS)
++#define SEGR_BASE		0x0400
++
++#define FREE_BASE_1		0x00004000
++
++#define OF_CODE_START	&_start
++#define OF_CODE_END	    &_end
++#define OF_CODE_SIZE    (((OF_CODE_END - OF_CODE_START) + 4095) & ~(0xFFF))
++#define OF_MALLOC_BASE	&_end
++
++#define HASH_BASE		POWERNV_HASH_BASE
++#define FREE_BASE_2		POWERNV_OF_END
++
++static ofmem_t s_ofmem;
++
++#define IO_BASE			0x80000000
++#define OFMEM			(&s_ofmem)
++
++static inline unsigned long
++get_hash_base(void)
++{
++    return HASH_BASE;
++}
++
++static unsigned long
++get_heap_top(void)
++{
++    return HASH_BASE;
++}
++
++static inline size_t
++ALIGN_SIZE(size_t x, size_t a)
++{
++    return (x + a - 1) & ~(a - 1);
++}
++
++ofmem_t*
++ofmem_arch_get_private(void)
++{
++    return OFMEM;
++}
++
++void*
++ofmem_arch_get_malloc_base(void)
++{
++    return OF_MALLOC_BASE;
++}
++
++ucell
++ofmem_arch_get_heap_top(void)
++{
++    return get_heap_top();
++}
++
++ucell
++ofmem_arch_get_virt_top(void)
++{
++    return OFMEM->ramsize;
++}
++
++void
++ofmem_arch_unmap_pages(ucell virt, ucell size)
++{
++    /* kill page mappings in provided range */
++}
++
++void
++ofmem_arch_map_pages(phys_addr_t phys, ucell virt, ucell size, ucell mode)
++{
++    /* none yet */
++}
++
++ucell
++ofmem_arch_get_iomem_base(void)
++{
++    return 0;
++}
++
++ucell
++ofmem_arch_get_iomem_top(void)
++{
++    return 0;
++}
++
++retain_t *
++ofmem_arch_get_retained(void)
++{
++    /* not implemented */
++    return NULL;
++}
++
++int
++ofmem_arch_get_physaddr_cellsize(void)
++{
++    return 1;
++}
++
++int
++ofmem_arch_encode_physaddr(ucell *p, phys_addr_t value)
++{
++    int n = 0;
++    p[n++] = value;
++    return n;
++}
++
++/* Return size of a single MMU package translation property entry in cells */
++int ofmem_arch_get_translation_entry_size(void) {
++    return 3 + ofmem_arch_get_physaddr_cellsize();
++}
++
++/* Generate translation property entry for PPC.
++ * According to the platform bindings for PPC
++ * (http://www.openfirmware.org/1275/bindings/ppc/release/ppc-2_1.html#REF34579)
++ * a translation property entry has the following layout:
++ *
++ *      virtual address
++ *      length
++ *      physical address
++ *      mode
++ */
++void ofmem_arch_create_translation_entry(ucell *transentry, translation_t *t) {
++    int i = 0;
++
++    transentry[i++] = t->virt;
++    transentry[i++] = t->size;
++    i += ofmem_arch_encode_physaddr(&transentry[i], t->phys);
++    transentry[i++] = t->mode;
++}
++
++/* Return the size of a memory available entry given the phandle in cells */
++int ofmem_arch_get_available_entry_size(phandle_t ph) {
++    if (ph == s_phandle_memory) {
++        return 1 + ofmem_arch_get_physaddr_cellsize();
++    } else {
++        return 1 + 1;
++    }
++}
++
++/* Generate memory available property entry for PPC */
++void ofmem_arch_create_available_entry(phandle_t ph, ucell *availentry, phys_addr_t start, ucell size) {
++    int i = 0;
++
++    if (ph == s_phandle_memory) {
++        i += ofmem_arch_encode_physaddr(availentry, start);
++    } else {
++    availentry[i++] = start;
++    }
++
++    availentry[i] = size;
++}
++
++/************************************************************************/
++/*	OF private allocations						*/
++/************************************************************************/
++
++/* Private functions for mapping between physical/virtual addresses */
++phys_addr_t
++va2pa(unsigned long va)
++{
++    return (phys_addr_t)va;
++}
++
++unsigned long
++pa2va(phys_addr_t pa)
++{
++    return (unsigned long)pa;
++}
++
++void *
++malloc(size_t size)
++{
++    return ofmem_malloc(size);
++}
++
++void
++free(void *ptr)
++{
++    ofmem_free(ptr);
++}
++
++void *
++realloc(void *ptr, size_t size)
++{
++    return ofmem_realloc(ptr, size);
++}
++
++#define	SEGR_USER		BIT(2)
++#define SEGR_BASE		0x0400
++
++#define SLB_VSID_SHIFT	12
++#define SLB_ESID_VALID	(1ULL << 27)
++#define SLB_ESID_SHIFT	28
++
++
++/************************************************************************/
++/*	misc								*/
++/************************************************************************/
++
++ucell
++ofmem_arch_default_translation_mode(phys_addr_t phys)
++{
++    /* XXX: Guard bit not set as it should! */
++    if (phys < OFMEM->ramsize)
++        return 0x02;	/*0xa*/	/* wim GxPp */
++    return 0x6a;		/* WIm GxPp, I/O */
++}
++
++ucell ofmem_arch_io_translation_mode(phys_addr_t phys)
++{
++    return 0x6a;		/* WIm GxPp, I/O */
++}
++
++/************************************************************************/
++/*	page fault handler						*/
++/************************************************************************/
++
++static phys_addr_t
++ea_to_phys(unsigned long ea, ucell *mode)
++{
++    phys_addr_t phys;
++
++    /* hardcode our translation needs */
++    if( ea >= (unsigned long)OF_CODE_START && ea < (unsigned long)OF_CODE_END ) {
++        *mode = 0x02;
++        return ea;
++    }
++
++    phys = ofmem_translate(ea, mode);
++    if(phys == -1) {
++        phys = ea;
++        *mode = ofmem_arch_default_translation_mode(phys);
++
++        /* print_virt_range(); */
++        /* print_phys_range(); */
++        /* print_trans(); */
++    }
++    return phys;
++}
++
++/* Return the next slot to evict, in the range of [0..7] */
++static int
++next_evicted_slot(void)
++{
++    static int next_grab_slot;
++    int *next_grab_slot_va;
++    int r;
++
++    next_grab_slot_va = &next_grab_slot;
++    r = *next_grab_slot_va;
++    *next_grab_slot_va = (r + 1) % 8;
++
++    return r;
++}
++
++/* tlbie of the 4 KB page vsid:pgidx in a 256 MB segment: RB 0:51 hold
++   VA 14:65 (Power ISA 2.07B, Book III-S p. 928), and with VA = vsid || EA 36:63
++   below 2^64 that is the VA itself, low 12 bits clear */
++static void
++tlbie_va(uint64_t vsid, uint64_t pgidx)
++{
++    uint64_t rb = (vsid << 28) | (pgidx << 12);
++
++    powernv_tlbie((unsigned long)(rb >> 32), (unsigned long)rb);
++}
++
++static void
++hash_page(unsigned long ea, uint64_t phys, ucell mode)
++{
++    uint64_t vsid_mask, page_mask, pgidx, hash;
++    uint64_t htab_mask, mask, avpn;
++    uint64_t pgaddr;
++    int i, found;
++    uint64_t vsid, vsid_sh, sdr, sdr_sh, sdr_mask;
++    mPTE_64_t *pp;
++
++    vsid = (ea >> 28) + SEGR_BASE;
++    vsid_sh = 7;
++    vsid_mask = 0x00003FFFFFFFFF80ULL;
++    sdr = mfsdr1();
++    sdr_sh = 18;
++    sdr_mask = 0x3FF80;
++    page_mask = 0x0FFFFFFF; // XXX correct?
++    pgidx = (ea & page_mask) >> PAGE_SHIFT;
++    avpn = (vsid << 12) | ((pgidx >> 4) & 0x0F80);
++
++    hash = ((vsid ^ pgidx) << vsid_sh) & vsid_mask;
++    htab_mask = 0x0FFFFFFF >> (28 - (sdr & 0x1F));
++    mask = (htab_mask << sdr_sh) | sdr_mask;
++    pgaddr = sdr | (hash & mask);
++    pp = (mPTE_64_t *)(unsigned long)pgaddr;
++
++    /* replace old translation (the PTE holds avpn >> 7, PTE bits 32:56) */
++    for (found = 0, i = 0; !found && i < 8; i++)
++        if (pp[i].v && pp[i].avpn == (avpn >> 7))
++            found = 1;
++
++
++    /* otherwise use a free slot */
++    if (!found) {
++        for (i = 0; !found && i < 8; i++)
++            if (!pp[i].v)
++                found = 1;
++    }
++
++    /* out of slots, just evict one */
++    if (!found)
++        i = next_evicted_slot() + 1;
++    i--;
++
++    /* a valid entry in the slot: take it out of the page table, then
++       out of the TLBs (Power ISA 2.07B, Book III-S 5.10) */
++    if (pp[i].v) {
++        uint32_t old_ava = pp[i].avpn;		/* VA 30:54 */
++        uint32_t old_vsid = old_ava >> 5;
++        /* page index: its top 5 bits from the AVA, its low 11 bits from
++           the PTEG index, the low 11 bits of vsid ^ pgidx */
++        uint32_t old_pgidx = ((old_ava & 0x1f) << 11) |
++                             ((((unsigned long)pgaddr >> 7) ^ old_vsid) & 0x7ff);
++
++        pp[i].v = 0;
++        asm volatile(".long 0x7c4004ac" ::: "memory");	/* ptesync */
++        tlbie_va(old_vsid, old_pgidx);
++    }
++
++    {
++    mPTE_64_t p = {
++        // .avpn_low = avpn,
++        .avpn = avpn >> 7,
++        .h = 0,
++        .v = 1,
++
++        .rpn = (phys & ~0xFFFULL) >> 12,
++        .r = mode & (1 << 8) ? 1 : 0,
++        .c = mode & (1 << 7) ? 1 : 0,
++        .w = mode & (1 << 6) ? 1 : 0,
++        .i = mode & (1 << 5) ? 1 : 0,
++        .m = mode & (1 << 4) ? 1 : 0,
++        .g = mode & (1 << 3) ? 1 : 0,
++        .n = mode & (1 << 2) ? 1 : 0,
++        .pp = mode & 3,
++    };
++    /* second doubleword first, then the first with V set, then ptesync
++       (Power ISA 2.07B, Book III-S 5.10) */
++    volatile uint32_t *dst = (volatile uint32_t *)&pp[i];
++    const uint32_t *src = (const uint32_t *)&p;
++    dst[2] = src[2];
++    dst[3] = src[3];
++    asm volatile("eieio" ::: "memory");
++    dst[0] = src[0];
++    dst[1] = src[1];
++    asm volatile(".long 0x7c4004ac" ::: "memory");	/* ptesync */
++    }
++
++    tlbie_va(vsid, pgidx);
++}
++
++void
++dsi_exception(void)
++{
++    unsigned long dar, dsisr;
++    ucell mode;
++    phys_addr_t phys;
++
++    asm volatile("mfdar %0" : "=r" (dar) : );
++    asm volatile("mfdsisr %0" : "=r" (dsisr) : );
++
++    phys = ea_to_phys(dar, &mode);
++    hash_page(dar, phys, mode);
++}
++
++void
++isi_exception(void)
++{
++    unsigned long nip, srr1;
++    ucell mode;
++    phys_addr_t phys;
++
++    asm volatile("mfsrr0 %0" : "=r" (nip) : );
++    asm volatile("mfsrr1 %0" : "=r" (srr1) : );
++
++    phys = ea_to_phys(nip, &mode);
++    hash_page(nip, phys, mode);
++}
++
++/************************************************************************/
++/*	init / cleanup							*/
++/************************************************************************/
++
++void
++setup_mmu(void)
++{
++	// Configure SDR1 for the hash tables
++    memset((void *)HASH_BASE, 0, HASH_SIZE);
++	mtsdr1(HASH_BASE | MAX(HASH_BITS - 18, 0));
++
++	// Reconfigure SLBs to cover 4GB of address space (16x 256MB segments).
++	// The registers are 64 bits wide in 32-bit mode too: RS and RB are
++	// zero-extended, so ESIDs 8-15 are not sign-extended by the compiler.
++    slbia();
++	for (unsigned long i = 0; i < 16; i++) {
++        unsigned long rs = (SEGR_BASE + i) << SLB_VSID_SHIFT;
++        unsigned long rb = (i << SLB_ESID_SHIFT) | SLB_ESID_VALID | i;
++        unsigned long t1, t2;
++
++        asm volatile("clrldi %0,%2,32 ; clrldi %1,%3,32 ; slbmte %0,%1 ; isync"
++                     : "=&r" (t1), "=&r" (t2) : "r" (rs), "r" (rb) : "memory");
++    }
++
++	// Enable MMU.
++	mtmsr(mfmsr() | MSR_IR | MSR_DR);
++}
++
++/* claim [base, base + size) where it lies below ramsize, page aligned */
++static void
++claim_range(uint64_t base, uint64_t size)
++{
++    uint64_t top = OFMEM->ramsize;
++    uint64_t end = base + size;
++
++    if (!size || base >= top)
++        return;
++    if (end > top)
++        end = top;
++    base &= ~0xfffULL;
++    end = (end + 0xfff) & ~0xfffULL;
++    ofmem_claim_phys((phys_addr_t)base, (ucell)(end - base), 0);
++    ofmem_claim_virt((ucell)base, (ucell)(end - base), 0);
++}
++
++void
++ofmem_init(void)
++{
++    ofmem_t *ofmem = OFMEM;
++    /* In case we can't rely on memory being zero initialized */
++    memset(ofmem, 0, sizeof(*ofmem));
++
++    /* RAM from the entry table, up to what 32-bit OpenBIOS manages */
++    ofmem->ramsize = POWERNV_RAM_LIMIT;
++    if (powernv_table.ram_size && powernv_table.ram_size < POWERNV_RAM_LIMIT) {
++        ofmem->ramsize = (ucell)powernv_table.ram_size;
++    }
++
++    ofmem_claim_phys(0, FREE_BASE_1, 0);
++    ofmem_claim_virt(0, FREE_BASE_1, 0);
++    ofmem_claim_phys((phys_addr_t)(ucell)OF_CODE_START, FREE_BASE_2 - (ucell)OF_CODE_START, 0);
++    ofmem_claim_virt((ucell)OF_CODE_START, FREE_BASE_2 - (ucell)OF_CODE_START, 0);
++
++    /* skiboot's memory, the payload and the initramfs: never handed out */
++    for (unsigned int i = 0; i < powernv_table.nr_reserved && i < POWERNV_MAX_RESERVED; i++) {
++        claim_range(powernv_table.reserved[i].base, powernv_table.reserved[i].size);
++    }
++    claim_range(powernv_table.initrd_start, powernv_table.initrd_size);
++}
+diff --git a/arch/ppc/powernv/powernv.c b/arch/ppc/powernv/powernv.c
+new file mode 100644
+index 0000000..e884ff2
+--- /dev/null
++++ b/arch/ppc/powernv/powernv.c
+@@ -0,0 +1,105 @@
++/*
++ *   Creation Date: <2004/08/28 18:38:22 greg>
++ *   Time-stamp: <2004/08/28 18:38:22 greg>
++ *
++ *	<powernv.c>
++ *
++ *   OpenBIOS for PowerNV: made from arch/ppc/xbox360/xbox360.c
++ *
++ *   Copyright (C) 2004, Greg Watson
++ *
++ *   derived from mol.c
++ *
++ *   Copyright (C) 2003, 2004 Samuel Rydh (samuel@ibrium.se)
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "kernel/kernel.h"
++#include "arch/common/nvram.h"
++#include "libopenbios/bindings.h"
++#include "drivers/drivers.h"
++#include "libc/vsprintf.h"
++#include "libc/string.h"
++#include "libc/byteorder.h"
++#include "powernv/powernv.h"
++#include <stdarg.h>
++
++//#define DUMP_NVRAM
++
++unsigned long virt_offset = 0;
++
++void
++exit( int status __attribute__ ((unused)))
++{
++    for (;;);
++}
++
++void
++fatal_error( const char *err )
++{
++    printk("Fatal error: %s\n", err );
++    exit(0);
++}
++
++void
++panic( const char *err )
++{
++    printk("Panic: %s\n", err );
++    exit(0);
++}
++
++static int do_indent;
++
++int
++printk( const char *fmt, ... )
++{
++        char *p, buf[1024];
++    va_list args;
++    int i;
++
++    va_start(args, fmt);
++        i = vsnprintf(buf, sizeof(buf), fmt, args);
++    va_end(args);
++
++    for( p=buf; *p; p++ ) {
++        if( *p == '\n' )
++            do_indent = 0;
++        if( do_indent++ == 1 ) {
++            putchar( '>' );
++            putchar( '>' );
++            putchar( ' ' );
++        }
++        putchar( *p );
++    }
++    return i;
++}
++
++static char nvram[2048];
++
++
++int
++arch_nvram_size( void )
++{
++    return sizeof(nvram);
++}
++
++void
++arch_nvram_put( char *buf )
++{
++    memcpy(nvram, buf, sizeof(nvram));
++    printk("new nvram:\n");
++    //dump_nvram();
++}
++
++void
++arch_nvram_get( char *buf )
++{
++    memcpy(buf, nvram, sizeof(nvram));
++    printk("current nvram:\n");
++    //dump_nvram();
++}
+diff --git a/arch/ppc/powernv/powernv.fs b/arch/ppc/powernv/powernv.fs
+new file mode 100644
+index 0000000..2bebd95
+--- /dev/null
++++ b/arch/ppc/powernv/powernv.fs
+@@ -0,0 +1,150 @@
++\   PowerNV specific initialization code
++\   (OpenBIOS for PowerNV: made from arch/ppc/xbox360/xbox360.fs)
++\
++\   Copyright (C) 2005 Stefan Reinauer
++\   Copyright (C) 2026 John Davis
++\
++\   This program is free software; you can redistribute it and/or
++\   modify it under the terms of the GNU General Public License
++\   as published by the Free Software Foundation
++\
++
++
++\ -------------------------------------------------------------------------
++\ initialization
++\ -------------------------------------------------------------------------
++
++: make-openable ( path )
++  find-dev if
++    begin ?dup while
++      \ install trivial open and close methods
++      dup active-package! is-open
++      parent
++    repeat
++  then
++;
++
++: preopen ( chosen-str node-path )
++  2dup make-openable
++
++  " /chosen" find-device
++  open-dev ?dup if
++    encode-int 2swap property
++  else
++    2drop
++  then
++;
++
++\ preopen device nodes (and store the ihandles under /chosen)
++:noname
++  " memory" " /memory" preopen
++; SYSTEM-initializer
++
++
++\ use the tty interface if available
++: activate-tty-interface
++  " /packages/terminal-emulator" find-dev if drop
++  then
++;
++
++variable keyboard-phandle 0 keyboard-phandle !
++
++: (find-keyboard-device) ( phandle -- )
++  recursive
++  keyboard-phandle @ 0= if  \ Return first match
++    >dn.child @
++    begin ?dup while
++      dup dup " device_type" rot get-package-property 0= if
++        drop dup cstrlen
++        " keyboard" strcmp 0= if
++          dup to keyboard-phandle
++        then
++      then
++      (find-keyboard-device)
++      >dn.peer @
++    repeat
++  else
++    drop
++  then
++;
++
++\ create the keyboard devalias
++:noname
++  device-tree @ (find-keyboard-device)
++  keyboard-phandle @ if
++    active-package
++    " /aliases" find-device
++    keyboard-phandle @ get-package-path 2dup
++    encode-string " kbd" property
++    encode-string " keyboard" property
++    active-package!
++  then
++; SYSTEM-initializer
++
++\ -------------------------------------------------------------------------
++\ pre-booting
++\ -------------------------------------------------------------------------
++
++: update-chosen
++  " /chosen" find-device
++  stdin @ encode-int " stdin" property
++  stdout @ encode-int " stdout" property
++  device-end
++;
++
++:noname
++  set-defaults
++; PREPOST-initializer
++
++\ -------------------------------------------------------------------------
++\ Mac OF specific words
++\ -------------------------------------------------------------------------
++
++: parse-1hex 1 parse-nhex ;
++: parse-2hex 2 parse-nhex ;
++: parse-3hex 3 parse-nhex ;
++
++\ -------------------------------------------------------------------------
++\ copyright property handling
++\ -------------------------------------------------------------------------
++
++: insert-copyright-property
++  \ As required for MacOS 9 and below
++  " Pbclevtug 1983-2001 Nccyr Pbzchgre, Vap. GUVF ZRFFNTR SBE PBZCNGVOVYVGL BAYL"
++  rot13-str encode-string " copyright"
++  " /" find-package if
++    " set-property" $find if
++      execute
++    else
++      3drop drop
++    then
++  then
++;
++
++: delete-copyright-property
++  \ Remove copyright property created above
++  active-package
++  " /" find-package if
++      active-package!
++      " copyright" delete-property
++  then
++  active-package!
++;
++
++: (exit)
++  \ Clean up before returning to the interpreter
++  delete-copyright-property
++;
++
++\ -------------------------------------------------------------------------
++\ Adler-32 wrapper
++\ -------------------------------------------------------------------------
++
++: adler32 ( adler buf len -- checksum )
++  " (adler32)" $find if
++    execute
++  else
++    ." Can't find " ( adler32-name ) type cr
++    3drop 0
++  then
++;
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+new file mode 100644
+index 0000000..2614417
+--- /dev/null
++++ b/arch/ppc/powernv/powernv.h
+@@ -0,0 +1,109 @@
++/*
++ *	<powernv.h>
++ *
++ *	OpenBIOS for PowerNV: the memory layout and the entry table
++ *
++ *   Made from arch/ppc/xbox360/xbox360.h (Copyright (C) 2026 John Davis)
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#ifndef _H_POWERNV
++#define _H_POWERNV
++
++/*
++ * Memory. skiboot runs a 64-bit ELF payload in place at KERNEL_LOAD_BASE
++ * 0x20000000 and gives it KERNEL_LOAD_SIZE 0x08000000 bytes (skiboot
++ * include/mem-map.h lines 139-140, core/init.c lines 341-344); the initramfs
++ * follows at INITRAMFS_LOAD_BASE 0x28000000 (mem-map.h line 142), as QEMU's
++ * powernv machine loads it (hw/ppc/pnv.c lines 76-79). The payload carries
++ * this image's bytes at their link address inside that range, and everything
++ * OpenBIOS keeps for itself (image, stacks, heap, hash table) lies there too:
++ *
++ *	0x20000000	the payload (its own code, the console hooks)
++ *	0x20800000	OpenBIOS: vectors, entry table, then .text at +0x8000
++ *	  _end		malloc heap, up to the hash table
++ *	0x20c00000	hash table (SDR1)
++ *	0x20d00000	end of OpenBIOS's memory
++ *	0x28000000	end of the payload range (the initramfs starts here)
++ *
++ * ldscript holds the same numbers and checks them at link time.
++ */
++#define POWERNV_PAYLOAD_BASE	0x20000000
++#define POWERNV_PAYLOAD_END	0x28000000
++#define POWERNV_OF_BASE		0x20800000
++#define POWERNV_HASH_BASE	0x20c00000
++#define POWERNV_OF_END		0x20d00000
++
++/* The part of RAM OpenBIOS manages: it runs in 32-bit mode */
++#define POWERNV_RAM_LIMIT	0x80000000UL
++
++/* POWER8 timebase, used until the payload hands the FDT's value:
++   skiboot hdata/cpu-common.c line 165 */
++#define POWERNV_TIMEBASE_FREQ	512000000
++
++/* skiboot names POWER8 CPU nodes so (hdata/cpu-common.c line 80) */
++#define POWERNV_CPU_NAME	"PowerPC,POWER8"
++
++/*
++ * The entry table: at POWERNV_OF_BASE + POWERNV_TABLE_OFFSET, big-endian.
++ * OpenBIOS sets magic and version; the payload fills the rest before it
++ * enters the image, at the ELF entry (_entry) or at the image base (a branch
++ * to _entry), in 32-bit big-endian mode with MSR[HV] set and MSR[IR,DR,EE]
++ * clear, as skiboot's start_kernel32 enters a 32-bit payload. No register
++ * carries anything in.
++ *
++ * Console hooks: 32-bit code of the payload, SysV 32-bit ABI,
++ *	int console_write(const char *buf, int len);
++ *	int console_read(char *buf, int len);
++ * Each returns the number of bytes moved (0: nothing now, try again later)
++ * or a negative value on an error. OpenBIOS calls them through
++ * powernv_call_hook (start.S) in real mode (MSR[IR,DR] clear, MSR[EE] clear,
++ * MSR[HV] set, 32-bit mode) on its own stack, which is mapped 1:1. A hook
++ * keeps r1, r2 and r13-r31 as the ABI says. A zero hook drops output and
++ * reads nothing.
++ *
++ * The ranges in reserved[] (skiboot's own memory, the payload's image) and
++ * the initramfs are claimed at start, so OpenBIOS never hands them out.
++ */
++#define POWERNV_TABLE_OFFSET	0x10
++#define POWERNV_TABLE_MAGIC	0x504e4f46	/* "PNOF" */
++#define POWERNV_TABLE_VERSION	1
++#define POWERNV_MAX_RESERVED	8
++
++#ifndef __ASSEMBLER__
++struct powernv_range {
++    uint64_t base;
++    uint64_t size;
++};
++
++struct powernv_table {
++    uint32_t magic;			/* 0x00 */
++    uint32_t version;			/* 0x04 */
++    uint32_t console_write;		/* 0x08 */
++    uint32_t console_read;		/* 0x0c */
++    uint64_t ram_size;			/* 0x10 bytes of RAM from address 0 */
++    uint64_t initrd_start;		/* 0x18 */
++    uint64_t initrd_size;		/* 0x20 */
++    uint64_t fdt;			/* 0x28 skiboot's flattened tree */
++    uint32_t timebase_freq;		/* 0x30 Hz, 0: POWERNV_TIMEBASE_FREQ */
++    uint32_t nr_reserved;		/* 0x34 */
++    struct powernv_range reserved[POWERNV_MAX_RESERVED];	/* 0x38 */
++};					/* 0xb8 bytes */
++
++_Static_assert(sizeof(struct powernv_table) == 0xb8, "entry table size");
++_Static_assert(__builtin_offsetof(struct powernv_table, ram_size) == 0x10, "ram_size");
++_Static_assert(__builtin_offsetof(struct powernv_table, reserved) == 0x38, "reserved");
++
++/* start.S */
++extern struct powernv_table powernv_table;
++extern int powernv_call_hook(unsigned long fn, unsigned long a, unsigned long b);
++extern void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo);
++
++#include "kernel.h"
++#endif
++
++#endif
+diff --git a/arch/ppc/powernv/start.S b/arch/ppc/powernv/start.S
+new file mode 100644
+index 0000000..b7a0f82
+--- /dev/null
++++ b/arch/ppc/powernv/start.S
+@@ -0,0 +1,510 @@
++/*
++ *   Creation Date: <2001/06/16 21:30:18 samuel>
++ *   Time-stamp: <2003/04/04 16:32:06 samuel>
++ *
++ *	<init.S>
++ *
++ *	Asm glue for ELF images
++ *
++ *	OpenBIOS for PowerNV: made from arch/ppc/xbox360/start.S. The payload
++ *	carries the image at its link address and enters _entry in 32-bit
++ *	big-endian mode with MSR[HV] set (powernv.h), so the image is not
++ *	copied; the vectors are copied from 0x100 on, the entry table sits at
++ *	the image base + 0x10, and the console hooks and tlbie have helpers.
++ *
++ *   Copyright (C) 2001, 2002, 2003 Samuel Rydh (samuel@ibrium.se)
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   as published by the Free Software Foundation
++ *
++ */
++
++#include "autoconf.h"
++#include "asm/asmdefs.h"
++#include "asm/processor.h"
++#include "powernv.h"
++
++/************************************************************************/
++/*	Macros								*/
++/************************************************************************/
++
++#define ILLEGAL_VECTOR( v )	\
++    .org __vectors + v; vector__##v: \
++    EXCEPTION_PREAMBLE; \
++    mfmsr   r3 ; \
++	clrldi  r3, r3, 1; /* Disable SF */ \
++	ori     r3, r3, (MSR_IR | MSR_DR); /* Enable IR and DR */ \
++	mtmsrd  r3; \
++    isync; \
++    li r3, v; \
++    LOAD_REG_FUNC(r4, unexpected_excep); \
++    mtctr r4; \
++    bctr
++
++#define VECTOR( v, dummystr )	.org __vectors + v ; vector__##v
++
++#define ULONG_SIZE 4
++#define STACKFRAME_MINSIZE 16
++
++.macro EXCEPTION_PREAMBLE
++    mtsprg1 r1 /* scratch */
++    mfsprg0 r1 /* exception stack in sprg0 */
++    addi    r1, r1, -80 /* push exception frame */
++
++    stw	r0,0(r1) ;	/* save r0 */
++    mfsprg1	r0 ;
++    stw	r0,4(r1) ;	/* save r1 */
++    stw	r2,8(r1) ;	/* save r2 */
++    stw	r3,12(r1) ;	/* save r3 */
++    stw	r4,16(r1) ;
++    stw	r5,20(r1) ;
++    stw	r6,24(r1) ;
++    stw	r7,28(r1) ;
++    stw	r8,32(r1) ;
++    stw	r9,36(r1) ;
++    stw	r10,40(r1) ;
++    stw	r11,44(r1) ;
++    stw	r12,48(r1) ;
++
++    mflr	r0 ;
++    stw	r0,52(r1) ;
++    mfcr	r0 ;
++    stw	r0,56(r1) ;
++    mfctr	r0 ;
++    stw	r0,60(r1) ;
++    mfxer	r0 ;
++    stw	r0,64(r1) ;
++
++    /* 76(r1) unused */
++    addi	r1,r1,-16 ;	/* call conventions uses 0(r1) and 4(r1)... */
++.endm
++
++/************************************************************************/
++/*	stack space							*/
++/************************************************************************/
++
++	.section .bss
++	.balign 32
++
++    .space  32*1024		// 32 K client stack
++__client_stack:
++	.space	128
++
++	.space	64*1024		// 64 K stack
++__stack:
++    .space  64
++
++	.space  32*1024		// 32 K exception stack
++__exception_stack:
++    .space	128
++
++/************************************************************************/
++/*	vectors								*/
++/************************************************************************/
++
++    .section .text.vectors, "ax"
++GLOBL(__vectors):
++	b	_entry	// the image base, the other way in
++
++	/* The entry table (powernv.h): the payload fills it before it enters */
++	.org __vectors + POWERNV_TABLE_OFFSET
++GLOBL(powernv_table):
++	.long	POWERNV_TABLE_MAGIC
++	.long	POWERNV_TABLE_VERSION
++	.space	0xb8 - 8
++
++	/* 0x0-0xff stay skiboot's: only 0x100 on is copied (start below) */
++
++ILLEGAL_VECTOR( 0x100 )
++ILLEGAL_VECTOR( 0x200 )
++
++VECTOR( 0x300, "DSI" ):
++    EXCEPTION_PREAMBLE
++    LOAD_REG_FUNC(r3, dsi_exception)
++    mtctr	r3
++    bctrl
++    b exception_return
++
++VECTOR( 0x400, "ISI" ):
++    EXCEPTION_PREAMBLE
++    LOAD_REG_FUNC(r3, isi_exception)
++    mtctr	r3
++    bctrl
++    b exception_return
++
++ILLEGAL_VECTOR( 0x500 )
++ILLEGAL_VECTOR( 0x600 )
++ILLEGAL_VECTOR( 0x700 )
++
++VECTOR( 0x800, "FPU" ):
++    mtsprg1	r3
++    mfsrr1	r3
++    ori	r3,r3,0x2000
++    mtsrr1	r3
++    mfsprg1	r3
++    rfid
++
++ILLEGAL_VECTOR( 0x900 )
++ILLEGAL_VECTOR( 0xa00 )
++ILLEGAL_VECTOR( 0xb00 )
++ILLEGAL_VECTOR( 0xc00 )
++ILLEGAL_VECTOR( 0xd00 )
++ILLEGAL_VECTOR( 0xe00 )
++ILLEGAL_VECTOR( 0xf00 )
++ILLEGAL_VECTOR( 0x1000 )
++ILLEGAL_VECTOR( 0x1100 )
++ILLEGAL_VECTOR( 0x1200 )
++ILLEGAL_VECTOR( 0x1300 )
++ILLEGAL_VECTOR( 0x1400 )
++ILLEGAL_VECTOR( 0x1500 )
++ILLEGAL_VECTOR( 0x1600 )
++ILLEGAL_VECTOR( 0x1700 )
++
++exception_return:
++    addi	r1,r1,16	// pop ABI frame
++
++    lwz	r0,52(r1)
++    mtlr	r0
++    lwz	r0,56(r1)
++    mtcr	r0
++    lwz	r0,60(r1)
++    mtctr	r0
++    lwz	r0,64(r1)
++    mtxer	r0
++
++    lwz	r0,0(r1)	// restore r0
++    lwz	r2,8(r1)	// restore r2
++    lwz	r3,12(r1)	// restore r3
++    lwz	r4,16(r1)
++    lwz	r5,20(r1)
++    lwz	r6,24(r1)
++    lwz	r7,28(r1)
++    lwz	r8,32(r1)
++    lwz	r9,36(r1)
++    lwz	r10,40(r1)
++    lwz	r11,44(r1)
++    lwz	r12,48(r1)
++    lwz	r1,4(r1)	// restore r1
++    rfid
++
++GLOBL(__vectors_end):
++
++/************************************************************************/
++/*	entry								*/
++/************************************************************************/
++
++GLOBL(_entry):
++	// Ensure MMU is off. mtmsr leaves MSR[SF] and MSR[HV] alone.
++	li		r0, 0
++	mtmsr	r0
++
++	// Ensure SF bit is disabled. mtmsrd with L=0 sets MSR[SF] from
++	// RS bit 0 and leaves MSR[HV] alone (Power ISA 2.07B, Book III-S
++	// p. 887): the payload enters with MSR[HV] set, and it stays set.
++	mfmsr	r3
++	clrldi	r3, r3, 1
++	mtmsrd	r3
++
++	// The image is already at its link address (the payload put it
++	// there). Copy the exception vectors from 0x100 on to real address
++	// 0x100; skiboot keeps 0x0-0xff for CPUs still entering it
++	// (skiboot core/init.c lines 871-880).
++	li		r3, 0x100
++	LOAD_REG_IMMEDIATE(r4, __vectors)
++	addi	r4, r4, 0x100
++	LOAD_REG_IMMEDIATE(r5, __vectors_end)
++	subf	r5, r4, r5
++	addi	r5, r5, 16
++	bl		copy_data
++	b		start_master
++
++// r3 = dest
++// r4 = source
++// r5 = length
++copy_data:
++	rlwinm	r5, r5, 0, 0, 28
++1:	lwz		r6, 0(r4)
++	lwz		r7, 4(r4)
++	lwz		r8, 8(r4)
++	lwz		r9, 12(r4)
++	stw		r6, 0(r3)
++	stw		r7, 4(r3)
++	stw		r8, 8(r3)
++	stw		r9, 12(r3)
++	dcbst	0, r3
++	sync
++	icbi	0, r3
++	sync
++	addi	r5, r5, -16
++	addi	r4, r4, 16
++	addi	r3, r3, 16
++	cmpwi	r5, 0
++	bgt	1b
++	isync
++	blr
++
++start_master:
++    // Zero out BSS: the payload carries the file's bytes only.
++    LOAD_REG_IMMEDIATE(r3, _bss)
++    LOAD_REG_IMMEDIATE(r5, _ebss)
++    sub     r5, r5, r3
++    addi    r5, r5, 16
++    li      r0, 0
++    rlwinm	r5,r5,0,0,28
++2:  stw     r0, 0(r3)
++    stw     r0, 4(r3)
++    stw     r0, 8(r3)
++    stw     r0, 12(r3)
++    dcbst   0, r3
++    sync
++    addi	r5, r5, -16
++    addi	r3, r3, 16
++    cmpwi	r5, 0
++	bgt	2b
++	isync
++
++    // Configure the stacks.
++    LOAD_REG_IMMEDIATE(r1, __exception_stack)
++    mtsprg0	r1
++    LOAD_REG_IMMEDIATE(r1, __stack)
++
++    // Configure MMU.
++    bl	BRANCH_LABEL(setup_mmu)
++
++    //
++    // Jump into the context.
++    //
++	LOAD_REG_IMMEDIATE(r4, __context)
++	PPC_LL  r4, 0(r4)
++	PPC_STL r1, (2 * ULONG_SIZE)(r4)
++
++	bl	BRANCH_LABEL(__switch_context_nosave)
++1:	nop
++	b	1b
++
++#define STKOFF 8
++#define SAVE_SPACE 144
++
++GLOBL(of_client_callback):
++    PPC_STLU r1, -STACKFRAME_MINSIZE(r1) /* fits within alignment */
++
++    /* save r4 */
++    PPC_STL r4, STKOFF(r1)
++
++    /* save lr */
++    mflr	r4
++    PPC_STL r4, PPC_LR_STKOFF(r1)
++
++    /* switch to OF stack */
++    LOAD_REG_IMMEDIATE(r4, __client_stack)
++
++    PPC_STLU r4, -SAVE_SPACE(r4)
++    PPC_STL  r1, (STKOFF)(r4)	// save caller stack
++    mr	r1,r4
++
++    PPC_STL  r3,  (STKOFF + 5 * ULONG_SIZE)(r1)
++    PPC_STL  r2,  (STKOFF + 4 * ULONG_SIZE)(r1)
++    PPC_STL  r0,  (STKOFF + 3 * ULONG_SIZE)(r1)
++
++    /* save ctr, cr and xer */
++    mfctr	r2
++    PPC_STL  r2,  (STKOFF + 6 * ULONG_SIZE)(r1)
++    mfcr	r2
++    PPC_STL  r2,  (STKOFF + 7 * ULONG_SIZE)(r1)
++    mfxer	r2
++    PPC_STL  r2,  (STKOFF + 8 * ULONG_SIZE)(r1)
++
++    /* save r5 - r31 */
++    PPC_STL  r5,  (STKOFF + 10 * ULONG_SIZE)(r1)
++    PPC_STL  r6,  (STKOFF + 11 * ULONG_SIZE)(r1)
++    PPC_STL  r7,  (STKOFF + 12 * ULONG_SIZE)(r1)
++    PPC_STL  r8,  (STKOFF + 13 * ULONG_SIZE)(r1)
++    PPC_STL  r9,  (STKOFF + 14 * ULONG_SIZE)(r1)
++    PPC_STL  r10,  (STKOFF + 15 * ULONG_SIZE)(r1)
++    PPC_STL  r11,  (STKOFF + 16 * ULONG_SIZE)(r1)
++    PPC_STL  r12,  (STKOFF + 17 * ULONG_SIZE)(r1)
++    PPC_STL  r13,  (STKOFF + 18 * ULONG_SIZE)(r1)
++    PPC_STL  r14,  (STKOFF + 19 * ULONG_SIZE)(r1)
++    PPC_STL  r15,  (STKOFF + 20 * ULONG_SIZE)(r1)
++    PPC_STL  r16,  (STKOFF + 21 * ULONG_SIZE)(r1)
++    PPC_STL  r17,  (STKOFF + 22 * ULONG_SIZE)(r1)
++    PPC_STL  r18,  (STKOFF + 23 * ULONG_SIZE)(r1)
++    PPC_STL  r19,  (STKOFF + 24 * ULONG_SIZE)(r1)
++    PPC_STL  r20,  (STKOFF + 25 * ULONG_SIZE)(r1)
++    PPC_STL  r21,  (STKOFF + 26 * ULONG_SIZE)(r1)
++    PPC_STL  r22,  (STKOFF + 27 * ULONG_SIZE)(r1)
++    PPC_STL  r23,  (STKOFF + 28 * ULONG_SIZE)(r1)
++    PPC_STL  r24,  (STKOFF + 29 * ULONG_SIZE)(r1)
++    PPC_STL  r25,  (STKOFF + 30 * ULONG_SIZE)(r1)
++    PPC_STL  r26,  (STKOFF + 31 * ULONG_SIZE)(r1)
++    PPC_STL  r27,  (STKOFF + 32 * ULONG_SIZE)(r1)
++    PPC_STL  r28,  (STKOFF + 33 * ULONG_SIZE)(r1)
++    PPC_STL  r29,  (STKOFF + 34 * ULONG_SIZE)(r1)
++    PPC_STL  r30,  (STKOFF + 35 * ULONG_SIZE)(r1)
++    PPC_STL  r31,  (STKOFF + 36 * ULONG_SIZE)(r1)
++
++    bl	BRANCH_LABEL(of_client_interface)
++
++    /* restore r5 - r31 */
++    PPC_LL  r5,  (STKOFF + 10 * ULONG_SIZE)(r1)
++    PPC_LL  r6,  (STKOFF + 11 * ULONG_SIZE)(r1)
++    PPC_LL  r7,  (STKOFF + 12 * ULONG_SIZE)(r1)
++    PPC_LL  r8,  (STKOFF + 13 * ULONG_SIZE)(r1)
++    PPC_LL  r9,  (STKOFF + 14 * ULONG_SIZE)(r1)
++    PPC_LL  r10,  (STKOFF + 15 * ULONG_SIZE)(r1)
++    PPC_LL  r11,  (STKOFF + 16 * ULONG_SIZE)(r1)
++    PPC_LL  r12,  (STKOFF + 17 * ULONG_SIZE)(r1)
++    PPC_LL  r13,  (STKOFF + 18 * ULONG_SIZE)(r1)
++    PPC_LL  r14,  (STKOFF + 19 * ULONG_SIZE)(r1)
++    PPC_LL  r15,  (STKOFF + 20 * ULONG_SIZE)(r1)
++    PPC_LL  r16,  (STKOFF + 21 * ULONG_SIZE)(r1)
++    PPC_LL  r17,  (STKOFF + 22 * ULONG_SIZE)(r1)
++    PPC_LL  r18,  (STKOFF + 23 * ULONG_SIZE)(r1)
++    PPC_LL  r19,  (STKOFF + 24 * ULONG_SIZE)(r1)
++    PPC_LL  r20,  (STKOFF + 25 * ULONG_SIZE)(r1)
++    PPC_LL  r21,  (STKOFF + 26 * ULONG_SIZE)(r1)
++    PPC_LL  r22,  (STKOFF + 27 * ULONG_SIZE)(r1)
++    PPC_LL  r23,  (STKOFF + 28 * ULONG_SIZE)(r1)
++    PPC_LL  r24,  (STKOFF + 29 * ULONG_SIZE)(r1)
++    PPC_LL  r25,  (STKOFF + 30 * ULONG_SIZE)(r1)
++    PPC_LL  r26,  (STKOFF + 31 * ULONG_SIZE)(r1)
++    PPC_LL  r27,  (STKOFF + 32 * ULONG_SIZE)(r1)
++    PPC_LL  r28,  (STKOFF + 33 * ULONG_SIZE)(r1)
++    PPC_LL  r29,  (STKOFF + 34 * ULONG_SIZE)(r1)
++    PPC_LL  r30,  (STKOFF + 35 * ULONG_SIZE)(r1)
++    PPC_LL  r31,  (STKOFF + 36 * ULONG_SIZE)(r1)
++
++    /* restore ctr, cr and xer */
++    PPC_LL r2,  (STKOFF + 6 * ULONG_SIZE)(r1)
++    mtctr	r2
++    PPC_LL r2,  (STKOFF + 7 * ULONG_SIZE)(r1)
++    mtcr	r2
++    PPC_LL r2,  (STKOFF + 8 * ULONG_SIZE)(r1)
++    mtxer	r2
++
++    /* restore r0 and r2 */
++    PPC_LL r2,  (STKOFF + 4 * ULONG_SIZE)(r1)
++    PPC_LL r0,  (STKOFF + 3 * ULONG_SIZE)(r1)
++
++    /* restore caller stack */
++    PPC_LL  r1,  (STKOFF)(r1)
++
++    PPC_LL  r4, PPC_LR_STKOFF(r1)
++    mtlr	r4
++    PPC_LL  r4, STKOFF(r1)
++    PPC_LL  r1, 0(r1)
++
++    blr
++
++/*
++ * int powernv_call_hook(unsigned long fn, unsigned long a, unsigned long b)
++ *
++ * Calls a console hook of the payload, fn(a, b), in real mode: MSR[IR] and
++ * MSR[DR] clear for the call and put back after it. OpenBIOS's own memory,
++ * the stack included, is mapped 1:1, so the stack stays valid. mtmsrd with
++ * L=0 leaves MSR[HV] alone and is context synchronizing (Power ISA 2.07B,
++ * Book III-S p. 887).
++ */
++_GLOBAL(powernv_call_hook):
++    mflr    r0
++    stwu    r1, -32(r1)
++    stw     r0, 36(r1)
++    stw     r31, 28(r1)
++    mfmsr   r31
++    mtctr   r3
++    mr      r3, r4
++    mr      r4, r5
++    li      r0, (MSR_IR | MSR_DR)
++    andc    r0, r31, r0
++    mtmsrd  r0
++    bctrl
++    mtmsrd  r31
++    lwz     r31, 28(r1)
++    lwz     r0, 36(r1)
++    addi    r1, r1, 32
++    mtlr    r0
++    blr
++
++/*
++ * void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo)
++ *
++ * tlbie of one 4 KB page in a 256 MB segment. RB is rb_hi:rb_lo, the
++ * virtual address with bits 52:63 (L, AP, B and the reserved bits) cleared,
++ * so RB 0:51 hold VA 14:65; RS (the LPID) is 0. tlbie needs MSR[SF] = 1
++ * ("otherwise the results are undefined"), so 64-bit mode is set around it,
++ * then ptesync, tlbie, eieio, tlbsync, ptesync (Power ISA 2.07B, Book III-S
++ * pp. 928-929 and 5.10). tlbie and ptesync are written as words: tlbie RB,RS
++ * is 0x7C000264 | RS << 21 | RB << 11 (p. 928), ptesync is sync L=2.
++ */
++_GLOBAL(powernv_tlbie):
++    mfmsr   r6
++    li      r7, 1
++    rldicr  r7, r7, 63, 0       /* MSR[SF] */
++    or      r7, r6, r7
++    clrldi  r4, r4, 32
++    rldimi  r4, r3, 32, 0       /* r4 = rb_hi:rb_lo */
++    rldicr  r4, r4, 0, 51       /* clear bits 52:63 */
++    li      r5, 0               /* RS: LPID 0 */
++    mtmsrd  r7
++    .long   0x7c4004ac          /* ptesync */
++    .long   0x7ca02264          /* tlbie r4,r5 */
++    eieio
++    tlbsync
++    .long   0x7c4004ac          /* ptesync */
++    mtmsrd  r6
++    blr
++
++    /* rtas glue (must be reloctable) */
++GLOBL(of_rtas_start):
++    /* r3 = argument buffer, r4 = of_rtas_start */
++    /* according to the CHRP standard, cr must be preserved (cr0/cr1 too?) */
++    blr
++GLOBL(of_rtas_end):
++
++
++#define CACHE_LINE_SIZE         128
++#define LG_CACHE_LINE_SIZE      5
++
++/* flush_icache_range( unsigned long start, unsigned long stop) */
++_GLOBAL(flush_icache_range):
++        li      r5,CACHE_LINE_SIZE-1
++        andc    r3,r3,r5
++        subf    r4,r3,r4
++        add     r4,r4,r5
++        srwi.   r4,r4,LG_CACHE_LINE_SIZE
++        beqlr
++        mtctr   r4
++        mr      r6,r3
++1:      dcbst   0,r3
++        addi    r3,r3,CACHE_LINE_SIZE
++        bdnz    1b
++        sync                            /* wait for dcbst's to get to ram */
++        mtctr   r4
++2:      icbi    0,r6
++        addi    r6,r6,CACHE_LINE_SIZE
++        bdnz    2b
++        sync                            /* additional sync needed on g4 */
++        isync
++        blr
++
++/* flush_dcache_range( unsigned long start, unsigned long stop) */
++_GLOBAL(flush_dcache_range):
++        li      r5,CACHE_LINE_SIZE-1
++        andc    r3,r3,r5
++        subf    r4,r3,r4
++        add     r4,r4,r5
++        srwi.   r4,r4,LG_CACHE_LINE_SIZE
++        beqlr
++        mtctr   r4
++        mr      r6,r3
++1:      dcbst   0,r3
++        addi    r3,r3,CACHE_LINE_SIZE
++        bdnz    1b
++        sync                            /* wait for dcbst's to get to ram */
++        mtctr   r4
++2:      dcbi    0,r6
++        addi    r6,r6,CACHE_LINE_SIZE
++        bdnz    2b
++        sync
++        blr
+diff --git a/arch/ppc/powernv/switch.S b/arch/ppc/powernv/switch.S
+new file mode 100644
+index 0000000..8cca7a6
+--- /dev/null
++++ b/arch/ppc/powernv/switch.S
+@@ -0,0 +1,144 @@
++#include "autoconf.h"
++#include "asm/asmdefs.h"
++#include "asm/processor.h"
++
++
++#define ULONG_SIZE 4
++#define STACKFRAME_MINSIZE 16
++#define STKOFF 8
++#define SAVE_SPACE 144
++
++/*
++ * Switch execution context
++ * This saves registers in the stack, then
++ * switches the stack, and restores everything from the new stack.
++ * This function takes no argument. New stack pointer is
++ * taken from global variable __context, and old stack pointer
++ * is also saved to __context. This way we can just jump to
++ * this routine to get back to the original context.
++ */
++
++_GLOBAL(__switch_context):
++    /* save internal stack pointer */
++    PPC_STL  r1, -SAVE_SPACE + STKOFF(r1)
++    PPC_STLU r1, -SAVE_SPACE(r1) /* fits within alignment */
++
++    /* r4, r5 */
++    PPC_STL r4, (STKOFF + 9 * ULONG_SIZE)(r1)
++    PPC_STL r5, (STKOFF + 10 * ULONG_SIZE)(r1)
++
++    /* link register */
++    mflr	r4
++    PPC_STL  r4, PPC_LR_STKOFF(r1)
++    PPC_STL  r4,  (STKOFF + ULONG_SIZE)(r1)
++
++    PPC_STL  r3,  (STKOFF + 5 * ULONG_SIZE)(r1)
++    PPC_STL  r2,  (STKOFF + 4 * ULONG_SIZE)(r1)
++    PPC_STL  r0,  (STKOFF + 3 * ULONG_SIZE)(r1)
++
++    /* ctr, cr and xer */
++    mfctr	r4
++    PPC_STL  r4,  (STKOFF + 6 * ULONG_SIZE)(r1)
++    mfcr	r4
++    PPC_STL  r4,  (STKOFF + 7 * ULONG_SIZE)(r1)
++    mfxer	r4
++    PPC_STL  r4,  (STKOFF + 8 * ULONG_SIZE)(r1)
++
++    /* r6-r31 */
++    PPC_STL  r6,  (STKOFF + 11 * ULONG_SIZE)(r1)
++    PPC_STL  r7,  (STKOFF + 12 * ULONG_SIZE)(r1)
++    PPC_STL  r8,  (STKOFF + 13 * ULONG_SIZE)(r1)
++    PPC_STL  r9,  (STKOFF + 14 * ULONG_SIZE)(r1)
++    PPC_STL  r10,  (STKOFF + 15 * ULONG_SIZE)(r1)
++    PPC_STL  r11,  (STKOFF + 16 * ULONG_SIZE)(r1)
++    PPC_STL  r12,  (STKOFF + 17 * ULONG_SIZE)(r1)
++    PPC_STL  r13,  (STKOFF + 18 * ULONG_SIZE)(r1)
++    PPC_STL  r14,  (STKOFF + 19 * ULONG_SIZE)(r1)
++    PPC_STL  r15,  (STKOFF + 20 * ULONG_SIZE)(r1)
++    PPC_STL  r16,  (STKOFF + 21 * ULONG_SIZE)(r1)
++    PPC_STL  r17,  (STKOFF + 22 * ULONG_SIZE)(r1)
++    PPC_STL  r18,  (STKOFF + 23 * ULONG_SIZE)(r1)
++    PPC_STL  r19,  (STKOFF + 24 * ULONG_SIZE)(r1)
++    PPC_STL  r20,  (STKOFF + 25 * ULONG_SIZE)(r1)
++    PPC_STL  r21,  (STKOFF + 26 * ULONG_SIZE)(r1)
++    PPC_STL  r22,  (STKOFF + 27 * ULONG_SIZE)(r1)
++    PPC_STL  r23,  (STKOFF + 28 * ULONG_SIZE)(r1)
++    PPC_STL  r24,  (STKOFF + 29 * ULONG_SIZE)(r1)
++    PPC_STL  r25,  (STKOFF + 30 * ULONG_SIZE)(r1)
++    PPC_STL  r26,  (STKOFF + 31 * ULONG_SIZE)(r1)
++    PPC_STL  r27,  (STKOFF + 32 * ULONG_SIZE)(r1)
++    PPC_STL  r28,  (STKOFF + 33 * ULONG_SIZE)(r1)
++    PPC_STL  r29,  (STKOFF + 34 * ULONG_SIZE)(r1)
++    PPC_STL  r30,  (STKOFF + 35 * ULONG_SIZE)(r1)
++    PPC_STL  r31,  (STKOFF + 36 * ULONG_SIZE)(r1)
++
++    /* swap context */
++    LOAD_REG_IMMEDIATE(r4, __context)
++    PPC_LL   r5, 0(r4)
++    PPC_STL  r1, 0(r4)
++    mr	r4, r5
++
++    b	__set_context
++
++_GLOBAL(__switch_context_nosave):
++    LOAD_REG_IMMEDIATE(r4, __context)
++    PPC_LL  r4, 0(r4)
++
++__set_context:
++    /* link register */
++    PPC_LL  r5, (STKOFF + ULONG_SIZE)(r4)
++    mtlr	r5
++
++    PPC_LL r3,  (STKOFF + 5 * ULONG_SIZE)(r4)
++    PPC_LL r2,  (STKOFF + 4 * ULONG_SIZE)(r4)
++    PPC_LL r0,  (STKOFF + 3 * ULONG_SIZE)(r4)
++
++    /* ctr, cr and xer */
++    PPC_LL r5,  (STKOFF + 6 * ULONG_SIZE)(r4)
++    mtctr	r5
++    PPC_LL r5,  (STKOFF + 7 * ULONG_SIZE)(r4)
++    mtcr	r5
++    PPC_LL r5,  (STKOFF + 8 * ULONG_SIZE)(r4)
++    mtxer	r5
++
++    /* r5-r31 */
++    PPC_LL  r5,  (STKOFF + 10 * ULONG_SIZE)(r4)
++    PPC_LL  r6,  (STKOFF + 11 * ULONG_SIZE)(r4)
++    PPC_LL  r7,  (STKOFF + 12 * ULONG_SIZE)(r4)
++    PPC_LL  r8,  (STKOFF + 13 * ULONG_SIZE)(r4)
++    PPC_LL  r9,  (STKOFF + 14 * ULONG_SIZE)(r4)
++    PPC_LL  r10,  (STKOFF + 15 * ULONG_SIZE)(r4)
++    PPC_LL  r11,  (STKOFF + 16 * ULONG_SIZE)(r4)
++    PPC_LL  r12,  (STKOFF + 17 * ULONG_SIZE)(r4)
++    PPC_LL  r13,  (STKOFF + 18 * ULONG_SIZE)(r4)
++    PPC_LL  r14,  (STKOFF + 19 * ULONG_SIZE)(r4)
++    PPC_LL  r15,  (STKOFF + 20 * ULONG_SIZE)(r4)
++    PPC_LL  r16,  (STKOFF + 21 * ULONG_SIZE)(r4)
++    PPC_LL  r17,  (STKOFF + 22 * ULONG_SIZE)(r4)
++    PPC_LL  r18,  (STKOFF + 23 * ULONG_SIZE)(r4)
++    PPC_LL  r19,  (STKOFF + 24 * ULONG_SIZE)(r4)
++    PPC_LL  r20,  (STKOFF + 25 * ULONG_SIZE)(r4)
++    PPC_LL  r21,  (STKOFF + 26 * ULONG_SIZE)(r4)
++    PPC_LL  r22,  (STKOFF + 27 * ULONG_SIZE)(r4)
++    PPC_LL  r23,  (STKOFF + 28 * ULONG_SIZE)(r4)
++    PPC_LL  r24,  (STKOFF + 29 * ULONG_SIZE)(r4)
++    PPC_LL  r25,  (STKOFF + 30 * ULONG_SIZE)(r4)
++    PPC_LL  r26,  (STKOFF + 31 * ULONG_SIZE)(r4)
++    PPC_LL  r27,  (STKOFF + 32 * ULONG_SIZE)(r4)
++    PPC_LL  r28,  (STKOFF + 33 * ULONG_SIZE)(r4)
++    PPC_LL  r29,  (STKOFF + 34 * ULONG_SIZE)(r4)
++    PPC_LL  r30,  (STKOFF + 35 * ULONG_SIZE)(r4)
++    PPC_LL  r31,  (STKOFF + 36 * ULONG_SIZE)(r4)
++
++    /* r4, r1 */
++    PPC_LL  r1,  STKOFF(r4)
++    PPC_LL  r4,  (STKOFF + 9 * ULONG_SIZE)(r4)
++
++    LOAD_REG_IMMEDIATE(r0, MSR_FP | MSR_ME | MSR_DR | MSR_IR)
++    MTMSRD(r0)
++
++    blrl
++
++_GLOBAL(__exit_context):
++    /* Get back to the original context */
++    b	__switch_context
+diff --git a/arch/ppc/powernv/tree.fs b/arch/ppc/powernv/tree.fs
+new file mode 100644
+index 0000000..680e0ec
+--- /dev/null
++++ b/arch/ppc/powernv/tree.fs
+@@ -0,0 +1,126 @@
++\   PowerNV device tree
++\   (OpenBIOS for PowerNV: made from arch/ppc/xbox360/tree.fs; no Xenon
++\   devices; root model and compatible come with the 970-class tree)
++\
++\   Copyright (C) 2026 John Davis
++\
++\   This program is free software; you can redistribute it and/or
++\   modify it under the terms of the GNU General Public License
++\   as published by the Free Software Foundation
++\
++
++include config.fs
++
++\ ---------
++\ DMA words
++\ ---------
++
++: ppc-dma-free  ( virt size -- )
++  2drop
++;
++
++: ppc-dma-map-out  ( virt devaddr size -- )
++  (dma-sync)
++;
++
++['] ppc-dma-free to (dma-free)
++['] ppc-dma-map-out to (dma-map-out)
++
++\ -------------------------------------------------------------
++\ device-tree
++\ -------------------------------------------------------------
++
++" /" find-device
++\ Apple calls the root node device-tree
++" device-tree" device-name
++" bootrom" device-type
++1 encode-int " #address-cells" property
++1 encode-int " #size-cells" property
++
++    : dma-sync
++      (dma-sync)
++    ;
++
++    : dma-alloc
++      (dma-alloc)
++    ;
++
++    : dma-free
++      (dma-free)
++    ;
++
++    : dma-map-in
++      (dma-map-in)
++    ;
++
++    : dma-map-out
++      (dma-map-out)
++    ;
++
++new-device
++    " cpus" device-name
++    1 encode-int " #address-cells" property
++    0 encode-int " #size-cells" property
++    external
++
++    : encode-unit ( unit -- str len )
++        pocket tohexstr
++    ;
++
++    : decode-unit ( str len -- unit )
++        parse-hex
++    ;
++
++finish-device
++
++new-device
++    " memory" device-name
++    " memory" device-type
++    external
++    : open true ;
++    : close ;
++finish-device
++
++\ ROM device required for classic Mac OS
++" /" find-device
++new-device
++  " rom" device-name
++finish-device
++
++\ The console: the payload's write and read hooks (powernv.h); its read and
++\ write methods are in methods.c
++new-device
++  " console" device-name
++  " serial" device-type
++finish-device
++
++" /aliases" find-device
++" /console" encode-string " ttya" property
++
++\ -------------------------------------------------------------
++\ /packages
++\ -------------------------------------------------------------
++
++" /packages" find-device
++
++    " packages" device-name
++    external
++    \ allow packages to be opened with open-dev
++    : open true ;
++    : close ;
++
++\ /packages/terminal-emulator
++new-device
++    " terminal-emulator" device-name
++    external
++    : open true ;
++    : close ;
++    \ : write ( addr len -- actual )
++    \	dup -rot type
++    \ ;
++finish-device
++
++\ -------------------------------------------------------------
++\ The END
++\ -------------------------------------------------------------
++device-end
+-- 
+2.54.0 (Apple Git-157)
+

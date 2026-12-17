@@ -1,0 +1,39 @@
+From 82cacce1e18ab5b3769606fef930788fbd998ab5 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Thu, 17 Dec 2026 11:51:20 +0300
+Subject: [PATCH 6/6] ppc/powernv: take the timebase rate at the start of
+ arch_of_init (from evanboonie-openbios f3326d6)
+
+Taken from evanboonie-openbios (R/tools/openbios/evanboonie-openbios,
+branch g5) commit f3326d65d16c "ppc: read the timebase frequency before
+the PCI probe" (arch/ppc/qemu/init.c arch_of_init): timer_freq is set
+right after setup_timers(), before anything waits, instead of only with
+the CPU node. The value comes from the entry table (timebase_freq) or,
+when the payload gives none, POWER8's 512000000 (skiboot
+hdata/cpu-common.c line 165), not from QEMU's fw_cfg, which powernv has
+not.
+---
+ arch/ppc/powernv/init.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+index bb3bf6b..adeee7a 100644
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -303,6 +303,13 @@ arch_of_init(void)
+     modules_init();
+     setup_timers();
+ 
++    /* udelay() counts timebase ticks at timer_freq, whose default in
++       drivers/timer.c is 2.5 MHz: take the real rate before anything waits
++       (from evanboonie-openbios f3326d6, arch/ppc/qemu/init.c
++       arch_of_init; here from the entry table, not fw_cfg) */
++    timer_freq = powernv_table.timebase_freq ? powernv_table.timebase_freq
++                                             : POWERNV_TIMEBASE_FREQ;
++
+     bind_func("ppc-dma-alloc", dma_alloc);
+     feval("['] ppc-dma-alloc to (dma-alloc)");
+     bind_func("ppc-dma-map-in", dma_map_in);
+-- 
+2.54.0 (Apple Git-157)
+

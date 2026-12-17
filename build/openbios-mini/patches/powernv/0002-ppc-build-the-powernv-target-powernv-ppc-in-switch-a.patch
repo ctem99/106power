@@ -1,0 +1,301 @@
+From 37667e2efdcd52f0517fafb8bce905df4307215d Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Thu, 17 Dec 2026 11:50:57 +0300
+Subject: [PATCH 2/6] ppc: build the powernv target: powernv-ppc in switch-arch
+
+config/scripts/switch-arch powernv-ppc sets CONFIG_POWERNV and takes
+config/examples/ppc_powernv_config.xml (made from ppc_xbox360_config.xml:
+no PCI, IDE, USB or Xenos, no VGA debug console); it also resets xbox360
+per architecture as it does the other targets. arch/ppc/build.xml builds
+openbios-powernv.dict, libpowernv.a and openbios-powernv.elf as the
+xbox360 rules do. drivers/timer.c (udelay, timer_freq) is built for
+POWERNV too, since it came only with IDE, and drivers.h declares
+is_apple, is_oldworld and is_newworld for POWERNV, which the shared
+loaders call and init.c defines.
+---
+ arch/ppc/build.xml                     | 47 +++++++++++++
+ config/examples/ppc_powernv_config.xml | 95 ++++++++++++++++++++++++++
+ config/scripts/switch-arch             | 17 ++++-
+ drivers/build.xml                      |  2 +
+ include/drivers/drivers.h              |  3 +-
+ 5 files changed, 161 insertions(+), 3 deletions(-)
+ create mode 100644 config/examples/ppc_powernv_config.xml
+
+diff --git a/arch/ppc/build.xml b/arch/ppc/build.xml
+index 37b708e..3f6f749 100644
+--- a/arch/ppc/build.xml
++++ b/arch/ppc/build.xml
+@@ -36,6 +36,12 @@
+   <object source="MSFT,xenos.bin" target="fcode" condition="DRIVER_XENOS"/>
+  </dictionary>
+ 
++ <dictionary name="openbios-powernv" init="openbios" target="forth" condition="POWERNV">
++  <object source="ppc.fs"/>
++  <object source="powernv/tree.fs"/>
++  <object source="powernv/powernv.fs"/>
++ </dictionary>
++
+  <!-- HACK ALERT -->
+ 
+  <executable name="target/include/briq-dict.h" target="target" condition="BRIQ">
+@@ -107,6 +113,17 @@
+ 	$(call quiet-command,$(CC) $$EXTRACFLAGS $(CFLAGS) $(INCLUDES) -c -o $@ $(SRCDIR)/arch/ppc/xbox360/kernel.c, "  CC    $(TARGET_DIR)$@")]]></rule>
+  </executable>
+ 
++ <executable name="target/include/powernv-dict.h" target="target" condition="POWERNV">
++  <rule><![CDATA[
++	$(call quiet-command,$(ODIR)/forthstrap -x -D $@ -d $< </dev/null, "  GEN   $(TARGET_DIR)$@")]]></rule>
++  <external-object source="openbios-powernv.dict"/>
++ </executable>
++
++ <executable name="target/arch/ppc/powernv/kernel.o" target="target" condition="POWERNV">
++  <rule><![CDATA[ $(SRCDIR)/arch/ppc/powernv/kernel.c $(ODIR)/target/include/powernv-dict.h
++	$(call quiet-command,$(CC) $$EXTRACFLAGS $(CFLAGS) $(INCLUDES) -c -o $@ $(SRCDIR)/arch/ppc/powernv/kernel.c, "  CC    $(TARGET_DIR)$@")]]></rule>
++ </executable>
++
+  <!-- END OF HACK ALERT -->
+ 
+  <library name="briq" target="target" type="static" condition="BRIQ">
+@@ -178,6 +195,16 @@
+   <object source="xbox360/macosx/xnu.c" flags="-I$(SRCDIR)/arch/ppc"/>
+  </library>
+ 
++ <library name="powernv" target="target" type="static" condition="POWERNV">
++  <object source="powernv/ofmem.c"/>
++  <object source="powernv/powernv.c" flags="-I$(SRCDIR)/arch/ppc"/>
++  <object source="powernv/init.c" flags="-I$(SRCDIR)/arch/ppc"/>
++  <external-object source="target/arch/ppc/powernv/kernel.o"/>
++  <object source="powernv/main.c" flags="-I$(SRCDIR)/arch/ppc"/>
++  <object source="powernv/methods.c" flags="-I$(SRCDIR)/arch/ppc"/>
++  <object source="powernv/console.c" flags="-I$(SRCDIR)/arch/ppc"/>
++ </library>
++
+  <executable name="openbios-briq.elf" target="target" condition="BRIQ">
+   <rule>
+ 	$(call quiet-command,$(LD) -g -z noexecstack -Ttext=0x01e01000 -Bstatic $^ $(shell $(CC) -print-libgcc-file-name) -o $@.nostrip --whole-archive $^,"  LINK  $(TARGET_DIR)$@")
+@@ -264,4 +291,24 @@
+   <external-object source="libgcc.a"/>
+  </executable>
+ 
++ <executable name="openbios-powernv.elf" target="target" condition="POWERNV">
++  <rule>
++	$(call quiet-command,$(LD) --warn-common -z noexecstack -N -T $(SRCDIR)/arch/$(ARCH)/powernv/ldscript -o $@.nostrip --whole-archive $^,"  LINK  $(TARGET_DIR)$@")
++	$(call quiet-command,$(NM) $@.nostrip | sort > $(ODIR)/openbios-powernv.syms,"  GEN   $(TARGET_DIR)$@.syms")
++	$(call quiet-command,$(STRIP) $@.nostrip -o $@,"  STRIP $(TARGET_DIR)$@")</rule>
++  <object source="powernv/start.S"/>
++  <object source="powernv/switch.S"/>
++  <object source="powernv/context.c"/>
++  <object source="timebase.S"/>
++
++  <external-object source="libpowernv.a"/>
++  <external-object source="libbootstrap.a"/>
++  <external-object source="libopenbios.a"/>
++  <external-object source="libpackages.a"/>
++  <external-object source="libdrivers.a"/>
++  <external-object source="libfs.a"/>
++  <external-object source="liblibc.a"/>
++  <external-object source="libgcc.a"/>
++ </executable>
++
+ </build>
+diff --git a/config/examples/ppc_powernv_config.xml b/config/examples/ppc_powernv_config.xml
+new file mode 100644
+index 0000000..5c3dece
+--- /dev/null
++++ b/config/examples/ppc_powernv_config.xml
+@@ -0,0 +1,95 @@
++  <!-- OpenBIOS for PowerNV: made from ppc_xbox360_config.xml; no PCI, IDE,
++       USB or Xenos (no Xenon devices), the console is the payload's hooks -->
++  <!-- Kernel Debugging -->
++  <option name="CONFIG_DEBUG" type="boolean" value="true"/>
++  <option name="CONFIG_DEBUG_BOOT" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_DSTACK" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_RSTACK" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_DICTIONARY" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_INTERNAL" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_INTERPRETER" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_CONSOLE" type="boolean" value="true"/>
++  <option name="CONFIG_DEBUG_CONSOLE_SERIAL" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_PC_SERIAL" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_PC_KBD" type="boolean" value="false"/>
++  <option name="CONFIG_SERIAL_PORT" type="integer" value="0"/>
++  <option name="CONFIG_SERIAL_SPEED" type="integer" value="115200"/>
++  <option name="CONFIG_DEBUG_CONSOLE_VGA" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_OFMEM" type="boolean" value="false"/>
++
++
++  <!-- Module Configuration -->
++  <option name="CONFIG_CMDLINE" type="boolean" value="true"/>
++  <option name="CONFIG_DEBLOCKER" type="boolean" value="true"/>
++  <option name="CONFIG_FONT_8X8" type="boolean" value="true"/>
++  <option name="CONFIG_FONT_8X16" type="boolean" value="false"/>
++  <option name="CONFIG_OFMEM" type="boolean" value="true"/>
++  <option name="CONFIG_OFMEM_MALLOC_ALIGN" type="integer" value="4"/>
++  <option name="CONFIG_VGA_WIDTH" type="integer" value="800"/>
++  <option name="CONFIG_VGA_HEIGHT" type="integer" value="600"/>
++  <option name="CONFIG_VGA_DEPTH" type="integer" value="8"/>
++  <option name="CONFIG_LOADER_AOUT" type="boolean" value="false"/>
++  <option name="CONFIG_LOADER_BOOTINFO" type="boolean" value="true"/>
++  <option name="CONFIG_LOADER_BOOTCODE" type="boolean" value="true"/>
++  <option name="CONFIG_LOADER_ELF" type="boolean" value="true"/>
++  <option name="CONFIG_LOADER_FCODE" type="boolean" value="false"/>
++  <option name="CONFIG_LOADER_FORTH" type="boolean" value="false"/>
++  <option name="CONFIG_LOADER_PREP" type="boolean" value="false"/>
++  <option name="CONFIG_LOADER_XCOFF" type="boolean" value="true"/>
++
++  <!-- Filesystem Configuration -->
++  <option name="CONFIG_DISK_LABEL" type="boolean" value="true"/>
++  <option name="CONFIG_PART_SUPPORT" type="boolean" value="true"/>
++  <option name="CONFIG_MAC_PARTS" type="boolean" value="true"/>
++  <option name="CONFIG_DEBUG_MAC_PARTS" type="boolean" value="false"/>
++  <option name="CONFIG_PC_PARTS" type="boolean" value="true"/>
++  <option name="CONFIG_HFS" type="boolean" value="true"/>
++  <option name="CONFIG_HFSP" type="boolean" value="true"/>
++  <option name="CONFIG_ISO9660" type="boolean" value="true"/>
++  <option name="CONFIG_EXT2" type="boolean" value="false"/>
++  <option name="CONFIG_FATFS" type="boolean" value="true"/>
++  <option name="CONFIG_GRUBFS" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_EXT2FS" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_FAT" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_JFS" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_MINIX" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_REISERFS" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_XFS" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_UFS" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_ISO9660" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_FFS" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_VSTAFS" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_NTFS" type="boolean" value="false"/>
++  <option name="CONFIG_FSYS_AFFS" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_FS" type="boolean" value="false"/>
++
++  <!-- Miscellaneous -->
++  <option name="CONFIG_PPC_64BITSUPPORT" type="boolean" value="false"/>
++  <option name="CONFIG_LINUXBIOS" type="boolean" value="false"/>
++  <option name="CONFIG_RTAS" type="boolean" value="false"/>
++  <option name="CONFIG_LOCALS" type="boolean" value="true"/>
++
++  <!-- Drivers -->
++  <option name="CONFIG_DRIVER_PCI" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_PCI" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_IDE" type="boolean" value="false"/>
++  <option name="CONFIG_IDE_NUM_CHANNELS" type="integer" value="1"/>
++  <option name="CONFIG_IDE_FIRST_UNIT" type="integer" value="1"/>
++  <option name="CONFIG_IDE_DEV_NAME" type="string" value="ata"/>
++  <option name="CONFIG_IDE_DEV_TYPE" type="string" value="ata"/>
++  <option name="CONFIG_IDE_LBA48" type="boolean" value="true"/>
++  <option name="CONFIG_DEBUG_IDE" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_ADB" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_VGA" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_MACIO" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_ESCC" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_FW_CFG" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_USB" type="boolean" value="false"/>
++  <option name="CONFIG_DEBUG_USB" type="boolean" value="false"/>
++  <option name="CONFIG_USB_HID" type="boolean" value="false"/>
++  <option name="CONFIG_USB_HUB" type="boolean" value="false"/>
++  <option name="CONFIG_USB_MSC" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_LSI_53C810" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_VIRTIO_BLK" type="boolean" value="false"/>
++  <option name="CONFIG_DRIVER_XENOS" type="boolean" value="false"/>
++
+diff --git a/config/scripts/switch-arch b/config/scripts/switch-arch
+index e1be195..840d557 100755
+--- a/config/scripts/switch-arch
++++ b/config/scripts/switch-arch
+@@ -12,7 +12,7 @@ if [ x"$1" = x -o "$1" = "-help" ]; then
+   printf "Add \"unix-\" prefix to compile openbios-unix executable (native only)\n"
+   printf "Add \"builtin-\" prefix to compile openbios-builtin executables\n\n"
+   printf "Without prefixes, builtin and unix targets are selected\n\n"
+-  printf "Special targets: mol-ppc briq-ppc pearpc-ppc qemu-ppc qemu-ppc64 xbox-x86 xbox360-ppc\n\n"
++  printf "Special targets: mol-ppc briq-ppc pearpc-ppc qemu-ppc qemu-ppc64 xbox-x86 xbox360-ppc powernv-ppc\n\n"
+   printf "Example: $0 builtin-sparc32 unix-amd64 builtin-amd64\n"
+   exit 0
+ fi
+@@ -169,7 +169,7 @@ fi
+ target_list=""
+ for target in $*; do
+     case $target in
+-        unix-*|builtin-*|plain-*|mol-ppc|briq-ppc|pearpc-ppc|qemu-ppc|qemu-ppc64|xbox-x86|xbox360-ppc)
++        unix-*|builtin-*|plain-*|mol-ppc|briq-ppc|pearpc-ppc|qemu-ppc|qemu-ppc64|xbox-x86|xbox360-ppc|powernv-ppc)
+         target_list="$target_list $target"
+         ;;
+         cross-*)
+@@ -205,6 +205,8 @@ for ARCH in $arch_list; do
+     pearpc="no"
+     qemu="no"
+     xbox="no"
++    xbox360="no"
++    powernv="no"
+     cross="no"
+ 
+     for target in $target_list; do
+@@ -235,6 +237,9 @@ for ARCH in $arch_list; do
+             xbox360-ppc)
+             xbox360="yes"
+             ;;
++            powernv-ppc)
++            powernv="yes"
++            ;;
+             builtin-sparc32)
+             builtin="yes"
+             qemu="yes"
+@@ -367,6 +372,9 @@ for ARCH in $arch_list; do
+         mkdir -p $OBJDIR/target/arch/ppc/xbox360
+         mkdir -p $OBJDIR/target/arch/ppc/xbox360/macosx
+     fi
++    if [ "$powernv" = "yes" ]; then
++        mkdir -p $OBJDIR/target/arch/ppc/powernv
++    fi
+     echo "ok."
+ 
+     ODIR=$OBJDIR
+@@ -410,6 +418,9 @@ for ARCH in $arch_list; do
+     if [ "$xbox360" = "yes" ]; then
+         config_set_boolean CONFIG_XBOX360 >> $ODIR/config.xml
+     fi
++    if [ "$powernv" = "yes" ]; then
++        config_set_boolean CONFIG_POWERNV >> $ODIR/config.xml
++    fi
+     if [ "$targetbigendian" = "yes" ]; then
+         config_set_boolean CONFIG_BIG_ENDIAN >> $ODIR/config.xml
+     else
+@@ -430,6 +441,8 @@ for ARCH in $arch_list; do
+     fi
+     if [ "$xbox360" = "yes" ]; then
+         cat $SRCDIR/config/examples/${ARCH}_xbox360_config.xml >> $ODIR/config.xml
++    elif [ "$powernv" = "yes" ]; then
++        cat $SRCDIR/config/examples/${ARCH}_powernv_config.xml >> $ODIR/config.xml
+     else
+         cat $SRCDIR/config/examples/${ARCH}_config.xml >> $ODIR/config.xml
+     fi
+diff --git a/drivers/build.xml b/drivers/build.xml
+index 3588d47..e6197a3 100644
+--- a/drivers/build.xml
++++ b/drivers/build.xml
+@@ -5,6 +5,8 @@
+   <object source="pci_database.c" condition="DRIVER_PCI"/>
+   <object source="ide.c"   condition="DRIVER_IDE"/>
+   <object source="timer.c" condition="DRIVER_IDE"/>
++  <!-- the powernv target has no IDE but uses the timebase timer (CONFIG_DRIVER_IDE is off there) -->
++  <object source="timer.c" condition="POWERNV"/>
+   <object source="kbd.c"   condition="DRIVER_ADB"/>
+   <object source="adb_bus.c" condition="DRIVER_ADB"/>
+   <object source="adb_kbd.c" condition="DRIVER_ADB"/>
+diff --git a/include/drivers/drivers.h b/include/drivers/drivers.h
+index 3f67914..fbf7adb 100644
+--- a/include/drivers/drivers.h
++++ b/include/drivers/drivers.h
+@@ -22,7 +22,8 @@ int ob_ide_minig4_ata6(void);
+ #endif
+ #endif
+ 
+-#if defined(CONFIG_DRIVER_PCI) || defined(CONFIG_DRIVER_ESCC)
++/* the powernv target has neither driver but answers these (init.c) */
++#if defined(CONFIG_DRIVER_PCI) || defined(CONFIG_DRIVER_ESCC) || defined(CONFIG_POWERNV)
+ #ifdef CONFIG_PPC
+ extern int is_apple(void);
+ extern int is_oldworld(void);
+-- 
+2.54.0 (Apple Git-157)
+
