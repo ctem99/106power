@@ -1,0 +1,76 @@
+From 0c38599d8132188bdb0c7ebe1a256f056a7fc6b2 Mon Sep 17 00:00:00 2001
+From: Teufelhunden-0311 <106038146+Teufelhunden-0311@users.noreply.github.com>
+Date: Wed, 30 Sep 2026 00:42:33 -0700
+Subject: [PATCH] gpu: publish render-queue jobs with release/acquire ordering
+
+rq_push stored the job pointer and then the cell's sequence number with
+relaxed atomics, and rq_pop read them the same way.  On ARM the render
+thread could see the new sequence number before the pointer and take the
+cell's previous job -- one already encoded and freed -- and free it
+again: "pointer being freed was not allocated" in r300_job_free, every
+few minutes of Quake III on an M1.
+
+Publish with a store-release of seq and consume with a load-acquire, and
+free the cell with a release so the next producer's store cannot pass
+the consumer's read.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017Pk9QMPBQukT4LhwW4PvMt
+(cherry picked from commit 8a12558a2245eeb6041ae6884c3d01059b14ce44)
+Origin: tools/qemu/ppc-osx-vgpu/qemu 0c38599d8132188bdb0c7ebe1a256f056a7fc6b2
+---
+ hw/display/ppc_mac_gpu_metal.m | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/hw/display/ppc_mac_gpu_metal.m b/hw/display/ppc_mac_gpu_metal.m
+index 8bc00b5..02e5a60 100644
+--- a/hw/display/ppc_mac_gpu_metal.m
++++ b/hw/display/ppc_mac_gpu_metal.m
+@@ -6737,15 +6737,22 @@ static int r300_draw_encode(PPCMacGPUMetalState *st, uint8_t *vram_ptr,
+     uintptr_t pos = qatomic_read(&g_rq_deq);
+     RQCell *c = &g_rq_cells[pos & RQ_MASK];
+ 
+-    if ((uintptr_t)qatomic_read(&c->seq) != pos + 1) {
++    /* Acquire pairs with rq_push's release: once seq says the cell is
++     * full, its job pointer is the one just published (ARM reorders
++     * plain accesses; reading a stale pointer freed it twice). */
++    if ((uintptr_t)qatomic_load_acquire(&c->seq) != pos + 1) {
+         return NULL;
+     }
+-    RQJob *job = c->job;
+-    qatomic_set(&c->seq, pos + RQ_SIZE);      /* the cell is free again */
++    RQJob *job = qatomic_read(&c->job);
++    qatomic_store_release(&c->seq, pos + RQ_SIZE);   /* the cell is free again */
+     qatomic_set(&g_rq_deq, pos + 1);
+     return job;
+ }
+ 
++static void r200_commit_fence(PPCMacGPUMetalState *st,
++                              void (*done)(void *, uint32_t), void *arg,
++                              uint32_t seq);
++
+ static void *rqueue_thread(void *unused)
+ {
+     PPCMacGPUMetalState *st = g_rq_st;
+@@ -6790,16 +6797,16 @@ static void rq_push(RQJob *job)
+ 
+     /* Full: wait for the render thread to finish a job.  FIFO order
+      * means this draw cannot be encoded here instead. */
+-    while ((uintptr_t)qatomic_read(&c->seq) != pos) {
++    while ((uintptr_t)qatomic_load_acquire(&c->seq) != pos) {
+         pthread_mutex_lock(&g_rq_mtx);
+-        if ((uintptr_t)qatomic_read(&c->seq) != pos) {
++        if ((uintptr_t)qatomic_load_acquire(&c->seq) != pos) {
+             g_rq_stat_full++;
+             pthread_cond_wait(&g_rq_space, &g_rq_mtx);
+         }
+         pthread_mutex_unlock(&g_rq_mtx);
+     }
+     qatomic_set(&c->job, job);
+-    qatomic_set(&c->seq, pos + 1);
++    qatomic_store_release(&c->seq, pos + 1);    /* publishes job */
+     if (pos == qatomic_read(&g_rq_deq)) {
+         /* the ring was empty: the render thread may be asleep */
+         pthread_mutex_lock(&g_rq_mtx);
+-- 
+2.54.0 (Apple Git-157)

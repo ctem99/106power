@@ -1,0 +1,54 @@
+From 075af68636a35a0b9880354e14d4008b5b37c6d0 Mon Sep 17 00:00:00 2001
+From: Vihaan Nathan <nathan.vihaan@gmail.com>
+Date: Sun, 4 Oct 2026 17:41:19 +1100
+Subject: [PATCH] r200: textures in the AGP aperture win over the unreported
+ top of VRAM; log MC_FB/AGP_LOCATION writes
+
+Jaguar's driver places the AGP aperture at 124 MB, inside the 128 MB the card
+has but reports 124 MB of, so QuickTime's YUV frames (client-storage AGP
+textures) were read from VRAM and came out solid green.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/ppc-osx-vgpu/qemu 075af68636a35a0b9880354e14d4008b5b37c6d0
+---
+ hw/display/ppc_mac_gpu.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index c347041..7de163e 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -6083,7 +6083,16 @@ static void r200_decode_tex_unit(PPCMacGPUState *s, int n, R200TexUnit *t)
+         }
+     }
+     offset &= ~0x1Fu;
+-    if (offset < fb_base || offset - fb_base >= s->vram_size) {
++    /*
++     * The AGP aperture can start inside the VRAM the card has but does not
++     * report (the top megabytes are the command processor's): Jaguar's
++     * driver puts it at 124 MB, and texture offsets there are AGP.
++     */
++    uint32_t agp_loc = s->regs.mc_agp_location;
++    bool in_agp = agp_loc != 0 &&
++                  offset >= ((agp_loc & 0xFFFF) << 16) &&
++                  offset <= ((((agp_loc >> 16) & 0xFFFF) << 16) | 0xFFFF);
++    if (in_agp || offset < fb_base || offset - fb_base >= s->vram_size) {
+         /*
+          * AGP/GART texture (client storage / texture range): copy the texels
+          * out of guest memory.  Level 0 only; the caller frees host_data.
+@@ -10925,9 +10934,13 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
+         s->regs.config_cntl = val;
+         break;
+     case R200_MC_FB_LOCATION:
++        qemu_log("ppc-mac-gpu: MC_FB_LOCATION 0x%08x -> 0x%08x\n",
++                 s->regs.mc_fb_location, val);
+         s->regs.mc_fb_location = val;
+         break;
+     case R200_MC_AGP_LOCATION:
++        qemu_log("ppc-mac-gpu: MC_AGP_LOCATION 0x%08x -> 0x%08x\n",
++                 s->regs.mc_agp_location, val);
+         s->regs.mc_agp_location = val;
+         break;
+ 
+-- 
+2.54.0 (Apple Git-157)

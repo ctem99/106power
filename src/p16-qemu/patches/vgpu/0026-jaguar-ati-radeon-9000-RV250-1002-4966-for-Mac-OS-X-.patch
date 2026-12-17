@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vihaan Nathan <nathan.vihaan@gmail.com>
+Date: Sun, 4 Oct 2026 16:44:13 +1100
+Subject: [PATCH 26/30] jaguar: ati-radeon-9000 (RV250, 1002:4966) for Mac OS X
+ 10.2; fix R200 Metal shader compile; CRTC_OFFSET bias
+
+Jaguar's ATIRadeon8500.kext only reserves the scanout buffer in its VRAM pool
+when CRTC_OFFSET differs from its zero-initialised cache, so a framebuffer at
+VRAM 0 leaves the first GL surface on top of the screen and corrupts the
+allocator (infinite loop in ATIR200Memory::alloc).  The card reports the
+offset 32 bytes in on reads (the unreserved head is too small to allocate).
+
+The R200 Metal fragment shaders declared function constants with
+initialisers, which the current Metal compiler rejects; the generic
+pipelines now pass the default constants instead.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+
+Origin: tools/qemu/ppc-osx-vgpu/qemu c8faa5b848978b7fd3f1e8f851edcd360bdf462d
+Ported: ati_radeon_9000_class_init takes const void *data, the class_init type of QEMU 11.1
+---
+ hw/display/ppc_mac_gpu.c         | 34 +++++++++++++++++++++++++++++++-
+ hw/display/ppc_mac_gpu_metal.m   | 31 +++++++++++++++++++++++------
+ include/hw/display/ppc_mac_gpu.h |  6 ++++++
+ 3 files changed, 64 insertions(+), 7 deletions(-)
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index 3414541632..32cd50b3f3 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -10071,7 +10071,16 @@ static uint64_t ppc_mac_gpu_mmio_read(void *opaque, hwaddr addr,
+         val = s->regs.crtc_v_sync_strt_wid;
+         break;
+     case R200_CRTC_OFFSET:
+-        val = s->regs.crtc_offset;
++        /*
++         * Jaguar's ATIRadeon8500.kext reserves the scanout buffer from
++         * CRTC_OFFSET/CRTC_PITCH only when the offset differs from its
++         * (zero) initial value.  A framebuffer at VRAM 0 therefore looks
++         * "unchanged": nothing is reserved, and the first GL surface it
++         * allocates lands on the screen and corrupts the allocator.
++         * Report the offset 32 bytes in (the unreserved head is too small
++         * to ever be handed out); the scanout itself still starts at 0.
++         */
++        val = s->regs.crtc_offset | (s->rv250 ? R200_CRTC_OFFSET_BIAS : 0);
+         break;
+     case R200_CRTC_OFFSET_CNTL:
+         val = s->regs.crtc_offset_cntl;
+@@ -11009,6 +11018,9 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
+         s->regs.crtc_v_sync_strt_wid = val;
+         break;
+     case R200_CRTC_OFFSET:
++        if (s->rv250) {
++            val &= ~R200_CRTC_OFFSET_BIAS;
++        }
+         if (val != s->regs.crtc_offset) {
+             blit_path_log("CRTC", "OFFSET changed 0x%x -> 0x%x",
+                           s->regs.crtc_offset, val);
+@@ -12292,6 +12304,7 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
+ 
+     s->regs_size = sizeof(PPCMacGPURegs);   /* saved with the machine */
+     s->r300 = object_dynamic_cast(obj, TYPE_ATI_RADEON_9700) != NULL;
++    s->rv250 = object_dynamic_cast(obj, TYPE_ATI_RADEON_9000) != NULL;
+     s->r300_src_swap = 2;       /* plain copy until the driver says otherwise */
+     if (s->r300) {
+         const char *dump = getenv("R300_DUMP");
+@@ -13050,6 +13063,24 @@ static const TypeInfo ati_radeon_9700_type_info = {
+     .class_init    = ati_radeon_9700_class_init,
+ };
+ 
++/*
++ * ATI Radeon 9000 PRO (RV250) for Mac OS X 10.2 Jaguar: same R200 register
++ * model as the RV280 device, with the PCI ID Jaguar's ATIRadeon8500.kext
++ * (and its GL driver) match.
++ */
++static void ati_radeon_9000_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->device_id = PPC_MAC_GPU_RV250_DEVICE_ID;
++}
++
++static const TypeInfo ati_radeon_9000_type_info = {
++    .name          = TYPE_ATI_RADEON_9000,
++    .parent        = TYPE_PPC_MAC_GPU,
++    .class_init    = ati_radeon_9000_class_init,
++};
++
+ static const TypeInfo ppc_mac_gpu_type_info = {
+     .name          = TYPE_PPC_MAC_GPU,
+     .parent        = TYPE_PCI_DEVICE,
+@@ -13065,6 +13096,7 @@ static void ppc_mac_gpu_register_types(void)
+ {
+     type_register_static(&ppc_mac_gpu_type_info);
+     type_register_static(&ati_radeon_9700_type_info);
++    type_register_static(&ati_radeon_9000_type_info);
+ }
+ 
+ type_init(ppc_mac_gpu_register_types)
+diff --git a/hw/display/ppc_mac_gpu_metal.m b/hw/display/ppc_mac_gpu_metal.m
+index 8e1b5ae33a..e3d572d395 100644
+--- a/hw/display/ppc_mac_gpu_metal.m
++++ b/hw/display/ppc_mac_gpu_metal.m
+@@ -5944,8 +5944,8 @@ static void metal_flush_drag_paste(void *opaque, uint8_t *vram)
+ "using namespace metal;\n"
+ /* Specialization: how many combiner stages run and which texture units are
+  * bound, per pipeline (the defaults keep the generic pipelines as before). */
+-"constant uint FC_STAGES [[function_constant(0)]] = 8;\n"
+-"constant uint FC_TEXMASK [[function_constant(1)]] = 0x3F;\n"
++"constant uint FC_STAGES [[function_constant(0)]];\n"
++"constant uint FC_TEXMASK [[function_constant(1)]];\n"
+ "struct Vtx { float4 pos; float4 color; float4 spec; float4 tex[6]; };\n"
+ "struct U {\n"
+ "    float2 rt_size; uint pp_cntl; uint pp_misc;\n"
+@@ -6428,6 +6428,25 @@ static bool r200_zcheck_enabled(void)
+ 
+ static pthread_mutex_t g_r200_setup_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
++/* The fragment functions are specialised by FC_STAGES/FC_TEXMASK; the generic
++ * pipelines get "all stages, all six texture units". */
++static id<MTLFunction> r200_generic_fs(id<MTLLibrary> lib, NSString *name)
++{
++    MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
++    uint32_t stages = 8, mask = 0x3F;
++    NSError *e = nil;
++
++    [fcv setConstantValue:&stages type:MTLDataTypeUInt atIndex:0];
++    [fcv setConstantValue:&mask type:MTLDataTypeUInt atIndex:1];
++    id<MTLFunction> f = [lib newFunctionWithName:name constantValues:fcv error:&e];
++    [fcv release];
++    if (!f) {
++        qemu_log("ppc-mac-gpu r200: %s: %s\n", [name UTF8String],
++                 e ? [[e localizedDescription] UTF8String] : "?");
++    }
++    return f;
++}
++
+ static bool r200_metal_setup_locked(id<MTLDevice> dev)
+ {
+     if (g_r200_pipeline) {
+@@ -6443,14 +6462,14 @@ static bool r200_metal_setup_locked(id<MTLDevice> dev)
+     }
+     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+     id<MTLFunction> vs = [lib newFunctionWithName:@"r200_vs"];
+-    id<MTLFunction> fs = [lib newFunctionWithName:@"r200_fs"];
++    id<MTLFunction> fs = r200_generic_fs(lib, @"r200_fs");
+     pd.vertexFunction = vs;
+     pd.fragmentFunction = fs;
+     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+     pd.colorAttachments[0].blendingEnabled = NO;
+     g_r200_pipeline = bin_pso(dev, pd, &err);
+     {
+-        id<MTLFunction> zfs = [lib newFunctionWithName:@"r200_fs_z"];
++        id<MTLFunction> zfs = r200_generic_fs(lib, @"r200_fs_z");
+         MTLRenderPipelineDescriptor *zd = [pd copy];
+         zd.fragmentFunction = zfs;
+         zd.colorAttachments[1].pixelFormat = MTLPixelFormatR32Uint;
+@@ -6461,8 +6480,8 @@ static bool r200_metal_setup_locked(id<MTLDevice> dev)
+         [zfs release];
+     }
+     {
+-        id<MTLFunction> f16 = [lib newFunctionWithName:@"r200_fs16"];
+-        id<MTLFunction> f16z = [lib newFunctionWithName:@"r200_fs16_z"];
++        id<MTLFunction> f16 = r200_generic_fs(lib, @"r200_fs16");
++        id<MTLFunction> f16z = r200_generic_fs(lib, @"r200_fs16_z");
+         MTLRenderPipelineDescriptor *cd = [pd copy];
+         cd.colorAttachments[0].pixelFormat = MTLPixelFormatR16Uint;
+         cd.fragmentFunction = f16;
+diff --git a/include/hw/display/ppc_mac_gpu.h b/include/hw/display/ppc_mac_gpu.h
+index 71748cce71..8fe2f99d68 100644
+--- a/include/hw/display/ppc_mac_gpu.h
++++ b/include/hw/display/ppc_mac_gpu.h
+@@ -32,6 +32,9 @@ struct R200Vertex;
+ 
+ /* ATI Radeon 9700 PRO Mac Edition (R300 "ND", FCode ATY,GoldenEye). */
+ #define PPC_MAC_GPU_R300_DEVICE_ID     0x4E44
++/* ATI Radeon 9000 PRO (RV250): an R200-class card Mac OS X 10.2 knows
++ * (ATIRadeon8500.kext IOPCIMatch lists 0x49661002; 10.2 has no R300 driver). */
++#define PPC_MAC_GPU_RV250_DEVICE_ID    0x4966
+ #define PPC_MAC_GPU_PCI_CLASS          PCI_CLASS_DISPLAY_VGA  /* 0x0300 */
+ 
+ /* ========================================================================
+@@ -116,6 +119,7 @@ struct R200Vertex;
+ #define R200_CRTC_V_SYNC_STRT_WID     0x020C
+ #define R200_CRTC_OFFSET              0x0224
+ #define R200_CRTC_OFFSET_CNTL         0x0228
++#define R200_CRTC_OFFSET_BIAS         0x20   /* see the CRTC_OFFSET read */
+ #define R200_CRTC_PITCH               0x022C
+ #define R200_CRTC_GUI_TRIG_VLINE      0x0218
+ 
+@@ -624,6 +628,7 @@ typedef struct PPCMacGPUDisplayMode {
+ 
+ #define TYPE_PPC_MAC_GPU "ppc-mac-gpu"
+ #define TYPE_ATI_RADEON_9700 "ati-radeon-9700"
++#define TYPE_ATI_RADEON_9000 "ati-radeon-9000"
+ OBJECT_DECLARE_SIMPLE_TYPE(PPCMacGPUState, PPC_MAC_GPU)
+ 
+ struct PPCMacGPUState {
+@@ -676,6 +681,7 @@ struct PPCMacGPUState {
+ 
+     /* Device configuration */
+     bool r300;                  /* ati-radeon-9700: R300 instead of RV280 */
++    bool rv250;                 /* ati-radeon-9000: the card Mac OS X 10.2 drives */
+     struct R300State *r3;       /* R300 3D register file (r300 only) */
+     struct R300Arrays r3_arrays;    /* last 3D_LOAD_VBPNTR */
+     FILE *r3_dump;              /* $R300_DUMP: state dumps at draws */
+-- 
+2.54.0 (Apple Git-157)
+

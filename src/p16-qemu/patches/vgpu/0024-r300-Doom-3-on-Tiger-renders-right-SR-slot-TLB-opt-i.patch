@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vihaan Nathan <nathan.vihaan@gmail.com>
+Date: Sun, 4 Oct 2026 13:14:35 +1100
+Subject: [PATCH 24/30] r300: Doom 3 on Tiger renders right; SR-slot TLB
+ opt-in; mtmsr without the BQL
+
+- DXT1/3/5 texture blocks: reverse each word per TX_OFFSET endian (VRAM holds the
+  CPU's big-endian view), and hand the shader B,G,R,A (DXT1) / A,B,G,R (DXT3/5)
+  texels so Tiger's swizzles (R=Z,G=Y,B=X / R=W,G=Z,B=Y,A=X) give the right colours
+  and alpha. Fixes coloured speckle and cyan boxes behind text in Doom 3.
+- r300_hash_tex: sample large texture chains instead of hashing every byte per draw.
+- ppc_maybe_interrupt: skip the BQL when nothing is pending and HARD is clear.
+- PPC_SR_SLOTS is now opt-in: with it on, the Tiger desktop was far slower (Dashboard
+  4-6 vs ~80 distinct frames/12 s, folder opens up to 7 s).
+- Debug: R300_DXTDUMP=prefix and R300_GLSLDUMP=prefix write DXT textures / fragment GLSL.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+
+Origin: tools/qemu/ppc-osx-vgpu/qemu 341dd4723debf08d98ffab2680f026845511ea32
+Ported: the hw/display part only (the DXT textures, r300_hash_tex sampling and the R300_DXTDUMP/R300_GLSLDUMP aids); its target/ppc/excp_helper.c (ppc_maybe_interrupt without the BQL) and target/ppc/mmu_helper.c (PPC_SR_SLOTS opt-in for d5e2382's segment-register TLB slots) are CPU emulation changes outside the device and left out with the CPU commits they belong to
+---
+ hw/display/ppc_mac_gpu.c        | 67 +++++++++++++++++++++++++++++++++
+ hw/display/ppc_mac_gpu_metal.m  |  3 +-
+ hw/display/ppc_mac_gpu_vulkan.c |  2 +-
+ hw/display/r300/r300_draw.c     | 63 +++++++++++++++++++++++++++++--
+ hw/display/r300/r300_draw.h     |  2 +
+ hw/display/r300/r300_us.c       |  2 +-
+ 6 files changed, 133 insertions(+), 6 deletions(-)
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index 72c84be630..3414541632 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -3239,6 +3239,73 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+     }
+     r300_note_formats(s, &pkt);
+     r300_note_features(s, &pkt);
++    {
++        /* $R300_GLSLDUMP=prefix: each distinct fragment shader's GLSL */
++        static const char *gpre;
++        static int ginit, gn;
++        static GHashTable *gseen;
++
++        if (!ginit) {
++            ginit = 1;
++            gpre = getenv("R300_GLSLDUMP");
++        }
++        if (gpre && pkt.glsl && gn < 80) {
++            if (!gseen) {
++                gseen = g_hash_table_new(g_str_hash, g_str_equal);
++            }
++            if (!g_hash_table_contains(gseen, pkt.glsl)) {
++                g_hash_table_add(gseen, g_strdup(pkt.glsl));
++                char *fn = g_strdup_printf("%s.%02d.frag", gpre, gn++);
++                FILE *f = fopen(fn, "w");
++                if (f) {
++                    fprintf(f, "// draw %llu blend %08x/%08x/%08x alpha-test %08x\n%s",
++                            (unsigned long long)s->r3->draws,
++                            r300_reg(s->r3, 0x4E04), r300_reg(s->r3, 0x4E08),
++                            r300_reg(s->r3, 0x4E0C), r300_reg(s->r3, 0x4BD4),
++                            pkt.glsl);
++                    fclose(f);
++                }
++                g_free(fn);
++            }
++        }
++    }
++    {
++        /* $R300_DXTDUMP=prefix: raw bytes of each distinct DXT texture */
++        static const char *pre;
++        static int init, nfiles;
++        static GHashTable *done;
++
++        if (!init) {
++            init = 1;
++            pre = getenv("R300_DXTDUMP");
++        }
++        for (int t = 0; pre && nfiles < 60 && t < R300_NUM_TEX_UNITS; t++) {
++            const R300TexDesc *td = &pkt.tex[t];
++            if (!td->bound || td->kind < R300_TEXK_DXT1 || !td->size_bytes) {
++                continue;
++            }
++            const uint8_t *src = td->host_data ? td->host_data :
++                (uint8_t *)memory_region_get_ram_ptr(&s->vram) + td->gpu_addr;
++            if (!done) {
++                done = g_hash_table_new(g_direct_hash, g_direct_equal);
++            }
++            gpointer key = GUINT_TO_POINTER(td->gpu_addr ^ (td->width << 20) ^ td->height);
++            if (g_hash_table_contains(done, key)) {
++                continue;
++            }
++            g_hash_table_add(done, key);
++            char *fn = g_strdup_printf("%s.%02d_dxt%u_%ux%u_l%u_p%u%s.bin", pre,
++                                       nfiles++, td->kind - R300_TEXK_DXT1,
++                                       td->width, td->height, td->levels,
++                                       td->pitch_bytes, td->host_data ? "_gart" : "");
++            FILE *f = fopen(fn, "wb");
++            if (f) {
++                fwrite(src, 1, td->size_bytes, f);
++                fclose(f);
++            }
++            g_free(fn);
++        }
++    }
+     if (s->r3_zconv && (pkt.depth.attach || (r300_reg(s->r3, 0x4F00) & 7))) {
+         r300_zconv(s, false);           /* drawing again: back to linear */
+         s->r3_zconv = false;
+diff --git a/hw/display/ppc_mac_gpu_metal.m b/hw/display/ppc_mac_gpu_metal.m
+index b8128e0d9f..6db7743c68 100644
+--- a/hw/display/ppc_mac_gpu_metal.m
++++ b/hw/display/ppc_mac_gpu_metal.m
+@@ -8950,7 +8950,8 @@ static MTLPixelFormat r300_raw_pf(uint32_t view_bpp)
+ 
+     R300TexCacheKey key = { td->gpu_addr, td->format, td->kind, td->width, td->height,
+                             td->depth, td->dim, td->levels, td->pitch_bytes,
+-                            td->host_data != NULL, r300_hash_bytes(src, td->size_bytes) };
++                            td->host_data != NULL ? 1u + (td->endian << 1) : td->endian << 1,
++                            r300_hash_tex(src, td->size_bytes) };
+     int lru = 0;
+     for (int i = 0; i < R300_TCACHE; i++) {
+         if (g_r300_tcache[i].tex && !memcmp(&g_r300_tcache[i].key, &key, sizeof(key))) {
+diff --git a/hw/display/ppc_mac_gpu_vulkan.c b/hw/display/ppc_mac_gpu_vulkan.c
+index 1a8718a62f..3dc4e2c399 100644
+--- a/hw/display/ppc_mac_gpu_vulkan.c
++++ b/hw/display/ppc_mac_gpu_vulkan.c
+@@ -1789,7 +1789,7 @@ static VkImageView vk_texture_full(const R300TexDesc *td)
+     VkFormat fmt = vk_tex_format(td->kind);
+     VkTexKey key = { td->gpu_addr, td->format, td->kind, td->width, td->height,
+                      td->depth, td->dim, td->levels, td->pitch_bytes,
+-                     td->host_data != NULL, r300_hash_bytes(src, td->size_bytes) };
++                     td->host_data != NULL ? 1u + (td->endian << 1) : td->endian << 1, r300_hash_tex(src, td->size_bytes) };
+     int lru = 0;
+ 
+     if (dxt && !V.bc) {
+diff --git a/hw/display/r300/r300_draw.c b/hw/display/r300/r300_draw.c
+index bb9489214f..a06a6bc099 100644
+--- a/hw/display/r300/r300_draw.c
++++ b/hw/display/r300/r300_draw.c
+@@ -678,9 +678,12 @@ static void set_textures(const R300State *st, R300DrawPacket *pkt)
+             /* VRAM holds the guest CPU's big-endian words (see r300_tex). */
+             t->kind = R300_TEXK_RGBA8; bpp = 4; decode = (off & 3) == 0;
+             break;
+-        case 0xF:  t->kind = R300_TEXK_DXT1; bpp = 8;  dxt = true; break;   /* per block */
+-        case 0x10: t->kind = R300_TEXK_DXT3; bpp = 16; dxt = true; break;
+-        case 0x11: t->kind = R300_TEXK_DXT5; bpp = 16; dxt = true; break;
++        /* The card hands the shader DXT1 texels as B,G,R,A and DXT3/5 as
++         * A,B,G,R (Tiger's swizzles R=Z,G=Y,B=X and R=W,G=Z,B=Y,A=X);
++         * the host decodes to R,G,B,A, so reorder before the swizzle. */
++        case 0xF:  t->kind = R300_TEXK_DXT1; bpp = 8;  dxt = true; decode = 3; break;   /* per block */
++        case 0x10: t->kind = R300_TEXK_DXT3; bpp = 16; dxt = true; decode = 1; break;
++        case 0x11: t->kind = R300_TEXK_DXT5; bpp = 16; dxt = true; decode = 1; break;
+         default:
+             bpp = r300_tex_raw_bpp(fmt);
+             if (!bpp) {
+@@ -693,6 +696,7 @@ static void set_textures(const R300State *st, R300DrawPacket *pkt)
+         }
+         t->bound = true;
+         t->gpu_addr = off & ~0x1Fu;
++        t->endian = off & 3;
+         t->width = (f0 & 0x7FF) + 1;
+         t->height = ((f0 >> 11) & 0x7FF) + 1;
+         t->dim = (f1 >> 25) & 3;
+@@ -2039,6 +2043,36 @@ uint64_t r300_hash_bytes(const uint8_t *p, size_t n)
+     return h ^ (h >> 32);
+ }
+ 
++/*
++ * Identity of a texture's texels for the renderers' caches.  Hashing every
++ * byte of a mip chain on every draw cost a third of the render thread in
++ * Doom 3 (megabytes of DXT per draw), so large chains are sampled: both
++ * ends plus a spread of words across the rest.  The driver uploads whole
++ * textures, which changes every sampled stretch; $R300_TEX_FULLHASH=1
++ * hashes everything.
++ */
++uint64_t r300_hash_tex(const uint8_t *p, size_t n)
++{
++    static int full = -1;
++    uint64_t h;
++
++    if (full < 0) {
++        full = getenv("R300_TEX_FULLHASH") != NULL;
++    }
++    if (full || n <= 32768) {
++        return r300_hash_bytes(p, n);
++    }
++    h = r300_hash_bytes(p, 8192) ^ (r300_hash_bytes(p + n - 8192, 8192) * 3);
++    size_t step = (n / 2048) & ~(size_t)7;      /* 2048 spots, 8-byte aligned */
++    for (size_t i = 8192; i + 8 <= n - 8192; i += step) {
++        uint64_t v;
++        memcpy(&v, p + i, 8);
++        h = (h ^ v) * 0x9E3779B97F4A7C15ull;
++        h ^= h >> 29;
++    }
++    return h ^ n;
++}
++
+ uint8_t *r300_tex_level_bytes(const R300TexDesc *td, const uint8_t *src,
+                                  uint32_t l, uint32_t w, uint32_t h,
+                                  uint32_t *bpr)
+@@ -2068,6 +2102,29 @@ uint8_t *r300_tex_level_bytes(const R300TexDesc *td, const uint8_t *src,
+         for (uint32_t y = 0; y < bh; y++) {
+             memcpy(out + (size_t)y * bw * bs, src + (uint64_t)y * pitch, (size_t)bw * bs);
+         }
++        /*
++         * Blocks are little-endian words to the card.  VRAM holds the
++         * big-endian CPU's view (GART copies the other side of the
++         * aperture), and the card's dword is the TX_OFFSET endian swap of
++         * that, as r300_texel does for shader-decoded formats: with no
++         * swap, every word is byte-reversed.  (Doom 3 on Tiger: untouched
++         * blocks decode to coloured speckle, reversed ones to the art.)
++         */
++        for (size_t i = 0; i < (size_t)bw * bh * bs; i += 4) {
++            uint32_t l, v;
++            memcpy(&l, out + i, 4);
++            if (td->host_data) {
++                l = __builtin_bswap32(l);
++            }
++            v = __builtin_bswap32(l);                       /* the BE value */
++            switch (td->endian & 3) {
++            case 1: v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu); break;
++            case 2: v = __builtin_bswap32(v); break;
++            case 3: v = (v << 16) | (v >> 16); break;
++            default: break;
++            }
++            memcpy(out + i, &v, 4);
++        }
+         return out;
+     }
+     default: {                          /* RGBA8, R8, RG8: bytes as they lie */
+diff --git a/hw/display/r300/r300_draw.h b/hw/display/r300/r300_draw.h
+index efc5f2b9d7..211ced6061 100644
+--- a/hw/display/r300/r300_draw.h
++++ b/hw/display/r300/r300_draw.h
+@@ -59,6 +59,7 @@ typedef struct R300TexDesc {
+     bool bound;
+     uint32_t gpu_addr;          /* TX_OFFSET, low bits cleared */
+     uint32_t width, height;
++    uint32_t endian;            /* TX_OFFSET[1:0]: the card's dword swap */
+     uint32_t pitch_bytes;       /* level 0: bytes per row (per row of blocks for DXT) */
+     uint32_t format;            /* TX_FORMAT1 & 0x1F */
+     uint32_t kind;              /* R300_TEXK_* */
+@@ -298,5 +299,6 @@ uint8_t *r300_tex_level_bytes(const R300TexDesc *td, const uint8_t *src,
+ 
+ /* 64-bit content hash, for caches of textures copied out of guest memory. */
+ uint64_t r300_hash_bytes(const uint8_t *p, size_t n);
++uint64_t r300_hash_tex(const uint8_t *p, size_t n);
+ 
+ #endif
+diff --git a/hw/display/r300/r300_us.c b/hw/display/r300/r300_us.c
+index 4fb61fef73..de540a6caf 100644
+--- a/hw/display/r300/r300_us.c
++++ b/hw/display/r300/r300_us.c
+@@ -613,7 +613,7 @@ static const char us_prelude[] =
+ "vec4 r300_tpost(vec4 raw, uint unit)\n"
+ "{\n"
+ "    uint k = u.tex_info[unit].y;\n"
+-"    return r300_tfix(k == 1u ? raw.abgr : k == 2u ? raw.grba : raw, unit);\n"
++"    return r300_tfix(k == 1u ? raw.abgr : k == 2u ? raw.grba : k == 3u ? raw.bgra : raw, unit);\n"
+ "}\n"
+ "/* Share of a bilinear (or nearest) footprint inside [0, n) texels along\n"
+ "   one axis; m 2 = mirror once first. */\n"
+-- 
+2.54.0 (Apple Git-157)
+

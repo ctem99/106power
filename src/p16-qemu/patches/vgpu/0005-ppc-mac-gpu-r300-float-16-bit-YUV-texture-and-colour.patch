@@ -1,0 +1,1553 @@
+From 412f6c455244d3245c15044ff41fd81d77da9c4d Mon Sep 17 00:00:00 2001
+From: linuxkid473 <nathan.vihaan@gmail.com>
+Date: Sat, 26 Sep 2026 20:00:37 +1000
+Subject: [PATCH] ppc-mac-gpu r300: float/16-bit/YUV texture and colour-buffer
+ formats
+
+Core Image and video work items (6, 7):
+
+- Colour buffers other than ARGB8888: I8, RGB565, ARGB1555, ARGB4444,
+  UV88, ARGB16161616 and ARGB32323232, with US_OUT_FMT choosing the
+  packing (C4_16, C4_16_FP, C2_32_FP, C4_32_FP, C_16(_FP), C2_16(_FP),
+  C_32_FP, OUT_SIGN).  They are bound as uint views of VRAM and packed in
+  the shader, COLOR_ENDIAN applied per dword; blending and clamping only
+  for the formats the R300 blends (8 bits a channel).  ARGB8888 with
+  C4_8/C4_10 keeps the RGBA8 path: Tiger's desktop uses C4_10, and the
+  buffer format, not OUT_FMT, decides storage (reading it as 10:10:10:2
+  garbled the screen).
+- Texture formats the shader decodes from a uint view of the texel
+  dwords (r300_tex_raw_bpp): 16F/32F with 1, 2 or 4 channels, Y16X16,
+  W16Z16Y16X16, 11-11-10, 10-11-11, 2-10-10-10, 332, Y4X4, CxV8U8,
+  MPEG 16/16_16, AVYU444 and VYUY/YVYU 4:2:2 with YUV_TO_RGB (BT.601).
+  Wrap modes and bilinear filtering are done in the shader; float
+  formats are point sampled, as the card cannot filter them.  The texel
+  dword is the TXO_ENDIAN swap of the big-endian VRAM dword (the rule the
+  32-bit formats established); GART copies are reversed per dword to
+  match.
+- The device logs each texture/colour-buffer format combination once
+  (vm/gpu-trace.log) so guest workloads show which formats they use.
+
+tests/r300/test_fmt.m renders each colour-buffer format and the float,
+16-bit and YUV texture formats through Metal and checks the bytes.
+
+In the guest, the desktop, Dashboard and QuickTime playback of Tiger's
+welcome movie render correctly.  The movie reached the card as ARGB8888
+textures (QuickTime converted it), so the new formats are verified by
+the offline tests only so far.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/ppc-osx-vgpu/qemu 412f6c455244d3245c15044ff41fd81d77da9c4d
+---
+ hw/display/ppc_mac_gpu.c       |  68 ++++-
+ hw/display/ppc_mac_gpu_metal.m |  81 +++++-
+ hw/display/r300/r300_draw.c    |  21 +-
+ hw/display/r300/r300_draw.h    |   5 +
+ hw/display/r300/r300_us.c      | 471 +++++++++++++++++++++++++++++++--
+ hw/display/r300/r300_us.h      |  35 ++-
+ tests/r300/run.sh              |   2 +
+ tests/r300/test_fmt.m          | 454 +++++++++++++++++++++++++++++++
+ 8 files changed, 1095 insertions(+), 42 deletions(-)
+ create mode 100644 tests/r300/test_fmt.m
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index ebeed5d..45c15e8 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -2464,11 +2464,57 @@ static void r300_drawlog_draw(PPCMacGPUState *s, uint32_t opcode,
+     fflush(f);
+ }
+ 
++/* Log each texture and colour-buffer format combination once: which
++ * formats a guest workload actually uses (and with which swaps). */
++static void r300_note_formats(PPCMacGPUState *s, const R300DrawPacket *pkt)
++{
++    static uint32_t seen[128];
++    static unsigned nseen;
++    uint32_t keys[1 + R300_NUM_TEX_UNITS];
++    unsigned nk = 0;
++
++    keys[nk++] = 0x80000000u | (pkt->rt_format << 24) |
++                 ((r300_reg(s->r3, 0x4E38) >> 19) & 3) << 20 |
++                 (r300_reg(s->r3, 0x46A4) & 0xF001F);
++    for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
++        const R300TexDesc *td = &pkt->tex[t];
++        uint32_t f1 = r300_reg(s->r3, 0x44C0 + 4 * t);
++        if (td->bound) {
++            keys[nk++] = ((f1 & 0x1F) << 24) | (f1 & 0x1E0) |
++                         (r300_reg(s->r3, 0x4540 + 4 * t) & 3) << 20 |
++                         ((f1 >> 21) & 1) << 19 | ((f1 >> 22) & 1) << 18 |
++                         (td->host_data ? 1u << 17 : 0) |
++                         ((r300_reg(s->r3, 0x4400 + 4 * t) >> 9) & 0xF);
++        }
++    }
++    for (unsigned i = 0; i < nk && nseen < ARRAY_SIZE(seen); i++) {
++        unsigned j;
++        for (j = 0; j < nseen && seen[j] != keys[i]; j++) {
++        }
++        if (j < nseen) {
++            continue;
++        }
++        seen[nseen++] = keys[i];
++        if (keys[i] & 0x80000000u) {
++            qemu_log("ppc-mac-gpu r300: colour buffer format %u endian %u "
++                     "US_OUT_FMT %05x (%ux%u at %08x)\n", pkt->rt_format,
++                     (keys[i] >> 20) & 3, keys[i] & 0xF001F, pkt->rt_pitch,
++                     pkt->rt_height, pkt->rt_gpu_addr);
++        } else {
++            qemu_log("ppc-mac-gpu r300: texture format 0x%02x swap %u "
++                     "sign %x gamma %u yuv %u %s filter %x\n", keys[i] >> 24,
++                     (keys[i] >> 20) & 3, (keys[i] >> 5) & 0xF,
++                     (keys[i] >> 19) & 1, (keys[i] >> 18) & 1,
++                     (keys[i] >> 17) & 1 ? "GART" : "VRAM", keys[i] & 0xF);
++        }
++    }
++}
++
+ static void r300_aa_resolve(PPCMacGPUState *s, const R300DrawPacket *pkt)
+ {
+     uint32_t dst = r300_reg(s->r3, 0x4E80) & ~0x1Fu;
+     uint32_t dpitch = (r300_reg(s->r3, 0x4E84) & 0x3FFE) * 4;
+-    uint32_t spitch = pkt->rt_pitch * 4;
++    uint32_t spitch = pkt->rt_pitch * pkt->rt_bpp;
+     float x0 = pkt->rt_width, y0 = pkt->rt_height, x1 = 0, y1 = 0;
+     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+ 
+@@ -2647,11 +2693,12 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+     if (pkt.warn & R300_WARN_PVS)      r300_warn_once("vertex program uses unimplemented features", NULL);
+     if (pkt.warn & R300_WARN_DEPTH)    r300_warn_once("depth format 13E3 or reserved: treated as integer Z", NULL);
+     if (pkt.warn & R300_WARN_TEXFMT)   r300_warn_once("texture format not implemented yet", NULL);
++    if (pkt.warn & R300_WARN_RTFMT)    r300_warn_once("colour buffer endian swap across pixels ignored", NULL);
+     if (pkt.warn & R300_WARN_VTXFMT)   r300_warn_once("vertex format not implemented", NULL);
+     if (pkt.warn & R300_WARN_VARYINGS) r300_warn_once("too many interpolants", NULL);
+ 
+     if (!r300_to_vram(s, &pkt.rt_gpu_addr,
+-                      (uint64_t)pkt.rt_pitch * 4 * pkt.rt_height)) {
++                      (uint64_t)pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height)) {
+         r300_warn_once("colour buffer outside VRAM", NULL);
+         r300_draw_free(&pkt);
+         return;
+@@ -2686,6 +2733,7 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+                      "(%ux%u), read through the GART\n", ga, td->width, td->height);
+         }
+     }
++    r300_note_formats(s, &pkt);
+     if (s->r3_zconv && (pkt.depth.attach || (r300_reg(s->r3, 0x4F00) & 7))) {
+         r300_zconv(s, false);           /* drawing again: back to linear */
+         s->r3_zconv = false;
+@@ -2756,7 +2804,7 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+                     pkt.rt_gpu_addr == 0 && pkt.tex[0].bound &&
+                     pkt.tex[0].gpu_addr != 0 && pkt.tex[0].height > 350 &&
+                     pkt.tex[0].width > 500 &&
+-                    pkt.tex[0].pitch_bytes != pkt.rt_pitch * 4 && step == 0) {
++                    pkt.tex[0].pitch_bytes != pkt.rt_pitch * pkt.rt_bpp && step == 0) {
+                     arm_rt = pkt.tex[0].gpu_addr;
+                     g_r300_arm_rt = arm_rt;
+                     armed_left = 60;
+@@ -2766,11 +2814,11 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+                     FILE *f;
+                     s->renderer->flush_r200(s->renderer_opaque);
+                     snprintf(path, sizeof(path), "%s.step%02u_p%u_h%u.bin",
+-                             getenv("R300_DUMP"), step, pkt.rt_pitch * 4,
++                             getenv("R300_DUMP"), step, pkt.rt_pitch * pkt.rt_bpp,
+                              pkt.rt_height);
+                     if ((f = fopen(path, "wb"))) {
+                         fwrite(vram + pkt.rt_gpu_addr, 1,
+-                               (size_t)pkt.rt_pitch * 4 * pkt.rt_height, f);
++                               (size_t)pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height, f);
+                         fclose(f);
+                     }
+                     fprintf(s->r3_dump, "STEP %02u tex %06x %ux%u/%u kind %u "
+@@ -2819,10 +2867,10 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+                         fclose(f);
+                     }
+                     snprintf(path, sizeof(path), "%s.%02d.screen_p%u_h%u.bin",
+-                             getenv("R300_DUMP"), reads / 150, pkt.rt_pitch * 4,
++                             getenv("R300_DUMP"), reads / 150, pkt.rt_pitch * pkt.rt_bpp,
+                              pkt.rt_height);
+                     if ((f = fopen(path, "wb"))) {
+-                        fwrite(vram, 1, (size_t)pkt.rt_pitch * 4 * pkt.rt_height, f);
++                        fwrite(vram, 1, (size_t)pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height, f);
+                         fclose(f);
+                     }
+                     fprintf(s->r3_dump, "SNAP taken at draw %llu\n",
+@@ -2831,7 +2879,7 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+             }
+             /* As the R200 path does: the display and the dirty-tracking
+              * scanout only refresh what they are told changed. */
+-            uint64_t len = (uint64_t)pkt.rt_pitch * 4 * pkt.rt_height;
++            uint64_t len = (uint64_t)pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height;
+             memory_region_set_dirty(&s->vram, pkt.rt_gpu_addr, len);
+             r200_rate.draws++;
+             r200_perf.draws++;
+@@ -2841,8 +2889,8 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+              * at the card's 3D pitch (a multiple of 32 pixels): scan out
+              * at that pitch, as the R200 path does for its present BLT. */
+             if (pkt.rt_gpu_addr == s->disp.offset &&
+-                pkt.rt_pitch * 4 != s->disp.stride) {
+-                r200_set_present_pitch(s, pkt.rt_pitch * 4);
++                pkt.rt_pitch * pkt.rt_bpp != s->disp.stride) {
++                r200_set_present_pitch(s, pkt.rt_pitch * pkt.rt_bpp);
+             }
+         }
+         if (need_bql) {
+diff --git a/hw/display/ppc_mac_gpu_metal.m b/hw/display/ppc_mac_gpu_metal.m
+index c4dbd47..c900973 100644
+--- a/hw/display/ppc_mac_gpu_metal.m
++++ b/hw/display/ppc_mac_gpu_metal.m
+@@ -7330,6 +7330,7 @@ static int metal_draw_r200(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+ static NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *g_r300_pipes;
+ static NSMutableDictionary<NSNumber *, id<MTLSamplerState>> *g_r300_samplers;
+ static id<MTLTexture> g_r300_dummy;
++static id<MTLTexture> g_r300_dummy_u;   /* for units the shader decodes */
+ 
+ static void r300_metal_warn(uint32_t bit, const char *msg)
+ {
+@@ -7347,10 +7348,12 @@ static void r300_metal_warn(uint32_t bit, const char *msg)
+  */
+ static id<MTLRenderPipelineState> r300_pipeline(id<MTLDevice> dev,
+                                                 const char *msl,
++                                                MTLPixelFormat cfmt,
+                                                 MTLPixelFormat zfmt)
+ {
+     NSString *src = [NSString stringWithUTF8String:msl];
+-    NSString *key = [src stringByAppendingFormat:@"\n// %lu\n", (unsigned long)zfmt];
++    NSString *key = [src stringByAppendingFormat:@"\n// %lu %lu\n",
++                     (unsigned long)cfmt, (unsigned long)zfmt];
+     id<MTLRenderPipelineState> p;
+     NSError *err = nil;
+ 
+@@ -7371,7 +7374,7 @@ static void r300_metal_warn(uint32_t bit, const char *msg)
+     pd.vertexFunction = [[lib newFunctionWithName:@"r300_vs"] autorelease];
+     pd.fragmentFunction = [[lib newFunctionWithName:
+         zfmt == MTLPixelFormatInvalid ? @"r300_fs" : @"r300_fs_z"] autorelease];
+-    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++    pd.colorAttachments[0].pixelFormat = cfmt;
+     pd.colorAttachments[1].pixelFormat = zfmt;
+     p = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+     [pd release];
+@@ -7497,6 +7500,25 @@ static bool r300_read_conflict(uint64_t lo, uint64_t hi, const R200TexKey *rt)
+     return false;
+ }
+ 
++/* Metal format of a colour-buffer view (R300_RTV_*). */
++static MTLPixelFormat r300_rt_pf(uint32_t view)
++{
++    switch (view) {
++    case R300_RTV_R8U:     return MTLPixelFormatR8Uint;
++    case R300_RTV_R16U:    return MTLPixelFormatR16Uint;
++    case R300_RTV_R32U:    return MTLPixelFormatR32Uint;
++    case R300_RTV_RG32U:   return MTLPixelFormatRG32Uint;
++    case R300_RTV_RGBA32U: return MTLPixelFormatRGBA32Uint;
++    default:               return MTLPixelFormatRGBA8Unorm;
++    }
++}
++
++static MTLPixelFormat r300_raw_pf(uint32_t view_bpp)
++{
++    return view_bpp == 16 ? MTLPixelFormatRGBA32Uint :
++           view_bpp == 8 ? MTLPixelFormatRG32Uint : MTLPixelFormatR32Uint;
++}
++
+ static uint32_t r300_tex_rows(const R300TexDesc *td)
+ {
+     return td->kind >= R300_TEXK_DXT1 ? (td->height + 3) / 4 : td->height;
+@@ -7550,6 +7572,48 @@ static void r300_decode16(uint32_t fmt, uint16_t v, uint8_t out[4])
+     case R300_TEXK_RG8:   pf = MTLPixelFormatRG8Unorm; break;
+     default:              pf = MTLPixelFormatInvalid; break;
+     }
++    if (td->kind == R300_TEXK_RAW) {
++        /* The shader decodes the texel dwords (r300_texu). */
++        MTLPixelFormat rpf = r300_raw_pf(td->view_bpp);
++        uint32_t vw = td->pitch_bytes / td->view_bpp;
++        NSUInteger align = [dev minimumLinearTextureAlignmentForPixelFormat:rpf];
++        if (!vw) {
++            return nil;
++        }
++        if (!td->host_data && !(td->gpu_addr % align) &&
++            !(td->pitch_bytes % td->view_bpp) && !(td->pitch_bytes % align)) {
++            R200TexKey k = { td->gpu_addr, vw, td->height, td->pitch_bytes,
++                             (uint32_t)rpf };
++            return r200_view(st, k, rpf, false);
++        }
++        /* Copy: GART texels (reversed per dword to VRAM's side of the
++         * aperture, see r300_tex_raw_bpp) or a view Metal cannot make. */
++        if (!td->host_data && r200_batch_conflict(lo, hi, NULL)) {
++            metal_flush_r200(st);
++        }
++        const uint8_t *src = td->host_data ? td->host_data : vram_ptr + td->gpu_addr;
++        vw = (td->pitch_bytes + td->view_bpp - 1) / td->view_bpp;
++        size_t rb = (size_t)vw * td->view_bpp;
++        uint8_t *buf = g_malloc0(rb * td->height);
++        for (uint32_t y = 0; y < td->height; y++) {
++            memcpy(buf + y * rb, src + (uint64_t)y * td->pitch_bytes, td->pitch_bytes);
++            if (td->host_data) {
++                uint32_t *d = (uint32_t *)(buf + y * rb);
++                for (size_t i = 0; i < rb / 4; i++) {
++                    d[i] = __builtin_bswap32(d[i]);
++                }
++            }
++        }
++        MTLTextureDescriptor *d = [MTLTextureDescriptor
++            texture2DDescriptorWithPixelFormat:rpf width:vw height:td->height
++                                     mipmapped:NO];
++        d.usage = MTLTextureUsageShaderRead;
++        id<MTLTexture> t = [[dev newTextureWithDescriptor:d] autorelease];
++        [t replaceRegion:MTLRegionMake2D(0, 0, vw, td->height) mipmapLevel:0
++               withBytes:buf bytesPerRow:rb];
++        g_free(buf);
++        return t;
++    }
+     if (pf != MTLPixelFormatInvalid && td->host_data) {
+         /* Copied out of the GART by the device: upload as it lies. */
+         MTLTextureDescriptor *d = [MTLTextureDescriptor
+@@ -7631,9 +7695,9 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+         return -1;
+     }
+     id<MTLDevice> dev = st->vramBuffer.device;
+-    MTLPixelFormat pf = MTLPixelFormatRGBA8Unorm;
++    MTLPixelFormat pf = r300_rt_pf(pkt->rt_view);
+     NSUInteger align = [dev minimumLinearTextureAlignmentForPixelFormat:pf];
+-    uint32_t bpr = pkt->rt_pitch * 4;
++    uint32_t bpr = pkt->rt_pitch * pkt->rt_bpp;
+     uint32_t sx0 = pkt->scissor[0], sy0 = pkt->scissor[1];
+     uint32_t sx1 = MIN(pkt->scissor[2], pkt->rt_width);
+     uint32_t sy1 = MIN(pkt->scissor[3], pkt->rt_height);
+@@ -7648,8 +7712,11 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+     }
+     if (!g_r300_dummy) {
+         MTLTextureDescriptor *td = [MTLTextureDescriptor
+-            texture2DDescriptorWithPixelFormat:pf width:1 height:1 mipmapped:NO];
++            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                         width:1 height:1 mipmapped:NO];
+         g_r300_dummy = [dev newTextureWithDescriptor:td];
++        td.pixelFormat = MTLPixelFormatR32Uint;
++        g_r300_dummy_u = [dev newTextureWithDescriptor:td];
+     }
+ 
+     if ((pkt->cull & (R300_CULL_FRONT | R300_CULL_BACK)) ==
+@@ -7680,7 +7747,7 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+         R300FSUniforms u = pkt->uniforms;
+         for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
+             const R300TexDesc *td = &pkt->tex[t];
+-            tex[t] = g_r300_dummy;
++            tex[t] = td->kind == R300_TEXK_RAW ? g_r300_dummy_u : g_r300_dummy;
+             smp[t] = r300_sampler(dev, td->filter0);
+             if (!td->bound) {
+                 u.tex_info[t][0] = 0;
+@@ -7774,7 +7841,7 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+             u.zinfo[0] = 0;
+             u.zinfo[3] = g_r200_enc_depth_z16 ? R300_ZFMT_Z16 : 0;
+         }
+-        id<MTLRenderPipelineState> pipe = r300_pipeline(dev, pkt->msl, pass_zpf);
++        id<MTLRenderPipelineState> pipe = r300_pipeline(dev, pkt->msl, pf, pass_zpf);
+         if (!pipe) {
+             return -1;
+         }
+diff --git a/hw/display/r300/r300_draw.c b/hw/display/r300/r300_draw.c
+index 42ae0be..968d766 100644
+--- a/hw/display/r300/r300_draw.c
++++ b/hw/display/r300/r300_draw.c
+@@ -420,6 +420,7 @@ static void set_uniforms(const R300State *st, R300DrawPacket *pkt)
+         u->out_sel[n] = (outfmt >> (8 + 2 * n)) & 3;
+     }
+     u->rt_swap32 = ((r300_reg(st, RB3D_COLORPITCH0) >> 19) & 3) == 2;
++    u->rt_endian = (r300_reg(st, RB3D_COLORPITCH0) >> 19) & 3;
+     u->clip_rule = r300_reg(st, SC_CLIP_RULE) & 0xFFFF;
+     for (int i = 0; i < 4; i++) {
+         uint32_t tl = r300_reg(st, SC_CLIPRECT_TL_0 + 8 * i);
+@@ -471,8 +472,14 @@ static void set_textures(const R300State *st, R300DrawPacket *pkt)
+         case 0x10: t->kind = R300_TEXK_DXT3; bpp = 16; break;
+         case 0x11: t->kind = R300_TEXK_DXT5; bpp = 16; break;
+         default:
+-            pkt->warn |= R300_WARN_TEXFMT;
+-            continue;
++            bpp = r300_tex_raw_bpp(fmt);
++            if (!bpp) {
++                pkt->warn |= R300_WARN_TEXFMT;
++                continue;
++            }
++            t->kind = R300_TEXK_RAW;
++            t->view_bpp = bpp < 4 ? 4 : bpp;
++            break;
+         }
+         t->bound = true;
+         t->gpu_addr = off & ~0x1Fu;
+@@ -487,6 +494,8 @@ static void set_textures(const R300State *st, R300DrawPacket *pkt)
+         t->filter0 = r300_reg(st, TX_FILTER0_0 + 4 * k);
+         pkt->uniforms.tex_info[k][0] = 1;
+         pkt->uniforms.tex_info[k][1] = decode;
++        pkt->uniforms.tex_info[k][2] = t->width;
++        pkt->uniforms.tex_info[k][3] = t->height;
+     }
+ }
+ 
+@@ -640,7 +649,13 @@ static bool draw_core(const R300State *st, const R300Arrays *arr,
+     pkt->rt_gpu_addr = r300_reg(st, RB3D_COLOROFFSET0) & ~0x1Fu;
+     pkt->rt_pitch = pitch_reg & 0x3FFE;
+     pkt->rt_format = (pitch_reg >> 21) & 0xF;
+-    if (pkt->rt_format != 6) {
++    pkt->rt_view = r300_cb_view(pkt->rt_format, r300_reg(st, US_OUT_FMT_0),
++                                &pkt->rt_bpp);
++    if ((pkt->rt_bpp == 1 && (pitch_reg >> 19) & 3) ||
++        (pkt->rt_bpp == 2 && ((pitch_reg >> 19) & 3) >= 2)) {
++        pkt->warn |= R300_WARN_RTFMT;   /* swap across pixels: not done */
++    }
++    if (pkt->rt_view == R300_RTV_NONE) {
+         pkt->warn |= R300_WARN_RTFMT;
+         *err = "colour buffer format not supported";
+         free(order);
+diff --git a/hw/display/r300/r300_draw.h b/hw/display/r300/r300_draw.h
+index ffc97ff..d5c0b79 100644
+--- a/hw/display/r300/r300_draw.h
++++ b/hw/display/r300/r300_draw.h
+@@ -43,6 +43,8 @@ enum {
+     R300_TEXK_R8,               /* X8 view */
+     R300_TEXK_RG8,              /* Y8X8 view; shader swaps the bytes */
+     R300_TEXK_CONVERT16,        /* 16bpp packed: decoded to RGBA8 on the CPU */
++    R300_TEXK_RAW,              /* uint view of the texel dwords, decoded by
++                                   the shader (r300_tex_raw_bpp) */
+     R300_TEXK_DXT1,             /* compressed blocks, copied as they lie */
+     R300_TEXK_DXT3,
+     R300_TEXK_DXT5,
+@@ -55,6 +57,7 @@ typedef struct R300TexDesc {
+     uint32_t pitch_bytes;       /* bytes per row (per row of blocks for DXT) */
+     uint32_t format;            /* TX_FORMAT1 & 0x1F */
+     uint32_t kind;              /* R300_TEXK_* */
++    uint32_t view_bpp;          /* RAW: bytes per uint-view element (4, 8, 16) */
+     uint32_t filter0;           /* TX_FILTER0 */
+     uint8_t *host_data;         /* texels copied out of the GART (owned), or NULL */
+ } R300TexDesc;
+@@ -91,6 +94,8 @@ typedef struct R300DrawPacket {
+     uint32_t rt_pitch;          /* pixels */
+     uint32_t rt_width, rt_height;
+     uint32_t rt_format;         /* RB3D_COLORPITCH0 format field */
++    uint32_t rt_bpp;            /* bytes per pixel */
++    uint32_t rt_view;           /* R300_RTV_* */
+     uint32_t scissor[4];        /* x0, y0, x1, y1 (exclusive) */
+     R300DepthDesc depth;
+     uint32_t cull;              /* SU_CULL_MODE (0 for lines and points) */
+diff --git a/hw/display/r300/r300_us.c b/hw/display/r300/r300_us.c
+index 32c528b..acdce74 100644
+--- a/hw/display/r300/r300_us.c
++++ b/hw/display/r300/r300_us.c
+@@ -30,6 +30,67 @@
+ #define US_ALU_ALPHA_ADDR_0 0x47C0
+ #define US_ALU_RGB_INST_0   0x48C0
+ #define US_ALU_ALPHA_INST_0 0x49C0
++#define US_OUT_FMT_0        0x46A4
++#define TX_FILTER0_0        0x4400
++#define TX_FORMAT1_0        0x44C0
++#define TX_OFFSET_0         0x4540
++#define TX_ENABLE           0x4104
++#define RB3D_COLORPITCH0    0x4E38
++
++uint32_t r300_tex_raw_bpp(uint32_t txformat)
++{
++    switch (txformat & 0x1F) {
++    case 0x02: case 0x05:                           /* Y4X4, Z3Y3X2 */
++        return 1;
++    case 0x12: case 0x14: case 0x15:                /* CxV8U8, VYUY, YVYU */
++    case 0x16: case 0x18:                           /* 16 MPEG, 16F */
++        return 2;
++    case 0x04: case 0x08: case 0x09: case 0x0D:     /* Y16X16, 11/11/10, 2/10/10/10 */
++    case 0x13: case 0x17: case 0x19: case 0x1B:     /* AVYU, 16_16 MPEG, 16F x2, 32F */
++        return 4;
++    case 0x0E: case 0x1A: case 0x1C:                /* W16Z16Y16X16, 16F x4, 32F x2 */
++        return 8;
++    case 0x1D:                                      /* 32F x4 */
++        return 16;
++    default:
++        return 0;
++    }
++}
++
++uint32_t r300_cb_view(uint32_t cf, uint32_t of, uint32_t *bpp)
++{
++    of &= 0x1F;
++    switch (cf & 0xF) {
++    case 9:                                         /* I8 */
++        *bpp = 1;
++        return R300_RTV_R8U;
++    case 3: case 4: case 13: case 15:               /* 1555, 565, UV88, 4444 */
++        *bpp = 2;
++        return R300_RTV_R16U;
++    case 6:                                         /* ARGB8888 */
++        /* C4_10 (Tiger's desktop) still stores 8 bits a channel here:
++         * the buffer format decides the layout, and 10-bit storage is
++         * the R5xx ARGB2101010.  Other OUT_FMTs are Mesa's aliases
++         * (RG16, R32F, RG16F) of a 32-bit pixel. */
++        *bpp = 4;
++        return of <= 2 ? R300_RTV_RGBA8 : R300_RTV_R32U;
++    case 10:                                        /* ARGB16161616 */
++        *bpp = 8;
++        return R300_RTV_RG32U;
++    case 7:                                         /* ARGB32323232 */
++        *bpp = 16;
++        return R300_RTV_RGBA32U;
++    default:                                        /* reserved, YUV 4:2:2 */
++        *bpp = 4;
++        return R300_RTV_NONE;
++    }
++}
++
++/* TX_FORMAT1.TXFORMAT 16F..32F x4: the card cannot filter them. */
++static bool tex_is_float(uint32_t fmt)
++{
++    return fmt >= 0x18 && fmt <= 0x1D;
++}
+ 
+ float r300_float24(uint32_t v)
+ {
+@@ -180,12 +241,54 @@ static void us_mask(char *buf, unsigned m)
+ 
+ /* ---- instructions --------------------------------------------------- */
+ 
+-static bool us_emit_tex(R300Sb *sb, uint32_t inst, uint32_t *units_used,
+-                        const char **err)
++/* The r300_texu() call for a unit whose texels the shader decodes. */
++static void us_texu_args(char *buf, size_t len, const R300State *st,
++                         unsigned unit)
++{
++    uint32_t f1 = r300_reg(st, TX_FORMAT1_0 + 4 * unit);
++    uint32_t f0 = r300_reg(st, TX_FILTER0_0 + 4 * unit);
++    uint32_t fmt = f1 & 0x1F;
++    /* filt: bit 0 magnify linear, bit 1 minify linear, S wrap 6:4,
++     * T wrap 10:8 (TX_FILTER0 CLAMP_S/CLAMP_T) */
++    uint32_t filt = ((f0 & 7) << 4) | (((f0 >> 3) & 7) << 8);
++
++    if (!tex_is_float(fmt)) {
++        filt |= (((f0 >> 9) & 3) != 1 ? 1 : 0) | (((f0 >> 11) & 3) != 1 ? 2 : 0);
++    }
++    snprintf(buf, len, "0x%xu, %uu, %uu, 0x%xu, %s", fmt, r300_tex_raw_bpp(fmt),
++             r300_reg(st, TX_OFFSET_0 + 4 * unit) & 3, filt,
++             (f1 >> 22) & 1 ? "true" : "false");
++}
++
++static bool unit_is_raw(const R300State *st, unsigned unit)
++{
++    return (r300_reg(st, TX_ENABLE) >> unit) & 1 &&
++           r300_tex_raw_bpp(r300_reg(st, TX_FORMAT1_0 + 4 * unit));
++}
++
++static bool us_emit_tex(R300Sb *sb, const R300State *st, uint32_t inst,
++                        uint32_t *units_used, const char **err)
+ {
+     unsigned src = inst & 0x1F, dst = (inst >> 6) & 0x1F;
+     unsigned unit = (inst >> 11) & 0xF, op = (inst >> 15) & 7;
+ 
++    if (unit_is_raw(st, unit) && op != 0 && op != 2) {
++        char a[96];
++        us_texu_args(a, sizeof(a), st, unit);
++        if (op == 3) {
++            r300_sb_printf(sb, "    t[%u] = r300_texu(tex%u, u, %u, t[%u].xy / t[%u].w, %s);\n",
++                           dst, unit, unit, src, src, a);
++        } else if (op == 1 || op == 4) {
++            r300_sb_printf(sb, "    t[%u] = r300_texu(tex%u, u, %u, t[%u].xy, %s);\n",
++                           dst, unit, unit, src, a);
++        } else {
++            *err = "unknown texture instruction";
++            return false;
++        }
++        *units_used |= 1u << unit;
++        return true;
++    }
++
+     switch (op) {
+     case 0:         /* NOP */
+         return true;
+@@ -325,7 +428,7 @@ static const char us_prelude[] =
+ "    uint4 tex_info[16];\n"
+ "    uint cblend, ablend, chanmask, alpha_func;\n"
+ "    uint4 out_sel;\n"
+-"    uint rt_swap32; uint clip_rule; uint pad1, pad2;\n"
++"    uint rt_swap32; uint clip_rule; uint rt_endian, pad1;\n"
+ "    int4 cliprect[4];\n"
+ "    uint4 zinfo;\n"
+ "    uint zpass_count, pad3, pad4, pad5;\n"
+@@ -364,6 +467,138 @@ static const char us_prelude[] =
+ "                  r300_swz1(hw, s.z), r300_swz1(hw, s.w));\n"
+ "}\n"
+ "\n"
++"/* Texels the shader decodes itself (r300_tex_raw_bpp): a uint view of\n"
++"   guest memory, 4-byte elements for texels of up to 4 bytes.  The card's\n"
++"   dword is the TXO_ENDIAN swap of the big-endian dword in VRAM. */\n"
++"static uint r300_bswap32(uint v)\n"
++"{\n"
++"    return (v >> 24) | ((v >> 8) & 0xff00u) | ((v << 8) & 0xff0000u) | (v << 24);\n"
++"}\n"
++"static uint r300_cswap(uint v, uint e)\n"
++"{\n"
++"    switch (e & 3u) {\n"
++"    case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);\n"
++"    case 2: return r300_bswap32(v);\n"
++"    case 3: return (v << 16) | (v >> 16);\n"
++"    default: return v;\n"
++"    }\n"
++"}\n"
++"static float r300_h16(uint v) { return float(as_type<half>(ushort(v & 0xffffu))); }\n"
++"static float r300_u8(uint v, uint sh) { return float((v >> sh) & 0xffu) / 255.0; }\n"
++"static float r300_s8(uint v) { return max(float(int(v << 24) >> 24) / 127.0, -1.0); }\n"
++"static float r300_s16(uint v) { return max(float(int(v << 16) >> 16) / 32767.0, -1.0); }\n"
++"static float r300_un(uint v, uint sh, uint bits)\n"
++"{\n"
++"    uint m = (1u << bits) - 1u;\n"
++"    return float((v >> sh) & m) / float(m);\n"
++"}\n"
++"/* YUV_TO_RGB: BT.601 video range; the result is B, G, R in X, Y, Z (the\n"
++"   raw texel has Cr, Y, Cb there, as Mesa's swizzles for UYVY imply). */\n"
++"static float4 r300_yuv(float4 c)\n"
++"{\n"
++"    float y = 1.164 * (c.y - 16.0 / 255.0), cb = c.z - 128.0 / 255.0, cr = c.x - 128.0 / 255.0;\n"
++"    return float4(saturate(y + 2.018 * cb), saturate(y - 0.813 * cr - 0.391 * cb),\n"
++"                  saturate(y + 1.596 * cr), c.w);\n"
++"}\n"
++"static float4 r300_tdecode(uint fmt, uint4 w, uint odd, bool yuv)\n"
++"{\n"
++"    float4 c = float4(0.0, 0.0, 0.0, 1.0);\n"
++"    uint v = w.x;\n"
++"    switch (fmt) {\n"
++"    case 0x02: c.x = r300_un(v, 0, 4); c.y = r300_un(v, 4, 4); break;\n"
++"    case 0x04: c.x = r300_un(v, 0, 16); c.y = r300_un(v, 16, 16); break;\n"
++"    case 0x05: c.x = r300_un(v, 0, 2); c.y = r300_un(v, 2, 3); c.z = r300_un(v, 5, 3); break;\n"
++"    case 0x08: c.x = r300_un(v, 0, 10); c.y = r300_un(v, 10, 11); c.z = r300_un(v, 21, 11); break;\n"
++"    case 0x09: c.x = r300_un(v, 0, 11); c.y = r300_un(v, 11, 11); c.z = r300_un(v, 22, 10); break;\n"
++"    case 0x0D: c = float4(r300_un(v, 0, 10), r300_un(v, 10, 10), r300_un(v, 20, 10),\n"
++"                          r300_un(v, 30, 2)); break;\n"
++"    case 0x0E: c = float4(r300_un(w.x, 0, 16), r300_un(w.x, 16, 16),\n"
++"                          r300_un(w.y, 0, 16), r300_un(w.y, 16, 16)); break;\n"
++"    case 0x12: c.x = r300_s8(v); c.y = r300_s8(v >> 8);\n"
++"               c.z = sqrt(saturate(1.0 - c.x * c.x - c.y * c.y)); break;\n"
++"    case 0x13: c = float4(r300_u8(v, 16), r300_u8(v, 8), r300_u8(v, 0), r300_u8(v, 24)); break;\n"
++"    /* 4:2:2, the dword of a pixel pair: VYUY = Y0 U Y1 V, YVYU = U Y0 V Y1\n"
++"       from the low byte up (Mesa: YUYV and UYVY) */\n"
++"    case 0x14: c = float4(r300_u8(v, 24), r300_u8(v, odd ? 16 : 0), r300_u8(v, 8), 1.0); break;\n"
++"    case 0x15: c = float4(r300_u8(v, 16), r300_u8(v, odd ? 24 : 8), r300_u8(v, 0), 1.0); break;\n"
++"    case 0x16: c.x = r300_s16(v); break;\n"
++"    case 0x17: c.x = r300_s16(v); c.y = r300_s16(v >> 16); break;\n"
++"    case 0x18: c.x = r300_h16(v); break;\n"
++"    case 0x19: c.x = r300_h16(v); c.y = r300_h16(v >> 16); break;\n"
++"    case 0x1A: c = float4(r300_h16(w.x), r300_h16(w.x >> 16), r300_h16(w.y), r300_h16(w.y >> 16)); break;\n"
++"    case 0x1B: c.x = as_type<float>(v); break;\n"
++"    case 0x1C: c.x = as_type<float>(w.x); c.y = as_type<float>(w.y); break;\n"
++"    case 0x1D: c = as_type<float4>(w); break;\n"
++"    default: break;\n"
++"    }\n"
++"    return yuv && (fmt == 0x13 || fmt == 0x14 || fmt == 0x15) ? r300_yuv(c) : c;\n"
++"}\n"
++"/* TX_FILTER0 CLAMP_*: wrap, mirror, clamp to last, mirror once to last,\n"
++"   clamp to half-border (as last), mirror once to half-border (as\n"
++"   last), clamp to border, mirror once to border (border colour 0). */\n"
++"static int r300_wrap1(int p, int n, uint m, thread bool &border)\n"
++"{\n"
++"    switch (m & 7u) {\n"
++"    case 0: return ((p % n) + n) % n;\n"
++"    case 1: { int q = ((p % (2 * n)) + 2 * n) % (2 * n); return q < n ? q : 2 * n - 1 - q; }\n"
++"    case 3: case 5: case 7: {\n"
++"        int q = p < 0 ? -1 - p : p;\n"
++"        if (q >= n && (m & 7u) == 7u) border = true;\n"
++"        return min(q, n - 1);\n"
++"    }\n"
++"    case 6: if (p < 0 || p >= n) border = true; return clamp(p, 0, n - 1);\n"
++"    default: return clamp(p, 0, n - 1);\n"
++"    }\n"
++"}\n"
++"static float4 r300_texel(texture2d<uint> tx, uint fmt, uint bpp, uint e,\n"
++"                         uint filt, int2 p, int2 sz, bool yuv)\n"
++"{\n"
++"    bool border = false;\n"
++"    p.x = r300_wrap1(p.x, sz.x, filt >> 4, border);\n"
++"    p.y = r300_wrap1(p.y, sz.y, filt >> 8, border);\n"
++"    if (border) return float4(0.0);\n"
++"    uint4 w;\n"
++"    uint odd = 0u;\n"
++"    if (bpp <= 4u) {\n"
++"        uint x = uint(p.x);\n"
++"        if (fmt == 0x14u || fmt == 0x15u) { odd = x & 1u; x &= ~1u; }\n"
++"        uint off = x * bpp;\n"
++"        uint d = r300_cswap(r300_bswap32(tx.read(uint2(off >> 2, uint(p.y))).x), e);\n"
++"        w = uint4(d >> ((off & 3u) * 8u), 0u, 0u, 0u);\n"
++"    } else {\n"
++"        uint4 r = tx.read(uint2(p));\n"
++"        w = uint4(r300_cswap(r300_bswap32(r.x), e), r300_cswap(r300_bswap32(r.y), e),\n"
++"                  r300_cswap(r300_bswap32(r.z), e), r300_cswap(r300_bswap32(r.w), e));\n"
++"    }\n"
++"    return r300_tdecode(fmt, w, odd, yuv);\n"
++"}\n"
++"/* filt: bit 0 magnify linear, bit 1 minify linear, wrap S 6:4, T 10:8 */\n"
++"static float4 r300_texu(texture2d<uint> tx, constant R300FSUniforms &u, uint unit,\n"
++"                        float2 uv, uint fmt, uint bpp, uint e, uint filt, bool yuv)\n"
++"{\n"
++"    if (u.tex_info[unit].x == 0) return float4(0.0, 0.0, 0.0, 1.0);\n"
++"    int2 sz = int2(max(u.tex_info[unit].zw, uint2(1u)));\n"
++"    float2 st = uv * float2(sz);\n"
++"    float2 fw = fwidth(st);\n"
++"    bool lin = (filt & (max(fw.x, fw.y) > 1.0 ? 2u : 1u)) != 0u;\n"
++"    float4 hw;\n"
++"    if (!lin) {\n"
++"        hw = r300_texel(tx, fmt, bpp, e, filt, int2(floor(st)), sz, yuv);\n"
++"    } else {\n"
++"        float2 f = st - 0.5;\n"
++"        int2 p = int2(floor(f));\n"
++"        float2 a = f - floor(f);\n"
++"        float4 c00 = r300_texel(tx, fmt, bpp, e, filt, p, sz, yuv);\n"
++"        float4 c10 = r300_texel(tx, fmt, bpp, e, filt, p + int2(1, 0), sz, yuv);\n"
++"        float4 c01 = r300_texel(tx, fmt, bpp, e, filt, p + int2(0, 1), sz, yuv);\n"
++"        float4 c11 = r300_texel(tx, fmt, bpp, e, filt, p + int2(1, 1), sz, yuv);\n"
++"        hw = mix(mix(c00, c10, a.x), mix(c01, c11, a.x), a.y);\n"
++"    }\n"
++"    uint4 s = u.tex_swz[unit];\n"
++"    return float4(r300_swz1(hw, s.x), r300_swz1(hw, s.y),\n"
++"                  r300_swz1(hw, s.z), r300_swz1(hw, s.w));\n"
++"}\n"
++"\n"
+ "static float r300_bfactor(uint f, float4 src, float4 dst, float4 k,\n"
+ "                         uint c)\n"
+ "{\n"
+@@ -427,7 +662,43 @@ static const char us_prelude[] =
+ "    }\n"
+ "    return c;\n"
+ "}\n"
++"/* Formats other than ARGB8888/C4_8 (r300_cb_view): the colour buffer is\n"
++"   a uint view of the pixel's dwords (or halfword, byte) as they lie; the\n"
++"   card wrote the COLOR_ENDIAN swap of its little-endian word(s), with\n"
++"   component C0 in the low bits (AMD R5xx guide, section 3.3 formats). */\n"
++"static float4 r300_to_hw(float4 c, constant R300FSUniforms &u)\n"
++"{\n"
++"    return float4(r300_chan(c, u.out_sel.x), r300_chan(c, u.out_sel.y),\n"
++"                  r300_chan(c, u.out_sel.z), r300_chan(c, u.out_sel.w));\n"
++"}\n"
++"static float4 r300_from_hw(float4 hw, constant R300FSUniforms &u)\n"
++"{\n"
++"    float4 c = float4(0.0);\n"
++"    for (uint n = 0; n < 4; n++) {\n"
++"        uint s = u.out_sel[n];\n"
++"        if (s == 0) c.a = hw[n]; else if (s == 1) c.r = hw[n];\n"
++"        else if (s == 2) c.g = hw[n]; else c.b = hw[n];\n"
++"    }\n"
++"    return c;\n"
++"}\n"
++"static float r300_upk(uint v, uint sh, uint bits, bool sgn)\n"
++"{\n"
++"    uint m = (1u << bits) - 1u, x = (v >> sh) & m;\n"
++"    if (!sgn) return float(x) / float(m);\n"
++"    int sx = int(x << (32u - bits)) >> (32u - bits);\n"
++"    return max(float(sx) / float(m >> 1), -1.0);\n"
++"}\n"
++"static uint r300_pk(float f, uint sh, uint bits, bool sgn)\n"
++"{\n"
++"    uint m = (1u << bits) - 1u;\n"
++"    if (!sgn) return uint(rint(saturate(f) * float(m))) << sh;\n"
++"    return (uint(int(rint(clamp(f, -1.0, 1.0) * float(m >> 1)))) & m) << sh;\n"
++"}\n"
++"static uint r300_ph16(float f) { return uint(as_type<ushort>(half(f))); }\n"
+ "\n"
++"";
++
++static const char us_prelude_z[] =
+ "/* Depth/stencil (ZB_*).  Attachment 1 is the guest buffer as uint words\n"
+ "   as they lie in memory; DEPTHENDIAN says how the card swapped them.\n"
+ "   Z24S8 words hold Z in bits 31:8 and stencil in 7:0. */\n"
+@@ -458,12 +729,12 @@ static const char us_prelude[] =
+ "    case 7: return (s - 1u) & 0xffu;    default: return s;\n"
+ "    }\n"
+ "}\n"
+-"struct R300ZOut { float4 c [[color(0)]]; uint z [[color(1)]]; };\n"
++"struct R300ZOut { r300_cb_t c [[color(0)]]; uint z [[color(1)]]; };\n"
+ "/* ZB_CNTL: 0 stencil, 1 Z test, 2 Z write, 4 separate back-face stencil.\n"
+ "   ZB_ZSTENCILCNTL: Z func 2:0; front stencil func/sfail/zpass/zfail at\n"
+ "   3, 6, 9, 12; back at 15, 18, 21, 24.  STENCILREFMASK: ref, mask,\n"
+ "   write mask.  Failing fragments leave the colour buffer as it was. */\n"
+-"static R300ZOut r300_ztest(float4 col, float4 fb, uint zb, float fz, bool front,\n"
++"static R300ZOut r300_ztest(r300_cb_t col, r300_cb_t fb, uint zb, float fz, bool front,\n"
+ "                           constant R300FSUniforms &u, device atomic_uint *zp)\n"
+ "{\n"
+ "    uint cntl = u.zinfo.x, zs = u.zinfo.y, rm = u.zinfo.z, fmt = u.zinfo.w;\n"
+@@ -510,6 +781,163 @@ static const char us_prelude[] =
+ "}\n"
+ "\n";
+ 
++/*
++ * The colour buffer's pixel type and its conversions to and from the
++ * blender's colour (r300_cb_view).  Everything is folded into the text.
++ */
++static void us_emit_cb(R300Sb *sb, const R300State *st)
++{
++    uint32_t pitch = r300_reg(st, RB3D_COLORPITCH0);
++    uint32_t cf = (pitch >> 21) & 0xF, e = (pitch >> 19) & 3;
++    uint32_t ofr = r300_reg(st, US_OUT_FMT_0), of = ofr & 0x1F;
++    uint32_t bpp, view = r300_cb_view(cf, of, &bpp);
++    bool sg[4];
++    const char *type;
++    /* The R300 blends and clamps only its 8-bit-per-channel formats. */
++    bool fp = of >= 16 && of <= 21;
++    bool blend = view == R300_RTV_RGBA8 || cf == 3 || cf == 4 || cf == 15 ||
++                 cf == 9 || (cf == 13 && of == 0);
++
++    for (int n = 0; n < 4; n++) {
++        sg[n] = (ofr >> (16 + n)) & 1;
++    }
++    if (view == R300_RTV_RGBA8 || view == R300_RTV_NONE) {
++        r300_sb_printf(sb,
++            "typedef float4 r300_cb_t;\n"
++            "#define R300_CB_CLAMP 1\n#define R300_CB_BLEND 1\n"
++            "static float4 r300_cb_unpack(float4 fb, constant R300FSUniforms &u) { return r300_unpack(fb, u); }\n"
++            "static float4 r300_cb_pack(float4 c, constant R300FSUniforms &u) { return r300_pack(c, u); }\n\n");
++        return;
++    }
++    type = view == R300_RTV_RG32U ? "uint2" : view == R300_RTV_RGBA32U ? "uint4" : "uint";
++    r300_sb_printf(sb, "// colour buffer: format %u, US_OUT_FMT %08x, endian %u, %u bytes\n"
++                   "typedef %s r300_cb_t;\n#define R300_CB_CLAMP %d\n#define R300_CB_BLEND %d\n",
++                   cf, ofr, e, bpp, type, !fp, blend);
++
++    /* The card's word(s): swaps are their own inverse. */
++    char swb[200];
++    if (bpp == 1) {
++        snprintf(swb, sizeof(swb), "uint w = fb;");
++    } else if (bpp == 2) {
++        snprintf(swb, sizeof(swb), "%s", e == 1 || e == 2 ?
++                 "uint w = ((fb >> 8) & 0xffu) | ((fb & 0xffu) << 8);" : "uint w = fb & 0xffffu;");
++    } else if (bpp == 4) {
++        snprintf(swb, sizeof(swb), "uint w = r300_cswap(fb, %uu);", e);
++    } else if (bpp == 8) {
++        snprintf(swb, sizeof(swb), "uint2 w = uint2(r300_cswap(fb.x, %uu), r300_cswap(fb.y, %uu));", e, e);
++    } else {
++        snprintf(swb, sizeof(swb), "uint4 w = uint4(r300_cswap(fb.x, %uu), r300_cswap(fb.y, %uu), "
++                 "r300_cswap(fb.z, %uu), r300_cswap(fb.w, %uu));", e, e, e, e);
++    }
++
++    const char *un = "", *pk = "";
++    char ub[640], pb[640];
++#define S(n) (sg[n] ? "true" : "false")
++    switch (cf) {
++    case 9:     /* I8 stores C2 (Mesa r300_translate_out_fmt) */
++        snprintf(ub, sizeof(ub), "h.z = r300_upk(w, 0, 8, %s);", S(2));
++        snprintf(pb, sizeof(pb), "uint w = r300_pk(h.z, 0, 8, %s);", S(2));
++        break;
++    case 4:     /* C_5_6_5 */
++        snprintf(ub, sizeof(ub), "h = float4(r300_upk(w, 0, 5, false), r300_upk(w, 5, 6, false), r300_upk(w, 11, 5, false), 1.0);");
++        snprintf(pb, sizeof(pb), "uint w = r300_pk(h.x, 0, 5, false) | r300_pk(h.y, 5, 6, false) | r300_pk(h.z, 11, 5, false);");
++        break;
++    case 3:     /* C_1_5_5_5 */
++        snprintf(ub, sizeof(ub), "h = float4(r300_upk(w, 0, 5, false), r300_upk(w, 5, 5, false), r300_upk(w, 10, 5, false), r300_upk(w, 15, 1, false));");
++        snprintf(pb, sizeof(pb), "uint w = r300_pk(h.x, 0, 5, false) | r300_pk(h.y, 5, 5, false) | r300_pk(h.z, 10, 5, false) | r300_pk(h.w, 15, 1, false);");
++        break;
++    case 15:    /* C4_4 */
++        snprintf(ub, sizeof(ub), "h = float4(r300_upk(w, 0, 4, false), r300_upk(w, 4, 4, false), r300_upk(w, 8, 4, false), r300_upk(w, 12, 4, false));");
++        snprintf(pb, sizeof(pb), "uint w = r300_pk(h.x, 0, 4, false) | r300_pk(h.y, 4, 4, false) | r300_pk(h.z, 8, 4, false) | r300_pk(h.w, 12, 4, false);");
++        break;
++    case 13:    /* UV88: C2 low byte, C0 high (Mesa); C_16 / C_16_FP: C0 */
++        if (of == 3) {
++            snprintf(ub, sizeof(ub), "h.x = r300_upk(w, 0, 16, %s);", S(0));
++            snprintf(pb, sizeof(pb), "uint w = r300_pk(h.x, 0, 16, %s);", S(0));
++        } else if (of == 16) {
++            snprintf(ub, sizeof(ub), "h.x = r300_h16(w);");
++            snprintf(pb, sizeof(pb), "uint w = r300_ph16(h.x);");
++        } else {
++            snprintf(ub, sizeof(ub), "h.z = r300_upk(w, 0, 8, %s); h.x = r300_upk(w, 8, 8, %s);", S(2), S(0));
++            snprintf(pb, sizeof(pb), "uint w = r300_pk(h.z, 0, 8, %s) | r300_pk(h.x, 8, 8, %s);", S(2), S(0));
++        }
++        break;
++    case 6:     /* 32-bit pixels other than C4_8 */
++        switch (of) {
++        case 3:
++            snprintf(ub, sizeof(ub), "h.x = r300_upk(w, 0, 16, %s);", S(0));
++            snprintf(pb, sizeof(pb), "uint w = r300_pk(h.x, 0, 16, %s);", S(0));
++            break;
++        case 16:
++            snprintf(ub, sizeof(ub), "h.x = r300_h16(w);");
++            snprintf(pb, sizeof(pb), "uint w = r300_ph16(h.x);");
++            break;
++        case 17:
++            snprintf(ub, sizeof(ub), "h.x = r300_h16(w); h.y = r300_h16(w >> 16);");
++            snprintf(pb, sizeof(pb), "uint w = r300_ph16(h.x) | (r300_ph16(h.y) << 16);");
++            break;
++        case 19:
++            snprintf(ub, sizeof(ub), "h.x = as_type<float>(w);");
++            snprintf(pb, sizeof(pb), "uint w = as_type<uint>(h.x);");
++            break;
++        default:    /* C2_16 */
++            snprintf(ub, sizeof(ub), "h.x = r300_upk(w, 0, 16, %s); h.y = r300_upk(w, 16, 16, %s);", S(0), S(1));
++            snprintf(pb, sizeof(pb), "uint w = r300_pk(h.x, 0, 16, %s) | r300_pk(h.y, 16, 16, %s);", S(0), S(1));
++            break;
++        }
++        break;
++    case 10:    /* 64-bit pixels */
++        if (of == 18) {
++            snprintf(ub, sizeof(ub), "h = float4(r300_h16(w.x), r300_h16(w.x >> 16), r300_h16(w.y), r300_h16(w.y >> 16));");
++            snprintf(pb, sizeof(pb), "uint2 w = uint2(r300_ph16(h.x) | (r300_ph16(h.y) << 16), r300_ph16(h.z) | (r300_ph16(h.w) << 16));");
++        } else if (of == 20) {
++            snprintf(ub, sizeof(ub), "h.x = as_type<float>(w.x); h.y = as_type<float>(w.y);");
++            snprintf(pb, sizeof(pb), "uint2 w = uint2(as_type<uint>(h.x), as_type<uint>(h.y));");
++        } else {    /* C4_16 */
++            snprintf(ub, sizeof(ub), "h = float4(r300_upk(w.x, 0, 16, %s), r300_upk(w.x, 16, 16, %s), r300_upk(w.y, 0, 16, %s), r300_upk(w.y, 16, 16, %s));",
++                     S(0), S(1), S(2), S(3));
++            snprintf(pb, sizeof(pb), "uint2 w = uint2(r300_pk(h.x, 0, 16, %s) | r300_pk(h.y, 16, 16, %s), r300_pk(h.z, 0, 16, %s) | r300_pk(h.w, 16, 16, %s));",
++                     S(0), S(1), S(2), S(3));
++        }
++        break;
++    default:    /* 7: 128-bit pixels, C4_32_FP (C2_32_FP fills two) */
++        if (of == 20) {
++            snprintf(ub, sizeof(ub), "h.x = as_type<float>(w.x); h.y = as_type<float>(w.y);");
++            snprintf(pb, sizeof(pb), "uint4 w = uint4(as_type<uint>(h.x), as_type<uint>(h.y), 0u, 0u);");
++        } else {
++            snprintf(ub, sizeof(ub), "h = as_type<float4>(w);");
++            snprintf(pb, sizeof(pb), "uint4 w = as_type<uint4>(h);");
++        }
++        break;
++    }
++#undef S
++    un = ub;
++    pk = pb;
++
++    /* Pack: the word(s), then the same swap back. */
++    char back[200];
++    if (bpp == 1) {
++        snprintf(back, sizeof(back), "return w & 0xffu;");
++    } else if (bpp == 2) {
++        snprintf(back, sizeof(back), "%s", e == 1 || e == 2 ?
++                 "return ((w >> 8) & 0xffu) | ((w & 0xffu) << 8);" : "return w & 0xffffu;");
++    } else if (bpp == 4) {
++        snprintf(back, sizeof(back), "return r300_cswap(w, %uu);", e);
++    } else if (bpp == 8) {
++        snprintf(back, sizeof(back), "return uint2(r300_cswap(w.x, %uu), r300_cswap(w.y, %uu));", e, e);
++    } else {
++        snprintf(back, sizeof(back), "return uint4(r300_cswap(w.x, %uu), r300_cswap(w.y, %uu), "
++                 "r300_cswap(w.z, %uu), r300_cswap(w.w, %uu));", e, e, e, e);
++    }
++    r300_sb_printf(sb,
++        "static float4 r300_cb_unpack(r300_cb_t fb, constant R300FSUniforms &u)\n"
++        "{\n    %s\n    float4 h = float4(0.0, 0.0, 0.0, 1.0);\n    %s\n"
++        "    return r300_from_hw(h, u);\n}\n"
++        "static r300_cb_t r300_cb_pack(float4 c, constant R300FSUniforms &u)\n"
++        "{\n    float4 h = r300_to_hw(c, u);\n    %s\n    %s\n}\n\n",
++        swb, un, pk, back);
++}
++
+ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+                      const char **err)
+ {
+@@ -532,7 +960,7 @@ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+         r300_sb_printf(&body, "    // node %u: tex %u+%u alu %u+%u\n", i,
+                        nd->tex_start, nd->tex_count, nd->alu_start, nd->alu_count);
+         for (unsigned k = 0; k < nd->tex_count; k++) {
+-            if (!us_emit_tex(&body, r300_reg(st, US_TEX_INST_0 +
++            if (!us_emit_tex(&body, st, r300_reg(st, US_TEX_INST_0 +
+                                                  4 * (nd->tex_start + k)),
+                              &units, err)) {
+                 r300_sb_free(&body);
+@@ -546,6 +974,8 @@ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+ 
+     r300_sb_init(&sb);
+     r300_sb_printf(&sb, "%s", us_prelude);
++    us_emit_cb(&sb, st);
++    r300_sb_printf(&sb, "%s", us_prelude_z);
+ 
+     /* Texture parameters of the shading function and the arguments that
+      * pass them on (entry points bind unit k at texture/sampler k). */
+@@ -555,17 +985,18 @@ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+     r300_sb_init(&tent);
+     for (unsigned k = 0; k < R300_NUM_TEX_UNITS; k++) {
+         if (units & (1u << k)) {
+-            r300_sb_printf(&tparm, ", texture2d<float> tex%u, sampler smp%u", k, k);
++            const char *tt = unit_is_raw(st, k) ? "uint" : "float";
++            r300_sb_printf(&tparm, ", texture2d<%s> tex%u, sampler smp%u", tt, k, k);
+             r300_sb_printf(&targ, ", tex%u, smp%u", k, k);
+             r300_sb_printf(&tent,
+-                "                        texture2d<float> tex%u [[texture(%u)]],\n"
++                "                        texture2d<%s> tex%u [[texture(%u)]],\n"
+                 "                        sampler smp%u [[sampler(%u)]],\n",
+-                k, k, k, k);
++                tt, k, k, k, k);
+         }
+     }
+     r300_sb_printf(&sb,
+-        "static float4 r300_shade(R300VOut in, constant R300FSUniforms &u,\n"
+-        "                         float4 fb%s)\n"
++        "static r300_cb_t r300_shade(R300VOut in, constant R300FSUniforms &u,\n"
++        "                            r300_cb_t fb%s)\n"
+         "{\n"
+         "    /* SC_CLIP_RULE: a 16-entry truth table over which of the four\n"
+         "       clip rectangles contain the pixel. */\n"
+@@ -591,10 +1022,10 @@ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+     r300_sb_printf(&sb, "    float4 oc = float4(0.0, 0.0, 0.0, 1.0);\n%s", body.buf);
+     r300_sb_printf(&sb,
+         "    if (!r300_alpha_pass(u.alpha_func, saturate(oc.a))) discard_fragment();\n"
+-        "    float4 d = r300_unpack(fb, u);\n"
++        "    float4 d = r300_cb_unpack(fb, u);\n"
+         "    float4 s = oc;\n"
+-        "    float4 res = saturate(s);\n"
+-        "    if (u.cblend & 1) {\n"
++        "    float4 res = R300_CB_CLAMP ? saturate(s) : s;\n"
++        "    if (R300_CB_BLEND && (u.cblend & 1)) {\n"
+         "        uint ab = (u.cblend & 2) ? u.ablend : u.cblend;\n"
+         "        uint cs = (u.cblend >> 16) & 63, cd = (u.cblend >> 24) & 63;\n"
+         "        uint as_ = (ab >> 16) & 63, ad = (ab >> 24) & 63;\n"
+@@ -608,16 +1039,16 @@ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+         "    uint cm = u.chanmask;\n"
+         "    res = float4((cm & 4) ? res.r : d.r, (cm & 2) ? res.g : d.g,\n"
+         "                 (cm & 1) ? res.b : d.b, (cm & 8) ? res.a : d.a);\n"
+-        "    return r300_pack(res, u);\n"
++        "    return r300_cb_pack(res, u);\n"
+         "}\n"
+         "\n"
+-        "fragment float4 r300_fs(R300VOut in [[stage_in]],\n"
++        "fragment r300_cb_t r300_fs(R300VOut in [[stage_in]],\n"
+         "                        constant R300FSUniforms &u [[buffer(0)]],\n"
+         "                        device atomic_uint *zp [[buffer(1)]],\n"
+         "%s"
+-        "                        float4 fb [[color(0)]])\n"
++        "                        r300_cb_t fb [[color(0)]])\n"
+         "{\n"
+-        "    float4 c = r300_shade(in, u, fb%s);\n"
++        "    r300_cb_t c = r300_shade(in, u, fb%s);\n"
+         "    if (u.zpass_count != 0u) atomic_fetch_add_explicit(zp, 1u, memory_order_relaxed);\n"
+         "    return c;\n"
+         "}\n"
+@@ -626,10 +1057,10 @@ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+         "                            constant R300FSUniforms &u [[buffer(0)]],\n"
+         "                            device atomic_uint *zp [[buffer(1)]],\n"
+         "%s"
+-        "                            float4 fb [[color(0)]], uint zb [[color(1)]],\n"
++        "                            r300_cb_t fb [[color(0)]], uint zb [[color(1)]],\n"
+         "                            bool front [[front_facing]])\n"
+         "{\n"
+-        "    float4 c = r300_shade(in, u, fb%s);\n"
++        "    r300_cb_t c = r300_shade(in, u, fb%s);\n"
+         "    return r300_ztest(c, fb, zb, in.pos.z, front, u, zp);\n"
+         "}\n",
+         tent.buf ? tent.buf : "", targ.buf ? targ.buf : "",
+diff --git a/hw/display/r300/r300_us.h b/hw/display/r300/r300_us.h
+index aa3a3d7..9399c6d 100644
+--- a/hw/display/r300/r300_us.h
++++ b/hw/display/r300/r300_us.h
+@@ -43,10 +43,12 @@ typedef struct R300FSUniforms {
+     float consts[R300_US_NUM_CONSTS][4];
+     float blend_color[4];
+     uint32_t tex_swz[R300_NUM_TEX_UNITS][4];  /* R,G,B,A selects: 0-3 XYZW, 4 zero, 5 one */
+-    uint32_t tex_info[R300_NUM_TEX_UNITS][4]; /* x: 1 bound, y: raw->XYZW (0 as is, 1 .abgr, 2 .grba) */
++    uint32_t tex_info[R300_NUM_TEX_UNITS][4]; /* x: 1 bound, y: raw->XYZW (0 as is, 1 .abgr, 2 .grba),
++                                                 z, w: width, height in texels */
+     uint32_t cblend, ablend, chanmask, alpha_func;
+     uint32_t out_sel[4];                      /* US_OUT_FMT_0 C0..C3 (0 A, 1 R, 2 G, 3 B) */
+-    uint32_t rt_swap32, clip_rule, pad[2];    /* stored bytes are C3,C2,C1,C0 */
++    uint32_t rt_swap32, clip_rule;            /* stored bytes are C3,C2,C1,C0 */
++    uint32_t rt_endian, pad;                  /* RB3D_COLORPITCH0.COLOR_ENDIAN */
+     int32_t cliprect[4][4];                   /* SC_CLIPRECT x0, y0, x1, y1 (inclusive) */
+     /* Depth/stencil: ZB_CNTL, ZB_ZSTENCILCNTL, ZB_STENCILREFMASK, and
+      * R300_ZFMT_* (layout of the buffer bound as colour attachment 1). */
+@@ -73,6 +75,35 @@ typedef struct R300FSDesc {
+ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+                      const char **err);
+ 
++/*
++ * Texture formats (TX_FORMAT1.TXFORMAT) the shader decodes itself from the
++ * texel words, read through a uint view of guest memory: returns the texel
++ * size in bytes, or 0 for the formats sampled through a float texture
++ * (X8, X16, Y8X8, the 16-bit colour formats, W8Z8Y8X8, DXT) and for ones
++ * not implemented.  The uint view's element is 4 bytes for texels of up
++ * to 4 bytes, else the texel.
++ *
++ * The card's view of a texel dword follows the rule the 32-bit formats
++ * established: dword = TXO_ENDIAN swap of the big-endian dword in VRAM
++ * (VRAM holds the guest CPU's side of its byte-swapping aperture), and
++ * the texel at the lowest address is in the low bits.  GART copies are
++ * byte-reversed per dword on upload so the same rule holds.
++ */
++uint32_t r300_tex_raw_bpp(uint32_t txformat);
++
++/* Colour buffer layout, from RB3D_COLORPITCH0.COLORFORMAT and
++ * US_OUT_FMT_0.OUT_FMT. */
++enum {
++    R300_RTV_NONE = 0,          /* unsupported combination */
++    R300_RTV_RGBA8,             /* ARGB8888 with C4_8: float RGBA8 view */
++    R300_RTV_R8U,               /* 1-byte pixels, uint views ... */
++    R300_RTV_R16U,
++    R300_RTV_R32U,
++    R300_RTV_RG32U,
++    R300_RTV_RGBA32U,
++};
++uint32_t r300_cb_view(uint32_t colorformat, uint32_t outfmt, uint32_t *bpp);
++
+ /* R300 US constants are 24-bit floats (1 sign, 7 exponent, 16 mantissa). */
+ float r300_float24(uint32_t v);
+ 
+diff --git a/tests/r300/run.sh b/tests/r300/run.sh
+index 6890fc6..6817bc1 100755
+--- a/tests/r300/run.sh
++++ b/tests/r300/run.sh
+@@ -11,10 +11,12 @@ for t in test_pvs test_us test_draw test_features; do
+ done
+ clang -fobjc-arc -framework Metal -framework Foundation mslcheck.m -o "$B/mslcheck"
+ clang -O1 -fobjc-arc -framework Metal -framework Foundation test_zs.m $SRC -o "$B/test_zs"
++clang -O1 -fobjc-arc -framework Metal -framework Foundation test_fmt.m $SRC -o "$B/test_fmt"
+ "$B/test_pvs"
+ "$B/test_draw"
+ "$B/test_us" > "$B/qe.metal"
+ "$B/mslcheck" "$B/qe.metal"
+ "$B/test_features"
+ "$B/test_zs"
++"$B/test_fmt"
+ echo "all R300 tests passed"
+diff --git a/tests/r300/test_fmt.m b/tests/r300/test_fmt.m
+new file mode 100644
+index 0000000..e606609
+--- /dev/null
++++ b/tests/r300/test_fmt.m
+@@ -0,0 +1,454 @@
++/*
++ * Render through the generated r300_fs with Metal, the way metal_draw_r300
++ * binds it, and check the colour-buffer formats other than ARGB8888
++ * (float, 16-bit, 565/1555/4444, I8, UV88; COLOR_ENDIAN) and the texture
++ * formats the shader decodes itself (float, 16-bit, YUV 4:2:2).
++ */
++#import <Metal/Metal.h>
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++#include "../../hw/display/r300/r300_draw.h"
++
++#define W 16
++#define H 16
++
++static id<MTLDevice> dev;
++static id<MTLCommandQueue> q;
++static id<MTLBuffer> g_zp;
++static int fails;
++
++#define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); \
++    printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
++
++/* Program: tex ? t1 = sample(unit 0, t0.xy), out = t1 : out = t0. */
++static void program(R300State *st, bool tex)
++{
++    r300_state_reset(st);
++    r300_state_write(st, 0x4600, tex ? 1u << 3 : 0);    /* US_CONFIG */
++    r300_state_write(st, 0x4608, 0);
++    r300_state_write(st, 0x461C, 0);                    /* 1 tex, 1 alu */
++    r300_state_write(st, 0x4620, 0 | (1u << 6) | (0u << 11) | (1u << 15));
++    unsigned src = tex ? 1 : 0;
++    r300_state_write(st, 0x46C0, src | (7u << 26));
++    r300_state_write(st, 0x48C0, 0 | (21u << 7) | (20u << 14));
++    r300_state_write(st, 0x47C0, src | (1u << 24));
++    r300_state_write(st, 0x49C0, 9 | (17u << 7) | (16u << 14));
++}
++
++static char *msl_for(R300State *st)
++{
++    R300FSDesc d;
++    const char *err;
++    memset(d.route, -1, sizeof(d.route));
++    d.route[0] = 0;
++    char *m = r300_us_to_msl(st, &d, &err);
++    if (!m) printf("msl: %s\n", err);
++    return m;
++}
++
++static id<MTLRenderPipelineState> pipe_for(const char *msl, MTLPixelFormat pf)
++{
++    NSError *e = nil;
++    id<MTLLibrary> lib = [dev newLibraryWithSource:@(msl) options:nil error:&e];
++    if (!lib) { printf("compile: %s\n%s\n", e.localizedDescription.UTF8String, msl); return nil; }
++    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
++    pd.vertexFunction = [lib newFunctionWithName:@"r300_vs"];
++    pd.fragmentFunction = [lib newFunctionWithName:@"r300_fs"];
++    pd.colorAttachments[0].pixelFormat = pf;
++    id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
++    if (!p) printf("pipeline: %s\n", e.localizedDescription.UTF8String);
++    return p;
++}
++
++static R300FSUniforms base_uniforms(void)
++{
++    R300FSUniforms u;
++    memset(&u, 0, sizeof(u));
++    /* Mesa's RGBA outputs: C0 R, C1 G, C2 B, C3 A */
++    u.out_sel[0] = 1; u.out_sel[1] = 2; u.out_sel[2] = 3; u.out_sel[3] = 0;
++    u.chanmask = 0xF;
++    u.clip_rule = 0xFFFF;
++    for (int i = 0; i < 4; i++) {
++        u.cliprect[i][2] = u.cliprect[i][3] = 4095;
++    }
++    for (int k = 0; k < R300_NUM_TEX_UNITS; k++) {
++        u.tex_swz[k][0] = 0; u.tex_swz[k][1] = 1; u.tex_swz[k][2] = 2; u.tex_swz[k][3] = 3;
++    }
++    return u;
++}
++
++/* Full-target quad; v0 = colour, or texcoords spanning the texture. */
++static void quad(R300Vertex *v, const float c[4], bool uv)
++{
++    float p[6][2] = { { -1, 1 }, { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } };
++    for (int i = 0; i < 6; i++) {
++        memset(&v[i], 0, sizeof(v[i]));
++        v[i].pos[0] = p[i][0]; v[i].pos[1] = p[i][1]; v[i].pos[3] = 1;
++        if (uv) {
++            v[i].v[0][0] = (p[i][0] + 1) / 2; v[i].v[0][1] = (1 - p[i][1]) / 2;
++            v[i].v[0][3] = 1;
++        } else {
++            memcpy(v[i].v[0], c, 16);
++        }
++    }
++}
++
++typedef struct Target {
++    id<MTLBuffer> buf;
++    id<MTLTexture> tex;
++    uint32_t bpp;
++} Target;
++
++static Target target(MTLPixelFormat pf, uint32_t bpp, uint8_t fill)
++{
++    Target t = { 0 };
++    t.bpp = bpp;
++    t.buf = [dev newBufferWithLength:W * H * bpp options:MTLResourceStorageModeShared];
++    memset(t.buf.contents, fill, W * H * bpp);
++    MTLTextureDescriptor *d = [MTLTextureDescriptor
++        texture2DDescriptorWithPixelFormat:pf width:W height:H mipmapped:NO];
++    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    d.storageMode = MTLStorageModeShared;
++    t.tex = [t.buf newTextureWithDescriptor:d offset:0 bytesPerRow:W * bpp];
++    return t;
++}
++
++static void draw(Target *t, id<MTLRenderPipelineState> p, const R300FSUniforms *u,
++                 const R300Vertex *v, id<MTLTexture> tex)
++{
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = t->tex;
++    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++    [e setRenderPipelineState:p];
++    [e setVertexBytes:v length:sizeof(R300Vertex) * 6 atIndex:0];
++    [e setFragmentBytes:u length:sizeof(*u) atIndex:0];
++    [e setFragmentBuffer:g_zp offset:0 atIndex:1];
++    if (tex) {
++        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
++        [e setFragmentTexture:tex atIndex:0];
++        [e setFragmentSamplerState:[dev newSamplerStateWithDescriptor:sd] atIndex:0];
++    }
++    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
++    [e endEncoding];
++    [cb commit];
++    [cb waitUntilCompleted];
++}
++
++static const uint8_t *pix(Target *t, int x, int y)
++{
++    return (const uint8_t *)t->buf.contents + (y * W + x) * t->bpp;
++}
++
++static uint32_t be32(const uint8_t *b) { return (uint32_t)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]; }
++static uint32_t le32(const uint8_t *b) { return (uint32_t)b[3] << 24 | b[2] << 16 | b[1] << 8 | b[0]; }
++static float f32(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
++static uint32_t u32(float f) { uint32_t v; memcpy(&v, &f, 4); return v; }
++
++/* A colour-buffer case: render colour c into format cf/of/endian. */
++static Target render_cb(uint32_t cf, uint32_t of, uint32_t endian, const float c[4],
++                        R300FSUniforms *uu, uint8_t fill)
++{
++    static R300State st;
++    uint32_t bpp, view;
++    program(&st, false);
++    r300_state_write(&st, 0x4E38, (cf << 21) | (endian << 19) | W);
++    r300_state_write(&st, 0x46A4, of);
++    view = r300_cb_view(cf, of, &bpp);
++    MTLPixelFormat pf = view == R300_RTV_R8U ? MTLPixelFormatR8Uint :
++                        view == R300_RTV_R16U ? MTLPixelFormatR16Uint :
++                        view == R300_RTV_R32U ? MTLPixelFormatR32Uint :
++                        view == R300_RTV_RG32U ? MTLPixelFormatRG32Uint :
++                        view == R300_RTV_RGBA32U ? MTLPixelFormatRGBA32Uint :
++                                                   MTLPixelFormatRGBA8Unorm;
++    Target t = target(pf, bpp, fill);
++    char *m = msl_for(&st);
++    id<MTLRenderPipelineState> p = m ? pipe_for(m, pf) : nil;
++    free(m);
++    if (!p) { fails++; return t; }
++    R300FSUniforms u = uu ? *uu : base_uniforms();
++    u.rt_endian = endian;
++    R300Vertex v[6];
++    quad(v, c, false);
++    draw(&t, p, &u, v, nil);
++    return t;
++}
++
++/* A texture case: sample a W x H texture of format fmt (texel bytes as
++ * given, VRAM rule) into an ARGB32323232 / C4_32_FP target. */
++static Target render_tex(uint32_t fmt, uint32_t swap, bool yuv, const void *texels,
++                         uint32_t pitch_bytes, uint32_t filter0)
++{
++    static R300State st;
++    program(&st, true);
++    r300_state_write(&st, 0x4E38, (7u << 21) | W);
++    r300_state_write(&st, 0x46A4, 21);
++    r300_state_write(&st, 0x4104, 1);
++    r300_state_write(&st, 0x44C0, fmt | (yuv ? 1u << 22 : 0));
++    r300_state_write(&st, 0x4400, filter0);
++    r300_state_write(&st, 0x4540, swap);
++    Target t = target(MTLPixelFormatRGBA32Uint, 16, 0);
++    char *m = msl_for(&st);
++    id<MTLRenderPipelineState> p = m ? pipe_for(m, MTLPixelFormatRGBA32Uint) : nil;
++    free(m);
++    if (!p) { fails++; return t; }
++
++    uint32_t vb = r300_tex_raw_bpp(fmt) < 4 ? 4 : r300_tex_raw_bpp(fmt);
++    MTLPixelFormat rpf = vb == 16 ? MTLPixelFormatRGBA32Uint :
++                         vb == 8 ? MTLPixelFormatRG32Uint : MTLPixelFormatR32Uint;
++    MTLTextureDescriptor *d = [MTLTextureDescriptor
++        texture2DDescriptorWithPixelFormat:rpf width:pitch_bytes / vb height:H mipmapped:NO];
++    id<MTLTexture> tx = [dev newTextureWithDescriptor:d];
++    [tx replaceRegion:MTLRegionMake2D(0, 0, pitch_bytes / vb, H) mipmapLevel:0
++            withBytes:texels bytesPerRow:pitch_bytes];
++    R300FSUniforms u = base_uniforms();
++    u.tex_info[0][0] = 1;
++    u.tex_info[0][2] = W;
++    u.tex_info[0][3] = H;
++    R300Vertex v[6];
++    quad(v, NULL, true);
++    draw(&t, p, &u, v, tx);
++    return t;
++}
++
++static void out4(Target *t, int x, int y, float o[4])
++{
++    const uint8_t *b = pix(t, x, y);
++    for (int i = 0; i < 4; i++) o[i] = f32(le32(b + 4 * i));
++}
++
++static uint16_t half_bits(float f)
++{
++    __fp16 h = f;
++    uint16_t v;
++    memcpy(&v, &h, 2);
++    return v;
++}
++
++#define NEAR(a, b) (fabsf((a) - (b)) < 1.0f / 512)
++
++int main(void)
++{
++    @autoreleasepool {
++        dev = MTLCreateSystemDefaultDevice();
++        q = [dev newCommandQueue];
++        g_zp = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
++        const float c1[4] = { 0.5f, 0.25f, 2.0f, 1.0f };
++        const float red[4] = { 1, 0, 0, 1 };
++
++        /* ---- colour buffers ---- */
++        /* ARGB16161616 / C4_16_FP, no swap: halves C0..C3 little-endian, unclamped */
++        {
++            Target t = render_cb(10, 18, 0, c1, NULL, 0);
++            const uint8_t *b = pix(&t, 3, 3);
++            uint16_t h[4];
++            memcpy(h, b, 8);
++            CHECK(h[0] == half_bits(0.5f) && h[1] == half_bits(0.25f) &&
++                  h[2] == half_bits(2.0f) && h[3] == half_bits(1.0f),
++                  "16F x4: %04x %04x %04x %04x", h[0], h[1], h[2], h[3]);
++        }
++        /* ARGB32323232 / C4_32_FP, 32-bit swap: big-endian floats */
++        {
++            Target t = render_cb(7, 21, 2, c1, NULL, 0);
++            const uint8_t *b = pix(&t, 5, 9);
++            CHECK(f32(be32(b)) == 0.5f && f32(be32(b + 4)) == 0.25f &&
++                  f32(be32(b + 8)) == 2.0f && f32(be32(b + 12)) == 1.0f,
++                  "32F x4 BE: %g %g %g %g", f32(be32(b)), f32(be32(b + 4)),
++                  f32(be32(b + 8)), f32(be32(b + 12)));
++        }
++        /* ARGB16161616 / C4_16 (unorm): clamped */
++        {
++            Target t = render_cb(10, 5, 0, c1, NULL, 0);
++            uint16_t h[4];
++            memcpy(h, pix(&t, 0, 0), 8);
++            CHECK(h[0] == 32768 && h[1] == 16384 && h[2] == 65535 && h[3] == 65535,
++                  "C4_16: %u %u %u %u", h[0], h[1], h[2], h[3]);
++        }
++        /* ARGB8888 / C_32_FP: one float */
++        {
++            Target t = render_cb(6, 19, 0, c1, NULL, 0);
++            CHECK(f32(le32(pix(&t, 1, 1))) == 0.5f, "C_32_FP %g", f32(le32(pix(&t, 1, 1))));
++        }
++        /* ARGB8888 / C2_16_FP */
++        {
++            Target t = render_cb(6, 17, 0, c1, NULL, 0);
++            uint32_t w = le32(pix(&t, 1, 1));
++            CHECK((w & 0xFFFF) == half_bits(0.5f) && (w >> 16) == half_bits(0.25f),
++                  "C2_16_FP %08x", w);
++        }
++        /* RGB565, Mesa's BGRA outputs (C0 B, C1 G, C2 R), 16-bit swap */
++        {
++            R300FSUniforms u = base_uniforms();
++            u.out_sel[0] = 3; u.out_sel[1] = 2; u.out_sel[2] = 1; u.out_sel[3] = 0;
++            Target t = render_cb(4, 0, 1, red, &u, 0);
++            const uint8_t *b = pix(&t, 2, 2);
++            CHECK(b[0] == 0xF8 && b[1] == 0x00, "565 BE red %02x %02x", b[0], b[1]);
++            /* ARGB1555 no swap, and blending: 50% over the red just drawn is
++             * checked below for 4444. */
++            Target t2 = render_cb(3, 0, 0, red, &u, 0);
++            b = pix(&t2, 2, 2);
++            CHECK(b[0] == 0x00 && b[1] == 0xFC, "1555 LE red %02x %02x", b[0], b[1]);
++        }
++        /* ARGB4444 with blending: src alpha 0.5 over 0x0000 */
++        {
++            R300FSUniforms u = base_uniforms();
++            u.out_sel[0] = 3; u.out_sel[1] = 2; u.out_sel[2] = 1; u.out_sel[3] = 0;
++            /* RB3D_CBLEND: enable, ADD, src SRC_ALPHA (38), dst ONE_MINUS_SRC_ALPHA (39) */
++            u.cblend = 1 | (38u << 16) | (39u << 24);
++            const float half_red[4] = { 1, 0, 0, 0.5f };
++            Target t = render_cb(15, 0, 0, half_red, &u, 0);
++            uint16_t w;
++            memcpy(&w, pix(&t, 4, 4), 2);
++            /* R = 0.5 -> 8 of 15 at 11:8; A = 0.5*0.5 + 0 = 0.25 -> 4 */
++            CHECK(w == 0x4800, "4444 blend %04x", w);
++        }
++        /* I8 stores C2 */
++        {
++            R300FSUniforms u = base_uniforms();
++            u.out_sel[2] = 1;                       /* C2_SEL_R */
++            Target t = render_cb(9, 0, 0, c1, &u, 0);
++            CHECK(*pix(&t, 7, 7) == 128, "I8 %u", *pix(&t, 7, 7));
++        }
++        /* UV88 / C4_8: C2 in the low byte, C0 in the high byte */
++        {
++            R300FSUniforms u = base_uniforms();
++            u.out_sel[0] = 2; u.out_sel[2] = 1;     /* R8G8: C0 G, C2 R */
++            Target t = render_cb(13, 0, 0, c1, &u, 0);
++            const uint8_t *b = pix(&t, 7, 7);
++            CHECK(b[0] == 128 && b[1] == 64, "UV88 %02x %02x", b[0], b[1]);
++        }
++        /* Channel mask keeps the old value */
++        {
++            R300FSUniforms u = base_uniforms();
++            u.chanmask = 4;                          /* red only */
++            Target t = render_cb(10, 18, 0, c1, &u, 0);
++            uint16_t h[4];
++            memcpy(h, pix(&t, 3, 3), 8);
++            CHECK(h[0] == half_bits(0.5f) && h[1] == 0 && h[3] == 0,
++                  "mask: %04x %04x %04x %04x", h[0], h[1], h[2], h[3]);
++        }
++
++        /* ---- textures (VRAM rule: dword = TXO swap of the big-endian dword) ---- */
++        uint32_t nearest = 2 | (2u << 3) | (1u << 9) | (1u << 11);
++        /* 32F x4, swap 0: big-endian floats as the CPU wrote them */
++        {
++            static uint8_t tx[W * H * 16];
++            for (int y = 0; y < H; y++)
++                for (int x = 0; x < W; x++)
++                    for (int c = 0; c < 4; c++) {
++                        uint32_t v = u32(x + 0.25f * c + 100.0f * y);
++                        uint8_t *b = tx + (y * W + x) * 16 + c * 4;
++                        b[0] = v >> 24; b[1] = v >> 16; b[2] = v >> 8; b[3] = v;
++                    }
++            Target t = render_tex(0x1D, 0, false, tx, W * 16, nearest);
++            float o[4];
++            out4(&t, 5, 3, o);
++            CHECK(o[0] == 305.0f && o[1] == 305.25f && o[2] == 305.5f && o[3] == 305.75f,
++                  "32F x4 texel %g %g %g %g", o[0], o[1], o[2], o[3]);
++        }
++        /* 16F x4, swap 3 (half-dword): big-endian halves in order */
++        {
++            static uint8_t tx[W * H * 8];
++            for (int y = 0; y < H; y++)
++                for (int x = 0; x < W; x++)
++                    for (int c = 0; c < 4; c++) {
++                        uint16_t v = half_bits(x * 0.5f + c);
++                        uint8_t *b = tx + (y * W + x) * 8 + c * 2;
++                        b[0] = v >> 8; b[1] = v;
++                    }
++            Target t = render_tex(0x1A, 3, false, tx, W * 8, nearest);
++            float o[4];
++            out4(&t, 6, 1, o);
++            CHECK(o[0] == 3.0f && o[1] == 4.0f && o[2] == 5.0f && o[3] == 6.0f,
++                  "16F x4 texel %g %g %g %g", o[0], o[1], o[2], o[3]);
++        }
++        /* 32F, swap 0: X only, W defaults to 1 */
++        {
++            static uint8_t tx[W * H * 4];
++            for (int i = 0; i < W * H; i++) {
++                uint32_t v = u32(-1.5f * i);
++                tx[4 * i] = v >> 24; tx[4 * i + 1] = v >> 16; tx[4 * i + 2] = v >> 8; tx[4 * i + 3] = v;
++            }
++            Target t = render_tex(0x1B, 0, false, tx, W * 4, nearest);
++            float o[4];
++            out4(&t, 2, 1, o);
++            CHECK(o[0] == -1.5f * 18 && o[1] == 0 && o[3] == 1.0f, "32F texel %g %g %g %g",
++                  o[0], o[1], o[2], o[3]);
++        }
++        /* 16F, swap 3: two texels per dword */
++        {
++            static uint8_t tx[W * H * 2];
++            for (int i = 0; i < W * H; i++) {
++                uint16_t v = half_bits(i * 0.25f);
++                tx[2 * i] = v >> 8; tx[2 * i + 1] = v;
++            }
++            Target t = render_tex(0x18, 3, false, tx, W * 2, nearest);
++            float o[4];
++            out4(&t, 3, 2, o);
++            CHECK(o[0] == 35 * 0.25f, "16F odd texel %g", o[0]);
++            out4(&t, 4, 2, o);
++            CHECK(o[0] == 36 * 0.25f, "16F even texel %g", o[0]);
++        }
++        /* Y16X16 unorm with bilinear filtering between two columns */
++        {
++            static uint8_t tx[W * H * 4];
++            for (int y = 0; y < H; y++)
++                for (int x = 0; x < W; x++) {
++                    uint32_t v = (x & 1 ? 65535u : 0u) | (32768u << 16);
++                    uint8_t *b = tx + (y * W + x) * 4;
++                    b[0] = v >> 24; b[1] = v >> 16; b[2] = v >> 8; b[3] = v;
++                }
++            Target t = render_tex(0x04, 0, false, tx, W * 4, nearest);
++            float o[4];
++            out4(&t, 3, 3, o);
++            CHECK(o[0] == 1.0f && NEAR(o[1], 0.5f), "Y16X16 %g %g", o[0], o[1]);
++            /* 1:1 sampling at texel centres: linear gives the same */
++            uint32_t linear = 2 | (2u << 3) | (2u << 9) | (2u << 11);
++            t = render_tex(0x04, 0, false, tx, W * 4, linear);
++            out4(&t, 3, 3, o);
++            CHECK(NEAR(o[0], 1.0f), "Y16X16 linear at centre %g", o[0]);
++        }
++        /* YVYU422 (UYVY bytes U Y0 V Y1, swap 2) with YUV_TO_RGB: grey and red */
++        {
++            static uint8_t tx[W * H * 2];
++            for (int i = 0; i < W * H / 2; i++) {
++                uint8_t *b = tx + 4 * i;
++                if ((i % (W / 2)) < 4) { b[0] = 128; b[1] = 126; b[2] = 128; b[3] = 126; }
++                else { b[0] = 90; b[1] = 81; b[2] = 240; b[3] = 81; }       /* BT.601 red */
++            }
++            Target t = render_tex(0x15, 2, true, tx, W * 2, nearest);
++            float o[4];
++            out4(&t, 1, 1, o);
++            CHECK(NEAR(o[0], o[1]) && NEAR(o[1], o[2]) && fabsf(o[0] - 0.5f) < 0.02f,
++                  "YUV grey %g %g %g", o[0], o[1], o[2]);
++            out4(&t, 13, 1, o);
++            /* X = B, Y = G, Z = R */
++            CHECK(o[2] > 0.95f && o[1] < 0.05f && o[0] < 0.05f, "YUV red %g %g %g",
++                  o[0], o[1], o[2]);
++        }
++        /* W16Z16Y16X16 */
++        {
++            static uint8_t tx[W * H * 8];
++            for (int i = 0; i < W * H; i++) {
++                uint32_t lo = 0x0000FFFFu, hi = 0xFFFF8000u;   /* X 1, Y 0, Z .5, W 1 */
++                uint8_t *b = tx + 8 * i;
++                b[0] = lo >> 24; b[1] = lo >> 16; b[2] = lo >> 8; b[3] = lo;
++                b[4] = hi >> 24; b[5] = hi >> 16; b[6] = hi >> 8; b[7] = hi;
++            }
++            Target t = render_tex(0x0E, 0, false, tx, W * 8, nearest);
++            float o[4];
++            out4(&t, 1, 1, o);
++            CHECK(o[0] == 1 && o[1] == 0 && NEAR(o[2], 0.5f) && o[3] == 1,
++                  "16x4 unorm %g %g %g %g", o[0], o[1], o[2], o[3]);
++        }
++    }
++    if (fails) {
++        printf("test_fmt: %d failure(s)\n", fails);
++        return 1;
++    }
++    printf("test_fmt: ok\n");
++    return 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+

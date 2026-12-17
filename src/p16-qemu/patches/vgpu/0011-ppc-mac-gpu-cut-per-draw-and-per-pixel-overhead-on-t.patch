@@ -1,0 +1,506 @@
+From d2fe982e021fabb972ba59efc73db1b8aec3d330 Mon Sep 17 00:00:00 2001
+From: Vihaan Nathan <nathan.vihaan@gmail.com>
+Date: Mon, 28 Sep 2026 12:53:04 +1000
+Subject: [PATCH] ppc-mac-gpu: cut per-draw and per-pixel overhead on the vCPU
+ thread
+
+Profiled with `sample` during QuickTime playback and a spinning Chess
+board.  The emulated CPU is the bottleneck in both, and much of its
+time went to the device, not the guest:
+
+- 2D blits from GART/AGP (video frames, texture uploads) translated
+  and read every pixel separately: ~8% of the vCPU during video.  Now
+  one translation and one read per 4 KB page (gart_blit_rows); tiled
+  destinations and the logging path keep the per-pixel loop.
+- The fragment program's GLSL was regenerated with printf on every
+  draw, then turned into an NSString key and hashed to find the
+  pipeline: ~25% of the vCPU in Chess.  r300_us_glsl_cached records the
+  registers generation read and reuses the text while they hold the
+  same values; its id keys a direct-mapped Metal pipeline cache in
+  front of the text lookup.
+- Indexed draws shade each vertex index once (post-transform cache).
+- pvs_src swizzles through a table and does abs/negate on the sign bit.
+- Indirect buffers in system RAM are read a page at a time.
+
+Chess is capped by its own frame rate, so the gain shows as vCPU idle
+time (3% -> 14%); video draws/s rose from ~135 to ~175.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/ppc-osx-vgpu/qemu d2fe982e021fabb972ba59efc73db1b8aec3d330
+---
+ hw/display/ppc_mac_gpu.c       |  79 +++++++++++++++++++++--
+ hw/display/ppc_mac_gpu_metal.m |  52 ++++++++++++++-
+ hw/display/r300/r300_draw.c    |  38 ++++++++++-
+ hw/display/r300/r300_draw.h    |   1 +
+ hw/display/r300/r300_pvs.c     |  21 +++---
+ hw/display/r300/r300_us.c      | 113 +++++++++++++++++++++++++++++++++
+ hw/display/r300/r300_us.h      |   9 +++
+ 7 files changed, 295 insertions(+), 18 deletions(-)
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index e7a033a..b92e30e 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -3477,7 +3477,8 @@ static uint32_t *ppc_mac_gpu_read_ib_via_gart(PPCMacGPUState *s,
+     uint32_t *buf = g_malloc(ib_size_dw * 4);
+     AddressSpace *as = pci_get_address_space(&s->pci);
+ 
+-    for (uint32_t i = 0; i < ib_size_dw; i++) {
++    /* One translation and one read per 4 KB page, not per dword. */
++    for (uint32_t i = 0; i < ib_size_dw;) {
+         uint32_t gpu_addr = ib_base + i * 4;
+         hwaddr phys;
+ 
+@@ -3487,9 +3488,10 @@ static uint32_t *ppc_mac_gpu_read_ib_via_gart(PPCMacGPUState *s,
+             return NULL;
+         }
+ 
+-        uint32_t raw = 0;
+-        MemTxResult r = address_space_read(as, phys,
+-                                            MEMTXATTRS_UNSPECIFIED, &raw, 4);
++        uint32_t n = MAX((0x1000 - (phys & 0xFFF)) / 4, 1u);
++        n = MIN(n, ib_size_dw - i);
++        MemTxResult r = address_space_read(as, phys, MEMTXATTRS_UNSPECIFIED,
++                                           &buf[i], n * 4);
+         if (r != MEMTX_OK) {
+             g_free(buf);
+             return NULL;
+@@ -3498,7 +3500,10 @@ static uint32_t *ppc_mac_gpu_read_ib_via_gart(PPCMacGPUState *s,
+         /* Data in guest memory is big-endian (PPC native).
+          * PM4 commands are written in CPU byte order.
+          * Convert to host byte order for parsing. */
+-        buf[i] = be32_to_cpu(raw);
++        for (uint32_t k = i; k < i + n; k++) {
++            buf[k] = be32_to_cpu(buf[k]);
++        }
++        i += n;
+     }
+     return buf;
+ }
+@@ -4078,6 +4083,59 @@ static bool blit_rect_untiled(PPCMacGPUState *s, uint8_t *vram,
+  * If the address falls within a tiled surface, the tiling swizzle is
+  * applied transparently.
+  */
++/*
++ * Copy a rectangle from GART/AGP system RAM into untiled VRAM.
++ *
++ * Video frames and textures arrive this way every frame.  Translating and
++ * reading each pixel separately (a page-table read plus a memory lookup
++ * per pixel) took about 8% of the emulated CPU's time during video
++ * playback; this translates once per 4 KB page and moves whole runs.
++ * The byte swaps match the per-pixel path in ppc_mac_gpu_2d_blit_sep.
++ */
++static void gart_blit_rows(PPCMacGPUState *s, AddressSpace *as, bool gart,
++                           uint32_t src_offset, uint32_t src_pitch,
++                           uint32_t src_x, uint32_t src_y, uint8_t *vram,
++                           uint32_t dst_offset, uint32_t dst_pitch,
++                           uint32_t dst_x, uint32_t dst_y,
++                           uint32_t w, uint32_t h, uint32_t bpp)
++{
++    size_t row_bytes = (size_t)w * bpp;
++
++    for (uint32_t row = 0; row < h; row++) {
++        uint32_t gpu = src_offset + (src_y + row) * src_pitch + src_x * bpp;
++        uint64_t d = (uint64_t)dst_offset + (uint64_t)(dst_y + row) * dst_pitch +
++                     (uint64_t)dst_x * bpp;
++        if (d + row_bytes > s->vram_size) {
++            continue;
++        }
++        uint8_t *out = vram + d;
++
++        for (size_t done = 0; done < row_bytes;) {
++            hwaddr phys;
++            bool ok = gart ? ppc_mac_gpu_gart_translate(s, gpu + done, &phys)
++                           : ppc_mac_gpu_agp_translate(s, gpu + done, &phys);
++            size_t n = ok ? 0x1000 - (phys & 0xFFF) : 1;
++            n = MIN(n, row_bytes - done);
++            if (!ok || address_space_read(as, phys, MEMTXATTRS_UNSPECIFIED,
++                                          out + done, n) != MEMTX_OK) {
++                memset(out + done, 0, n);
++            }
++            done += n;
++        }
++
++        if (s->r300 && bpp == 4 && s->r300_src_swap != 2) {
++            for (size_t i = 0; i + 4 <= row_bytes; i += 4) {
++                uint32_t px = ldl_he_p(out + i);
++                stl_he_p(out + i, bswap32(r300_swap_mode(px, s->r300_src_swap)));
++            }
++        } else if (s->r300 && bpp == 2 && s->r300_src_swap == 0) {
++            for (size_t i = 0; i + 2 <= row_bytes; i += 2) {
++                stw_he_p(out + i, bswap16(lduw_he_p(out + i)));
++            }
++        }
++    }
++}
++
+ static inline void mc_vram_write32(PPCMacGPUState *s, uint8_t *vram,
+                                     uint64_t linear_addr, uint32_t value)
+ {
+@@ -4936,7 +4994,16 @@ static void ppc_mac_gpu_2d_blit_sep(PPCMacGPUState *s)
+             /* Phase A deep: log AGP translate details for first upload */
+             static int agp_detail_log = 0;
+ 
+-            for (uint32_t row = 0; row < blit_h; row++) {
++            bool fast = !wup_log &&
++                        !mc_rect_is_tiled(s, dst_offset, dst_pitch,
++                                          dst_x, dst_y, bpp);
++            if (fast) {
++                gart_blit_rows(s, as, src_is_gart, src_offset, src_pitch,
++                               src_x, src_y, vram, dst_offset, dst_pitch,
++                               dst_x, dst_y, blit_w, blit_h, bpp);
++            }
++
++            for (uint32_t row = 0; !fast && row < blit_h; row++) {
+                 uint32_t row_gpu_addr = src_offset +
+                                         (src_y + row) * src_pitch +
+                                         src_x * bpp;
+diff --git a/hw/display/ppc_mac_gpu_metal.m b/hw/display/ppc_mac_gpu_metal.m
+index 32476c2..3a9956c 100644
+--- a/hw/display/ppc_mac_gpu_metal.m
++++ b/hw/display/ppc_mac_gpu_metal.m
+@@ -7468,11 +7468,59 @@ static void r300_metal_warn(uint32_t bit, const char *msg)
+  * for a colour-only pass (r300_fs), else the format of the depth/stencil
+  * buffer bound as colour attachment ncb (r300_fs_z).
+  */
++static id<MTLRenderPipelineState> r300_pipeline_by_text(id<MTLDevice> dev,
++                                                        const char *glsl,
++                                                        const MTLPixelFormat *cfmt,
++                                                        uint32_t ncb,
++                                                        MTLPixelFormat zfmt);
++
++/*
++ * Pipelines by (r300_us_glsl_cached id, formats), in front of the lookup
++ * by text: building a key from the whole source and hashing it cost more
++ * per draw than the draw.  Direct-mapped; a miss falls back to the text.
++ */
++typedef struct R300PipeSlot {
++    uint32_t id, ncb;
++    MTLPixelFormat cfmt[4], zfmt;
++    id<MTLRenderPipelineState> pipe;    /* owned by g_r300_pipes */
++} R300PipeSlot;
++
++static R300PipeSlot g_r300_pipe_slots[1024];
++
+ static id<MTLRenderPipelineState> r300_pipeline(id<MTLDevice> dev,
+-                                                const char *glsl,
++                                                const char *glsl, uint32_t prog_id,
+                                                 const MTLPixelFormat *cfmt,
+                                                 uint32_t ncb,
+                                                 MTLPixelFormat zfmt)
++{
++    if (!prog_id || ncb > 4) {
++        return r300_pipeline_by_text(dev, glsl, cfmt, ncb, zfmt);
++    }
++    uint32_t h = prog_id * 2654435761u ^ (uint32_t)zfmt * 40503u;
++    for (uint32_t k = 0; k < ncb; k++) {
++        h = h * 31u + (uint32_t)cfmt[k];
++    }
++    R300PipeSlot *sl = &g_r300_pipe_slots[(h ^ (h >> 16)) & 1023];
++    if (sl->pipe && sl->id == prog_id && sl->ncb == ncb && sl->zfmt == zfmt &&
++        memcmp(sl->cfmt, cfmt, ncb * sizeof(*cfmt)) == 0) {
++        return sl->pipe;
++    }
++    id<MTLRenderPipelineState> p = r300_pipeline_by_text(dev, glsl, cfmt, ncb, zfmt);
++    if (p) {
++        sl->id = prog_id;
++        sl->ncb = ncb;
++        sl->zfmt = zfmt;
++        memcpy(sl->cfmt, cfmt, ncb * sizeof(*cfmt));
++        sl->pipe = p;
++    }
++    return p;
++}
++
++static id<MTLRenderPipelineState> r300_pipeline_by_text(id<MTLDevice> dev,
++                                                        const char *glsl,
++                                                        const MTLPixelFormat *cfmt,
++                                                        uint32_t ncb,
++                                                        MTLPixelFormat zfmt)
+ {
+     NSString *src = [NSString stringWithUTF8String:glsl];
+     NSMutableString *key = [NSMutableString stringWithString:src];
+@@ -8090,7 +8138,7 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+         if (ncb != MAX(pkt->num_cb, 1u)) {
+             return -1;                  /* the MSL declares targets we cannot bind */
+         }
+-        id<MTLRenderPipelineState> pipe = r300_pipeline(dev, pkt->glsl, cpf, ncb, pass_zpf);
++        id<MTLRenderPipelineState> pipe = r300_pipeline(dev, pkt->glsl, pkt->glsl_id, cpf, ncb, pass_zpf);
+         if (!pipe) {
+             return -1;
+         }
+diff --git a/hw/display/r300/r300_draw.c b/hw/display/r300/r300_draw.c
+index 0a73246..68c158e 100644
+--- a/hw/display/r300/r300_draw.c
++++ b/hw/display/r300/r300_draw.c
+@@ -1295,11 +1295,41 @@ static bool draw_core(const R300State *st, const R300Arrays *arr,
+     /* Transform every vertex in draw order (cheap next to the GPU work). */
+     R300Vertex *xv = calloc(nsrc ? nsrc : 1, sizeof(R300Vertex));
+     float (*outs)[R300_PVS_NUM_OUTPUTS][4] = calloc(nsrc ? nsrc : 1, sizeof(*outs));
++
++    /*
++     * Indexed meshes name most vertices several times; the result depends
++     * only on the index, so shade each one once (a post-transform cache,
++     * as the hardware has).  Open addressing on order[i] -> slot j.
++     */
++    uint32_t hmask = 0, *hkey = NULL, *hslot = NULL;
++    if (!rects && n > 3) {
++        uint32_t hn = 8;
++        while (hn < 2 * n) {
++            hn <<= 1;
++        }
++        hmask = hn - 1;
++        hkey = malloc(hn * sizeof(*hkey));
++        hslot = malloc(hn * sizeof(*hslot));
++        memset(hslot, 0xFF, hn * sizeof(*hslot));
++    }
+     for (uint32_t i = 0, j = 0; i < n && j < nsrc; i++, j++) {
+         float in[R300_PVS_NUM_INPUTS][4];
+         float (*out)[4] = outs[j];
++        uint32_t h = 0;
+ 
++        if (hslot) {
++            h = (order[i] * 2654435761u) & hmask;
++            while (hslot[h] != UINT32_MAX && hkey[h] != order[i]) {
++                h = (h + 1) & hmask;
++            }
++            if (hslot[h] != UINT32_MAX) {
++                memcpy(out, outs[hslot[h]], sizeof(outs[j]));
++                continue;
++            }
++        }
+         if (!fetch_vertex(&f, order[i], in)) {
++            free(hkey);
++            free(hslot);
+             *err = f.why ? f.why : "vertex data out of range";
+             free(outs);
+             free(xv);
+@@ -1317,6 +1347,10 @@ static bool draw_core(const R300State *st, const R300Arrays *arr,
+                 pkt->warn |= R300_WARN_PVS;
+             }
+         }
++        if (hslot) {
++            hkey[h] = order[i];
++            hslot[h] = j;
++        }
+         if (rects && i % 3 == 2) {
+             j++;
+             for (int o = 0; o < R300_PVS_NUM_OUTPUTS; o++) {
+@@ -1326,6 +1360,8 @@ static bool draw_core(const R300State *st, const R300Arrays *arr,
+             }
+         }
+     }
++    free(hkey);
++    free(hslot);
+     for (uint32_t j = 0; j < nsrc; j++) {
+         float (*out)[4] = outs[j];
+         float cols[4][4];
+@@ -1454,7 +1490,7 @@ static bool draw_core(const R300State *st, const R300Arrays *arr,
+     free(xv);
+     free(order);
+ 
+-    pkt->glsl = r300_us_to_glsl(st, &desc, st->glsl_flags, err);
++    pkt->glsl = r300_us_glsl_cached(st, &desc, st->glsl_flags, &pkt->glsl_id, err);
+     if (!pkt->glsl) {
+         r300_draw_free(pkt);
+         return false;
+diff --git a/hw/display/r300/r300_draw.h b/hw/display/r300/r300_draw.h
+index 719b629..c44b2a4 100644
+--- a/hw/display/r300/r300_draw.h
++++ b/hw/display/r300/r300_draw.h
+@@ -162,6 +162,7 @@ typedef struct R300DrawPacket {
+ 
+     /* Fragment stage */
+     char *glsl;                 /* r300_us_to_glsl() source; owned by the packet */
++    uint32_t glsl_id;           /* r300_us_glsl_cached() id of glsl, 0 if none */
+     R300FSUniforms uniforms;
+     R300TexDesc tex[R300_NUM_TEX_UNITS];
+ 
+diff --git a/hw/display/r300/r300_pvs.c b/hw/display/r300/r300_pvs.c
+index 034db10..aed40b4 100644
+--- a/hw/display/r300/r300_pvs.c
++++ b/hw/display/r300/r300_pvs.c
+@@ -98,17 +98,20 @@ static float pvs_select(const float *v, unsigned sel)
+ /* A regular source operand, swizzled, with abs and negate applied. */
+ static void pvs_src(PVSCtx *c, uint32_t s, float o[4])
+ {
+-    const float *v = pvs_mem(c, s & 3, pvs_addr(c, s, (s >> 5) & 0xFF));
++    const float *v = pvs_mem(c, s & 3, (s & ((1u << 4) | (1u << 31))) ?
++                                       pvs_addr(c, s, (s >> 5) & 0xFF) :
++                                       (int)((s >> 5) & 0xFF));
++    /* Swizzle selects 0-3 a component, 5 one, 4/6/7 zero; abs and negate
++     * are sign-bit operations (the hottest code of the interpreter). */
++    float ext[8] = { v[0], v[1], v[2], v[3], 0.0f, 1.0f, 0.0f, 0.0f };
++    uint32_t clear = (s & (1u << 3)) ? 0x7FFFFFFFu : 0xFFFFFFFFu;
+ 
+     for (int i = 0; i < 4; i++) {
+-        float x = pvs_select(v, (s >> (13 + 3 * i)) & 7);
+-        if (s & (1u << 3)) {
+-            x = fabsf(x);
+-        }
+-        if (s & (1u << (25 + i))) {
+-            x = -x;
+-        }
+-        o[i] = x;
++        uint32_t bits;
++        float x = ext[(s >> (13 + 3 * i)) & 7];
++        memcpy(&bits, &x, 4);
++        bits = (bits & clear) ^ (((s >> (25 + i)) & 1u) << 31);
++        memcpy(&o[i], &bits, 4);
+     }
+ }
+ 
+diff --git a/hw/display/r300/r300_us.c b/hw/display/r300/r300_us.c
+index fb140d2..4fb61fe 100644
+--- a/hw/display/r300/r300_us.c
++++ b/hw/display/r300/r300_us.c
+@@ -18,10 +18,42 @@
+ 
+ #include <math.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include "r300_sb.h"
+ 
++/*
++ * While r300_us_glsl_cached() generates a program, every register the
++ * generator reads is recorded, so a later draw can reuse the text when
++ * those registers still hold the same values.  All reads in this file go
++ * through r300_reg(), which the macro below routes here.
++ */
++#define US_REC_MAX 512
++static struct {
++    bool on, overflow;
++    unsigned n;
++    uint16_t idx[US_REC_MAX];
++    uint8_t seen[R300_REG_COUNT];
++} us_rec;
++
++static inline uint32_t us_reg(const R300State *st, uint32_t addr)
++{
++    if (us_rec.on) {
++        unsigned i = (addr - R300_REG_BASE) / 4;
++        if (!us_rec.seen[i]) {
++            us_rec.seen[i] = 1;
++            if (us_rec.n < US_REC_MAX) {
++                us_rec.idx[us_rec.n++] = i;
++            } else {
++                us_rec.overflow = true;
++            }
++        }
++    }
++    return r300_reg(st, addr);
++}
++#define r300_reg(st, addr) us_reg(st, addr)
++
+ #define US_CONFIG           0x4600
+ #define US_CODE_OFFSET      0x4608
+ #define US_CODE_ADDR_0      0x4610
+@@ -1530,3 +1562,84 @@ char *r300_us_disasm(const R300State *st)
+     }
+     return r300_sb_steal(&sb);
+ }
++
++/*
++ * A remembered program: the registers its generation read, their values,
++ * the other inputs and the text.  Games and the window server cycle
++ * through a handful of programs, thousands of draws a second; generating
++ * the text each time (printf-heavy) was about a sixth of the emulated
++ * CPU's time in Chess.
++ */
++typedef struct USMemo {
++    uint32_t flags, id;
++    R300FSDesc desc;
++    unsigned n;
++    uint16_t *idx;
++    uint32_t *val;
++    char *glsl;
++} USMemo;
++
++#define US_MEMO_SLOTS 64
++static USMemo us_memo[US_MEMO_SLOTS];   /* most recently used first */
++static uint32_t us_memo_next_id = 1;
++
++static bool us_memo_match(const USMemo *m, const R300State *st,
++                          const R300FSDesc *desc, uint32_t flags)
++{
++    if (!m->glsl || m->flags != flags ||
++        memcmp(&m->desc, desc, sizeof(*desc)) != 0) {
++        return false;
++    }
++    for (unsigned i = 0; i < m->n; i++) {
++        if (st->regs[m->idx[i]] != m->val[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++char *r300_us_glsl_cached(const R300State *st, const R300FSDesc *desc,
++                          uint32_t flags, uint32_t *id, const char **err)
++{
++    for (unsigned k = 0; k < US_MEMO_SLOTS; k++) {
++        if (us_memo_match(&us_memo[k], st, desc, flags)) {
++            USMemo hit = us_memo[k];
++            memmove(&us_memo[1], &us_memo[0], k * sizeof(USMemo));
++            us_memo[0] = hit;
++            *id = hit.id;
++            *err = NULL;
++            return strdup(hit.glsl);
++        }
++    }
++
++    memset(us_rec.seen, 0, sizeof(us_rec.seen));
++    us_rec.n = 0;
++    us_rec.overflow = false;
++    us_rec.on = true;
++    char *glsl = r300_us_to_glsl(st, desc, flags, err);
++    us_rec.on = false;
++    *id = 0;
++    if (!glsl || us_rec.overflow) {
++        return glsl;
++    }
++
++    USMemo *last = &us_memo[US_MEMO_SLOTS - 1];
++    free(last->idx);
++    free(last->val);
++    free(last->glsl);
++    memmove(&us_memo[1], &us_memo[0], (US_MEMO_SLOTS - 1) * sizeof(USMemo));
++    USMemo *m = &us_memo[0];
++    m->flags = flags;
++    m->desc = *desc;
++    m->n = us_rec.n;
++    m->idx = malloc(m->n * sizeof(*m->idx) + 1);
++    m->val = malloc(m->n * sizeof(*m->val) + 1);
++    for (unsigned i = 0; i < m->n; i++) {
++        m->idx[i] = us_rec.idx[i];
++        m->val[i] = st->regs[us_rec.idx[i]];
++    }
++    m->glsl = strdup(glsl);
++    m->id = us_memo_next_id++;
++    *id = m->id;
++    return glsl;
++}
+diff --git a/hw/display/r300/r300_us.h b/hw/display/r300/r300_us.h
+index 8af136e..05ea71f 100644
+--- a/hw/display/r300/r300_us.h
++++ b/hw/display/r300/r300_us.h
+@@ -135,6 +135,15 @@ enum {
+ char *r300_us_to_glsl(const R300State *st, const R300FSDesc *desc,
+                       uint32_t flags, const char **err);
+ 
++/*
++ * r300_us_to_glsl(), remembered: returns the same text for the same
++ * inputs without regenerating it.  *id names the text (equal ids, equal
++ * text), so a renderer can cache per id without hashing the string; 0
++ * means none (not cacheable).  Not thread-safe.
++ */
++char *r300_us_glsl_cached(const R300State *st, const R300FSDesc *desc,
++                          uint32_t flags, uint32_t *id, const char **err);
++
+ /*
+  * Texture formats (TX_FORMAT1.TXFORMAT) the shader decodes itself from the
+  * texel words, read through a uint view of guest memory: returns the texel
+-- 
+2.54.0 (Apple Git-157)

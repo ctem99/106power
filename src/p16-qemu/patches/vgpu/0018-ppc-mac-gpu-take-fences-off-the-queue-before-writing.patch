@@ -1,0 +1,64 @@
+From cd0e0fe1856df7c9015f87a471a32faf3b631ccc Mon Sep 17 00:00:00 2001
+From: Teufelhunden-0311 <106038146+Teufelhunden-0311@users.noreply.github.com>
+Date: Wed, 30 Sep 2026 14:50:49 -0700
+Subject: [PATCH] ppc-mac-gpu: take fences off the queue before writing them
+ back
+
+r200_fence_drain counted the completed fences, wrote each back, then
+trimmed the queue by the count.  The write-back is a guest memory write
+that can reach the card again, run the ring and drain or queue fences
+re-entrantly; the outer call then trimmed more entries than were left,
+underflowed the length and memmoved ~50 GB.  Seen once in Quake III as a
+SIGSEGV (the vCPU in memmove from r200_fence_drain, libdispatch faulting
+on the trampled memory).
+
+Pop each fence before its write-back so a nested drain sees a
+consistent queue.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017Pk9QMPBQukT4LhwW4PvMt
+(cherry picked from commit 978149d448b73b3029a824246cb77d2a081c219c)
+Origin: tools/qemu/ppc-osx-vgpu/qemu cd0e0fe1856df7c9015f87a471a32faf3b631ccc
+---
+ hw/display/ppc_mac_gpu.c | 26 +++++++++++++++-----------
+ 1 file changed, 15 insertions(+), 11 deletions(-)
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index 557ce5c..f5f22ae 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -2296,17 +2296,21 @@ static QEMUBH *r200_fence_bh;
+ /* Perform queued scratch writebacks whose GPU batch has completed. */
+ static void r200_fence_drain(PPCMacGPUState *s, uint32_t done)
+ {
+-    uint32_t n = 0;
+-    while (n < s->regs.r200_fence_n &&
+-           (int32_t)(done - s->regs.r200_fence_q[n].seq) >= 0) {
+-        ppc_mac_gpu_scratch_writeback_val(s, s->regs.r200_fence_q[n].reg,
+-                                          s->regs.r200_fence_q[n].val);
+-        n++;
+-    }
+-    if (n) {
+-        memmove(s->regs.r200_fence_q, s->regs.r200_fence_q + n,
+-                (s->regs.r200_fence_n - n) * sizeof(s->regs.r200_fence_q[0]));
+-        s->regs.r200_fence_n -= n;
++    /*
++     * Take each fence off the queue before writing it back: the write-back
++     * is a guest memory write that can land on the card again, run the ring
++     * and drain (or queue) fences re-entrantly.  Counting first and
++     * trimming afterwards then trimmed more than was left -- a memmove of
++     * ~50 GB and a crashed QEMU in Quake III.
++     */
++    while (s->regs.r200_fence_n &&
++           (int32_t)(done - s->regs.r200_fence_q[0].seq) >= 0) {
++        int reg = s->regs.r200_fence_q[0].reg;
++        uint32_t val = s->regs.r200_fence_q[0].val;
++        s->regs.r200_fence_n--;
++        memmove(s->regs.r200_fence_q, s->regs.r200_fence_q + 1,
++                s->regs.r200_fence_n * sizeof(s->regs.r200_fence_q[0]));
++        ppc_mac_gpu_scratch_writeback_val(s, reg, val);
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)

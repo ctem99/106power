@@ -1,0 +1,80 @@
+From c201a5c69de8f6f9a2ff2011fcc47a636a968789 Mon Sep 17 00:00:00 2001
+From: G-Nug85 <85583980+G-Nug85@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 16:51:15 +1100
+Subject: [PATCH] Fix QuickTime YUV sampling and gate Radeon packet tracing
+
+Origin: tools/qemu/ppc-osx-vgpu/qemu c201a5c69de8f6f9a2ff2011fcc47a636a968789
+---
+ hw/display/ppc_mac_gpu.c  |  4 ++--
+ hw/display/r300/r300_us.c |  3 ++-
+ tests/r300/test_fmt.m     | 16 +++++++++++++++-
+ 3 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index 9d1d117..a61b324 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -3524,9 +3524,9 @@ static bool ppc_mac_gpu_r300_packet3(PPCMacGPUState *s, uint32_t opcode,
+         fprintf(s->r3_dump, "\n");
+         fflush(s->r3_dump);
+     }
+-    if (s->r3->draws && s->r3_trace_lines < 40000) {
++    if (s->r3_dump && s->r3->draws && s->r3_trace_lines < 40000) {
+         s->r3_trace_lines++;
+-        fprintf(s->r3_dump ? s->r3_dump : stderr, "T3 %02x n=%u %08x %08x\n", opcode,
++        fprintf(s->r3_dump, "T3 %02x n=%u %08x %08x\n", opcode,
+                 body_dw, body_dw ? d[0] : 0, body_dw > 1 ? d[1] : 0);
+     }
+     if (!draw && r300_drawlog()) {
+diff --git a/hw/display/r300/r300_us.c b/hw/display/r300/r300_us.c
+index de540a6..7b044c2 100644
+--- a/hw/display/r300/r300_us.c
++++ b/hw/display/r300/r300_us.c
+@@ -911,7 +911,8 @@ static const char us_prelude2[] =
+ "                     r300_texl(tx, unit, fmt, bpp, e, filt, q, face, l1, lin, yuv), fract(l));\n"
+ "        }\n"
+ "    }\n"
+-"    return r300_tswz(hw, unit);\n"
++"    /* Component selectors are ignored for YUV formats. */\n"
++"    return fmt >= 0x13u && fmt <= 0x15u ? hw : r300_tswz(hw, unit);\n"
+ "}\n"
+ "\n"
+ "float r300_bfactor(uint f, vec4 src, vec4 dst, vec4 k, uint c)\n"
+diff --git a/tests/r300/test_fmt.m b/tests/r300/test_fmt.m
+index 385b0f0..7884971 100644
+--- a/tests/r300/test_fmt.m
++++ b/tests/r300/test_fmt.m
+@@ -208,6 +208,12 @@ static Target render_tex(uint32_t fmt, uint32_t swap, bool yuv, const void *texe
+             withBytes:texels bytesPerRow:pitch_bytes];
+     R300FSUniforms u = base_uniforms();
+     u.tex_info[0][0] = 1;
++    if (yuv) {
++        /* QuickTime leaves RGB selectors at X and alpha at ONE. YUV
++         * formats ignore these selectors and return converted components. */
++        u.tex_swz[0][0] = u.tex_swz[0][1] = u.tex_swz[0][2] = 0;
++        u.tex_swz[0][3] = 5;
++    }
+     u.tex_info[0][1] = pitch_bytes / vb;    /* view elements per row */
+     u.tex_info[0][2] = W;
+     u.tex_info[0][3] = H;
+@@ -429,9 +435,17 @@ int main(void)
+             CHECK(NEAR(o[0], o[1]) && NEAR(o[1], o[2]) && fabsf(o[0] - 0.5f) < 0.02f,
+                   "YUV grey %g %g %g", o[0], o[1], o[2]);
+             out4(&t, 13, 1, o);
+-            /* X = B, Y = G, Z = R */
+             CHECK(o[2] > 0.95f && o[1] < 0.05f && o[0] < 0.05f, "YUV red %g %g %g",
+                   o[0], o[1], o[2]);
++            for (int i = 0; i < W * H / 2; i++) {
++                uint8_t *b = tx + 4 * i;
++                uint8_t cb = b[0], y = b[1];
++                b[0] = b[2]; b[1] = b[3]; b[2] = cb; b[3] = y;
++            }
++            t = render_tex(0x14, 0, true, tx, W * 2, nearest);
++            out4(&t, 13, 1, o);
++            CHECK(o[2] > 0.95f && o[1] < 0.05f && o[0] < 0.05f && NEAR(o[3], 1.0f),
++                  "VYUY red with ignored selectors %g %g %g %g", o[0], o[1], o[2], o[3]);
+         }
+         /* W16Z16Y16X16 */
+         {
+-- 
+2.54.0 (Apple Git-157)

@@ -1,0 +1,73 @@
+From 41a68f6106e734530ea3cb255c4e341d12c3be76 Mon Sep 17 00:00:00 2001
+From: Vihaan Nathan <nathan.vihaan@gmail.com>
+Date: Mon, 28 Sep 2026 14:59:23 +1000
+Subject: [PATCH] ppc-mac-gpu metal: refuse non-Apple GPUs with a clear message
+
+The Metal renderer reads the pixels it blends into with framebuffer
+fetch and renders into linear textures of a shared buffer; the Intel and
+AMD GPUs of Intel Macs support neither, so it would fail later and
+obscurely.  Refuse at VRAM allocation and point to renderer=vulkan
+(MoltenVK), which needs neither.  tests/r300/run.sh falls back to
+MacPorts' prefix when there is no Homebrew.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/ppc-osx-vgpu/qemu 41a68f6106e734530ea3cb255c4e341d12c3be76
+---
+ hw/display/ppc_mac_gpu.c       |  3 ++-
+ hw/display/ppc_mac_gpu_metal.m | 13 +++++++++++++
+ tests/r300/run.sh              |  2 +-
+ 3 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index c2f0622..f2e4d61 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -12028,7 +12028,8 @@ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
+         s->metal_vram_ptr = ppc_mac_gpu_metal_alloc_vram(
+             s->vram_size, &s->metal_vram_opaque);
+         if (!s->metal_vram_ptr && rname) {
+-            error_setg(errp, "%s: renderer=metal unavailable (no Metal device)",
++            error_setg(errp, "%s: renderer=metal unavailable: it needs an "
++                       "Apple GPU (on an Intel Mac, use renderer=vulkan)",
+                        object_get_typename(obj));
+             return;
+         }
+diff --git a/hw/display/ppc_mac_gpu_metal.m b/hw/display/ppc_mac_gpu_metal.m
+index c336844..68f111b 100644
+--- a/hw/display/ppc_mac_gpu_metal.m
++++ b/hw/display/ppc_mac_gpu_metal.m
+@@ -71,6 +71,19 @@
+             qemu_log("ppc-mac-gpu-metal: no Metal device for VRAM alloc\n");
+             return NULL;
+         }
++        /*
++         * The shaders read the colour and depth they blend into with
++         * framebuffer fetch ([[color(n)]] inputs), and render into linear
++         * texture views of this shared buffer.  Only Apple GPUs do either;
++         * the Intel and AMD GPUs of Intel Macs need the Vulkan backend
++         * (MoltenVK), which works without them.
++         */
++        if (![dev supportsFamily:MTLGPUFamilyApple1]) {
++            qemu_log("ppc-mac-gpu-metal: %s is not an Apple GPU; the Metal "
++                     "renderer needs one (use renderer=vulkan)\n",
++                     [[dev name] UTF8String]);
++            return NULL;
++        }
+ 
+         /* Shared storage: CPU and GPU access the same physical memory.
+          * This is the key to zero-copy — guest CPU writes are instantly
+diff --git a/tests/r300/run.sh b/tests/r300/run.sh
+index 13357d5..7e09fd3 100755
+--- a/tests/r300/run.sh
++++ b/tests/r300/run.sh
+@@ -8,7 +8,7 @@ R=../../hw/display/r300
+ SRC="$R/r300_state.c $R/r300_pvs.c $R/r300_us.c $R/r300_draw.c"
+ 
+ # The shader toolchain: shaderc (GLSL -> SPIR-V) and SPIRV-Cross (-> MSL).
+-BREW=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
++BREW=$(brew --prefix 2>/dev/null || echo /opt/local)   # Homebrew, else MacPorts
+ export PKG_CONFIG_PATH="$BREW/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+ SPV="$R/r300_spirv.c $(pkg-config --cflags --libs shaderc spirv-cross-c)"
+ SPV="$SPV -lspirv-cross-msl -lspirv-cross-hlsl -lspirv-cross-cpp -lspirv-cross-reflect"
+-- 
+2.54.0 (Apple Git-157)

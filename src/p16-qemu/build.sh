@@ -32,7 +32,9 @@
 # (its folders under patches/ beside it); both for tests/p16/build.sh.
 # Needs: Xcode command line tools, Python 3.9 or later (QEMU's configure), and from Homebrew glib, pixman, pkgconf,
 # ninja and libslirp (--enable-slirp); with patches/openbios-ppc/ or g5, docker with the image OPENBIOS_IMAGE; with g5, git
-# and G5_OPENBIOS_TREE.
+# and G5_OPENBIOS_TREE; with vgpu, shaderc and spirv-cross from Homebrew (the series' hw/display/meson.build requires
+# both for the R300 fragment programs), and vulkan-loader with molten-vk when the device's renderer=vulkan is wanted
+# (found by pkg-config, optional).
 # Exits 0 when the fork is built and BUILD.txt written; 1 when a check refuses or a step fails; 2 on a usage error.
 set -euo pipefail
 

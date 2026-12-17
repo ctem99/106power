@@ -1,0 +1,72 @@
+From c70e583e1b7ac2102ed07fad203874d375a473b4 Mon Sep 17 00:00:00 2001
+From: Teufelhunden-0311 <semperfidelis316@hotmail.com>
+Date: Sun, 27 Sep 2026 15:11:13 -0700
+Subject: [PATCH] uninorth: widen the mac99 PCI hole so --vram 256 boots
+
+With 256 MB of VRAM the R300's BAR (two apertures, 512 MB) is aligned
+to 0xa0000000 and the register BAR lands at 0xc0000000, past the 1 GB
+hole (0x80000000-0xbfffffff).  The CPU cannot reach the registers,
+AppleMacRiscAGP logs "bad range 2(c0000000:00010000)", and Tiger hangs
+at the login window without ever submitting a CP packet.
+
+Widen the hole to 0x80000000-0xefffffff (nothing else lives there on
+mac99) and set the matching bits in kMacRISCPCIAddressSelect.
+
+Tested on an M1 Max with Tiger 10.4.11 (AI-assisted, Claude Code):
+--vram 256 boots with VRAM (Total) 512 MB, Quartz Extreme and Core
+Image Supported, and Chess renders; --vram 64/128 and --vga unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017Pk9QMPBQukT4LhwW4PvMt
+Origin: tools/qemu/ppc-osx-vgpu/qemu c70e583e1b7ac2102ed07fad203874d375a473b4
+---
+ hw/pci-host/uninorth.c | 20 +++++++++++---------
+ 1 file changed, 11 insertions(+), 9 deletions(-)
+
+diff --git a/hw/pci-host/uninorth.c b/hw/pci-host/uninorth.c
+index 1d21046..5af976e 100644
+--- a/hw/pci-host/uninorth.c
++++ b/hw/pci-host/uninorth.c
+@@ -221,15 +221,17 @@ static void pci_unin_main_init(Object *obj)
+                           "unin-pci-isa-mmio", 0x00800000);
+ 
+     /*
+-     * 1 GB (0x80000000-0xbfffffff) rather than the 256 MB of the stock
+-     * machine: a graphics card's VRAM BAR is aligned to its size, so 128 MB
+-     * pushes the register BAR to 0x90000000 and 256 MB further still, where
+-     * the CPU could not reach it through a 256 MB hole.  Nothing else lives
+-     * at 0x9xxxxxxx-0xbxxxxxxx on mac99.
++     * 1.75 GB (0x80000000-0xefffffff) rather than the 256 MB of the stock
++     * machine: a graphics card's VRAM BAR is aligned to its size, and the
++     * R300's BAR holds two apertures (2 x VRAM).  With 128 MB of VRAM the
++     * 256 MB BAR lands at 0x90000000 and the register BAR at 0xa0000000;
++     * with 256 MB the 512 MB BAR lands at 0xa0000000 and the register BAR
++     * at 0xc0000000, where the CPU could not reach it through a 1 GB hole.
++     * Nothing else lives at 0x9xxxxxxx-0xexxxxxxx on mac99.
+      */
+     memory_region_init_alias(&s->pci_hole, OBJECT(s),
+                              "unin-pci-hole", &s->pci_mmio,
+-                             0x80000000ULL, 0x40000000ULL);
++                             0x80000000ULL, 0x70000000ULL);
+ 
+     sysbus_init_mmio(sbd, &h->conf_mem);
+     sysbus_init_mmio(sbd, &h->data_mem);
+@@ -368,13 +370,13 @@ static void unin_main_pci_host_realize(PCIDevice *d, Error **errp)
+     /*
+      * Set kMacRISCPCIAddressSelect (0x48) register to indicate PCI
+      * memory space for Apple's AppleMacRiscPCI/AGP driver: the upper 16
+-     * bits select 256 MB regions, bit n for n * 256 MB.  Bits 8-11:
+-     * 0x80000000-0xbfffffff, matching the 1 GB hole above.
++     * bits select 256 MB regions, bit n for n * 256 MB.  Bits 8-14:
++     * 0x80000000-0xefffffff, matching the hole above.
+      */
+     d->config[0x48] = 0x0;
+     d->config[0x49] = 0x0;
+     d->config[0x4a] = 0x0;
+-    d->config[0x4b] = 0xf;
++    d->config[0x4b] = 0x7f;
+ 
+     if (((UNINMainPCIHost *)d)->agp_capable) {
+         unin_add_agp_capability(d, errp);
+-- 
+2.54.0 (Apple Git-157)

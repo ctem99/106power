@@ -1,0 +1,92 @@
+From 6304f011f18a4f4d2456488772114f1d5875a27c Mon Sep 17 00:00:00 2001
+From: Teufelhunden-0311 <106038146+Teufelhunden-0311@users.noreply.github.com>
+Date: Thu, 1 Oct 2026 23:16:53 -0700
+Subject: [PATCH] ppc-mac-gpu: reset the read pointer when the driver resets
+ the ring
+
+Mac OS X's ATI driver resets the command ring with CP_RB_CNTL's
+RB_RPTR_WR_ENA (bit 31) set, 0 written to CP_RB_RPTR_WR (0x71C), then
+WPTR = 0 -- the sequence the Linux radeon driver also uses on R100-R300.
+It does so at start-up and again later: three times in a Quake III
+timedemo run, the last as the game starts.  CP_RB_RPTR_WR was ignored,
+so the read pointer stayed where it was and WPTR = 0 made the rest of
+the ring look new: the CP replayed the previous lap.  Its IB packets
+pointed at buffers the driver had since refilled for newer, shorter
+frames and gave their old sizes, so the CP ran past the new commands
+into an older frame's leftovers, until a draw's inline index data
+parsed as a type-0 packet that kicked an IB of garbage, which kicked
+itself forever on the vCPU with the BQL held.  Seen as Quake III's
+timedemo hanging QEMU (black screen, window not responding) in about
+half the runs; whether the replayed lap is fatal depends on what it
+happens to hold.
+
+Load the read pointer from CP_RB_RPTR_WR while RB_RPTR_WR_ENA is set
+and write it back. Bump cp.epoch so a CP thread part-way through a copy
+of the old ring drops it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017Pk9QMPBQukT4LhwW4PvMt
+Origin: tools/qemu/ppc-osx-vgpu/qemu 6304f011f18a4f4d2456488772114f1d5875a27c
+---
+ hw/display/ppc_mac_gpu.c         | 25 +++++++++++++++++++++++++
+ include/hw/display/ppc_mac_gpu.h |  2 ++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index f5f22ae..568deee 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -1129,6 +1129,7 @@ static const char *ppc_mac_gpu_reg_name(hwaddr addr)
+     case R200_DP_MIX:              return "DP_MIX";
+     case R200_CP_RB_BASE:          return "CP_RB_BASE";
+     case R200_CP_RB_CNTL:          return "CP_RB_CNTL";
++    case R200_CP_RB_RPTR_WR:       return "CP_RB_RPTR_WR";
+     case R200_CP_RB_RPTR:          return "CP_RB_RPTR";
+     case R200_CP_RB_WPTR:          return "CP_RB_WPTR";
+     case R200_CP_ME_CNTL:          return "CP_ME_CNTL";
+@@ -11155,6 +11156,30 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
+         ppc_mac_gpu_rptr_writeback(s);
+         gpu_debug_log("CP_RING RPTR <- %u", val);
+         break;
++    case R200_CP_RB_RPTR_WR:
++        /*
++         * How the driver resets the ring: RB_CNTL with RB_RPTR_WR_ENA set,
++         * the new read pointer here (0), then WPTR = 0.  Mac OS X's ATI
++         * driver does it at start-up and again later (three times in a
++         * Quake III timedemo run, the last as the game starts).  Ignoring
++         * it left the read pointer where it was, so the WPTR = 0 that
++         * followed made the rest of the ring look new: the previous lap,
++         * replayed -- IBs whose buffers had since been refilled, run at
++         * their old sizes, until a draw's index data parsed as a packet
++         * that kicked an IB of garbage, which kicked itself forever.
++         * The CP thread may be part-way through a copy of the old ring;
++         * bump the epoch so it drops it.
++         */
++        if (s->regs.cp_rb_cntl & R200_RB_RPTR_WR_ENA) {
++            uint32_t rb_bufsz = s->regs.cp_rb_cntl & 0x3F;
++            uint32_t mask = rb_bufsz && rb_bufsz <= 25 ?
++                            (2U << rb_bufsz) - 1 : UINT32_MAX;
++            s->regs.cp_rb_rptr = val & mask;
++            cp.epoch++;
++            ppc_mac_gpu_rptr_writeback(s);
++            gpu_debug_log("CP_RING RPTR_WR <- %u", val);
++        }
++        break;
+     case R200_CP_RB_WPTR:
+         /* Normally the lock-free region takes this; MM_DATA lands here. */
+         gpu_debug_log("CP_RING WPTR <- %u (prev=%u, delta=%d)",
+diff --git a/include/hw/display/ppc_mac_gpu.h b/include/hw/display/ppc_mac_gpu.h
+index daa6221..71748cc 100644
+--- a/include/hw/display/ppc_mac_gpu.h
++++ b/include/hw/display/ppc_mac_gpu.h
+@@ -226,6 +226,8 @@ struct R200Vertex;
+ #define R200_CP_RB_RPTR               0x0710
+ #define R200_CP_RB_WPTR               0x0714
+ #define R200_CP_RB_WPTR_DELAY         0x0718
++#define R200_CP_RB_RPTR_WR            0x071C  /* when RB_CNTL.RB_RPTR_WR_ENA */
++#define R200_RB_RPTR_WR_ENA           (1u << 31)          /* in CP_RB_CNTL */
+ #define R200_CP_CSQ_CNTL              0x0740
+ /* 0x0770/0x0774 are SCRATCH_UMSK/SCRATCH_ADDR on R200 */
+ #define R200_SCRATCH_UMSK             0x0770
+-- 
+2.54.0 (Apple Git-157)

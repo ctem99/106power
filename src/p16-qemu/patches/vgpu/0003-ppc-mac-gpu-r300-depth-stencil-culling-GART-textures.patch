@@ -1,0 +1,1824 @@
+From 98fa7558ae408d27fd373ddc905de9f0dc4a5b4e Mon Sep 17 00:00:00 2001
+From: linuxkid473 <nathan.vihaan@gmail.com>
+Date: Sat, 26 Sep 2026 00:33:28 +1000
+Subject: [PATCH] ppc-mac-gpu r300: depth/stencil, culling, GART textures,
+ INDX_BUFFER, occlusion queries
+
+The OpenGL features 3D games need from the R300 path.
+
+Depth and stencil (ZB_CNTL, ZB_ZSTENCILCNTL, ZB_STENCILREFMASK,
+ZB_FORMAT, ZB_DEPTHOFFSET/PITCH): the guest depth buffer stays in VRAM
+in the card's layout, bound in place as colour attachment 1 (R32Uint for
+Z24S8, R16Uint for Z16), and the new r300_fs_z entry point tests and
+writes it in the shader, as the R200 path does, so CPU readbacks and
+2D fills stay coherent.  Z24S8 words hold Z in 31:8 and stencil in 7:0;
+DEPTHENDIAN swaps are honoured.  Stencil has ref/mask/write mask and
+separate back-face func/ops (STENCIL_FRONT_BACK) using [[front_facing]].
+Depth-less draws can share a pass that has a depth buffer (test and
+write off).  ZB_CNTL.STENCIL_FRONT_BACK alone, which the compositor
+leaves set, does not attach anything.  3D_CLEAR_ZMASK fills the buffer
+with ZB_DEPTHCLEARVALUE; 3D_CLEAR_HIZ is consumed.
+
+Culling (SU_CULL_MODE) maps to Metal's cull mode and winding; the card's
+FACE_CCW is on-screen counter-clockwise (Mesa maps gallium front_ccw to
+it directly), which is Metal's CounterClockwise for our clip-space
+positions.  Only polygon primitives cull.
+
+Textures in AGP/GART memory are copied out through the GART
+(r300_read_raw) and uploaded, instead of being left unbound.
+
+DRAW_INDX_2 with no inline indices waits for INDX_BUFFER (0x33), or
+takes one that came first, and reads 16/32-bit indices from VRAM or the
+GART.  VC_SWAP applies to index dwords as to all fetched data (per
+Mesa's big-endian notes); the first 16-bit index is the low half.
+
+Occlusion queries: writing ZB_ZPASS_DATA sets a Z-pass counter that
+draws then add to with an atomic in the shader (only while a query is
+open); writing ZB_ZPASS_ADDR stores it little-endian after the
+DEPTHENDIAN swap, for pipe 0 when SU_REG_DEST selects it (0 for other
+pipes, which the driver sums).
+
+$R300_DRAWLOG=path logs every draw's depth/cull/texture state and every
+other type-3 packet, for checking what an app programs.
+
+Tests: tests/r300/run.sh builds and runs everything.  test_zs renders
+through the generated r300_fs_z with Metal and checks depth, Z16,
+DEPTHENDIAN, stencil incl. write masks and two-sided, culling and the
+Z-pass count; test_features checks the state extraction and memory-
+indexed draws.  Not yet exercised in the guest.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Origin: tools/qemu/ppc-osx-vgpu/qemu 98fa7558ae408d27fd373ddc905de9f0dc4a5b4e
+---
+ hw/display/ppc_mac_gpu.c          | 288 ++++++++++++++++++++++++++-
+ hw/display/ppc_mac_gpu_metal.m    | 145 ++++++++++++--
+ hw/display/ppc_mac_gpu_renderer.h |   7 +
+ hw/display/r300/r300_draw.c       | 182 ++++++++++++-----
+ hw/display/r300/r300_draw.h       |  57 ++++++
+ hw/display/r300/r300_us.c         | 116 ++++++++++-
+ hw/display/r300/r300_us.h         |  11 +-
+ include/hw/display/ppc_mac_gpu.h  |   5 +
+ tests/r300/run.sh                 |  20 ++
+ tests/r300/test_features.c        | 177 +++++++++++++++++
+ tests/r300/test_zs.m              | 313 ++++++++++++++++++++++++++++++
+ 11 files changed, 1243 insertions(+), 78 deletions(-)
+ create mode 100755 tests/r300/run.sh
+ create mode 100644 tests/r300/test_features.c
+ create mode 100644 tests/r300/test_zs.m
+
+diff --git a/hw/display/ppc_mac_gpu.c b/hw/display/ppc_mac_gpu.c
+index b5c94e0..6a4488b 100644
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -2267,6 +2267,124 @@ static bool r300_read_raw(void *opaque, uint32_t gpu_addr, void *dst,
+     return true;
+ }
+ 
++static bool ppc_mac_gpu_gart_translate(PPCMacGPUState *s, uint32_t gpu_addr,
++                                        hwaddr *phys_addr);
++static bool ppc_mac_gpu_agp_translate(PPCMacGPUState *s, uint32_t gpu_addr,
++                                      hwaddr *phys_addr);
++
++/* A dword the card writes back to guest GPU memory (VRAM or AGP/GART),
++ * bytes as given (lowest address first). */
++static bool r300_write_raw(PPCMacGPUState *s, uint32_t gpu_addr,
++                           const uint8_t bytes[4])
++{
++    uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
++    hwaddr phys;
++
++    if (gpu_addr >= fb_base && (uint64_t)gpu_addr - fb_base + 4 <= s->vram_size) {
++        if (s->renderer && s->renderer->flush_r200) {
++            s->renderer->flush_r200(s->renderer_opaque);
++        }
++        memcpy((uint8_t *)memory_region_get_ram_ptr(&s->vram) +
++               (gpu_addr - fb_base), bytes, 4);
++        memory_region_set_dirty(&s->vram, gpu_addr - fb_base, 4);
++        return true;
++    }
++    if (ppc_mac_gpu_agp_translate(s, gpu_addr, &phys) ||
++        ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
++        cpu_physical_memory_write(phys, bytes, 4);
++        return true;
++    }
++    return false;
++}
++
++/* The card's endian swap modes (VC_SWAP, DEPTHENDIAN, ...). */
++static uint32_t r300_swap_mode(uint32_t v, unsigned mode)
++{
++    switch (mode & 3) {
++    case 1:  return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
++    case 2:  return bswap32(v);
++    case 3:  return (v << 16) | (v >> 16);
++    default: return v;
++    }
++}
++
++/*
++ * ZB_ZPASS_DATA / ZB_ZPASS_ADDR (occlusion queries).  Writing DATA sets
++ * the Z-pass counter; writing ADDR stores it at that GPU address, in the
++ * depth buffer's endian mode, for the pipes SU_REG_DEST selects.  The
++ * renderer counts every sample on one counter, which is reported as
++ * pipe 0's (the driver sums the pipes).
++ */
++static void r300_zpass_write(PPCMacGPUState *s, uint32_t addr, uint32_t val)
++{
++    PPCMacGPURenderer *r = s->renderer;
++
++    if (addr == 0x4F58) {
++        if (r && r->zpass_r300) {
++            r->zpass_r300(s->renderer_opaque, true, val);
++        }
++        s->r3_zpass_active = true;
++        return;
++    }
++    uint32_t dest = r300_reg(s->r3, 0x42C8);            /* SU_REG_DEST */
++    uint32_t n = (r && r->zpass_r300) ?
++                 r->zpass_r300(s->renderer_opaque, false, 0) : 0;
++    uint32_t w = r300_swap_mode((dest & 1) || !dest ? n : 0,
++                                (r300_reg(s->r3, 0x4F24) >> 19) & 3);
++    uint8_t b[4] = { w, w >> 8, w >> 16, w >> 24 };     /* card stores LE */
++
++    s->r3_zpass_active = false;
++    if (!r300_write_raw(s, val & ~3u, b)) {
++        qemu_log("ppc-mac-gpu r300: ZPASS_ADDR %08x not mapped\n", val);
++    }
++}
++
++/*
++ * 3D_CLEAR_ZMASK (0x32) marks every Z tile as holding ZB_DEPTHCLEARVALUE.
++ * Depth is kept uncompressed in memory here, so write the clear value
++ * over the buffer (the extent seen at earlier draws, else the scissor).
++ */
++static void r300_zmask_clear(PPCMacGPUState *s)
++{
++    uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
++    uint32_t off = r300_reg(s->r3, 0x4F20) & ~0x1Fu;
++    uint32_t pitch = r300_reg(s->r3, 0x4F24);
++    uint32_t bpp = (r300_reg(s->r3, 0x4F10) & 0xF) == 2 ? 4 : 2;
++    uint32_t rows = ((r300_reg(s->r3, 0x43E4) >> 13) & 0x1FFF);
++    uint32_t v = r300_swap_mode(r300_reg(s->r3, 0x4F28), (pitch >> 19) & 3);
++    uint64_t bpr = (uint64_t)(pitch & 0x3FFC) * bpp;
++    uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
++
++    rows = rows > 1440 ? rows - 1440 + 1 : 0;
++    if (s->r3_zb_offset == off && s->r3_zb_height > rows) {
++        rows = s->r3_zb_height;
++    }
++    if (off < fb_base || !bpr || !rows) {
++        return;
++    }
++    off -= fb_base;
++    if (off + bpr * rows > s->vram_size) {
++        rows = (s->vram_size - off) / bpr;
++    }
++    if (s->renderer && s->renderer->flush_r200) {
++        s->renderer->flush_r200(s->renderer_opaque);
++    }
++    for (uint64_t i = 0; i < bpr * rows; i += bpp) {
++        if (bpp == 4) {
++            stl_le_p(vram + off + i, v);
++        } else {
++            stw_le_p(vram + off + i, v);
++        }
++    }
++    memory_region_set_dirty(&s->vram, off, bpr * rows);
++    static int logged;
++    if (logged++ < 4) {
++        qemu_log("ppc-mac-gpu r300: 3D_CLEAR_ZMASK: depth at 0x%x, %u rows of "
++                 "%llu bytes <- %08x\n", off, rows, (unsigned long long)bpr,
++                 r300_reg(s->r3, 0x4F28));
++    }
++}
++
+ static bool r300_to_vram(PPCMacGPUState *s, uint32_t *addr, uint64_t len)
+ {
+     uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
+@@ -2292,13 +2410,66 @@ static void r300_warn_once(const char *what, const char *detail)
+     }
+ }
+ 
++/* $R300_DRAWLOG: one line per draw (and per other type-3 packet) with the
++ * state that decides depth, culling, tiling and texturing; capped. */
++static FILE *r300_drawlog(void)
++{
++    static FILE *f;
++    static int init;
++    static unsigned lines;
++
++    if (!init) {
++        const char *p = getenv("R300_DRAWLOG");
++        init = 1;
++        f = p ? fopen(p, "w") : NULL;
++    }
++    if (f && ++lines > 200000) {
++        fclose(f);
++        f = NULL;
++    }
++    return f;
++}
++
++static void r300_drawlog_draw(PPCMacGPUState *s, uint32_t opcode,
++                              const uint32_t *d, uint32_t body_dw)
++{
++    FILE *f = r300_drawlog();
++    const R300State *r = s->r3;
++
++    if (!f) {
++        return;
++    }
++    fprintf(f, "D%llu op%02x vf=%08x n=%u rt=%08x/%08x zb=%x zs=%08x rm=%08x "
++            "zf=%x zo=%08x zp=%08x bw=%x cull=%x pm=%x vte=%x vc=%x cb=%08x "
++            "ab=%08x cm=%x af=%x ten=%x",
++            (unsigned long long)r->draws, opcode, body_dw ? d[0] : 0, body_dw,
++            r300_reg(r, 0x4E28), r300_reg(r, 0x4E38), r300_reg(r, 0x4F00),
++            r300_reg(r, 0x4F04), r300_reg(r, 0x4F08), r300_reg(r, 0x4F10),
++            r300_reg(r, 0x4F20), r300_reg(r, 0x4F24), r300_reg(r, 0x4F1C),
++            r300_reg(r, 0x42B8), r300_reg(r, 0x4288), r300_reg(r, 0x20B0),
++            r300_reg(r, 0x2140), r300_reg(r, 0x4E04), r300_reg(r, 0x4E08),
++            r300_reg(r, 0x4E0C), r300_reg(r, 0x4BD4), r300_reg(r, 0x4104));
++    for (int t = 0; t < 16; t++) {
++        if (r300_reg(r, 0x4104) & (1u << t)) {
++            fprintf(f, " t%d=%08x/%08x/%08x/%08x/%08x", t,
++                    r300_reg(r, 0x4540 + 4 * t), r300_reg(r, 0x4480 + 4 * t),
++                    r300_reg(r, 0x44C0 + 4 * t), r300_reg(r, 0x4500 + 4 * t),
++                    r300_reg(r, 0x4400 + 4 * t));
++        }
++    }
++    fprintf(f, "\n");
++    fflush(f);
++}
++
+ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+-                        uint32_t body_dw)
++                        uint32_t body_dw, const R300Indices *idx)
+ {
+     R300DrawPacket pkt;
+     const char *err;
+     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+ 
++    r300_drawlog_draw(s, opcode, d, body_dw);
++
+     if (s->r3_dump) {
+         /* Each distinct texture setup once, for format/layout work. */
+         static GHashTable *seen_tex;
+@@ -2374,8 +2545,11 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+             g_free(key);
+         }
+     }
+-    bool build_ok = r300_draw_build(s->r3, &s->r3_arrays, opcode, d, body_dw,
+-                                    r300_read_raw, s, &pkt, &err);
++    bool build_ok = idx ?
++        r300_draw_build_indexed(s->r3, &s->r3_arrays, d[0], idx, r300_read_raw,
++                                s, &pkt, &err) :
++        r300_draw_build(s->r3, &s->r3_arrays, opcode, d, body_dw,
++                        r300_read_raw, s, &pkt, &err);
+     if (s->r3_dump && g_r300_arm_rt &&
+         (r300_reg(s->r3, 0x4E28) & ~0x1Fu) == g_r300_arm_rt) {
+         fprintf(s->r3_dump, "TRY op %02x vf %08x ok %d err %s tex0 en %u off %06x "
+@@ -2415,7 +2589,7 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+         return;
+     }
+     if (pkt.warn & R300_WARN_PVS)      r300_warn_once("vertex program uses unimplemented features", NULL);
+-    if (pkt.warn & R300_WARN_DEPTH)    r300_warn_once("depth/stencil not implemented yet", NULL);
++    if (pkt.warn & R300_WARN_DEPTH)    r300_warn_once("depth format 13E3 or reserved: treated as integer Z", NULL);
+     if (pkt.warn & R300_WARN_TEXFMT)   r300_warn_once("texture format not implemented yet", NULL);
+     if (pkt.warn & R300_WARN_VTXFMT)   r300_warn_once("vertex format not implemented", NULL);
+     if (pkt.warn & R300_WARN_VARYINGS) r300_warn_once("too many interpolants", NULL);
+@@ -2428,15 +2602,49 @@ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+     }
+     for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
+         R300TexDesc *td = &pkt.tex[t];
+-        if (td->bound &&
+-            !r300_to_vram(s, &td->gpu_addr, (uint64_t)td->pitch_bytes *
+-                          (td->kind >= R300_TEXK_DXT1 ? (td->height + 3) / 4
+-                                                      : td->height))) {
+-            r300_warn_once("texture outside VRAM (AGP textures not yet)", NULL);
++        uint64_t tlen = (uint64_t)td->pitch_bytes *
++                        (td->kind >= R300_TEXK_DXT1 ? (td->height + 3) / 4
++                                                    : td->height);
++        if (!td->bound) {
++            continue;
++        }
++        uint32_t ga = td->gpu_addr;
++        if (r300_to_vram(s, &td->gpu_addr, tlen)) {
++            continue;
++        }
++        /* AGP/GART texture: copy the texels out of guest memory (freed
++         * by r300_draw_free with free()). */
++        td->host_data = tlen && tlen <= 64 * 1024 * 1024 ? malloc(tlen) : NULL;
++        if (!td->host_data || !r300_read_raw(s, ga, td->host_data, tlen)) {
++            r300_warn_once("texture outside VRAM and the GART", NULL);
++            free(td->host_data);
++            td->host_data = NULL;
+             td->bound = false;
+             pkt.uniforms.tex_info[t][0] = 0;
++            continue;
++        }
++        static bool said;
++        if (!said) {
++            said = true;
++            qemu_log("ppc-mac-gpu r300: texture in AGP/GART memory at %08x "
++                     "(%ux%u), read through the GART\n", ga, td->width, td->height);
+         }
+     }
++    if (pkt.depth.attach) {
++        uint32_t zo = pkt.depth.gpu_addr;
++        if (!r300_to_vram(s, &pkt.depth.gpu_addr,
++                          (uint64_t)pkt.depth.pitch * pkt.depth.bpp * pkt.rt_height)) {
++            r300_warn_once("depth buffer outside VRAM", NULL);
++            pkt.depth.attach = false;
++        } else {
++            if (s->r3_zb_offset != zo) {
++                s->r3_zb_offset = zo;
++                s->r3_zb_height = 0;
++            }
++            s->r3_zb_height = MAX(s->r3_zb_height, pkt.rt_height);
++        }
++    }
++    pkt.uniforms.zpass_count = s->r3_zpass_active;
+     if (s->renderer && s->renderer->draw_r300) {
+         bool need_bql = !bql_locked();
+ 
+@@ -2587,6 +2795,11 @@ static bool ppc_mac_gpu_r300_packet3(PPCMacGPUState *s, uint32_t opcode,
+         fprintf(s->r3_dump ? s->r3_dump : stderr, "T3 %02x n=%u %08x %08x\n", opcode,
+                 body_dw, body_dw ? d[0] : 0, body_dw > 1 ? d[1] : 0);
+     }
++    if (!draw && r300_drawlog()) {
++        fprintf(r300_drawlog(), "P op%02x n=%u %08x %08x %08x %08x\n", opcode,
++                body_dw, body_dw ? d[0] : 0, body_dw > 1 ? d[1] : 0,
++                body_dw > 2 ? d[2] : 0, body_dw > 3 ? d[3] : 0);
++    }
+     if (opcode == 0x2F) {
+         /* 3D_LOAD_VBPNTR loads the VAP_VTX_NUM_ARRAYS / AOS registers
+          * (0x20C0 on); Apple's driver often writes them directly. */
+@@ -2595,6 +2808,58 @@ static bool ppc_mac_gpu_r300_packet3(PPCMacGPUState *s, uint32_t opcode,
+         }
+         return true;
+     }
++    if (opcode == 0x32) {                   /* 3D_CLEAR_ZMASK */
++        r300_zmask_clear(s);
++        return true;
++    }
++    if (opcode == 0x37) {                   /* 3D_CLEAR_HIZ: no HiZ kept */
++        return true;
++    }
++    /*
++     * Indices from memory: DRAW_INDX_2 carries only VAP_VF_CNTL (PRIM_WALK
++     * = indices) and INDX_BUFFER says where they are (Mesa emits the draw
++     * first; take either order).
++     */
++    bool indx_mem = opcode == 0x36 && body_dw == 1 && ((d[0] >> 4) & 3) == 1 &&
++                    (d[0] >> 16) != 0;
++    if (opcode == 0x33 || (indx_mem && s->r3_indx_buf_pending)) {
++        uint32_t vf, ib[3];
++        if (opcode == 0x33) {
++            if (body_dw < 3) {
++                return true;
++            }
++            memcpy(ib, d, sizeof(ib));
++            if (!s->r3_indx_vf) {
++                memcpy(s->r3_indx_buf, ib, sizeof(ib));
++                s->r3_indx_buf_pending = true;
++                return true;
++            }
++            vf = s->r3_indx_vf;
++        } else {
++            memcpy(ib, s->r3_indx_buf, sizeof(ib));
++            vf = d[0];
++        }
++        s->r3_indx_vf = 0;
++        s->r3_indx_buf_pending = false;
++
++        /* ib: ONE_REG_WR | dst (VAP_PORT_IDX0 >> 2), GPU address, dwords */
++        uint32_t ndw = MIN(ib[2] & 0xFFFFFF, 4u * 1024 * 1024);
++        uint32_t *idx_dw = g_try_malloc(MAX(ndw, 1u) * 4);
++        if (!idx_dw || !r300_read_raw(s, ib[1] & ~3u, idx_dw, ndw * 4)) {
++            r300_warn_once("INDX_BUFFER outside VRAM and the GART", NULL);
++            g_free(idx_dw);
++            return true;
++        }
++        R300Indices idx = { idx_dw, ndw };
++        s->r3->draws++;
++        r300_render(s, 0x36, &vf, 1, &idx);
++        g_free(idx_dw);
++        return true;
++    }
++    if (indx_mem) {
++        s->r3_indx_vf = d[0];               /* wait for INDX_BUFFER */
++        return true;
++    }
+     if (!draw) {
+         return false;
+     }
+@@ -2647,7 +2912,7 @@ static bool ppc_mac_gpu_r300_packet3(PPCMacGPUState *s, uint32_t opcode,
+         fprintf(s->r3_dump, "\n");
+         r300_state_dump(s->r3, s->r3_dump);
+     }
+-    r300_render(s, opcode, d, body_dw);
++    r300_render(s, opcode, d, body_dw, NULL);
+     return true;
+ }
+ 
+@@ -9457,6 +9722,9 @@ static void ppc_mac_gpu_mmio_write(void *opaque, hwaddr addr,
+ 
+     if (s->r3 && r300_state_owns(addr)) {
+         r300_state_write(s->r3, addr, val);
++        if (addr == 0x4F58 || addr == 0x4F5C) {
++            r300_zpass_write(s, addr, val);
++        }
+     }
+     if (s->r300 && addr == 0x0AB0) {
+         s->r300_aic_pt_base = val & ~0xFFFu;    /* PCI GART table base */
+diff --git a/hw/display/ppc_mac_gpu_metal.m b/hw/display/ppc_mac_gpu_metal.m
+index 783794a..c4dbd47 100644
+--- a/hw/display/ppc_mac_gpu_metal.m
++++ b/hw/display/ppc_mac_gpu_metal.m
+@@ -7340,10 +7340,17 @@ static void r300_metal_warn(uint32_t bit, const char *msg)
+     }
+ }
+ 
++/*
++ * zfmt: MTLPixelFormatInvalid for a colour-only pass (r300_fs), else the
++ * format of the depth/stencil buffer bound as colour attachment 1
++ * (r300_fs_z).
++ */
+ static id<MTLRenderPipelineState> r300_pipeline(id<MTLDevice> dev,
+-                                                const char *msl)
++                                                const char *msl,
++                                                MTLPixelFormat zfmt)
+ {
+-    NSString *key = [NSString stringWithUTF8String:msl];
++    NSString *src = [NSString stringWithUTF8String:msl];
++    NSString *key = [src stringByAppendingFormat:@"\n// %lu\n", (unsigned long)zfmt];
+     id<MTLRenderPipelineState> p;
+     NSError *err = nil;
+ 
+@@ -7354,7 +7361,7 @@ static void r300_metal_warn(uint32_t bit, const char *msg)
+     if (p) {
+         return p;
+     }
+-    id<MTLLibrary> lib = [dev newLibraryWithSource:key options:nil error:&err];
++    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+     if (!lib) {
+         qemu_log("ppc-mac-gpu r300: shader compile failed: %s\n%s\n",
+                  err.localizedDescription.UTF8String, msl);
+@@ -7362,8 +7369,10 @@ static void r300_metal_warn(uint32_t bit, const char *msg)
+     }
+     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+     pd.vertexFunction = [[lib newFunctionWithName:@"r300_vs"] autorelease];
+-    pd.fragmentFunction = [[lib newFunctionWithName:@"r300_fs"] autorelease];
++    pd.fragmentFunction = [[lib newFunctionWithName:
++        zfmt == MTLPixelFormatInvalid ? @"r300_fs" : @"r300_fs_z"] autorelease];
+     pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++    pd.colorAttachments[1].pixelFormat = zfmt;
+     p = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+     [pd release];
+     [lib release];
+@@ -7381,6 +7390,36 @@ static void r300_metal_warn(uint32_t bit, const char *msg)
+     return p;
+ }
+ 
++/* ZB_ZPASS counter, bound at fragment buffer 1 of every R300 draw. */
++static id<MTLBuffer> g_r300_zpass;
++
++static id<MTLBuffer> r300_zpass_buf(id<MTLDevice> dev)
++{
++    if (!g_r300_zpass) {
++        g_r300_zpass = [dev newBufferWithLength:16
++                                        options:MTLResourceStorageModeShared];
++        memset(g_r300_zpass.contents, 0, 16);
++    }
++    return g_r300_zpass;
++}
++
++static uint32_t metal_zpass_r300(void *opaque, bool reset, uint32_t value)
++{
++    PPCMacGPUMetalState *st = opaque;
++    uint32_t v;
++
++    if (!st || !st->vramBuffer) {
++        return 0;
++    }
++    metal_flush_r200(st);
++    uint32_t *c = r300_zpass_buf(st->vramBuffer.device).contents;
++    v = c[0];
++    if (reset) {
++        c[0] = value;
++    }
++    return v;
++}
++
+ static MTLSamplerAddressMode r300_wrap(uint32_t w)
+ {
+     switch (w & 7) {
+@@ -7501,7 +7540,7 @@ static void r300_decode16(uint32_t fmt, uint16_t v, uint8_t out[4])
+     uint64_t hi = lo + (uint64_t)td->pitch_bytes * r300_tex_rows(td);
+     MTLPixelFormat pf;
+ 
+-    if (hi > vram_size) {
++    if (!td->host_data && hi > vram_size) {
+         r300_metal_warn(2, "texture outside VRAM");
+         return nil;
+     }
+@@ -7511,6 +7550,17 @@ static void r300_decode16(uint32_t fmt, uint16_t v, uint8_t out[4])
+     case R300_TEXK_RG8:   pf = MTLPixelFormatRG8Unorm; break;
+     default:              pf = MTLPixelFormatInvalid; break;
+     }
++    if (pf != MTLPixelFormatInvalid && td->host_data) {
++        /* Copied out of the GART by the device: upload as it lies. */
++        MTLTextureDescriptor *d = [MTLTextureDescriptor
++            texture2DDescriptorWithPixelFormat:pf width:td->width
++                                        height:td->height mipmapped:NO];
++        d.usage = MTLTextureUsageShaderRead;
++        id<MTLTexture> t = [[dev newTextureWithDescriptor:d] autorelease];
++        [t replaceRegion:MTLRegionMake2D(0, 0, td->width, td->height)
++             mipmapLevel:0 withBytes:td->host_data bytesPerRow:td->pitch_bytes];
++        return t;
++    }
+     if (pf != MTLPixelFormatInvalid) {
+         /* Zero-copy view over VRAM. */
+         NSUInteger align = [dev minimumLinearTextureAlignmentForPixelFormat:pf];
+@@ -7525,10 +7575,10 @@ static void r300_decode16(uint32_t fmt, uint16_t v, uint8_t out[4])
+ 
+     /* Converted or copied: the CPU reads VRAM, so finish pending draws
+      * that write it first. */
+-    if (r200_batch_conflict(lo, hi, NULL)) {
++    if (!td->host_data && r200_batch_conflict(lo, hi, NULL)) {
+         metal_flush_r200(st);
+     }
+-    const uint8_t *src = vram_ptr + td->gpu_addr;
++    const uint8_t *src = td->host_data ? td->host_data : vram_ptr + td->gpu_addr;
+     uint32_t w = td->width, h = td->height;
+ 
+     if (td->kind == R300_TEXK_CONVERT16) {
+@@ -7602,11 +7652,28 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+         g_r300_dummy = [dev newTextureWithDescriptor:td];
+     }
+ 
++    if ((pkt->cull & (R300_CULL_FRONT | R300_CULL_BACK)) ==
++        (R300_CULL_FRONT | R300_CULL_BACK)) {
++        return 0;                       /* every polygon culled */
++    }
++
+     @autoreleasepool {
+-        id<MTLRenderPipelineState> pipe = r300_pipeline(dev, pkt->msl);
+-        if (!pipe) {
+-            return -1;
++        /* Depth/stencil buffer in place, as colour attachment 1. */
++        const R300DepthDesc *zd = &pkt->depth;
++        MTLPixelFormat zpf = zd->bpp == 2 ? MTLPixelFormatR16Uint
++                                          : MTLPixelFormatR32Uint;
++        R200TexKey dk = { zd->gpu_addr, pkt->rt_width, pkt->rt_height,
++                          zd->pitch * zd->bpp, (uint32_t)zpf };
++        bool want_ds = zd->attach;
++        if (want_ds) {
++            NSUInteger za = [dev minimumLinearTextureAlignmentForPixelFormat:zpf];
++            if (zd->pitch < pkt->rt_width || (dk.offset % za) || (dk.pitch % za) ||
++                (uint64_t)dk.offset + (uint64_t)dk.pitch * dk.height > vram_size) {
++                r300_metal_warn(16, "depth buffer not usable in place");
++                want_ds = false;
++            }
+         }
++        uint64_t dlo = dk.offset, dhi = dlo + (uint64_t)dk.pitch * dk.height;
+ 
+         id<MTLTexture> tex[R300_NUM_TEX_UNITS];
+         id<MTLSamplerState> smp[R300_NUM_TEX_UNITS];
+@@ -7631,11 +7698,13 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+         R200TexKey rk = { pkt->rt_gpu_addr, pkt->rt_width, pkt->rt_height, bpr,
+                           (uint32_t)pf };
+         uint64_t rlo = pkt->rt_gpu_addr, rhi = rlo + (uint64_t)bpr * pkt->rt_height;
+-        bool conflict = g_r200_nwritten == R200_MAX_WRITTEN ||
++        bool conflict = g_r200_nwritten >= R200_MAX_WRITTEN - 1 ||
+                         r200_batch_conflict(rlo, rhi, &rk) ||
+-                        r300_read_conflict(rlo, rhi, &rk);
++                        r300_read_conflict(rlo, rhi, &rk) ||
++                        (want_ds && (r200_batch_conflict(dlo, dhi, &dk) ||
++                                     r300_read_conflict(dlo, dhi, &dk)));
+         for (int t = 0; t < R300_NUM_TEX_UNITS && !conflict; t++) {
+-            if (u.tex_info[t][0]) {
++            if (u.tex_info[t][0] && !pkt->tex[t].host_data) {
+                 conflict = r200_batch_conflict(pkt->tex[t].gpu_addr,
+                     pkt->tex[t].gpu_addr + (uint64_t)pkt->tex[t].pitch_bytes *
+                     r300_tex_rows(&pkt->tex[t]), NULL);
+@@ -7648,8 +7717,15 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+         if (!g_r200_cb) {
+             g_r200_cb = r200_new_cb(st);
+         }
++        /* A pass is keyed by its colour buffer and, when it has one, its
++         * depth buffer.  Depth-less draws may run in a pass with depth
++         * (test and write off); depth draws need their own buffer bound. */
++        bool enc_ds = g_r200_enc_depth_off != ~0u;
+         if (g_r200_enc && (!g_r300_enc_mine ||
+-                           memcmp(&g_r200_enc_key, &rk, sizeof(rk)))) {
++                           memcmp(&g_r200_enc_key, &rk, sizeof(rk)) ||
++                           (want_ds && (!enc_ds || g_r200_enc_depth_off != dk.offset ||
++                                        g_r200_enc_depth_pitch != zd->pitch ||
++                                        g_r200_enc_depth_z16 != (zd->bpp == 2))))) {
+             [g_r200_enc endEncoding];
+             [g_r200_enc release];
+             g_r200_enc = nil;
+@@ -7660,23 +7736,58 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+                 r300_metal_warn(4, "render target view failed");
+                 return -1;
+             }
++            id<MTLTexture> ztex = want_ds ? r200_view(st, dk, zpf, true) : nil;
++            if (want_ds && !ztex) {
++                r300_metal_warn(32, "depth buffer view failed");
++                want_ds = false;
++            }
+             MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+             rp.colorAttachments[0].texture = rt;
+             rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++            if (ztex) {
++                rp.colorAttachments[1].texture = ztex;
++                rp.colorAttachments[1].loadAction = MTLLoadActionLoad;
++                rp.colorAttachments[1].storeAction = MTLStoreActionStore;
++                g_r200_enc_depth_off = dk.offset;
++                g_r200_enc_depth_pitch = zd->pitch;
++                g_r200_enc_depth_z16 = zd->bpp == 2;
++                r200_note_written(dlo, dhi, &dk);
++            } else {
++                g_r200_enc_depth_off = ~0u;
++            }
+             g_r200_enc = [[g_r200_cb renderCommandEncoderWithDescriptor:rp] retain];
+             [g_r200_enc setDepthClipMode:MTLDepthClipModeClamp];
+             [g_r200_enc setViewport:(MTLViewport){ 0, 0, pkt->rt_width,
+                                                   pkt->rt_height, 0, 1 }];
+             g_r200_enc_key = rk;
+-            g_r200_enc_depth_off = ~0u;
+             g_r300_enc_mine = true;
+             g_r200_stat_passes++;
+             r200_note_written(rlo, rhi, &rk);
+         }
++        enc_ds = g_r200_enc_depth_off != ~0u;
++        MTLPixelFormat pass_zpf = !enc_ds ? MTLPixelFormatInvalid :
++                                  g_r200_enc_depth_z16 ? MTLPixelFormatR16Uint
++                                                       : MTLPixelFormatR32Uint;
++        if (enc_ds && !want_ds) {
++            /* keep the pass's buffer as it is */
++            u.zinfo[0] = 0;
++            u.zinfo[3] = g_r200_enc_depth_z16 ? R300_ZFMT_Z16 : 0;
++        }
++        id<MTLRenderPipelineState> pipe = r300_pipeline(dev, pkt->msl, pass_zpf);
++        if (!pipe) {
++            return -1;
++        }
+         id<MTLRenderCommandEncoder> enc = g_r200_enc;
+         [enc setRenderPipelineState:pipe];
+         [enc setScissorRect:(MTLScissorRect){ sx0, sy0, sx1 - sx0, sy1 - sy0 }];
++        /* SU_CULL_MODE; the winding also decides [[front_facing]] for
++         * two-sided stencil. */
++        [enc setFrontFacingWinding:r300_front_ccw(pkt->cull) ?
++                                   MTLWindingCounterClockwise : MTLWindingClockwise];
++        [enc setCullMode:(pkt->cull & R300_CULL_FRONT) ? MTLCullModeFront :
++                         (pkt->cull & R300_CULL_BACK) ? MTLCullModeBack
++                                                      : MTLCullModeNone];
+ 
+         size_t vbytes = (size_t)pkt->num_verts * sizeof(R300Vertex);
+         id<MTLBuffer> vb = nil;
+@@ -7692,6 +7803,7 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+             [one release];
+         }
+         [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
++        [enc setFragmentBuffer:r300_zpass_buf(dev) offset:0 atIndex:1];
+         for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
+             [enc setFragmentTexture:tex[t] atIndex:t];
+             [enc setFragmentSamplerState:smp[t] atIndex:t];
+@@ -7702,7 +7814,7 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+                 vertexStart:0 vertexCount:pkt->num_verts];
+         g_r200_stat_draws++;
+         for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
+-            if (u.tex_info[t][0]) {
++            if (u.tex_info[t][0] && !pkt->tex[t].host_data) {
+                 r200_note_read(pkt->tex[t].gpu_addr, pkt->tex[t].gpu_addr +
+                                (uint64_t)pkt->tex[t].pitch_bytes *
+                                r300_tex_rows(&pkt->tex[t]));
+@@ -7724,6 +7836,7 @@ static int metal_draw_r300(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+     .srt_write_through = metal_srt_write_through,
+     .draw_r200         = metal_draw_r200,
+     .draw_r300         = metal_draw_r300,
++    .zpass_r300        = metal_zpass_r300,
+     .flush_r200        = metal_flush_r200,
+     .submit_r200       = metal_submit_r200,
+     .fill_notify_r200  = metal_fill_notify_r200,
+diff --git a/hw/display/ppc_mac_gpu_renderer.h b/hw/display/ppc_mac_gpu_renderer.h
+index 6181e03..503b6dc 100644
+--- a/hw/display/ppc_mac_gpu_renderer.h
++++ b/hw/display/ppc_mac_gpu_renderer.h
+@@ -322,6 +322,13 @@ typedef struct PPCMacGPURenderer {
+     int (*draw_r300)(void *opaque, uint8_t *vram_ptr, uint64_t vram_size,
+                      const struct R300DrawPacket *pkt);
+ 
++    /*
++     * The R300 Z-pass (occlusion) counter that draws with
++     * uniforms.zpass_count set add to.  Finishes batched work first, then
++     * returns the count; with reset, sets it to value (ZB_ZPASS_DATA).
++     */
++    uint32_t (*zpass_r300)(void *opaque, bool reset, uint32_t value);
++
+     /*
+      * Finish all batched draw_r200 work.  The device calls this before any
+      * CPU-side access to VRAM that 3D rendering may have written.
+diff --git a/hw/display/r300/r300_draw.c b/hw/display/r300/r300_draw.c
+index bc4e360..6de163c 100644
+--- a/hw/display/r300/r300_draw.c
++++ b/hw/display/r300/r300_draw.c
+@@ -46,7 +46,13 @@
+ #define RB3D_BLEND_COLOR            0x4E10
+ #define RB3D_COLOROFFSET0           0x4E28
+ #define RB3D_COLORPITCH0            0x4E38
++#define SU_CULL_MODE                0x42B8
+ #define ZB_CNTL                     0x4F00
++#define ZB_ZSTENCILCNTL             0x4F04
++#define ZB_STENCILREFMASK           0x4F08
++#define ZB_FORMAT                   0x4F10
++#define ZB_DEPTHOFFSET              0x4F20
++#define ZB_DEPTHPITCH               0x4F24
+ #define GA_POINT_S0                 0x4200  /* then T0, S1, T1 */
+ #define GA_POINT_T0                 0x4204
+ #define GA_POINT_S1                 0x4208
+@@ -484,6 +490,37 @@ static void set_textures(const R300State *st, R300DrawPacket *pkt)
+     }
+ }
+ 
++static void set_depth(const R300State *st, R300DrawPacket *pkt)
++{
++    uint32_t cntl = r300_reg(st, ZB_CNTL);
++    uint32_t fmt = r300_reg(st, ZB_FORMAT) & 0xF;
++    uint32_t pitch = r300_reg(st, ZB_DEPTHPITCH);
++    R300DepthDesc *z = &pkt->depth;
++    R300FSUniforms *u = &pkt->uniforms;
++
++    memset(z, 0, sizeof(*z));
++    /* STENCIL_ENABLE or Z_ENABLE; Z_WRITE_ENABLE alone does nothing. */
++    if (!(cntl & 3)) {
++        return;
++    }
++    z->attach = true;
++    z->gpu_addr = r300_reg(st, ZB_DEPTHOFFSET) & ~0x1Fu;
++    z->pitch = pitch & 0x3FFC;
++    z->format = fmt;
++    z->bpp = fmt == 2 ? 4 : 2;
++    if (fmt > 2) {
++        pkt->warn |= R300_WARN_DEPTH;       /* reserved format: as Z24S8 */
++        z->bpp = 4;
++    } else if (fmt == 1) {
++        pkt->warn |= R300_WARN_DEPTH;       /* 13E3 float: kept as 16-bit unorm */
++    }
++    u->zinfo[0] = cntl;
++    u->zinfo[1] = r300_reg(st, ZB_ZSTENCILCNTL);
++    u->zinfo[2] = r300_reg(st, ZB_STENCILREFMASK);
++    u->zinfo[3] = ((pitch >> 19) & R300_ZFMT_ENDIAN_MASK) |
++                  (z->bpp == 2 ? R300_ZFMT_Z16 : 0);
++}
++
+ static void viewport_xform(const R300State *st, const R300DrawPacket *pkt,
+                            const float c[4], float p[4])
+ {
+@@ -515,8 +552,8 @@ static void viewport_xform(const R300State *st, const R300DrawPacket *pkt,
+ }
+ 
+ /* Emit a primitive list as expanded triangles/lines/points. */
+-static uint32_t assemble(unsigned prim, uint32_t n, uint32_t *list,
+-                         uint32_t *cls)
++uint32_t r300_assemble(unsigned prim, uint32_t n, uint32_t *list,
++                       uint32_t *cls)
+ {
+     uint32_t m = 0;
+ 
+@@ -573,15 +610,18 @@ static uint32_t assemble(unsigned prim, uint32_t n, uint32_t *list,
+     return m;
+ }
+ 
+-bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+-                     uint32_t opcode, const uint32_t *d, uint32_t ndw,
+-                     R300ReadFn read, void *opaque,
+-                     R300DrawPacket *pkt, const char **err)
++/*
++ * Everything after vertex ordering.  order[] (n entries, malloc'd) is
++ * taken over; immd is the DRAW_IMMD_2 vertex data or NULL.
++ */
++static bool draw_core(const R300State *st, const R300Arrays *arr,
++                      uint32_t vf, uint32_t *order, uint32_t n,
++                      const uint32_t *immd, uint32_t immd_dw,
++                      R300ReadFn read, void *opaque,
++                      R300DrawPacket *pkt, const char **err)
+ {
+-    uint32_t vf, prim, n, nidx = 0;
+-    const uint32_t *payload = d + 1;
+-    uint32_t payload_dw = ndw ? ndw - 1 : 0;
+-    uint32_t *order = NULL, *list = NULL;
++    uint32_t prim, nidx = 0;
++    uint32_t *list = NULL;
+     Fetch f = { 0 };
+     Layout lay;
+     Route route;
+@@ -594,19 +634,7 @@ bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+     R300PVSProgram prog;
+     float consts[256][4];
+ 
+-    memset(pkt, 0, sizeof(*pkt));
+-    *err = NULL;
+-    if (ndw < 1) {
+-        *err = "empty draw packet";
+-        return false;
+-    }
+-    vf = d[0];
+     prim = vf & 0xF;
+-    n = vf >> 16;
+-    if (!n) {
+-        *err = "no vertices";
+-        return false;
+-    }
+ 
+     /* Colour buffer */
+     pkt->rt_gpu_addr = r300_reg(st, RB3D_COLOROFFSET0) & ~0x1Fu;
+@@ -615,6 +643,7 @@ bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+     if (pkt->rt_format != 6) {
+         pkt->warn |= R300_WARN_RTFMT;
+         *err = "colour buffer format not supported";
++        free(order);
+         return false;
+     }
+     pkt->scissor[0] = ((tl & 0x1FFF) > SC_COORD_BIAS) ? (tl & 0x1FFF) - SC_COORD_BIAS : 0;
+@@ -628,14 +657,16 @@ bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+     pkt->rt_height = pkt->scissor[3];
+     if (!pkt->rt_width || !pkt->rt_height) {
+         *err = "empty colour buffer";
++        free(order);
+         return false;
+     }
+-    if (r300_reg(st, ZB_CNTL) & 3) {
+-        pkt->warn |= R300_WARN_DEPTH;
+-    }
+ 
+     set_uniforms(st, pkt);
+     set_textures(st, pkt);
++    set_depth(st, pkt);
++    /* The setup unit culls polygons only (triangles, fans, strips, quads,
++     * quad strips, polygons). */
++    pkt->cull = ((1u << prim) & 0xE0F0u) ? r300_reg(st, SU_CULL_MODE) & 7 : 0;
+ 
+     /* Vertex order */
+     f.st = st;
+@@ -644,24 +675,8 @@ bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+     f.opaque = opaque;
+     f.swap = r300_reg(st, VAP_CNTL_STATUS) & 3;
+     f.vtx_size = r300_reg(st, VAP_VTX_SIZE) & 0x7F;
+-    order = malloc(sizeof(uint32_t) * n);
+-    if (opcode == 0x35) {                       /* DRAW_IMMD_2 */
+-        f.immd = payload;
+-        f.immd_dw = payload_dw;
+-        for (uint32_t i = 0; i < n; i++) order[i] = i;
+-    } else if (opcode == 0x36) {                /* DRAW_INDX_2, inline */
+-        bool i32 = (vf >> 11) & 1;
+-        for (uint32_t i = 0; i < n; i++) {
+-            if (i32) {
+-                order[i] = i < payload_dw ? payload[i] : 0;
+-            } else {
+-                uint32_t w = i / 2 < payload_dw ? payload[i / 2] : 0;
+-                order[i] = (w >> (16 * (i & 1))) & 0xFFFF;
+-            }
+-        }
+-    } else {                                    /* DRAW_VBUF_2 */
+-        for (uint32_t i = 0; i < n; i++) order[i] = i;
+-    }
++    f.immd = immd;
++    f.immd_dw = immd_dw;
+ 
+     /* Vertex program */
+     for (int i = 0; i < 256; i++) {
+@@ -762,7 +777,7 @@ bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+     }
+ 
+     list = malloc(sizeof(uint32_t) * (n * 3 + 6));
+-    nidx = assemble(prim, n, list, &pkt->prim_class);
++    nidx = r300_assemble(prim, n, list, &pkt->prim_class);
+     if (!nidx) {
+         if (prim != 0) {
+             pkt->warn |= R300_WARN_PRIM;
+@@ -792,10 +807,89 @@ bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+     return true;
+ }
+ 
++bool r300_draw_build(const R300State *st, const R300Arrays *arr,
++                     uint32_t opcode, const uint32_t *d, uint32_t ndw,
++                     R300ReadFn read, void *opaque,
++                     R300DrawPacket *pkt, const char **err)
++{
++    const uint32_t *payload = d + 1;
++    uint32_t payload_dw = ndw ? ndw - 1 : 0;
++    uint32_t vf, n, *order;
++
++    memset(pkt, 0, sizeof(*pkt));
++    *err = NULL;
++    if (ndw < 1) {
++        *err = "empty draw packet";
++        return false;
++    }
++    vf = d[0];
++    n = vf >> 16;
++    if (!n) {
++        *err = "no vertices";
++        return false;
++    }
++    order = malloc(sizeof(uint32_t) * n);
++    if (opcode == 0x36) {                       /* DRAW_INDX_2, inline */
++        bool i32 = (vf >> 11) & 1;
++        for (uint32_t i = 0; i < n; i++) {
++            order[i] = r300_index_at(payload, payload_dw, i32, i);
++        }
++    } else {                                    /* DRAW_VBUF_2, DRAW_IMMD_2 */
++        for (uint32_t i = 0; i < n; i++) {
++            order[i] = i;
++        }
++    }
++    return draw_core(st, arr, vf, order, n, opcode == 0x35 ? payload : NULL,
++                     opcode == 0x35 ? payload_dw : 0, read, opaque, pkt, err);
++}
++
++uint32_t r300_index_at(const uint32_t *dw, uint32_t ndw, bool i32, uint32_t i)
++{
++    if (i32) {
++        return i < ndw ? dw[i] : 0;
++    }
++    return i / 2 < ndw ? (dw[i / 2] >> (16 * (i & 1))) & 0xFFFF : 0;
++}
++
++bool r300_draw_build_indexed(const R300State *st, const R300Arrays *arr,
++                             uint32_t vf, const R300Indices *idx,
++                             R300ReadFn read, void *opaque,
++                             R300DrawPacket *pkt, const char **err)
++{
++    uint32_t n = vf >> 16, *order, *sw;
++    unsigned swap = r300_reg(st, VAP_CNTL_STATUS) & 3;
++    bool i32 = (vf >> 11) & 1;
++
++    memset(pkt, 0, sizeof(*pkt));
++    *err = NULL;
++    if (!n) {
++        *err = "no vertices";
++        return false;
++    }
++    if ((uint64_t)(i32 ? n : (n + 1) / 2) > idx->ndw) {
++        *err = "index buffer shorter than the draw";
++        return false;
++    }
++    sw = malloc(sizeof(uint32_t) * (idx->ndw ? idx->ndw : 1));
++    for (uint32_t k = 0; k < idx->ndw; k++) {
++        sw[k] = vc_swap(idx->dw[k], swap);
++    }
++    order = malloc(sizeof(uint32_t) * n);
++    for (uint32_t i = 0; i < n; i++) {
++        order[i] = r300_index_at(sw, idx->ndw, i32, i);
++    }
++    free(sw);
++    return draw_core(st, arr, vf, order, n, NULL, 0, read, opaque, pkt, err);
++}
++
+ void r300_draw_free(R300DrawPacket *pkt)
+ {
+     free(pkt->msl);
+     free(pkt->verts);
+     pkt->msl = NULL;
+     pkt->verts = NULL;
++    for (int t = 0; t < R300_NUM_TEX_UNITS; t++) {
++        free(pkt->tex[t].host_data);
++        pkt->tex[t].host_data = NULL;
++    }
+ }
+diff --git a/hw/display/r300/r300_draw.h b/hw/display/r300/r300_draw.h
+index 3052184..02f6a8e 100644
+--- a/hw/display/r300/r300_draw.h
++++ b/hw/display/r300/r300_draw.h
+@@ -56,8 +56,35 @@ typedef struct R300TexDesc {
+     uint32_t format;            /* TX_FORMAT1 & 0x1F */
+     uint32_t kind;              /* R300_TEXK_* */
+     uint32_t filter0;           /* TX_FILTER0 */
++    uint8_t *host_data;         /* texels copied out of the GART (owned), or NULL */
+ } R300TexDesc;
+ 
++/* Depth/stencil buffer (ZB_*).  It stays in guest memory in the card's
++ * layout; the renderer tests and writes it in the fragment shader. */
++typedef struct R300DepthDesc {
++    bool attach;                /* ZB_CNTL enables the Z or stencil test */
++    uint32_t gpu_addr;          /* ZB_DEPTHOFFSET */
++    uint32_t pitch;             /* pixels */
++    uint32_t bpp;               /* 2 (Z16, Z13E3) or 4 (Z24S8) */
++    uint32_t format;            /* ZB_FORMAT.DEPTHFORMAT */
++} R300DepthDesc;
++
++/* SU_CULL_MODE */
++#define R300_CULL_FRONT         (1u << 0)
++#define R300_CULL_BACK          (1u << 1)
++#define R300_FACE_CW            (1u << 2)   /* else counter-clockwise front */
++
++/*
++ * The card's winding is the one seen on screen with row 0 at the top (as
++ * Mesa's r300 maps gallium's front_ccw straight to FRONT_FACE_CCW), which
++ * is also how Metal judges winding for the clip-space positions this
++ * module produces (their y is up).  So FACE_CCW is MTLWindingCounterClockwise.
++ */
++static inline bool r300_front_ccw(uint32_t cull)
++{
++    return !(cull & R300_FACE_CW);
++}
++
+ typedef struct R300DrawPacket {
+     /* Colour buffer 0 */
+     uint32_t rt_gpu_addr;
+@@ -65,6 +92,8 @@ typedef struct R300DrawPacket {
+     uint32_t rt_width, rt_height;
+     uint32_t rt_format;         /* RB3D_COLORPITCH0 format field */
+     uint32_t scissor[4];        /* x0, y0, x1, y1 (exclusive) */
++    R300DepthDesc depth;
++    uint32_t cull;              /* SU_CULL_MODE (0 for lines and points) */
+ 
+     /* Fragment stage */
+     char *msl;                  /* library source; owned by the packet */
+@@ -92,6 +121,13 @@ typedef struct R300DrawPacket {
+ typedef bool (*R300ReadFn)(void *opaque, uint32_t gpu_addr, void *dst,
+                            uint32_t len);
+ 
++/* Index buffer from memory (INDX_BUFFER after a DRAW_INDX_2 with no
++ * inline indices), already fetched; NULL for other draws. */
++typedef struct R300Indices {
++    const uint32_t *dw;         /* raw dwords as fetched (VC_SWAP applied here) */
++    uint32_t ndw;
++} R300Indices;
++
+ /* Decode a 3D_LOAD_VBPNTR (type-3 0x2F) body. */
+ void r300_load_vbpntr(R300Arrays *arr, const uint32_t *d, uint32_t ndw);
+ 
+@@ -106,6 +142,27 @@ bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+                      R300ReadFn read, void *opaque,
+                      R300DrawPacket *pkt, const char **err);
+ 
++/*
++ * The same for DRAW_INDX_2 whose indices come from memory: vf is the
++ * packet's VAP_VF_CNTL and idx the dwords INDX_BUFFER pointed at, read
++ * as they lie (VC_SWAP is applied here, as the card's vertex cache does
++ * for all fetched data).
++ */
++bool r300_draw_build_indexed(const R300State *st, const R300Arrays *arr,
++                             uint32_t vf, const R300Indices *idx,
++                             R300ReadFn read, void *opaque,
++                             R300DrawPacket *pkt, const char **err);
++
++/* Index i (0-based) of a DRAW_INDX_2 index stream: 16-bit indices are
++ * packed two per dword, the first in the low half. */
++uint32_t r300_index_at(const uint32_t *dw, uint32_t ndw, bool i32, uint32_t i);
++
++/* Assemble a primitive list (VAP_VF_CNTL.PRIM_TYPE) of n vertices into
++ * triangle/line/point list indices; returns the index count (0 for an
++ * unsupported type).  list needs room for 3n + 6 entries. */
++uint32_t r300_assemble(unsigned prim, uint32_t n, uint32_t *list,
++                       uint32_t *cls);
++
+ void r300_draw_free(R300DrawPacket *pkt);
+ 
+ #endif
+diff --git a/hw/display/r300/r300_us.c b/hw/display/r300/r300_us.c
+index 9456345..32c528b 100644
+--- a/hw/display/r300/r300_us.c
++++ b/hw/display/r300/r300_us.c
+@@ -327,6 +327,8 @@ static const char us_prelude[] =
+ "    uint4 out_sel;\n"
+ "    uint rt_swap32; uint clip_rule; uint pad1, pad2;\n"
+ "    int4 cliprect[4];\n"
++"    uint4 zinfo;\n"
++"    uint zpass_count, pad3, pad4, pad5;\n"
+ "};\n"
+ "\n"
+ "vertex R300VOut r300_vs(uint vid [[vertex_id]],\n"
+@@ -426,6 +428,71 @@ static const char us_prelude[] =
+ "    return c;\n"
+ "}\n"
+ "\n"
++"/* Depth/stencil (ZB_*).  Attachment 1 is the guest buffer as uint words\n"
++"   as they lie in memory; DEPTHENDIAN says how the card swapped them.\n"
++"   Z24S8 words hold Z in bits 31:8 and stencil in 7:0. */\n"
++"static uint r300_zswap(uint v, uint e, bool z16)\n"
++"{\n"
++"    if (z16) return e == 1 || e == 2 ? ((v >> 8) & 0xffu) | ((v & 0xffu) << 8) : v;\n"
++"    switch (e) {\n"
++"    case 1: return ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);\n"
++"    case 2: return (v >> 24) | ((v >> 8) & 0xff00u) | ((v << 8) & 0xff0000u) | (v << 24);\n"
++"    case 3: return (v << 16) | (v >> 16);\n"
++"    default: return v;\n"
++"    }\n"
++"}\n"
++"static bool r300_zcmp(uint f, uint a, uint b)\n"
++"{\n"
++"    switch (f & 7u) {\n"
++"    case 0: return false;  case 1: return a < b;   case 2: return a <= b;\n"
++"    case 3: return a == b; case 4: return a >= b;  case 5: return a > b;\n"
++"    case 6: return a != b; default: return true;\n"
++"    }\n"
++"}\n"
++"static uint r300_sop(uint op, uint s, uint ref)\n"
++"{\n"
++"    switch (op & 7u) {\n"
++"    case 1: return 0u;                  case 2: return ref;\n"
++"    case 3: return min(s + 1u, 255u);   case 4: return s > 0u ? s - 1u : 0u;\n"
++"    case 5: return ~s & 0xffu;          case 6: return (s + 1u) & 0xffu;\n"
++"    case 7: return (s - 1u) & 0xffu;    default: return s;\n"
++"    }\n"
++"}\n"
++"struct R300ZOut { float4 c [[color(0)]]; uint z [[color(1)]]; };\n"
++"/* ZB_CNTL: 0 stencil, 1 Z test, 2 Z write, 4 separate back-face stencil.\n"
++"   ZB_ZSTENCILCNTL: Z func 2:0; front stencil func/sfail/zpass/zfail at\n"
++"   3, 6, 9, 12; back at 15, 18, 21, 24.  STENCILREFMASK: ref, mask,\n"
++"   write mask.  Failing fragments leave the colour buffer as it was. */\n"
++"static R300ZOut r300_ztest(float4 col, float4 fb, uint zb, float fz, bool front,\n"
++"                           constant R300FSUniforms &u, device atomic_uint *zp)\n"
++"{\n"
++"    uint cntl = u.zinfo.x, zs = u.zinfo.y, rm = u.zinfo.z, fmt = u.zinfo.w;\n"
++"    bool z16 = (fmt & 4u) != 0u;\n"
++"    uint w = r300_zswap(z16 ? (zb & 0xffffu) : zb, fmt & 3u, z16);\n"
++"    uint zmax = z16 ? 0xffffu : 0xffffffu;\n"
++"    uint zold = z16 ? w : (w >> 8), sold = z16 ? 0u : (w & 0xffu);\n"
++"    /* rint + clamp: 1.0 * 16777215 + 0.5 rounds to 2^24 in float */\n"
++"    uint znew = min(uint(rint(saturate(fz) * float(zmax))), zmax);\n"
++"    bool sten = (cntl & 1u) != 0u, zen = (cntl & 2u) != 0u;\n"
++"    uint sf = zs >> ((!front && (cntl & 16u) != 0u) ? 15u : 3u);\n"
++"    uint ref = rm & 0xffu, mask = (rm >> 8) & 0xffu, wmask = (rm >> 16) & 0xffu;\n"
++"    R300ZOut o; o.c = col;\n"
++"    uint z = zold, sn = sold;\n"
++"    if (sten && !r300_zcmp(sf, ref & mask, sold & mask)) {\n"
++"        sn = r300_sop(sf >> 3, sold, ref); o.c = fb;\n"
++"    } else if (!zen || r300_zcmp(zs, znew, zold)) {\n"
++"        if (zen && (cntl & 4u) != 0u) z = znew;\n"
++"        if (sten) sn = r300_sop(sf >> 6, sold, ref);\n"
++"        if (u.zpass_count != 0u) atomic_fetch_add_explicit(zp, 1u, memory_order_relaxed);\n"
++"    } else {\n"
++"        if (sten) sn = r300_sop(sf >> 9, sold, ref);\n"
++"        o.c = fb;\n"
++"    }\n"
++"    sn = (sold & ~wmask) | (sn & wmask);\n"
++"    o.z = r300_zswap(z16 ? z : ((z << 8) | sn), fmt & 3u, z16);\n"
++"    return o;\n"
++"}\n"
++"\n"
+ "static bool r300_alpha_pass(uint af, float a)\n"
+ "{\n"
+ "    if (!(af & (1u << 11))) return true;\n"
+@@ -479,19 +546,26 @@ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+ 
+     r300_sb_init(&sb);
+     r300_sb_printf(&sb, "%s", us_prelude);
+-    r300_sb_printf(&sb,
+-        "fragment float4 r300_fs(R300VOut in [[stage_in]],\n"
+-        "                        constant R300FSUniforms &u [[buffer(0)]],\n");
++
++    /* Texture parameters of the shading function and the arguments that
++     * pass them on (entry points bind unit k at texture/sampler k). */
++    R300Sb tparm, targ, tent;
++    r300_sb_init(&tparm);
++    r300_sb_init(&targ);
++    r300_sb_init(&tent);
+     for (unsigned k = 0; k < R300_NUM_TEX_UNITS; k++) {
+         if (units & (1u << k)) {
+-            r300_sb_printf(&sb,
++            r300_sb_printf(&tparm, ", texture2d<float> tex%u, sampler smp%u", k, k);
++            r300_sb_printf(&targ, ", tex%u, smp%u", k, k);
++            r300_sb_printf(&tent,
+                 "                        texture2d<float> tex%u [[texture(%u)]],\n"
+                 "                        sampler smp%u [[sampler(%u)]],\n",
+                 k, k, k, k);
+         }
+     }
+     r300_sb_printf(&sb,
+-        "                        float4 fb [[color(0)]])\n"
++        "static float4 r300_shade(R300VOut in, constant R300FSUniforms &u,\n"
++        "                         float4 fb%s)\n"
+         "{\n"
+         "    /* SC_CLIP_RULE: a 16-entry truth table over which of the four\n"
+         "       clip rectangles contain the pixel. */\n"
+@@ -507,7 +581,8 @@ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+         "    float4 t[32];\n"
+         "    for (int i = 0; i < 32; i++) t[i] = float4(0.0);\n"
+         "    float4 vin[10] = { in.v0, in.v1, in.v2, in.v3, in.v4,\n"
+-        "                       in.v5, in.v6, in.v7, in.v8, in.v9 };\n");
++        "                       in.v5, in.v6, in.v7, in.v8, in.v9 };\n",
++        tparm.buf ? tparm.buf : "");
+     for (unsigned k = 0; k < R300_US_NUM_TEMPS; k++) {
+         if (desc->route[k] >= 0) {
+             r300_sb_printf(&sb, "    t[%u] = vin[%d];\n", k, desc->route[k]);
+@@ -534,7 +609,34 @@ char *r300_us_to_msl(const R300State *st, const R300FSDesc *desc,
+         "    res = float4((cm & 4) ? res.r : d.r, (cm & 2) ? res.g : d.g,\n"
+         "                 (cm & 1) ? res.b : d.b, (cm & 8) ? res.a : d.a);\n"
+         "    return r300_pack(res, u);\n"
+-        "}\n");
++        "}\n"
++        "\n"
++        "fragment float4 r300_fs(R300VOut in [[stage_in]],\n"
++        "                        constant R300FSUniforms &u [[buffer(0)]],\n"
++        "                        device atomic_uint *zp [[buffer(1)]],\n"
++        "%s"
++        "                        float4 fb [[color(0)]])\n"
++        "{\n"
++        "    float4 c = r300_shade(in, u, fb%s);\n"
++        "    if (u.zpass_count != 0u) atomic_fetch_add_explicit(zp, 1u, memory_order_relaxed);\n"
++        "    return c;\n"
++        "}\n"
++        "\n"
++        "fragment R300ZOut r300_fs_z(R300VOut in [[stage_in]],\n"
++        "                            constant R300FSUniforms &u [[buffer(0)]],\n"
++        "                            device atomic_uint *zp [[buffer(1)]],\n"
++        "%s"
++        "                            float4 fb [[color(0)]], uint zb [[color(1)]],\n"
++        "                            bool front [[front_facing]])\n"
++        "{\n"
++        "    float4 c = r300_shade(in, u, fb%s);\n"
++        "    return r300_ztest(c, fb, zb, in.pos.z, front, u, zp);\n"
++        "}\n",
++        tent.buf ? tent.buf : "", targ.buf ? targ.buf : "",
++        tent.buf ? tent.buf : "", targ.buf ? targ.buf : "");
++    r300_sb_free(&tparm);
++    r300_sb_free(&targ);
++    r300_sb_free(&tent);
+     r300_sb_free(&body);
+     return r300_sb_steal(&sb);
+ }
+diff --git a/hw/display/r300/r300_us.h b/hw/display/r300/r300_us.h
+index 27103d3..aa3a3d7 100644
+--- a/hw/display/r300/r300_us.h
++++ b/hw/display/r300/r300_us.h
+@@ -48,8 +48,15 @@ typedef struct R300FSUniforms {
+     uint32_t out_sel[4];                      /* US_OUT_FMT_0 C0..C3 (0 A, 1 R, 2 G, 3 B) */
+     uint32_t rt_swap32, clip_rule, pad[2];    /* stored bytes are C3,C2,C1,C0 */
+     int32_t cliprect[4][4];                   /* SC_CLIPRECT x0, y0, x1, y1 (inclusive) */
++    /* Depth/stencil: ZB_CNTL, ZB_ZSTENCILCNTL, ZB_STENCILREFMASK, and
++     * R300_ZFMT_* (layout of the buffer bound as colour attachment 1). */
++    uint32_t zinfo[4];
++    uint32_t zpass_count, pad2[3];            /* count Z-pass samples (ZB_ZPASS_*) */
+ } R300FSUniforms;
+ 
++#define R300_ZFMT_ENDIAN_MASK   3u            /* ZB_DEPTHPITCH.DEPTHENDIAN */
++#define R300_ZFMT_Z16           (1u << 2)     /* 16-bit Z, no stencil */
++
+ /* What the translator needs besides the US registers themselves. */
+ typedef struct R300FSDesc {
+     int8_t route[R300_US_NUM_TEMPS];    /* temp <- varying index, or -1 */
+@@ -57,7 +64,9 @@ typedef struct R300FSDesc {
+ 
+ /*
+  * Build the MSL library for the current US program: functions
+- * "r300_vs" and "r300_fs".  Returns a malloc'd string, or NULL with
++ * "r300_vs", "r300_fs" (colour only) and "r300_fs_z" (colour plus the
++ * depth/stencil buffer as a uint colour attachment 1; R32Uint for Z24S8,
++ * R16Uint for Z16).  Both take a Z-pass counter at fragment buffer 1.  Returns a malloc'd string, or NULL with
+  * *err set for programs not yet translated.  Every register the source
+  * depends on is folded into the text, so the string is its own cache key.
+  */
+diff --git a/include/hw/display/ppc_mac_gpu.h b/include/hw/display/ppc_mac_gpu.h
+index 0d00a9c..a85a26d 100644
+--- a/include/hw/display/ppc_mac_gpu.h
++++ b/include/hw/display/ppc_mac_gpu.h
+@@ -668,6 +668,11 @@ struct PPCMacGPUState {
+     struct R300Arrays r3_arrays;    /* last 3D_LOAD_VBPNTR */
+     FILE *r3_dump;              /* $R300_DUMP: state dumps at draws */
+     uint32_t r3_trace_lines;    /* register trace after the first draw */
++    bool r3_zpass_active;       /* ZB_ZPASS_DATA written, count Z-pass samples */
++    uint32_t r3_indx_vf;        /* DRAW_INDX_2 waiting for INDX_BUFFER (0: none) */
++    uint32_t r3_indx_buf[3];    /* INDX_BUFFER waiting for its DRAW_INDX_2 */
++    bool r3_indx_buf_pending;
++    uint32_t r3_zb_offset, r3_zb_height;   /* depth buffer extent seen at draws */
+     uint32_t r300_aic_pt_base;  /* PCI GART table base (0x0AB0) */
+     uint32_t vram_size_mb;      /* VRAM size in megabytes */
+     uint64_t vram_size;         /* VRAM size in bytes (computed) */
+diff --git a/tests/r300/run.sh b/tests/r300/run.sh
+new file mode 100755
+index 0000000..6890fc6
+--- /dev/null
++++ b/tests/r300/run.sh
+@@ -0,0 +1,20 @@
++#!/bin/sh
++# Build and run the offline R300 tests: ./run.sh [builddir]
++set -e
++cd "$(dirname "$0")"
++B=${1:-${TMPDIR:-/tmp}/r300-tests}
++mkdir -p "$B"
++R=../../hw/display/r300
++SRC="$R/r300_state.c $R/r300_pvs.c $R/r300_us.c $R/r300_draw.c"
++for t in test_pvs test_us test_draw test_features; do
++    cc -O1 -Wall -Wno-unused-function -o "$B/$t" $t.c $SRC -lm
++done
++clang -fobjc-arc -framework Metal -framework Foundation mslcheck.m -o "$B/mslcheck"
++clang -O1 -fobjc-arc -framework Metal -framework Foundation test_zs.m $SRC -o "$B/test_zs"
++"$B/test_pvs"
++"$B/test_draw"
++"$B/test_us" > "$B/qe.metal"
++"$B/mslcheck" "$B/qe.metal"
++"$B/test_features"
++"$B/test_zs"
++echo "all R300 tests passed"
+diff --git a/tests/r300/test_features.c b/tests/r300/test_features.c
+new file mode 100644
+index 0000000..f365f80
+--- /dev/null
++++ b/tests/r300/test_features.c
+@@ -0,0 +1,177 @@
++/*
++ * Draw assembly for the 3D features games need: depth/stencil state,
++ * culling, and DRAW_INDX_2 with indices from memory (INDX_BUFFER).
++ * Built on the first Quartz Extreme draw's state (qe_draw1_full.txt).
++ */
++#include <stdio.h>
++#include <string.h>
++#include "../../hw/display/r300/r300_draw.h"
++
++static int fails;
++#define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); \
++    printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
++
++static R300State st;
++
++static void load_state(void)
++{
++    FILE *f = fopen("qe_draw1_full.txt", "r");
++    char line[256];
++    int mode = 0;
++
++    r300_state_reset(&st);
++    while (fgets(line, sizeof(line), f)) {
++        unsigned a, v, i, d[4];
++        float c[4];
++        if (strstr(line, "PVS code")) { mode = 1; continue; }
++        if (strstr(line, "PVS constants")) { mode = 2; continue; }
++        if (mode == 0 && sscanf(line, " %x %x", &a, &v) == 2) r300_state_write(&st, a, v);
++        if (mode == 1 && sscanf(line, " %u: %x %x %x %x", &i, &d[0], &d[1], &d[2], &d[3]) == 5)
++            memcpy(&st.pvs_mem[i * 4], d, 16);
++        if (mode == 2 && sscanf(line, " c%u %f %f %f %f", &i, &c[0], &c[1], &c[2], &c[3]) == 5)
++            memcpy(&st.pvs_mem[(512 + i) * 4], c, 16);
++    }
++    fclose(f);
++}
++
++/* Guest memory for vertex arrays: big-endian dwords, as the PPC wrote them
++ * (the captured state has VC_SWAP = 2). */
++static uint8_t mem[0x10000];
++#define MEM_BASE 0x08000000u
++
++static bool rd(void *o, uint32_t a, void *d, uint32_t l)
++{
++    if (a < MEM_BASE || a - MEM_BASE + l > sizeof(mem)) return false;
++    memcpy(d, mem + (a - MEM_BASE), l);
++    return true;
++}
++
++static void put_be(uint32_t off, uint32_t v)
++{
++    mem[off] = v >> 24; mem[off + 1] = v >> 16; mem[off + 2] = v >> 8; mem[off + 3] = v;
++}
++
++static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
++
++static const uint32_t immd[49] = { 0x0004003D };    /* 4 vertices, quads */
++
++int main(void)
++{
++    R300Arrays none = { 0 };
++    R300DrawPacket p;
++    const char *err;
++
++    load_state();
++
++    /* The compositor's own state: no depth, no culling. */
++    CHECK(r300_draw_build(&st, &none, 0x35, immd, 49, rd, NULL, &p, &err), "build: %s", err);
++    CHECK(!p.depth.attach && p.cull == 0, "QE draw has depth %d cull %x", p.depth.attach, p.cull);
++    r300_draw_free(&p);
++
++    /* ZB_CNTL.STENCIL_FRONT_BACK alone (what Apple leaves set) is not a test. */
++    r300_state_write(&st, 0x4F00, 0x10);
++    r300_draw_build(&st, &none, 0x35, immd, 49, rd, NULL, &p, &err);
++    CHECK(!p.depth.attach, "FRONT_BACK alone attached depth");
++    r300_draw_free(&p);
++
++    /* Z24S8, Z test + write, dword-swapped, macro-tiled pitch 704. */
++    r300_state_write(&st, 0x4F00, 0x06);
++    r300_state_write(&st, 0x4F04, 0x00000001);
++    r300_state_write(&st, 0x4F08, 0x00FFFF00);
++    r300_state_write(&st, 0x4F10, 2);
++    r300_state_write(&st, 0x4F20, 0x01000000 | 0x3);
++    r300_state_write(&st, 0x4F24, 704 | (1u << 16) | (2u << 19));
++    r300_draw_build(&st, &none, 0x35, immd, 49, rd, NULL, &p, &err);
++    CHECK(p.depth.attach && p.depth.gpu_addr == 0x01000000 && p.depth.pitch == 704 &&
++          p.depth.bpp == 4, "depth %d %08x %u %u", p.depth.attach, p.depth.gpu_addr,
++          p.depth.pitch, p.depth.bpp);
++    CHECK(p.uniforms.zinfo[0] == 6 && p.uniforms.zinfo[1] == 1 &&
++          p.uniforms.zinfo[2] == 0x00FFFF00 && p.uniforms.zinfo[3] == 2,
++          "zinfo %x %x %x %x", p.uniforms.zinfo[0], p.uniforms.zinfo[1],
++          p.uniforms.zinfo[2], p.uniforms.zinfo[3]);
++    CHECK(!(p.warn & R300_WARN_DEPTH), "Z24S8 warned");
++    r300_draw_free(&p);
++
++    /* Z16 */
++    r300_state_write(&st, 0x4F10, 0);
++    r300_state_write(&st, 0x4F24, 1024);
++    r300_draw_build(&st, &none, 0x35, immd, 49, rd, NULL, &p, &err);
++    CHECK(p.depth.bpp == 2 && p.uniforms.zinfo[3] == R300_ZFMT_Z16, "z16 %u %x",
++          p.depth.bpp, p.uniforms.zinfo[3]);
++    r300_draw_free(&p);
++    r300_state_write(&st, 0x4F00, 0);
++
++    /* Culling: quads cull, points and lines never do. */
++    r300_state_write(&st, 0x42B8, R300_CULL_BACK | R300_FACE_CW);
++    r300_draw_build(&st, &none, 0x35, immd, 49, rd, NULL, &p, &err);
++    CHECK(p.cull == (R300_CULL_BACK | R300_FACE_CW), "quad cull %x", p.cull);
++    r300_draw_free(&p);
++    uint32_t lines[49];
++    memcpy(lines, immd, sizeof(lines));
++    lines[0] = (lines[0] & ~0xFu) | 2;
++    r300_draw_build(&st, &none, 0x35, lines, 49, rd, NULL, &p, &err);
++    CHECK(p.cull == 0 && p.prim_class == 1, "lines cull %x cls %u", p.cull, p.prim_class);
++    r300_draw_free(&p);
++    r300_state_write(&st, 0x42B8, 0);
++
++    /*
++     * DRAW_INDX_2 + INDX_BUFFER: 4 vertices (pos, colour, texcoord; 12
++     * dwords each) in memory, drawn as a triangle list 2,1,0, 0,3,2 of
++     * 16-bit indices.  The vertex cache applies VC_SWAP to index dwords
++     * like any fetched data; the first index is the low half.
++     */
++    static const float vtx[4][12] = {
++        { 0, 0, 0, 1,  1, 0, 0, 1,  0, 0, 0, 1 },
++        { 100, 0, 0, 1,  0, 1, 0, 1,  100, 0, 0, 1 },
++        { 100, 100, 0, 1,  0, 0, 1, 1,  100, 100, 0, 1 },
++        { 0, 100, 0, 1,  1, 1, 1, 1,  0, 100, 0, 1 },
++    };
++    for (int i = 0; i < 4; i++)
++        for (int k = 0; k < 12; k++)
++            put_be(0x100 + (i * 12 + k) * 4, fbits(vtx[i][k]));
++    uint16_t ix[6] = { 2, 1, 0, 0, 3, 2 };
++    uint32_t idw[3];
++    for (int k = 0; k < 3; k++) {
++        uint32_t w = ix[2 * k] | (uint32_t)ix[2 * k + 1] << 16;
++        put_be(0x1000 + k * 4, w);
++        memcpy(&idw[k], mem + 0x1000 + k * 4, 4);    /* as fetched */
++    }
++    R300Arrays arr = { 1 };
++    arr.a[0].addr = MEM_BASE + 0x100;
++    arr.a[0].size_dw = 12;
++    arr.a[0].stride_dw = 12;
++    R300Indices idx = { idw, 3 };
++    uint32_t vf = (6u << 16) | (1u << 4) | 4;         /* 6 indices, walk indices, tris */
++    CHECK(r300_draw_build_indexed(&st, &arr, vf, &idx, rd, NULL, &p, &err),
++          "indexed: %s", err ? err : "");
++    if (p.verts) {
++        CHECK(p.num_verts == 6 && p.prim_class == 0, "indexed verts %u", p.num_verts);
++        /* colour varying (v[1] in this state) identifies the source vertex */
++        static const int want[6] = { 2, 1, 0, 0, 3, 2 };
++        for (int i = 0; i < 6 && i < (int)p.num_verts; i++) {
++            const float *c = vtx[want[i]] + 4;
++            CHECK(!memcmp(p.verts[i].v[1], c, 16), "index %d: colour %.0f %.0f %.0f", i,
++                  p.verts[i].v[1][0], p.verts[i].v[1][1], p.verts[i].v[1][2]);
++        }
++    }
++    r300_draw_free(&p);
++
++    /* 32-bit indices */
++    uint32_t i32[3] = { 3, 2, 1 };
++    for (int k = 0; k < 3; k++) {
++        put_be(0x2000 + k * 4, i32[k]);
++        memcpy(&idw[k], mem + 0x2000 + k * 4, 4);
++    }
++    vf = (3u << 16) | (1u << 11) | (1u << 4) | 4;
++    CHECK(r300_draw_build_indexed(&st, &arr, vf, &idx, rd, NULL, &p, &err), "i32: %s", err);
++    CHECK(p.num_verts == 3 && !memcmp(p.verts[0].v[1], vtx[3] + 4, 16) &&
++          !memcmp(p.verts[2].v[1], vtx[1] + 4, 16), "i32 order");
++    r300_draw_free(&p);
++
++    /* An index buffer shorter than the draw is refused. */
++    idx.ndw = 1;
++    CHECK(!r300_draw_build_indexed(&st, &arr, vf, &idx, rd, NULL, &p, &err), "short ib");
++
++    printf(fails ? "test_features: %d FAILED\n" : "test_features: PASS\n", fails);
++    return fails != 0;
++}
+diff --git a/tests/r300/test_zs.m b/tests/r300/test_zs.m
+new file mode 100644
+index 0000000..95bc2fc
+--- /dev/null
++++ b/tests/r300/test_zs.m
+@@ -0,0 +1,313 @@
++/*
++ * Render through the generated r300_fs_z with Metal, the way
++ * metal_draw_r300 binds it, and check depth, stencil (incl. two-sided),
++ * DEPTHENDIAN, Z16, culling and the Z-pass counter.
++ */
++#import <Metal/Metal.h>
++#include <stdio.h>
++#include <string.h>
++#include "../../hw/display/r300/r300_draw.h"
++
++#define W 64
++#define H 64
++
++static id<MTLDevice> dev;
++static id<MTLCommandQueue> q;
++static int fails;
++
++#define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); \
++    printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
++
++/* US program: out = t0 (the colour varying), rgb and alpha. */
++static char *make_msl(void)
++{
++    static R300State st;
++    R300FSDesc d;
++    const char *err;
++
++    r300_state_reset(&st);
++    r300_state_write(&st, 0x4600, 0);                   /* US_CONFIG: 1 node */
++    r300_state_write(&st, 0x4608, 0);                   /* US_CODE_OFFSET */
++    r300_state_write(&st, 0x461C, 0);                   /* CODE_ADDR_3: alu 0, 1 inst */
++    r300_state_write(&st, 0x46C0, (7u << 26));          /* rgb: src0 t0, out rgb */
++    r300_state_write(&st, 0x48C0, 0 | (21u << 7) | (20u << 14)); /* MAD t0.rgb * 1 + 0 */
++    r300_state_write(&st, 0x47C0, (1u << 24));          /* alpha: src0 t0, out a */
++    r300_state_write(&st, 0x49C0, 9 | (17u << 7) | (16u << 14));
++    memset(d.route, -1, sizeof(d.route));
++    d.route[0] = 0;
++    char *m = r300_us_to_msl(&st, &d, &err);
++    if (!m) {
++        printf("msl: %s\n", err);
++    }
++    return m;
++}
++
++typedef struct Target {
++    id<MTLTexture> col, z;
++    id<MTLBuffer> zbuf;     /* backing of z (linear, like VRAM) */
++    bool z16;
++} Target;
++
++static Target make_target(bool z16, uint32_t zinit)
++{
++    Target t = { 0 };
++    MTLTextureDescriptor *d = [MTLTextureDescriptor
++        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
++    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    d.storageMode = MTLStorageModeShared;
++    t.col = [dev newTextureWithDescriptor:d];
++    uint32_t zero[W * H];
++    memset(zero, 0, sizeof(zero));
++    [t.col replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:zero bytesPerRow:W * 4];
++    MTLPixelFormat zpf = z16 ? MTLPixelFormatR16Uint : MTLPixelFormatR32Uint;
++    size_t bpp = z16 ? 2 : 4;
++    t.zbuf = [dev newBufferWithLength:W * H * bpp options:MTLResourceStorageModeShared];
++    for (int i = 0; i < W * H; i++) {
++        if (z16) ((uint16_t *)t.zbuf.contents)[i] = zinit;
++        else ((uint32_t *)t.zbuf.contents)[i] = zinit;
++    }
++    MTLTextureDescriptor *zd = [MTLTextureDescriptor
++        texture2DDescriptorWithPixelFormat:zpf width:W height:H mipmapped:NO];
++    zd.usage = MTLTextureUsageRenderTarget;
++    zd.storageMode = MTLStorageModeShared;
++    t.z = [t.zbuf newTextureWithDescriptor:zd offset:0 bytesPerRow:W * bpp];
++    t.z16 = z16;
++    return t;
++}
++
++static id<MTLRenderPipelineState> pipe_for(const char *msl, bool z16)
++{
++    NSError *e = nil;
++    id<MTLLibrary> lib = [dev newLibraryWithSource:@(msl) options:nil error:&e];
++    if (!lib) { printf("compile: %s\n", e.localizedDescription.UTF8String); return nil; }
++    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
++    pd.vertexFunction = [lib newFunctionWithName:@"r300_vs"];
++    pd.fragmentFunction = [lib newFunctionWithName:@"r300_fs_z"];
++    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
++    pd.colorAttachments[1].pixelFormat = z16 ? MTLPixelFormatR16Uint : MTLPixelFormatR32Uint;
++    id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
++    if (!p) printf("pipeline: %s\n", e.localizedDescription.UTF8String);
++    return p;
++}
++
++static id<MTLBuffer> g_zp;
++
++static R300FSUniforms base_uniforms(void)
++{
++    R300FSUniforms u;
++    memset(&u, 0, sizeof(u));
++    u.out_sel[0] = 1; u.out_sel[1] = 2; u.out_sel[2] = 3; u.out_sel[3] = 0;
++    u.chanmask = 0xF;
++    u.clip_rule = 0xFFFF;
++    for (int i = 0; i < 4; i++) {
++        u.cliprect[i][0] = u.cliprect[i][1] = 0;
++        u.cliprect[i][2] = u.cliprect[i][3] = 4095;
++    }
++    return u;
++}
++
++/* A rectangle in pixels as two triangles; ccw = counter-clockwise on screen. */
++static void rect(R300Vertex *v, float x0, float y0, float x1, float y1, float z,
++                 const float c[4], bool ccw)
++{
++    float X0 = 2 * x0 / W - 1, X1 = 2 * x1 / W - 1;
++    float Y0 = 1 - 2 * y0 / H, Y1 = 1 - 2 * y1 / H;     /* y up */
++    /* on screen (y down): TL, BL, BR is counter-clockwise */
++    float p[6][2] = { { X0, Y0 }, { X0, Y1 }, { X1, Y1 }, { X0, Y0 }, { X1, Y1 }, { X1, Y0 } };
++    for (int i = 0; i < 6; i++) {
++        int k = ccw ? i : (i / 3) * 3 + (2 - i % 3);
++        memset(&v[i], 0, sizeof(v[i]));
++        v[i].pos[0] = p[k][0]; v[i].pos[1] = p[k][1]; v[i].pos[2] = z; v[i].pos[3] = 1;
++        memcpy(v[i].v[0], c, 16);
++    }
++}
++
++static void draw(Target *t, id<MTLRenderPipelineState> p, const R300FSUniforms *u,
++                 const R300Vertex *v, int n, uint32_t cull)
++{
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = t->col;
++    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    rp.colorAttachments[1].texture = t->z;
++    rp.colorAttachments[1].loadAction = MTLLoadActionLoad;
++    rp.colorAttachments[1].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++    [e setRenderPipelineState:p];
++    [e setDepthClipMode:MTLDepthClipModeClamp];
++    [e setFrontFacingWinding:r300_front_ccw(cull) ? MTLWindingCounterClockwise
++                                                  : MTLWindingClockwise];
++    [e setCullMode:(cull & R300_CULL_FRONT) ? MTLCullModeFront :
++                   (cull & R300_CULL_BACK) ? MTLCullModeBack : MTLCullModeNone];
++    [e setVertexBytes:v length:sizeof(R300Vertex) * n atIndex:0];
++    [e setFragmentBytes:u length:sizeof(*u) atIndex:0];
++    [e setFragmentBuffer:g_zp offset:0 atIndex:1];
++    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:n];
++    [e endEncoding];
++    [cb commit];
++    [cb waitUntilCompleted];
++}
++
++static uint32_t px(Target *t, int x, int y)
++{
++    uint32_t v;
++    [t->col getBytes:&v bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
++    return v;   /* bytes R,G,B,A -> 0xAABBGGRR */
++}
++
++static uint32_t zw(Target *t, int x, int y)
++{
++    return t->z16 ? ((uint16_t *)t->zbuf.contents)[y * W + x]
++                  : ((uint32_t *)t->zbuf.contents)[y * W + x];
++}
++
++static const float RED[4] = { 1, 0, 0, 1 }, GREEN[4] = { 0, 1, 0, 1 }, BLUE[4] = { 0, 0, 1, 1 };
++#define PRED 0xFF0000FFu
++#define PGREEN 0xFF00FF00u
++#define PBLUE 0xFFFF0000u
++
++int main(void)
++{
++    @autoreleasepool {
++        dev = MTLCreateSystemDefaultDevice();
++        q = [dev newCommandQueue];
++        g_zp = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
++        char *msl = make_msl();
++        if (!msl) return 1;
++        id<MTLRenderPipelineState> p32 = pipe_for(msl, false), p16 = pipe_for(msl, true);
++        if (!p32 || !p16) return 1;
++        R300Vertex v[12];
++
++        /* 1. Z LESS + write, Z24S8, no swap: near red first, far green after. */
++        {
++            Target t = make_target(false, 0xFFFFFF00u);
++            R300FSUniforms u = base_uniforms();
++            u.zinfo[0] = 2 | 4;             /* Z test + write */
++            u.zinfo[1] = 1;                 /* LESS */
++            u.zinfo[2] = 0x00FFFF00;
++            rect(v, 8, 8, 40, 40, 0.25f, RED, true);
++            draw(&t, p32, &u, v, 6, 0);
++            rect(v, 24, 24, 56, 56, 0.75f, GREEN, true);
++            draw(&t, p32, &u, v, 6, 0);
++            CHECK(px(&t, 30, 30) == PRED, "overlap %08x want red", px(&t, 30, 30));
++            CHECK(px(&t, 50, 50) == PGREEN, "far only %08x", px(&t, 50, 50));
++            CHECK(zw(&t, 30, 30) >> 8 == 0x400000, "z word %08x", zw(&t, 30, 30));
++            CHECK((zw(&t, 30, 30) & 0xFF) == 0, "stencil kept");
++            CHECK(zw(&t, 2, 2) == 0xFFFFFF00u, "untouched z %08x", zw(&t, 2, 2));
++            /* no Z write: a nearer blue passes but leaves Z */
++            u.zinfo[0] = 2;
++            rect(v, 44, 44, 60, 60, 0.5f, BLUE, true);
++            draw(&t, p32, &u, v, 6, 0);
++            CHECK(px(&t, 50, 50) == PBLUE, "blue %08x", px(&t, 50, 50));
++            CHECK(zw(&t, 50, 50) >> 8 == 0xBFFFFF || zw(&t, 50, 50) >> 8 == 0xC00000,
++                  "z not written %08x", zw(&t, 50, 50));
++        }
++        /* 2. DEPTHENDIAN = 2 (dword swap): memory holds big-endian words. */
++        {
++            Target t = make_target(false, __builtin_bswap32(0xFFFFFF00u));
++            R300FSUniforms u = base_uniforms();
++            u.zinfo[0] = 2 | 4; u.zinfo[1] = 2; u.zinfo[2] = 0x00FFFF00;
++            u.zinfo[3] = 2;
++            rect(v, 0, 0, 32, 32, 0.5f, RED, true);
++            draw(&t, p32, &u, v, 6, 0);
++            rect(v, 0, 0, 32, 32, 0.6f, GREEN, true);
++            draw(&t, p32, &u, v, 6, 0);
++            uint32_t w = __builtin_bswap32(zw(&t, 5, 5));
++            CHECK(px(&t, 5, 5) == PRED, "swapped depth test %08x", px(&t, 5, 5));
++            CHECK((w >> 8) == 0x800000 || (w >> 8) == 0x7FFFFF, "swapped word %08x", w);
++        }
++        /* 3. Z16 GEQUAL. */
++        {
++            Target t = make_target(true, 0);
++            R300FSUniforms u = base_uniforms();
++            u.zinfo[0] = 2 | 4; u.zinfo[1] = 4; u.zinfo[3] = R300_ZFMT_Z16;
++            rect(v, 0, 0, 32, 32, 0.5f, RED, true);
++            draw(&t, p16, &u, v, 6, 0);
++            rect(v, 0, 0, 32, 32, 0.25f, GREEN, true);
++            draw(&t, p16, &u, v, 6, 0);
++            CHECK(px(&t, 5, 5) == PRED, "z16 %08x", px(&t, 5, 5));
++            CHECK(zw(&t, 5, 5) == 0x8000 || zw(&t, 5, 5) == 0x7FFF, "z16 word %04x", zw(&t, 5, 5));
++        }
++        /* 4. Stencil: write 1 with ALWAYS/REPLACE, then draw where EQUAL 1. */
++        {
++            Target t = make_target(false, 0xFFFFFF00u);
++            R300FSUniforms u = base_uniforms();
++            u.zinfo[0] = 1;                             /* stencil only */
++            u.zinfo[1] = (7u << 3) | (2u << 9);         /* ALWAYS, zpass REPLACE */
++            u.zinfo[2] = 1 | (0xFFu << 8) | (0xFFu << 16);
++            u.chanmask = 0;                             /* no colour writes */
++            rect(v, 16, 16, 48, 48, 0.5f, RED, true);
++            draw(&t, p32, &u, v, 6, 0);
++            CHECK((zw(&t, 20, 20) & 0xFF) == 1, "stencil written %08x", zw(&t, 20, 20));
++            CHECK(zw(&t, 20, 20) >> 8 == 0xFFFFFF, "z kept %08x", zw(&t, 20, 20));
++            CHECK(px(&t, 20, 20) == 0, "masked colour %08x", px(&t, 20, 20));
++            u.chanmask = 0xF;
++            u.zinfo[1] = (3u << 3);                     /* EQUAL, keep */
++            rect(v, 0, 0, 64, 64, 0.5f, BLUE, true);
++            draw(&t, p32, &u, v, 6, 0);
++            CHECK(px(&t, 20, 20) == PBLUE, "inside %08x", px(&t, 20, 20));
++            CHECK(px(&t, 4, 4) == 0, "outside %08x", px(&t, 4, 4));
++            /* write mask: INCR through a 0x02 write mask leaves bit 0 */
++            u.zinfo[1] = (7u << 3) | (3u << 9);
++            u.zinfo[2] = 0 | (0xFFu << 8) | (0x02u << 16);
++            rect(v, 16, 16, 48, 48, 0.5f, RED, true);
++            draw(&t, p32, &u, v, 6, 0);
++            CHECK((zw(&t, 20, 20) & 0xFF) == 3, "masked incr %02x", zw(&t, 20, 20) & 0xFF);
++        }
++        /* 5. Two-sided stencil and front_facing vs SU_CULL_MODE.FACE. */
++        {
++            Target t = make_target(false, 0xFFFFFF00u);
++            R300FSUniforms u = base_uniforms();
++            u.zinfo[0] = 1 | 16;                        /* stencil, separate back */
++            u.zinfo[1] = (0u << 3) | (7u << 15);        /* front NEVER, back ALWAYS */
++            u.zinfo[2] = 0x00FFFF00;
++            rect(v, 0, 0, 32, 32, 0.5f, RED, true);     /* CCW: front */
++            rect(v + 6, 32, 0, 64, 32, 0.5f, GREEN, false); /* CW: back */
++            draw(&t, p32, &u, v, 12, 0);                /* FACE_CCW */
++            CHECK(px(&t, 5, 5) == 0, "front face ran back test %08x", px(&t, 5, 5));
++            CHECK(px(&t, 40, 5) == PGREEN, "back face %08x", px(&t, 40, 5));
++            draw(&t, p32, &u, v, 12, R300_FACE_CW);     /* now CW is front */
++            CHECK(px(&t, 5, 5) == PRED, "FACE_CW back %08x", px(&t, 5, 5));
++            /* without FRONT_BACK both faces use the front state */
++            Target t2 = make_target(false, 0xFFFFFF00u);
++            u.zinfo[0] = 1;
++            draw(&t2, p32, &u, v, 12, 0);
++            CHECK(px(&t2, 5, 5) == 0 && px(&t2, 40, 5) == 0, "single-sided %08x %08x",
++                  px(&t2, 5, 5), px(&t2, 40, 5));
++        }
++        /* 6. Culling. */
++        {
++            R300FSUniforms u = base_uniforms();
++            rect(v, 0, 0, 32, 32, 0.5f, RED, true);
++            rect(v + 6, 32, 0, 64, 32, 0.5f, GREEN, false);
++            Target t = make_target(false, 0xFFFFFF00u);
++            draw(&t, p32, &u, v, 12, R300_CULL_BACK);
++            CHECK(px(&t, 5, 5) == PRED && px(&t, 40, 5) == 0, "cull back %08x %08x",
++                  px(&t, 5, 5), px(&t, 40, 5));
++            Target t2 = make_target(false, 0xFFFFFF00u);
++            draw(&t2, p32, &u, v, 12, R300_CULL_FRONT);
++            CHECK(px(&t2, 5, 5) == 0 && px(&t2, 40, 5) == PGREEN, "cull front %08x %08x",
++                  px(&t2, 5, 5), px(&t2, 40, 5));
++            Target t3 = make_target(false, 0xFFFFFF00u);
++            draw(&t3, p32, &u, v, 12, R300_CULL_BACK | R300_FACE_CW);
++            CHECK(px(&t3, 5, 5) == 0 && px(&t3, 40, 5) == PGREEN, "cull back, CW front");
++        }
++        /* 7. Z-pass counter: a 10x10 quad, half hidden. */
++        {
++            Target t = make_target(false, 0xFFFFFF00u);
++            R300FSUniforms u = base_uniforms();
++            u.zinfo[0] = 2 | 4; u.zinfo[1] = 1; u.zinfo[2] = 0x00FFFF00;
++            rect(v, 0, 0, 5, 10, 0.1f, RED, true);
++            draw(&t, p32, &u, v, 6, 0);
++            *(uint32_t *)g_zp.contents = 0;
++            u.zpass_count = 1;
++            rect(v, 0, 0, 10, 10, 0.5f, GREEN, true);
++            draw(&t, p32, &u, v, 6, 0);
++            uint32_t n = *(uint32_t *)g_zp.contents;
++            CHECK(n == 50, "zpass count %u want 50", n);
++        }
++        printf(fails ? "test_zs: %d FAILED\n" : "test_zs: PASS\n", fails);
++    }
++    return fails != 0;
++}
+-- 
+2.54.0 (Apple Git-157)
+
