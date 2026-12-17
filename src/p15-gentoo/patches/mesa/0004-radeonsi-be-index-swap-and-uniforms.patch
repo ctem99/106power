@@ -1,0 +1,35 @@
+--- a/src/gallium/drivers/radeonsi/si_state_draw.cpp
++++ b/src/gallium/drivers/radeonsi/si_state_draw.cpp
+@@ -1490,8 +1490,8 @@
+ 
+          if (GFX_VERSION <= GFX7 && UTIL_ARCH_BIG_ENDIAN) {
+             /* GFX7 doesn't support ubyte indices. */
+-            index_type |= index_size == 2 ? V_028A7C_VGT_DMA_SWAP_16_BIT
+-                                          : V_028A7C_VGT_DMA_SWAP_32_BIT;
++            index_type |= S_028A7C_SWAP_MODE(index_size == 2 ? V_028A7C_VGT_DMA_SWAP_16_BIT
++                                                             : V_028A7C_VGT_DMA_SWAP_32_BIT);
+          }
+ 
+          if (GFX_VERSION >= GFX9) {
+--- a/src/gallium/drivers/radeonsi/si_get.c
++++ b/src/gallium/drivers/radeonsi/si_get.c
+@@ -1136,7 +1136,7 @@
+    caps->shader_atomic_int64 = true;
+    caps->frontend_noop = true;
+    caps->demote_to_helper_invocation = true;
+-   caps->prefer_real_buffer_in_constbuf0 = true;
++   caps->prefer_real_buffer_in_constbuf0 = !UTIL_ARCH_BIG_ENDIAN;
+    caps->compute_shader_derivatives = true;
+    caps->image_atomic_inc_wrap = true;
+    caps->image_store_formatted = true;
+--- a/src/gallium/drivers/radeonsi/si_pipe.c
++++ b/src/gallium/drivers/radeonsi/si_pipe.c
+@@ -1001,7 +1001,7 @@
+       }
+    }
+ 
+-   if (!(flags & PIPE_CONTEXT_PREFER_THREADED))
++   if (UTIL_ARCH_BIG_ENDIAN || !(flags & PIPE_CONTEXT_PREFER_THREADED))
+       return ctx;
+ 
+    /* Clover (compute-only) is unsupported. */

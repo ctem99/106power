@@ -1,0 +1,16 @@
+--- a/src/gallium/drivers/radeonsi/si_state_draw.cpp
++++ b/src/gallium/drivers/radeonsi/si_state_draw.cpp
+@@ -2026,10 +2026,12 @@
+       do {
+          if (IS_DRAW_VERTEX_STATE) {
+             unsigned velem_index = get_next_vertex_state_elem<POPCNT>(&vstate->b, partial_velem_mask);
+-            memcpy(ptr, &vstate->descriptors[velem_index * 4], 16);
++            util_memcpy_cpu_to_le32(ptr, &vstate->descriptors[velem_index * 4], 16);
+          } else {
+             unsigned vbo_index = velems->vertex_buffer_index[i];
+             si_set_vb_descriptor<GFX_VERSION>(velems, &sctx->vertex_buffer[vbo_index], i, ptr);
++            for (unsigned j = 0; j < 4; j++)
++               ptr[j] = util_cpu_to_le32(ptr[j]);
+          }
+          ptr += 4;
+          i++;

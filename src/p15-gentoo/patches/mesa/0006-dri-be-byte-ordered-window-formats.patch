@@ -1,0 +1,39 @@
+--- a/src/gallium/frontends/dri/loader_dri3_helper.c
++++ b/src/gallium/frontends/dri/loader_dri3_helper.c
+@@ -1307,6 +1307,11 @@
+ static uint32_t
+ dri3_cpp_for_fourcc(uint32_t format) {
+    switch (format) {
++   case DRM_FORMAT_BGRA8888:
++   case DRM_FORMAT_BGRX8888:
++   case DRM_FORMAT_RGBA8888:
++   case DRM_FORMAT_RGBX8888:
++      return 4;
+    case DRM_FORMAT_R8:
+       return 1;
+    case DRM_FORMAT_ARGB1555:
+--- a/src/gallium/frontends/dri/dri_helpers.c
++++ b/src/gallium/frontends/dri/dri_helpers.c
+@@ -20,6 +20,7 @@
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
+ 
++#include "util/u_endian.h"
+ #include <dlfcn.h>
+ #include "drm-uapi/drm_fourcc.h"
+ #include "util/u_memory.h"
+@@ -425,6 +426,14 @@
+         PIPE_FORMAT_R10G10B10A2_UNORM, 1, },
+       { DRM_FORMAT_XBGR2101010,   __DRI_IMAGE_FORMAT_XBGR2101010,
+         PIPE_FORMAT_R10G10B10X2_UNORM, 1, },
++#if UTIL_ARCH_BIG_ENDIAN
++      { DRM_FORMAT_BGRA8888,      PIPE_FORMAT_A8R8G8B8_UNORM,
++        PIPE_FORMAT_A8R8G8B8_UNORM, 1,
++        { { 0, 0, 0, PIPE_FORMAT_A8R8G8B8_UNORM } } },
++      { DRM_FORMAT_BGRX8888,      PIPE_FORMAT_X8R8G8B8_UNORM,
++        PIPE_FORMAT_X8R8G8B8_UNORM, 1,
++        { { 0, 0, 0, PIPE_FORMAT_X8R8G8B8_UNORM } } },
++#endif
+       { DRM_FORMAT_ARGB8888,      __DRI_IMAGE_FORMAT_ARGB8888,
+         PIPE_FORMAT_BGRA8888_UNORM, 1, },
+       { DRM_FORMAT_ABGR8888,      __DRI_IMAGE_FORMAT_ABGR8888,

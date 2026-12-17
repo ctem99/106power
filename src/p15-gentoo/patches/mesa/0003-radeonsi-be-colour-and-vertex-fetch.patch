@@ -1,0 +1,78 @@
+--- a/src/amd/common/ac_formats.c
++++ b/src/amd/common/ac_formats.c
+@@ -650,8 +650,11 @@
+       case V_028C70_COLOR_8_8:
+          return V_028C70_ENDIAN_8IN16;
+ 
+-      /* 32-bit buffers. */
++      /* Byte-array format: memory order is the same on every host. */
+       case V_028C70_COLOR_8_8_8_8:
++         return V_028C70_ENDIAN_NONE;
++
++      /* 32-bit buffers. */
+       case V_028C70_COLOR_2_10_10_10:
+       case V_028C70_COLOR_10_10_10_2:
+       case V_028C70_COLOR_8_24:
+--- a/src/gallium/drivers/radeonsi/si_nir_lower_vs_inputs.c
++++ b/src/gallium/drivers/radeonsi/si_nir_lower_vs_inputs.c
+@@ -198,6 +198,26 @@
+  * - size = 8 bytes, format = fixed indicates PIPE_FORMAT_R11G11B10_FLOAT
+  * - size = 8 bytes, format != {float,fixed} indicates a 2_10_10_10 data format
+  */
++static nir_def *
++be_swap_vertex_data(nir_builder *b, nir_def *x, unsigned log_size)
++{
++   if (!UTIL_ARCH_BIG_ENDIAN || log_size == 0 || x->bit_size == 8)
++      return x;
++
++   if (x->bit_size == 16)
++      return nir_ior(b, nir_ishl_imm(b, x, 8), nir_ushr_imm(b, x, 8));
++
++   if (log_size == 1) {
++      return nir_ior(b, nir_ishl_imm(b, nir_iand_imm(b, x, 0x00ff00ff), 8),
++                     nir_iand_imm(b, nir_ushr_imm(b, x, 8), 0x00ff00ff));
++   }
++
++   return nir_ior(b, nir_ior(b, nir_ishl_imm(b, x, 24),
++                             nir_iand_imm(b, nir_ishl_imm(b, x, 8), 0x00ff0000)),
++                  nir_ior(b, nir_iand_imm(b, nir_ushr_imm(b, x, 8), 0x0000ff00),
++                          nir_ushr_imm(b, x, 24)));
++}
++
+ static void
+ opencoded_load_format(nir_builder *b, nir_def *rsrc, nir_def *vindex,
+                       union si_vs_fix_fetch fix_fetch, bool known_aligned,
+@@ -240,6 +260,7 @@
+ 
+       loads[i] = nir_load_buffer_amd(b, num_channels, bit_size, rsrc, zero, soffset, vindex,
+                                      .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
++      loads[i] = be_swap_vertex_data(b, loads[i], MIN2(log_size, 2));
+    }
+ 
+    if (log_recombine > 0) {
+@@ -253,7 +274,11 @@
+             if (i == 0) {
+                accum = tmp;
+             } else {
+-               tmp = nir_ishl_imm(b, tmp, 8 * i);
++               unsigned byte = UTIL_ARCH_BIG_ENDIAN ? 0 : i;
++               if (UTIL_ARCH_BIG_ENDIAN)
++                  accum = nir_ishl_imm(b, accum, 8);
++               else
++                  tmp = nir_ishl_imm(b, tmp, 8 * byte);
+                accum = nir_ior(b, accum, tmp);
+             }
+          }
+--- a/src/gallium/drivers/radeonsi/si_state.c
++++ b/src/gallium/drivers/radeonsi/si_state.c
+@@ -4404,6 +4404,10 @@
+                        fix_fetch.u.format != AC_FETCH_FORMAT_UINT &&
+                        fix_fetch.u.format != AC_FETCH_FORMAT_SINT);
+ 
++         /* Multi-byte vertex data needs a shader byte swap on big-endian hosts. */
++         if (UTIL_ARCH_BIG_ENDIAN && fix_fetch.u.log_size >= 1)
++            always_fix = true;
++
+          /* Also fixup 8_8_8 and 16_16_16. */
+          if (desc->nr_channels == 3 && fix_fetch.u.log_size <= 1) {
+             always_fix = true;

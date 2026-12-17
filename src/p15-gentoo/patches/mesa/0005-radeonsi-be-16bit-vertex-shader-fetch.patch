@@ -1,0 +1,12 @@
+--- a/src/gallium/drivers/radeonsi/si_nir_lower_vs_inputs.c
++++ b/src/gallium/drivers/radeonsi/si_nir_lower_vs_inputs.c
+@@ -473,7 +473,8 @@
+    union si_vs_fix_fetch fix_fetch = key->ge.mono.vs_fix_fetch[input_index];
+    if (opencode ||
+        (fix_fetch.u.log_size == 3 && fix_fetch.u.format == AC_FETCH_FORMAT_FLOAT) ||
+-       fix_fetch.u.log_size == 2) {
++       fix_fetch.u.log_size == 2 ||
++       (UTIL_ARCH_BIG_ENDIAN && fix_fetch.u.log_size == 1)) {
+       opencoded_load_format(b, vb_desc, vertex_index, fix_fetch, !opencode,
+                             sel->screen->info.gfx_level, out);
+ 

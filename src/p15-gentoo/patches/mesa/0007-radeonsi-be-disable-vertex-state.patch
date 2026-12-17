@@ -1,0 +1,11 @@
+--- a/src/gallium/drivers/radeonsi/si_get.c
++++ b/src/gallium/drivers/radeonsi/si_get.c
+@@ -1169,7 +1169,7 @@
+    caps->texture_transfer_modes =
+       PIPE_TEXTURE_TRANSFER_BLIT | PIPE_TEXTURE_TRANSFER_COMPUTE;
+ 
+-   caps->draw_vertex_state = !(sscreen->debug_flags & DBG(NO_FAST_DISPLAY_LIST));
++   caps->draw_vertex_state = !UTIL_ARCH_BIG_ENDIAN && (!(sscreen->debug_flags & DBG(NO_FAST_DISPLAY_LIST)));
+ 
+    caps->shader_samples_identical =
+       sscreen->info.compiler_info.has_fmask && !(sscreen->debug_flags & DBG(NO_FMASK));
