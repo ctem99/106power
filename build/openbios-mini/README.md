@@ -51,5 +51,5 @@ Test: `tests/p6/openbios_build.sh` builds `powernv` from a clean `work/` and `mi
 | Item | State |
 |---|---|
 | `out/openbios-ppc`, `-upstream`, `-baseline`, `-s11` | 32-bit big-endian PowerPC OpenBIOS images for qemu `mac99`, built for the AmigaOS bench (`file`: ELF 32-bit MSB PowerPC). Not registered for this project's use. |
-| `out/openbios-powernv.elf` | OpenBIOS for PowerNV: ELF 32-bit MSB PowerPC, one load segment at 0x20800000, entry `_entry`; the image the P6 payload carries. |
+| `out/openbios-powernv.elf` | OpenBIOS for PowerNV: ELF 32-bit MSB PowerPC, one load segment at 0x20800000, entry `_entry`; the image the P6 firmware layer (src/p6-firmware/) carries at its link address and enters; tests/p6/prompt.sh boots it to the "0 > " prompt. |
 | `RUN.md` | The earlier project's run record: AmigaOS loader runs and the patch description (§2). The run logs, screenshots, scripts and evidence it cites are in `To-Be-Deleted/Build/openbios-mini/`. |
