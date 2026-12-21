@@ -1,0 +1,1255 @@
+From 2ff419001e00b0074ab3736892b2f5df28666ae9 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Mon, 21 Dec 2026 22:26:20 +0300
+Subject: [PATCH] ppc/powernv: the PCI host bridges, their devices and a
+ display in the tree
+
+skiboot leaves bus numbers, BARs and bridge windows to its payload. pci.c
+scans behind every PHB3 through OPAL's configuration calls, numbers the
+buses, lays the BARs out by size inside the bridge's 32-bit window, opens
+the PCI-to-PCI bridges and writes the nodes of the IEEE 1275 PCI binding:
+/pciex (skiboot's own properties, ranges as the window lies now), /pciex/pci
+(the root port, its interrupt-map with this tree's phandles) and the devices.
+
+On a machine whose RAM ends at 2 GiB the window of one bridge, the one with
+a display, is moved from near 1 PiB to 0x80000000 (the PBCQ's MMIO BAR 1 by
+XSCOM, the PHB's M32 base), since xnu-1228 has 32-bit page numbers
+(osfmk/mach/vm_types.h line 68). The other bridges keep theirs.
+
+QEMU's cards with the Bochs display registers (1234:1111 and the project's
+ati-radeon-9700, 1002:4e44) get a mode of 1024 x 768 x 32, the property
+AAPL,boot-display, and become boot_args' Video in place of the frame buffer
+in RAM.
+
+Every PCI-to-PCI bridge gets an interrupt-map, by the pin and device number
+of the PCI binding: IOKit never ends its walk at a node with #interrupt-cells
+and neither a map nor a controller.
+
+The entry table goes to version 2: opal_call, a hook for any OPAL call with
+64-bit arguments (the payload's hooks32.c, opal32.S).
+---
+ arch/ppc/build.xml         |   1 +
+ arch/ppc/powernv/init.c    |   2 +
+ arch/ppc/powernv/macosx.c  |   9 +
+ arch/ppc/powernv/pci.c     | 887 +++++++++++++++++++++++++++++++++++++
+ arch/ppc/powernv/pci.h     |  35 ++
+ arch/ppc/powernv/powernv.h |  20 +-
+ arch/ppc/powernv/start.S   |  73 ++-
+ arch/ppc/powernv/tree970.c |  38 +-
+ 8 files changed, 1050 insertions(+), 15 deletions(-)
+ create mode 100644 arch/ppc/powernv/pci.c
+ create mode 100644 arch/ppc/powernv/pci.h
+
+diff --git a/arch/ppc/build.xml b/arch/ppc/build.xml
+index 39e544b..3fb2606 100644
+--- a/arch/ppc/build.xml
++++ b/arch/ppc/build.xml
+@@ -206,6 +206,7 @@
+   <object source="powernv/fdt.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/tree970.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/macosx.c" flags="-I$(SRCDIR)/arch/ppc"/>
++  <object source="powernv/pci.c" flags="-I$(SRCDIR)/arch/ppc"/>
+  </library>
+ 
+  <executable name="openbios-briq.elf" target="target" condition="BRIQ">
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+index c026f69..d0789fb 100644
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -32,6 +32,7 @@
+ #include "arch/common/nvram.h"
+ #include "drivers/drivers.h"
+ #include "powernv/powernv.h"
++#include "powernv/pci.h"
+ #include "libopenbios/ofmem.h"
+ #include "openbios-version.h"
+ #include "libc/byteorder.h"
+@@ -263,6 +264,7 @@ arch_of_init(void)
+     powernv_tree970_memory();
+     powernv_tree970_cpus();
+     powernv_tree970_interrupts();
++    powernv_pci_init();
+     printk("%s PVR 0x%X\n", POWERNV_970_CPU_NAME, mfpvr());
+ 
+     /* the boot thread's node, CPU 0, the first of that name */
+diff --git a/arch/ppc/powernv/macosx.c b/arch/ppc/powernv/macosx.c
+index ab9f97f..e611147 100644
+--- a/arch/ppc/powernv/macosx.c
++++ b/arch/ppc/powernv/macosx.c
+@@ -33,6 +33,7 @@
+ #include "libc/string.h"
+ #include "libc/vsprintf.h"
+ #include "powernv/powernv.h"
++#include "powernv/pci.h"
+ #include "powernv/macosx.h"
+ #define NO_QEMU_PROTOS
+ #include "arch/ppc/processor.h"
+@@ -675,6 +676,14 @@ powernv_boot_macosx(void)
+     args->Video.v_height = FB_HEIGHT;
+     args->Video.v_depth = FB_DEPTH;
+     memset((void *)FB_BASE, 0, FB_SIZE);
++    if (powernv_display.rowbytes) {
++        /* the card's own frame buffer (pci.c); the one in RAM stays unused */
++        args->Video.v_baseAddr = powernv_display.base;
++        args->Video.v_rowBytes = powernv_display.rowbytes;
++        args->Video.v_width = powernv_display.width;
++        args->Video.v_height = powernv_display.height;
++        args->Video.v_depth = powernv_display.depth;
++    }
+ 
+     memory_map_range("BootArgs", (uint32_t)args, sizeof(*args));
+     memory_map_range("FrameBuffer", FB_BASE, FB_SIZE);
+diff --git a/arch/ppc/powernv/pci.c b/arch/ppc/powernv/pci.c
+new file mode 100644
+index 0000000..bba722b
+--- /dev/null
++++ b/arch/ppc/powernv/pci.c
+@@ -0,0 +1,887 @@
++/*
++ *	<pci.c>
++ *
++ *	OpenBIOS for PowerNV: the PCI host bridges and what hangs on them
++ *
++ *	skiboot finds the devices behind each PCI host bridge but leaves bus
++ *	numbers, BARs and bridge windows to its payload. This file numbers the
++ *	buses, places the BARs, opens the bridges and writes the nodes of the
++ *	IEEE 1275 PCI binding (reg, assigned-addresses, ranges, interrupts),
++ *	with OPAL's configuration space calls (skiboot doc/opal-api/
++ *	opal-pci-config-read-write-13-14-15-16-17-18.rst).
++ *
++ *	A 32-bit kernel. xnu-1228 holds a physical page number in 32 bits
++ *	(osfmk/mach/vm_types.h line 68), 16 TiB, and a PHB3's 32-bit window
++ *	lies near 1 PiB (skiboot's tree, "ranges"). On a machine whose RAM
++ *	ends at 2 GiB or below, that window of one bridge, the one with a
++ *	display behind it or else the first with any device, is moved to
++ *	0x80000000, where PCI and processor addresses are equal, as on a Mac.
++ *	The bridge's MMIO BAR is in the PBCQ's nest registers (skiboot hw/
++ *	phb3.c lines 4872-4932: 0x41 BAR, 0x44 mask, 0x45 enables), the
++ *	window's own base in the PHB (include/phb3-regs.h line 54). The other
++ *	bridges, and every bridge of a machine with more RAM, keep the windows
++ *	skiboot gave them.
++ *
++ *	Not here yet: the partitionable endpoints and the DMA windows a device
++ *	needs that reads memory through the bridge.
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libc/string.h"
++#include "libc/vsprintf.h"
++#include "powernv/powernv.h"
++#include "powernv/fdt.h"
++#include "powernv/pci.h"
++
++/* OPAL's calls (skiboot include/opal-api.h) */
++#define OPAL_PCI_CONFIG_READ_BYTE	13	/* 14 half word, 15 word */
++#define OPAL_PCI_CONFIG_WRITE_BYTE	16	/* 17 half word, 18 word */
++#define OPAL_XSCOM_READ			65
++#define OPAL_XSCOM_WRITE		66
++
++/* PBCQ nest registers, from ibm,xscom-bases' first base */
++#define PBCQ_MMIO_BAR1		0x41
++#define PBCQ_MMIO_MASK1		0x44
++#define PBCQ_BAR_EN		0x45
++#define PBCQ_BAR_EN_MMIO1	0x4000000000000000ULL
++#define PHB_M32_BASE_ADDR	0x190
++
++#define LOW_WINDOW		0x80000000ULL
++
++/* configuration space */
++#define CFG_ID			0x00
++#define CFG_COMMAND		0x04
++#define CFG_CLASS_REV		0x08
++#define CFG_STATUS		0x06
++#define CFG_HEADER		0x0e
++#define CFG_BAR0		0x10
++#define CFG_BUSES		0x18
++#define CFG_IO_BASE		0x1c
++#define CFG_MEM_BASE		0x20
++#define CFG_PREF_BASE		0x24
++#define CFG_PREF_BASE_HI	0x28
++#define CFG_PREF_LIMIT_HI	0x2c
++#define CFG_SUBSYSTEM		0x2c
++#define CFG_CAPABILITIES	0x34
++#define CFG_INT_PIN		0x3d
++#define CMD_MEMORY		0x0002
++#define CMD_MASTER		0x0004
++
++/* phys.hi of the binding */
++#define PHYS_MEM32		0x02000000
++#define PHYS_PREFETCH		0x40000000
++
++struct phb {
++    uint64_t opal_id, regs, cpu, pci, size;
++    uint32_t chip, pbcq;
++    int fdt_node;
++    phandle_t node;
++    struct fn *devices;
++};
++
++struct bar {
++    uint32_t reg, size, addr;
++    int prefetch, is64;
++};
++
++struct fn {
++    struct fn *next;		/* on the same bus */
++    struct fn *children;	/* behind a bridge */
++    uint32_t bus, bdfn, id, class_rev;
++    int bridge, nbars;
++    uint32_t secondary, subordinate;
++    struct bar bar[6];		/* those with a size */
++    struct bar window;		/* a bridge's memory window */
++};
++
++struct powernv_display powernv_display;
++
++/************************************************************************/
++/*	OPAL and the registers						*/
++/************************************************************************/
++
++static int
++opal(uint32_t token, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
++{
++    uint64_t args[7] = { a, b, c, d, 0, 0, 0 };
++
++    return powernv_call_hook(powernv_table.opal_call, (unsigned long)args,
++                             token);
++}
++
++static uint32_t
++cfg_read(const struct phb *phb, uint32_t bdfn, uint32_t reg, int size)
++{
++    union { uint32_t w; uint16_t h; uint8_t b; } v;
++    uint32_t token = OPAL_PCI_CONFIG_READ_BYTE + (size >> 1);
++
++    v.w = 0;
++    if (opal(token, phb->opal_id, bdfn, reg, (unsigned long)&v))
++        return size == 4 ? 0xffffffff : (1U << (8 * size)) - 1;
++    return size == 4 ? v.w : size == 2 ? v.h : v.b;
++}
++
++static void
++cfg_write(const struct phb *phb, uint32_t bdfn, uint32_t reg, int size,
++          uint32_t val)
++{
++    opal(OPAL_PCI_CONFIG_WRITE_BYTE + (size >> 1), phb->opal_id, bdfn, reg,
++         val);
++}
++
++static uint64_t
++xscom_read(const struct phb *phb, uint32_t reg, int *failed)
++{
++    uint64_t v = 0;
++
++    if (opal(OPAL_XSCOM_READ, phb->chip, phb->pbcq + reg, (unsigned long)&v,
++             0))
++        *failed = 1;
++    return v;
++}
++
++static void
++xscom_write(const struct phb *phb, uint32_t reg, uint64_t val, int *failed)
++{
++    if (opal(OPAL_XSCOM_WRITE, phb->chip, phb->pbcq + reg, val, 0))
++        *failed = 1;
++}
++
++/************************************************************************/
++/*	finding the devices						*/
++/************************************************************************/
++
++/* the size of a BAR: its writable address bits, the register put back */
++static void
++probe_bar(const struct phb *phb, struct fn *f, uint32_t reg, int *is64)
++{
++    uint32_t old = cfg_read(phb, f->bdfn, reg, 4), mask;
++    struct bar *b = &f->bar[f->nbars];
++
++    cfg_write(phb, f->bdfn, reg, 4, 0xffffffff);
++    mask = cfg_read(phb, f->bdfn, reg, 4);
++    cfg_write(phb, f->bdfn, reg, 4, old);
++    *is64 = !(mask & 1) && (mask & 6) == 4;
++    /* I/O space: a PHB3 has none */
++    if (!mask || mask == 0xffffffff || (mask & 1) || !(mask & ~0xfU))
++        return;
++    b->reg = reg;
++    b->size = ~(mask & ~0xfU) + 1;
++    b->prefetch = (mask & 8) != 0;
++    b->is64 = *is64;
++    f->nbars++;
++}
++
++/* 1 for a bridge with one device alone behind it: the PCI Express port type
++   (capability 0x10, bits 4:7 of the word at 2) is root port, 4, or
++   downstream port of a switch, 6. No other device number is asked for there */
++static int
++one_device(const struct phb *phb, uint32_t bdfn)
++{
++    uint32_t cap, type;
++    int n;
++
++    if (!(cfg_read(phb, bdfn, CFG_STATUS, 2) & 0x10))
++        return 0;
++    cap = cfg_read(phb, bdfn, CFG_CAPABILITIES, 1) & 0xfc;
++    for (n = 0; cap >= 0x40 && n < 48; n++) {
++        if (cfg_read(phb, bdfn, cap, 1) == 0x10) {
++            type = cfg_read(phb, bdfn, cap + 2, 2) >> 4 & 0xf;
++            return type == 4 || type == 6;
++        }
++        cap = cfg_read(phb, bdfn, cap + 1, 1) & 0xfc;
++    }
++    return 0;
++}
++
++static struct fn *scan_bus(const struct phb *phb, uint32_t bus, int devices,
++                           uint32_t *last_bus);
++
++static struct fn *
++probe_fn(const struct phb *phb, uint32_t bus, uint32_t dev, uint32_t func,
++         uint32_t *last_bus)
++{
++    uint32_t bdfn = bus << 8 | dev << 3 | func, reg, end;
++    uint32_t id = cfg_read(phb, bdfn, CFG_ID, 4);
++    struct fn *f;
++    int is64;
++
++    if (id == 0xffffffff || !id || !(f = malloc(sizeof(*f))))
++        return NULL;
++    memset(f, 0, sizeof(*f));
++    f->bus = bus;
++    f->bdfn = bdfn;
++    f->id = id;
++    f->class_rev = cfg_read(phb, bdfn, CFG_CLASS_REV, 4);
++    f->bridge = (cfg_read(phb, bdfn, CFG_HEADER, 1) & 0x7f) == 1;
++
++    /* off while its BARs move */
++    cfg_write(phb, bdfn, CFG_COMMAND, 2,
++              cfg_read(phb, bdfn, CFG_COMMAND, 2) & ~(CMD_MEMORY | 1));
++    end = CFG_BAR0 + (f->bridge ? 8 : 24);
++    for (reg = CFG_BAR0; reg < end; reg += is64 ? 8 : 4)
++        probe_bar(phb, f, reg, &is64);
++
++    if (f->bridge) {
++        f->secondary = ++*last_bus;
++        cfg_write(phb, bdfn, CFG_BUSES, 4,
++                  0xff << 16 | f->secondary << 8 | bus);
++        f->children = scan_bus(phb, f->secondary,
++                               one_device(phb, bdfn) ? 1 : 32, last_bus);
++        f->subordinate = *last_bus;
++        cfg_write(phb, bdfn, CFG_BUSES, 4,
++                  f->subordinate << 16 | f->secondary << 8 | bus);
++    }
++    return f;
++}
++
++static struct fn *
++scan_bus(const struct phb *phb, uint32_t bus, int devices,
++         uint32_t *last_bus)
++{
++    struct fn *first = NULL, **tail = &first;
++    uint32_t func;
++    struct fn *f;
++    int dev;
++
++    for (dev = 0; dev < devices; dev++) {
++        for (func = 0; func < 8; func++) {
++            f = probe_fn(phb, bus, dev, func, last_bus);
++            if (f) {
++                *tail = f;
++                tail = &f->next;
++            }
++            if (!func && (!f || !(cfg_read(phb, f->bdfn, CFG_HEADER, 1) &
++                                  0x80)))
++                break;
++        }
++    }
++    return first;
++}
++
++/************************************************************************/
++/*	placing them							*/
++/************************************************************************/
++
++#define ROUND(a, to)	(((a) + (to) - 1) & ~((uint64_t)(to) - 1))
++
++/* the next bar on a bus in falling order of size, after size 'below' and
++   number 'after' among equals: a bus's BARs and its bridges' windows */
++static struct bar *
++next_bar(struct fn *bus, uint32_t below, int after, int *number)
++{
++    struct bar *best = NULL, *b;
++    struct fn *f;
++    int i, n = 0;
++
++    for (f = bus; f; f = f->next) {
++        for (i = 0; i <= f->nbars; i++, n++) {
++            b = i < f->nbars ? &f->bar[i] : &f->window;
++            if (!b->size || b->size > below ||
++                (b->size == below && n <= after))
++                continue;
++            if (!best || b->size > best->size) {
++                best = b;
++                *number = n;
++            }
++        }
++    }
++    return best;
++}
++
++/* lays the bus's BARs from 'base' up, or, with place 0, only counts; the
++   end. A BAR lies at a multiple of its size; a bridge's window has the
++   size of a power of two, so it does too */
++static uint64_t
++lay_bus(struct fn *bus, uint64_t base, int place)
++{
++    uint32_t below = 0xffffffff;
++    int number = -1;
++    struct bar *b;
++
++    while ((b = next_bar(bus, below, number, &number))) {
++        base = ROUND(base, b->size);
++        if (place)
++            b->addr = (uint32_t)base;
++        base += b->size;
++        below = b->size;
++    }
++    return base;
++}
++
++static void
++size_windows(struct fn *bus)
++{
++    struct fn *f;
++
++    for (f = bus; f; f = f->next) {
++        uint64_t need, size = 0x100000;
++
++        if (!f->bridge)
++            continue;
++        size_windows(f->children);
++        need = lay_bus(f->children, 0, 0);
++        while (size < need)
++            size <<= 1;
++        f->window.size = need && size <= 0x80000000ULL ? size : 0;
++    }
++}
++
++static void
++write_bars(const struct phb *phb, struct fn *bus)
++{
++    struct fn *f;
++    int i;
++
++    for (f = bus; f; f = f->next) {
++        uint32_t end = f->window.addr + f->window.size - 1;
++
++        for (i = 0; i < f->nbars; i++) {
++            cfg_write(phb, f->bdfn, f->bar[i].reg, 4, f->bar[i].addr);
++            if (f->bar[i].is64)
++                cfg_write(phb, f->bdfn, f->bar[i].reg + 4, 4, 0);
++        }
++        if (f->bridge) {
++            /* closed: I/O and prefetchable; a prefetchable BAR may lie in
++               the other window (PCI-to-PCI Bridge Architecture) */
++            cfg_write(phb, f->bdfn, CFG_IO_BASE, 2, 0x00f0);
++            cfg_write(phb, f->bdfn, CFG_PREF_BASE, 4, 0x0000fff0);
++            cfg_write(phb, f->bdfn, CFG_PREF_BASE_HI, 4, 0);
++            cfg_write(phb, f->bdfn, CFG_PREF_LIMIT_HI, 4, 0);
++            cfg_write(phb, f->bdfn, CFG_MEM_BASE, 4, !f->window.size ?
++                      0x0000fff0 : (end & 0xfff00000) |
++                      (f->window.addr & 0xfff00000) >> 16);
++            write_bars(phb, f->children);
++        }
++        cfg_write(phb, f->bdfn, CFG_COMMAND, 2,
++                  cfg_read(phb, f->bdfn, CFG_COMMAND, 2) | CMD_MEMORY |
++                  CMD_MASTER);
++    }
++}
++
++/* the bridge's 32-bit window to 0x80000000: the BAR off, moved, on, then the
++   window's base in the bridge */
++static int
++move_window(struct phb *phb)
++{
++    int failed = 0;
++    uint64_t en = xscom_read(phb, PBCQ_BAR_EN, &failed);
++    uint64_t bar = xscom_read(phb, PBCQ_MMIO_BAR1, &failed);
++    uint64_t mask = xscom_read(phb, PBCQ_MMIO_MASK1, &failed);
++
++    /* the BAR's bits 0:49 are the address, the mask's as well */
++    if (failed || !(en & PBCQ_BAR_EN_MMIO1) || bar >> 14 != phb->cpu ||
++        (~mask >> 14) + 1 != 0x80000000ULL || phb->pci != LOW_WINDOW)
++        return 0;
++    xscom_write(phb, PBCQ_BAR_EN, en & ~PBCQ_BAR_EN_MMIO1, &failed);
++    xscom_write(phb, PBCQ_MMIO_BAR1, LOW_WINDOW << 14, &failed);
++    xscom_write(phb, PBCQ_BAR_EN, en, &failed);
++    /* last: QEMU maps the window when this register changes, if the BAR is
++       on by then (hw/pci-host/pnv_phb3.c pnv_phb3_check_m32) */
++    powernv_ci_write(phb->regs >> 32, (uint32_t)phb->regs + PHB_M32_BASE_ADDR,
++                     LOW_WINDOW >> 32, (uint32_t)LOW_WINDOW, 8);
++    if (failed)
++        return 0;
++    phb->cpu = LOW_WINDOW;
++    return 1;
++}
++
++static struct fn *
++find_class(struct fn *bus, uint32_t class)
++{
++    struct fn *f, *g;
++
++    for (f = bus; f; f = f->next) {
++        if (!f->bridge && (class == 0xff || f->class_rev >> 24 == class))
++            return f;
++        if (f->children && (g = find_class(f->children, class)))
++            return g;
++    }
++    return NULL;
++}
++
++/************************************************************************/
++/*	the nodes							*/
++/************************************************************************/
++
++DECLARE_UNNAMED_NODE( pnv_pci_bus, INSTALL_OPEN, 0 );
++
++static void
++pnv_pci_open(int *idx)
++{
++    RET(-1);
++}
++
++static void
++pnv_pci_close(int *idx)
++{
++}
++
++/* ( str len -- phys.lo phys.mid phys.hi ), configuration space only */
++static void
++pnv_pci_decode_unit(int *idx)
++{
++    char *arg = pop_fstr_copy(), *p = arg;
++    uint32_t bus = get_int_property(get_cur_dev(), "bus-range", NULL);
++    uint32_t dev, func = 0;
++
++    dev = arg ? strtol(arg, &p, 16) : 0;
++    if (arg && *p == ',')
++        func = strtol(p + 1, NULL, 16);
++    free(arg);
++    PUSH(0);
++    PUSH(0);
++    PUSH(bus << 16 | (dev & 0x1f) << 11 | (func & 7) << 8);
++}
++
++/* ( phys.lo phys.mid phys.hi -- str len ) */
++static void
++pnv_pci_encode_unit(int *idx)
++{
++    uint32_t hi = POP(), dev = (hi >> 11) & 0x1f, func = (hi >> 8) & 7;
++    char buf[16];
++
++    POP();
++    POP();
++    if (func)
++        snprintf(buf, sizeof(buf), "%x,%x", dev, func);
++    else
++        snprintf(buf, sizeof(buf), "%x", dev);
++    push_str(buf);
++}
++
++NODE_METHODS( pnv_pci_bus ) = {
++    { "open",		pnv_pci_open		},
++    { "close",		pnv_pci_close		},
++    { "decode-unit",	pnv_pci_decode_unit	},
++    { "encode-unit",	pnv_pci_encode_unit	},
++};
++
++static phandle_t
++begin_node(const char *name)
++{
++    phandle_t ph;
++
++    fword("new-device");
++    push_str(name);
++    fword("device-name");
++    fword("active-package");
++    ph = POP();
++    return ph;
++}
++
++static void
++set_bus_cells(phandle_t ph, uint32_t first, uint32_t last)
++{
++    uint32_t range[2] = { first, last };
++
++    set_int_property(ph, "#address-cells", 3);
++    set_int_property(ph, "#size-cells", 2);
++    set_int_property(ph, "#interrupt-cells", 1);
++    set_property(ph, "bus-range", (char *)range, sizeof(range));
++}
++
++/* the root port's interrupt-map in skiboot's tree, by pin: parent, source and
++   sense, the parent as this tree's phandle; 0 when it is not there */
++static int
++root_pins(const struct phb *phb, uint32_t pins[4][3])
++{
++    const void *fdt = powernv_fdt();
++    int port = pnv_fdt_child(fdt, phb->fdt_node, "pci"), len, i, found = 0;
++    const uint32_t *map;
++
++    if (port < 0 || !(map = pnv_fdt_prop(fdt, port, "interrupt-map", &len)))
++        return 0;
++    for (i = 0; i + 7 <= len / 4; i += 7) {
++        uint32_t pin = map[i + 3] - 1;
++
++        if (pin > 3 || !(pins[pin][0] = powernv_ics_phandle(map[i + 4])))
++            return 0;
++        pins[pin][1] = map[i + 5];
++        pins[pin][2] = map[i + 6];
++        found |= 1 << pin;
++    }
++    return found == 0xf;
++}
++
++/*
++ * A bridge's interrupt-map: each device behind it and each pin to the
++ * interrupt source. Pin p of device d leaves a bridge as pin (d + p) % 4,
++ * counted from 0 (PCI-to-PCI Bridge Architecture, interrupt routing); turn is
++ * the sum of the device numbers of the bridges between here and the root port.
++ * Every bridge gets one: IODTMapOneInterrupt (xnu's IODeviceTreeSupport.cpp)
++ * never ends at a node that has #interrupt-cells and neither an
++ * interrupt-map nor an interrupt-controller.
++ */
++static void
++interrupt_map(phandle_t ph, const struct fn *f, uint32_t pins[4][3],
++              uint32_t turn)
++{
++    static const uint32_t mask[4] = { 0xf800, 0, 0, 7 };
++    const struct fn *c;
++    uint32_t *map, dev, last = ~0, pin;
++    int n = 0;
++
++    for (c = f->children; c; c = c->next)
++        n++;
++    if (!(map = malloc((n ? n : 1) * 4 * 28)))
++        return;
++    n = 0;
++    for (c = f->children; c; c = c->next) {
++        dev = c->bdfn >> 3 & 0x1f;
++        if (dev == last)
++            continue;
++        last = dev;
++        for (pin = 0; pin < 4; pin++, n += 7) {
++            map[n] = dev << 11;
++            map[n + 1] = map[n + 2] = 0;
++            map[n + 3] = pin + 1;
++            memcpy(map + n + 4, pins[(turn + dev + pin) % 4], 12);
++        }
++    }
++    set_property(ph, "interrupt-map", (char *)map, n * 4);
++    set_property(ph, "interrupt-map-mask", (const char *)mask, sizeof(mask));
++    free(map);
++}
++
++/*
++ * What a Mac's Radeon 9700 Pro says of itself in its Open Firmware node, as
++ * ppc-osx-vgpu's boot command gives it for the same emulated card (its
++ * ppcosx, cmd_run); the emulated card has no ROM. Its memory is half of
++ * BAR 0, which shows it twice.
++ */
++static void
++radeon_9700_node(phandle_t ph, const struct fn *f)
++{
++    int i;
++
++    for (i = 0; i < f->nbars; i++)
++        if (f->bar[i].reg == CFG_BAR0)
++            set_int_property(ph, "VRAM,totalsize", f->bar[i].size / 2);
++    set_property(ph, "model", "ATY,R300", sizeof("ATY,R300"));
++    set_property(ph, "ATY,Rom#", "113-A06500-124", sizeof("113-A06500-124"));
++    set_property(ph, "ATY,Card#", "109-A06501-00", sizeof("109-A06501-00"));
++    set_property(ph, "ATY,Fcode", "1.88", sizeof("1.88"));
++}
++
++static void
++fn_node(const struct phb *phb, const struct fn *f, uint32_t pins[4][3],
++        uint32_t turn)
++{
++    uint32_t vendor = f->id & 0xffff, device = f->id >> 16;
++    uint32_t class = f->class_rev >> 8, v;
++    uint32_t unit = f->bus << 16 | (f->bdfn & 0xff) << 8;
++    uint32_t reg[5 * 7], assigned[5 * 6];
++    char name[24], compatible[96];
++    phandle_t ph;
++    int i, n;
++
++    snprintf(name, sizeof(name), "pci%x,%x", vendor, device);
++    n = snprintf(compatible, sizeof(compatible), "%s", name) + 1;
++    n += snprintf(compatible + n, sizeof(compatible) - n, "pciclass,%06x",
++                  class) + 1;
++    if (f->bridge)
++        n += snprintf(compatible + n, sizeof(compatible) - n,
++                      "pci-bridge") + 1;
++    ph = begin_node(f->bridge ? "pci" : class >> 16 == 3 ? "display" : name);
++
++    memset(reg, 0, sizeof(reg));
++    memset(assigned, 0, sizeof(assigned));
++    reg[0] = unit;
++    for (i = 0; i < f->nbars; i++) {
++        const struct bar *b = &f->bar[i];
++        uint32_t hi = unit | b->reg | PHYS_MEM32 |
++                      (b->prefetch ? PHYS_PREFETCH : 0);
++
++        reg[5 * i + 5] = hi;
++        reg[5 * i + 9] = b->size;
++        assigned[5 * i] = hi;
++        assigned[5 * i + 2] = b->addr;
++        assigned[5 * i + 4] = b->size;
++    }
++    set_property(ph, "reg", (char *)reg, 20 * (f->nbars + 1));
++    if (f->nbars)
++        set_property(ph, "assigned-addresses", (char *)assigned,
++                     20 * f->nbars);
++    set_property(ph, "compatible", compatible, n);
++    set_int_property(ph, "vendor-id", vendor);
++    set_int_property(ph, "device-id", device);
++    set_int_property(ph, "revision-id", f->class_rev & 0xff);
++    set_int_property(ph, "class-code", class);
++    if (!f->bridge && (v = cfg_read(phb, f->bdfn, CFG_SUBSYSTEM, 4))) {
++        set_int_property(ph, "subsystem-vendor-id", v & 0xffff);
++        set_int_property(ph, "subsystem-id", v >> 16);
++    }
++    /* a root port's own pin has no way in skiboot's tree */
++    if (pins && f->bus && (v = cfg_read(phb, f->bdfn, CFG_INT_PIN, 1)) && v < 5)
++        set_int_property(ph, "interrupts", v);
++
++    if (f->bridge) {
++        const struct fn *c;
++
++        push_str("pci");
++        fword("device-type");
++        set_bus_cells(ph, f->secondary, f->subordinate);
++        if (f->window.size) {
++            uint32_t ranges[8] = {
++                PHYS_MEM32, 0, f->window.addr,
++                PHYS_MEM32, 0, f->window.addr, 0, f->window.size
++            };
++
++            set_property(ph, "ranges", (char *)ranges, sizeof(ranges));
++        }
++        if (f->bus)
++            turn += f->bdfn >> 3 & 0x1f;
++        if (pins)
++            interrupt_map(ph, f, pins, turn);
++        BIND_NODE_METHODS(ph, pnv_pci_bus);
++        for (c = f->children; c; c = c->next)
++            fn_node(phb, c, pins, turn);
++    } else if (class >> 16 == 3) {
++        push_str("display");
++        fword("device-type");
++        if (powernv_display.rowbytes &&
++            f == find_class(phb->devices, 3))
++            set_property(ph, "AAPL,boot-display", NULL, 0);
++        if (f->id == 0x4e441002)
++            radeon_9700_node(ph, f);
++    }
++    fword("finish-device");
++}
++
++/* the host bridge: its node as skiboot describes it, with this tree's
++   cells and the window as it lies now */
++static void
++phb_node(struct phb *phb)
++{
++    uint32_t ranges[7] = {
++        PHYS_MEM32, 0, (uint32_t)phb->pci,
++        phb->cpu >> 32, (uint32_t)phb->cpu, phb->size >> 32,
++        (uint32_t)phb->size
++    };
++    const struct fn *f;
++    uint32_t last = 0, parent, pins[4][3];
++    int mapped = root_pins(phb, pins);
++
++    phb->node = powernv_tree970_copy(phb->fdt_node);
++    for (f = phb->devices; f; f = f->next)
++        if (f->subordinate > last)
++            last = f->subordinate;
++
++    PUSH(phb->node);
++    fword("active-package!");
++    set_bus_cells(phb->node, 0, last);
++    set_property(phb->node, "ranges", (char *)ranges, sizeof(ranges));
++    if (!pnv_fdt_u32(powernv_fdt(), phb->fdt_node, "interrupt-parent",
++                     &parent))
++        set_int_property(phb->node, "interrupt-parent",
++                         powernv_ics_phandle(parent));
++    BIND_NODE_METHODS(phb->node, pnv_pci_bus);
++    for (f = phb->devices; f; f = f->next)
++        fn_node(phb, f, mapped ? pins : NULL, 0);
++    device_end();
++}
++
++/************************************************************************/
++/*	the display							*/
++/************************************************************************/
++
++#define DISPLAY_WIDTH		1024
++#define DISPLAY_HEIGHT		768
++
++/*
++ * QEMU's display cards with the Bochs registers: VGA, bochs-display and
++ * secondary-vga (1234:1111, docs/specs/standard-vga.rst) and the project's
++ * ati-radeon-9700 (1002:4e44, hw/display/ppc_mac_gpu.c line 11603), which
++ * keeps them beside the Radeon's own. BAR 0 is the frame buffer; in BAR 2
++ * the registers lie from 0x500, 16 bits each, little-endian, and at 0x604
++ * the byte order of 1234:1111. No other card is set up here.
++ */
++static const struct { uint32_t id; int byteorder; } bochs_cards[] = {
++    { 0x11111234, 1 },
++    { 0x4e441002, 0 },
++};
++
++static void
++set_display(const struct phb *phb)
++{
++    static const uint16_t mode[][2] = {	/* index, value */
++        { 4, 0 }, { 1, DISPLAY_WIDTH }, { 2, DISPLAY_HEIGHT }, { 3, 32 },
++        { 6, DISPLAY_WIDTH }, { 7, DISPLAY_HEIGHT }, { 8, 0 }, { 9, 0 },
++        { 4, 0x41 },
++    };
++    const struct fn *f = find_class(phb->devices, 3);
++    uint32_t fb = 0, regs = 0, i, k;
++    int b;
++
++    if (!f || phb->cpu != phb->pci)
++        return;
++    for (i = 0; i < sizeof(bochs_cards) / sizeof(bochs_cards[0]); i++)
++        if (bochs_cards[i].id == f->id)
++            break;
++    if (i == sizeof(bochs_cards) / sizeof(bochs_cards[0])) {
++        printk("pci: no mode set for display %x\n", f->id);
++        return;
++    }
++    for (b = 0; b < f->nbars; b++) {
++        if (f->bar[b].reg == CFG_BAR0)
++            fb = f->bar[b].addr;
++        if (f->bar[b].reg == CFG_BAR0 + 8)
++            regs = f->bar[b].addr;
++    }
++    if (!fb || !regs)
++        return;
++    if (bochs_cards[i].byteorder)
++        powernv_ci_write(0, regs + 0x604, 0, 0xbebebebe, 4);
++    for (k = 0; k < sizeof(mode) / sizeof(mode[0]); k++)
++        powernv_ci_write(0, regs + 0x500 + 2 * mode[k][0], 0,
++                         (mode[k][1] & 0xff) << 8 | mode[k][1] >> 8, 2);
++    for (k = 0; k < DISPLAY_WIDTH * DISPLAY_HEIGHT * 4; k += 8)
++        powernv_ci_write(0, fb + k, 0, 0, 8);
++    powernv_display.base = fb;
++    powernv_display.rowbytes = DISPLAY_WIDTH * 4;
++    powernv_display.width = DISPLAY_WIDTH;
++    powernv_display.height = DISPLAY_HEIGHT;
++    powernv_display.depth = 32;
++    printk("pci: display %x at 0x%x, %d x %d x 32\n", f->id, fb,
++           DISPLAY_WIDTH, DISPLAY_HEIGHT);
++}
++
++/************************************************************************/
++/*	the start							*/
++/************************************************************************/
++
++static uint64_t
++be_cells(const uint32_t *p)
++{
++    return (uint64_t)p[0] << 32 | p[1];
++}
++
++static int
++read_phb(const void *fdt, int node, struct phb *phb)
++{
++    const uint32_t *reg, *id, *ranges, *bases;
++    int l1, l2, l3, l4;
++
++    reg = pnv_fdt_prop(fdt, node, "reg", &l1);
++    id = pnv_fdt_prop(fdt, node, "ibm,opal-phbid", &l2);
++    ranges = pnv_fdt_prop(fdt, node, "ranges", &l3);
++    bases = pnv_fdt_prop(fdt, node, "ibm,xscom-bases", &l4);
++    /* PCI address 3 cells, processor address 2, size 2 */
++    if (!reg || l1 < 16 || !id || l2 != 8 || !ranges || l3 < 28 || !bases ||
++        l4 < 4 || pnv_fdt_u32(fdt, node, "ibm,chip-id", &phb->chip))
++        return 0;
++    phb->fdt_node = node;
++    phb->regs = be_cells(reg);
++    phb->opal_id = be_cells(id);
++    phb->pci = be_cells(ranges + 1);
++    phb->cpu = be_cells(ranges + 3);
++    phb->size = be_cells(ranges + 5);
++    phb->pbcq = bases[0];
++    return 1;
++}
++
++/* the bridges this file knows by their first compatible name, a PHB3 */
++static int
++is_phb3(const void *fdt, int node)
++{
++    static const char name[] = "ibm,power8-pciex";
++    int len;
++    const char *p = pnv_fdt_prop(fdt, node, "compatible", &len);
++
++    return p && len >= (int)sizeof(name) && !memcmp(p, name, sizeof(name));
++}
++
++static int
++count_fns(const struct fn *f)
++{
++    int n = 0;
++
++    for (; f; f = f->next)
++        n += 1 + count_fns(f->children);
++    return n;
++}
++
++void
++powernv_pci_init(void)
++{
++    const void *fdt = powernv_fdt();
++    struct phb *phbs = NULL, *low = NULL;
++    int root, c, n = 0, i;
++    uint32_t last;
++
++    if (!fdt || !powernv_table.opal_call)
++        return;
++    root = pnv_fdt_root(fdt);
++    for (c = pnv_fdt_first_child(fdt, root); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c))
++        if (is_phb3(fdt, c))
++            n++;
++    if (!n || !(phbs = malloc(n * sizeof(*phbs))))
++        return;
++    memset(phbs, 0, n * sizeof(*phbs));
++    n = 0;
++    for (c = pnv_fdt_first_child(fdt, root); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c))
++        if (is_phb3(fdt, c) && read_phb(fdt, c, &phbs[n]))
++            n++;
++
++    for (i = 0; i < n; i++) {
++        last = 0;
++        /* a host bridge's own bus holds its root port alone */
++        phbs[i].devices = scan_bus(&phbs[i], 0, 1, &last);
++        size_windows(phbs[i].devices);
++    }
++    if (powernv_table.ram_size <= LOW_WINDOW) {
++        for (i = 0; i < n && !low; i++)
++            if (find_class(phbs[i].devices, 3))
++                low = &phbs[i];
++        for (i = 0; i < n && !low; i++)
++            if (find_class(phbs[i].devices, 0xff))
++                low = &phbs[i];
++        if (low && !move_window(low)) {
++            printk("pci: bridge %d keeps its window\n", (int)low->opal_id);
++            low = NULL;
++        }
++    }
++    for (i = 0; i < n; i++) {
++        struct phb *phb = &phbs[i];
++
++        if (lay_bus(phb->devices, phb->pci, 0) > phb->pci + phb->size) {
++            printk("pci: bridge %d: its devices need more than its window\n",
++                   (int)phb->opal_id);
++            continue;
++        }
++        lay_bus(phb->devices, phb->pci, 1);
++        {
++            /* what lies behind each bridge goes into its window */
++            struct fn *stack[256], *f;	/* a bus number each */
++            int depth = 0;
++
++            for (f = phb->devices; f; f = f->next)
++                if (f->bridge && depth < 256)
++                    stack[depth++] = f;
++            while (depth) {
++                struct fn *b = stack[--depth];
++
++                lay_bus(b->children, b->window.addr, 1);
++                for (f = b->children; f; f = f->next)
++                    if (f->bridge && depth < 256)
++                        stack[depth++] = f;
++            }
++        }
++        write_bars(phb, phb->devices);
++        if (phb == low)
++            set_display(phb);
++        phb_node(phb);
++        printk("pci: bridge %d, %d device(s), window 0x%x%08x\n",
++               (int)phb->opal_id, count_fns(phb->devices),
++               (uint32_t)(phb->cpu >> 32), (uint32_t)phb->cpu);
++    }
++}
+diff --git a/arch/ppc/powernv/pci.h b/arch/ppc/powernv/pci.h
+new file mode 100644
+index 0000000..fa300e8
+--- /dev/null
++++ b/arch/ppc/powernv/pci.h
+@@ -0,0 +1,35 @@
++/*
++ *	<pci.h>
++ *
++ *	OpenBIOS for PowerNV: the PCI host bridges
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#ifndef _H_POWERNV_PCI
++#define _H_POWERNV_PCI
++
++#include "libopenbios/bindings.h"
++
++/* the host bridges of skiboot's tree, their devices set up and in the tree;
++   after powernv_tree970_interrupts */
++extern void powernv_pci_init(void);
++
++/* the display the console is on, or 0 bytes a row when there is none that
++   the kernel can reach */
++struct powernv_display {
++    uint32_t base;		/* the frame buffer's real address */
++    uint32_t rowbytes, width, height, depth;
++};
++
++extern struct powernv_display powernv_display;
++
++/* tree970.c: a root child of skiboot's tree as a root child here; and the phandle here
++   of an interrupt source controller of skiboot's tree, 0 for none */
++extern phandle_t powernv_tree970_copy(int fdt_node);
++extern phandle_t powernv_ics_phandle(uint32_t fdt_phandle);
++
++#endif
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index 73bed33..d141141 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -69,12 +69,17 @@
+  * keeps r1, r2 and r13-r31 as the ABI says. A zero hook drops output and
+  * reads nothing.
+  *
++ * opal_call, another hook of the payload, called the same way:
++ *	int opal_call(const uint64_t args[7], uint32_t token);
++ * makes the OPAL call with that token and the seven 64-bit arguments and
++ * returns its return code; a pointer among them is a real address.
++ *
+  * The ranges in reserved[] (skiboot's own memory, the payload's image) and
+  * the initramfs are claimed at start, so OpenBIOS never hands them out.
+  */
+ #define POWERNV_TABLE_OFFSET	0x10
+ #define POWERNV_TABLE_MAGIC	0x504e4f46	/* "PNOF" */
+-#define POWERNV_TABLE_VERSION	1
++#define POWERNV_TABLE_VERSION	2
+ #define POWERNV_MAX_RESERVED	8
+ 
+ #ifndef __ASSEMBLER__
+@@ -95,9 +100,11 @@ struct powernv_table {
+     uint32_t timebase_freq;		/* 0x30 Hz, 0: POWERNV_TIMEBASE_FREQ */
+     uint32_t nr_reserved;		/* 0x34 */
+     struct powernv_range reserved[POWERNV_MAX_RESERVED];	/* 0x38 */
+-};					/* 0xb8 bytes */
++    uint32_t opal_call;			/* 0xb8 */
++    uint32_t pad;			/* 0xbc */
++};					/* 0xc0 bytes */
+ 
+-_Static_assert(sizeof(struct powernv_table) == 0xb8, "entry table size");
++_Static_assert(sizeof(struct powernv_table) == 0xc0, "entry table size");
+ _Static_assert(__builtin_offsetof(struct powernv_table, ram_size) == 0x10, "ram_size");
+ _Static_assert(__builtin_offsetof(struct powernv_table, reserved) == 0x38, "reserved");
+ 
+@@ -105,6 +112,13 @@ _Static_assert(__builtin_offsetof(struct powernv_table, reserved) == 0x38, "rese
+ extern struct powernv_table powernv_table;
+ extern int powernv_call_hook(unsigned long fn, unsigned long a, unsigned long b);
+ extern void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo);
++/* cache-inhibited access to a 64-bit real address, big-endian: 1, 2, 4 or 8
++   bytes (8 for the write only) */
++extern unsigned long powernv_ci_read(unsigned long hi, unsigned long lo,
++                                     int size);
++extern void powernv_ci_write(unsigned long hi, unsigned long lo,
++                             unsigned long val_hi, unsigned long val_lo,
++                             int size);
+ 
+ /* tree970.c: the 970-class Apple device tree */
+ extern uint32_t powernv_bus_frequency(void);
+diff --git a/arch/ppc/powernv/start.S b/arch/ppc/powernv/start.S
+index 2ccae93..3a5a55a 100644
+--- a/arch/ppc/powernv/start.S
++++ b/arch/ppc/powernv/start.S
+@@ -112,7 +112,7 @@ GLOBL(__vectors):
+ GLOBL(powernv_table):
+ 	.long	POWERNV_TABLE_MAGIC
+ 	.long	POWERNV_TABLE_VERSION
+-	.space	0xb8 - 8
++	.space	0xc0 - 8
+ 
+ 	/* 0x0-0xff stay skiboot's: only 0x100 on is copied (start below) */
+ 
+@@ -426,6 +426,77 @@ _GLOBAL(powernv_call_hook):
+     mtlr    r0
+     blr
+ 
++/*
++ * unsigned long powernv_ci_read(unsigned long hi, unsigned long lo, int size)
++ * void powernv_ci_write(unsigned long hi, unsigned long lo,
++ *                       unsigned long val_hi, unsigned long val_lo, int size)
++ *
++ * One cache-inhibited access of 1, 2, 4 or 8 bytes at the real address hi:lo:
++ * lbzcix, lhzcix, lwzcix, stbcix, sthcix, stwcix, stdcix, which take a real
++ * address in hypervisor state with MSR[DR] = 0 (Power ISA 2.07B, Book III-S
++ * 4.4.1). MSR[IR] and MSR[DR] go off first: this code is mapped 1:1, and no
++ * storage interrupt can then come while a register holds 64 bits. MSR[SF] is
++ * set for the address above 4 GiB. The instructions are written as words,
++ * 31 << 26 | RS << 21 | 0 << 16 | RB << 11 | XO << 1.
++ */
++#define CIX(xo, rs, rb)	.long 0x7c000000 | (rs) << 21 | (rb) << 11 | (xo) << 1
++
++    .balign 128
++_GLOBAL(powernv_ci_read):
++    mfmsr   r8
++    li      r0, (MSR_IR | MSR_DR)
++    andc    r9, r8, r0
++    mtmsrd  r9                  /* real mode */
++    li      r0, 1
++    rldicr  r0, r0, 63, 0       /* MSR[SF] */
++    or      r9, r9, r0
++    mtmsrd  r9
++    clrldi  r4, r4, 32
++    rldimi  r4, r3, 32, 0       /* r4 = hi:lo */
++    sync
++    cmpwi   r5, 2
++    beq     2f
++    bgt     4f
++    CIX(853, 3, 4)              /* lbzcix r3,0,r4 */
++    b       9f
++2:  CIX(821, 3, 4)              /* lhzcix */
++    b       9f
++4:  CIX(789, 3, 4)              /* lwzcix */
++9:  sync
++    mtmsrd  r8
++    blr
++
++    .balign 128
++_GLOBAL(powernv_ci_write):
++    mfmsr   r8
++    li      r0, (MSR_IR | MSR_DR)
++    andc    r9, r8, r0
++    mtmsrd  r9                  /* real mode */
++    li      r0, 1
++    rldicr  r0, r0, 63, 0       /* MSR[SF] */
++    or      r9, r9, r0
++    mtmsrd  r9
++    clrldi  r4, r4, 32
++    rldimi  r4, r3, 32, 0       /* r4 = hi:lo */
++    clrldi  r6, r6, 32
++    rldimi  r6, r5, 32, 0       /* r6 = val_hi:val_lo */
++    sync
++    cmpwi   r7, 4
++    beq     4f
++    bgt     8f
++    cmpwi   r7, 2
++    beq     2f
++    CIX(981, 6, 4)              /* stbcix r6,0,r4 */
++    b       9f
++2:  CIX(949, 6, 4)              /* sthcix */
++    b       9f
++4:  CIX(917, 6, 4)              /* stwcix */
++    b       9f
++8:  CIX(1013, 6, 4)             /* stdcix */
++9:  sync
++    mtmsrd  r8
++    blr
++
+ /*
+  * void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo)
+  *
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index 35f0bbf..93555d1 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -22,6 +22,7 @@
+ #include "libc/vsprintf.h"
+ #include "powernv/powernv.h"
+ #include "powernv/fdt.h"
++#include "powernv/pci.h"
+ #define NO_QEMU_PROTOS
+ #include "arch/ppc/processor.h"
+ 
+@@ -431,8 +432,7 @@ copy_root_child(const void *fdt, int node)
+  * describes them. On the sources hangs the PSI host bridge of each chip
+  * (hw/psi.c psi_create_mm_dtnode, 921), through which the service
+  * processor, the LPC bus and its serial port interrupt. The PCI host
+- * bridges and the OPAL node, which hang on them as well, are not presented
+- * yet.
++ * bridges hang on them as well (pci.c); the OPAL node is not presented yet.
+  *
+  * xnu-1228.15.4 takes a tree without any interrupt-parent for an Old World
+  * Mac and reads its 68k ROM (iokit/Kernel/IODeviceTreeSupport.cpp 210, 257;
+@@ -441,13 +441,33 @@ copy_root_child(const void *fdt, int node)
+  */
+ #define TREE970_MAX_ICS		8
+ 
++static struct { uint32_t fdt; phandle_t ph; } ics[TREE970_MAX_ICS];
++static int nics;
++
++phandle_t
++powernv_ics_phandle(uint32_t fdt_phandle)
++{
++    int i;
++
++    for (i = 0; i < nics; i++)
++        if (ics[i].fdt == fdt_phandle)
++            return ics[i].ph;
++    return 0;
++}
++
++phandle_t
++powernv_tree970_copy(int fdt_node)
++{
++    return copy_root_child(powernv_fdt(), fdt_node);
++}
++
+ void
+ powernv_tree970_interrupts(void)
+ {
+     const void *fdt = powernv_fdt();
+-    struct { uint32_t fdt; phandle_t ph; } ics[TREE970_MAX_ICS];
+     uint32_t parent;
+-    int root, c, i, nics = 0, nicp = 0, npsi = 0;
++    phandle_t ph;
++    int root, c, nicp = 0, npsi = 0;
+ 
+     if (!fdt) {
+         printk("tree970: no skiboot tree, no interrupt controllers\n");
+@@ -478,13 +498,9 @@ powernv_tree970_interrupts(void)
+             memcmp(compatible, "ibm,psi", sizeof("ibm,psi")) ||
+             pnv_fdt_u32(fdt, c, "interrupt-parent", &parent))
+             continue;
+-        for (i = 0; i < nics; i++) {
+-            if (ics[i].fdt == parent) {
+-                set_int_property(copy_root_child(fdt, c), "interrupt-parent",
+-                                 ics[i].ph);
+-                npsi++;
+-                break;
+-            }
++        if ((ph = powernv_ics_phandle(parent))) {
++            set_int_property(copy_root_child(fdt, c), "interrupt-parent", ph);
++            npsi++;
+         }
+     }
+     printk("tree970: %d interrupt source and %d presentation node(s), "
+-- 
+2.54.0 (Apple Git-157)
+
