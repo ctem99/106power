@@ -1,0 +1,55 @@
+ld -r on ppc and ppc64: a 16-bit difference of two addresses (".short a - b") keeps its relocation, PPC_RELOC_SECTDIFF of
+length 1, where the linker stopped with "need to handle -r reloc". The commpage routines of xnu-1228.15.4 hold such
+differences (osfmk/ppc/cpu_capabilities.h, COMMPAGE_DESCRIPTOR); Apple linked them with ld_classic, which has no x86_64 slice.
+--- a/src/ld/LinkEditClassic.hpp
++++ b/src/ld/LinkEditClassic.hpp
+@@ -1796,13 +1796,14 @@
+ 			relocs.push_back(reloc1);
+ 			break;
+ 
++		case ld::Fixup::kindStoreBigEndian16:		// only ever a difference
+ 		case ld::Fixup::kindStoreBigEndian32:
+ 		case ld::Fixup::kindStoreTargetAddressBigEndian32:
+ 			if ( entry.fromTarget != NULL ) {
+ 				// this is a pointer-diff
+ 				sreloc1->set_r_scattered(true);
+ 				sreloc1->set_r_pcrel(false);
+-				sreloc1->set_r_length(2);
++				sreloc1->set_r_length(entry.kind == ld::Fixup::kindStoreBigEndian16 ? 1 : 2);
+ 				if ( entry.toTarget->scope() == ld::Atom::scopeTranslationUnit )
+ 					sreloc1->set_r_type(PPC_RELOC_LOCAL_SECTDIFF);
+ 				else
+@@ -1814,7 +1815,7 @@
+ 					sreloc1->set_r_value(entry.toTarget->finalAddress());
+ 				sreloc2->set_r_scattered(true);
+ 				sreloc2->set_r_pcrel(false);
+-				sreloc2->set_r_length(2);
++				sreloc2->set_r_length(entry.kind == ld::Fixup::kindStoreBigEndian16 ? 1 : 2);
+ 				sreloc2->set_r_type(PPC_RELOC_PAIR);
+ 				sreloc2->set_r_address(0);
+ 				if ( entry.fromTarget == entry.inAtom ) {
+@@ -2090,13 +2091,14 @@
+ 			relocs.push_back(reloc1);
+ 			break;
+ 
++		case ld::Fixup::kindStoreBigEndian16:		// only ever a difference
+ 		case ld::Fixup::kindStoreBigEndian32:
+ 		case ld::Fixup::kindStoreTargetAddressBigEndian32:
+ 			if ( entry.fromTarget != NULL ) {
+ 				// this is a pointer-diff
+ 				sreloc1->set_r_scattered(true);
+ 				sreloc1->set_r_pcrel(false);
+-				sreloc1->set_r_length(2);
++				sreloc1->set_r_length(entry.kind == ld::Fixup::kindStoreBigEndian16 ? 1 : 2);
+ 				if ( entry.toTarget->scope() == ld::Atom::scopeTranslationUnit )
+ 					sreloc1->set_r_type(PPC_RELOC_LOCAL_SECTDIFF);
+ 				else
+@@ -2108,7 +2110,7 @@
+ 					sreloc1->set_r_value(entry.toTarget->finalAddress());
+ 				sreloc2->set_r_scattered(true);
+ 				sreloc2->set_r_pcrel(false);
+-				sreloc2->set_r_length(2);
++				sreloc2->set_r_length(entry.kind == ld::Fixup::kindStoreBigEndian16 ? 1 : 2);
+ 				sreloc2->set_r_type(PPC_RELOC_PAIR);
+ 				sreloc2->set_r_address(0);
+ 				if ( entry.fromTarget == entry.inAtom ) {
