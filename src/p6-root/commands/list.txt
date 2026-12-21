@@ -1,0 +1,8 @@
+ls /
+uname -a
+mount
+sysctl hw kern.version | page
+ps ax
+/usr/local/bin/args one "two  three" "" 4
+/usr/local/bin/primes 200000
+/usr/local/bin/pipes 4 20000
