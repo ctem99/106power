@@ -121,7 +121,7 @@ for p in ${all[@]+"${all[@]}"}; do
 done
 find "$new" -name '*.orig' -delete            # patch leaves one where a hunk applied at an offset; the tag has none
 
-basis=$(cat "$tools/stamp"; cat "$here/build.sh" ${host[@]+"${host[@]}"} | shasum -a 256; echo "$dir")
+basis=$(cat "$tools/stamp" "$main/work/p2-kextbuild/versions.txt"; cat "$here/build.sh" ${host[@]+"${host[@]}"} | shasum -a 256; echo "$dir")
 mkdir -p "$dir"
 state=$(tail -1 "$dir/state" 2> /dev/null || echo none)
 case $state in done|failed) ;; none) whole=${whole:-"no build here"} ;; *) whole=${whole:-"the last build was cut off"} ;; esac
