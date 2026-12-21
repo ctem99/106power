@@ -203,7 +203,7 @@ update() {
   grep -F "\`$(basename "$combo")\`" "$(dirname "$combo")/_SOURCE.md" \
     | grep -qF "$(openssl dgst -sha256 -r "$combo" | cut -d' ' -f1)" || die "$combo has not the sha256 of its _SOURCE.md"
   hdiutil convert -quiet "$combo" -format UDTO -o "$combo_cd" 2> /dev/null || die "hdiutil cannot convert $combo"
-  "$here/run.sh" --secs 86400 --keep --isolated --disk "$out" --cd "$combo_cd" leopard-update -- -icount shift=auto > "$tmp/out" &
+  "$here/run.sh" --secs 172800 --keep --isolated --disk "$out" --cd "$combo_cd" leopard-update -- -icount shift=auto > "$tmp/out" &
   runner=$!
   until rec=$(sed -n 's/^record: //p' "$tmp/out") && [ -n "$rec" ] && [ -s "$rec/logs/run.trace.txt" ]; do
     kill -0 $runner 2>/dev/null || die "the guest did not start"
@@ -212,9 +212,9 @@ update() {
   disk=$(sed -n 's/.* overlay //p' "$rec/disks.txt")
   port=$(sed -n 's/^ssh 127.0.0.1://p' "$rec/machine.txt")
   note "record: $rec"
-  settled 10.5.4 3600
+  settled 10.5.4 14400
   in_guest install "/Volumes/Mac OS X Update Combined/$(basename "$combo" .dmg).pkg" || die "the installer did not start: $rec"
-  end=$((SECONDS + 36000))
+  end=$((SECONDS + 57600))
   until grep -q '^exit ' <<< "$progress"; do
     kill -0 $runner 2>/dev/null && [ $SECONDS -lt $end ] || die "the installer did not end: $rec; its disk is $disk"
     sleep 30
@@ -224,11 +224,11 @@ update() {
   grep -q '^exit 0$' <<< "$progress" || die "the installer failed: $rec; its disk is $disk"
   note "state:"$'\n'"$(in_guest state)"
   in_guest shutdown -r
-  settled 10.5.8 21600
+  settled 10.5.8 43200
   in_guest verify com.apple.pkg.update.os.10.5.8.combo > "$rec/verify.txt" || die "the files are not compared: $rec"
   note "files: $(cut -d' ' -f1 "$rec/verify.txt" | sort | uniq -c | tr '\n' ' ')($(head -1 "$rec/verify.txt"))"
   in_guest shutdown -r
-  settled 10.5.8 7200
+  settled 10.5.8 14400
   in_guest log > "$rec/install.log"
   in_guest clean
   in_guest shutdown -h
