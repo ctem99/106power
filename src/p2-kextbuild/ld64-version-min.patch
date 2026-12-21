@@ -1,0 +1,13 @@
+--- a/src/abstraction/MachOFileAbstraction.hpp
++++ b/src/abstraction/MachOFileAbstraction.hpp
+@@ -1279,8 +1279,8 @@
+ 	uint32_t		version() const							INLINE { return fields.version; }
+ 	void			set_version(uint32_t value)				INLINE { E::set32(fields.version, value); }
+ 
+-	uint32_t		reserved() const						INLINE { return fields.reserved; }
+-	void			set_reserved(uint32_t value)			INLINE { E::set32(fields.reserved, value); }
++	uint32_t		reserved() const						INLINE { return fields.sdk; }
++	void			set_reserved(uint32_t value)			INLINE { E::set32(fields.sdk, value); }
+ 
+ 	typedef typename P::E		E;
+ private:

@@ -1,0 +1,133 @@
+migcom of bootstrap_cmds-60.1 built as an x86_64 program, which macOS runs; Apple built it for i386 and ppc alone.
+What Apple changed for this in bootstrap_cmds-85 (migcom.tproj type.c, type.h, user.c, utils.c), so that the output stays that
+of a 32-bit migcom: the size of a descriptor and of a word fixed at the 32-bit ones, a va_list read twice is copied. Beside it:
+mig_machine.h takes x86_64, WriteLogMsg's definition agrees with its prototype, and mig.sh does not put NEXT_ROOT before the
+path of migcom it has found beside itself (bootstrap_cmds-72 has that line so).
+--- a/migcom.tproj/mig.sh
++++ b/migcom.tproj/mig.sh
+@@ -78,7 +78,7 @@
+ sdkRoot="${SDKROOT}"
+ 
+ C=${MIGCC-${ccPath}}
+-M=${MIGCOM-${NEXT_ROOT}${migcomPath}}
++M=${MIGCOM-${migcomPath}}
+ 
+ cppflags="-D__MACH30__"
+ 
+--- a/migcom.tproj/mig_machine.h
++++ b/migcom.tproj/mig_machine.h
+@@ -1,6 +1,6 @@
+ #if !defined(_MIG_MACHINE_H)
+ #define _MIG_MACHINE_H
+-#if defined(__i386__)
++#if defined(__i386__) || defined(__x86_64__)
+ #include "i386/mig_machine.h"
+ #elif defined(__ppc__)
+ #include "ppc/mig_machine.h"
+--- a/migcom.tproj/type.c
++++ b/migcom.tproj/type.c
+@@ -211,9 +211,9 @@
+ 	 */
+ 	u_int bytes;
+ 	if (IS_MULTIPLE_KPD(it))
+-	    bytes = it->itKPD_Number * sizeof(mach_msg_descriptor_t);
++	    bytes = it->itKPD_Number * 12 /* sizeof(mach_msg_descriptor_t), ILP32 */;
+ 	else 
+-	    bytes = sizeof(mach_msg_descriptor_t);
++	    bytes = 12 /* sizeof(mach_msg_descriptor_t), ILP32 */;
+ 
+ 	it->itTypeSize = bytes;
+ 	it->itPadSize = 0;
+--- a/migcom.tproj/type.h
++++ b/migcom.tproj/type.h
+@@ -219,7 +219,7 @@
+ 
+ #define	itNULL		((ipc_type_t *) 0)
+ 
+-#define itWordAlign     sizeof(void *)
++#define itWordAlign     sizeof(natural_t)
+ 
+ extern ipc_type_t *itLookUp(/* identifier_t name */);
+ extern void itInsert(/* identifier_t name, ipc_type_t *it */);
+--- a/migcom.tproj/user.c
++++ b/migcom.tproj/user.c
+@@ -2443,7 +2443,7 @@
+ 		/* Have to copy it into a temp.  Use a stack var, if this would
+ 		 * not overflow the -maxonstack specification:
+ 		 */
+-		if (it->itTypeSize <= sizeof(char *) ||
++		if (it->itTypeSize <= sizeof(natural_t) ||
+ 			rtMessOnStack(arg->argRoutine) ||
+ 			arg->argRoutine->rtTempBytesOnStack +
+ 				     it->itTypeSize <= MaxMessSizeOnStack) {
+@@ -2678,7 +2678,7 @@
+ 	    } else
+ 		continue;
+ 	    fprintf(file, "\tchar *_%sTemp_;\n", arg->argVarName);
+-	    rt->rtTempBytesOnStack += sizeof(char *);
++	    rt->rtTempBytesOnStack += sizeof(natural_t);
+ 	}
+ 
+ 	/* Process the IN arguments, in order: */
+--- a/migcom.tproj/utils.c
++++ b/migcom.tproj/utils.c
+@@ -794,12 +794,15 @@
+ static void
+ vWriteCopyType(FILE *file, ipc_type_t *it, char *left, char *right, va_list pvar)
+ {
++  va_list pvar2;
++
++  va_copy(pvar2, pvar);
+     if (it->itStruct)
+     {
+ 	fprintf(file, "\t");
+ 	(void) SkipVFPrintf(file, left, pvar);
+ 	fprintf(file, " = ");
+-	(void) SkipVFPrintf(file, right, pvar);
++	(void) SkipVFPrintf(file, right, pvar2);
+ 	fprintf(file, ";\n");
+     }
+     else if (it->itString)
+@@ -807,7 +810,7 @@
+ 	fprintf(file, "\t(void) mig_strncpy(");
+ 	(void) SkipVFPrintf(file, left, pvar);
+ 	fprintf(file, ", ");
+-	(void) SkipVFPrintf(file, right, pvar);
++	(void) SkipVFPrintf(file, right, pvar2);
+ 	fprintf(file, ", %d);\n", it->itTypeSize);
+     }
+     else
+@@ -817,9 +820,10 @@
+ 	fprintf(file, "\t    * (sp) ");
+ 	(void) SkipVFPrintf(file, left, pvar);
+ 	fprintf(file, " = * (sp) ");
+-	(void) SkipVFPrintf(file, right, pvar);
++	(void) SkipVFPrintf(file, right, pvar2);
+ 	fprintf(file, ";\n\t}\n");
+     }
++  va_end(pvar2);
+ }
+ 
+ 
+@@ -850,7 +854,9 @@
+ 	if (it->itVarArray && !it->itString) {
+ 	    fprintf(file, "\t    (void)memcpy(");
+ 	    (void) SkipVFPrintf(file, left, pvar);
++	    va_end(pvar);
+ 	    fprintf(file, ", ");
++	    va_start(pvar, right);
+ 	    (void) SkipVFPrintf(file, right, pvar);
+ 	    fprintf(file, ", %s);\n", arg->argCount->argVarName);
+ 	} else
+@@ -934,10 +940,7 @@
+  * Utilities for Logging Events that happen at the stub level
+  */
+ void
+-WriteLogMsg(file, rt, where, what)
+-    FILE *file;
+-    routine_t *rt;
+-    int where, what;
++WriteLogMsg(FILE *file, routine_t *rt, boolean_t where, boolean_t what)
+ {
+     string_t ptr_str;
+     string_t StringOolPorts = strNULL;

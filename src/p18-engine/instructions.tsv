@@ -1,0 +1,1988 @@
+family	mnemonic	form	operands	size	example	undefined	undefined page	page	vectors
+moves	mov	88 /r	r8, r8	8	mov cl, dl			1317	i7-920 358H i7-8700K 9950X3D
+moves	mov	88 /r	m8, r8	8	mov byte ptr [rsi + 16], cl			1317	own case
+moves	mov	8A /r	r8, r8	8	mov.s cl, dl			1317	own case
+moves	mov	8A /r	r8, m8	8	mov cl, byte ptr [rsi + 16]			1317	358H i7-8700K
+moves	mov	B0+r ib	r8, imm8	8	mov cl, 5			1317	i7-920 358H i7-8700K 9950X3D
+moves	mov	C6 /0 ib	m8, imm8	8	mov byte ptr [rsi + 16], 5			1317	own case
+moves	mov	A0 mo	al, moffs8	8	movabs al, byte ptr [0x1122334455667788]			1317	own case
+moves	mov	A2 mo	moffs8, al	8	movabs byte ptr [0x1122334455667788], al			1317	own case
+moves	mov	66 89 /r	r16, r16	16	mov cx, dx			1317	i7-920 358H i7-8700K 9950X3D
+moves	mov	66 89 /r	m16, r16	16	mov word ptr [rsi + 16], cx			1317	own case
+moves	mov	66 8B /r	r16, r16	16	mov.s cx, dx			1317	own case
+moves	mov	66 8B /r	r16, m16	16	mov cx, word ptr [rsi + 16]			1317	358H i7-8700K
+moves	mov	66 B8+r iw	r16, imm16	16	mov cx, 0x1234			1317	i7-920 358H i7-8700K 9950X3D
+moves	mov	66 C7 /0 iw	m16, imm16	16	mov word ptr [rsi + 16], 0x1234			1317	own case
+moves	mov	66 A1 mo	ax, moffs16	16	movabs ax, word ptr [0x1122334455667788]			1317	own case
+moves	mov	66 A3 mo	moffs16, ax	16	movabs word ptr [0x1122334455667788], ax			1317	own case
+moves	mov	89 /r	r32, r32	32	mov ecx, edx			1317	i7-920 358H i7-8700K 9950X3D
+moves	mov	89 /r	m32, r32	32	mov dword ptr [rsi + 16], ecx			1317	own case
+moves	mov	8B /r	r32, r32	32	mov.s ecx, edx			1317	own case
+moves	mov	8B /r	r32, m32	32	mov ecx, dword ptr [rsi + 16]			1317	358H i7-8700K
+moves	mov	B8+r id	r32, imm32	32	mov ecx, 0x12345678			1317	i7-920 358H i7-8700K 9950X3D
+moves	mov	C7 /0 id	m32, imm32	32	mov dword ptr [rsi + 16], 0x12345678			1317	own case
+moves	mov	A1 mo	eax, moffs32	32	movabs eax, dword ptr [0x1122334455667788]			1317	own case
+moves	mov	A3 mo	moffs32, eax	32	movabs dword ptr [0x1122334455667788], eax			1317	own case
+moves	mov	REX.W 89 /r	r64, r64	64	mov rcx, rdx			1317	i7-920 358H i7-8700K 9950X3D
+moves	mov	REX.W 89 /r	m64, r64	64	mov qword ptr [rsi + 16], rcx			1317	own case
+moves	mov	REX.W 8B /r	r64, r64	64	mov.s rcx, rdx			1317	own case
+moves	mov	REX.W 8B /r	r64, m64	64	mov rcx, qword ptr [rsi + 16]			1317	358H i7-8700K
+moves	mov	REX.W C7 /0 id	r64, imm32	64	mov rcx, 0x12345678			1317	i7-920 358H i7-8700K 9950X3D
+moves	mov	REX.W B8+r io	r64, imm64	64	movabs rcx, 0x1122334455667788			1317	i7-920 358H i7-8700K 9950X3D
+moves	mov	REX.W C7 /0 id	m64, imm32	64	mov qword ptr [rsi + 16], 0x12345678			1317	own case
+moves	mov	REX.W A1 mo	rax, moffs64	64	movabs rax, qword ptr [0x1122334455667788]			1317	own case
+moves	mov	REX.W A3 mo	moffs64, rax	64	movabs qword ptr [0x1122334455667788], rax			1317	own case
+moves	movzx	66 0F B6 /r	r16, r8	16	movzx cx, dl			1419	i7-920 358H i7-8700K 9950X3D
+moves	movzx	66 0F B6 /r	r16, m8	16	movzx cx, byte ptr [rsi + 16]			1419	358H i7-8700K
+moves	movsx	66 0F BE /r	r16, r8	16	movsx cx, dl			1409	i7-920 358H i7-8700K 9950X3D
+moves	movsx	66 0F BE /r	r16, m8	16	movsx cx, byte ptr [rsi + 16]			1409	358H i7-8700K
+moves	lea	66 8D /r	r16, m	16	lea cx, [rsi + 4*rdx + 8]			1251	i7-920 358H i7-8700K 9950X3D
+moves	xchg	66 90+r	ax, r16	16	xchg ax, cx			2865	i7-920 358H i7-8700K 9950X3D
+moves	movzx	0F B6 /r	r32, r8	32	movzx ecx, dl			1419	i7-920 358H i7-8700K 9950X3D
+moves	movzx	0F B6 /r	r32, m8	32	movzx ecx, byte ptr [rsi + 16]			1419	358H i7-8700K
+moves	movsx	0F BE /r	r32, r8	32	movsx ecx, dl			1409	i7-920 358H i7-8700K 9950X3D
+moves	movsx	0F BE /r	r32, m8	32	movsx ecx, byte ptr [rsi + 16]			1409	358H i7-8700K
+moves	movzx	0F B7 /r	r32, r16	32	movzx ecx, dx			1419	i7-920 358H i7-8700K 9950X3D
+moves	movzx	0F B7 /r	r32, m16	32	movzx ecx, word ptr [rsi + 16]			1419	358H i7-8700K
+moves	movsx	0F BF /r	r32, r16	32	movsx ecx, dx			1409	i7-920 358H i7-8700K 9950X3D
+moves	movsx	0F BF /r	r32, m16	32	movsx ecx, word ptr [rsi + 16]			1409	358H i7-8700K
+moves	lea	8D /r	r32, m	32	lea ecx, [rsi + 4*rdx + 8]			1251	i7-920 358H i7-8700K 9950X3D
+moves	xchg	90+r	eax, r32	32	xchg eax, ecx			2865	i7-920 358H i7-8700K 9950X3D
+moves	movzx	REX.W 0F B6 /r	r64, r8	64	movzx rcx, dl			1419	i7-920 358H i7-8700K 9950X3D
+moves	movzx	REX.W 0F B6 /r	r64, m8	64	movzx rcx, byte ptr [rsi + 16]			1419	358H i7-8700K
+moves	movsx	REX.W 0F BE /r	r64, r8	64	movsx rcx, dl			1409	i7-920 358H i7-8700K 9950X3D
+moves	movsx	REX.W 0F BE /r	r64, m8	64	movsx rcx, byte ptr [rsi + 16]			1409	358H i7-8700K
+moves	movzx	REX.W 0F B7 /r	r64, r16	64	movzx rcx, dx			1419	i7-920 358H i7-8700K 9950X3D
+moves	movzx	REX.W 0F B7 /r	r64, m16	64	movzx rcx, word ptr [rsi + 16]			1419	358H i7-8700K
+moves	movsx	REX.W 0F BF /r	r64, r16	64	movsx rcx, dx			1409	i7-920 358H i7-8700K 9950X3D
+moves	movsx	REX.W 0F BF /r	r64, m16	64	movsx rcx, word ptr [rsi + 16]			1409	358H i7-8700K
+moves	lea	REX.W 8D /r	r64, m	64	lea rcx, [rsi + 4*rdx + 8]			1251	i7-920 358H i7-8700K 9950X3D
+moves	xchg	REX.W 90+r	rax, r64	64	xchg rax, rcx			2865	i7-920 358H i7-8700K 9950X3D
+moves	movsxd	REX.W 63 /r	r64, r32	64	movsxd rcx, edx			1409	i7-920 358H i7-8700K 9950X3D
+moves	movsxd	REX.W 63 /r	r64, m32	64	movsxd rcx, dword ptr [rsi + 16]			1409	358H i7-8700K
+moves	xchg	86 /r	r8, r8	8	xchg cl, dl			2865	i7-920 358H i7-8700K 9950X3D
+moves	xchg	66 87 /r	r16, r16	16	xchg cx, dx			2865	i7-920 358H i7-8700K 9950X3D
+moves	xchg	87 /r	r32, r32	32	xchg ecx, edx			2865	i7-920 358H i7-8700K 9950X3D
+moves	xchg	REX.W 87 /r	r64, r64	64	xchg rcx, rdx			2865	i7-920 358H i7-8700K 9950X3D
+moves	bswap	0F C8+r	r32	32	bswap ecx			815	i7-920 358H i7-8700K 9950X3D
+moves	bswap	REX.W 0F C8+r	r64	64	bswap rcx			815	i7-920 358H i7-8700K 9950X3D
+moves	push	50+r	r64	64	push rcx			1811	358H i7-8700K
+moves	push	FF /6	m64	64	push qword ptr [rsi + 16]			1811	358H i7-8700K
+moves	pop	58+r	r64	64	pop rcx			1687	358H i7-8700K
+moves	pop	8F /0	m64	64	pop qword ptr [rsi + 16]			1687	358H i7-8700K
+moves	push	66 50+r	r16	16	push cx			1811	358H i7-8700K
+moves	push	66 FF /6	m16	16	push word ptr [rsi + 16]			1811	358H i7-8700K
+moves	pop	66 58+r	r16	16	pop cx			1687	358H i7-8700K
+moves	pop	66 8F /0	m16	16	pop word ptr [rsi + 16]			1687	358H i7-8700K
+moves	push	6A ib	imm8	64	push 5			1811	358H i7-8700K
+moves	push	68 id	imm32	64	push 0x12345678			1811	358H i7-8700K
+moves	push	66 6A ib	imm8	16	data16 push 5			1811	own case
+moves	push	66 68 iw	imm16	16	.byte 0x66, 0x68, 0x34, 0x12 # push 0x1234			1811	own case
+moves	cbw	66 98	ax	16	cbw			842	i7-920 358H i7-8700K 9950X3D
+moves	cwde	98	eax	32	cwde			842	i7-920 358H i7-8700K 9950X3D
+moves	cdqe	REX.W 98	rax	64	cdqe			842	i7-920 358H i7-8700K 9950X3D
+moves	cwd	66 99	ax	16	cwd			961	i7-920 358H i7-8700K 9950X3D
+moves	cdq	99	eax	32	cdq			961	i7-920 358H i7-8700K 9950X3D
+moves	cqo	REX.W 99	rax	64	cqo			961	i7-920 358H i7-8700K 9950X3D
+moves	cmovo	66 0F 40 /r	r16, r16	16	cmovo cx, dx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovo	66 0F 40 /r	r16, m16	16	cmovo cx, word ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovo	0F 40 /r	r32, r32	32	cmovo ecx, edx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovo	0F 40 /r	r32, m32	32	cmovo ecx, dword ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovo	REX.W 0F 40 /r	r64, r64	64	cmovo rcx, rdx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovo	REX.W 0F 40 /r	r64, m64	64	cmovo rcx, qword ptr [rsi + 16]			862	358H i7-8700K
+moves	seto	0F 90 /0	r8	8	seto cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	seto	0F 90 /0	m8	8	seto byte ptr [rsi + 16]			1912	own case
+moves	cmovno	66 0F 41 /r	r16, r16	16	cmovno cx, dx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovno	66 0F 41 /r	r16, m16	16	cmovno cx, word ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovno	0F 41 /r	r32, r32	32	cmovno ecx, edx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovno	0F 41 /r	r32, m32	32	cmovno ecx, dword ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovno	REX.W 0F 41 /r	r64, r64	64	cmovno rcx, rdx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovno	REX.W 0F 41 /r	r64, m64	64	cmovno rcx, qword ptr [rsi + 16]			862	358H i7-8700K
+moves	setno	0F 91 /0	r8	8	setno cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setno	0F 91 /0	m8	8	setno byte ptr [rsi + 16]			1912	own case
+moves	cmovb	66 0F 42 /r	r16, r16	16	cmovb cx, dx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovb	66 0F 42 /r	r16, m16	16	cmovb cx, word ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovb	0F 42 /r	r32, r32	32	cmovb ecx, edx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovb	0F 42 /r	r32, m32	32	cmovb ecx, dword ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovb	REX.W 0F 42 /r	r64, r64	64	cmovb rcx, rdx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovb	REX.W 0F 42 /r	r64, m64	64	cmovb rcx, qword ptr [rsi + 16]			861	358H i7-8700K
+moves	setb	0F 92 /0	r8	8	setb cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setb	0F 92 /0	m8	8	setb byte ptr [rsi + 16]			1912	own case
+moves	cmovae	66 0F 43 /r	r16, r16	16	cmovae cx, dx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovae	66 0F 43 /r	r16, m16	16	cmovae cx, word ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovae	0F 43 /r	r32, r32	32	cmovae ecx, edx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovae	0F 43 /r	r32, m32	32	cmovae ecx, dword ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovae	REX.W 0F 43 /r	r64, r64	64	cmovae rcx, rdx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovae	REX.W 0F 43 /r	r64, m64	64	cmovae rcx, qword ptr [rsi + 16]			861	358H i7-8700K
+moves	setae	0F 93 /0	r8	8	setae cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setae	0F 93 /0	m8	8	setae byte ptr [rsi + 16]			1912	own case
+moves	cmove	66 0F 44 /r	r16, r16	16	cmove cx, dx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmove	66 0F 44 /r	r16, m16	16	cmove cx, word ptr [rsi + 16]			861	358H i7-8700K
+moves	cmove	0F 44 /r	r32, r32	32	cmove ecx, edx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmove	0F 44 /r	r32, m32	32	cmove ecx, dword ptr [rsi + 16]			861	358H i7-8700K
+moves	cmove	REX.W 0F 44 /r	r64, r64	64	cmove rcx, rdx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmove	REX.W 0F 44 /r	r64, m64	64	cmove rcx, qword ptr [rsi + 16]			861	358H i7-8700K
+moves	sete	0F 94 /0	r8	8	sete cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	sete	0F 94 /0	m8	8	sete byte ptr [rsi + 16]			1912	own case
+moves	cmovne	66 0F 45 /r	r16, r16	16	cmovne cx, dx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovne	66 0F 45 /r	r16, m16	16	cmovne cx, word ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovne	0F 45 /r	r32, r32	32	cmovne ecx, edx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovne	0F 45 /r	r32, m32	32	cmovne ecx, dword ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovne	REX.W 0F 45 /r	r64, r64	64	cmovne rcx, rdx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovne	REX.W 0F 45 /r	r64, m64	64	cmovne rcx, qword ptr [rsi + 16]			862	358H i7-8700K
+moves	setne	0F 95 /0	r8	8	setne cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setne	0F 95 /0	m8	8	setne byte ptr [rsi + 16]			1912	own case
+moves	cmovbe	66 0F 46 /r	r16, r16	16	cmovbe cx, dx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovbe	66 0F 46 /r	r16, m16	16	cmovbe cx, word ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovbe	0F 46 /r	r32, r32	32	cmovbe ecx, edx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovbe	0F 46 /r	r32, m32	32	cmovbe ecx, dword ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovbe	REX.W 0F 46 /r	r64, r64	64	cmovbe rcx, rdx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovbe	REX.W 0F 46 /r	r64, m64	64	cmovbe rcx, qword ptr [rsi + 16]			861	358H i7-8700K
+moves	setbe	0F 96 /0	r8	8	setbe cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setbe	0F 96 /0	m8	8	setbe byte ptr [rsi + 16]			1912	own case
+moves	cmova	66 0F 47 /r	r16, r16	16	cmova cx, dx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmova	66 0F 47 /r	r16, m16	16	cmova cx, word ptr [rsi + 16]			861	358H i7-8700K
+moves	cmova	0F 47 /r	r32, r32	32	cmova ecx, edx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmova	0F 47 /r	r32, m32	32	cmova ecx, dword ptr [rsi + 16]			861	358H i7-8700K
+moves	cmova	REX.W 0F 47 /r	r64, r64	64	cmova rcx, rdx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmova	REX.W 0F 47 /r	r64, m64	64	cmova rcx, qword ptr [rsi + 16]			861	358H i7-8700K
+moves	seta	0F 97 /0	r8	8	seta cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	seta	0F 97 /0	m8	8	seta byte ptr [rsi + 16]			1912	own case
+moves	cmovs	66 0F 48 /r	r16, r16	16	cmovs cx, dx			863	i7-920 358H i7-8700K 9950X3D
+moves	cmovs	66 0F 48 /r	r16, m16	16	cmovs cx, word ptr [rsi + 16]			863	358H i7-8700K
+moves	cmovs	0F 48 /r	r32, r32	32	cmovs ecx, edx			863	i7-920 358H i7-8700K 9950X3D
+moves	cmovs	0F 48 /r	r32, m32	32	cmovs ecx, dword ptr [rsi + 16]			863	358H i7-8700K
+moves	cmovs	REX.W 0F 48 /r	r64, r64	64	cmovs rcx, rdx			863	i7-920 358H i7-8700K 9950X3D
+moves	cmovs	REX.W 0F 48 /r	r64, m64	64	cmovs rcx, qword ptr [rsi + 16]			863	358H i7-8700K
+moves	sets	0F 98 /0	r8	8	sets cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	sets	0F 98 /0	m8	8	sets byte ptr [rsi + 16]			1912	own case
+moves	cmovns	66 0F 49 /r	r16, r16	16	cmovns cx, dx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovns	66 0F 49 /r	r16, m16	16	cmovns cx, word ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovns	0F 49 /r	r32, r32	32	cmovns ecx, edx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovns	0F 49 /r	r32, m32	32	cmovns ecx, dword ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovns	REX.W 0F 49 /r	r64, r64	64	cmovns rcx, rdx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovns	REX.W 0F 49 /r	r64, m64	64	cmovns rcx, qword ptr [rsi + 16]			862	358H i7-8700K
+moves	setns	0F 99 /0	r8	8	setns cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setns	0F 99 /0	m8	8	setns byte ptr [rsi + 16]			1912	own case
+moves	cmovp	66 0F 4A /r	r16, r16	16	cmovp cx, dx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovp	66 0F 4A /r	r16, m16	16	cmovp cx, word ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovp	0F 4A /r	r32, r32	32	cmovp ecx, edx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovp	0F 4A /r	r32, m32	32	cmovp ecx, dword ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovp	REX.W 0F 4A /r	r64, r64	64	cmovp rcx, rdx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovp	REX.W 0F 4A /r	r64, m64	64	cmovp rcx, qword ptr [rsi + 16]			862	358H i7-8700K
+moves	setp	0F 9A /0	r8	8	setp cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setp	0F 9A /0	m8	8	setp byte ptr [rsi + 16]			1912	own case
+moves	cmovnp	66 0F 4B /r	r16, r16	16	cmovnp cx, dx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovnp	66 0F 4B /r	r16, m16	16	cmovnp cx, word ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovnp	0F 4B /r	r32, r32	32	cmovnp ecx, edx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovnp	0F 4B /r	r32, m32	32	cmovnp ecx, dword ptr [rsi + 16]			862	358H i7-8700K
+moves	cmovnp	REX.W 0F 4B /r	r64, r64	64	cmovnp rcx, rdx			862	i7-920 358H i7-8700K 9950X3D
+moves	cmovnp	REX.W 0F 4B /r	r64, m64	64	cmovnp rcx, qword ptr [rsi + 16]			862	358H i7-8700K
+moves	setnp	0F 9B /0	r8	8	setnp cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setnp	0F 9B /0	m8	8	setnp byte ptr [rsi + 16]			1912	own case
+moves	cmovl	66 0F 4C /r	r16, r16	16	cmovl cx, dx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovl	66 0F 4C /r	r16, m16	16	cmovl cx, word ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovl	0F 4C /r	r32, r32	32	cmovl ecx, edx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovl	0F 4C /r	r32, m32	32	cmovl ecx, dword ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovl	REX.W 0F 4C /r	r64, r64	64	cmovl rcx, rdx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovl	REX.W 0F 4C /r	r64, m64	64	cmovl rcx, qword ptr [rsi + 16]			861	358H i7-8700K
+moves	setl	0F 9C /0	r8	8	setl cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setl	0F 9C /0	m8	8	setl byte ptr [rsi + 16]			1912	own case
+moves	cmovge	66 0F 4D /r	r16, r16	16	cmovge cx, dx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovge	66 0F 4D /r	r16, m16	16	cmovge cx, word ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovge	0F 4D /r	r32, r32	32	cmovge ecx, edx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovge	0F 4D /r	r32, m32	32	cmovge ecx, dword ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovge	REX.W 0F 4D /r	r64, r64	64	cmovge rcx, rdx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovge	REX.W 0F 4D /r	r64, m64	64	cmovge rcx, qword ptr [rsi + 16]			861	358H i7-8700K
+moves	setge	0F 9D /0	r8	8	setge cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setge	0F 9D /0	m8	8	setge byte ptr [rsi + 16]			1912	own case
+moves	cmovle	66 0F 4E /r	r16, r16	16	cmovle cx, dx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovle	66 0F 4E /r	r16, m16	16	cmovle cx, word ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovle	0F 4E /r	r32, r32	32	cmovle ecx, edx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovle	0F 4E /r	r32, m32	32	cmovle ecx, dword ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovle	REX.W 0F 4E /r	r64, r64	64	cmovle rcx, rdx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovle	REX.W 0F 4E /r	r64, m64	64	cmovle rcx, qword ptr [rsi + 16]			861	358H i7-8700K
+moves	setle	0F 9E /0	r8	8	setle cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setle	0F 9E /0	m8	8	setle byte ptr [rsi + 16]			1912	own case
+moves	cmovg	66 0F 4F /r	r16, r16	16	cmovg cx, dx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovg	66 0F 4F /r	r16, m16	16	cmovg cx, word ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovg	0F 4F /r	r32, r32	32	cmovg ecx, edx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovg	0F 4F /r	r32, m32	32	cmovg ecx, dword ptr [rsi + 16]			861	358H i7-8700K
+moves	cmovg	REX.W 0F 4F /r	r64, r64	64	cmovg rcx, rdx			861	i7-920 358H i7-8700K 9950X3D
+moves	cmovg	REX.W 0F 4F /r	r64, m64	64	cmovg rcx, qword ptr [rsi + 16]			861	358H i7-8700K
+moves	setg	0F 9F /0	r8	8	setg cl			1912	i7-920 358H i7-8700K 9950X3D
+moves	setg	0F 9F /0	m8	8	setg byte ptr [rsi + 16]			1912	own case
+arithmetic	add	00 /r	r8, r8	8	add cl, dl			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	00 /r	m8, r8	8	add byte ptr [rsi + 16], cl			718	358H i7-8700K
+arithmetic	add	02 /r	r8, r8	8	.byte 0x02, 0xca # add cl, dl			718	own case
+arithmetic	add	02 /r	r8, m8	8	add cl, byte ptr [rsi + 16]			718	358H i7-8700K
+arithmetic	add	04 ib	al, imm8	8	add al, 5			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	80 /0 ib	r8, imm8	8	add cl, 5			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	80 /0 ib	m8, imm8	8	add byte ptr [rsi + 16], 5			718	own case
+arithmetic	add	66 01 /r	r16, r16	16	add cx, dx			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	66 01 /r	m16, r16	16	add word ptr [rsi + 16], cx			718	358H i7-8700K
+arithmetic	add	66 03 /r	r16, r16	16	.byte 0x66, 0x03, 0xca # add cx, dx			718	own case
+arithmetic	add	66 03 /r	r16, m16	16	add cx, word ptr [rsi + 16]			718	358H i7-8700K
+arithmetic	add	66 05 iw	ax, imm16	16	add ax, 0x1234			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	66 81 /0 iw	r16, imm16	16	add cx, 0x1234			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	66 81 /0 iw	m16, imm16	16	add word ptr [rsi + 16], 0x1234			718	own case
+arithmetic	add	66 83 /0 ib	r16, imm8	16	add cx, -5			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	66 83 /0 ib	m16, imm8	16	add word ptr [rsi + 16], -5			718	own case
+arithmetic	add	01 /r	r32, r32	32	add ecx, edx			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	01 /r	m32, r32	32	add dword ptr [rsi + 16], ecx			718	358H i7-8700K
+arithmetic	add	03 /r	r32, r32	32	.byte 0x03, 0xca # add ecx, edx			718	own case
+arithmetic	add	03 /r	r32, m32	32	add ecx, dword ptr [rsi + 16]			718	358H i7-8700K
+arithmetic	add	05 id	eax, imm32	32	add eax, 0x12345678			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	81 /0 id	r32, imm32	32	add ecx, 0x12345678			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	81 /0 id	m32, imm32	32	add dword ptr [rsi + 16], 0x12345678			718	own case
+arithmetic	add	83 /0 ib	r32, imm8	32	add ecx, -5			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	83 /0 ib	m32, imm8	32	add dword ptr [rsi + 16], -5			718	own case
+arithmetic	add	REX.W 01 /r	r64, r64	64	add rcx, rdx			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	REX.W 01 /r	m64, r64	64	add qword ptr [rsi + 16], rcx			718	358H i7-8700K
+arithmetic	add	REX.W 03 /r	r64, r64	64	.byte 0x48, 0x03, 0xca # add rcx, rdx			718	own case
+arithmetic	add	REX.W 03 /r	r64, m64	64	add rcx, qword ptr [rsi + 16]			718	358H i7-8700K
+arithmetic	add	REX.W 05 id	rax, imm32	64	add rax, 0x12345678			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	REX.W 81 /0 id	r64, imm32	64	add rcx, 0x12345678			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	REX.W 81 /0 id	m64, imm32	64	add qword ptr [rsi + 16], 0x12345678			718	own case
+arithmetic	add	REX.W 83 /0 ib	r64, imm8	64	add rcx, -5			718	i7-920 358H i7-8700K 9950X3D
+arithmetic	add	REX.W 83 /0 ib	m64, imm8	64	add qword ptr [rsi + 16], -5			718	own case
+arithmetic	or	08 /r	r8, r8	8	or cl, dl	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	08 /r	m8, r8	8	or byte ptr [rsi + 16], cl	AF	1453	1452	358H i7-8700K
+arithmetic	or	0A /r	r8, r8	8	.byte 0x0a, 0xca # or cl, dl	AF	1453	1452	own case
+arithmetic	or	0A /r	r8, m8	8	or cl, byte ptr [rsi + 16]	AF	1453	1452	358H i7-8700K
+arithmetic	or	0C ib	al, imm8	8	or al, 5	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	80 /1 ib	r8, imm8	8	or cl, 5	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	80 /1 ib	m8, imm8	8	or byte ptr [rsi + 16], 5	AF	1453	1452	358H i7-8700K
+arithmetic	or	66 09 /r	r16, r16	16	or cx, dx	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	66 09 /r	m16, r16	16	or word ptr [rsi + 16], cx	AF	1453	1452	358H i7-8700K
+arithmetic	or	66 0B /r	r16, r16	16	.byte 0x66, 0x0b, 0xca # or cx, dx	AF	1453	1452	own case
+arithmetic	or	66 0B /r	r16, m16	16	or cx, word ptr [rsi + 16]	AF	1453	1452	358H i7-8700K
+arithmetic	or	66 0D iw	ax, imm16	16	or ax, 0x1234	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	66 81 /1 iw	r16, imm16	16	or cx, 0x1234	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	66 81 /1 iw	m16, imm16	16	or word ptr [rsi + 16], 0x1234	AF	1453	1452	358H i7-8700K
+arithmetic	or	66 83 /1 ib	r16, imm8	16	or cx, -5	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	66 83 /1 ib	m16, imm8	16	or word ptr [rsi + 16], -5	AF	1453	1452	358H i7-8700K
+arithmetic	or	09 /r	r32, r32	32	or ecx, edx	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	09 /r	m32, r32	32	or dword ptr [rsi + 16], ecx	AF	1453	1452	358H i7-8700K
+arithmetic	or	0B /r	r32, r32	32	.byte 0x0b, 0xca # or ecx, edx	AF	1453	1452	own case
+arithmetic	or	0B /r	r32, m32	32	or ecx, dword ptr [rsi + 16]	AF	1453	1452	358H i7-8700K
+arithmetic	or	0D id	eax, imm32	32	or eax, 0x12345678	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	81 /1 id	r32, imm32	32	or ecx, 0x12345678	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	81 /1 id	m32, imm32	32	or dword ptr [rsi + 16], 0x12345678	AF	1453	1452	358H i7-8700K
+arithmetic	or	83 /1 ib	r32, imm8	32	or ecx, -5	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	83 /1 ib	m32, imm8	32	or dword ptr [rsi + 16], -5	AF	1453	1452	358H i7-8700K
+arithmetic	or	REX.W 09 /r	r64, r64	64	or rcx, rdx	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	REX.W 09 /r	m64, r64	64	or qword ptr [rsi + 16], rcx	AF	1453	1452	358H i7-8700K
+arithmetic	or	REX.W 0B /r	r64, r64	64	.byte 0x48, 0x0b, 0xca # or rcx, rdx	AF	1453	1452	own case
+arithmetic	or	REX.W 0B /r	r64, m64	64	or rcx, qword ptr [rsi + 16]	AF	1453	1452	358H i7-8700K
+arithmetic	or	REX.W 0D id	rax, imm32	64	or rax, 0x12345678	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	REX.W 81 /1 id	r64, imm32	64	or rcx, 0x12345678	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	REX.W 81 /1 id	m64, imm32	64	or qword ptr [rsi + 16], 0x12345678	AF	1453	1452	358H i7-8700K
+arithmetic	or	REX.W 83 /1 ib	r64, imm8	64	or rcx, -5	AF	1453	1452	i7-920 358H i7-8700K 9950X3D
+arithmetic	or	REX.W 83 /1 ib	m64, imm8	64	or qword ptr [rsi + 16], -5	AF	1453	1452	358H i7-8700K
+arithmetic	adc	10 /r	r8, r8	8	adc cl, dl			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	10 /r	m8, r8	8	adc byte ptr [rsi + 16], cl			713	358H i7-8700K
+arithmetic	adc	12 /r	r8, r8	8	.byte 0x12, 0xca # adc cl, dl			713	own case
+arithmetic	adc	12 /r	r8, m8	8	adc cl, byte ptr [rsi + 16]			713	358H i7-8700K
+arithmetic	adc	14 ib	al, imm8	8	adc al, 5			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	80 /2 ib	r8, imm8	8	adc cl, 5			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	80 /2 ib	m8, imm8	8	adc byte ptr [rsi + 16], 5			713	own case
+arithmetic	adc	66 11 /r	r16, r16	16	adc cx, dx			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	66 11 /r	m16, r16	16	adc word ptr [rsi + 16], cx			713	358H i7-8700K
+arithmetic	adc	66 13 /r	r16, r16	16	.byte 0x66, 0x13, 0xca # adc cx, dx			713	own case
+arithmetic	adc	66 13 /r	r16, m16	16	adc cx, word ptr [rsi + 16]			713	358H i7-8700K
+arithmetic	adc	66 15 iw	ax, imm16	16	adc ax, 0x1234			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	66 81 /2 iw	r16, imm16	16	adc cx, 0x1234			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	66 81 /2 iw	m16, imm16	16	adc word ptr [rsi + 16], 0x1234			713	own case
+arithmetic	adc	66 83 /2 ib	r16, imm8	16	adc cx, -5			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	66 83 /2 ib	m16, imm8	16	adc word ptr [rsi + 16], -5			713	own case
+arithmetic	adc	11 /r	r32, r32	32	adc ecx, edx			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	11 /r	m32, r32	32	adc dword ptr [rsi + 16], ecx			713	358H i7-8700K
+arithmetic	adc	13 /r	r32, r32	32	.byte 0x13, 0xca # adc ecx, edx			713	own case
+arithmetic	adc	13 /r	r32, m32	32	adc ecx, dword ptr [rsi + 16]			713	358H i7-8700K
+arithmetic	adc	15 id	eax, imm32	32	adc eax, 0x12345678			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	81 /2 id	r32, imm32	32	adc ecx, 0x12345678			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	81 /2 id	m32, imm32	32	adc dword ptr [rsi + 16], 0x12345678			713	own case
+arithmetic	adc	83 /2 ib	r32, imm8	32	adc ecx, -5			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	83 /2 ib	m32, imm8	32	adc dword ptr [rsi + 16], -5			713	own case
+arithmetic	adc	REX.W 11 /r	r64, r64	64	adc rcx, rdx			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	REX.W 11 /r	m64, r64	64	adc qword ptr [rsi + 16], rcx			713	358H i7-8700K
+arithmetic	adc	REX.W 13 /r	r64, r64	64	.byte 0x48, 0x13, 0xca # adc rcx, rdx			713	own case
+arithmetic	adc	REX.W 13 /r	r64, m64	64	adc rcx, qword ptr [rsi + 16]			713	358H i7-8700K
+arithmetic	adc	REX.W 15 id	rax, imm32	64	adc rax, 0x12345678			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	REX.W 81 /2 id	r64, imm32	64	adc rcx, 0x12345678			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	REX.W 81 /2 id	m64, imm32	64	adc qword ptr [rsi + 16], 0x12345678			713	own case
+arithmetic	adc	REX.W 83 /2 ib	r64, imm8	64	adc rcx, -5			713	i7-920 358H i7-8700K 9950X3D
+arithmetic	adc	REX.W 83 /2 ib	m64, imm8	64	adc qword ptr [rsi + 16], -5			713	own case
+arithmetic	sbb	18 /r	r8, r8	8	sbb cl, dl			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	18 /r	m8, r8	8	sbb byte ptr [rsi + 16], cl			1902	358H i7-8700K
+arithmetic	sbb	1A /r	r8, r8	8	.byte 0x1a, 0xca # sbb cl, dl			1902	own case
+arithmetic	sbb	1A /r	r8, m8	8	sbb cl, byte ptr [rsi + 16]			1902	358H i7-8700K
+arithmetic	sbb	1C ib	al, imm8	8	sbb al, 5			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	80 /3 ib	r8, imm8	8	sbb cl, 5			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	80 /3 ib	m8, imm8	8	sbb byte ptr [rsi + 16], 5			1902	own case
+arithmetic	sbb	66 19 /r	r16, r16	16	sbb cx, dx			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	66 19 /r	m16, r16	16	sbb word ptr [rsi + 16], cx			1902	358H i7-8700K
+arithmetic	sbb	66 1B /r	r16, r16	16	.byte 0x66, 0x1b, 0xca # sbb cx, dx			1902	own case
+arithmetic	sbb	66 1B /r	r16, m16	16	sbb cx, word ptr [rsi + 16]			1902	358H i7-8700K
+arithmetic	sbb	66 1D iw	ax, imm16	16	sbb ax, 0x1234			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	66 81 /3 iw	r16, imm16	16	sbb cx, 0x1234			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	66 81 /3 iw	m16, imm16	16	sbb word ptr [rsi + 16], 0x1234			1902	own case
+arithmetic	sbb	66 83 /3 ib	r16, imm8	16	sbb cx, -5			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	66 83 /3 ib	m16, imm8	16	sbb word ptr [rsi + 16], -5			1902	own case
+arithmetic	sbb	19 /r	r32, r32	32	sbb ecx, edx			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	19 /r	m32, r32	32	sbb dword ptr [rsi + 16], ecx			1902	358H i7-8700K
+arithmetic	sbb	1B /r	r32, r32	32	.byte 0x1b, 0xca # sbb ecx, edx			1902	own case
+arithmetic	sbb	1B /r	r32, m32	32	sbb ecx, dword ptr [rsi + 16]			1902	358H i7-8700K
+arithmetic	sbb	1D id	eax, imm32	32	sbb eax, 0x12345678			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	81 /3 id	r32, imm32	32	sbb ecx, 0x12345678			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	81 /3 id	m32, imm32	32	sbb dword ptr [rsi + 16], 0x12345678			1902	own case
+arithmetic	sbb	83 /3 ib	r32, imm8	32	sbb ecx, -5			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	83 /3 ib	m32, imm8	32	sbb dword ptr [rsi + 16], -5			1902	own case
+arithmetic	sbb	REX.W 19 /r	r64, r64	64	sbb rcx, rdx			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	REX.W 19 /r	m64, r64	64	sbb qword ptr [rsi + 16], rcx			1902	358H i7-8700K
+arithmetic	sbb	REX.W 1B /r	r64, r64	64	.byte 0x48, 0x1b, 0xca # sbb rcx, rdx			1902	own case
+arithmetic	sbb	REX.W 1B /r	r64, m64	64	sbb rcx, qword ptr [rsi + 16]			1902	358H i7-8700K
+arithmetic	sbb	REX.W 1D id	rax, imm32	64	sbb rax, 0x12345678			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	REX.W 81 /3 id	r64, imm32	64	sbb rcx, 0x12345678			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	REX.W 81 /3 id	m64, imm32	64	sbb qword ptr [rsi + 16], 0x12345678			1902	own case
+arithmetic	sbb	REX.W 83 /3 ib	r64, imm8	64	sbb rcx, -5			1902	i7-920 358H i7-8700K 9950X3D
+arithmetic	sbb	REX.W 83 /3 ib	m64, imm8	64	sbb qword ptr [rsi + 16], -5			1902	own case
+arithmetic	and	20 /r	r8, r8	8	and cl, dl	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	20 /r	m8, r8	8	and byte ptr [rsi + 16], cl	AF	765	764	358H i7-8700K
+arithmetic	and	22 /r	r8, r8	8	.byte 0x22, 0xca # and cl, dl	AF	765	764	own case
+arithmetic	and	22 /r	r8, m8	8	and cl, byte ptr [rsi + 16]	AF	765	764	358H i7-8700K
+arithmetic	and	24 ib	al, imm8	8	and al, 5	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	80 /4 ib	r8, imm8	8	and cl, 5	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	80 /4 ib	m8, imm8	8	and byte ptr [rsi + 16], 5	AF	765	764	358H i7-8700K
+arithmetic	and	66 21 /r	r16, r16	16	and cx, dx	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	66 21 /r	m16, r16	16	and word ptr [rsi + 16], cx	AF	765	764	358H i7-8700K
+arithmetic	and	66 23 /r	r16, r16	16	.byte 0x66, 0x23, 0xca # and cx, dx	AF	765	764	own case
+arithmetic	and	66 23 /r	r16, m16	16	and cx, word ptr [rsi + 16]	AF	765	764	358H i7-8700K
+arithmetic	and	66 25 iw	ax, imm16	16	and ax, 0x1234	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	66 81 /4 iw	r16, imm16	16	and cx, 0x1234	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	66 81 /4 iw	m16, imm16	16	and word ptr [rsi + 16], 0x1234	AF	765	764	358H i7-8700K
+arithmetic	and	66 83 /4 ib	r16, imm8	16	and cx, -5	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	66 83 /4 ib	m16, imm8	16	and word ptr [rsi + 16], -5	AF	765	764	358H i7-8700K
+arithmetic	and	21 /r	r32, r32	32	and ecx, edx	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	21 /r	m32, r32	32	and dword ptr [rsi + 16], ecx	AF	765	764	358H i7-8700K
+arithmetic	and	23 /r	r32, r32	32	.byte 0x23, 0xca # and ecx, edx	AF	765	764	own case
+arithmetic	and	23 /r	r32, m32	32	and ecx, dword ptr [rsi + 16]	AF	765	764	358H i7-8700K
+arithmetic	and	25 id	eax, imm32	32	and eax, 0x12345678	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	81 /4 id	r32, imm32	32	and ecx, 0x12345678	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	81 /4 id	m32, imm32	32	and dword ptr [rsi + 16], 0x12345678	AF	765	764	358H i7-8700K
+arithmetic	and	83 /4 ib	r32, imm8	32	and ecx, -5	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	83 /4 ib	m32, imm8	32	and dword ptr [rsi + 16], -5	AF	765	764	358H i7-8700K
+arithmetic	and	REX.W 21 /r	r64, r64	64	and rcx, rdx	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	REX.W 21 /r	m64, r64	64	and qword ptr [rsi + 16], rcx	AF	765	764	358H i7-8700K
+arithmetic	and	REX.W 23 /r	r64, r64	64	.byte 0x48, 0x23, 0xca # and rcx, rdx	AF	765	764	own case
+arithmetic	and	REX.W 23 /r	r64, m64	64	and rcx, qword ptr [rsi + 16]	AF	765	764	358H i7-8700K
+arithmetic	and	REX.W 25 id	rax, imm32	64	and rax, 0x12345678	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	REX.W 81 /4 id	r64, imm32	64	and rcx, 0x12345678	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	REX.W 81 /4 id	m64, imm32	64	and qword ptr [rsi + 16], 0x12345678	AF	765	764	358H i7-8700K
+arithmetic	and	REX.W 83 /4 ib	r64, imm8	64	and rcx, -5	AF	765	764	i7-920 358H i7-8700K 9950X3D
+arithmetic	and	REX.W 83 /4 ib	m64, imm8	64	and qword ptr [rsi + 16], -5	AF	765	764	358H i7-8700K
+arithmetic	sub	28 /r	r8, r8	8	sub cl, dl			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	28 /r	m8, r8	8	sub byte ptr [rsi + 16], cl			1974	358H i7-8700K
+arithmetic	sub	2A /r	r8, r8	8	.byte 0x2a, 0xca # sub cl, dl			1974	own case
+arithmetic	sub	2A /r	r8, m8	8	sub cl, byte ptr [rsi + 16]			1974	358H i7-8700K
+arithmetic	sub	2C ib	al, imm8	8	sub al, 5			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	80 /5 ib	r8, imm8	8	sub cl, 5			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	80 /5 ib	m8, imm8	8	sub byte ptr [rsi + 16], 5			1974	own case
+arithmetic	sub	66 29 /r	r16, r16	16	sub cx, dx			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	66 29 /r	m16, r16	16	sub word ptr [rsi + 16], cx			1974	358H i7-8700K
+arithmetic	sub	66 2B /r	r16, r16	16	.byte 0x66, 0x2b, 0xca # sub cx, dx			1974	own case
+arithmetic	sub	66 2B /r	r16, m16	16	sub cx, word ptr [rsi + 16]			1974	358H i7-8700K
+arithmetic	sub	66 2D iw	ax, imm16	16	sub ax, 0x1234			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	66 81 /5 iw	r16, imm16	16	sub cx, 0x1234			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	66 81 /5 iw	m16, imm16	16	sub word ptr [rsi + 16], 0x1234			1974	own case
+arithmetic	sub	66 83 /5 ib	r16, imm8	16	sub cx, -5			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	66 83 /5 ib	m16, imm8	16	sub word ptr [rsi + 16], -5			1974	own case
+arithmetic	sub	29 /r	r32, r32	32	sub ecx, edx			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	29 /r	m32, r32	32	sub dword ptr [rsi + 16], ecx			1974	358H i7-8700K
+arithmetic	sub	2B /r	r32, r32	32	.byte 0x2b, 0xca # sub ecx, edx			1974	own case
+arithmetic	sub	2B /r	r32, m32	32	sub ecx, dword ptr [rsi + 16]			1974	358H i7-8700K
+arithmetic	sub	2D id	eax, imm32	32	sub eax, 0x12345678			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	81 /5 id	r32, imm32	32	sub ecx, 0x12345678			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	81 /5 id	m32, imm32	32	sub dword ptr [rsi + 16], 0x12345678			1974	own case
+arithmetic	sub	83 /5 ib	r32, imm8	32	sub ecx, -5			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	83 /5 ib	m32, imm8	32	sub dword ptr [rsi + 16], -5			1974	own case
+arithmetic	sub	REX.W 29 /r	r64, r64	64	sub rcx, rdx			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	REX.W 29 /r	m64, r64	64	sub qword ptr [rsi + 16], rcx			1974	358H i7-8700K
+arithmetic	sub	REX.W 2B /r	r64, r64	64	.byte 0x48, 0x2b, 0xca # sub rcx, rdx			1974	own case
+arithmetic	sub	REX.W 2B /r	r64, m64	64	sub rcx, qword ptr [rsi + 16]			1974	358H i7-8700K
+arithmetic	sub	REX.W 2D id	rax, imm32	64	sub rax, 0x12345678			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	REX.W 81 /5 id	r64, imm32	64	sub rcx, 0x12345678			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	REX.W 81 /5 id	m64, imm32	64	sub qword ptr [rsi + 16], 0x12345678			1974	own case
+arithmetic	sub	REX.W 83 /5 ib	r64, imm8	64	sub rcx, -5			1974	i7-920 358H i7-8700K 9950X3D
+arithmetic	sub	REX.W 83 /5 ib	m64, imm8	64	sub qword ptr [rsi + 16], -5			1974	own case
+arithmetic	xor	30 /r	r8, r8	8	xor cl, dl	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	30 /r	m8, r8	8	xor byte ptr [rsi + 16], cl	AF	2874	2873	358H i7-8700K
+arithmetic	xor	32 /r	r8, r8	8	.byte 0x32, 0xca # xor cl, dl	AF	2874	2873	own case
+arithmetic	xor	32 /r	r8, m8	8	xor cl, byte ptr [rsi + 16]	AF	2874	2873	358H i7-8700K
+arithmetic	xor	34 ib	al, imm8	8	xor al, 5	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	80 /6 ib	r8, imm8	8	xor cl, 5	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	80 /6 ib	m8, imm8	8	xor byte ptr [rsi + 16], 5	AF	2874	2873	358H i7-8700K
+arithmetic	xor	66 31 /r	r16, r16	16	xor cx, dx	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	66 31 /r	m16, r16	16	xor word ptr [rsi + 16], cx	AF	2874	2873	358H i7-8700K
+arithmetic	xor	66 33 /r	r16, r16	16	.byte 0x66, 0x33, 0xca # xor cx, dx	AF	2874	2873	own case
+arithmetic	xor	66 33 /r	r16, m16	16	xor cx, word ptr [rsi + 16]	AF	2874	2873	358H i7-8700K
+arithmetic	xor	66 35 iw	ax, imm16	16	xor ax, 0x1234	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	66 81 /6 iw	r16, imm16	16	xor cx, 0x1234	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	66 81 /6 iw	m16, imm16	16	xor word ptr [rsi + 16], 0x1234	AF	2874	2873	358H i7-8700K
+arithmetic	xor	66 83 /6 ib	r16, imm8	16	xor cx, -5	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	66 83 /6 ib	m16, imm8	16	xor word ptr [rsi + 16], -5	AF	2874	2873	358H i7-8700K
+arithmetic	xor	31 /r	r32, r32	32	xor ecx, edx	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	31 /r	m32, r32	32	xor dword ptr [rsi + 16], ecx	AF	2874	2873	358H i7-8700K
+arithmetic	xor	33 /r	r32, r32	32	.byte 0x33, 0xca # xor ecx, edx	AF	2874	2873	own case
+arithmetic	xor	33 /r	r32, m32	32	xor ecx, dword ptr [rsi + 16]	AF	2874	2873	358H i7-8700K
+arithmetic	xor	35 id	eax, imm32	32	xor eax, 0x12345678	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	81 /6 id	r32, imm32	32	xor ecx, 0x12345678	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	81 /6 id	m32, imm32	32	xor dword ptr [rsi + 16], 0x12345678	AF	2874	2873	358H i7-8700K
+arithmetic	xor	83 /6 ib	r32, imm8	32	xor ecx, -5	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	83 /6 ib	m32, imm8	32	xor dword ptr [rsi + 16], -5	AF	2874	2873	358H i7-8700K
+arithmetic	xor	REX.W 31 /r	r64, r64	64	xor rcx, rdx	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	REX.W 31 /r	m64, r64	64	xor qword ptr [rsi + 16], rcx	AF	2874	2873	358H i7-8700K
+arithmetic	xor	REX.W 33 /r	r64, r64	64	.byte 0x48, 0x33, 0xca # xor rcx, rdx	AF	2874	2873	own case
+arithmetic	xor	REX.W 33 /r	r64, m64	64	xor rcx, qword ptr [rsi + 16]	AF	2874	2873	358H i7-8700K
+arithmetic	xor	REX.W 35 id	rax, imm32	64	xor rax, 0x12345678	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	REX.W 81 /6 id	r64, imm32	64	xor rcx, 0x12345678	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	REX.W 81 /6 id	m64, imm32	64	xor qword ptr [rsi + 16], 0x12345678	AF	2874	2873	358H i7-8700K
+arithmetic	xor	REX.W 83 /6 ib	r64, imm8	64	xor rcx, -5	AF	2874	2873	i7-920 358H i7-8700K 9950X3D
+arithmetic	xor	REX.W 83 /6 ib	m64, imm8	64	xor qword ptr [rsi + 16], -5	AF	2874	2873	358H i7-8700K
+arithmetic	cmp	38 /r	r8, r8	8	cmp cl, dl			865	i7-920 358H i7-8700K 9950X3D
+arithmetic	cmp	38 /r	m8, r8	8	cmp byte ptr [rsi + 16], cl			865	358H i7-8700K
+arithmetic	cmp	3A /r	r8, r8	8	.byte 0x3a, 0xca # cmp cl, dl			865	own case
+arithmetic	cmp	3A /r	r8, m8	8	cmp cl, byte ptr [rsi + 16]			865	358H i7-8700K
+arithmetic	cmp	3C ib	al, imm8	8	cmp al, 5			865	own case
+arithmetic	cmp	80 /7 ib	r8, imm8	8	cmp cl, 5			865	own case
+arithmetic	cmp	80 /7 ib	m8, imm8	8	cmp byte ptr [rsi + 16], 5			865	own case
+arithmetic	cmp	66 39 /r	r16, r16	16	cmp cx, dx			865	i7-920 358H i7-8700K 9950X3D
+arithmetic	cmp	66 39 /r	m16, r16	16	cmp word ptr [rsi + 16], cx			865	358H i7-8700K
+arithmetic	cmp	66 3B /r	r16, r16	16	.byte 0x66, 0x3b, 0xca # cmp cx, dx			865	own case
+arithmetic	cmp	66 3B /r	r16, m16	16	cmp cx, word ptr [rsi + 16]			865	358H i7-8700K
+arithmetic	cmp	66 3D iw	ax, imm16	16	cmp ax, 0x1234			865	own case
+arithmetic	cmp	66 81 /7 iw	r16, imm16	16	cmp cx, 0x1234			865	own case
+arithmetic	cmp	66 81 /7 iw	m16, imm16	16	cmp word ptr [rsi + 16], 0x1234			865	own case
+arithmetic	cmp	66 83 /7 ib	r16, imm8	16	cmp cx, -5			865	own case
+arithmetic	cmp	66 83 /7 ib	m16, imm8	16	cmp word ptr [rsi + 16], -5			865	own case
+arithmetic	cmp	39 /r	r32, r32	32	cmp ecx, edx			865	i7-920 358H i7-8700K 9950X3D
+arithmetic	cmp	39 /r	m32, r32	32	cmp dword ptr [rsi + 16], ecx			865	358H i7-8700K
+arithmetic	cmp	3B /r	r32, r32	32	.byte 0x3b, 0xca # cmp ecx, edx			865	own case
+arithmetic	cmp	3B /r	r32, m32	32	cmp ecx, dword ptr [rsi + 16]			865	358H i7-8700K
+arithmetic	cmp	3D id	eax, imm32	32	cmp eax, 0x12345678			865	own case
+arithmetic	cmp	81 /7 id	r32, imm32	32	cmp ecx, 0x12345678			865	own case
+arithmetic	cmp	81 /7 id	m32, imm32	32	cmp dword ptr [rsi + 16], 0x12345678			865	own case
+arithmetic	cmp	83 /7 ib	r32, imm8	32	cmp ecx, -5			865	own case
+arithmetic	cmp	83 /7 ib	m32, imm8	32	cmp dword ptr [rsi + 16], -5			865	own case
+arithmetic	cmp	REX.W 39 /r	r64, r64	64	cmp rcx, rdx			865	i7-920 358H i7-8700K 9950X3D
+arithmetic	cmp	REX.W 39 /r	m64, r64	64	cmp qword ptr [rsi + 16], rcx			865	358H i7-8700K
+arithmetic	cmp	REX.W 3B /r	r64, r64	64	.byte 0x48, 0x3b, 0xca # cmp rcx, rdx			865	own case
+arithmetic	cmp	REX.W 3B /r	r64, m64	64	cmp rcx, qword ptr [rsi + 16]			865	358H i7-8700K
+arithmetic	cmp	REX.W 3D id	rax, imm32	64	cmp rax, 0x12345678			865	own case
+arithmetic	cmp	REX.W 81 /7 id	r64, imm32	64	cmp rcx, 0x12345678			865	own case
+arithmetic	cmp	REX.W 81 /7 id	m64, imm32	64	cmp qword ptr [rsi + 16], 0x12345678			865	own case
+arithmetic	cmp	REX.W 83 /7 ib	r64, imm8	64	cmp rcx, -5			865	own case
+arithmetic	cmp	REX.W 83 /7 ib	m64, imm8	64	cmp qword ptr [rsi + 16], -5			865	own case
+arithmetic	inc	FE /0	r8	8	inc cl			1161	i7-920 358H i7-8700K 9950X3D
+arithmetic	inc	FE /0	m8	8	inc byte ptr [rsi + 16]			1161	358H i7-8700K
+arithmetic	dec	FE /1	r8	8	dec cl			966	i7-920 358H i7-8700K 9950X3D
+arithmetic	dec	FE /1	m8	8	dec byte ptr [rsi + 16]			966	358H i7-8700K
+arithmetic	not	F6 /2	r8	8	not cl			1450	i7-920 358H i7-8700K 9950X3D
+arithmetic	not	F6 /2	m8	8	not byte ptr [rsi + 16]			1450	own case
+arithmetic	neg	F6 /3	r8	8	neg cl			1447	i7-920 358H i7-8700K 9950X3D
+arithmetic	neg	F6 /3	m8	8	neg byte ptr [rsi + 16]			1447	358H i7-8700K
+arithmetic	test	84 /r	r8, r8	8	test cl, dl	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	84 /r	m8, r8	8	test byte ptr [rsi + 16], cl	AF	2011	2010	358H i7-8700K
+arithmetic	test	A8 ib	al, imm8	8	test al, 5	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	F6 /0 ib	r8, imm8	8	test cl, 5	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	F6 /0 ib	m8, imm8	8	test byte ptr [rsi + 16], 5	AF	2011	2010	358H i7-8700K
+arithmetic	inc	66 FF /0	r16	16	inc cx			1161	i7-920 358H i7-8700K 9950X3D
+arithmetic	inc	66 FF /0	m16	16	inc word ptr [rsi + 16]			1161	358H i7-8700K
+arithmetic	dec	66 FF /1	r16	16	dec cx			966	i7-920 358H i7-8700K 9950X3D
+arithmetic	dec	66 FF /1	m16	16	dec word ptr [rsi + 16]			966	358H i7-8700K
+arithmetic	not	66 F7 /2	r16	16	not cx			1450	i7-920 358H i7-8700K 9950X3D
+arithmetic	not	66 F7 /2	m16	16	not word ptr [rsi + 16]			1450	own case
+arithmetic	neg	66 F7 /3	r16	16	neg cx			1447	i7-920 358H i7-8700K 9950X3D
+arithmetic	neg	66 F7 /3	m16	16	neg word ptr [rsi + 16]			1447	358H i7-8700K
+arithmetic	test	66 85 /r	r16, r16	16	test cx, dx	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	66 85 /r	m16, r16	16	test word ptr [rsi + 16], cx	AF	2011	2010	358H i7-8700K
+arithmetic	test	66 A9 iw	ax, imm16	16	test ax, 0x1234	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	66 F7 /0 iw	r16, imm16	16	test cx, 0x1234	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	66 F7 /0 iw	m16, imm16	16	test word ptr [rsi + 16], 0x1234	AF	2011	2010	358H i7-8700K
+arithmetic	inc	FF /0	r32	32	inc ecx			1161	i7-920 358H i7-8700K 9950X3D
+arithmetic	inc	FF /0	m32	32	inc dword ptr [rsi + 16]			1161	358H i7-8700K
+arithmetic	dec	FF /1	r32	32	dec ecx			966	i7-920 358H i7-8700K 9950X3D
+arithmetic	dec	FF /1	m32	32	dec dword ptr [rsi + 16]			966	358H i7-8700K
+arithmetic	not	F7 /2	r32	32	not ecx			1450	i7-920 358H i7-8700K 9950X3D
+arithmetic	not	F7 /2	m32	32	not dword ptr [rsi + 16]			1450	own case
+arithmetic	neg	F7 /3	r32	32	neg ecx			1447	i7-920 358H i7-8700K 9950X3D
+arithmetic	neg	F7 /3	m32	32	neg dword ptr [rsi + 16]			1447	358H i7-8700K
+arithmetic	test	85 /r	r32, r32	32	test ecx, edx	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	85 /r	m32, r32	32	test dword ptr [rsi + 16], ecx	AF	2011	2010	358H i7-8700K
+arithmetic	test	A9 id	eax, imm32	32	test eax, 0x12345678	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	F7 /0 id	r32, imm32	32	test ecx, 0x12345678	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	F7 /0 id	m32, imm32	32	test dword ptr [rsi + 16], 0x12345678	AF	2011	2010	358H i7-8700K
+arithmetic	inc	REX.W FF /0	r64	64	inc rcx			1161	i7-920 358H i7-8700K 9950X3D
+arithmetic	inc	REX.W FF /0	m64	64	inc qword ptr [rsi + 16]			1161	358H i7-8700K
+arithmetic	dec	REX.W FF /1	r64	64	dec rcx			966	i7-920 358H i7-8700K 9950X3D
+arithmetic	dec	REX.W FF /1	m64	64	dec qword ptr [rsi + 16]			966	358H i7-8700K
+arithmetic	not	REX.W F7 /2	r64	64	not rcx			1450	i7-920 358H i7-8700K 9950X3D
+arithmetic	not	REX.W F7 /2	m64	64	not qword ptr [rsi + 16]			1450	own case
+arithmetic	neg	REX.W F7 /3	r64	64	neg rcx			1447	i7-920 358H i7-8700K 9950X3D
+arithmetic	neg	REX.W F7 /3	m64	64	neg qword ptr [rsi + 16]			1447	358H i7-8700K
+arithmetic	test	REX.W 85 /r	r64, r64	64	test rcx, rdx	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	REX.W 85 /r	m64, r64	64	test qword ptr [rsi + 16], rcx	AF	2011	2010	358H i7-8700K
+arithmetic	test	REX.W A9 id	rax, imm32	64	test rax, 0x12345678	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	REX.W F7 /0 id	r64, imm32	64	test rcx, 0x12345678	AF	2011	2010	i7-920 358H i7-8700K 9950X3D
+arithmetic	test	REX.W F7 /0 id	m64, imm32	64	test qword ptr [rsi + 16], 0x12345678	AF	2011	2010	358H i7-8700K
+arithmetic	lahf	9F		8	lahf			1236	i7-920 358H i7-8700K 9950X3D
+arithmetic	sahf	9E		8	sahf			1890	i7-920 358H i7-8700K 9950X3D
+arithmetic	clc	F8		-	clc			844	i7-920 358H i7-8700K 9950X3D
+arithmetic	stc	F9		-	stc			1961	i7-920 358H i7-8700K 9950X3D
+arithmetic	cmc	F5		-	cmc			860	i7-920 358H i7-8700K 9950X3D
+arithmetic	pushfq	9C		64	pushfq			1817	358H i7-8700K
+arithmetic	popfq	9D		64	popfq			1696	358H i7-8700K
+arithmetic	pushfw	66 9C		16	pushfw			1817	358H i7-8700K
+arithmetic	popfw	66 9D		16	popfw			1696	358H i7-8700K
+shifts	rol	D0 /0	r8, 1	8	rol cl, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	D0 /0	m8, 1	8	rol byte ptr [rsi + 16], 1			1822	own case
+shifts	rol	D2 /0	r8, cl	8	rol dl, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	D2 /0	m8, cl	8	rol byte ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rol	C0 /0 ib	r8, imm8	8	rol cl, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	C0 /0 ib	m8, imm8	8	rol byte ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	ror	D0 /1	r8, 1	8	ror cl, 1			1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	D0 /1	m8, 1	8	ror byte ptr [rsi + 16], 1			1823	own case
+shifts	ror	D2 /1	r8, cl	8	ror dl, cl	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	D2 /1	m8, cl	8	ror byte ptr [rsi + 16], cl	OF when count>1	1826	1823	358H i7-8700K
+shifts	ror	C0 /1 ib	r8, imm8	8	ror cl, 5	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	C0 /1 ib	m8, imm8	8	ror byte ptr [rsi + 16], 5	OF when count>1	1826	1823	own case
+shifts	rcl	D0 /2	r8, 1	8	rcl cl, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	D0 /2	m8, 1	8	rcl byte ptr [rsi + 16], 1			1822	own case
+shifts	rcl	D2 /2	r8, cl	8	rcl dl, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	D2 /2	m8, cl	8	rcl byte ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rcl	C0 /2 ib	r8, imm8	8	rcl cl, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	C0 /2 ib	m8, imm8	8	rcl byte ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	rcr	D0 /3	r8, 1	8	rcr cl, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	D0 /3	m8, 1	8	rcr byte ptr [rsi + 16], 1			1822	own case
+shifts	rcr	D2 /3	r8, cl	8	rcr dl, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	D2 /3	m8, cl	8	rcr byte ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rcr	C0 /3 ib	r8, imm8	8	rcr cl, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	C0 /3 ib	m8, imm8	8	rcr byte ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	shl	D0 /4	r8, 1	8	shl cl, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	D0 /4	m8, 1	8	shl byte ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	shl	D2 /4	r8, cl	8	shl dl, cl	OF when count>1; AF when count>0; CF when count>=size	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	D2 /4	m8, cl	8	shl byte ptr [rsi + 16], cl	OF when count>1; AF when count>0; CF when count>=size	1895	1892	358H i7-8700K
+shifts	shl	C0 /4 ib	r8, imm8	8	shl cl, 5	OF when count>1; AF when count>0; CF when count>=size	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	C0 /4 ib	m8, imm8	8	shl byte ptr [rsi + 16], 5	OF when count>1; AF when count>0; CF when count>=size	1895	1892	own case
+shifts	shr	D0 /5	r8, 1	8	shr cl, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shr	D0 /5	m8, 1	8	shr byte ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	shr	D2 /5	r8, cl	8	shr dl, cl	OF when count>1; AF when count>0; CF when count>=size	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shr	D2 /5	m8, cl	8	shr byte ptr [rsi + 16], cl	OF when count>1; AF when count>0; CF when count>=size	1895	1892	358H i7-8700K
+shifts	shr	C0 /5 ib	r8, imm8	8	shr cl, 5	OF when count>1; AF when count>0; CF when count>=size	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shr	C0 /5 ib	m8, imm8	8	shr byte ptr [rsi + 16], 5	OF when count>1; AF when count>0; CF when count>=size	1895	1892	own case
+shifts	sar	D0 /7	r8, 1	8	sar cl, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	D0 /7	m8, 1	8	sar byte ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	sar	D2 /7	r8, cl	8	sar dl, cl	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	D2 /7	m8, cl	8	sar byte ptr [rsi + 16], cl	OF when count>1; AF when count>0	1895	1892	358H i7-8700K
+shifts	sar	C0 /7 ib	r8, imm8	8	sar cl, 5	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	C0 /7 ib	m8, imm8	8	sar byte ptr [rsi + 16], 5	OF when count>1; AF when count>0	1895	1892	own case
+shifts	rol	66 D1 /0	r16, 1	16	rol cx, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	66 D1 /0	m16, 1	16	rol word ptr [rsi + 16], 1			1822	own case
+shifts	rol	66 D3 /0	r16, cl	16	rol dx, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	66 D3 /0	m16, cl	16	rol word ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rol	66 C1 /0 ib	r16, imm8	16	rol cx, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	66 C1 /0 ib	m16, imm8	16	rol word ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	ror	66 D1 /1	r16, 1	16	ror cx, 1			1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	66 D1 /1	m16, 1	16	ror word ptr [rsi + 16], 1			1823	own case
+shifts	ror	66 D3 /1	r16, cl	16	ror dx, cl	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	66 D3 /1	m16, cl	16	ror word ptr [rsi + 16], cl	OF when count>1	1826	1823	358H i7-8700K
+shifts	ror	66 C1 /1 ib	r16, imm8	16	ror cx, 5	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	66 C1 /1 ib	m16, imm8	16	ror word ptr [rsi + 16], 5	OF when count>1	1826	1823	own case
+shifts	rcl	66 D1 /2	r16, 1	16	rcl cx, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	66 D1 /2	m16, 1	16	rcl word ptr [rsi + 16], 1			1822	own case
+shifts	rcl	66 D3 /2	r16, cl	16	rcl dx, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	66 D3 /2	m16, cl	16	rcl word ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rcl	66 C1 /2 ib	r16, imm8	16	rcl cx, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	66 C1 /2 ib	m16, imm8	16	rcl word ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	rcr	66 D1 /3	r16, 1	16	rcr cx, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	66 D1 /3	m16, 1	16	rcr word ptr [rsi + 16], 1			1822	own case
+shifts	rcr	66 D3 /3	r16, cl	16	rcr dx, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	66 D3 /3	m16, cl	16	rcr word ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rcr	66 C1 /3 ib	r16, imm8	16	rcr cx, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	66 C1 /3 ib	m16, imm8	16	rcr word ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	shl	66 D1 /4	r16, 1	16	shl cx, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	66 D1 /4	m16, 1	16	shl word ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	shl	66 D3 /4	r16, cl	16	shl dx, cl	OF when count>1; AF when count>0; CF when count>=size	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	66 D3 /4	m16, cl	16	shl word ptr [rsi + 16], cl	OF when count>1; AF when count>0; CF when count>=size	1895	1892	358H i7-8700K
+shifts	shl	66 C1 /4 ib	r16, imm8	16	shl cx, 5	OF when count>1; AF when count>0; CF when count>=size	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	66 C1 /4 ib	m16, imm8	16	shl word ptr [rsi + 16], 5	OF when count>1; AF when count>0; CF when count>=size	1895	1892	own case
+shifts	shr	66 D1 /5	r16, 1	16	shr cx, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shr	66 D1 /5	m16, 1	16	shr word ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	shr	66 D3 /5	r16, cl	16	shr dx, cl	OF when count>1; AF when count>0; CF when count>=size	1895	1893	i7-920 358H i7-8700K 9950X3D
+shifts	shr	66 D3 /5	m16, cl	16	shr word ptr [rsi + 16], cl	OF when count>1; AF when count>0; CF when count>=size	1895	1893	358H i7-8700K
+shifts	shr	66 C1 /5 ib	r16, imm8	16	shr cx, 5	OF when count>1; AF when count>0; CF when count>=size	1895	1893	i7-920 358H i7-8700K 9950X3D
+shifts	shr	66 C1 /5 ib	m16, imm8	16	shr word ptr [rsi + 16], 5	OF when count>1; AF when count>0; CF when count>=size	1895	1893	own case
+shifts	sar	66 D1 /7	r16, 1	16	sar cx, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	66 D1 /7	m16, 1	16	sar word ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	sar	66 D3 /7	r16, cl	16	sar dx, cl	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	66 D3 /7	m16, cl	16	sar word ptr [rsi + 16], cl	OF when count>1; AF when count>0	1895	1892	358H i7-8700K
+shifts	sar	66 C1 /7 ib	r16, imm8	16	sar cx, 5	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	66 C1 /7 ib	m16, imm8	16	sar word ptr [rsi + 16], 5	OF when count>1; AF when count>0	1895	1892	own case
+shifts	rol	D1 /0	r32, 1	32	rol ecx, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	D1 /0	m32, 1	32	rol dword ptr [rsi + 16], 1			1822	own case
+shifts	rol	D3 /0	r32, cl	32	rol edx, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	D3 /0	m32, cl	32	rol dword ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rol	C1 /0 ib	r32, imm8	32	rol ecx, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	C1 /0 ib	m32, imm8	32	rol dword ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	ror	D1 /1	r32, 1	32	ror ecx, 1			1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	D1 /1	m32, 1	32	ror dword ptr [rsi + 16], 1			1823	own case
+shifts	ror	D3 /1	r32, cl	32	ror edx, cl	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	D3 /1	m32, cl	32	ror dword ptr [rsi + 16], cl	OF when count>1	1826	1823	358H i7-8700K
+shifts	ror	C1 /1 ib	r32, imm8	32	ror ecx, 5	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	C1 /1 ib	m32, imm8	32	ror dword ptr [rsi + 16], 5	OF when count>1	1826	1823	own case
+shifts	rcl	D1 /2	r32, 1	32	rcl ecx, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	D1 /2	m32, 1	32	rcl dword ptr [rsi + 16], 1			1822	own case
+shifts	rcl	D3 /2	r32, cl	32	rcl edx, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	D3 /2	m32, cl	32	rcl dword ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rcl	C1 /2 ib	r32, imm8	32	rcl ecx, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	C1 /2 ib	m32, imm8	32	rcl dword ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	rcr	D1 /3	r32, 1	32	rcr ecx, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	D1 /3	m32, 1	32	rcr dword ptr [rsi + 16], 1			1822	own case
+shifts	rcr	D3 /3	r32, cl	32	rcr edx, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	D3 /3	m32, cl	32	rcr dword ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rcr	C1 /3 ib	r32, imm8	32	rcr ecx, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	C1 /3 ib	m32, imm8	32	rcr dword ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	shl	D1 /4	r32, 1	32	shl ecx, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	D1 /4	m32, 1	32	shl dword ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	shl	D3 /4	r32, cl	32	shl edx, cl	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	D3 /4	m32, cl	32	shl dword ptr [rsi + 16], cl	OF when count>1; AF when count>0	1895	1892	358H i7-8700K
+shifts	shl	C1 /4 ib	r32, imm8	32	shl ecx, 5	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	C1 /4 ib	m32, imm8	32	shl dword ptr [rsi + 16], 5	OF when count>1; AF when count>0	1895	1892	own case
+shifts	shr	D1 /5	r32, 1	32	shr ecx, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shr	D1 /5	m32, 1	32	shr dword ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	shr	D3 /5	r32, cl	32	shr edx, cl	OF when count>1; AF when count>0	1895	1893	i7-920 358H i7-8700K 9950X3D
+shifts	shr	D3 /5	m32, cl	32	shr dword ptr [rsi + 16], cl	OF when count>1; AF when count>0	1895	1893	358H i7-8700K
+shifts	shr	C1 /5 ib	r32, imm8	32	shr ecx, 5	OF when count>1; AF when count>0	1895	1893	i7-920 358H i7-8700K 9950X3D
+shifts	shr	C1 /5 ib	m32, imm8	32	shr dword ptr [rsi + 16], 5	OF when count>1; AF when count>0	1895	1893	own case
+shifts	sar	D1 /7	r32, 1	32	sar ecx, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	D1 /7	m32, 1	32	sar dword ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	sar	D3 /7	r32, cl	32	sar edx, cl	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	D3 /7	m32, cl	32	sar dword ptr [rsi + 16], cl	OF when count>1; AF when count>0	1895	1892	358H i7-8700K
+shifts	sar	C1 /7 ib	r32, imm8	32	sar ecx, 5	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	C1 /7 ib	m32, imm8	32	sar dword ptr [rsi + 16], 5	OF when count>1; AF when count>0	1895	1892	own case
+shifts	rol	REX.W D1 /0	r64, 1	64	rol rcx, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rol	REX.W D1 /0	m64, 1	64	rol qword ptr [rsi + 16], 1			1822	own case
+shifts	rol	REX.W D3 /0	r64, cl	64	rol rdx, cl	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	rol	REX.W D3 /0	m64, cl	64	rol qword ptr [rsi + 16], cl	OF when count>1	1826	1823	358H i7-8700K
+shifts	rol	REX.W C1 /0 ib	r64, imm8	64	rol rcx, 5	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	rol	REX.W C1 /0 ib	m64, imm8	64	rol qword ptr [rsi + 16], 5	OF when count>1	1826	1823	own case
+shifts	ror	REX.W D1 /1	r64, 1	64	ror rcx, 1			1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	REX.W D1 /1	m64, 1	64	ror qword ptr [rsi + 16], 1			1823	own case
+shifts	ror	REX.W D3 /1	r64, cl	64	ror rdx, cl	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	REX.W D3 /1	m64, cl	64	ror qword ptr [rsi + 16], cl	OF when count>1	1826	1823	358H i7-8700K
+shifts	ror	REX.W C1 /1 ib	r64, imm8	64	ror rcx, 5	OF when count>1	1826	1823	i7-920 358H i7-8700K 9950X3D
+shifts	ror	REX.W C1 /1 ib	m64, imm8	64	ror qword ptr [rsi + 16], 5	OF when count>1	1826	1823	own case
+shifts	rcl	REX.W D1 /2	r64, 1	64	rcl rcx, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	REX.W D1 /2	m64, 1	64	rcl qword ptr [rsi + 16], 1			1822	own case
+shifts	rcl	REX.W D3 /2	r64, cl	64	rcl rdx, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	REX.W D3 /2	m64, cl	64	rcl qword ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rcl	REX.W C1 /2 ib	r64, imm8	64	rcl rcx, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcl	REX.W C1 /2 ib	m64, imm8	64	rcl qword ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	rcr	REX.W D1 /3	r64, 1	64	rcr rcx, 1			1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	REX.W D1 /3	m64, 1	64	rcr qword ptr [rsi + 16], 1			1822	own case
+shifts	rcr	REX.W D3 /3	r64, cl	64	rcr rdx, cl	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	REX.W D3 /3	m64, cl	64	rcr qword ptr [rsi + 16], cl	OF when count>1	1826	1822	358H i7-8700K
+shifts	rcr	REX.W C1 /3 ib	r64, imm8	64	rcr rcx, 5	OF when count>1	1826	1822	i7-920 358H i7-8700K 9950X3D
+shifts	rcr	REX.W C1 /3 ib	m64, imm8	64	rcr qword ptr [rsi + 16], 5	OF when count>1	1826	1822	own case
+shifts	shl	REX.W D1 /4	r64, 1	64	shl rcx, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	REX.W D1 /4	m64, 1	64	shl qword ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	shl	REX.W D3 /4	r64, cl	64	shl rdx, cl	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	REX.W D3 /4	m64, cl	64	shl qword ptr [rsi + 16], cl	OF when count>1; AF when count>0	1895	1892	358H i7-8700K
+shifts	shl	REX.W C1 /4 ib	r64, imm8	64	shl rcx, 5	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	shl	REX.W C1 /4 ib	m64, imm8	64	shl qword ptr [rsi + 16], 5	OF when count>1; AF when count>0	1895	1892	own case
+shifts	shr	REX.W D1 /5	r64, 1	64	shr rcx, 1	AF	1895	1893	i7-920 358H i7-8700K 9950X3D
+shifts	shr	REX.W D1 /5	m64, 1	64	shr qword ptr [rsi + 16], 1	AF	1895	1893	own case
+shifts	shr	REX.W D3 /5	r64, cl	64	shr rdx, cl	OF when count>1; AF when count>0	1895	1893	i7-920 358H i7-8700K 9950X3D
+shifts	shr	REX.W D3 /5	m64, cl	64	shr qword ptr [rsi + 16], cl	OF when count>1; AF when count>0	1895	1893	358H i7-8700K
+shifts	shr	REX.W C1 /5 ib	r64, imm8	64	shr rcx, 5	OF when count>1; AF when count>0	1895	1893	i7-920 358H i7-8700K 9950X3D
+shifts	shr	REX.W C1 /5 ib	m64, imm8	64	shr qword ptr [rsi + 16], 5	OF when count>1; AF when count>0	1895	1893	own case
+shifts	sar	REX.W D1 /7	r64, 1	64	sar rcx, 1	AF	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	REX.W D1 /7	m64, 1	64	sar qword ptr [rsi + 16], 1	AF	1895	1892	own case
+shifts	sar	REX.W D3 /7	r64, cl	64	sar rdx, cl	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	REX.W D3 /7	m64, cl	64	sar qword ptr [rsi + 16], cl	OF when count>1; AF when count>0	1895	1892	358H i7-8700K
+shifts	sar	REX.W C1 /7 ib	r64, imm8	64	sar rcx, 5	OF when count>1; AF when count>0	1895	1892	i7-920 358H i7-8700K 9950X3D
+shifts	sar	REX.W C1 /7 ib	m64, imm8	64	sar qword ptr [rsi + 16], 5	OF when count>1; AF when count>0	1895	1892	own case
+shifts	shld	66 0F A4 /r ib	r16, r16, imm8	16	shld ax, dx, 5	OF when count>1; AF when count>0; CF OF SF ZF AF PF and result when count>size	1930	1929	i7-920 358H i7-8700K 9950X3D
+shifts	shld	66 0F A4 /r ib	m16, r16, imm8	16	shld word ptr [rsi + 16], dx, 5	OF when count>1; AF when count>0; CF OF SF ZF AF PF and result when count>size	1930	1929	358H i7-8700K
+shifts	shld	66 0F A5 /r	r16, r16, cl	16	shld ax, dx, cl	OF when count>1; AF when count>0; CF OF SF ZF AF PF and result when count>size	1930	1929	i7-920 358H i7-8700K 9950X3D
+shifts	shld	66 0F A5 /r	m16, r16, cl	16	shld word ptr [rsi + 16], dx, cl	OF when count>1; AF when count>0; CF OF SF ZF AF PF and result when count>size	1930	1929	358H i7-8700K
+shifts	shrd	66 0F AC /r ib	r16, r16, imm8	16	shrd ax, dx, 5	OF when count>1; AF when count>0; CF OF SF ZF AF PF and result when count>size	1933	1932	i7-920 358H i7-8700K 9950X3D
+shifts	shrd	66 0F AC /r ib	m16, r16, imm8	16	shrd word ptr [rsi + 16], dx, 5	OF when count>1; AF when count>0; CF OF SF ZF AF PF and result when count>size	1933	1932	358H i7-8700K
+shifts	shrd	66 0F AD /r	r16, r16, cl	16	shrd ax, dx, cl	OF when count>1; AF when count>0; CF OF SF ZF AF PF and result when count>size	1933	1932	i7-920 358H i7-8700K 9950X3D
+shifts	shrd	66 0F AD /r	m16, r16, cl	16	shrd word ptr [rsi + 16], dx, cl	OF when count>1; AF when count>0; CF OF SF ZF AF PF and result when count>size	1933	1932	358H i7-8700K
+shifts	bt	66 0F A3 /r	r16, r16	16	bt cx, dx	OF SF AF PF	817	816	i7-920 358H i7-8700K 9950X3D
+shifts	bt	66 0F A3 /r	m16, r16	16	bt word ptr [rsi + 16], dx	OF SF AF PF	817	816	358H i7-8700K
+shifts	bt	66 0F BA /4 ib	r16, imm8	16	bt cx, 5	OF SF AF PF	817	816	own case
+shifts	bt	66 0F BA /4 ib	m16, imm8	16	bt word ptr [rsi + 16], 5	OF SF AF PF	817	816	own case
+shifts	bts	66 0F AB /r	r16, r16	16	bts cx, dx	OF SF AF PF	822	822	i7-920 358H i7-8700K 9950X3D
+shifts	bts	66 0F AB /r	m16, r16	16	bts word ptr [rsi + 16], dx	OF SF AF PF	822	822	358H i7-8700K
+shifts	bts	66 0F BA /5 ib	r16, imm8	16	bts cx, 5	OF SF AF PF	822	822	i7-920 358H i7-8700K 9950X3D
+shifts	bts	66 0F BA /5 ib	m16, imm8	16	bts word ptr [rsi + 16], 5	OF SF AF PF	822	822	own case
+shifts	btr	66 0F B3 /r	r16, r16	16	btr cx, dx	OF SF AF PF	820	820	i7-920 358H i7-8700K 9950X3D
+shifts	btr	66 0F B3 /r	m16, r16	16	btr word ptr [rsi + 16], dx	OF SF AF PF	820	820	358H i7-8700K
+shifts	btr	66 0F BA /6 ib	r16, imm8	16	btr cx, 5	OF SF AF PF	820	820	i7-920 358H i7-8700K 9950X3D
+shifts	btr	66 0F BA /6 ib	m16, imm8	16	btr word ptr [rsi + 16], 5	OF SF AF PF	820	820	own case
+shifts	btc	66 0F BB /r	r16, r16	16	btc cx, dx	OF SF AF PF	818	818	i7-920 358H i7-8700K 9950X3D
+shifts	btc	66 0F BB /r	m16, r16	16	btc word ptr [rsi + 16], dx	OF SF AF PF	818	818	358H i7-8700K
+shifts	btc	66 0F BA /7 ib	r16, imm8	16	btc cx, 5	OF SF AF PF	818	818	i7-920 358H i7-8700K 9950X3D
+shifts	btc	66 0F BA /7 ib	m16, imm8	16	btc word ptr [rsi + 16], 5	OF SF AF PF	818	818	own case
+shifts	bsf	66 0F BC /r	r16, r16	16	bsf cx, dx			811	i7-920 358H i7-8700K 9950X3D
+shifts	bsf	66 0F BC /r	r16, m16	16	bsf cx, word ptr [rsi + 16]			811	358H i7-8700K
+shifts	bsr	66 0F BD /r	r16, r16	16	bsr cx, dx			813	i7-920 358H i7-8700K
+shifts	bsr	66 0F BD /r	r16, m16	16	bsr cx, word ptr [rsi + 16]			813	358H i7-8700K
+shifts	bsf (tzcnt encoding)	66 F3 0F BC /r	r16, r16	16	tzcnt cx, dx			2020	i7-920 358H i7-8700K 9950X3D
+shifts	bsf (tzcnt encoding)	66 F3 0F BC /r	r16, m16	16	tzcnt cx, word ptr [rsi + 16]			2020	358H i7-8700K
+shifts	bsr (lzcnt encoding)	66 F3 0F BD /r	r16, r16	16	lzcnt cx, dx			1282	358H i7-8700K 9950X3D
+shifts	bsr (lzcnt encoding)	66 F3 0F BD /r	r16, m16	16	lzcnt cx, word ptr [rsi + 16]			1282	358H i7-8700K
+shifts	popcnt	66 F3 0F B8 /r	r16, r16	16	popcnt cx, dx			1694	i7-920 358H i7-8700K 9950X3D
+shifts	popcnt	66 F3 0F B8 /r	r16, m16	16	popcnt cx, word ptr [rsi + 16]			1694	358H i7-8700K
+shifts	shld	0F A4 /r ib	r32, r32, imm8	32	shld eax, edx, 5	OF when count>1; AF when count>0	1930	1929	i7-920 358H i7-8700K 9950X3D
+shifts	shld	0F A4 /r ib	m32, r32, imm8	32	shld dword ptr [rsi + 16], edx, 5	OF when count>1; AF when count>0	1930	1929	358H i7-8700K
+shifts	shld	0F A5 /r	r32, r32, cl	32	shld eax, edx, cl	OF when count>1; AF when count>0	1930	1929	i7-920 358H i7-8700K 9950X3D
+shifts	shld	0F A5 /r	m32, r32, cl	32	shld dword ptr [rsi + 16], edx, cl	OF when count>1; AF when count>0	1930	1929	358H i7-8700K
+shifts	shrd	0F AC /r ib	r32, r32, imm8	32	shrd eax, edx, 5	OF when count>1; AF when count>0	1933	1932	i7-920 358H i7-8700K 9950X3D
+shifts	shrd	0F AC /r ib	m32, r32, imm8	32	shrd dword ptr [rsi + 16], edx, 5	OF when count>1; AF when count>0	1933	1932	358H i7-8700K
+shifts	shrd	0F AD /r	r32, r32, cl	32	shrd eax, edx, cl	OF when count>1; AF when count>0	1933	1932	i7-920 358H i7-8700K 9950X3D
+shifts	shrd	0F AD /r	m32, r32, cl	32	shrd dword ptr [rsi + 16], edx, cl	OF when count>1; AF when count>0	1933	1932	358H i7-8700K
+shifts	bt	0F A3 /r	r32, r32	32	bt ecx, edx	OF SF AF PF	817	816	i7-920 358H i7-8700K 9950X3D
+shifts	bt	0F A3 /r	m32, r32	32	bt dword ptr [rsi + 16], edx	OF SF AF PF	817	816	358H i7-8700K
+shifts	bt	0F BA /4 ib	r32, imm8	32	bt ecx, 5	OF SF AF PF	817	816	own case
+shifts	bt	0F BA /4 ib	m32, imm8	32	bt dword ptr [rsi + 16], 5	OF SF AF PF	817	816	own case
+shifts	bts	0F AB /r	r32, r32	32	bts ecx, edx	OF SF AF PF	822	822	i7-920 358H i7-8700K 9950X3D
+shifts	bts	0F AB /r	m32, r32	32	bts dword ptr [rsi + 16], edx	OF SF AF PF	822	822	358H i7-8700K
+shifts	bts	0F BA /5 ib	r32, imm8	32	bts ecx, 5	OF SF AF PF	822	822	i7-920 358H i7-8700K 9950X3D
+shifts	bts	0F BA /5 ib	m32, imm8	32	bts dword ptr [rsi + 16], 5	OF SF AF PF	822	822	own case
+shifts	btr	0F B3 /r	r32, r32	32	btr ecx, edx	OF SF AF PF	820	820	i7-920 358H i7-8700K 9950X3D
+shifts	btr	0F B3 /r	m32, r32	32	btr dword ptr [rsi + 16], edx	OF SF AF PF	820	820	358H i7-8700K
+shifts	btr	0F BA /6 ib	r32, imm8	32	btr ecx, 5	OF SF AF PF	820	820	i7-920 358H i7-8700K 9950X3D
+shifts	btr	0F BA /6 ib	m32, imm8	32	btr dword ptr [rsi + 16], 5	OF SF AF PF	820	820	own case
+shifts	btc	0F BB /r	r32, r32	32	btc ecx, edx	OF SF AF PF	818	818	i7-920 358H i7-8700K 9950X3D
+shifts	btc	0F BB /r	m32, r32	32	btc dword ptr [rsi + 16], edx	OF SF AF PF	818	818	358H i7-8700K
+shifts	btc	0F BA /7 ib	r32, imm8	32	btc ecx, 5	OF SF AF PF	818	818	i7-920 358H i7-8700K 9950X3D
+shifts	btc	0F BA /7 ib	m32, imm8	32	btc dword ptr [rsi + 16], 5	OF SF AF PF	818	818	own case
+shifts	bsf	0F BC /r	r32, r32	32	bsf ecx, edx			811	i7-920 358H i7-8700K 9950X3D
+shifts	bsf	0F BC /r	r32, m32	32	bsf ecx, dword ptr [rsi + 16]			811	358H i7-8700K
+shifts	bsr	0F BD /r	r32, r32	32	bsr ecx, edx			813	i7-920 358H i7-8700K
+shifts	bsr	0F BD /r	r32, m32	32	bsr ecx, dword ptr [rsi + 16]			813	358H i7-8700K
+shifts	bsf (tzcnt encoding)	F3 0F BC /r	r32, r32	32	tzcnt ecx, edx			2020	i7-920 358H i7-8700K 9950X3D
+shifts	bsf (tzcnt encoding)	F3 0F BC /r	r32, m32	32	tzcnt ecx, dword ptr [rsi + 16]			2020	358H i7-8700K
+shifts	bsr (lzcnt encoding)	F3 0F BD /r	r32, r32	32	lzcnt ecx, edx			1282	358H i7-8700K 9950X3D
+shifts	bsr (lzcnt encoding)	F3 0F BD /r	r32, m32	32	lzcnt ecx, dword ptr [rsi + 16]			1282	358H i7-8700K
+shifts	popcnt	F3 0F B8 /r	r32, r32	32	popcnt ecx, edx			1694	i7-920 358H i7-8700K 9950X3D
+shifts	popcnt	F3 0F B8 /r	r32, m32	32	popcnt ecx, dword ptr [rsi + 16]			1694	358H i7-8700K
+shifts	shld	REX.W 0F A4 /r ib	r64, r64, imm8	64	shld rax, rdx, 5	OF when count>1; AF when count>0	1930	1929	i7-920 358H i7-8700K 9950X3D
+shifts	shld	REX.W 0F A4 /r ib	m64, r64, imm8	64	shld qword ptr [rsi + 16], rdx, 5	OF when count>1; AF when count>0	1930	1929	358H i7-8700K
+shifts	shld	REX.W 0F A5 /r	r64, r64, cl	64	shld rax, rdx, cl	OF when count>1; AF when count>0	1930	1929	i7-920 358H i7-8700K 9950X3D
+shifts	shld	REX.W 0F A5 /r	m64, r64, cl	64	shld qword ptr [rsi + 16], rdx, cl	OF when count>1; AF when count>0	1930	1929	358H i7-8700K
+shifts	shrd	REX.W 0F AC /r ib	r64, r64, imm8	64	shrd rax, rdx, 5	OF when count>1; AF when count>0	1933	1932	i7-920 358H i7-8700K 9950X3D
+shifts	shrd	REX.W 0F AC /r ib	m64, r64, imm8	64	shrd qword ptr [rsi + 16], rdx, 5	OF when count>1; AF when count>0	1933	1932	358H i7-8700K
+shifts	shrd	REX.W 0F AD /r	r64, r64, cl	64	shrd rax, rdx, cl	OF when count>1; AF when count>0	1933	1932	i7-920 358H i7-8700K 9950X3D
+shifts	shrd	REX.W 0F AD /r	m64, r64, cl	64	shrd qword ptr [rsi + 16], rdx, cl	OF when count>1; AF when count>0	1933	1932	358H i7-8700K
+shifts	bt	REX.W 0F A3 /r	r64, r64	64	bt rcx, rdx	OF SF AF PF	817	816	i7-920 358H i7-8700K 9950X3D
+shifts	bt	REX.W 0F A3 /r	m64, r64	64	bt qword ptr [rsi + 16], rdx	OF SF AF PF	817	816	358H i7-8700K
+shifts	bt	REX.W 0F BA /4 ib	r64, imm8	64	bt rcx, 5	OF SF AF PF	817	816	own case
+shifts	bt	REX.W 0F BA /4 ib	m64, imm8	64	bt qword ptr [rsi + 16], 5	OF SF AF PF	817	816	own case
+shifts	bts	REX.W 0F AB /r	r64, r64	64	bts rcx, rdx	OF SF AF PF	822	822	i7-920 358H i7-8700K 9950X3D
+shifts	bts	REX.W 0F AB /r	m64, r64	64	bts qword ptr [rsi + 16], rdx	OF SF AF PF	822	822	358H i7-8700K
+shifts	bts	REX.W 0F BA /5 ib	r64, imm8	64	bts rcx, 5	OF SF AF PF	822	822	i7-920 358H i7-8700K 9950X3D
+shifts	bts	REX.W 0F BA /5 ib	m64, imm8	64	bts qword ptr [rsi + 16], 5	OF SF AF PF	822	822	own case
+shifts	btr	REX.W 0F B3 /r	r64, r64	64	btr rcx, rdx	OF SF AF PF	820	820	i7-920 358H i7-8700K 9950X3D
+shifts	btr	REX.W 0F B3 /r	m64, r64	64	btr qword ptr [rsi + 16], rdx	OF SF AF PF	820	820	358H i7-8700K
+shifts	btr	REX.W 0F BA /6 ib	r64, imm8	64	btr rcx, 5	OF SF AF PF	820	820	i7-920 358H i7-8700K 9950X3D
+shifts	btr	REX.W 0F BA /6 ib	m64, imm8	64	btr qword ptr [rsi + 16], 5	OF SF AF PF	820	820	own case
+shifts	btc	REX.W 0F BB /r	r64, r64	64	btc rcx, rdx	OF SF AF PF	818	818	i7-920 358H i7-8700K 9950X3D
+shifts	btc	REX.W 0F BB /r	m64, r64	64	btc qword ptr [rsi + 16], rdx	OF SF AF PF	818	818	358H i7-8700K
+shifts	btc	REX.W 0F BA /7 ib	r64, imm8	64	btc rcx, 5	OF SF AF PF	818	818	i7-920 358H i7-8700K 9950X3D
+shifts	btc	REX.W 0F BA /7 ib	m64, imm8	64	btc qword ptr [rsi + 16], 5	OF SF AF PF	818	818	own case
+shifts	bsf	REX.W 0F BC /r	r64, r64	64	bsf rcx, rdx			811	i7-920 358H i7-8700K 9950X3D
+shifts	bsf	REX.W 0F BC /r	r64, m64	64	bsf rcx, qword ptr [rsi + 16]			811	358H i7-8700K
+shifts	bsr	REX.W 0F BD /r	r64, r64	64	bsr rcx, rdx			813	i7-920 358H i7-8700K
+shifts	bsr	REX.W 0F BD /r	r64, m64	64	bsr rcx, qword ptr [rsi + 16]			813	358H i7-8700K
+shifts	bsf (tzcnt encoding)	F3 REX.W 0F BC /r	r64, r64	64	tzcnt rcx, rdx			2020	i7-920 358H i7-8700K 9950X3D
+shifts	bsf (tzcnt encoding)	F3 REX.W 0F BC /r	r64, m64	64	tzcnt rcx, qword ptr [rsi + 16]			2020	358H i7-8700K
+shifts	bsr (lzcnt encoding)	F3 REX.W 0F BD /r	r64, r64	64	lzcnt rcx, rdx			1282	358H i7-8700K 9950X3D
+shifts	bsr (lzcnt encoding)	F3 REX.W 0F BD /r	r64, m64	64	lzcnt rcx, qword ptr [rsi + 16]			1282	358H i7-8700K
+shifts	popcnt	F3 REX.W 0F B8 /r	r64, r64	64	popcnt rcx, rdx			1694	i7-920 358H i7-8700K 9950X3D
+shifts	popcnt	F3 REX.W 0F B8 /r	r64, m64	64	popcnt rcx, qword ptr [rsi + 16]			1694	358H i7-8700K
+muldiv	mul	F6 /4	r8	8	mul cl	SF ZF AF PF	1430	1429	i7-920 358H i7-8700K 9950X3D
+muldiv	mul	F6 /4	m8	8	mul byte ptr [rsi + 16]	SF ZF AF PF	1430	1429	358H i7-8700K
+muldiv	imul	F6 /5	r8	8	imul cl	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	F6 /5	m8	8	imul byte ptr [rsi + 16]	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	div	F6 /6	r8	8	div cl	CF OF SF ZF AF PF	969	968	i7-920 358H i7-8700K 9950X3D
+muldiv	div	F6 /6	m8	8	div byte ptr [rsi + 16]	CF OF SF ZF AF PF	969	968	358H i7-8700K
+muldiv	idiv	F6 /7	r8	8	idiv cl	CF OF SF ZF AF PF	1154	1152	i7-920 358H i7-8700K 9950X3D
+muldiv	idiv	F6 /7	m8	8	idiv byte ptr [rsi + 16]	CF OF SF ZF AF PF	1154	1152	358H i7-8700K
+muldiv	mul	66 F7 /4	r16	16	mul cx	SF ZF AF PF	1430	1429	i7-920 358H i7-8700K 9950X3D
+muldiv	mul	66 F7 /4	m16	16	mul word ptr [rsi + 16]	SF ZF AF PF	1430	1429	358H i7-8700K
+muldiv	imul	66 F7 /5	r16	16	imul cx	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	66 F7 /5	m16	16	imul word ptr [rsi + 16]	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	div	66 F7 /6	r16	16	div cx	CF OF SF ZF AF PF	969	968	i7-920 358H i7-8700K 9950X3D
+muldiv	div	66 F7 /6	m16	16	div word ptr [rsi + 16]	CF OF SF ZF AF PF	969	968	358H i7-8700K
+muldiv	idiv	66 F7 /7	r16	16	idiv cx	CF OF SF ZF AF PF	1154	1152	i7-920 358H i7-8700K 9950X3D
+muldiv	idiv	66 F7 /7	m16	16	idiv word ptr [rsi + 16]	CF OF SF ZF AF PF	1154	1152	358H i7-8700K
+muldiv	mul	F7 /4	r32	32	mul ecx	SF ZF AF PF	1430	1429	i7-920 358H i7-8700K 9950X3D
+muldiv	mul	F7 /4	m32	32	mul dword ptr [rsi + 16]	SF ZF AF PF	1430	1429	358H i7-8700K
+muldiv	imul	F7 /5	r32	32	imul ecx	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	F7 /5	m32	32	imul dword ptr [rsi + 16]	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	div	F7 /6	r32	32	div ecx	CF OF SF ZF AF PF	969	968	i7-920 358H i7-8700K 9950X3D
+muldiv	div	F7 /6	m32	32	div dword ptr [rsi + 16]	CF OF SF ZF AF PF	969	968	358H i7-8700K
+muldiv	idiv	F7 /7	r32	32	idiv ecx	CF OF SF ZF AF PF	1154	1152	i7-920 358H i7-8700K 9950X3D
+muldiv	idiv	F7 /7	m32	32	idiv dword ptr [rsi + 16]	CF OF SF ZF AF PF	1154	1152	358H i7-8700K
+muldiv	mul	REX.W F7 /4	r64	64	mul rcx	SF ZF AF PF	1430	1429	i7-920 358H i7-8700K 9950X3D
+muldiv	mul	REX.W F7 /4	m64	64	mul qword ptr [rsi + 16]	SF ZF AF PF	1430	1429	358H i7-8700K
+muldiv	imul	REX.W F7 /5	r64	64	imul rcx	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	REX.W F7 /5	m64	64	imul qword ptr [rsi + 16]	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	div	REX.W F7 /6	r64	64	div rcx	CF OF SF ZF AF PF	969	968	i7-920 358H i7-8700K 9950X3D
+muldiv	div	REX.W F7 /6	m64	64	div qword ptr [rsi + 16]	CF OF SF ZF AF PF	969	968	358H i7-8700K
+muldiv	idiv	REX.W F7 /7	r64	64	idiv rcx	CF OF SF ZF AF PF	1154	1152	i7-920 358H i7-8700K 9950X3D
+muldiv	idiv	REX.W F7 /7	m64	64	idiv qword ptr [rsi + 16]	CF OF SF ZF AF PF	1154	1152	358H i7-8700K
+muldiv	imul	66 0F AF /r	r16, r16	16	imul cx, dx	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	66 0F AF /r	r16, m16	16	imul cx, word ptr [rsi + 16]	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	imul	66 6B /r ib	r16, r16, imm8	16	imul cx, dx, 5	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	66 6B /r ib	r16, m16, imm8	16	imul cx, word ptr [rsi + 16], 5	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	imul	66 69 /r iw	r16, r16, imm16	16	imul cx, dx, 0x1234	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	66 69 /r iw	r16, m16, imm16	16	imul cx, word ptr [rsi + 16], 0x1234	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	imul	0F AF /r	r32, r32	32	imul ecx, edx	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	0F AF /r	r32, m32	32	imul ecx, dword ptr [rsi + 16]	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	imul	6B /r ib	r32, r32, imm8	32	imul ecx, edx, 5	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	6B /r ib	r32, m32, imm8	32	imul ecx, dword ptr [rsi + 16], 5	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	imul	69 /r id	r32, r32, imm32	32	imul ecx, edx, 0x12345678	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	69 /r id	r32, m32, imm32	32	imul ecx, dword ptr [rsi + 16], 0x12345678	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	imul	REX.W 0F AF /r	r64, r64	64	imul rcx, rdx	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	REX.W 0F AF /r	r64, m64	64	imul rcx, qword ptr [rsi + 16]	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	imul	REX.W 6B /r ib	r64, r64, imm8	64	imul rcx, rdx, 5	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	REX.W 6B /r ib	r64, m64, imm8	64	imul rcx, qword ptr [rsi + 16], 5	SF ZF AF PF	1157	1155	358H i7-8700K
+muldiv	imul	REX.W 69 /r id	r64, r64, imm32	64	imul rcx, rdx, 0x12345678	SF ZF AF PF	1157	1155	i7-920 358H i7-8700K 9950X3D
+muldiv	imul	REX.W 69 /r id	r64, m64, imm32	64	imul rcx, qword ptr [rsi + 16], 0x12345678	SF ZF AF PF	1157	1155	358H i7-8700K
+strings	movsb	A4	m8, m8	8	movs byte ptr es:[rdi], byte ptr [rsi]			1402	358H i7-8700K
+strings	rep movsb	F3 A4	m8, m8	8	rep movs byte ptr es:[rdi], byte ptr [rsi]			1402	own case
+strings	stosb	AA	m8, al	8	stos byte ptr es:[rdi], al			1966	358H i7-8700K
+strings	rep stosb	F3 AA	m8, al	8	rep stos byte ptr es:[rdi], al			1966	own case
+strings	lodsb	AC	al, m8	8	lods al, byte ptr [rsi]			1271	358H i7-8700K
+strings	rep lodsb	F3 AC	al, m8	8	rep lods al, byte ptr [rsi]			1271	own case
+strings	scasb	AE	al, m8	8	scas al, byte ptr es:[rdi]			1905	358H i7-8700K
+strings	repe scasb	F3 AE	al, m8	8	repe scas al, byte ptr es:[rdi]			1905	own case
+strings	repne scasb	F2 AE	al, m8	8	repne scas al, byte ptr es:[rdi]			1905	own case
+strings	cmpsb	A6	m8, m8	8	cmps byte ptr [rsi], byte ptr es:[rdi]			885	358H i7-8700K
+strings	repe cmpsb	F3 A6	m8, m8	8	repe cmps byte ptr [rsi], byte ptr es:[rdi]			885	own case
+strings	repne cmpsb	F2 A6	m8, m8	8	repne cmps byte ptr [rsi], byte ptr es:[rdi]			885	own case
+strings	movsw	66 A5	m16, m16	16	movs word ptr es:[rdi], word ptr [rsi]			1402	358H i7-8700K
+strings	rep movsw	66 F3 A5	m16, m16	16	rep movs word ptr es:[rdi], word ptr [rsi]			1402	own case
+strings	stosw	66 AB	m16, ax	16	stos word ptr es:[rdi], ax			1966	358H i7-8700K
+strings	rep stosw	66 F3 AB	m16, ax	16	rep stos word ptr es:[rdi], ax			1966	own case
+strings	lodsw	66 AD	ax, m16	16	lods ax, word ptr [rsi]			1271	358H i7-8700K
+strings	rep lodsw	66 F3 AD	ax, m16	16	rep lods ax, word ptr [rsi]			1271	own case
+strings	scasw	66 AF	ax, m16	16	scas ax, word ptr es:[rdi]			1905	358H i7-8700K
+strings	repe scasw	66 F3 AF	ax, m16	16	repe scas ax, word ptr es:[rdi]			1905	own case
+strings	repne scasw	66 F2 AF	ax, m16	16	repne scas ax, word ptr es:[rdi]			1905	own case
+strings	cmpsw	66 A7	m16, m16	16	cmps word ptr [rsi], word ptr es:[rdi]			885	358H i7-8700K
+strings	repe cmpsw	66 F3 A7	m16, m16	16	repe cmps word ptr [rsi], word ptr es:[rdi]			885	own case
+strings	repne cmpsw	66 F2 A7	m16, m16	16	repne cmps word ptr [rsi], word ptr es:[rdi]			885	own case
+strings	movsd	A5	m32, m32	32	movs dword ptr es:[rdi], dword ptr [rsi]			1402	358H i7-8700K
+strings	rep movsd	F3 A5	m32, m32	32	rep movs dword ptr es:[rdi], dword ptr [rsi]			1402	own case
+strings	stosd	AB	m32, eax	32	stos dword ptr es:[rdi], eax			1966	358H i7-8700K
+strings	rep stosd	F3 AB	m32, eax	32	rep stos dword ptr es:[rdi], eax			1966	own case
+strings	lodsd	AD	eax, m32	32	lods eax, dword ptr [rsi]			1271	358H i7-8700K
+strings	rep lodsd	F3 AD	eax, m32	32	rep lods eax, dword ptr [rsi]			1271	own case
+strings	scasd	AF	eax, m32	32	scas eax, dword ptr es:[rdi]			1905	358H i7-8700K
+strings	repe scasd	F3 AF	eax, m32	32	repe scas eax, dword ptr es:[rdi]			1905	own case
+strings	repne scasd	F2 AF	eax, m32	32	repne scas eax, dword ptr es:[rdi]			1905	own case
+strings	cmpsd	A7	m32, m32	32	cmps dword ptr [rsi], dword ptr es:[rdi]			885	358H i7-8700K
+strings	repe cmpsd	F3 A7	m32, m32	32	repe cmps dword ptr [rsi], dword ptr es:[rdi]			885	own case
+strings	repne cmpsd	F2 A7	m32, m32	32	repne cmps dword ptr [rsi], dword ptr es:[rdi]			885	own case
+strings	movsq	REX.W A5	m64, m64	64	movs qword ptr es:[rdi], qword ptr [rsi]			1402	358H i7-8700K
+strings	rep movsq	F3 REX.W A5	m64, m64	64	rep movs qword ptr es:[rdi], qword ptr [rsi]			1402	own case
+strings	stosq	REX.W AB	m64, rax	64	stos qword ptr es:[rdi], rax			1966	358H i7-8700K
+strings	rep stosq	F3 REX.W AB	m64, rax	64	rep stos qword ptr es:[rdi], rax			1966	own case
+strings	lodsq	REX.W AD	rax, m64	64	lods rax, qword ptr [rsi]			1271	358H i7-8700K
+strings	rep lodsq	F3 REX.W AD	rax, m64	64	rep lods rax, qword ptr [rsi]			1271	own case
+strings	scasq	REX.W AF	rax, m64	64	scas rax, qword ptr es:[rdi]			1905	358H i7-8700K
+strings	repe scasq	F3 REX.W AF	rax, m64	64	repe scas rax, qword ptr es:[rdi]			1905	own case
+strings	repne scasq	F2 REX.W AF	rax, m64	64	repne scas rax, qword ptr es:[rdi]			1905	own case
+strings	cmpsq	REX.W A7	m64, m64	64	cmps qword ptr [rsi], qword ptr es:[rdi]			885	358H i7-8700K
+strings	repe cmpsq	F3 REX.W A7	m64, m64	64	repe cmps qword ptr [rsi], qword ptr es:[rdi]			885	own case
+strings	repne cmpsq	F2 REX.W A7	m64, m64	64	repne cmps qword ptr [rsi], qword ptr es:[rdi]			885	own case
+strings	cld	FC		-	cld			845	i7-920 358H i7-8700K 9950X3D
+strings	std	FD		-	std			1962	i7-920 358H i7-8700K 9950X3D
+control	jmp	EB cb	rel8	64	jmp rel8			1208	own case
+control	jmp	E9 cd	rel32	64	jmp rel32			1208	own case
+control	jmp	FF /4	r64	64	jmp rcx			1208	own case
+control	jmp	FF /4	m64	64	jmp qword ptr [rsi + 16]			1208	own case
+control	call	E8 cd	rel32	64	call rel32			825	own case
+control	call	FF /2	r64	64	call rcx			825	own case
+control	call	FF /2	m64	64	call qword ptr [rsi + 16]			825	own case
+control	jo	70 cb	rel8	64	jo rel8			1203	own case
+control	jo	0F 80 cd	rel32	64	jo rel32			1205	own case
+control	jno	71 cb	rel8	64	jno rel8			1203	own case
+control	jno	0F 81 cd	rel32	64	jno rel32			1205	own case
+control	jb	72 cb	rel8	64	jb rel8			1203	own case
+control	jb	0F 82 cd	rel32	64	jb rel32			1204	own case
+control	jae	73 cb	rel8	64	jae rel8			1203	own case
+control	jae	0F 83 cd	rel32	64	jae rel32			1203	own case
+control	je	74 cb	rel8	64	je rel8			1203	own case
+control	je	0F 84 cd	rel32	64	je rel32			1204	own case
+control	jne	75 cb	rel8	64	jne rel8			1203	own case
+control	jne	0F 85 cd	rel32	64	jne rel32			1205	own case
+control	jbe	76 cb	rel8	64	jbe rel8			1203	own case
+control	jbe	0F 86 cd	rel32	64	jbe rel32			1204	own case
+control	ja	77 cb	rel8	64	ja rel8			1203	own case
+control	ja	0F 87 cd	rel32	64	ja rel32			1203	own case
+control	js	78 cb	rel8	64	js rel8			1203	own case
+control	js	0F 88 cd	rel32	64	js rel32			1205	own case
+control	jns	79 cb	rel8	64	jns rel8			1203	own case
+control	jns	0F 89 cd	rel32	64	jns rel32			1205	own case
+control	jp	7A cb	rel8	64	jp rel8			1203	own case
+control	jp	0F 8A cd	rel32	64	jp rel32			1205	own case
+control	jnp	7B cb	rel8	64	jnp rel8			1203	own case
+control	jnp	0F 8B cd	rel32	64	jnp rel32			1205	own case
+control	jl	7C cb	rel8	64	jl rel8			1203	own case
+control	jl	0F 8C cd	rel32	64	jl rel32			1204	own case
+control	jge	7D cb	rel8	64	jge rel8			1203	own case
+control	jge	0F 8D cd	rel32	64	jge rel32			1204	own case
+control	jle	7E cb	rel8	64	jle rel8			1203	own case
+control	jle	0F 8E cd	rel32	64	jle rel32			1204	own case
+control	jg	7F cb	rel8	64	jg rel8			1203	own case
+control	jg	0F 8F cd	rel32	64	jg rel32			1204	own case
+control	ret	C3		64	ret			1858	own case
+control	ret	C2 iw	imm16	64	ret 8			1858	own case
+control	loop	E2 cb	rel8	64	loop rel8			1274	own case
+control	loope	E1 cb	rel8	64	loope rel8			1274	own case
+control	loopne	E0 cb	rel8	64	loopne rel8			1274	own case
+control	jrcxz	E3 cb	rel8	64	jrcxz rel8			1203	own case
+control	jecxz	67 E3 cb	rel8	32	jecxz rel8			1203	own case
+control	loop	67 E2 cb	rel8	32	.byte 0x67, 0xe2, 0x10 # loop 16			1274	own case
+control	enter	C8 iw ib	imm16, imm8	64	enter 16, 2			999	358H i7-8700K
+control	leave	C9		64	leave			1254	own case
+sse_int	movaps	0F 28 /r	xmm, xmm	128	movaps xmm1, xmm2			1330	i7-920 358H i7-8700K 9950X3D
+sse_int	movaps	0F 28 /r	xmm, m128	128	movaps xmm1, xmmword ptr [rsi + 16]			1330	own case
+sse_int	movaps	0F 29 /r	xmm, xmm	128	movaps.s xmm1, xmm2			1330	own case
+sse_int	movaps	0F 29 /r	m128, xmm	128	movaps xmmword ptr [rsi + 16], xmm1			1330	own case
+sse_int	movapd	66 0F 28 /r	xmm, xmm	128	movapd xmm1, xmm2			1326	i7-920 358H i7-8700K 9950X3D
+sse_int	movapd	66 0F 28 /r	xmm, m128	128	movapd xmm1, xmmword ptr [rsi + 16]			1326	own case
+sse_int	movapd	66 0F 29 /r	xmm, xmm	128	movapd.s xmm1, xmm2			1326	own case
+sse_int	movapd	66 0F 29 /r	m128, xmm	128	movapd xmmword ptr [rsi + 16], xmm1			1326	own case
+sse_int	movups	0F 10 /r	xmm, xmm	128	movups xmm1, xmm2			1415	i7-920 358H i7-8700K 9950X3D
+sse_int	movups	0F 10 /r	xmm, m128	128	movups xmm1, xmmword ptr [rsi + 16]			1415	own case
+sse_int	movups	0F 11 /r	xmm, xmm	128	movups.s xmm1, xmm2			1415	own case
+sse_int	movups	0F 11 /r	m128, xmm	128	movups xmmword ptr [rsi + 16], xmm1			1415	own case
+sse_int	movupd	66 0F 10 /r	xmm, xmm	128	movupd xmm1, xmm2			1411	i7-920 358H i7-8700K 9950X3D
+sse_int	movupd	66 0F 10 /r	xmm, m128	128	movupd xmm1, xmmword ptr [rsi + 16]			1411	own case
+sse_int	movupd	66 0F 11 /r	xmm, xmm	128	movupd.s xmm1, xmm2			1411	own case
+sse_int	movupd	66 0F 11 /r	m128, xmm	128	movupd xmmword ptr [rsi + 16], xmm1			1411	own case
+sse_int	movdqa	66 0F 6F /r	xmm, xmm	128	movdqa xmm1, xmm2			1348	i7-920 358H i7-8700K 9950X3D
+sse_int	movdqa	66 0F 6F /r	xmm, m128	128	movdqa xmm1, xmmword ptr [rsi + 16]			1348	own case
+sse_int	movdqa	66 0F 7F /r	xmm, xmm	128	movdqa.s xmm1, xmm2			1348	own case
+sse_int	movdqa	66 0F 7F /r	m128, xmm	128	movdqa xmmword ptr [rsi + 16], xmm1			1348	own case
+sse_int	movdqu	F3 0F 6F /r	xmm, xmm	128	movdqu xmm1, xmm2			1353	i7-920 358H i7-8700K 9950X3D
+sse_int	movdqu	F3 0F 6F /r	xmm, m128	128	movdqu xmm1, xmmword ptr [rsi + 16]			1353	own case
+sse_int	movdqu	F3 0F 7F /r	xmm, xmm	128	movdqu.s xmm1, xmm2			1353	own case
+sse_int	movdqu	F3 0F 7F /r	m128, xmm	128	movdqu xmmword ptr [rsi + 16], xmm1			1353	own case
+sse_int	movss	F3 0F 10 /r	xmm, xmm	32	movss xmm1, xmm2			1406	i7-920 358H i7-8700K 9950X3D
+sse_int	movss	F3 0F 10 /r	xmm, m32	32	movss xmm1, dword ptr [rsi + 16]			1406	own case
+sse_int	movss	F3 0F 11 /r	xmm, xmm	32	movss.s xmm1, xmm2			1406	own case
+sse_int	movss	F3 0F 11 /r	m32, xmm	32	movss dword ptr [rsi + 16], xmm1			1406	own case
+sse_int	movsd	F2 0F 10 /r	xmm, xmm	64	movsd xmm1, xmm2			1393	i7-920 358H i7-8700K 9950X3D
+sse_int	movsd	F2 0F 10 /r	xmm, m64	64	movsd xmm1, qword ptr [rsi + 16]			1393	own case
+sse_int	movsd	F2 0F 11 /r	xmm, xmm	64	movsd.s xmm1, xmm2			1393	own case
+sse_int	movsd	F2 0F 11 /r	m64, xmm	64	movsd qword ptr [rsi + 16], xmm1			1393	own case
+sse_int	movlps	0F 12 /r	xmm, m64	64	movlps xmm1, qword ptr [rsi + 16]			1371	own case
+sse_int	movlps	0F 13 /r	m64, xmm	64	movlps qword ptr [rsi + 16], xmm1			1371	own case
+sse_int	movlpd	66 0F 12 /r	xmm, m64	64	movlpd xmm1, qword ptr [rsi + 16]			1369	own case
+sse_int	movlpd	66 0F 13 /r	m64, xmm	64	movlpd qword ptr [rsi + 16], xmm1			1369	own case
+sse_int	movhps	0F 16 /r	xmm, m64	64	movhps xmm1, qword ptr [rsi + 16]			1365	own case
+sse_int	movhps	0F 17 /r	m64, xmm	64	movhps qword ptr [rsi + 16], xmm1			1365	own case
+sse_int	movhpd	66 0F 16 /r	xmm, m64	64	movhpd xmm1, qword ptr [rsi + 16]			1363	own case
+sse_int	movhpd	66 0F 17 /r	m64, xmm	64	movhpd qword ptr [rsi + 16], xmm1			1363	own case
+sse_int	movhlps	0F 12 /r	xmm, xmm	32	movhlps xmm1, xmm2			1361	i7-920 i7-8700K 9950X3D
+sse_int	movlhps	0F 16 /r	xmm, xmm	32	movlhps xmm1, xmm2			1367	i7-920 358H i7-8700K 9950X3D
+sse_int	movmskps	0F 50 /r	r32, xmm	32	movmskps ecx, xmm2			1375	i7-920 358H i7-8700K 9950X3D
+sse_int	movmskpd	66 0F 50 /r	r32, xmm	32	movmskpd ecx, xmm2			1373	i7-920 358H i7-8700K 9950X3D
+sse_int	movd	66 0F 6E /r	xmm, r32	32	movd xmm1, edx			1343	i7-920 358H i7-8700K 9950X3D
+sse_int	movd	66 0F 6E /r	xmm, m32	32	movd xmm1, dword ptr [rsi + 16]			1343	358H i7-8700K
+sse_int	movd	66 0F 7E /r	r32, xmm	32	movd ecx, xmm2			1343	i7-920 358H i7-8700K 9950X3D
+sse_int	movd	66 0F 7E /r	m32, xmm	32	movd dword ptr [rsi + 16], xmm1			1343	own case
+sse_int	movq	66 REX.W 0F 6E /r	xmm, r64	64	movq xmm1, rdx			1343	i7-920 358H i7-8700K 9950X3D
+sse_int	movq	66 REX.W 0F 7E /r	r64, xmm	64	movq rcx, xmm2			1343	i7-920 358H i7-8700K 9950X3D
+sse_int	movq	F3 0F 7E /r	xmm, xmm	64	movq xmm1, xmm2			1388	i7-920 358H i7-8700K 9950X3D
+sse_int	movq	F3 0F 7E /r	xmm, m64	64	movq xmm1, qword ptr [rsi + 16]			1388	358H i7-8700K
+sse_int	movq	66 0F D6 /r	xmm, xmm	64	movq.s xmm1, xmm2			1388	own case
+sse_int	movq	66 0F D6 /r	m64, xmm	64	movq qword ptr [rsi + 16], xmm1			1388	own case
+sse_int	movntps	0F 2B /r	m128, xmm	128	movntps xmmword ptr [rsi + 16], xmm1			1385	own case
+sse_int	movntpd	66 0F 2B /r	m128, xmm	128	movntpd xmmword ptr [rsi + 16], xmm1			1383	own case
+sse_int	movntdq	66 0F E7 /r	m128, xmm	128	movntdq xmmword ptr [rsi + 16], xmm1			1377	own case
+sse_int	movnti	0F C3 /r	m32, r32	32	movnti dword ptr [rsi + 16], ecx			1381	own case
+sse_int	movnti	REX.W 0F C3 /r	m64, r64	64	movnti qword ptr [rsi + 16], rcx			1381	own case
+sse_int	maskmovdqu	66 0F F7 /r	xmm, xmm	128	maskmovdqu xmm1, xmm2			1290	own case
+sse_int	andps	0F 54 /r	xmm, xmm	128	andps xmm1, xmm2			776	i7-920 i7-8700K 9950X3D
+sse_int	andps	0F 54 /r	xmm, m128	128	andps xmm1, xmmword ptr [rsi + 16]			776	own case
+sse_int	andpd	66 0F 54 /r	xmm, xmm	128	andpd xmm1, xmm2			773	i7-920 358H i7-8700K 9950X3D
+sse_int	andpd	66 0F 54 /r	xmm, m128	128	andpd xmm1, xmmword ptr [rsi + 16]			773	own case
+sse_int	andnps	0F 55 /r	xmm, xmm	128	andnps xmm1, xmm2			770	358H i7-8700K 9950X3D
+sse_int	andnps	0F 55 /r	xmm, m128	128	andnps xmm1, xmmword ptr [rsi + 16]			770	own case
+sse_int	andnpd	66 0F 55 /r	xmm, xmm	128	andnpd xmm1, xmm2			767	i7-920 358H i7-8700K 9950X3D
+sse_int	andnpd	66 0F 55 /r	xmm, m128	128	andnpd xmm1, xmmword ptr [rsi + 16]			767	own case
+sse_int	orps	0F 56 /r	xmm, xmm	128	orps xmm1, xmm2			1457	i7-920 358H i7-8700K 9950X3D
+sse_int	orps	0F 56 /r	xmm, m128	128	orps xmm1, xmmword ptr [rsi + 16]			1457	own case
+sse_int	orpd	66 0F 56 /r	xmm, xmm	128	orpd xmm1, xmm2			1454	i7-920 358H i7-8700K 9950X3D
+sse_int	orpd	66 0F 56 /r	xmm, m128	128	orpd xmm1, xmmword ptr [rsi + 16]			1454	own case
+sse_int	xorps	0F 57 /r	xmm, xmm	128	xorps xmm1, xmm2			2878	i7-920 358H i7-8700K 9950X3D
+sse_int	xorps	0F 57 /r	xmm, m128	128	xorps xmm1, xmmword ptr [rsi + 16]			2878	own case
+sse_int	xorpd	66 0F 57 /r	xmm, xmm	128	xorpd xmm1, xmm2			2875	i7-920 358H i7-8700K 9950X3D
+sse_int	xorpd	66 0F 57 /r	xmm, m128	128	xorpd xmm1, xmmword ptr [rsi + 16]			2875	own case
+sse_int	unpcklps	0F 14 /r	xmm, xmm	128	unpcklps xmm1, xmm2			2045	i7-920 358H i7-8700K 9950X3D
+sse_int	unpcklps	0F 14 /r	xmm, m128	128	unpcklps xmm1, xmmword ptr [rsi + 16]			2045	own case
+sse_int	unpcklpd	66 0F 14 /r	xmm, xmm	128	unpcklpd xmm1, xmm2			2041	i7-920 358H i7-8700K 9950X3D
+sse_int	unpcklpd	66 0F 14 /r	xmm, m128	128	unpcklpd xmm1, xmmword ptr [rsi + 16]			2041	own case
+sse_int	unpckhps	0F 15 /r	xmm, xmm	128	unpckhps xmm1, xmm2			2037	i7-920 358H i7-8700K 9950X3D
+sse_int	unpckhps	0F 15 /r	xmm, m128	128	unpckhps xmm1, xmmword ptr [rsi + 16]			2037	own case
+sse_int	unpckhpd	66 0F 15 /r	xmm, xmm	128	unpckhpd xmm1, xmm2			2033	i7-920 358H i7-8700K 9950X3D
+sse_int	unpckhpd	66 0F 15 /r	xmm, m128	128	unpckhpd xmm1, xmmword ptr [rsi + 16]			2033	own case
+sse_int	shufps	0F C6 /r ib	xmm, xmm, imm8	128	shufps xmm1, xmm2, 5			1940	i7-920 358H i7-8700K 9950X3D
+sse_int	shufps	0F C6 /r ib	xmm, m128, imm8	128	shufps xmm1, xmmword ptr [rsi + 16], 5			1940	own case
+sse_int	shufpd	66 0F C6 /r ib	xmm, xmm, imm8	128	shufpd xmm1, xmm2, 1			1935	i7-920 358H i7-8700K 9950X3D
+sse_int	shufpd	66 0F C6 /r ib	xmm, m128, imm8	128	shufpd xmm1, xmmword ptr [rsi + 16], 1			1935	own case
+sse_int	pshufd	66 0F 70 /r ib	xmm, xmm, imm8	128	pshufd xmm1, xmm2, 5			1715	i7-920 358H i7-8700K 9950X3D
+sse_int	pshufd	66 0F 70 /r ib	xmm, m128, imm8	128	pshufd xmm1, xmmword ptr [rsi + 16], 5			1715	own case
+sse_int	pshufhw	F3 0F 70 /r ib	xmm, xmm, imm8	128	pshufhw xmm1, xmm2, 5			1719	i7-920 358H i7-8700K 9950X3D
+sse_int	pshufhw	F3 0F 70 /r ib	xmm, m128, imm8	128	pshufhw xmm1, xmmword ptr [rsi + 16], 5			1719	own case
+sse_int	pshuflw	F2 0F 70 /r ib	xmm, xmm, imm8	128	pshuflw xmm1, xmm2, 5			1722	i7-920 358H i7-8700K 9950X3D
+sse_int	pshuflw	F2 0F 70 /r ib	xmm, m128, imm8	128	pshuflw xmm1, xmmword ptr [rsi + 16], 5			1722	own case
+sse_int	punpcklbw	66 0F 60 /r	xmm, xmm	128	punpcklbw xmm1, xmm2			1801	i7-920 358H i7-8700K 9950X3D
+sse_int	punpcklbw	66 0F 60 /r	xmm, m128	128	punpcklbw xmm1, xmmword ptr [rsi + 16]			1801	own case
+sse_int	punpcklwd	66 0F 61 /r	xmm, xmm	128	punpcklwd xmm1, xmm2			1801	i7-920 358H i7-8700K 9950X3D
+sse_int	punpcklwd	66 0F 61 /r	xmm, m128	128	punpcklwd xmm1, xmmword ptr [rsi + 16]			1801	own case
+sse_int	punpckldq	66 0F 62 /r	xmm, xmm	128	punpckldq xmm1, xmm2			1801	i7-920 358H i7-8700K 9950X3D
+sse_int	punpckldq	66 0F 62 /r	xmm, m128	128	punpckldq xmm1, xmmword ptr [rsi + 16]			1801	own case
+sse_int	packsswb	66 0F 63 /r	xmm, xmm	128	packsswb xmm1, xmm2			1472	i7-920 358H i7-8700K 9950X3D
+sse_int	packsswb	66 0F 63 /r	xmm, m128	128	packsswb xmm1, xmmword ptr [rsi + 16]			1472	own case
+sse_int	pcmpgtb	66 0F 64 /r	xmm, xmm	128	pcmpgtb xmm1, xmm2			1547	i7-920 358H i7-8700K 9950X3D
+sse_int	pcmpgtb	66 0F 64 /r	xmm, m128	128	pcmpgtb xmm1, xmmword ptr [rsi + 16]			1547	own case
+sse_int	pcmpgtw	66 0F 65 /r	xmm, xmm	128	pcmpgtw xmm1, xmm2			1547	i7-920 358H i7-8700K 9950X3D
+sse_int	pcmpgtw	66 0F 65 /r	xmm, m128	128	pcmpgtw xmm1, xmmword ptr [rsi + 16]			1547	own case
+sse_int	pcmpgtd	66 0F 66 /r	xmm, xmm	128	pcmpgtd xmm1, xmm2			1547	i7-920 358H i7-8700K 9950X3D
+sse_int	pcmpgtd	66 0F 66 /r	xmm, m128	128	pcmpgtd xmm1, xmmword ptr [rsi + 16]			1547	own case
+sse_int	packuswb	66 0F 67 /r	xmm, xmm	128	packuswb xmm1, xmm2			1485	i7-920 358H i7-8700K 9950X3D
+sse_int	packuswb	66 0F 67 /r	xmm, m128	128	packuswb xmm1, xmmword ptr [rsi + 16]			1485	own case
+sse_int	punpckhbw	66 0F 68 /r	xmm, xmm	128	punpckhbw xmm1, xmm2			1791	i7-920 358H i7-8700K 9950X3D
+sse_int	punpckhbw	66 0F 68 /r	xmm, m128	128	punpckhbw xmm1, xmmword ptr [rsi + 16]			1791	own case
+sse_int	punpckhwd	66 0F 69 /r	xmm, xmm	128	punpckhwd xmm1, xmm2			1791	i7-920 358H i7-8700K 9950X3D
+sse_int	punpckhwd	66 0F 69 /r	xmm, m128	128	punpckhwd xmm1, xmmword ptr [rsi + 16]			1791	own case
+sse_int	punpckhdq	66 0F 6A /r	xmm, xmm	128	punpckhdq xmm1, xmm2			1791	i7-920 358H i7-8700K 9950X3D
+sse_int	punpckhdq	66 0F 6A /r	xmm, m128	128	punpckhdq xmm1, xmmword ptr [rsi + 16]			1791	own case
+sse_int	packssdw	66 0F 6B /r	xmm, xmm	128	packssdw xmm1, xmm2			1472	i7-920 358H i7-8700K 9950X3D
+sse_int	packssdw	66 0F 6B /r	xmm, m128	128	packssdw xmm1, xmmword ptr [rsi + 16]			1472	own case
+sse_int	pcmpeqb	66 0F 74 /r	xmm, xmm	128	pcmpeqb xmm1, xmm2			1534	i7-920 358H i7-8700K 9950X3D
+sse_int	pcmpeqb	66 0F 74 /r	xmm, m128	128	pcmpeqb xmm1, xmmword ptr [rsi + 16]			1534	own case
+sse_int	pcmpeqw	66 0F 75 /r	xmm, xmm	128	pcmpeqw xmm1, xmm2			1534	i7-920 358H i7-8700K 9950X3D
+sse_int	pcmpeqw	66 0F 75 /r	xmm, m128	128	pcmpeqw xmm1, xmmword ptr [rsi + 16]			1534	own case
+sse_int	pcmpeqd	66 0F 76 /r	xmm, xmm	128	pcmpeqd xmm1, xmm2			1534	i7-920 358H i7-8700K 9950X3D
+sse_int	pcmpeqd	66 0F 76 /r	xmm, m128	128	pcmpeqd xmm1, xmmword ptr [rsi + 16]			1534	own case
+sse_int	psrlw	66 0F D1 /r	xmm, xmm	128	psrlw xmm1, xmm2			1756	i7-920 358H i7-8700K 9950X3D
+sse_int	psrlw	66 0F D1 /r	xmm, m128	128	psrlw xmm1, xmmword ptr [rsi + 16]			1756	own case
+sse_int	psrld	66 0F D2 /r	xmm, xmm	128	psrld xmm1, xmm2			1756	i7-920 358H i7-8700K 9950X3D
+sse_int	psrld	66 0F D2 /r	xmm, m128	128	psrld xmm1, xmmword ptr [rsi + 16]			1756	own case
+sse_int	psrlq	66 0F D3 /r	xmm, xmm	128	psrlq xmm1, xmm2			1756	i7-920 358H i7-8700K 9950X3D
+sse_int	psrlq	66 0F D3 /r	xmm, m128	128	psrlq xmm1, xmmword ptr [rsi + 16]			1756	own case
+sse_int	paddq	66 0F D4 /r	xmm, xmm	128	paddq xmm1, xmm2			1490	i7-920 358H i7-8700K 9950X3D
+sse_int	paddq	66 0F D4 /r	xmm, m128	128	paddq xmm1, xmmword ptr [rsi + 16]			1490	own case
+sse_int	pmullw	66 0F D5 /r	xmm, xmm	128	pmullw xmm1, xmm2			1680	i7-920 358H i7-8700K 9950X3D
+sse_int	pmullw	66 0F D5 /r	xmm, m128	128	pmullw xmm1, xmmword ptr [rsi + 16]			1680	own case
+sse_int	psubusb	66 0F D8 /r	xmm, xmm	128	psubusb xmm1, xmm2			1783	i7-920 358H i7-8700K 9950X3D
+sse_int	psubusb	66 0F D8 /r	xmm, m128	128	psubusb xmm1, xmmword ptr [rsi + 16]			1783	own case
+sse_int	psubusw	66 0F D9 /r	xmm, xmm	128	psubusw xmm1, xmm2			1783	i7-920 358H i7-8700K 9950X3D
+sse_int	psubusw	66 0F D9 /r	xmm, m128	128	psubusw xmm1, xmmword ptr [rsi + 16]			1783	own case
+sse_int	pminub	66 0F DA /r	xmm, xmm	128	pminub xmm1, xmm2			1630	i7-920 358H i7-8700K 9950X3D
+sse_int	pminub	66 0F DA /r	xmm, m128	128	pminub xmm1, xmmword ptr [rsi + 16]			1630	own case
+sse_int	pand	66 0F DB /r	xmm, xmm	128	pand xmm1, xmm2			1509	i7-920 358H i7-8700K 9950X3D
+sse_int	pand	66 0F DB /r	xmm, m128	128	pand xmm1, xmmword ptr [rsi + 16]			1509	own case
+sse_int	paddusb	66 0F DC /r	xmm, xmm	128	paddusb xmm1, xmm2			1501	i7-920 358H i7-8700K 9950X3D
+sse_int	paddusb	66 0F DC /r	xmm, m128	128	paddusb xmm1, xmmword ptr [rsi + 16]			1501	own case
+sse_int	paddusw	66 0F DD /r	xmm, xmm	128	paddusw xmm1, xmm2			1501	i7-920 358H i7-8700K 9950X3D
+sse_int	paddusw	66 0F DD /r	xmm, m128	128	paddusw xmm1, xmmword ptr [rsi + 16]			1501	own case
+sse_int	pmaxub	66 0F DE /r	xmm, xmm	128	pmaxub xmm1, xmm2			1612	i7-920 358H i7-8700K 9950X3D
+sse_int	pmaxub	66 0F DE /r	xmm, m128	128	pmaxub xmm1, xmmword ptr [rsi + 16]			1612	own case
+sse_int	pandn	66 0F DF /r	xmm, xmm	128	pandn xmm1, xmm2			1512	i7-920 358H i7-8700K 9950X3D
+sse_int	pandn	66 0F DF /r	xmm, m128	128	pandn xmm1, xmmword ptr [rsi + 16]			1512	own case
+sse_int	pavgb	66 0F E0 /r	xmm, xmm	128	pavgb xmm1, xmm2			1516	i7-920 358H i7-8700K 9950X3D
+sse_int	pavgb	66 0F E0 /r	xmm, m128	128	pavgb xmm1, xmmword ptr [rsi + 16]			1516	own case
+sse_int	psraw	66 0F E1 /r	xmm, xmm	128	psraw xmm1, xmm2			1744	i7-920 358H i7-8700K 9950X3D
+sse_int	psraw	66 0F E1 /r	xmm, m128	128	psraw xmm1, xmmword ptr [rsi + 16]			1744	own case
+sse_int	psrad	66 0F E2 /r	xmm, xmm	128	psrad xmm1, xmm2			1744	i7-920 358H i7-8700K 9950X3D
+sse_int	psrad	66 0F E2 /r	xmm, m128	128	psrad xmm1, xmmword ptr [rsi + 16]			1744	own case
+sse_int	pavgw	66 0F E3 /r	xmm, xmm	128	pavgw xmm1, xmm2			1516	i7-920 358H i7-8700K 9950X3D
+sse_int	pavgw	66 0F E3 /r	xmm, m128	128	pavgw xmm1, xmmword ptr [rsi + 16]			1516	own case
+sse_int	pmulhuw	66 0F E4 /r	xmm, xmm	128	pmulhuw xmm1, xmm2			1668	i7-920 358H i7-8700K 9950X3D
+sse_int	pmulhuw	66 0F E4 /r	xmm, m128	128	pmulhuw xmm1, xmmword ptr [rsi + 16]			1668	own case
+sse_int	pmulhw	66 0F E5 /r	xmm, xmm	128	pmulhw xmm1, xmm2			1672	i7-920 358H i7-8700K 9950X3D
+sse_int	pmulhw	66 0F E5 /r	xmm, m128	128	pmulhw xmm1, xmmword ptr [rsi + 16]			1672	own case
+sse_int	psubsb	66 0F E8 /r	xmm, xmm	128	psubsb xmm1, xmm2			1779	i7-920 358H i7-8700K 9950X3D
+sse_int	psubsb	66 0F E8 /r	xmm, m128	128	psubsb xmm1, xmmword ptr [rsi + 16]			1779	own case
+sse_int	psubsw	66 0F E9 /r	xmm, xmm	128	psubsw xmm1, xmm2			1779	i7-920 358H i7-8700K 9950X3D
+sse_int	psubsw	66 0F E9 /r	xmm, m128	128	psubsw xmm1, xmmword ptr [rsi + 16]			1779	own case
+sse_int	pminsw	66 0F EA /r	xmm, xmm	128	pminsw xmm1, xmm2			1621	i7-920 358H i7-8700K 9950X3D
+sse_int	pminsw	66 0F EA /r	xmm, m128	128	pminsw xmm1, xmmword ptr [rsi + 16]			1621	own case
+sse_int	por	66 0F EB /r	xmm, xmm	128	por xmm1, xmm2			1700	i7-920 358H i7-8700K 9950X3D
+sse_int	por	66 0F EB /r	xmm, m128	128	por xmm1, xmmword ptr [rsi + 16]			1700	own case
+sse_int	paddsb	66 0F EC /r	xmm, xmm	128	paddsb xmm1, xmm2			1497	i7-920 358H i7-8700K 9950X3D
+sse_int	paddsb	66 0F EC /r	xmm, m128	128	paddsb xmm1, xmmword ptr [rsi + 16]			1497	own case
+sse_int	paddsw	66 0F ED /r	xmm, xmm	128	paddsw xmm1, xmm2			1497	i7-920 358H i7-8700K 9950X3D
+sse_int	paddsw	66 0F ED /r	xmm, m128	128	paddsw xmm1, xmmword ptr [rsi + 16]			1497	own case
+sse_int	pmaxsw	66 0F EE /r	xmm, xmm	128	pmaxsw xmm1, xmm2			1605	i7-920 358H i7-8700K 9950X3D
+sse_int	pmaxsw	66 0F EE /r	xmm, m128	128	pmaxsw xmm1, xmmword ptr [rsi + 16]			1605	own case
+sse_int	pxor	66 0F EF /r	xmm, xmm	128	pxor xmm1, xmm2			1819	i7-920 358H i7-8700K 9950X3D
+sse_int	pxor	66 0F EF /r	xmm, m128	128	pxor xmm1, xmmword ptr [rsi + 16]			1819	own case
+sse_int	psllw	66 0F F1 /r	xmm, xmm	128	psllw xmm1, xmm2			1732	i7-920 358H i7-8700K 9950X3D
+sse_int	psllw	66 0F F1 /r	xmm, m128	128	psllw xmm1, xmmword ptr [rsi + 16]			1732	own case
+sse_int	pslld	66 0F F2 /r	xmm, xmm	128	pslld xmm1, xmm2			1732	i7-920 358H i7-8700K 9950X3D
+sse_int	pslld	66 0F F2 /r	xmm, m128	128	pslld xmm1, xmmword ptr [rsi + 16]			1732	own case
+sse_int	psllq	66 0F F3 /r	xmm, xmm	128	psllq xmm1, xmm2			1732	i7-920 358H i7-8700K 9950X3D
+sse_int	psllq	66 0F F3 /r	xmm, m128	128	psllq xmm1, xmmword ptr [rsi + 16]			1732	own case
+sse_int	pmuludq	66 0F F4 /r	xmm, xmm	128	pmuludq xmm1, xmm2			1684	i7-920 358H i7-8700K 9950X3D
+sse_int	pmuludq	66 0F F4 /r	xmm, m128	128	pmuludq xmm1, xmmword ptr [rsi + 16]			1684	own case
+sse_int	pmaddwd	66 0F F5 /r	xmm, xmm	128	pmaddwd xmm1, xmm2			1602	i7-920 358H i7-8700K 9950X3D
+sse_int	pmaddwd	66 0F F5 /r	xmm, m128	128	pmaddwd xmm1, xmmword ptr [rsi + 16]			1602	own case
+sse_int	psadbw	66 0F F6 /r	xmm, xmm	128	psadbw xmm1, xmm2			1707	i7-920 358H i7-8700K 9950X3D
+sse_int	psadbw	66 0F F6 /r	xmm, m128	128	psadbw xmm1, xmmword ptr [rsi + 16]			1707	own case
+sse_int	psubb	66 0F F8 /r	xmm, xmm	128	psubb xmm1, xmm2			1768	i7-920 358H i7-8700K 9950X3D
+sse_int	psubb	66 0F F8 /r	xmm, m128	128	psubb xmm1, xmmword ptr [rsi + 16]			1768	own case
+sse_int	psubw	66 0F F9 /r	xmm, xmm	128	psubw xmm1, xmm2			1768	i7-920 358H i7-8700K 9950X3D
+sse_int	psubw	66 0F F9 /r	xmm, m128	128	psubw xmm1, xmmword ptr [rsi + 16]			1768	own case
+sse_int	psubd	66 0F FA /r	xmm, xmm	128	psubd xmm1, xmm2			1768	i7-920 358H i7-8700K 9950X3D
+sse_int	psubd	66 0F FA /r	xmm, m128	128	psubd xmm1, xmmword ptr [rsi + 16]			1768	own case
+sse_int	psubq	66 0F FB /r	xmm, xmm	128	psubq xmm1, xmm2			1776	i7-920 358H i7-8700K 9950X3D
+sse_int	psubq	66 0F FB /r	xmm, m128	128	psubq xmm1, xmmword ptr [rsi + 16]			1776	own case
+sse_int	paddb	66 0F FC /r	xmm, xmm	128	paddb xmm1, xmm2			1490	i7-920 358H i7-8700K 9950X3D
+sse_int	paddb	66 0F FC /r	xmm, m128	128	paddb xmm1, xmmword ptr [rsi + 16]			1490	own case
+sse_int	paddw	66 0F FD /r	xmm, xmm	128	paddw xmm1, xmm2			1490	i7-920 358H i7-8700K 9950X3D
+sse_int	paddw	66 0F FD /r	xmm, m128	128	paddw xmm1, xmmword ptr [rsi + 16]			1490	own case
+sse_int	paddd	66 0F FE /r	xmm, xmm	128	paddd xmm1, xmm2			1490	i7-920 358H i7-8700K 9950X3D
+sse_int	paddd	66 0F FE /r	xmm, m128	128	paddd xmm1, xmmword ptr [rsi + 16]			1490	own case
+sse_int	punpcklqdq	66 0F 6C /r	xmm, xmm	128	punpcklqdq xmm1, xmm2			1801	i7-920 358H i7-8700K 9950X3D
+sse_int	punpcklqdq	66 0F 6C /r	xmm, m128	128	punpcklqdq xmm1, xmmword ptr [rsi + 16]			1801	own case
+sse_int	punpckhqdq	66 0F 6D /r	xmm, xmm	128	punpckhqdq xmm1, xmm2			1791	i7-920 358H i7-8700K
+sse_int	punpckhqdq	66 0F 6D /r	xmm, m128	128	punpckhqdq xmm1, xmmword ptr [rsi + 16]			1791	own case
+sse_int	psrlw	66 0F 71 /2 ib	xmm, imm8	128	psrlw xmm1, 5			1756	i7-920 358H i7-8700K 9950X3D
+sse_int	psraw	66 0F 71 /4 ib	xmm, imm8	128	psraw xmm1, 5			1744	i7-920 358H i7-8700K 9950X3D
+sse_int	psllw	66 0F 71 /6 ib	xmm, imm8	128	psllw xmm1, 5			1732	i7-920 358H i7-8700K 9950X3D
+sse_int	psrld	66 0F 72 /2 ib	xmm, imm8	128	psrld xmm1, 5			1756	i7-920 358H i7-8700K 9950X3D
+sse_int	psrad	66 0F 72 /4 ib	xmm, imm8	128	psrad xmm1, 5			1744	i7-920 358H i7-8700K 9950X3D
+sse_int	pslld	66 0F 72 /6 ib	xmm, imm8	128	pslld xmm1, 5			1732	i7-920 358H i7-8700K 9950X3D
+sse_int	psrlq	66 0F 73 /2 ib	xmm, imm8	128	psrlq xmm1, 5			1756	i7-920 358H i7-8700K 9950X3D
+sse_int	psllq	66 0F 73 /6 ib	xmm, imm8	128	psllq xmm1, 5			1732	i7-920 358H i7-8700K 9950X3D
+sse_int	psrldq	66 0F 73 /3 ib	xmm, imm8	128	psrldq xmm1, 5			1754	i7-920 358H i7-8700K 9950X3D
+sse_int	pslldq	66 0F 73 /7 ib	xmm, imm8	128	pslldq xmm1, 5			1730	i7-920 358H i7-8700K 9950X3D
+sse_int	pmovmskb	66 0F D7 /r	r32, xmm	128	pmovmskb ecx, xmm2			1639	i7-920 358H i7-8700K 9950X3D
+sse_int	pinsrw	66 0F C4 /r ib	xmm, r32, imm8	16	pinsrw xmm1, edx, 1			1597	i7-920 358H i7-8700K 9950X3D
+sse_int	pinsrw	66 0F C4 /r ib	xmm, m16, imm8	16	pinsrw xmm1, word ptr [rsi + 16], 1			1597	own case
+sse_int	pextrw	66 0F C5 /r ib	r32, xmm, imm8	16	pextrw ecx, xmm2, 1			1578	i7-920 358H i7-8700K 9950X3D
+sse_fp	sqrtps	0F 51 /r	xmm, xmm	128	sqrtps xmm1, xmm2			1953	i7-920 358H i7-8700K 9950X3D
+sse_fp	sqrtps	0F 51 /r	xmm, m128	128	sqrtps xmm1, xmmword ptr [rsi + 16]			1953	own case
+sse_fp	sqrtpd	66 0F 51 /r	xmm, xmm	128	sqrtpd xmm1, xmm2			1950	i7-920 358H i7-8700K 9950X3D
+sse_fp	sqrtpd	66 0F 51 /r	xmm, m128	128	sqrtpd xmm1, xmmword ptr [rsi + 16]			1950	own case
+sse_fp	sqrtss	F3 0F 51 /r	xmm, xmm	32	sqrtss xmm1, xmm2			1958	i7-920 i7-8700K 9950X3D
+sse_fp	sqrtss	F3 0F 51 /r	xmm, m32	32	sqrtss xmm1, dword ptr [rsi + 16]			1958	own case
+sse_fp	sqrtsd	F2 0F 51 /r	xmm, xmm	64	sqrtsd xmm1, xmm2			1956	i7-920 358H i7-8700K 9950X3D
+sse_fp	sqrtsd	F2 0F 51 /r	xmm, m64	64	sqrtsd xmm1, qword ptr [rsi + 16]			1956	own case
+sse_fp	addps	0F 58 /r	xmm, xmm	128	addps xmm1, xmm2			723	i7-920 358H i7-8700K 9950X3D
+sse_fp	addps	0F 58 /r	xmm, m128	128	addps xmm1, xmmword ptr [rsi + 16]			723	own case
+sse_fp	addpd	66 0F 58 /r	xmm, xmm	128	addpd xmm1, xmm2			720	i7-920 i7-8700K
+sse_fp	addpd	66 0F 58 /r	xmm, m128	128	addpd xmm1, xmmword ptr [rsi + 16]			720	own case
+sse_fp	addss	F3 0F 58 /r	xmm, xmm	32	addss xmm1, xmm2			728	i7-920 358H i7-8700K 9950X3D
+sse_fp	addss	F3 0F 58 /r	xmm, m32	32	addss xmm1, dword ptr [rsi + 16]			728	own case
+sse_fp	addsd	F2 0F 58 /r	xmm, xmm	64	addsd xmm1, xmm2			726	i7-920 i7-8700K 9950X3D
+sse_fp	addsd	F2 0F 58 /r	xmm, m64	64	addsd xmm1, qword ptr [rsi + 16]			726	own case
+sse_fp	mulps	0F 59 /r	xmm, xmm	128	mulps xmm1, xmm2			1434	i7-920 358H i7-8700K 9950X3D
+sse_fp	mulps	0F 59 /r	xmm, m128	128	mulps xmm1, xmmword ptr [rsi + 16]			1434	own case
+sse_fp	mulpd	66 0F 59 /r	xmm, xmm	128	mulpd xmm1, xmm2			1431	i7-920 358H i7-8700K 9950X3D
+sse_fp	mulpd	66 0F 59 /r	xmm, m128	128	mulpd xmm1, xmmword ptr [rsi + 16]			1431	own case
+sse_fp	mulss	F3 0F 59 /r	xmm, xmm	32	mulss xmm1, xmm2			1439	i7-920 358H i7-8700K 9950X3D
+sse_fp	mulss	F3 0F 59 /r	xmm, m32	32	mulss xmm1, dword ptr [rsi + 16]			1439	own case
+sse_fp	mulsd	F2 0F 59 /r	xmm, xmm	64	mulsd xmm1, xmm2			1437	i7-920 358H i7-8700K 9950X3D
+sse_fp	mulsd	F2 0F 59 /r	xmm, m64	64	mulsd xmm1, qword ptr [rsi + 16]			1437	own case
+sse_fp	subps	0F 5C /r	xmm, xmm	128	subps xmm1, xmm2			1979	i7-920 358H i7-8700K 9950X3D
+sse_fp	subps	0F 5C /r	xmm, m128	128	subps xmm1, xmmword ptr [rsi + 16]			1979	own case
+sse_fp	subpd	66 0F 5C /r	xmm, xmm	128	subpd xmm1, xmm2			1976	i7-920 358H i7-8700K 9950X3D
+sse_fp	subpd	66 0F 5C /r	xmm, m128	128	subpd xmm1, xmmword ptr [rsi + 16]			1976	own case
+sse_fp	subss	F3 0F 5C /r	xmm, xmm	32	subss xmm1, xmm2			1984	i7-920 358H i7-8700K 9950X3D
+sse_fp	subss	F3 0F 5C /r	xmm, m32	32	subss xmm1, dword ptr [rsi + 16]			1984	own case
+sse_fp	subsd	F2 0F 5C /r	xmm, xmm	64	subsd xmm1, xmm2			1982	i7-920 358H i7-8700K 9950X3D
+sse_fp	subsd	F2 0F 5C /r	xmm, m64	64	subsd xmm1, qword ptr [rsi + 16]			1982	own case
+sse_fp	minps	0F 5D /r	xmm, xmm	128	minps xmm1, xmm2			1308	i7-920 358H i7-8700K 9950X3D
+sse_fp	minps	0F 5D /r	xmm, m128	128	minps xmm1, xmmword ptr [rsi + 16]			1308	own case
+sse_fp	minpd	66 0F 5D /r	xmm, xmm	128	minpd xmm1, xmm2			1305	i7-920 358H i7-8700K 9950X3D
+sse_fp	minpd	66 0F 5D /r	xmm, m128	128	minpd xmm1, xmmword ptr [rsi + 16]			1305	own case
+sse_fp	minss	F3 0F 5D /r	xmm, xmm	32	minss xmm1, xmm2			1313	i7-920 358H i7-8700K 9950X3D
+sse_fp	minss	F3 0F 5D /r	xmm, m32	32	minss xmm1, dword ptr [rsi + 16]			1313	own case
+sse_fp	minsd	F2 0F 5D /r	xmm, xmm	64	minsd xmm1, xmm2			1311	i7-920 358H i7-8700K 9950X3D
+sse_fp	minsd	F2 0F 5D /r	xmm, m64	64	minsd xmm1, qword ptr [rsi + 16]			1311	own case
+sse_fp	divps	0F 5E /r	xmm, xmm	128	divps xmm1, xmm2			974	i7-920 358H i7-8700K 9950X3D
+sse_fp	divps	0F 5E /r	xmm, m128	128	divps xmm1, xmmword ptr [rsi + 16]			974	own case
+sse_fp	divpd	66 0F 5E /r	xmm, xmm	128	divpd xmm1, xmm2			971	i7-920 358H i7-8700K 9950X3D
+sse_fp	divpd	66 0F 5E /r	xmm, m128	128	divpd xmm1, xmmword ptr [rsi + 16]			971	own case
+sse_fp	divss	F3 0F 5E /r	xmm, xmm	32	divss xmm1, xmm2			979	i7-920 358H i7-8700K 9950X3D
+sse_fp	divss	F3 0F 5E /r	xmm, m32	32	divss xmm1, dword ptr [rsi + 16]			979	own case
+sse_fp	divsd	F2 0F 5E /r	xmm, xmm	64	divsd xmm1, xmm2			977	i7-920 358H i7-8700K 9950X3D
+sse_fp	divsd	F2 0F 5E /r	xmm, m64	64	divsd xmm1, qword ptr [rsi + 16]			977	own case
+sse_fp	maxps	0F 5F /r	xmm, xmm	128	maxps xmm1, xmm2			1297	i7-920 358H i7-8700K 9950X3D
+sse_fp	maxps	0F 5F /r	xmm, m128	128	maxps xmm1, xmmword ptr [rsi + 16]			1297	own case
+sse_fp	maxpd	66 0F 5F /r	xmm, xmm	128	maxpd xmm1, xmm2			1294	i7-920 358H i7-8700K 9950X3D
+sse_fp	maxpd	66 0F 5F /r	xmm, m128	128	maxpd xmm1, xmmword ptr [rsi + 16]			1294	own case
+sse_fp	maxss	F3 0F 5F /r	xmm, xmm	32	maxss xmm1, xmm2			1302	i7-920 358H i7-8700K 9950X3D
+sse_fp	maxss	F3 0F 5F /r	xmm, m32	32	maxss xmm1, dword ptr [rsi + 16]			1302	own case
+sse_fp	maxsd	F2 0F 5F /r	xmm, xmm	64	maxsd xmm1, xmm2			1300	i7-920 358H i7-8700K 9950X3D
+sse_fp	maxsd	F2 0F 5F /r	xmm, m64	64	maxsd xmm1, qword ptr [rsi + 16]			1300	own case
+sse_fp	rsqrtps	0F 52 /r	xmm, xmm	128	rsqrtps xmm1, xmm2			1883	i7-920 358H i7-8700K 9950X3D
+sse_fp	rsqrtps	0F 52 /r	xmm, m128	128	rsqrtps xmm1, xmmword ptr [rsi + 16]			1883	own case
+sse_fp	rsqrtss	F3 0F 52 /r	xmm, xmm	32	rsqrtss xmm1, xmm2			1885	i7-920 358H i7-8700K 9950X3D
+sse_fp	rsqrtss	F3 0F 52 /r	xmm, m32	32	rsqrtss xmm1, dword ptr [rsi + 16]			1885	own case
+sse_fp	rcpps	0F 53 /r	xmm, xmm	128	rcpps xmm1, xmm2			1827	i7-920 358H i7-8700K 9950X3D
+sse_fp	rcpps	0F 53 /r	xmm, m128	128	rcpps xmm1, xmmword ptr [rsi + 16]			1827	own case
+sse_fp	rcpss	F3 0F 53 /r	xmm, xmm	32	rcpss xmm1, xmm2			1829	i7-920 358H i7-8700K 9950X3D
+sse_fp	rcpss	F3 0F 53 /r	xmm, m32	32	rcpss xmm1, dword ptr [rsi + 16]			1829	own case
+sse_fp	cmpps	0F C2 /r ib	xmm, xmm, imm8	128	cmpps xmm1, xmm2, 5			879	i7-920 358H i7-8700K 9950X3D
+sse_fp	cmpps	0F C2 /r ib	xmm, m128, imm8	128	cmpps xmm1, xmmword ptr [rsi + 16], 5			879	own case
+sse_fp	cmppd	66 0F C2 /r ib	xmm, xmm, imm8	128	cmppd xmm1, xmm2, 5			872	i7-920 358H i7-8700K 9950X3D
+sse_fp	cmppd	66 0F C2 /r ib	xmm, m128, imm8	128	cmppd xmm1, xmmword ptr [rsi + 16], 5			872	own case
+sse_fp	cmpss	F3 0F C2 /r ib	xmm, xmm, imm8	32	cmpss xmm1, xmm2, 5			893	i7-920 358H i7-8700K 9950X3D
+sse_fp	cmpss	F3 0F C2 /r ib	xmm, m32, imm8	32	cmpss xmm1, dword ptr [rsi + 16], 5			893	own case
+sse_fp	cmpsd	F2 0F C2 /r ib	xmm, xmm, imm8	64	cmpsd xmm1, xmm2, 5			889	i7-920 358H i7-8700K 9950X3D
+sse_fp	cmpsd	F2 0F C2 /r ib	xmm, m64, imm8	64	cmpsd xmm1, qword ptr [rsi + 16], 5			889	own case
+sse_fp	ucomiss	0F 2E /r	xmm, xmm	32	ucomiss xmm1, xmm2			2024	i7-920 358H i7-8700K 9950X3D
+sse_fp	ucomiss	0F 2E /r	xmm, m32	32	ucomiss xmm1, dword ptr [rsi + 16]			2024	own case
+sse_fp	ucomisd	66 0F 2E /r	xmm, xmm	64	ucomisd xmm1, xmm2			2022	i7-920 358H i7-8700K 9950X3D
+sse_fp	ucomisd	66 0F 2E /r	xmm, m64	64	ucomisd xmm1, qword ptr [rsi + 16]			2022	own case
+sse_fp	comiss	0F 2F /r	xmm, xmm	32	comiss xmm1, xmm2			905	i7-920 358H i7-8700K 9950X3D
+sse_fp	comiss	0F 2F /r	xmm, m32	32	comiss xmm1, dword ptr [rsi + 16]			905	own case
+sse_fp	comisd	66 0F 2F /r	xmm, xmm	64	comisd xmm1, xmm2			903	i7-920 358H i7-8700K 9950X3D
+sse_fp	comisd	66 0F 2F /r	xmm, m64	64	comisd xmm1, qword ptr [rsi + 16]			903	own case
+sse_fp	ldmxcsr	0F AE /2	m32	32	ldmxcsr dword ptr [rsi + 16]			1243	own case
+sse_fp	stmxcsr	0F AE /3	m32	32	stmxcsr dword ptr [rsi + 16]			1965	own case
+sse_cvt	cvtps2pd	0F 5A /r	xmm, xmm	64	cvtps2pd xmm1, xmm2			932	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtps2pd	0F 5A /r	xmm, m64	64	cvtps2pd xmm1, qword ptr [rsi + 16]			932	own case
+sse_cvt	cvtpd2ps	66 0F 5A /r	xmm, xmm	128	cvtpd2ps xmm1, xmm2			923	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtpd2ps	66 0F 5A /r	xmm, m128	128	cvtpd2ps xmm1, xmmword ptr [rsi + 16]			923	own case
+sse_cvt	cvtss2sd	F3 0F 5A /r	xmm, xmm	32	cvtss2sd xmm1, xmm2			944	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtss2sd	F3 0F 5A /r	xmm, m32	32	cvtss2sd xmm1, dword ptr [rsi + 16]			944	own case
+sse_cvt	cvtsd2ss	F2 0F 5A /r	xmm, xmm	64	cvtsd2ss xmm1, xmm2			938	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtsd2ss	F2 0F 5A /r	xmm, m64	64	cvtsd2ss xmm1, qword ptr [rsi + 16]			938	own case
+sse_cvt	cvtdq2ps	0F 5B /r	xmm, xmm	128	cvtdq2ps xmm1, xmm2			915	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtdq2ps	0F 5B /r	xmm, m128	128	cvtdq2ps xmm1, xmmword ptr [rsi + 16]			915	own case
+sse_cvt	cvtps2dq	66 0F 5B /r	xmm, xmm	128	cvtps2dq xmm1, xmm2			929	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtps2dq	66 0F 5B /r	xmm, m128	128	cvtps2dq xmm1, xmmword ptr [rsi + 16]			929	own case
+sse_cvt	cvttps2dq	F3 0F 5B /r	xmm, xmm	128	cvttps2dq xmm1, xmm2			953	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvttps2dq	F3 0F 5B /r	xmm, m128	128	cvttps2dq xmm1, xmmword ptr [rsi + 16]			953	own case
+sse_cvt	cvttpd2dq	66 0F E6 /r	xmm, xmm	128	cvttpd2dq xmm1, xmm2			948	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvttpd2dq	66 0F E6 /r	xmm, m128	128	cvttpd2dq xmm1, xmmword ptr [rsi + 16]			948	own case
+sse_cvt	cvtdq2pd	F3 0F E6 /r	xmm, xmm	64	cvtdq2pd xmm1, xmm2			912	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtdq2pd	F3 0F E6 /r	xmm, m64	64	cvtdq2pd xmm1, qword ptr [rsi + 16]			912	own case
+sse_cvt	cvtpd2dq	F2 0F E6 /r	xmm, xmm	128	cvtpd2dq xmm1, xmm2			918	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtpd2dq	F2 0F E6 /r	xmm, m128	128	cvtpd2dq xmm1, xmmword ptr [rsi + 16]			918	own case
+sse_cvt	cvtss2si	F3 0F 2D /r	r32, xmm	32	cvtss2si ecx, xmm2			946	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtss2si	F3 0F 2D /r	r32, m32	32	cvtss2si ecx, dword ptr [rsi + 16]			946	own case
+sse_cvt	cvttss2si	F3 0F 2C /r	r32, xmm	32	cvttss2si ecx, xmm2			959	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvttss2si	F3 0F 2C /r	r32, m32	32	cvttss2si ecx, dword ptr [rsi + 16]			959	own case
+sse_cvt	cvtsd2si	F2 0F 2D /r	r32, xmm	32	cvtsd2si ecx, xmm2			936	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtsd2si	F2 0F 2D /r	r32, m64	32	cvtsd2si ecx, qword ptr [rsi + 16]			936	own case
+sse_cvt	cvttsd2si	F2 0F 2C /r	r32, xmm	32	cvttsd2si ecx, xmm2			957	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvttsd2si	F2 0F 2C /r	r32, m64	32	cvttsd2si ecx, qword ptr [rsi + 16]			957	own case
+sse_cvt	cvtsi2ss	F3 0F 2A /r	xmm, r32	32	cvtsi2ss xmm1, edx			942	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtsi2ss	F3 0F 2A /r	xmm, m32	32	cvtsi2ss xmm1, dword ptr [rsi + 16]			942	358H i7-8700K
+sse_cvt	cvtsi2sd	F2 0F 2A /r	xmm, r32	32	cvtsi2sd xmm1, edx			940	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtsi2sd	F2 0F 2A /r	xmm, m32	32	cvtsi2sd xmm1, dword ptr [rsi + 16]			940	358H i7-8700K
+sse_cvt	cvtss2si	F3 REX.W 0F 2D /r	r64, xmm	64	cvtss2si rcx, xmm2			946	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtss2si	F3 REX.W 0F 2D /r	r64, m32	64	cvtss2si rcx, dword ptr [rsi + 16]			946	own case
+sse_cvt	cvttss2si	F3 REX.W 0F 2C /r	r64, xmm	64	cvttss2si rcx, xmm2			959	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvttss2si	F3 REX.W 0F 2C /r	r64, m32	64	cvttss2si rcx, dword ptr [rsi + 16]			959	own case
+sse_cvt	cvtsd2si	F2 REX.W 0F 2D /r	r64, xmm	64	cvtsd2si rcx, xmm2			936	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtsd2si	F2 REX.W 0F 2D /r	r64, m64	64	cvtsd2si rcx, qword ptr [rsi + 16]			936	own case
+sse_cvt	cvttsd2si	F2 REX.W 0F 2C /r	r64, xmm	64	cvttsd2si rcx, xmm2			957	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvttsd2si	F2 REX.W 0F 2C /r	r64, m64	64	cvttsd2si rcx, qword ptr [rsi + 16]			957	own case
+sse_cvt	cvtsi2ss	F3 REX.W 0F 2A /r	xmm, r64	64	cvtsi2ss xmm1, rdx			942	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtsi2ss	F3 REX.W 0F 2A /r	xmm, m64	64	cvtsi2ss xmm1, qword ptr [rsi + 16]			942	358H i7-8700K
+sse_cvt	cvtsi2sd	F2 REX.W 0F 2A /r	xmm, r64	64	cvtsi2sd xmm1, rdx			940	i7-920 358H i7-8700K 9950X3D
+sse_cvt	cvtsi2sd	F2 REX.W 0F 2A /r	xmm, m64	64	cvtsi2sd xmm1, qword ptr [rsi + 16]			940	358H i7-8700K
+mmx	punpcklbw	0F 60 /r	mm, mm	64	punpcklbw mm1, mm2			1801	own case
+mmx	punpcklbw	0F 60 /r	mm, m32	32	punpcklbw mm1, dword ptr [rsi + 16]			1801	own case
+mmx	punpcklwd	0F 61 /r	mm, mm	64	punpcklwd mm1, mm2			1801	own case
+mmx	punpcklwd	0F 61 /r	mm, m32	32	punpcklwd mm1, dword ptr [rsi + 16]			1801	own case
+mmx	punpckldq	0F 62 /r	mm, mm	64	punpckldq mm1, mm2			1801	own case
+mmx	punpckldq	0F 62 /r	mm, m32	32	punpckldq mm1, dword ptr [rsi + 16]			1801	own case
+mmx	packsswb	0F 63 /r	mm, mm	64	packsswb mm1, mm2			1472	own case
+mmx	packsswb	0F 63 /r	mm, m64	64	packsswb mm1, qword ptr [rsi + 16]			1472	own case
+mmx	pcmpgtb	0F 64 /r	mm, mm	64	pcmpgtb mm1, mm2			1547	own case
+mmx	pcmpgtb	0F 64 /r	mm, m64	64	pcmpgtb mm1, qword ptr [rsi + 16]			1547	own case
+mmx	pcmpgtw	0F 65 /r	mm, mm	64	pcmpgtw mm1, mm2			1547	own case
+mmx	pcmpgtw	0F 65 /r	mm, m64	64	pcmpgtw mm1, qword ptr [rsi + 16]			1547	own case
+mmx	pcmpgtd	0F 66 /r	mm, mm	64	pcmpgtd mm1, mm2			1547	own case
+mmx	pcmpgtd	0F 66 /r	mm, m64	64	pcmpgtd mm1, qword ptr [rsi + 16]			1547	own case
+mmx	packuswb	0F 67 /r	mm, mm	64	packuswb mm1, mm2			1485	own case
+mmx	packuswb	0F 67 /r	mm, m64	64	packuswb mm1, qword ptr [rsi + 16]			1485	own case
+mmx	punpckhbw	0F 68 /r	mm, mm	64	punpckhbw mm1, mm2			1791	own case
+mmx	punpckhbw	0F 68 /r	mm, m64	64	punpckhbw mm1, qword ptr [rsi + 16]			1791	own case
+mmx	punpckhwd	0F 69 /r	mm, mm	64	punpckhwd mm1, mm2			1791	own case
+mmx	punpckhwd	0F 69 /r	mm, m64	64	punpckhwd mm1, qword ptr [rsi + 16]			1791	own case
+mmx	punpckhdq	0F 6A /r	mm, mm	64	punpckhdq mm1, mm2			1791	own case
+mmx	punpckhdq	0F 6A /r	mm, m64	64	punpckhdq mm1, qword ptr [rsi + 16]			1791	own case
+mmx	packssdw	0F 6B /r	mm, mm	64	packssdw mm1, mm2			1472	own case
+mmx	packssdw	0F 6B /r	mm, m64	64	packssdw mm1, qword ptr [rsi + 16]			1472	own case
+mmx	pcmpeqb	0F 74 /r	mm, mm	64	pcmpeqb mm1, mm2			1534	own case
+mmx	pcmpeqb	0F 74 /r	mm, m64	64	pcmpeqb mm1, qword ptr [rsi + 16]			1534	own case
+mmx	pcmpeqw	0F 75 /r	mm, mm	64	pcmpeqw mm1, mm2			1534	own case
+mmx	pcmpeqw	0F 75 /r	mm, m64	64	pcmpeqw mm1, qword ptr [rsi + 16]			1534	own case
+mmx	pcmpeqd	0F 76 /r	mm, mm	64	pcmpeqd mm1, mm2			1534	own case
+mmx	pcmpeqd	0F 76 /r	mm, m64	64	pcmpeqd mm1, qword ptr [rsi + 16]			1534	own case
+mmx	psrlw	0F D1 /r	mm, mm	64	psrlw mm1, mm2			1756	own case
+mmx	psrlw	0F D1 /r	mm, m64	64	psrlw mm1, qword ptr [rsi + 16]			1756	own case
+mmx	psrld	0F D2 /r	mm, mm	64	psrld mm1, mm2			1756	own case
+mmx	psrld	0F D2 /r	mm, m64	64	psrld mm1, qword ptr [rsi + 16]			1756	own case
+mmx	psrlq	0F D3 /r	mm, mm	64	psrlq mm1, mm2			1756	own case
+mmx	psrlq	0F D3 /r	mm, m64	64	psrlq mm1, qword ptr [rsi + 16]			1756	own case
+mmx	paddq	0F D4 /r	mm, mm	64	paddq mm1, mm2			1490	own case
+mmx	paddq	0F D4 /r	mm, m64	64	paddq mm1, qword ptr [rsi + 16]			1490	own case
+mmx	pmullw	0F D5 /r	mm, mm	64	pmullw mm1, mm2			1680	own case
+mmx	pmullw	0F D5 /r	mm, m64	64	pmullw mm1, qword ptr [rsi + 16]			1680	own case
+mmx	psubusb	0F D8 /r	mm, mm	64	psubusb mm1, mm2			1783	own case
+mmx	psubusb	0F D8 /r	mm, m64	64	psubusb mm1, qword ptr [rsi + 16]			1783	own case
+mmx	psubusw	0F D9 /r	mm, mm	64	psubusw mm1, mm2			1783	own case
+mmx	psubusw	0F D9 /r	mm, m64	64	psubusw mm1, qword ptr [rsi + 16]			1783	own case
+mmx	pminub	0F DA /r	mm, mm	64	pminub mm1, mm2			1630	own case
+mmx	pminub	0F DA /r	mm, m64	64	pminub mm1, qword ptr [rsi + 16]			1630	own case
+mmx	pand	0F DB /r	mm, mm	64	pand mm1, mm2			1509	own case
+mmx	pand	0F DB /r	mm, m64	64	pand mm1, qword ptr [rsi + 16]			1509	own case
+mmx	paddusb	0F DC /r	mm, mm	64	paddusb mm1, mm2			1501	own case
+mmx	paddusb	0F DC /r	mm, m64	64	paddusb mm1, qword ptr [rsi + 16]			1501	own case
+mmx	paddusw	0F DD /r	mm, mm	64	paddusw mm1, mm2			1501	own case
+mmx	paddusw	0F DD /r	mm, m64	64	paddusw mm1, qword ptr [rsi + 16]			1501	own case
+mmx	pmaxub	0F DE /r	mm, mm	64	pmaxub mm1, mm2			1612	own case
+mmx	pmaxub	0F DE /r	mm, m64	64	pmaxub mm1, qword ptr [rsi + 16]			1612	own case
+mmx	pandn	0F DF /r	mm, mm	64	pandn mm1, mm2			1512	own case
+mmx	pandn	0F DF /r	mm, m64	64	pandn mm1, qword ptr [rsi + 16]			1512	own case
+mmx	pavgb	0F E0 /r	mm, mm	64	pavgb mm1, mm2			1516	own case
+mmx	pavgb	0F E0 /r	mm, m64	64	pavgb mm1, qword ptr [rsi + 16]			1516	own case
+mmx	psraw	0F E1 /r	mm, mm	64	psraw mm1, mm2			1744	own case
+mmx	psraw	0F E1 /r	mm, m64	64	psraw mm1, qword ptr [rsi + 16]			1744	own case
+mmx	psrad	0F E2 /r	mm, mm	64	psrad mm1, mm2			1744	own case
+mmx	psrad	0F E2 /r	mm, m64	64	psrad mm1, qword ptr [rsi + 16]			1744	own case
+mmx	pavgw	0F E3 /r	mm, mm	64	pavgw mm1, mm2			1516	own case
+mmx	pavgw	0F E3 /r	mm, m64	64	pavgw mm1, qword ptr [rsi + 16]			1516	own case
+mmx	pmulhuw	0F E4 /r	mm, mm	64	pmulhuw mm1, mm2			1668	own case
+mmx	pmulhuw	0F E4 /r	mm, m64	64	pmulhuw mm1, qword ptr [rsi + 16]			1668	own case
+mmx	pmulhw	0F E5 /r	mm, mm	64	pmulhw mm1, mm2			1672	own case
+mmx	pmulhw	0F E5 /r	mm, m64	64	pmulhw mm1, qword ptr [rsi + 16]			1672	own case
+mmx	psubsb	0F E8 /r	mm, mm	64	psubsb mm1, mm2			1779	own case
+mmx	psubsb	0F E8 /r	mm, m64	64	psubsb mm1, qword ptr [rsi + 16]			1779	own case
+mmx	psubsw	0F E9 /r	mm, mm	64	psubsw mm1, mm2			1779	own case
+mmx	psubsw	0F E9 /r	mm, m64	64	psubsw mm1, qword ptr [rsi + 16]			1779	own case
+mmx	pminsw	0F EA /r	mm, mm	64	pminsw mm1, mm2			1621	own case
+mmx	pminsw	0F EA /r	mm, m64	64	pminsw mm1, qword ptr [rsi + 16]			1621	own case
+mmx	por	0F EB /r	mm, mm	64	por mm1, mm2			1700	own case
+mmx	por	0F EB /r	mm, m64	64	por mm1, qword ptr [rsi + 16]			1700	own case
+mmx	paddsb	0F EC /r	mm, mm	64	paddsb mm1, mm2			1497	own case
+mmx	paddsb	0F EC /r	mm, m64	64	paddsb mm1, qword ptr [rsi + 16]			1497	own case
+mmx	paddsw	0F ED /r	mm, mm	64	paddsw mm1, mm2			1497	own case
+mmx	paddsw	0F ED /r	mm, m64	64	paddsw mm1, qword ptr [rsi + 16]			1497	own case
+mmx	pmaxsw	0F EE /r	mm, mm	64	pmaxsw mm1, mm2			1605	own case
+mmx	pmaxsw	0F EE /r	mm, m64	64	pmaxsw mm1, qword ptr [rsi + 16]			1605	own case
+mmx	pxor	0F EF /r	mm, mm	64	pxor mm1, mm2			1819	own case
+mmx	pxor	0F EF /r	mm, m64	64	pxor mm1, qword ptr [rsi + 16]			1819	own case
+mmx	psllw	0F F1 /r	mm, mm	64	psllw mm1, mm2			1732	own case
+mmx	psllw	0F F1 /r	mm, m64	64	psllw mm1, qword ptr [rsi + 16]			1732	own case
+mmx	pslld	0F F2 /r	mm, mm	64	pslld mm1, mm2			1732	own case
+mmx	pslld	0F F2 /r	mm, m64	64	pslld mm1, qword ptr [rsi + 16]			1732	own case
+mmx	psllq	0F F3 /r	mm, mm	64	psllq mm1, mm2			1732	own case
+mmx	psllq	0F F3 /r	mm, m64	64	psllq mm1, qword ptr [rsi + 16]			1732	own case
+mmx	pmuludq	0F F4 /r	mm, mm	64	pmuludq mm1, mm2			1684	own case
+mmx	pmuludq	0F F4 /r	mm, m64	64	pmuludq mm1, qword ptr [rsi + 16]			1684	own case
+mmx	pmaddwd	0F F5 /r	mm, mm	64	pmaddwd mm1, mm2			1602	own case
+mmx	pmaddwd	0F F5 /r	mm, m64	64	pmaddwd mm1, qword ptr [rsi + 16]			1602	own case
+mmx	psadbw	0F F6 /r	mm, mm	64	psadbw mm1, mm2			1707	own case
+mmx	psadbw	0F F6 /r	mm, m64	64	psadbw mm1, qword ptr [rsi + 16]			1707	own case
+mmx	psubb	0F F8 /r	mm, mm	64	psubb mm1, mm2			1768	own case
+mmx	psubb	0F F8 /r	mm, m64	64	psubb mm1, qword ptr [rsi + 16]			1768	own case
+mmx	psubw	0F F9 /r	mm, mm	64	psubw mm1, mm2			1768	own case
+mmx	psubw	0F F9 /r	mm, m64	64	psubw mm1, qword ptr [rsi + 16]			1768	own case
+mmx	psubd	0F FA /r	mm, mm	64	psubd mm1, mm2			1768	own case
+mmx	psubd	0F FA /r	mm, m64	64	psubd mm1, qword ptr [rsi + 16]			1768	own case
+mmx	psubq	0F FB /r	mm, mm	64	psubq mm1, mm2			1776	own case
+mmx	psubq	0F FB /r	mm, m64	64	psubq mm1, qword ptr [rsi + 16]			1776	own case
+mmx	paddb	0F FC /r	mm, mm	64	paddb mm1, mm2			1490	own case
+mmx	paddb	0F FC /r	mm, m64	64	paddb mm1, qword ptr [rsi + 16]			1490	own case
+mmx	paddw	0F FD /r	mm, mm	64	paddw mm1, mm2			1490	own case
+mmx	paddw	0F FD /r	mm, m64	64	paddw mm1, qword ptr [rsi + 16]			1490	own case
+mmx	paddd	0F FE /r	mm, mm	64	paddd mm1, mm2			1490	own case
+mmx	paddd	0F FE /r	mm, m64	64	paddd mm1, qword ptr [rsi + 16]			1490	own case
+mmx	psrlw	0F 71 /2 ib	mm, imm8	64	psrlw mm1, 5			1756	own case
+mmx	psraw	0F 71 /4 ib	mm, imm8	64	psraw mm1, 5			1744	own case
+mmx	psllw	0F 71 /6 ib	mm, imm8	64	psllw mm1, 5			1732	own case
+mmx	psrld	0F 72 /2 ib	mm, imm8	64	psrld mm1, 5			1756	own case
+mmx	psrad	0F 72 /4 ib	mm, imm8	64	psrad mm1, 5			1744	own case
+mmx	pslld	0F 72 /6 ib	mm, imm8	64	pslld mm1, 5			1732	own case
+mmx	psrlq	0F 73 /2 ib	mm, imm8	64	psrlq mm1, 5			1756	own case
+mmx	psllq	0F 73 /6 ib	mm, imm8	64	psllq mm1, 5			1732	own case
+mmx	pmovmskb	0F D7 /r	r32, mm	64	pmovmskb ecx, mm2			1639	own case
+mmx	pinsrw	0F C4 /r ib	mm, r32, imm8	16	pinsrw mm1, edx, 1			1597	own case
+mmx	pinsrw	0F C4 /r ib	mm, m16, imm8	16	pinsrw mm1, word ptr [rsi + 16], 1			1597	own case
+mmx	pextrw	0F C5 /r ib	r32, mm, imm8	16	pextrw ecx, mm2, 1			1578	own case
+mmx	movd	0F 6E /r	mm, r32	32	movd mm1, edx			1343	own case
+mmx	movd	0F 6E /r	mm, m32	32	movd mm1, dword ptr [rsi + 16]			1343	own case
+mmx	movd	0F 7E /r	r32, mm	32	movd ecx, mm2			1343	own case
+mmx	movd	0F 7E /r	m32, mm	32	movd dword ptr [rsi + 16], mm1			1343	own case
+mmx	movq	REX.W 0F 6E /r	mm, r64	64	movq mm1, rdx			1343	own case
+mmx	movq	REX.W 0F 7E /r	r64, mm	64	movq rcx, mm2			1343	own case
+mmx	movq	0F 6F /r	mm, mm	64	movq mm1, mm2			1388	own case
+mmx	movq	0F 6F /r	mm, m64	64	movq mm1, qword ptr [rsi + 16]			1388	own case
+mmx	movq	0F 7F /r	mm, mm	64	movq.s mm1, mm2			1388	own case
+mmx	movq	0F 7F /r	m64, mm	64	movq qword ptr [rsi + 16], mm1			1388	own case
+mmx	movntq	0F E7 /r	m64, mm	64	movntq qword ptr [rsi + 16], mm1			1387	own case
+mmx	maskmovq	0F F7 /r	mm, mm	64	maskmovq mm1, mm2			1292	own case
+mmx	pshufw	0F 70 /r ib	mm, mm, imm8	64	pshufw mm1, mm2, 5			1725	own case
+mmx	pshufw	0F 70 /r ib	mm, m64, imm8	64	pshufw mm1, qword ptr [rsi + 16], 5			1725	own case
+mmx	movdq2q	F2 0F D6 /r	mm, xmm	64	movdq2q mm1, xmm2			1347	own case
+mmx	movq2dq	F3 0F D6 /r	xmm, mm	64	movq2dq xmm1, mm2			1391	own case
+mmx	emms	0F 77		-	emms			986	own case
+mmx	cvtpi2ps	0F 2A /r	xmm, mm	64	cvtpi2ps xmm1, mm2			928	own case
+mmx	cvtpi2ps	0F 2A /r	xmm, m64	64	cvtpi2ps xmm1, qword ptr [rsi + 16]			928	own case
+mmx	cvtps2pi	0F 2D /r	mm, xmm	64	cvtps2pi mm1, xmm2			935	own case
+mmx	cvtps2pi	0F 2D /r	mm, m64	64	cvtps2pi mm1, qword ptr [rsi + 16]			935	own case
+mmx	cvttps2pi	0F 2C /r	mm, xmm	64	cvttps2pi mm1, xmm2			956	own case
+mmx	cvttps2pi	0F 2C /r	mm, m64	64	cvttps2pi mm1, qword ptr [rsi + 16]			956	own case
+mmx	cvtpi2pd	66 0F 2A /r	xmm, mm	64	cvtpi2pd xmm1, mm2			927	own case
+mmx	cvtpi2pd	66 0F 2A /r	xmm, m64	64	cvtpi2pd xmm1, qword ptr [rsi + 16]			927	own case
+mmx	cvtpd2pi	66 0F 2D /r	mm, xmm	64	cvtpd2pi mm1, xmm2			922	own case
+mmx	cvtpd2pi	66 0F 2D /r	mm, m128	128	cvtpd2pi mm1, xmmword ptr [rsi + 16]			922	own case
+mmx	cvttpd2pi	66 0F 2C /r	mm, xmm	64	cvttpd2pi mm1, xmm2			952	own case
+mmx	cvttpd2pi	66 0F 2C /r	mm, m128	128	cvttpd2pi mm1, xmmword ptr [rsi + 16]			952	own case
+mmx	pshufb	0F 38 00 /r	mm, mm	64	pshufb mm1, mm2			1711	own case
+mmx	pshufb	0F 38 00 /r	mm, m64	64	pshufb mm1, qword ptr [rsi + 16]			1711	own case
+mmx	phaddw	0F 38 01 /r	mm, mm	64	phaddw mm1, mm2			1583	own case
+mmx	phaddw	0F 38 01 /r	mm, m64	64	phaddw mm1, qword ptr [rsi + 16]			1583	own case
+mmx	phaddd	0F 38 02 /r	mm, mm	64	phaddd mm1, mm2			1583	own case
+mmx	phaddd	0F 38 02 /r	mm, m64	64	phaddd mm1, qword ptr [rsi + 16]			1583	own case
+mmx	phaddsw	0F 38 03 /r	mm, mm	64	phaddsw mm1, mm2			1581	own case
+mmx	phaddsw	0F 38 03 /r	mm, m64	64	phaddsw mm1, qword ptr [rsi + 16]			1581	own case
+mmx	pmaddubsw	0F 38 04 /r	mm, mm	64	pmaddubsw mm1, mm2			1599	own case
+mmx	pmaddubsw	0F 38 04 /r	mm, m64	64	pmaddubsw mm1, qword ptr [rsi + 16]			1599	own case
+mmx	phsubw	0F 38 05 /r	mm, mm	64	phsubw mm1, mm2			1591	own case
+mmx	phsubw	0F 38 05 /r	mm, m64	64	phsubw mm1, qword ptr [rsi + 16]			1591	own case
+mmx	phsubd	0F 38 06 /r	mm, mm	64	phsubd mm1, mm2			1591	own case
+mmx	phsubd	0F 38 06 /r	mm, m64	64	phsubd mm1, qword ptr [rsi + 16]			1591	own case
+mmx	phsubsw	0F 38 07 /r	mm, mm	64	phsubsw mm1, mm2			1589	own case
+mmx	phsubsw	0F 38 07 /r	mm, m64	64	phsubsw mm1, qword ptr [rsi + 16]			1589	own case
+mmx	psignb	0F 38 08 /r	mm, mm	64	psignb mm1, mm2			1726	own case
+mmx	psignb	0F 38 08 /r	mm, m64	64	psignb mm1, qword ptr [rsi + 16]			1726	own case
+mmx	psignw	0F 38 09 /r	mm, mm	64	psignw mm1, mm2			1726	own case
+mmx	psignw	0F 38 09 /r	mm, m64	64	psignw mm1, qword ptr [rsi + 16]			1726	own case
+mmx	psignd	0F 38 0A /r	mm, mm	64	psignd mm1, mm2			1726	own case
+mmx	psignd	0F 38 0A /r	mm, m64	64	psignd mm1, qword ptr [rsi + 16]			1726	own case
+mmx	pmulhrsw	0F 38 0B /r	mm, mm	64	pmulhrsw mm1, mm2			1664	own case
+mmx	pmulhrsw	0F 38 0B /r	mm, m64	64	pmulhrsw mm1, qword ptr [rsi + 16]			1664	own case
+mmx	pabsb	0F 38 1C /r	mm, mm	64	pabsb mm1, mm2			1466	own case
+mmx	pabsb	0F 38 1C /r	mm, m64	64	pabsb mm1, qword ptr [rsi + 16]			1466	own case
+mmx	pabsw	0F 38 1D /r	mm, mm	64	pabsw mm1, mm2			1466	own case
+mmx	pabsw	0F 38 1D /r	mm, m64	64	pabsw mm1, qword ptr [rsi + 16]			1466	own case
+mmx	pabsd	0F 38 1E /r	mm, mm	64	pabsd mm1, mm2			1466	own case
+mmx	pabsd	0F 38 1E /r	mm, m64	64	pabsd mm1, qword ptr [rsi + 16]			1466	own case
+mmx	palignr	0F 3A 0F /r ib	mm, mm, imm8	64	palignr mm1, mm2, 5			1505	own case
+mmx	palignr	0F 3A 0F /r ib	mm, m64, imm8	64	palignr mm1, qword ptr [rsi + 16], 5			1505	own case
+sse3	addsubpd	66 0F D0 /r	xmm, xmm	128	addsubpd xmm1, xmm2			730	i7-920 358H i7-8700K 9950X3D
+sse3	addsubpd	66 0F D0 /r	xmm, m128	128	addsubpd xmm1, xmmword ptr [rsi + 16]			730	own case
+sse3	addsubps	F2 0F D0 /r	xmm, xmm	128	addsubps xmm1, xmm2			732	i7-920 358H i7-8700K 9950X3D
+sse3	addsubps	F2 0F D0 /r	xmm, m128	128	addsubps xmm1, xmmword ptr [rsi + 16]			732	own case
+sse3	haddpd	66 0F 7C /r	xmm, xmm	128	haddpd xmm1, xmm2			1137	i7-920 358H i7-8700K
+sse3	haddpd	66 0F 7C /r	xmm, m128	128	haddpd xmm1, xmmword ptr [rsi + 16]			1137	own case
+sse3	haddps	F2 0F 7C /r	xmm, xmm	128	haddps xmm1, xmm2			1140	i7-920 358H i7-8700K 9950X3D
+sse3	haddps	F2 0F 7C /r	xmm, m128	128	haddps xmm1, xmmword ptr [rsi + 16]			1140	own case
+sse3	hsubpd	66 0F 7D /r	xmm, xmm	128	hsubpd xmm1, xmm2			1146	i7-920 358H i7-8700K 9950X3D
+sse3	hsubpd	66 0F 7D /r	xmm, m128	128	hsubpd xmm1, xmmword ptr [rsi + 16]			1146	own case
+sse3	hsubps	F2 0F 7D /r	xmm, xmm	128	hsubps xmm1, xmm2			1149	i7-920 i7-8700K 9950X3D
+sse3	hsubps	F2 0F 7D /r	xmm, m128	128	hsubps xmm1, xmmword ptr [rsi + 16]			1149	own case
+sse3	lddqu	F2 0F F0 /r	xmm, m128	128	lddqu xmm1, xmmword ptr [rsi + 16]			1241	own case
+sse3	movddup	F2 0F 12 /r	xmm, xmm	64	movddup xmm1, xmm2			1336	i7-920 358H i7-8700K 9950X3D
+sse3	movddup	F2 0F 12 /r	xmm, m64	64	movddup xmm1, qword ptr [rsi + 16]			1336	own case
+sse3	movsldup	F3 0F 12 /r	xmm, xmm	128	movsldup xmm1, xmm2			1399	i7-920 358H i7-8700K 9950X3D
+sse3	movsldup	F3 0F 12 /r	xmm, m128	128	movsldup xmm1, xmmword ptr [rsi + 16]			1399	own case
+sse3	movshdup	F3 0F 16 /r	xmm, xmm	128	movshdup xmm1, xmm2			1396	i7-920 358H i7-8700K 9950X3D
+sse3	movshdup	F3 0F 16 /r	xmm, m128	128	movshdup xmm1, xmmword ptr [rsi + 16]			1396	own case
+sse3	pshufb	66 0F 38 00 /r	xmm, xmm	128	pshufb xmm1, xmm2			1711	i7-920 358H i7-8700K 9950X3D
+sse3	pshufb	66 0F 38 00 /r	xmm, m128	128	pshufb xmm1, xmmword ptr [rsi + 16]			1711	own case
+sse3	phaddw	66 0F 38 01 /r	xmm, xmm	128	phaddw xmm1, xmm2			1583	i7-920 358H i7-8700K 9950X3D
+sse3	phaddw	66 0F 38 01 /r	xmm, m128	128	phaddw xmm1, xmmword ptr [rsi + 16]			1583	own case
+sse3	phaddd	66 0F 38 02 /r	xmm, xmm	128	phaddd xmm1, xmm2			1583	i7-920 358H i7-8700K 9950X3D
+sse3	phaddd	66 0F 38 02 /r	xmm, m128	128	phaddd xmm1, xmmword ptr [rsi + 16]			1583	own case
+sse3	phaddsw	66 0F 38 03 /r	xmm, xmm	128	phaddsw xmm1, xmm2			1581	i7-920 358H i7-8700K 9950X3D
+sse3	phaddsw	66 0F 38 03 /r	xmm, m128	128	phaddsw xmm1, xmmword ptr [rsi + 16]			1581	own case
+sse3	pmaddubsw	66 0F 38 04 /r	xmm, xmm	128	pmaddubsw xmm1, xmm2			1599	i7-920 358H i7-8700K 9950X3D
+sse3	pmaddubsw	66 0F 38 04 /r	xmm, m128	128	pmaddubsw xmm1, xmmword ptr [rsi + 16]			1599	own case
+sse3	phsubw	66 0F 38 05 /r	xmm, xmm	128	phsubw xmm1, xmm2			1591	i7-920 358H i7-8700K 9950X3D
+sse3	phsubw	66 0F 38 05 /r	xmm, m128	128	phsubw xmm1, xmmword ptr [rsi + 16]			1591	own case
+sse3	phsubd	66 0F 38 06 /r	xmm, xmm	128	phsubd xmm1, xmm2			1591	i7-920 358H i7-8700K 9950X3D
+sse3	phsubd	66 0F 38 06 /r	xmm, m128	128	phsubd xmm1, xmmword ptr [rsi + 16]			1591	own case
+sse3	phsubsw	66 0F 38 07 /r	xmm, xmm	128	phsubsw xmm1, xmm2			1589	i7-920 358H i7-8700K 9950X3D
+sse3	phsubsw	66 0F 38 07 /r	xmm, m128	128	phsubsw xmm1, xmmword ptr [rsi + 16]			1589	own case
+sse3	psignb	66 0F 38 08 /r	xmm, xmm	128	psignb xmm1, xmm2			1726	i7-920 358H i7-8700K 9950X3D
+sse3	psignb	66 0F 38 08 /r	xmm, m128	128	psignb xmm1, xmmword ptr [rsi + 16]			1726	own case
+sse3	psignw	66 0F 38 09 /r	xmm, xmm	128	psignw xmm1, xmm2			1726	i7-920 358H i7-8700K 9950X3D
+sse3	psignw	66 0F 38 09 /r	xmm, m128	128	psignw xmm1, xmmword ptr [rsi + 16]			1726	own case
+sse3	psignd	66 0F 38 0A /r	xmm, xmm	128	psignd xmm1, xmm2			1726	i7-920 358H i7-8700K 9950X3D
+sse3	psignd	66 0F 38 0A /r	xmm, m128	128	psignd xmm1, xmmword ptr [rsi + 16]			1726	own case
+sse3	pmulhrsw	66 0F 38 0B /r	xmm, xmm	128	pmulhrsw xmm1, xmm2			1664	i7-920 358H i7-8700K 9950X3D
+sse3	pmulhrsw	66 0F 38 0B /r	xmm, m128	128	pmulhrsw xmm1, xmmword ptr [rsi + 16]			1664	own case
+sse3	pabsb	66 0F 38 1C /r	xmm, xmm	128	pabsb xmm1, xmm2			1466	i7-920 358H i7-8700K 9950X3D
+sse3	pabsb	66 0F 38 1C /r	xmm, m128	128	pabsb xmm1, xmmword ptr [rsi + 16]			1466	own case
+sse3	pabsw	66 0F 38 1D /r	xmm, xmm	128	pabsw xmm1, xmm2			1466	i7-920 358H i7-8700K 9950X3D
+sse3	pabsw	66 0F 38 1D /r	xmm, m128	128	pabsw xmm1, xmmword ptr [rsi + 16]			1466	own case
+sse3	pabsd	66 0F 38 1E /r	xmm, xmm	128	pabsd xmm1, xmm2			1466	i7-920 358H i7-8700K 9950X3D
+sse3	pabsd	66 0F 38 1E /r	xmm, m128	128	pabsd xmm1, xmmword ptr [rsi + 16]			1466	own case
+sse3	palignr	66 0F 3A 0F /r ib	xmm, xmm, imm8	128	palignr xmm1, xmm2, 5			1505	i7-920 358H i7-8700K 9950X3D
+sse3	palignr	66 0F 3A 0F /r ib	xmm, m128, imm8	128	palignr xmm1, xmmword ptr [rsi + 16], 5			1505	own case
+sse4	pblendvb	66 0F 38 10 /r	xmm, xmm, xmm0	128	pblendvb xmm1, xmm2, xmm0			1520	i7-920 358H i7-8700K 9950X3D
+sse4	pblendvb	66 0F 38 10 /r	xmm, m128, xmm0	128	pblendvb xmm1, xmmword ptr [rsi + 16], xmm0			1520	own case
+sse4	blendvps	66 0F 38 14 /r	xmm, xmm, xmm0	128	blendvps xmm1, xmm2, xmm0			788	i7-920 358H i7-8700K 9950X3D
+sse4	blendvps	66 0F 38 14 /r	xmm, m128, xmm0	128	blendvps xmm1, xmmword ptr [rsi + 16], xmm0			788	own case
+sse4	blendvpd	66 0F 38 15 /r	xmm, xmm, xmm0	128	blendvpd xmm1, xmm2, xmm0			786	i7-920 358H i7-8700K 9950X3D
+sse4	blendvpd	66 0F 38 15 /r	xmm, m128, xmm0	128	blendvpd xmm1, xmmword ptr [rsi + 16], xmm0			786	own case
+sse4	ptest	66 0F 38 17 /r	xmm, xmm	128	ptest xmm1, xmm2			1787	i7-920 358H i7-8700K 9950X3D
+sse4	ptest	66 0F 38 17 /r	xmm, m128	128	ptest xmm1, xmmword ptr [rsi + 16]			1787	own case
+sse4	pmovsxbw	66 0F 38 20 /r	xmm, xmm	64	pmovsxbw xmm1, xmm2			1641	i7-920 358H i7-8700K 9950X3D
+sse4	pmovsxbw	66 0F 38 20 /r	xmm, m64	64	pmovsxbw xmm1, qword ptr [rsi + 16]			1641	own case
+sse4	pmovzxbw	66 0F 38 30 /r	xmm, xmm	64	pmovzxbw xmm1, xmm2			1651	i7-920 358H i7-8700K 9950X3D
+sse4	pmovzxbw	66 0F 38 30 /r	xmm, m64	64	pmovzxbw xmm1, qword ptr [rsi + 16]			1651	own case
+sse4	pmovsxbd	66 0F 38 21 /r	xmm, xmm	32	pmovsxbd xmm1, xmm2			1641	i7-920 358H i7-8700K 9950X3D
+sse4	pmovsxbd	66 0F 38 21 /r	xmm, m32	32	pmovsxbd xmm1, dword ptr [rsi + 16]			1641	own case
+sse4	pmovzxbd	66 0F 38 31 /r	xmm, xmm	32	pmovzxbd xmm1, xmm2			1651	i7-920 358H i7-8700K 9950X3D
+sse4	pmovzxbd	66 0F 38 31 /r	xmm, m32	32	pmovzxbd xmm1, dword ptr [rsi + 16]			1651	own case
+sse4	pmovsxbq	66 0F 38 22 /r	xmm, xmm	16	pmovsxbq xmm1, xmm2			1641	i7-920 358H i7-8700K 9950X3D
+sse4	pmovsxbq	66 0F 38 22 /r	xmm, m16	16	pmovsxbq xmm1, word ptr [rsi + 16]			1641	own case
+sse4	pmovzxbq	66 0F 38 32 /r	xmm, xmm	16	pmovzxbq xmm1, xmm2			1651	i7-920 358H i7-8700K 9950X3D
+sse4	pmovzxbq	66 0F 38 32 /r	xmm, m16	16	pmovzxbq xmm1, word ptr [rsi + 16]			1651	own case
+sse4	pmovsxwd	66 0F 38 23 /r	xmm, xmm	64	pmovsxwd xmm1, xmm2			1641	i7-920 358H i7-8700K 9950X3D
+sse4	pmovsxwd	66 0F 38 23 /r	xmm, m64	64	pmovsxwd xmm1, qword ptr [rsi + 16]			1641	own case
+sse4	pmovzxwd	66 0F 38 33 /r	xmm, xmm	64	pmovzxwd xmm1, xmm2			1651	i7-920 i7-8700K 9950X3D
+sse4	pmovzxwd	66 0F 38 33 /r	xmm, m64	64	pmovzxwd xmm1, qword ptr [rsi + 16]			1651	own case
+sse4	pmovsxwq	66 0F 38 24 /r	xmm, xmm	32	pmovsxwq xmm1, xmm2			1641	i7-920 i7-8700K 9950X3D
+sse4	pmovsxwq	66 0F 38 24 /r	xmm, m32	32	pmovsxwq xmm1, dword ptr [rsi + 16]			1641	own case
+sse4	pmovzxwq	66 0F 38 34 /r	xmm, xmm	32	pmovzxwq xmm1, xmm2			1651	i7-920 358H i7-8700K 9950X3D
+sse4	pmovzxwq	66 0F 38 34 /r	xmm, m32	32	pmovzxwq xmm1, dword ptr [rsi + 16]			1651	own case
+sse4	pmovsxdq	66 0F 38 25 /r	xmm, xmm	64	pmovsxdq xmm1, xmm2			1641	i7-920 358H i7-8700K 9950X3D
+sse4	pmovsxdq	66 0F 38 25 /r	xmm, m64	64	pmovsxdq xmm1, qword ptr [rsi + 16]			1641	own case
+sse4	pmovzxdq	66 0F 38 35 /r	xmm, xmm	64	pmovzxdq xmm1, xmm2			1651	358H i7-8700K 9950X3D
+sse4	pmovzxdq	66 0F 38 35 /r	xmm, m64	64	pmovzxdq xmm1, qword ptr [rsi + 16]			1651	own case
+sse4	pmuldq	66 0F 38 28 /r	xmm, xmm	128	pmuldq xmm1, xmm2			1661	i7-920 i7-8700K 9950X3D
+sse4	pmuldq	66 0F 38 28 /r	xmm, m128	128	pmuldq xmm1, xmmword ptr [rsi + 16]			1661	own case
+sse4	pcmpeqq	66 0F 38 29 /r	xmm, xmm	128	pcmpeqq xmm1, xmm2			1540	i7-920 358H i7-8700K 9950X3D
+sse4	pcmpeqq	66 0F 38 29 /r	xmm, m128	128	pcmpeqq xmm1, xmmword ptr [rsi + 16]			1540	own case
+sse4	packusdw	66 0F 38 2B /r	xmm, xmm	128	packusdw xmm1, xmm2			1480	i7-920 358H i7-8700K 9950X3D
+sse4	packusdw	66 0F 38 2B /r	xmm, m128	128	packusdw xmm1, xmmword ptr [rsi + 16]			1480	own case
+sse4	pcmpgtq	66 0F 38 37 /r	xmm, xmm	128	pcmpgtq xmm1, xmm2			1553	i7-920 358H i7-8700K 9950X3D
+sse4	pcmpgtq	66 0F 38 37 /r	xmm, m128	128	pcmpgtq xmm1, xmmword ptr [rsi + 16]			1553	own case
+sse4	pminsb	66 0F 38 38 /r	xmm, xmm	128	pminsb xmm1, xmm2			1621	i7-920 358H i7-8700K 9950X3D
+sse4	pminsb	66 0F 38 38 /r	xmm, m128	128	pminsb xmm1, xmmword ptr [rsi + 16]			1621	own case
+sse4	pminsd	66 0F 38 39 /r	xmm, xmm	128	pminsd xmm1, xmm2			1626	i7-920 358H i7-8700K 9950X3D
+sse4	pminsd	66 0F 38 39 /r	xmm, m128	128	pminsd xmm1, xmmword ptr [rsi + 16]			1626	own case
+sse4	pminuw	66 0F 38 3A /r	xmm, xmm	128	pminuw xmm1, xmm2			1630	i7-920 358H i7-8700K 9950X3D
+sse4	pminuw	66 0F 38 3A /r	xmm, m128	128	pminuw xmm1, xmmword ptr [rsi + 16]			1630	own case
+sse4	pminud	66 0F 38 3B /r	xmm, xmm	128	pminud xmm1, xmm2			1635	i7-920 358H i7-8700K 9950X3D
+sse4	pminud	66 0F 38 3B /r	xmm, m128	128	pminud xmm1, xmmword ptr [rsi + 16]			1635	own case
+sse4	pmaxsb	66 0F 38 3C /r	xmm, xmm	128	pmaxsb xmm1, xmm2			1605	i7-920 358H i7-8700K 9950X3D
+sse4	pmaxsb	66 0F 38 3C /r	xmm, m128	128	pmaxsb xmm1, xmmword ptr [rsi + 16]			1605	own case
+sse4	pmaxsd	66 0F 38 3D /r	xmm, xmm	128	pmaxsd xmm1, xmm2			1605	i7-920 358H i7-8700K
+sse4	pmaxsd	66 0F 38 3D /r	xmm, m128	128	pmaxsd xmm1, xmmword ptr [rsi + 16]			1605	own case
+sse4	pmaxuw	66 0F 38 3E /r	xmm, xmm	128	pmaxuw xmm1, xmm2			1612	i7-920 358H i7-8700K 9950X3D
+sse4	pmaxuw	66 0F 38 3E /r	xmm, m128	128	pmaxuw xmm1, xmmword ptr [rsi + 16]			1612	own case
+sse4	pmaxud	66 0F 38 3F /r	xmm, xmm	128	pmaxud xmm1, xmm2			1617	i7-920 358H i7-8700K 9950X3D
+sse4	pmaxud	66 0F 38 3F /r	xmm, m128	128	pmaxud xmm1, xmmword ptr [rsi + 16]			1617	own case
+sse4	pmulld	66 0F 38 40 /r	xmm, xmm	128	pmulld xmm1, xmm2			1676	i7-920 358H i7-8700K 9950X3D
+sse4	pmulld	66 0F 38 40 /r	xmm, m128	128	pmulld xmm1, xmmword ptr [rsi + 16]			1676	own case
+sse4	phminposuw	66 0F 38 41 /r	xmm, xmm	128	phminposuw xmm1, xmm2			1587	i7-920 358H i7-8700K 9950X3D
+sse4	phminposuw	66 0F 38 41 /r	xmm, m128	128	phminposuw xmm1, xmmword ptr [rsi + 16]			1587	own case
+sse4	movntdqa	66 0F 38 2A /r	xmm, m128	128	movntdqa xmm1, xmmword ptr [rsi + 16]			1379	own case
+sse4	roundps	66 0F 3A 08 /r ib	xmm, xmm, imm8	128	roundps xmm1, xmm2, 5			1875	i7-920 358H i7-8700K 9950X3D
+sse4	roundps	66 0F 3A 08 /r ib	xmm, m128, imm8	128	roundps xmm1, xmmword ptr [rsi + 16], 5			1875	own case
+sse4	roundpd	66 0F 3A 09 /r ib	xmm, xmm, imm8	128	roundpd xmm1, xmm2, 5			1872	i7-920 358H i7-8700K 9950X3D
+sse4	roundpd	66 0F 3A 09 /r ib	xmm, m128, imm8	128	roundpd xmm1, xmmword ptr [rsi + 16], 5			1872	own case
+sse4	roundss	66 0F 3A 0A /r ib	xmm, xmm, imm8	32	roundss xmm1, xmm2, 5			1879	i7-920 358H i7-8700K 9950X3D
+sse4	roundss	66 0F 3A 0A /r ib	xmm, m32, imm8	32	roundss xmm1, dword ptr [rsi + 16], 5			1879	own case
+sse4	roundsd	66 0F 3A 0B /r ib	xmm, xmm, imm8	64	roundsd xmm1, xmm2, 5			1877	i7-920 358H i7-8700K 9950X3D
+sse4	roundsd	66 0F 3A 0B /r ib	xmm, m64, imm8	64	roundsd xmm1, qword ptr [rsi + 16], 5			1877	own case
+sse4	blendps	66 0F 3A 0C /r ib	xmm, xmm, imm8	128	blendps xmm1, xmm2, 5			784	i7-920 358H i7-8700K 9950X3D
+sse4	blendps	66 0F 3A 0C /r ib	xmm, m128, imm8	128	blendps xmm1, xmmword ptr [rsi + 16], 5			784	own case
+sse4	blendpd	66 0F 3A 0D /r ib	xmm, xmm, imm8	128	blendpd xmm1, xmm2, 1			782	i7-920 358H i7-8700K 9950X3D
+sse4	blendpd	66 0F 3A 0D /r ib	xmm, m128, imm8	128	blendpd xmm1, xmmword ptr [rsi + 16], 1			782	own case
+sse4	pblendw	66 0F 3A 0E /r ib	xmm, xmm, imm8	128	pblendw xmm1, xmm2, 5			1524	i7-920 358H i7-8700K 9950X3D
+sse4	pblendw	66 0F 3A 0E /r ib	xmm, m128, imm8	128	pblendw xmm1, xmmword ptr [rsi + 16], 5			1524	own case
+sse4	dpps	66 0F 3A 40 /r ib	xmm, xmm, imm8	128	dpps xmm1, xmm2, 5			983	i7-920 358H i7-8700K 9950X3D
+sse4	dpps	66 0F 3A 40 /r ib	xmm, m128, imm8	128	dpps xmm1, xmmword ptr [rsi + 16], 5			983	own case
+sse4	dppd	66 0F 3A 41 /r ib	xmm, xmm, imm8	128	dppd xmm1, xmm2, 5			981	i7-920 358H i7-8700K 9950X3D
+sse4	dppd	66 0F 3A 41 /r ib	xmm, m128, imm8	128	dppd xmm1, xmmword ptr [rsi + 16], 5			981	own case
+sse4	mpsadbw	66 0F 3A 42 /r ib	xmm, xmm, imm8	128	mpsadbw xmm1, xmm2, 5			1421	i7-920 358H i7-8700K 9950X3D
+sse4	mpsadbw	66 0F 3A 42 /r ib	xmm, m128, imm8	128	mpsadbw xmm1, xmmword ptr [rsi + 16], 5			1421	own case
+sse4	insertps	66 0F 3A 21 /r ib	xmm, xmm, imm8	32	insertps xmm1, xmm2, 5			1168	i7-920 358H i7-8700K 9950X3D
+sse4	insertps	66 0F 3A 21 /r ib	xmm, m32, imm8	32	insertps xmm1, dword ptr [rsi + 16], 5			1168	own case
+sse4	pcmpestrm	66 0F 3A 60 /r ib	xmm, xmm, imm8	128	pcmpestrm xmm1, xmm2, 5			1545	i7-920 358H i7-8700K 9950X3D
+sse4	pcmpestrm	66 0F 3A 60 /r ib	xmm, m128, imm8	128	pcmpestrm xmm1, xmmword ptr [rsi + 16], 5			1545	own case
+sse4	pcmpestri	66 0F 3A 61 /r ib	xmm, xmm, imm8	128	pcmpestri xmm1, xmm2, 5			1543	i7-920 358H i7-8700K 9950X3D
+sse4	pcmpestri	66 0F 3A 61 /r ib	xmm, m128, imm8	128	pcmpestri xmm1, xmmword ptr [rsi + 16], 5			1543	own case
+sse4	pcmpistrm	66 0F 3A 62 /r ib	xmm, xmm, imm8	128	pcmpistrm xmm1, xmm2, 5			1558	i7-920 358H i7-8700K 9950X3D
+sse4	pcmpistrm	66 0F 3A 62 /r ib	xmm, m128, imm8	128	pcmpistrm xmm1, xmmword ptr [rsi + 16], 5			1558	own case
+sse4	pcmpistri	66 0F 3A 63 /r ib	xmm, xmm, imm8	128	pcmpistri xmm1, xmm2, 5			1556	i7-920 358H i7-8700K 9950X3D
+sse4	pcmpistri	66 0F 3A 63 /r ib	xmm, m128, imm8	128	pcmpistri xmm1, xmmword ptr [rsi + 16], 5			1556	own case
+sse4	pextrb	66 0F 3A 14 /r ib	r32, xmm, imm8	8	pextrb ecx, xmm2, 1			1575	i7-920 358H i7-8700K 9950X3D
+sse4	pextrb	66 0F 3A 14 /r ib	m8, xmm, imm8	8	pextrb byte ptr [rsi + 16], xmm1, 1			1575	own case
+sse4	pextrw	66 0F 3A 15 /r ib	r32, xmm, imm8	16	.byte 0x66, 0x0f, 0x3a, 0x15, 0xd1, 0x01 # pextrw ecx, xmm2, 1			1578	own case
+sse4	pextrw	66 0F 3A 15 /r ib	m16, xmm, imm8	16	pextrw word ptr [rsi + 16], xmm1, 1			1578	own case
+sse4	pextrd	66 0F 3A 16 /r ib	r32, xmm, imm8	32	pextrd ecx, xmm2, 1			1575	i7-920 358H i7-8700K 9950X3D
+sse4	pextrd	66 0F 3A 16 /r ib	m32, xmm, imm8	32	pextrd dword ptr [rsi + 16], xmm1, 1			1575	own case
+sse4	extractps	66 0F 3A 17 /r ib	r32, xmm, imm8	32	extractps ecx, xmm2, 1			1009	i7-920 358H i7-8700K 9950X3D
+sse4	extractps	66 0F 3A 17 /r ib	m32, xmm, imm8	32	extractps dword ptr [rsi + 16], xmm1, 1			1009	own case
+sse4	pextrq	66 REX.W 0F 3A 16 /r ib	r64, xmm, imm8	64	pextrq rcx, xmm2, 1			1575	i7-920 358H i7-8700K 9950X3D
+sse4	pextrq	66 REX.W 0F 3A 16 /r ib	m64, xmm, imm8	64	pextrq qword ptr [rsi + 16], xmm1, 1			1575	own case
+sse4	pinsrb	66 0F 3A 20 /r ib	xmm, r32, imm8	8	pinsrb xmm1, edx, 1			1594	i7-920 358H i7-8700K 9950X3D
+sse4	pinsrb	66 0F 3A 20 /r ib	xmm, m8, imm8	8	pinsrb xmm1, byte ptr [rsi + 16], 1			1594	own case
+sse4	pinsrd	66 0F 3A 22 /r ib	xmm, r32, imm8	32	pinsrd xmm1, edx, 1			1594	i7-920 358H i7-8700K 9950X3D
+sse4	pinsrd	66 0F 3A 22 /r ib	xmm, m32, imm8	32	pinsrd xmm1, dword ptr [rsi + 16], 1			1594	358H i7-8700K
+sse4	pinsrq	66 REX.W 0F 3A 22 /r ib	xmm, r64, imm8	64	pinsrq xmm1, rdx, 1			1594	i7-920 358H i7-8700K 9950X3D
+sse4	pinsrq	66 REX.W 0F 3A 22 /r ib	xmm, m64, imm8	64	pinsrq xmm1, qword ptr [rsi + 16], 1			1594	358H i7-8700K
+sse4	crc32	F2 0F 38 F0 /r	r32, r8	8	crc32 ecx, dl			909	i7-920 358H i7-8700K 9950X3D
+sse4	crc32	F2 0F 38 F0 /r	r32, m8	8	crc32 ecx, byte ptr [rsi + 16]			909	358H i7-8700K
+sse4	crc32	66 F2 0F 38 F1 /r	r32, r16	16	crc32 ecx, dx			909	i7-920 358H i7-8700K 9950X3D
+sse4	crc32	66 F2 0F 38 F1 /r	r32, m16	16	crc32 ecx, word ptr [rsi + 16]			909	358H i7-8700K
+sse4	crc32	F2 0F 38 F1 /r	r32, r32	32	crc32 ecx, edx			909	i7-920 358H i7-8700K 9950X3D
+sse4	crc32	F2 0F 38 F1 /r	r32, m32	32	crc32 ecx, dword ptr [rsi + 16]			909	358H i7-8700K
+sse4	crc32	F2 REX.W 0F 38 F0 /r	r64, r8	8	crc32 rcx, dl			909	i7-920 358H i7-8700K 9950X3D
+sse4	crc32	F2 REX.W 0F 38 F0 /r	r64, m8	8	crc32 rcx, byte ptr [rsi + 16]			909	358H i7-8700K
+sse4	crc32	F2 REX.W 0F 38 F1 /r	r64, r64	64	crc32 rcx, rdx			909	i7-920 358H i7-8700K 9950X3D
+sse4	crc32	F2 REX.W 0F 38 F1 /r	r64, m64	64	crc32 rcx, qword ptr [rsi + 16]			909	358H i7-8700K
+x87	fadd	D8 /0	m32fp	32	fadd dword ptr [rsi + 16]	C0 C2 C3	1016	1015	own case
+x87	fadd	DC /0	m64fp	64	fadd qword ptr [rsi + 16]	C0 C2 C3	1016	1015	own case
+x87	fiadd	DA /0	m32int	32	fiadd dword ptr [rsi + 16]	C0 C2 C3	1016	1015	own case
+x87	fiadd	DE /0	m16int	16	fiadd word ptr [rsi + 16]	C0 C2 C3	1016	1015	own case
+x87	fadd	D8 C0+i	st, st(i)	80	fadd st, st(2)	C0 C2 C3	1016	1015	i7-920 358H i7-8700K 9950X3D
+x87	fmul	D8 /1	m32fp	32	fmul dword ptr [rsi + 16]	C0 C2 C3	1065	1064	own case
+x87	fmul	DC /1	m64fp	64	fmul qword ptr [rsi + 16]	C0 C2 C3	1065	1064	own case
+x87	fimul	DA /1	m32int	32	fimul dword ptr [rsi + 16]	C0 C2 C3	1065	1064	own case
+x87	fimul	DE /1	m16int	16	fimul word ptr [rsi + 16]	C0 C2 C3	1065	1064	own case
+x87	fmul	D8 C8+i	st, st(i)	80	fmul st, st(2)	C0 C2 C3	1065	1064	i7-920 358H i7-8700K 9950X3D
+x87	fcom	D8 /2	m32fp	32	fcom dword ptr [rsi + 16]			1028	own case
+x87	fcom	DC /2	m64fp	64	fcom qword ptr [rsi + 16]			1028	own case
+x87	ficom	DA /2	m32int	32	ficom dword ptr [rsi + 16]			1044	own case
+x87	ficom	DE /2	m16int	16	ficom word ptr [rsi + 16]			1044	own case
+x87	fcom	D8 D0+i	st(i)	80	fcom st(2)			1028	i7-920 358H i7-8700K 9950X3D
+x87	fcomp	D8 /3	m32fp	32	fcomp dword ptr [rsi + 16]			1028	own case
+x87	fcomp	DC /3	m64fp	64	fcomp qword ptr [rsi + 16]			1028	own case
+x87	ficomp	DA /3	m32int	32	ficomp dword ptr [rsi + 16]			1044	own case
+x87	ficomp	DE /3	m16int	16	ficomp word ptr [rsi + 16]			1044	own case
+x87	fcomp	D8 D8+i	st(i)	80	fcomp st(2)			1028	own case
+x87	fsub	D8 /4	m32fp	32	fsub dword ptr [rsi + 16]	C0 C2 C3	1099	1098	own case
+x87	fsub	DC /4	m64fp	64	fsub qword ptr [rsi + 16]	C0 C2 C3	1099	1098	own case
+x87	fisub	DA /4	m32int	32	fisub dword ptr [rsi + 16]	C0 C2 C3	1099	1098	own case
+x87	fisub	DE /4	m16int	16	fisub word ptr [rsi + 16]	C0 C2 C3	1099	1098	own case
+x87	fsub	D8 E0+i	st, st(i)	80	fsub st, st(2)	C0 C2 C3	1099	1098	i7-920 358H i7-8700K 9950X3D
+x87	fsubr	D8 /5	m32fp	32	fsubr dword ptr [rsi + 16]	C0 C2 C3	1102	1101	own case
+x87	fsubr	DC /5	m64fp	64	fsubr qword ptr [rsi + 16]	C0 C2 C3	1102	1101	own case
+x87	fisubr	DA /5	m32int	32	fisubr dword ptr [rsi + 16]	C0 C2 C3	1102	1101	own case
+x87	fisubr	DE /5	m16int	16	fisubr word ptr [rsi + 16]	C0 C2 C3	1102	1101	own case
+x87	fsubr	D8 E8+i	st, st(i)	80	fsubr st, st(2)	C0 C2 C3	1102	1101	i7-920 358H i7-8700K 9950X3D
+x87	fdiv	D8 /6	m32fp	32	fdiv dword ptr [rsi + 16]	C0 C2 C3	1038	1037	own case
+x87	fdiv	DC /6	m64fp	64	fdiv qword ptr [rsi + 16]	C0 C2 C3	1038	1037	own case
+x87	fidiv	DA /6	m32int	32	fidiv dword ptr [rsi + 16]	C0 C2 C3	1038	1037	own case
+x87	fidiv	DE /6	m16int	16	fidiv word ptr [rsi + 16]	C0 C2 C3	1038	1037	own case
+x87	fdiv	D8 F0+i	st, st(i)	80	fdiv st, st(2)	C0 C2 C3	1038	1037	i7-920 358H i7-8700K 9950X3D
+x87	fdivr	D8 /7	m32fp	32	fdivr dword ptr [rsi + 16]	C0 C2 C3	1041	1040	own case
+x87	fdivr	DC /7	m64fp	64	fdivr qword ptr [rsi + 16]	C0 C2 C3	1041	1040	own case
+x87	fidivr	DA /7	m32int	32	fidivr dword ptr [rsi + 16]	C0 C2 C3	1041	1040	own case
+x87	fidivr	DE /7	m16int	16	fidivr word ptr [rsi + 16]	C0 C2 C3	1041	1040	own case
+x87	fdivr	D8 F8+i	st, st(i)	80	fdivr st, st(2)	C0 C2 C3	1041	1040	i7-920 358H i7-8700K 9950X3D
+x87	fadd	DC C0+i	st(i), st	80	fadd st(2), st	C0 C2 C3	1016	1015	i7-920 358H i7-8700K 9950X3D
+x87	faddp	DE C0+i	st(i), st	80	faddp st(2), st	C0 C2 C3	1016	1015	own case
+x87	fmul	DC C8+i	st(i), st	80	fmul st(2), st	C0 C2 C3	1065	1064	i7-920 358H i7-8700K 9950X3D
+x87	fmulp	DE C8+i	st(i), st	80	fmulp st(2), st	C0 C2 C3	1065	1064	own case
+x87	fsubr	DC E0+i	st(i), st	80	fsubr st(2), st	C0 C2 C3	1102	1101	i7-920 358H i7-8700K 9950X3D
+x87	fsubrp	DE E0+i	st(i), st	80	fsubrp st(2), st	C0 C2 C3	1102	1101	own case
+x87	fsub	DC E8+i	st(i), st	80	fsub st(2), st	C0 C2 C3	1099	1098	i7-920 358H i7-8700K 9950X3D
+x87	fsubp	DE E8+i	st(i), st	80	fsubp st(2), st	C0 C2 C3	1099	1098	own case
+x87	fdivr	DC F0+i	st(i), st	80	fdivr st(2), st	C0 C2 C3	1041	1040	i7-920 358H i7-8700K 9950X3D
+x87	fdivrp	DE F0+i	st(i), st	80	fdivrp st(2), st	C0 C2 C3	1041	1040	own case
+x87	fdiv	DC F8+i	st(i), st	80	fdiv st(2), st	C0 C2 C3	1038	1037	i7-920 358H i7-8700K 9950X3D
+x87	fdivp	DE F8+i	st(i), st	80	fdivp st(2), st	C0 C2 C3	1038	1037	own case
+x87	fcompp	DE D9		80	fcompp			1028	own case
+x87	fucompp	DA E9		80	fucompp			1106	own case
+x87	fucom	DD E0+i	st(i)	80	fucom st(2)			1106	i7-920 358H i7-8700K 9950X3D
+x87	fucomp	DD E8+i	st(i)	80	fucomp st(2)			1106	own case
+x87	fcomi	DB F0+i	st, st(i)	80	fcomi st, st(2)			1031	i7-920 358H i7-8700K 9950X3D
+x87	fcomip	DF F0+i	st, st(i)	80	fcomip st, st(2)			1031	own case
+x87	fucomi	DB E8+i	st, st(i)	80	fucomi st, st(2)			1031	i7-920 358H i7-8700K 9950X3D
+x87	fucomip	DF E8+i	st, st(i)	80	fucomip st, st(2)			1031	own case
+x87	fcmovb	DA C0+i	st, st(i)	80	fcmovb st, st(2)	C0 C2 C3	1026	1026	i7-920 358H i7-8700K 9950X3D
+x87	fcmovnb	DB C0+i	st, st(i)	80	fcmovnb st, st(2)	C0 C2 C3	1026	1026	i7-920 358H i7-8700K 9950X3D
+x87	fcmove	DA C8+i	st, st(i)	80	fcmove st, st(2)	C0 C2 C3	1026	1026	i7-920 358H i7-8700K 9950X3D
+x87	fcmovne	DB C8+i	st, st(i)	80	fcmovne st, st(2)	C0 C2 C3	1026	1026	i7-920 358H i7-8700K 9950X3D
+x87	fcmovbe	DA D0+i	st, st(i)	80	fcmovbe st, st(2)	C0 C2 C3	1026	1026	i7-920 358H i7-8700K 9950X3D
+x87	fcmovnbe	DB D0+i	st, st(i)	80	fcmovnbe st, st(2)	C0 C2 C3	1026	1026	i7-920 358H i7-8700K
+x87	fcmovu	DA D8+i	st, st(i)	80	fcmovu st, st(2)	C0 C2 C3	1026	1026	i7-920 358H i7-8700K 9950X3D
+x87	fcmovnu	DB D8+i	st, st(i)	80	fcmovnu st, st(2)	C0 C2 C3	1026	1026	i7-920 358H i7-8700K
+x87	fld	D9 /0	m32fp	32	fld dword ptr [rsi + 16]	C0 C2 C3	1056	1056	own case
+x87	fld	DD /0	m64fp	64	fld qword ptr [rsi + 16]	C0 C2 C3	1056	1056	own case
+x87	fld	DB /5	m80fp	80	fld tbyte ptr [rsi + 16]	C0 C2 C3	1056	1056	own case
+x87	fst	D9 /2	m32fp	32	fst dword ptr [rsi + 16]	C0 C2 C3	1090	1090	own case
+x87	fst	DD /2	m64fp	64	fst qword ptr [rsi + 16]	C0 C2 C3	1090	1090	own case
+x87	fstp	D9 /3	m32fp	32	fstp dword ptr [rsi + 16]	C0 C2 C3	1090	1090	own case
+x87	fstp	DD /3	m64fp	64	fstp qword ptr [rsi + 16]	C0 C2 C3	1090	1090	own case
+x87	fstp	DB /7	m80fp	80	fstp tbyte ptr [rsi + 16]	C0 C2 C3	1090	1090	own case
+x87	fild	DF /0	m16int	16	fild word ptr [rsi + 16]	C0 C2 C3	1046	1046	own case
+x87	fild	DB /0	m32int	32	fild dword ptr [rsi + 16]	C0 C2 C3	1046	1046	own case
+x87	fild	DF /5	m64int	64	fild qword ptr [rsi + 16]	C0 C2 C3	1046	1046	own case
+x87	fist	DF /2	m16int	16	fist word ptr [rsi + 16]	C0 C2 C3	1052	1051	own case
+x87	fist	DB /2	m32int	32	fist dword ptr [rsi + 16]	C0 C2 C3	1052	1051	own case
+x87	fistp	DF /3	m16int	16	fistp word ptr [rsi + 16]	C0 C2 C3	1052	1051	own case
+x87	fistp	DB /3	m32int	32	fistp dword ptr [rsi + 16]	C0 C2 C3	1052	1051	own case
+x87	fistp	DF /7	m64int	64	fistp qword ptr [rsi + 16]	C0 C2 C3	1052	1051	own case
+x87	fisttp	DF /1	m16int	16	fisttp word ptr [rsi + 16]	C0 C2 C3	1054	1054	own case
+x87	fisttp	DB /1	m32int	32	fisttp dword ptr [rsi + 16]	C0 C2 C3	1054	1054	own case
+x87	fisttp	DD /1	m64int	64	fisttp qword ptr [rsi + 16]	C0 C2 C3	1054	1054	own case
+x87	fbld	DF /4	m80bcd	80	fbld tbyte ptr [rsi + 16]	C0 C2 C3	1018	1018	own case
+x87	fbstp	DF /6	m80bcd	80	fbstp tbyte ptr [rsi + 16]	C0 C2 C3	1020	1020	own case
+x87	fld	D9 C0+i	st(i)	80	fld st(2)	C0 C2 C3	1056	1056	own case
+x87	fst	DD D0+i	st(i)	80	fst st(2)	C0 C2 C3	1090	1090	own case
+x87	fstp	DD D8+i	st(i)	80	fstp st(2)	C0 C2 C3	1090	1090	own case
+x87	fxch	D9 C8+i	st(i)	80	fxch st(2)	C0 C2 C3	1111	1111	i7-920 358H i7-8700K 9950X3D
+x87	ffree	DD C0+i	st(i)	80	ffree st(2)	C0 C1 C2 C3	1043	1043	own case
+x87	fchs	D9 E0		80	fchs	C0 C2 C3	1022	1022	i7-920 358H i7-8700K 9950X3D
+x87	fabs	D9 E1		80	fabs	C0 C2 C3	1013	1013	i7-920 358H i7-8700K 9950X3D
+x87	ftst	D9 E4		80	ftst			1104	i7-920 358H i7-8700K 9950X3D
+x87	fxam	D9 E5		80	fxam			1109	i7-920 358H i7-8700K 9950X3D
+x87	fld1	D9 E8		80	fld1	C0 C2 C3	1058	1058	own case
+x87	fldl2t	D9 E9		80	fldl2t	C0 C2 C3	1058	1058	own case
+x87	fldl2e	D9 EA		80	fldl2e	C0 C2 C3	1058	1058	own case
+x87	fldpi	D9 EB		80	fldpi	C0 C2 C3	1058	1058	own case
+x87	fldlg2	D9 EC		80	fldlg2	C0 C2 C3	1058	1058	own case
+x87	fldln2	D9 ED		80	fldln2	C0 C2 C3	1058	1058	own case
+x87	fldz	D9 EE		80	fldz	C0 C2 C3	1058	1058	own case
+x87	fxtract	D9 F4		80	fxtract	C0 C2 C3	1124	1124	own case
+x87	fprem1	D9 F5		80	fprem1			1072	i7-920 358H i7-8700K 9950X3D
+x87	fdecstp	D9 F6		80	fdecstp	C0 C2 C3	1036	1036	own case
+x87	fincstp	D9 F7		80	fincstp	C0 C2 C3	1048	1048	own case
+x87	fprem	D9 F8		80	fprem			1070	i7-920 358H i7-8700K 9950X3D
+x87	fsqrt	D9 FA		80	fsqrt	C0 C2 C3	1088	1088	i7-920 358H i7-8700K 9950X3D
+x87	frndint	D9 FC		80	frndint	C0 C2 C3	1076	1076	i7-920 358H i7-8700K 9950X3D
+x87	fscale	D9 FD		80	fscale	C0 C2 C3	1082	1082	i7-920 358H i7-8700K 9950X3D
+x87	fnop	D9 D0		-	fnop	C0 C1 C2 C3	1067	1067	own case
+x87	fnclex	DB E2		-	fnclex	C0 C1 C2 C3	1024	1024	i7-920 358H i7-8700K 9950X3D
+x87	fninit	DB E3		-	fninit			1049	i7-920 358H i7-8700K 9950X3D
+x87	fldcw	D9 /5	m16	16	fldcw word ptr [rsi + 16]	C0 C1 C2 C3	1060	1060	own case
+x87	fnstcw	D9 /7	m16	16	fnstcw word ptr [rsi + 16]	C0 C1 C2 C3	1092	1092	own case
+x87	fnstsw	DD /7	m16	16	fnstsw word ptr [rsi + 16]	C0 C1 C2 C3	1096	1096	own case
+x87	fnstsw	DF E0	ax	16	fnstsw ax	C0 C1 C2 C3	1096	1096	i7-920 358H i7-8700K 9950X3D
+x87	fldenv	D9 /4	m28byte	224	fldenv [rsi + 16]			1062	own case
+x87	fnstenv	D9 /6	m28byte	224	fnstenv [rsi + 16]	C0 C1 C2 C3	1094	1094	own case
+x87	frstor	DD /4	m108byte	864	frstor [rsi + 16]			1077	own case
+x87	fnsave	DD /6	m108byte	864	fnsave [rsi + 16]			1079	own case
+x87	fwait	9B		-	wait	C0 C1 C2 C3	2834	2834	own case
+x87_trans	f2xm1	D9 F0		80	f2xm1	C0 C2 C3	1011	1011	i7-920 358H i7-8700K 9950X3D
+x87_trans	fyl2x	D9 F1		80	fyl2x	C0 C2 C3	1126	1126	own case
+x87_trans	fptan	D9 F2		80	fptan	C0 C3	1075	1074	own case
+x87_trans	fpatan	D9 F3		80	fpatan	C0 C2 C3	1069	1068	own case
+x87_trans	fyl2xp1	D9 F9		80	fyl2xp1	C0 C2 C3	1129	1128	own case
+x87_trans	fsincos	D9 FB		80	fsincos	C0 C3	1087	1086	own case
+x87_trans	fsin	D9 FE		80	fsin	C0 C3	1084	1084	i7-920 358H i7-8700K 9950X3D
+x87_trans	fcos	D9 FF		80	fcos	C0 C3	1035	1034	i7-920 358H i7-8700K 9950X3D
+atomics	lock add	F0 00 /r	m8, r8	8	lock add byte ptr [rsi + 16], cl			718	own case
+atomics	lock add	F0 80 /0 ib	m8, imm8	8	lock add byte ptr [rsi + 16], 5			718	own case
+atomics	lock add	F0 66 01 /r	m16, r16	16	lock add word ptr [rsi + 16], cx			718	own case
+atomics	lock add	F0 66 81 /0 iw	m16, imm16	16	lock add word ptr [rsi + 16], 0x1234			718	own case
+atomics	lock add	F0 66 83 /0 ib	m16, imm8	16	lock add word ptr [rsi + 16], -5			718	own case
+atomics	lock add	F0 01 /r	m32, r32	32	lock add dword ptr [rsi + 16], ecx			718	own case
+atomics	lock add	F0 81 /0 id	m32, imm32	32	lock add dword ptr [rsi + 16], 0x12345678			718	own case
+atomics	lock add	F0 83 /0 ib	m32, imm8	32	lock add dword ptr [rsi + 16], -5			718	own case
+atomics	lock add	F0 REX.W 01 /r	m64, r64	64	lock add qword ptr [rsi + 16], rcx			718	own case
+atomics	lock add	F0 REX.W 81 /0 id	m64, imm32	64	lock add qword ptr [rsi + 16], 0x12345678			718	own case
+atomics	lock add	F0 REX.W 83 /0 ib	m64, imm8	64	lock add qword ptr [rsi + 16], -5			718	own case
+atomics	lock or	F0 08 /r	m8, r8	8	lock or byte ptr [rsi + 16], cl	AF	1453	1452	own case
+atomics	lock or	F0 80 /1 ib	m8, imm8	8	lock or byte ptr [rsi + 16], 5	AF	1453	1452	own case
+atomics	lock or	F0 66 09 /r	m16, r16	16	lock or word ptr [rsi + 16], cx	AF	1453	1452	own case
+atomics	lock or	F0 66 81 /1 iw	m16, imm16	16	lock or word ptr [rsi + 16], 0x1234	AF	1453	1452	own case
+atomics	lock or	F0 66 83 /1 ib	m16, imm8	16	lock or word ptr [rsi + 16], -5	AF	1453	1452	own case
+atomics	lock or	F0 09 /r	m32, r32	32	lock or dword ptr [rsi + 16], ecx	AF	1453	1452	own case
+atomics	lock or	F0 81 /1 id	m32, imm32	32	lock or dword ptr [rsi + 16], 0x12345678	AF	1453	1452	own case
+atomics	lock or	F0 83 /1 ib	m32, imm8	32	lock or dword ptr [rsi + 16], -5	AF	1453	1452	own case
+atomics	lock or	F0 REX.W 09 /r	m64, r64	64	lock or qword ptr [rsi + 16], rcx	AF	1453	1452	own case
+atomics	lock or	F0 REX.W 81 /1 id	m64, imm32	64	lock or qword ptr [rsi + 16], 0x12345678	AF	1453	1452	own case
+atomics	lock or	F0 REX.W 83 /1 ib	m64, imm8	64	lock or qword ptr [rsi + 16], -5	AF	1453	1452	own case
+atomics	lock adc	F0 10 /r	m8, r8	8	lock adc byte ptr [rsi + 16], cl			713	own case
+atomics	lock adc	F0 80 /2 ib	m8, imm8	8	lock adc byte ptr [rsi + 16], 5			713	own case
+atomics	lock adc	F0 66 11 /r	m16, r16	16	lock adc word ptr [rsi + 16], cx			713	own case
+atomics	lock adc	F0 66 81 /2 iw	m16, imm16	16	lock adc word ptr [rsi + 16], 0x1234			713	own case
+atomics	lock adc	F0 66 83 /2 ib	m16, imm8	16	lock adc word ptr [rsi + 16], -5			713	own case
+atomics	lock adc	F0 11 /r	m32, r32	32	lock adc dword ptr [rsi + 16], ecx			713	own case
+atomics	lock adc	F0 81 /2 id	m32, imm32	32	lock adc dword ptr [rsi + 16], 0x12345678			713	own case
+atomics	lock adc	F0 83 /2 ib	m32, imm8	32	lock adc dword ptr [rsi + 16], -5			713	own case
+atomics	lock adc	F0 REX.W 11 /r	m64, r64	64	lock adc qword ptr [rsi + 16], rcx			713	own case
+atomics	lock adc	F0 REX.W 81 /2 id	m64, imm32	64	lock adc qword ptr [rsi + 16], 0x12345678			713	own case
+atomics	lock adc	F0 REX.W 83 /2 ib	m64, imm8	64	lock adc qword ptr [rsi + 16], -5			713	own case
+atomics	lock sbb	F0 18 /r	m8, r8	8	lock sbb byte ptr [rsi + 16], cl			1902	own case
+atomics	lock sbb	F0 80 /3 ib	m8, imm8	8	lock sbb byte ptr [rsi + 16], 5			1902	own case
+atomics	lock sbb	F0 66 19 /r	m16, r16	16	lock sbb word ptr [rsi + 16], cx			1902	own case
+atomics	lock sbb	F0 66 81 /3 iw	m16, imm16	16	lock sbb word ptr [rsi + 16], 0x1234			1902	own case
+atomics	lock sbb	F0 66 83 /3 ib	m16, imm8	16	lock sbb word ptr [rsi + 16], -5			1902	own case
+atomics	lock sbb	F0 19 /r	m32, r32	32	lock sbb dword ptr [rsi + 16], ecx			1902	own case
+atomics	lock sbb	F0 81 /3 id	m32, imm32	32	lock sbb dword ptr [rsi + 16], 0x12345678			1902	own case
+atomics	lock sbb	F0 83 /3 ib	m32, imm8	32	lock sbb dword ptr [rsi + 16], -5			1902	own case
+atomics	lock sbb	F0 REX.W 19 /r	m64, r64	64	lock sbb qword ptr [rsi + 16], rcx			1902	own case
+atomics	lock sbb	F0 REX.W 81 /3 id	m64, imm32	64	lock sbb qword ptr [rsi + 16], 0x12345678			1902	own case
+atomics	lock sbb	F0 REX.W 83 /3 ib	m64, imm8	64	lock sbb qword ptr [rsi + 16], -5			1902	own case
+atomics	lock and	F0 20 /r	m8, r8	8	lock and byte ptr [rsi + 16], cl	AF	765	764	own case
+atomics	lock and	F0 80 /4 ib	m8, imm8	8	lock and byte ptr [rsi + 16], 5	AF	765	764	own case
+atomics	lock and	F0 66 21 /r	m16, r16	16	lock and word ptr [rsi + 16], cx	AF	765	764	own case
+atomics	lock and	F0 66 81 /4 iw	m16, imm16	16	lock and word ptr [rsi + 16], 0x1234	AF	765	764	own case
+atomics	lock and	F0 66 83 /4 ib	m16, imm8	16	lock and word ptr [rsi + 16], -5	AF	765	764	own case
+atomics	lock and	F0 21 /r	m32, r32	32	lock and dword ptr [rsi + 16], ecx	AF	765	764	own case
+atomics	lock and	F0 81 /4 id	m32, imm32	32	lock and dword ptr [rsi + 16], 0x12345678	AF	765	764	own case
+atomics	lock and	F0 83 /4 ib	m32, imm8	32	lock and dword ptr [rsi + 16], -5	AF	765	764	own case
+atomics	lock and	F0 REX.W 21 /r	m64, r64	64	lock and qword ptr [rsi + 16], rcx	AF	765	764	own case
+atomics	lock and	F0 REX.W 81 /4 id	m64, imm32	64	lock and qword ptr [rsi + 16], 0x12345678	AF	765	764	own case
+atomics	lock and	F0 REX.W 83 /4 ib	m64, imm8	64	lock and qword ptr [rsi + 16], -5	AF	765	764	own case
+atomics	lock sub	F0 28 /r	m8, r8	8	lock sub byte ptr [rsi + 16], cl			1974	own case
+atomics	lock sub	F0 80 /5 ib	m8, imm8	8	lock sub byte ptr [rsi + 16], 5			1974	own case
+atomics	lock sub	F0 66 29 /r	m16, r16	16	lock sub word ptr [rsi + 16], cx			1974	own case
+atomics	lock sub	F0 66 81 /5 iw	m16, imm16	16	lock sub word ptr [rsi + 16], 0x1234			1974	own case
+atomics	lock sub	F0 66 83 /5 ib	m16, imm8	16	lock sub word ptr [rsi + 16], -5			1974	own case
+atomics	lock sub	F0 29 /r	m32, r32	32	lock sub dword ptr [rsi + 16], ecx			1974	own case
+atomics	lock sub	F0 81 /5 id	m32, imm32	32	lock sub dword ptr [rsi + 16], 0x12345678			1974	own case
+atomics	lock sub	F0 83 /5 ib	m32, imm8	32	lock sub dword ptr [rsi + 16], -5			1974	own case
+atomics	lock sub	F0 REX.W 29 /r	m64, r64	64	lock sub qword ptr [rsi + 16], rcx			1974	own case
+atomics	lock sub	F0 REX.W 81 /5 id	m64, imm32	64	lock sub qword ptr [rsi + 16], 0x12345678			1974	own case
+atomics	lock sub	F0 REX.W 83 /5 ib	m64, imm8	64	lock sub qword ptr [rsi + 16], -5			1974	own case
+atomics	lock xor	F0 30 /r	m8, r8	8	lock xor byte ptr [rsi + 16], cl	AF	2874	2873	own case
+atomics	lock xor	F0 80 /6 ib	m8, imm8	8	lock xor byte ptr [rsi + 16], 5	AF	2874	2873	own case
+atomics	lock xor	F0 66 31 /r	m16, r16	16	lock xor word ptr [rsi + 16], cx	AF	2874	2873	own case
+atomics	lock xor	F0 66 81 /6 iw	m16, imm16	16	lock xor word ptr [rsi + 16], 0x1234	AF	2874	2873	own case
+atomics	lock xor	F0 66 83 /6 ib	m16, imm8	16	lock xor word ptr [rsi + 16], -5	AF	2874	2873	own case
+atomics	lock xor	F0 31 /r	m32, r32	32	lock xor dword ptr [rsi + 16], ecx	AF	2874	2873	own case
+atomics	lock xor	F0 81 /6 id	m32, imm32	32	lock xor dword ptr [rsi + 16], 0x12345678	AF	2874	2873	own case
+atomics	lock xor	F0 83 /6 ib	m32, imm8	32	lock xor dword ptr [rsi + 16], -5	AF	2874	2873	own case
+atomics	lock xor	F0 REX.W 31 /r	m64, r64	64	lock xor qword ptr [rsi + 16], rcx	AF	2874	2873	own case
+atomics	lock xor	F0 REX.W 81 /6 id	m64, imm32	64	lock xor qword ptr [rsi + 16], 0x12345678	AF	2874	2873	own case
+atomics	lock xor	F0 REX.W 83 /6 ib	m64, imm8	64	lock xor qword ptr [rsi + 16], -5	AF	2874	2873	own case
+atomics	lock inc	F0 FE /0	m8	8	lock inc byte ptr [rsi + 16]			1161	own case
+atomics	lock dec	F0 FE /1	m8	8	lock dec byte ptr [rsi + 16]			966	own case
+atomics	lock not	F0 F6 /2	m8	8	lock not byte ptr [rsi + 16]			1450	own case
+atomics	lock neg	F0 F6 /3	m8	8	lock neg byte ptr [rsi + 16]			1447	own case
+atomics	xadd	0F C0 /r	r8, r8	8	xadd cl, dl			2860	i7-920 358H i7-8700K 9950X3D
+atomics	xadd	0F C0 /r	m8, r8	8	xadd byte ptr [rsi + 16], cl			2860	358H i7-8700K
+atomics	lock xadd	F0 0F C0 /r	m8, r8	8	lock xadd byte ptr [rsi + 16], cl			2860	own case
+atomics	cmpxchg	0F B0 /r	r8, r8	8	cmpxchg cl, dl			898	i7-920 358H i7-8700K 9950X3D
+atomics	cmpxchg	0F B0 /r	m8, r8	8	cmpxchg byte ptr [rsi + 16], cl			898	358H i7-8700K
+atomics	lock cmpxchg	F0 0F B0 /r	m8, r8	8	lock cmpxchg byte ptr [rsi + 16], cl			898	own case
+atomics	xchg	86 /r	m8, r8	8	xchg byte ptr [rsi + 16], cl			2865	358H i7-8700K
+atomics	lock xchg	F0 86 /r	m8, r8	8	lock xchg byte ptr [rsi + 16], cl			2865	own case
+atomics	lock inc	F0 66 FF /0	m16	16	lock inc word ptr [rsi + 16]			1161	own case
+atomics	lock dec	F0 66 FF /1	m16	16	lock dec word ptr [rsi + 16]			966	own case
+atomics	lock not	F0 66 F7 /2	m16	16	lock not word ptr [rsi + 16]			1450	own case
+atomics	lock neg	F0 66 F7 /3	m16	16	lock neg word ptr [rsi + 16]			1447	own case
+atomics	xadd	66 0F C1 /r	r16, r16	16	xadd cx, dx			2860	i7-920 358H i7-8700K 9950X3D
+atomics	xadd	66 0F C1 /r	m16, r16	16	xadd word ptr [rsi + 16], cx			2860	358H i7-8700K
+atomics	lock xadd	F0 66 0F C1 /r	m16, r16	16	lock xadd word ptr [rsi + 16], cx			2860	own case
+atomics	cmpxchg	66 0F B1 /r	r16, r16	16	cmpxchg cx, dx			898	i7-920 358H i7-8700K 9950X3D
+atomics	cmpxchg	66 0F B1 /r	m16, r16	16	cmpxchg word ptr [rsi + 16], cx			898	358H i7-8700K
+atomics	lock cmpxchg	F0 66 0F B1 /r	m16, r16	16	lock cmpxchg word ptr [rsi + 16], cx			898	own case
+atomics	xchg	66 87 /r	m16, r16	16	xchg word ptr [rsi + 16], cx			2865	358H i7-8700K
+atomics	lock xchg	F0 66 87 /r	m16, r16	16	lock xchg word ptr [rsi + 16], cx			2865	own case
+atomics	lock inc	F0 FF /0	m32	32	lock inc dword ptr [rsi + 16]			1161	own case
+atomics	lock dec	F0 FF /1	m32	32	lock dec dword ptr [rsi + 16]			966	own case
+atomics	lock not	F0 F7 /2	m32	32	lock not dword ptr [rsi + 16]			1450	own case
+atomics	lock neg	F0 F7 /3	m32	32	lock neg dword ptr [rsi + 16]			1447	own case
+atomics	xadd	0F C1 /r	r32, r32	32	xadd ecx, edx			2860	i7-920 358H i7-8700K 9950X3D
+atomics	xadd	0F C1 /r	m32, r32	32	xadd dword ptr [rsi + 16], ecx			2860	358H i7-8700K
+atomics	lock xadd	F0 0F C1 /r	m32, r32	32	lock xadd dword ptr [rsi + 16], ecx			2860	own case
+atomics	cmpxchg	0F B1 /r	r32, r32	32	cmpxchg ecx, edx			898	i7-920 358H i7-8700K 9950X3D
+atomics	cmpxchg	0F B1 /r	m32, r32	32	cmpxchg dword ptr [rsi + 16], ecx			898	358H i7-8700K
+atomics	lock cmpxchg	F0 0F B1 /r	m32, r32	32	lock cmpxchg dword ptr [rsi + 16], ecx			898	own case
+atomics	xchg	87 /r	m32, r32	32	xchg dword ptr [rsi + 16], ecx			2865	358H i7-8700K
+atomics	lock xchg	F0 87 /r	m32, r32	32	lock xchg dword ptr [rsi + 16], ecx			2865	own case
+atomics	lock inc	F0 REX.W FF /0	m64	64	lock inc qword ptr [rsi + 16]			1161	own case
+atomics	lock dec	F0 REX.W FF /1	m64	64	lock dec qword ptr [rsi + 16]			966	own case
+atomics	lock not	F0 REX.W F7 /2	m64	64	lock not qword ptr [rsi + 16]			1450	own case
+atomics	lock neg	F0 REX.W F7 /3	m64	64	lock neg qword ptr [rsi + 16]			1447	own case
+atomics	xadd	REX.W 0F C1 /r	r64, r64	64	xadd rcx, rdx			2860	i7-920 358H i7-8700K 9950X3D
+atomics	xadd	REX.W 0F C1 /r	m64, r64	64	xadd qword ptr [rsi + 16], rcx			2860	358H i7-8700K
+atomics	lock xadd	F0 REX.W 0F C1 /r	m64, r64	64	lock xadd qword ptr [rsi + 16], rcx			2860	own case
+atomics	cmpxchg	REX.W 0F B1 /r	r64, r64	64	cmpxchg rcx, rdx			898	i7-920 358H i7-8700K 9950X3D
+atomics	cmpxchg	REX.W 0F B1 /r	m64, r64	64	cmpxchg qword ptr [rsi + 16], rcx			898	358H i7-8700K
+atomics	lock cmpxchg	F0 REX.W 0F B1 /r	m64, r64	64	lock cmpxchg qword ptr [rsi + 16], rcx			898	own case
+atomics	xchg	REX.W 87 /r	m64, r64	64	xchg qword ptr [rsi + 16], rcx			2865	358H i7-8700K
+atomics	lock xchg	F0 REX.W 87 /r	m64, r64	64	lock xchg qword ptr [rsi + 16], rcx			2865	own case
+atomics	lock bts	F0 66 0F AB /r	m16, r16	16	lock bts word ptr [rsi + 16], dx	OF SF AF PF	822	822	own case
+atomics	lock bts	F0 66 0F BA /5 ib	m16, imm8	16	lock bts word ptr [rsi + 16], 5	OF SF AF PF	822	822	own case
+atomics	lock btr	F0 66 0F B3 /r	m16, r16	16	lock btr word ptr [rsi + 16], dx	OF SF AF PF	820	820	own case
+atomics	lock btr	F0 66 0F BA /6 ib	m16, imm8	16	lock btr word ptr [rsi + 16], 5	OF SF AF PF	820	820	own case
+atomics	lock btc	F0 66 0F BB /r	m16, r16	16	lock btc word ptr [rsi + 16], dx	OF SF AF PF	818	818	own case
+atomics	lock btc	F0 66 0F BA /7 ib	m16, imm8	16	lock btc word ptr [rsi + 16], 5	OF SF AF PF	818	818	own case
+atomics	lock bts	F0 0F AB /r	m32, r32	32	lock bts dword ptr [rsi + 16], edx	OF SF AF PF	822	822	own case
+atomics	lock bts	F0 0F BA /5 ib	m32, imm8	32	lock bts dword ptr [rsi + 16], 5	OF SF AF PF	822	822	own case
+atomics	lock btr	F0 0F B3 /r	m32, r32	32	lock btr dword ptr [rsi + 16], edx	OF SF AF PF	820	820	own case
+atomics	lock btr	F0 0F BA /6 ib	m32, imm8	32	lock btr dword ptr [rsi + 16], 5	OF SF AF PF	820	820	own case
+atomics	lock btc	F0 0F BB /r	m32, r32	32	lock btc dword ptr [rsi + 16], edx	OF SF AF PF	818	818	own case
+atomics	lock btc	F0 0F BA /7 ib	m32, imm8	32	lock btc dword ptr [rsi + 16], 5	OF SF AF PF	818	818	own case
+atomics	lock bts	F0 REX.W 0F AB /r	m64, r64	64	lock bts qword ptr [rsi + 16], rdx	OF SF AF PF	822	822	own case
+atomics	lock bts	F0 REX.W 0F BA /5 ib	m64, imm8	64	lock bts qword ptr [rsi + 16], 5	OF SF AF PF	822	822	own case
+atomics	lock btr	F0 REX.W 0F B3 /r	m64, r64	64	lock btr qword ptr [rsi + 16], rdx	OF SF AF PF	820	820	own case
+atomics	lock btr	F0 REX.W 0F BA /6 ib	m64, imm8	64	lock btr qword ptr [rsi + 16], 5	OF SF AF PF	820	820	own case
+atomics	lock btc	F0 REX.W 0F BB /r	m64, r64	64	lock btc qword ptr [rsi + 16], rdx	OF SF AF PF	818	818	own case
+atomics	lock btc	F0 REX.W 0F BA /7 ib	m64, imm8	64	lock btc qword ptr [rsi + 16], 5	OF SF AF PF	818	818	own case
+atomics	cmpxchg8b	0F C7 /1	m64	64	cmpxchg8b qword ptr [rsi + 16]			900	own case
+atomics	lock cmpxchg8b	F0 0F C7 /1	m64	64	lock cmpxchg8b qword ptr [rsi + 16]			900	own case
+atomics	cmpxchg16b	REX.W 0F C7 /1	m128	128	cmpxchg16b xmmword ptr [rsi + 16]			900	own case
+atomics	lock cmpxchg16b	F0 REX.W 0F C7 /1	m128	128	lock cmpxchg16b xmmword ptr [rsi + 16]			900	own case
+atomics	mfence	0F AE F0		-	mfence			1304	own case
+atomics	lfence	0F AE E8		-	lfence			1256	own case
+atomics	sfence	0F AE F8		-	sfence			1917	own case
+misc	nop	90		-	nop			1449	i7-920 358H i7-8700K 9950X3D
+misc	pause	F3 90		-	pause			1515	own case
+misc	xlatb	D7		-	xlatb			2871	own case
+misc	cpuid	0F A2		-	cpuid			907	i7-920 358H i7-8700K 9950X3D
+misc	rdtsc	0F 31		-	rdtsc			1850	own case
+misc	rdtscp	0F 01 F9		-	rdtscp			1848	own case
+misc	rdpmc	0F 33		-	rdpmc			1840	own case
+misc	syscall	0F 05		-	syscall			1988	own case
+misc	int3	CC		-	int3			1171	own case
+misc	int1	F1		-	.byte 0xf1 # int1			1171	own case
+misc	ud2	0F 0B		-	ud2			2026	own case
+misc	hlt	F4		-	hlt			1143	own case
+misc	cli	FA		-	cli			852	own case
+misc	sti	FB		-	sti			1963	own case
+misc	endbr64	F3 0F 1E FA		-	endbr64			992	own case
+misc	int	CD ib	imm8	-	int 0x80			1171	own case
+misc	nop	66 0F 1F /0	r16	16	nop cx			1449	own case
+misc	nop	66 0F 1F /0	m16	16	nop word ptr [rsi + 16]			1449	own case
+misc	nop	0F 1F /0	r32	32	nop ecx			1449	own case
+misc	nop	0F 1F /0	m32	32	nop dword ptr [rsi + 16]			1449	own case
+misc	nop	REX.W 0F 1F /0	r64	64	nop rcx			1449	own case
+misc	nop	REX.W 0F 1F /0	m64	64	nop qword ptr [rsi + 16]			1449	own case
+misc	prefetchnta	0F 18 /0	m8	8	prefetchnta byte ptr [rsi + 16]			1703	own case
+misc	prefetcht0	0F 18 /1	m8	8	prefetcht0 byte ptr [rsi + 16]			1703	own case
+misc	prefetcht1	0F 18 /2	m8	8	prefetcht1 byte ptr [rsi + 16]			1703	own case
+misc	prefetcht2	0F 18 /3	m8	8	prefetcht2 byte ptr [rsi + 16]			1703	own case
+misc	prefetchw	0F 0D /1	m8	8	prefetchw byte ptr [rsi + 16]			1705	own case
+misc	clflush	0F AE /7	m8	8	clflush byte ptr [rsi + 16]			848	own case
+misc	fxsave	0F AE /0	m512byte	4096	fxsave [rsi + 16]			1116	own case
+misc	fxsave64	REX.W 0F AE /0	m512byte	4096	fxsave64 [rsi + 16]			1116	own case
+misc	fxrstor	0F AE /1	m512byte	4096	fxrstor [rsi + 16]			1113	own case
+misc	fxrstor64	REX.W 0F AE /1	m512byte	4096	fxrstor64 [rsi + 16]			1113	own case
+misc	in	E4 ib	al, imm8	8	in al, 5			1159	own case
+misc	out	E6 ib	imm8, al	8	out 5, al			1460	own case
+misc	in	EC	al, dx	8	in al, dx			1159	own case
+misc	out	EE	dx, al	8	out dx, al			1460	own case
+misc	in	ED	eax, dx	32	in eax, dx			1159	own case
+misc	out	EF	dx, eax	32	out dx, eax			1460	own case
+misc	mov	8C /r	r32, sreg	32	mov ecx, fs			1317	own case
+misc	mov	8E /r	sreg, r32	16	mov fs, ecx			1317	own case

@@ -1,0 +1,166 @@
+--- a/src/ld/LinkEditClassic.hpp
++++ b/src/ld/LinkEditClassic.hpp
+@@ -1742,6 +1742,39 @@
+ 			relocs.push_back(reloc1);
+ 			break;
+ 
++		case ld::Fixup::kindStorePPCLongBranch24:
++			// as Apple's ld -r writes it: not pc-relative, the pair holds the target's address or, for an
++			// external one, the addend
++			if ( !external && (entry.toAddend != 0) ) {
++				// use scattered reloc if target offset is non-zero
++				sreloc1->set_r_scattered(true);
++				sreloc1->set_r_pcrel(false);
++				sreloc1->set_r_length(2);
++				sreloc1->set_r_type(PPC_RELOC_JBSR);
++				sreloc1->set_r_address(address);
++				sreloc1->set_r_value(entry.toTarget->finalAddress());
++			}
++			else {
++				reloc1.set_r_address(address);
++				reloc1.set_r_symbolnum(symbolNum);
++				reloc1.set_r_pcrel(false);
++				reloc1.set_r_length(2);
++				reloc1.set_r_extern(external);
++				reloc1.set_r_type(PPC_RELOC_JBSR);
++			}
++			if ( external )
++				reloc2.set_r_address(entry.toAddend);
++			else
++				reloc2.set_r_address(entry.toTarget->finalAddress()+entry.toAddend);
++			reloc2.set_r_symbolnum(0);
++			reloc2.set_r_pcrel(false);
++			reloc2.set_r_length(2);
++			reloc2.set_r_extern(false);
++			reloc2.set_r_type(PPC_RELOC_PAIR);
++			relocs.push_back(reloc1);
++			relocs.push_back(reloc2);
++			break;
++
+ 		case ld::Fixup::kindStorePPCBranch14:
+ 			if ( !external && (entry.toAddend != 0) ) {
+ 				// use scattered reloc if target offset is non-zero
+@@ -2001,6 +2034,39 @@
+ 				reloc1.set_r_type(PPC_RELOC_BR24);
+ 			}
+ 			relocs.push_back(reloc1);
++			break;
++
++		case ld::Fixup::kindStorePPCLongBranch24:
++			// as Apple's ld -r writes it: not pc-relative, the pair holds the target's address or, for an
++			// external one, the addend
++			if ( !external && (entry.toAddend != 0) ) {
++				// use scattered reloc if target offset is non-zero
++				sreloc1->set_r_scattered(true);
++				sreloc1->set_r_pcrel(false);
++				sreloc1->set_r_length(2);
++				sreloc1->set_r_type(PPC_RELOC_JBSR);
++				sreloc1->set_r_address(address);
++				sreloc1->set_r_value(entry.toTarget->finalAddress());
++			}
++			else {
++				reloc1.set_r_address(address);
++				reloc1.set_r_symbolnum(symbolNum);
++				reloc1.set_r_pcrel(false);
++				reloc1.set_r_length(2);
++				reloc1.set_r_extern(external);
++				reloc1.set_r_type(PPC_RELOC_JBSR);
++			}
++			if ( external )
++				reloc2.set_r_address(entry.toAddend);
++			else
++				reloc2.set_r_address(entry.toTarget->finalAddress()+entry.toAddend);
++			reloc2.set_r_symbolnum(0);
++			reloc2.set_r_pcrel(false);
++			reloc2.set_r_length(2);
++			reloc2.set_r_extern(false);
++			reloc2.set_r_type(PPC_RELOC_PAIR);
++			relocs.push_back(reloc1);
++			relocs.push_back(reloc2);
+ 			break;
+ 
+ 		case ld::Fixup::kindStorePPCBranch14:
+--- a/src/ld/OutputFile.cpp
++++ b/src/ld/OutputFile.cpp
+@@ -1512,6 +1512,10 @@
+ 					accumulator = 0;
+ 				// fall into kindStorePPCBranch24 case
+ 			case ld::Fixup::kindStorePPCBranch24:
++			case ld::Fixup::kindStorePPCLongBranch24:
++				// with -r the branch still goes to its stub, in the same atom; the relocation names the real target
++				if ( (fit->kind == ld::Fixup::kindStorePPCLongBranch24) && (_options.outputKind() == Options::kObjectFile) )
++					break;
+ 				delta = accumulator - (atom->finalAddress() + fit->offsetInAtom);
+ 				rangeCheckPPCBranch24(delta, state, atom, fit);
+ 				instruction = get32BE(fixUpLocation);
+@@ -2426,6 +2430,7 @@
+ 		case ld::Fixup::kindStoreThumbBranch22:
+ 		case ld::Fixup::kindStoreARMLoad12:
+ 		case ld::Fixup::kindStorePPCBranch24:
++		case ld::Fixup::kindStorePPCLongBranch24:
+ 		case ld::Fixup::kindStorePPCBranch14:
+ 		case ld::Fixup::kindStorePPCPicLow14:
+ 		case ld::Fixup::kindStorePPCPicLow16:
+--- a/src/ld/ld.hpp
++++ b/src/ld/ld.hpp
+@@ -319,7 +319,7 @@
+ 					kindStoreARMLow16, kindStoreARMHigh16, 
+ 					kindStoreThumbLow16, kindStoreThumbHigh16, 
+ 					// PowerPC specific store kinds
+-					kindStorePPCBranch24, kindStorePPCBranch14,
++					kindStorePPCBranch24, kindStorePPCLongBranch24, kindStorePPCBranch14,
+ 					kindStorePPCPicLow14, kindStorePPCPicLow16, kindStorePPCPicHigh16AddLow, 
+ 					kindStorePPCAbsLow14, kindStorePPCAbsLow16, kindStorePPCAbsHigh16AddLow, kindStorePPCAbsHigh16, 
+ 					// dtrace probes
+--- a/src/ld/parsers/macho_relocatable_file.cpp
++++ b/src/ld/parsers/macho_relocatable_file.cpp
+@@ -5850,19 +5850,23 @@
+ 				}
+ 				break;
+ 			case PPC_RELOC_JBSR:
+-				// this is from -mlong-branch codegen.  We ignore the jump island and make reference to the real target
++				// this is from -mlong-branch codegen: the instruction branches to a stub in the same function, which jumps
++				// to the target from any distance.  With -r both stay, else the branch goes to the real target.
+ 				if ( nextReloc->r_type() != PPC_RELOC_PAIR ) 
+ 					throw "PPC_RELOC_JBSR missing following pair";
+-				if ( !parser._hasLongBranchStubs )
+-					warning("object file compiled with -mlong-branch which is no longer needed. "
+-							"To remove this warning, recompile without -mlong-branch: %s", parser._path);
+-				parser._hasLongBranchStubs = true;
+ 				result = true;
++				displacement = (instruction & 0x03FFFFFC);
++				if ( (displacement & 0x02000000) != 0 )
++					displacement |= 0xFC000000;
++				if ( this->findAtomByAddress(srcAddr + displacement) != src.atom )
++					throw "PPC_RELOC_JBSR whose stub is not in the same function";
+ 				if ( reloc->r_extern() ) {
+-					throw "PPC_RELOC_JBSR should not be using an external relocation";
++					target.addend = nextReloc->r_address();
+ 				}
+-				parser.findTargetFromAddressAndSectionNum(nextReloc->r_address(), reloc->r_symbolnum(), target);
+-				parser.addFixups(src, ld::Fixup::kindStorePPCBranch24, target);
++				else {
++					parser.findTargetFromAddressAndSectionNum(nextReloc->r_address(), reloc->r_symbolnum(), target);
++				}
++				parser.addFixups(src, ld::Fixup::kindStorePPCLongBranch24, target);
+ 				break;
+ 			default:
+ 				warning("unknown relocation type %d", reloc->r_type());
+--- a/src/ld/passes/branch_island.cpp
++++ b/src/ld/passes/branch_island.cpp
+@@ -304,6 +304,7 @@
+ 
+ 	switch ( kind ) {
+ 		case ld::Fixup::kindStorePPCBranch24:
++		case ld::Fixup::kindStorePPCLongBranch24:
+ 		case ld::Fixup::kindStoreTargetAddressPPCBranch24:
+ 			return new PPCBranchIslandAtom(name, nextTarget, finalTarget);
+ 			break;
+@@ -507,6 +508,7 @@
+ 					addend = fit->u.addend;
+ 					break;
+ 				case ld::Fixup::kindStorePPCBranch24:
++				case ld::Fixup::kindStorePPCLongBranch24:
+ 				case ld::Fixup::kindStoreTargetAddressPPCBranch24:
+ 				case ld::Fixup::kindStoreARMBranch24:
+ 				case ld::Fixup::kindStoreThumbBranch22:

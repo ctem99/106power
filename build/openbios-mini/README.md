@@ -48,6 +48,8 @@ Test: `tests/p6/openbios_build.sh` builds `powernv` from a clean `work/` and `mi
 | `patches/powernv/0007`–`0011` | The 970-class Apple device tree of src/p6-firmware/tree-970.txt, as the PowerMac7,2 boot ROM builds it: skiboot's flattened tree read in place (`fdt.c`); then, in `tree970.c`, the root (model, compatible, cells, bus clock), a `PowerPC,970` node per thread skiboot reports, `/memory` reg from skiboot's memory nodes, `/chosen`, the aliases and `/openprom` model. |
 | `patches/powernv/0012` | `flush_icache_range` and `flush_dcache_range` count their steps in the 128-byte lines they step by; the xbox360 original goes on past the end of the range. |
 | `patches/powernv/0013` | The start of the Mac OS X kernel in the initrd (`macosx.c`, `powernv_start_kernel` in `start.S`): "Starting a kernel" below. |
+| `patches/powernv/0014` | The interrupt controllers in the 970-class tree (src/p6-firmware/tree-970.txt): skiboot's interrupt sources node, its presenter nodes and the PSI bridges, copied as root children with `interrupt-parent` translated to this tree's phandle, and the root's unit addresses written `hi,lo`. Without an `interrupt-parent` xnu takes the machine for an Old World Mac and reads a 68k ROM at 0xFFC00010 (`tests/p6/apple_platform.sh`). |
+| `patches/powernv/0020` | `boot` also takes a bundle: the kernel with a driver package and a memory disk in one initrd ("Starting a kernel" below). |
 
 ## Starting a kernel (powernv)
 
@@ -56,14 +58,21 @@ P7); `setenv boot-args <args>` before it gives the kernel's command line. Withou
 `boot-device`. The kernel is a thin ppc Mach-O or a fat file with a ppc slice, and it is not changed in memory (D29). An
 initrd that is not one, or that does not fit, is reported and the prompt comes back ("Aborted.").
 
-In memory: the segments at their addresses, `boot_args` (Version 2) on the next page, the flattened device tree on the one
+The initrd may also be a bundle, which `src/p6-firmware/bundle.py -o <bundle> [--drivers <mkext>] [--disk <image>]
+<kernel>` makes (at most 128 MiB, what QEMU takes): the kernel with a driver package, a disk image, or both. The layer
+puts them on the pages after the kernel's last segment, before `boot_args`, where xnu maps them and takes no free memory
+from (the reason in patch 0020), and names them in `/chosen/memory-map`: `DriversPackage-<address>` and `RAMDisk`, which
+xnu makes `/dev/md0`. A bundle shorter than its header says is refused.
+
+In memory, for a kernel alone: the segments at their addresses, `boot_args` (Version 2) on the next page, the flattened device tree on the one
 after, then `topOfKernelData`; the frame buffer (1024 x 768 x 32) at 0x1e000000. The kernel's memory banks leave out
 skiboot's memory, the payload's and OpenBIOS's (0x20000000–0x20d00000), the frame buffer and a G5's I/O hole
 (0x80000000–0xffffffff), and are cut so that xnu can map each as one block. The
 initrd must lie between 0x1e300000 and 2 GiB, where OpenBIOS reads it. A kernel that returns, as xnu does on a processor
 its `processor_types` does not know, ends in the line "the kernel returned (PVR ...), halted".
 
-Test: `tests/p6/kernel_entry.sh` stops the 10A190 kernel at its entry and checks registers, `boot_args` and tree.
+Test: `tests/p6/kernel_entry.sh` stops the 10A190 kernel at its entry and checks registers, `boot_args` and tree;
+`tests/p6/bundle.sh` does so with bundles and compares the driver package and the disk in memory.
 
 ## Outputs
 
