@@ -7,6 +7,7 @@
 # The firmware and the boot command are ppc-osx-vgpu's (R/tools/qemu/ppc-osx-vgpu/ppcosx, cmd_run: the Radeon in slot 0xe,
 # where its OpenBIOS makes the node QEMU,VGA; the card's identity properties; its NDRV through QEMU_PPC_NDRV), the QEMU the
 # project's fork. -icount shift=auto as src/p2-guests/powerdarwin.sh has it (QEMU's clock stepping back panics xnu).
+# P4_AGP=off makes the slot one without AGP, as every slot of qemu powernv8 is (default on).
 # Exits with QEMU's status.
 set -euo pipefail
 [ $# -ge 3 ] || { sed -n '4,7p' "$0" >&2; exit 2; }

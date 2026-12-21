@@ -3,7 +3,7 @@
  *
  * The provider is the node /pciex of the firmware layer (build/openbios-mini/patches/powernv/0030, pci.c), which has numbered
  * the buses, placed the BARs and opened the bridges. IOPCIBridge makes the devices from the node's children
- * (IOPCIFamily-34 IOPCIBridge.cpp probeBus); this class gives it configuration space and the memory window.
+ * (IOPCIFamily-110 IOPCIBridge.cpp probeBus); this class gives it configuration space and the memory window.
  *
  * Configuration space: the PHB's registers PHB_CONFIG_ADDRESS (0x140) and PHB_CONFIG_DATA (0x130), used as skiboot uses them
  * (hw/phb3.c PHB3_PCI_CFG_READ, include/phb3-regs.h lines 25-34): the address as one doubleword, enable, bus, device,

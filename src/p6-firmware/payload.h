@@ -95,7 +95,9 @@ name:						\
  * powernv.h): at the image base + 0x10, big-endian; OpenBIOS sets magic and version, the payload fills
  * the rest before it enters the image in 32-bit big-endian mode with MSR[HV] set. The console hooks are
  * 32-bit SysV-ABI functions int f(char *buf, int len) returning the bytes moved, 0 for none now, a
- * negative value on an error; opal_call is int f(const uint64_t args[7], uint32_t token), any OPAL call. The same layout under -m64 and -m32 (each 64-bit field 8-aligned).
+ * negative value on an error; opal_call, from version 2 on, is int f(const uint64_t args[7], uint32_t token), any
+ * OPAL call; a version 1 image ends at 0xb8 and is not written there. The same layout under -m64 and -m32 (each
+ * 64-bit field 8-aligned).
  */
 #define OFW_TABLE_OFFSET	0x10
 #define OFW_TABLE_MAGIC		0x504e4f46	/* "PNOF" */
