@@ -1,5 +1,5 @@
 /*
- * P6 firmware layer: OPAL calls from 32-bit mode, src/p13-payload/opal32.S unchanged but for this line.
+ * P6 firmware layer: OPAL calls from 32-bit mode, src/p13-payload/opal32.S with p32_opal_call64 added.
  *
  * OPAL is entered "64bit HV real mode", big-endian (R/tools/ibmpower/skiboot-derived/772e6168cf8a/
  * doc/opal-spec.rst lines 162-169), and opal_entry does not switch to 64-bit mode itself: in a
@@ -17,6 +17,9 @@
  *
  * int32_t p32_opal_call(uint32_t token, uint32_t a0, uint32_t a1, uint32_t a2)
  * returns the low word of OPAL's 64-bit return value (OPAL's return codes fit in it).
+ *
+ * int32_t p32_opal_call64(const uint64_t args[7], uint32_t token)
+ * is the same call with seven whole 64-bit arguments from memory, OpenBIOS's opal_call hook (payload.h).
  */
 #define FRAME	32	/* 0 back chain, 8 CR, 12 r2, 16 r31; LR goes to FRAME+4, the caller's slot */
 
@@ -37,6 +40,7 @@ p32_opal_call:
 	clrldi	%r3, %r4, 32
 	clrldi	%r4, %r5, 32
 	clrldi	%r5, %r6, 32
+.Lcall:
 	lis	%r12, p32_opal_entry@ha
 	addi	%r12, %r12, p32_opal_entry@l
 	ld	%r12, 0(%r12)
@@ -64,3 +68,26 @@ p32_opal_call:
 	addi	%r1, %r1, FRAME
 	blr
 	.size	p32_opal_call, . - p32_opal_call
+
+	.globl	p32_opal_call64
+	.type	p32_opal_call64, @function
+p32_opal_call64:
+	stwu	%r1, -FRAME(%r1)
+	mflr	%r0
+	stw	%r0, FRAME+4(%r1)
+	mfcr	%r0
+	stw	%r0, 8(%r1)
+	stw	%r2, 12(%r1)
+	stw	%r31, 16(%r1)
+
+	clrldi	%r0, %r4, 32		/* token */
+	mr	%r11, %r3
+	ld	%r3, 0(%r11)
+	ld	%r4, 8(%r11)
+	ld	%r5, 16(%r11)
+	ld	%r6, 24(%r11)
+	ld	%r7, 32(%r11)
+	ld	%r8, 40(%r11)
+	ld	%r9, 48(%r11)
+	b	.Lcall
+	.size	p32_opal_call64, . - p32_opal_call64

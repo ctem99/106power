@@ -519,8 +519,8 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry)
 	line_hex(&l, (uint64_t)p6_ofw_entry);
 	line_end(&l);
 	if (ofw_len < OFW_TABLE_OFFSET + sizeof(*t) || t->magic != OFW_TABLE_MAGIC ||
-	    t->version != OFW_TABLE_VERSION)
-		fail("no entry table PNOF version 1 at OpenBIOS's base + 0x10");
+	    t->version < 1 || t->version > OFW_TABLE_VERSION)
+		fail("no entry table PNOF version 1 or 2 at OpenBIOS's base + 0x10");
 
 	/* memory */
 	for (i = 0; i < in.nmem; i++)

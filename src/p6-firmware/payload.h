@@ -95,11 +95,13 @@ name:						\
  * powernv.h): at the image base + 0x10, big-endian; OpenBIOS sets magic and version, the payload fills
  * the rest before it enters the image in 32-bit big-endian mode with MSR[HV] set. The console hooks are
  * 32-bit SysV-ABI functions int f(char *buf, int len) returning the bytes moved, 0 for none now, a
- * negative value on an error. The same layout under -m64 and -m32 (each 64-bit field 8-aligned).
+ * negative value on an error; opal_call, from version 2 on, is int f(const uint64_t args[7], uint32_t token), any
+ * OPAL call; a version 1 image ends at 0xb8 and is not written there. The same layout under -m64 and -m32 (each
+ * 64-bit field 8-aligned).
  */
 #define OFW_TABLE_OFFSET	0x10
 #define OFW_TABLE_MAGIC		0x504e4f46	/* "PNOF" */
-#define OFW_TABLE_VERSION	1
+#define OFW_TABLE_VERSION	2
 #define OFW_MAX_RESERVED	8
 
 #ifndef __ASSEMBLER__
@@ -122,14 +124,17 @@ struct ofw_table {
 	uint32_t timebase_freq;		/* 0x30 Hz, 0: OpenBIOS's default */
 	uint32_t nr_reserved;		/* 0x34 */
 	struct ofw_range reserved[OFW_MAX_RESERVED];	/* 0x38 */
+	uint32_t opal_call;		/* 0xb8 */
+	uint32_t pad;			/* 0xbc */
 };
 
-_Static_assert(sizeof(struct ofw_table) == 0xb8, "entry table size");
+_Static_assert(sizeof(struct ofw_table) == 0xc0, "entry table size");
 _Static_assert(__builtin_offsetof(struct ofw_table, console_read) == 0x0c, "console_read");
 _Static_assert(__builtin_offsetof(struct ofw_table, ram_size) == 0x10, "ram_size");
 _Static_assert(__builtin_offsetof(struct ofw_table, fdt) == 0x28, "fdt");
 _Static_assert(__builtin_offsetof(struct ofw_table, timebase_freq) == 0x30, "timebase_freq");
 _Static_assert(__builtin_offsetof(struct ofw_table, reserved) == 0x38, "reserved");
+_Static_assert(__builtin_offsetof(struct ofw_table, opal_call) == 0xb8, "opal_call");
 #endif
 
 #endif /* P6_PAYLOAD_H */

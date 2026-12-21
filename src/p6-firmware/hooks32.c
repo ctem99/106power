@@ -28,6 +28,7 @@ int32_t p32_opal_call(uint32_t token, uint32_t a0, uint32_t a1, uint32_t a2);
 void p32_main(uint32_t ofw_entry, uint32_t table);
 int p32_console_write(const char *buf, int len);
 int p32_console_read(char *buf, int len);
+int32_t p32_opal_call64(const uint64_t *args, uint32_t token);	/* opal32.S */
 
 /* Called by the compiler for block copies and clears; the build turns off loop-to-call rewriting. */
 void *memcpy(void *dst, const void *src, size_t n)
@@ -156,6 +157,8 @@ void p32_main(uint32_t ofw_entry, uint32_t table)
 
 	t->console_write = (uint32_t)p32_console_write;
 	t->console_read = (uint32_t)p32_console_read;
+	if (t->version >= 2)
+		t->opal_call = (uint32_t)p32_opal_call64;
 
 	read_msr(&msr_hi, &msr_lo);
 	l.len = 0;
