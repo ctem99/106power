@@ -1,0 +1,36 @@
+#!/bin/bash
+# Starts the cross gdb on a ppc xnu kernel running in QEMU, with the kernel's function names
+# (names.py) and the commands xnu-where, xnu-panic and xnu-regs (xnu.py).
+#
+#   gdb.sh <port> <kernel> [gdb's arguments]
+#
+# <port>: the TCP port on this Mac of QEMU's gdb stub (`-gdb tcp:127.0.0.1:<port>`, or 1234 with `-s`); attaching
+# stops the machine. <kernel>: the ppc mach_kernel the machine runs, thin or fat. Further arguments go to gdb after
+# the attach, so `-batch -x <script>` runs a script. Breakpoints in the kernel: `hbreak <function>`.
+# Exits with gdb's status; 2 on wrong arguments, a missing tool or a port nobody listens on, 1 when the kernel
+# has no names to give.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ $# -lt 2 ] || [[ ! $1 =~ ^[0-9]+$ ]]; then
+  echo "usage: gdb.sh <port> <kernel> [gdb's arguments]" >&2; exit 2
+fi
+port=$1; kernel=$2; shift 2
+
+# Host builds by architecture (/Volumes/osport/common/docs/Notes.md "Host")
+case $(uname -m) in
+  arm64)  gdb=/Volumes/osport/common/gdb-ppc64-arm64/bin/powerpc64-linux-gnu-gdb ;;
+  x86_64) gdb=/Volumes/osport/common/gdb-ppc64/bin/powerpc64-linux-gnu-gdb ;;
+  *) echo "gdb.sh: no host build for $(uname -m)" >&2; exit 2 ;;
+esac
+[ -x "$gdb" ] || { echo "gdb.sh: not found or not executable: $gdb" >&2; exit 2; }
+nc -z 127.0.0.1 "$port" 2>/dev/null || { echo "gdb.sh: nobody listens on TCP port $port" >&2; exit 2; }
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/p6gdb.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+python3 -I "$here/names.py" "$kernel" "$tmp/kernel.elf"
+
+# No shared libraries or system calls of Linux are looked for in the kernel (osabi none)
+"$gdb" -nx -q -iex 'set osabi none' -iex 'set pagination off' -iex 'set confirm off' \
+  -iex 'set print asm-demangle on' -ex "file $tmp/kernel.elf" -ex "source $here/xnu.py" \
+  -ex "target remote 127.0.0.1:$port" "$@"
