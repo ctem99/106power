@@ -29,7 +29,7 @@
 # a file whose content differs is written, with the time of now, so that a patch taken away or a line put back counts as a change
 # too. When nothing differs and the kernel there is whole, make is not started. When the files changed are C, C++, assembler or
 # headers alone, the tag's makefiles compile what depends on them (their Makedep, which md makes) and link. Else all is built:
-#   - there is no build, or the last one was killed or lost its volume on the way (state "running")
+#   - there is no build, or the last one was killed or its volume went away (state "running")
 #   - other tools, host patches, folder or build.sh (basis)
 #   - a file added or taken away: it can hide another on the include path, or leave its object behind
 #   - a changed file of another kind (makefiles, conf/files*, MASTER*, *.defs, *.exports, scripts) or a header that a *.defs
@@ -123,6 +123,9 @@ find "$new" -name '*.orig' -delete            # patch leaves one where a hunk ap
 
 basis=$(cat "$tools/stamp" "$main/work/p2-kextbuild/versions.txt"; cat "$here/build.sh" ${host[@]+"${host[@]}"} | shasum -a 256; echo "$dir")
 mkdir -p "$dir"
+volume() { python3 -I "$here/volume.py" "$@"; }
+on=$(volume id "$dir")
+gone() { fail "the volume of $dir went away on the way; what was written last may be lost, so the next run builds whole"; }
 state=$(tail -1 "$dir/state" 2> /dev/null || echo none)
 case $state in done|failed) ;; none) whole=${whole:-"no build here"} ;; *) whole=${whole:-"the last build was cut off"} ;; esac
 [ "$(cat "$dir/basis" 2> /dev/null || true)" = "$basis" ] || whole=${whole:-"other tools, host patches, folder or build.sh"}
@@ -219,12 +222,22 @@ if [ -z "$whole" ] && [ "$state" = failed ]; then       # as makedefs/MakeInc.ru
     (cd "$d" && "$tools/usr/bin/md" -u Makedep -f -d *.d) > /dev/null || fail "md in $d"
   done < <(find "$obj" -name '*.d' -type f -exec dirname {} + | sort -u)
 fi
-# From here to "done" no later run relies on what is here. The state goes through one open file, which a volume that drops off
-# takes with it, also when it comes back; sync: what is written is on the disk before the state says so.
-exec 9> "$dir/state"
-echo running >&9
+# From here to "done" no later run relies on what is here. A volume that drops off may lose what was written last, though the
+# write succeeded, and may be back before make notices: the state changes only when the volume is the one of the start, and what
+# was written is on the disk before the state says so.
+came() {      # came <state>: how far it came
+  [ "$(volume id "$dir" 2> /dev/null || true)" = "$on" ] || gone
+  volume flush "$dir/state"
+  echo "$1" >> "$dir/state"
+  volume flush "$dir/state"
+  if [ "$(volume id "$dir" 2> /dev/null || true)" != "$on" ]; then
+    { rm -f "$dir"/{mach_kernel,mach_kernel.sys,sha256.txt}; echo running >> "$dir/state"; } 2> /dev/null || true
+    gone
+  fi
+}
+: > "$dir/state"
+came running
 echo "$basis" > "$dir/basis"
-sync
 if [ -n "$whole" ]; then rm -rf "${obj:?}" "${sym:?}"; mkdir "$obj" "$sym"; fi
 
 args=()
@@ -238,8 +251,7 @@ start=$SECONDS rc=0
   > "$dir/build.log" 2>&1 || rc=$?
 if [ $rc -ne 0 ]; then
   grep -E '(: error|: undefined|not defined|No such file|No rule to make|\*\*\*)' "$dir/build.log" | head -20 >&2 || true
-  sync
-  if [ $rc -eq 2 ]; then echo failed >&9; fi          # make's own end at an error; else it was killed
+  if [ $rc -eq 2 ]; then came failed; fi              # make's own end at an error; else it was killed
   fail "make ended with status $rc: $dir/build.log"
 fi
 for f in mach_kernel mach_kernel.sys; do
@@ -248,7 +260,5 @@ for f in mach_kernel mach_kernel.sys; do
 done
 echo "make took $((SECONDS - start)) s, $jobs jobs" >> "$dir/changes.txt"
 (cd "$dir" && for f in mach_kernel mach_kernel.sys; do mv ".$f" "$f"; done && shasum -a 256 mach_kernel mach_kernel.sys > sha256.txt)
-sync
-echo "done" >&9
-sync
+came "done"
 echo "$dir"
