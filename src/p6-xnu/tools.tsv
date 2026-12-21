@@ -1,0 +1,47 @@
+tool	kind	from	version	serves	work
+usr/bin/gcc-4.2	package	10A190 gcc4.2.pkg	gcc 4.2.1 (Apple Inc. build 5621) (dot 3)	both	Apple's driver of the drivers: takes -arch ppc and -arch ppc64
+usr/bin/g++-4.2	package	10A190 gcc4.2.pkg	gcc 4.2.1 (Apple Inc. build 5621) (dot 3)	both	the same for C++ and links
+usr/bin/powerpc-apple-darwin10-gcc-4.2.1	package	10A190 gcc4.2.pkg	gcc 4.2.1 (Apple Inc. build 5621) (dot 3)	both	the PowerPC driver the one above starts
+usr/bin/powerpc-apple-darwin10-g++-4.2.1	package	10A190 gcc4.2.pkg	gcc 4.2.1 (Apple Inc. build 5621) (dot 3)	both	the same for C++ and links
+usr/libexec/gcc/darwin/ppc64/as	package	10A190 DeveloperToolsCLI.pkg	cctools-721~1, GNU assembler 1.38	1504	the assembler for ppc64
+usr/bin/unifdef	package	10A190 DeveloperToolsCLI.pkg	developer_cmds, no version in it	both	UNIFDEF: private parts out of the installed headers
+usr/bin/strip	package	10A190 DeveloperToolsCLI.pkg	cctools, no version in it	both	STRIP: mach_kernel out of mach_kernel.sys
+usr/bin/libtool	package	10A190 DeveloperToolsCLI.pkg	cctools, no version in it	both	LIBTOOL: static libraries (libkern/kmod)
+usr/bin/nm	package	10A190 DeveloperToolsCLI.pkg	cctools, no version in it	both	the kernel's symbols for the symbol sets (config/Makefile)
+usr/bin/dsymutil	package	10A190 DeveloperToolsCLI.pkg	dwarfutils-51	both	DSYMUTIL: mach_kernel.sys.dSYM
+usr/bin/vers_string	package	10A190 DeveloperToolsCLI.pkg	the vers_string.sh of bootstrap_cmds-72	both	the version line of doconf (conf/tools/doconf/Makefile)
+usr/bin/lipo	package	10A190 BSD.pkg	cctools, no version in it	both	LIPO: fat kernels and symbol sets
+usr/bin/md	package	10A190 BSD.pkg	adv_cmds, no version in it	both	MD: the .d files into Makedep
+usr/bin/gnutar	package	10A190 /usr/bin/gnutar	GNU tar 1.17	both	TAR: headers copied (makedefs/MakeInc.dir)
+usr/bin/mig	source	R/sdk/macosx/bootstrap_cmds	bootstrap_cmds-60.1, migcom-60.1-x86_64.patch	1228	MIG; what Mac OS X 10.5.8 was built with
+usr/libexec/migcom	source	R/sdk/macosx/bootstrap_cmds	bootstrap_cmds-60.1, migcom-60.1-x86_64.patch	1228	the compiler mig starts (the DVD's is i386 and ppc alone)
+usr/bin/config	source	R/sdk/macosx/bootstrap_cmds	bootstrap_cmds-72	both	a component's Makefile out of its MASTER and files (doconf; the DVD's is i386 and ppc alone)
+usr/local/bin/relpath	source	R/sdk/macosx/bootstrap_cmds	bootstrap_cmds-72, the file of 60.1	both	RELPATH
+usr/local/bin/decomment	source	R/sdk/macosx/bootstrap_cmds	bootstrap_cmds-72, the file of 60.1	both	DECOMMENT: comments out of the installed headers
+usr/local/bin/seg_hack	source	R/sdk/macosx/llvm-powerpc-apple-darwin/extern/cctools	cctools-698.1, commit 7a7b7f4	1228	SEG_HACK: a segment's name for all sections of a 32-bit object
+usr/local/bin/setsegname	source	R/os/src/macosx/xnu	xnu-1699.32.7 SETUP/setsegname	1504	SEG_HACK of 1504: the same for 32-bit and 64-bit objects
+usr/local/bin/ctfconvert	source	R/sdk/macosx/dtrace	dtrace-78, libiberty of gcc-5646	both	CTFCONVERT: an object's DWARF types as CTF
+usr/local/bin/ctfmerge	source	R/sdk/macosx/dtrace	dtrace-78, libiberty of gcc-5646, ctf-segment-address.patch	both	CTFMERGE: the objects' CTF into the kernel
+usr/local/bin/ctfdump	source	R/sdk/macosx/dtrace	dtrace-78, libiberty of gcc-5646	both	CTFSCRUB (ctfdump -r)
+usr/local/bin/kextsymboltool	source	R/os/src/macosx/kext_tools	kext_tools-117.4, KXKextManager.h of IOKitUser-388.53.30	1228	the symbol sets of System.kext; what Mac OS X 10.5.8 was built with
+usr/libexec/ld64	source	R/sdk/macosx/llvm-powerpc-apple-darwin/extern/ld64	ld64-127.2, commit 8875eb2, src/p2-kextbuild/ld64-*.patch, ld64-short-difference.patch	both	the linker
+usr/local/lib/libkld.a	library	R/sdk/macosx/cctools	cctools-667.3 (ld, libstuff, libmacho); what Mac OS X 10.5.8 was built with	1228	LIBKLD_PATH: loads kernel extensions, linked into libsa (1504 has libkxld in its own source)
+1504/usr/bin/mig	source	R/sdk/macosx/bootstrap_cmds	bootstrap_cmds-72, migcom-72-x86_64.patch	1504	mig; what Mac OS X 10.6.8 was built with
+1504/usr/libexec/migcom	source	R/sdk/macosx/bootstrap_cmds	bootstrap_cmds-72, migcom-72-x86_64.patch	1504	the compiler mig starts
+1504/usr/local/bin/kextsymboltool	source	R/os/src/macosx/kext_tools	kext_tools-180.2.1	1504	the same, with ppc64 and an LC_UUID
+usr/bin/cc	wrapper	tools.sh	gcc-4.2	both	CC: gcc-4.2 with -fno-stack-protector, -arch ppc when no -arch is given, for 10.5 when MACOSX_DEPLOYMENT_TARGET is not set
+usr/bin/c++	wrapper	tools.sh	g++-4.2	both	CXX: the same for C++ and links
+usr/bin/as	wrapper	tools.sh	the assembler of -arch	both	-arch ppc when no -arch is given
+usr/bin/ld	wrapper	tools.sh	ld64	both	-arch ppc when no -arch is given; -static links by ld64 itself, not ld_classic
+1504/usr/bin/xcrun	wrapper	tools.sh	the tools here	1504	XCRUN of 1504: starts a tool of this folder or prints its path (-find)
+usr/bin/gcc	link	cc	gcc-4.2	both	cc under its other name
+usr/bin/g++	link	c++	g++-4.2	both	c++ under its other name
+usr/libexec/gcc/darwin/ppc	link	work/p2-kextbuild/	cctools-721~1, GNU assembler 1.38	both	the assembler for ppc
+usr/libexec/gcc/powerpc-apple-darwin10/4.2.1/cc1	link	work/p2-kextbuild/	gcc 4.2.1 (Apple Inc. build 5621) (dot 3)	both	the C compiler, ppc and ppc64
+usr/libexec/gcc/powerpc-apple-darwin10/4.2.1/cc1plus	link	work/p2-kextbuild/	gcc 4.2.1 (Apple Inc. build 5621) (dot 3)	both	the C++ compiler, ppc and ppc64
+usr/libexec/gcc/powerpc-apple-darwin10/4.2.1/collect2	link	work/p2-kextbuild/	gcc 4.2.1 (Apple Inc. build 5621) (dot 3)	both	what the driver starts ld through
+usr/libexec/gcc/powerpc-apple-darwin10/4.2.1/as	link	usr/bin/as		both	where the driver looks for the assembler
+usr/libexec/gcc/powerpc-apple-darwin10/4.2.1/ld	link	usr/bin/ld		both	where collect2 looks for the linker
+usr/lib/gcc	link	work/p2-kextbuild/	gcc 4.2.1 (Apple Inc. build 5621) (dot 3)	both	powerpc-apple-darwin10/4.2.1/libcc_kext.a (LD_KERNEL_LIBS), ppc alone
+1228.args	file	tools.sh		1228	the make variables that put these in place of MakeInc.cmd's paths, one a line
+1504.args	file	tools.sh		1504	the same for 1504

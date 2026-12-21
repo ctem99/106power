@@ -1,0 +1,154 @@
+#!/bin/bash
+# P2: makes the Leopard guest images of work/p2-guests/ with src/p2-guests/run.sh on mac99.
+#   usage: leopard.sh install
+#          leopard.sh setup <disk>
+#     install   work/p2-guests/leopard-10.5.4.qcow2, from the Leopard 10.5.4 install DVD on a blank 40 GB disk, in two runs
+#               whose steps are the lists of src/p2-guests/leopard-install.json, run by src/p2-guests/steps.py, which waits
+#               for the pictures of src/p2-guests/leopard-screens/ to show, not for a time:
+#                 "install"  the DVD (-boot d, -no-reboot): Disk Utility erases the disk as Mac OS Extended (Journaled),
+#                            volume Leopard; Customize without Printer Drivers, Additional Fonts and Language Translations,
+#                            with X11; the installer's check of the DVD is skipped, as run.sh has compared its sha256.
+#                            The installer ends with "Install Failed ... could not make the computer start up from the
+#                            volume": mac99's NVRAM has no variables for Mac OS X, so `bless --setBoot` crashes; the
+#                            system is complete and the volume blessed. Its
+#                            button Restart ends the run. Record runs/P2/leopard-install/
+#                 "setup"    the first boot: Setup Assistant without registration, account `user`; the network unplugged, as
+#                            Software Update would download 1 GB of updates at the first login; then, in Terminal,
+#                            src/p2-guests/leopard-setup.sh from a disk image (Remote Login, the ssh key, no sleep, no
+#                            screen saver, no scheduled Software Update), and the shutdown. Record runs/P2/leopard-setup/
+#               A run in which a picture does not show in time is ended and tried again, up to three times in all.
+#               The disk of the two is made one read-only qcow2 file, whose sha256 is printed.
+#     setup     the second run alone, on <disk>, what an "install" run left in work/p2-guests/overlays/
+# An image that is there already is not made again: move it away first.
+# work/p2-guests/ssh/ holds the guest's ssh key (id_rsa, id_rsa.pub) and the password of `user` (password; six
+# characters, as the picture setup-account-filled shows), made here when missing; the steps name the password @PASSWORD@, as
+# do the records once a run has ended. Its file config, written here, holds the options this Mac's ssh needs:
+# ssh -F work/p2-guests/ssh/config -p <port> leopard [command].
+# The guests run with -icount shift=auto, without which their kernel can panic ("Lock timeout"). Needs: what run.sh needs, ImageMagick (magick). About two hours when
+# the Mac does little else.
+# Exits 0 when the image is made; 1 when a run or a check fails, whose record tells where; 2 on a usage error.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+main=$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)")
+images=$main/work/p2-guests
+qemu_img=$main/work/p16-qemu/$(uname -m)/install/bin/qemu-img
+dvd="/Volumes/osport/resources/os/install/macosx/MacOSX-10.5.4/691-6232-A,2Z,Mac OS X Leopard v10.5.4. Install DVD (DVD DL).toast"
+out=$images/leopard-10.5.4.qcow2
+
+usage() { sed -n '/^#   usage:/,/^#          leopard/s/^# \{0,3\}//p' "$0" >&2; exit 2; }
+die() { echo "leopard: $*" >&2; exit 1; }
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/p2-leopard.XXXXXX")
+runner= stepper=
+trap 'kill $stepper $runner 2>/dev/null || true; rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
+
+credentials() {
+  mkdir -p "$images/ssh"
+  chmod 700 "$images/ssh"
+  [ -f "$images/ssh/id_rsa" ] || ssh-keygen -q -t rsa -b 2048 -N '' -C leopard-guest -f "$images/ssh/id_rsa"
+  [ -f "$images/ssh/password" ] || (umask 077; python3 -I -c 'import secrets, string
+print("".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(6)), end="")' > "$images/ssh/password")
+  cat > "$images/ssh/config" <<END
+Host leopard
+  HostName 127.0.0.1
+  User user
+  IdentityFile $images/ssh/id_rsa
+  IdentitiesOnly yes
+  BatchMode yes
+  ConnectTimeout 120
+  HostKeyAlgorithms +ssh-rsa
+  PubkeyAcceptedAlgorithms +ssh-rsa
+  KexAlgorithms diffie-hellman-group14-sha1
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+END
+}
+
+# guest <list of leopard-install.json> <secs> <run.sh options ...>: runs the guest as leopard-<list>, its overlay kept, with
+# the list's steps, and sets $rec, the record, and $disk, the overlay; again when a step did not succeed. The run must end by
+# the guest's own restart or shutdown.
+guest() {
+  local list=$1 secs=$2 try rc did
+  shift 2
+  python3 -I - "$here/leopard-install.json" "$images/ssh/password" > "$tmp/steps.json" <<'END'
+import json, sys
+print(json.dumps(json.load(open(sys.argv[1])), indent=1).replace("@PASSWORD@", open(sys.argv[2]).read()))
+END
+  for try in 1 2 3; do
+    rc=0 did=0
+    "$here/run.sh" --secs "$secs" --keep "leopard-$list" "$@" -- -no-reboot -icount shift=auto > "$tmp/out" &
+    runner=$!
+    until rec=$(sed -n 's/^record: //p' "$tmp/out") && [ -n "$rec" ] && grep -qs 'steps finished' "$rec/logs/run.trace.txt"; do
+      kill -0 $runner 2>/dev/null || die "the $list run did not start"
+      sleep 1
+    done
+    echo "record: $rec"
+    disk=$(sed -n 's/.* overlay //p' "$rec/disks.txt")
+    python3 -I "$here/steps.py" "$rec" "$tmp/steps.json" "$list" "$here/leopard-screens" &
+    stepper=$!  # in the background, so that a signal reaches this script at once
+    wait $stepper || did=$?
+    stepper=
+    [ $did -eq 0 ] || kill $runner 2>/dev/null || true
+    wait $runner || rc=$?
+    runner=
+    cp "$here/leopard-install.json" "$rec/steps.json"
+    # steps.txt has the text typed, monitor.txt each key
+    python3 -I - "$images/ssh/password" "$rec/steps.txt" <<'END'
+import sys
+text = open(sys.argv[2]).read()
+open(sys.argv[2], "w").write(text.replace(open(sys.argv[1]).read(), "@PASSWORD@"))
+END
+    if [ $did -eq 0 ]; then
+      [ $rc -eq 0 ] && grep -q '\] qemu exited by itself, rc=0$' "$rec/trace.txt" \
+        || die "the $list run failed or did not end by itself: $rec; its disk is $disk"
+      return
+    fi
+    echo "leopard: the $list run did not go as its steps say" >&2
+    rm -f "$disk"
+  done
+  die "the $list run failed three times"
+}
+
+prepare() {
+  [ ! -e "$out" ] || die "$out is there already"
+  command -v magick > /dev/null || die "no magick"
+  mkdir -p "$images/overlays"
+  credentials
+}
+
+install() {
+  local blank=$images/overlays/leopard-blank-$$.qcow2
+  prepare
+  "$qemu_img" create -q -f qcow2 "$blank" 40G
+  guest install 36000 --boot d --disk "$blank" --cd "$dvd"
+  installed=$disk
+  setup "$installed"
+  rm -f "$installed" "$blank"
+}
+
+setup() {
+  local new=$images/overlays/leopard-10.5.4-$$.qcow2 cd=$images/leopard-setup-$$.dmg
+  prepare
+  [ -f "$1" ] || die "no disk $1"
+  mkdir "$tmp/setup"
+  cp "$here/leopard-setup.sh" "$tmp/setup/setup.sh"
+  cp "$images/ssh/id_rsa.pub" "$tmp/setup/authorized_keys"
+  chmod 644 "$tmp/setup"/*
+  hdiutil makehybrid -quiet -hfs -hfs-volume-name SETUP -o "$cd" "$tmp/setup"
+  guest setup 14400 --boot c --disk "$1" --cd "$cd"
+  "$qemu_img" convert -O qcow2 "$disk" "$new"
+  "$qemu_img" check -q "$new" || die "qemu-img check of $new fails"
+  chmod 444 "$new"
+  mv -n "$new" "$out"
+  rm -f "$disk" "$cd"
+  echo "$out sha256 $(openssl dgst -sha256 -r "$out" | cut -d' ' -f1)"
+}
+
+case ${1:-}:$# in
+  install:1) install ;;
+  setup:2) setup "$2" ;;
+  *) usage ;;
+esac

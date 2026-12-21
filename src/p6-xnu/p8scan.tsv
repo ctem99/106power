@@ -1,0 +1,76 @@
+# What POWER8 takes differently from the 970: the classes src/p6-xnu/p8scan.py looks for, one line per form of an
+# instruction, tab-separated. A word belongs to the first line it fits.
+# match: value/mask of the word in hex; or "mtspr N", "mfspr N,M", "mfspr,mtspr none of N,...": an SPR move by number.
+# effect: trap    POWER8 takes an interrupt where the 970 went on, or both do (an instruction of the G3 and G4 only)
+#         wrong   it goes on and does something else
+#         look    right or wrong by what a register holds, or by what is done with the result
+#         speed   the result is the same
+# 970: PowerPC_970FX_User_Manual_V1.7_20080314.pdf; 2.01 I, 2.01 III: the PowerPC Architecture 2.01, Books I and III;
+#      7450: 2004_MPC7450UM; all in R/docs/ppc. UM: POWER8_UM_v1.3_16MAR2016_pub.pdf; ISA: PowerISA_V2.07B.pdf, both in
+#      R/docs/ibmpower. Pages as printed (PDF pages of 970, UM: the same; ISA: 31 more; 2.01 III: 8 more; 2.01 I: 10 more).
+# SPRs POWER8 has: UM Table 3-8, pp. 87-92, and 274 (SPRG2), which that table leaves out (ISA p. 881, SPR 272-275).
+# Not seen from one word, so not listed: MSR[POW], the 970's way to nap (970 p. 41), set by mtmsr or mtmsrd; single
+# denormal numbers (UM pp. 71-72, 258); an SLB index in a register, save as the class slb.
+class	name	match	effect	on the 970	source	on POWER8	source
+tlbie-rs0	tlbie	7c000264/ffe007fe	wrong	RB names the page by its bits 16:51, bits 0:15 must be zero; the entry goes in the partition the processor is in; the bits of RS are reserved, bit 10 is L	2.01 III p. 45	RS 32:63 names the partition, here whatever r0 holds: the entry goes only when that is its partition; RB 0:51 are all compared (bits 14:65 of the virtual address), so with 0:15 cleared a page whose address has bits there stays; MSR[SF] must be 1	ISA pp. 928-929
+tlbie-large	tlbie L=1	7c200264/ffe007fe	wrong	bit 10 of the instruction says large page	2.01 III p. 45	the bit is part of RS: r1 is read as the partition; large pages are named by RB 63	ISA pp. 928-929
+tlbie-large	tlbiel L=1	7c200224/ffe007fe	wrong	bit 10 of the instruction says large page	2.01 III p. 46	the bit is reserved and ignored: a 4 KB page is dropped; large pages are named by RB 63	ISA p. 930; UM p. 42
+tlbiel	tlbiel	7c000224/ffe007fe	look	RB 16:51 name the page, 0:15 and 52:63 must be zero	2.01 III p. 46	RB 0:51 are all compared; 52:53 choose more: 10 or 11 drops a whole set (512 of them); 63 is L	ISA p. 930; UM p. 111
+tlbia	tlbia	7c0002e4/fc0007fe	trap	an illegal instruction too	970 p. 57	not implemented: an interrupt at 0xE40; 512 tlbiel with IS set do it	UM p. 111
+dcbz32	dcbz	7c0007ec/fc2007fe	wrong	with bit 10 clear it clears 32 bytes when HID5[56] is 1	970 pp. 49, 67	bit 10 is reserved and ignored: always the whole block of 128 bytes	UM pp. 42, 78; ISA p. 772
+hid-write	mtspr hid0	mtspr 1008	wrong	bit 9 nap, 11 power management, 18-19 time base, 23 hypervisor decrementer, 32 machine checks	970 p. 46	other bits: 11 and 12 split the core into partitions, 13 stops recovery, 19 HILE takes interrupts little-endian; the rest reserved	UM pp. 93-94
+hid-write	mtspr hid1	mtspr 1009	wrong	branch prediction, instruction prefetch and cache, forced icbi match	970 p. 47	other bits: 0 flushes the instruction cache, 5 table walks, 6-7 fewer I-ERAT entries, 9 no decimal floating point, 11-15 priority and speculation	UM p. 95
+hid-write	mtspr hid2	mtspr 1016	trap	no such register: a no-op (a G4 has LDSTCR there)	970 p. 45	no such register: illegal, an interrupt at 0xE40 (ISA p. 884: a no-op in privileged state)	UM p. 92
+hid-write	mtspr hid4	mtspr 1012	wrong	bit 23 rm_ci makes accesses with translation off uncached; partition, real-mode limit and offset	970 pp. 48-49	bit 23 is dis_prf3s, no L3 store prefetch: the access stays cached; the other bits differ too (0-4 what real memory is guarded, 7 no large pages)	UM pp. 96-98
+hid-write	mtspr hid5	mtspr 1014	wrong	bits 56 and 57 set what a dcbz with bit 10 clear does; hypervisor offset, prefetch streams	970 pp. 49-50	only 13-14 (prefetch bandwidth) and 30-31 (page table prefetch); the rest reserved: dcbz has no 32-byte mode	UM p. 99
+hid-read	mfspr hid0	mfspr 1008	look	the bits named above	970 p. 46	other bits	UM p. 94
+hid-read	mfspr hid1	mfspr 1009	look	the bits named above	970 p. 47	other bits	UM p. 95
+hid-read	mfspr hid4	mfspr 1012	look	the bits named above	970 pp. 48-49	other bits	UM pp. 96-98
+hid-read	mfspr hid5	mfspr 1014	look	the bits named above	970 pp. 49-50	other bits	UM p. 99
+spr-scom	scomc	mfspr,mtspr 276	wrong	SCOMC: address, read or write, and status of a SCOM access of the processor	970 pp. 294-296	SPRC: another register under the number, with the address of what SPRD reads and writes	UM p. 89; POWER8CommonRegisters_30July2014_pub.pdf pp. 21-43
+spr-scom	scomd	mfspr,mtspr 277	wrong	SCOMD: the data of that access	970 pp. 294-295	SPRD: the data of what SPRC names	UM p. 89; POWER8CommonRegisters_30July2014_pub.pdf pp. 21-43
+spr-other	accr	mfspr,mtspr 29	wrong	ACCR, address compare control	970 pp. 45, 50	AMR, the storage keys of loads and stores	UM p. 88
+spr-other	mtspr pir	mtspr 1023	look	PIR is read only: an illegal instruction	970 p. 45	a no-op	UM p. 92
+spr-other	mfspr pir	mfspr 1023	look	the processor in bits 29:31	970 pp. 42-43	chip in 22:24, core in 25:28, thread in 29:31	UM p. 87
+spr-other	mmcr	mfspr,mtspr 770,779,782,786,795,798	wrong	MMCR0, MMCR1, MMCRA: events of eight counters, those of PMC1 and PMC2 chosen in MMCR0	970 pp. 191-198	other fields: four programmable counters, their events chosen in MMCR1	UM pp. 276-285
+spr-other	pmc	mfspr,mtspr 771,772,773,774,775,776,787,788,789,790,791,792	wrong	PMC1 to PMC6 count the events the 970 defines	970 pp. 199, 210	PMC1 to PMC4 count others, PMC5 only instructions and PMC6 only cycles	UM pp. 269, 275
+spr-other	imc	mfspr,mtspr 799	look	matches instructions for the performance monitor	970 pp. 231-233	reads as zero in hypervisor state; a write counts only as HID1 allows	UM p. 90
+spr-new	spr new	mfspr,mtspr 3,13,17,28,31,48,61,128,129,130,131,153,157,159,176,177,180,186,187,188,190,286,306,307,308,309,312,313,316,317,318,319,336,337,338,339,344,345,346,347,349,446,768,769,784,785,800,801,802,803,804,805,806,808,809,810,811,815,848,849,851,852,853,854,859,860,861,862,863,880,881,882,884,888,889,892,893,894,895,896,898,921,922,1006,1022	look	no such register: a no-op (1022 is THRM3 of the G3 and G4)	970 pp. 36, 43-45	a register: among them 312 RMOR, 313 HRMOR, 318 LPCR, 319 LPIDR, 1022 CIR (read only)	UM pp. 87-92
+spr-970	asr	mfspr,mtspr 280	trap	ASR, address space register	970 pp. 36, 45	no such register: illegal, an interrupt at 0xE40 (ISA pp. 884-885: a no-op in privileged state)	UM p. 92
+spr-970	hior	mfspr,mtspr 311	trap	HIOR, where interrupts go	970 pp. 36, 44	no such register: illegal, an interrupt at 0xE40 (ISA pp. 884-885: a no-op in privileged state)	UM p. 92
+spr-970	pmc7-8	mfspr,mtspr 777,778,793,794	trap	PMC7 and PMC8	970 p. 44	not implemented: a no-op by UM p. 100, illegal by the SPR table	UM pp. 92, 100
+spr-970	uimc	mfspr,mtspr 783	trap	the instruction match array, read by programs	970 pp. 36, 44	no such register: illegal, an interrupt at 0xE40 (ISA pp. 884-885: a no-op in privileged state)	UM p. 92
+spr-970	trig	mfspr,mtspr 976,977,978	trap	TRIG0 to TRIG2: a write triggers the trace array, a read is illegal	970 pp. 44-45	illegal at these numbers, an interrupt at 0xE40 (ISA pp. 884-885: a no-op in privileged state); the triggers are 880 to 882	UM pp. 91-92
+spr-970	dabr	mfspr,mtspr 1013,1015	trap	DABR and DABRX, a data breakpoint (a G4 has MSSSR0 at 1015)	970 pp. 43, 50	no such register: illegal, an interrupt at 0xE40 (ISA pp. 884-885: a no-op in privileged state); DAWR0 180 and DAWRX0 188 do it	UM pp. 88, 92
+spr-none	spr	mfspr,mtspr none of 1,3,8,9,13,17,18,19,22,25,26,27,28,29,31,48,61,128,129,130,131,136,152,153,157,159,176,177,180,186,187,188,190,256,259,268,269,272,273,274,275,276,277,284,285,286,287,304,305,306,307,308,309,310,312,313,314,315,316,317,318,319,336,337,338,339,344,345,346,347,349,446,768,769,770,771,772,773,774,775,776,779,780,781,782,784,785,786,787,788,789,790,791,792,795,796,797,798,799,800,801,802,803,804,805,806,808,809,810,811,815,848,849,851,852,853,854,859,860,861,862,863,880,881,882,884,888,889,892,893,894,895,896,898,921,922,1006,1008,1009,1012,1014,1022,1023	trap	no such register: a no-op, but 0, 4, 5 and 6 are illegal; a register of the 601, G3 or G4	970 p. 45	no such register: illegal, an interrupt at 0xE40 (ISA pp. 884-885: a no-op in privileged state)	UM pp. 87-92
+gone	rfi	4c000064/fc0007fe	trap	illegal too	970 p. 57	not supported: an interrupt at 0xE40	UM p. 83
+gone	dcbi	7c0003ac/fc0007fe	trap	illegal too	970 p. 57	not supported: an interrupt at 0xE40	UM p. 83
+gone	dcba	7c0005ec/fc0007fe	trap	illegal too	970 p. 57	not supported: an interrupt at 0xE40	UM p. 83
+gone	mcrxr	7c000400/fc0007fe	trap	illegal too	970 p. 57	not among its instructions, so an interrupt at 0xE40	UM pp. 41, 339-362
+gone	eciwx	7c00026c/fc0007fe	trap	illegal too	970 p. 57	not among its instructions, so an interrupt at 0xE40	UM pp. 41, 339-362
+gone	ecowx	7c00036c/fc0007fe	trap	illegal too	970 p. 57	not among its instructions, so an interrupt at 0xE40	UM pp. 41, 339-362
+gone	mtsrd	7c0000a4/fc0007fe	trap	illegal too	970 p. 57	not among its instructions, so an interrupt at 0xE40	UM pp. 41, 339-362
+gone	mtsrdin	7c0000e4/fc0007fe	trap	illegal too	970 p. 57	not among its instructions, so an interrupt at 0xE40	UM pp. 41, 339-362
+gone	tlbld	7c0007a4/fc0007fe	trap	not among its instructions either (7450 only)	970 pp. 57-58; 7450 p. 222	not among its instructions, so an interrupt at 0xE40	UM pp. 41, 339-362
+gone	tlbli	7c0007e4/fc0007fe	trap	not among its instructions either (7450 only)	970 pp. 57-58; 7450 p. 223	not among its instructions, so an interrupt at 0xE40	UM pp. 41, 339-362
+rfid	rfid	4c000024/fc0007fe	look	MSR[HV] becomes MSR[HV] and SRR1[3]; a Mac's kernel does not care	2.01 III p. 11	the same rule, but the kernel runs with MSR[HV] set and needs it for tlbie, HID0 and SDR1: SRR1[3] must be 1	ISA p. 864; UM pp. 88, 91, 109
+slb	slbmte	7c000324/fc0007fe	look	64 entries: the index in RB 52:63 goes to 63	970 p. 108	32 entries for each thread: an index above 31 is an invalid one	UM p. 36; ISA p. 921
+slb	slbmfev	7c0006a6/fc0007fe	look	64 entries: the index in RB 52:63 goes to 63	970 p. 108	32 entries for each thread	UM p. 36
+slb	slbmfee	7c000726/fc0007fe	look	64 entries: the index in RB 52:63 goes to 63	970 p. 108	32 entries for each thread	UM p. 36
+or-priority	or 31,31,31	7ffffb78/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	sets the thread's priority to very low, which starves it beside the other threads of its core	UM p. 137; ISA p. 757
+or-priority	or 1,1,1	7c210b78/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	sets the thread's priority to low, which starves it beside the other threads of its core	UM p. 137; ISA p. 757
+or-priority	or 6,6,6	7cc63378/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	sets the thread's priority to medium low	UM p. 137; ISA p. 757
+or-priority	or 2,2,2	7c421378/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	sets the thread's priority to medium	UM p. 137; ISA p. 757
+or-priority	or 5,5,5	7ca52b78/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	sets the thread's priority to medium high	UM p. 137; ISA p. 757
+or-priority	or 3,3,3	7c631b78/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	sets the thread's priority to high	UM p. 137; ISA p. 757
+or-priority	or 7,7,7	7ce73b78/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	sets the thread's priority to extra high, hypervisor only	UM p. 137; ISA p. 757
+or-priority	or 27,27,27	7f7bdb78/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	yield: gives shared resources to the other threads	ISA p. 758
+or-priority	or 29,29,29	7fbdeb78/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	mdoio: the same until uncached accesses are done	ISA p. 758
+or-priority	or 30,30,30	7fdef378/ffffffff	speed	nothing: a register moved to itself	2.01 I p. 64	mdoom: the same until cache misses are done	ISA p. 758
+data-stream	dst	7c0002ac/fc0007fe	speed	starts a data stream	970 p. 353	a no-op	ISA p. 774
+data-stream	dstst	7c0002ec/fc0007fe	speed	starts a data stream	970 p. 353	a no-op	ISA p. 774
+data-stream	dss	7c00066c/fc0007fe	speed	stops one or all data streams	970 p. 353	a no-op	ISA p. 774
+high-word	fctiw	fc00001c/fc0007fe	look	the upper word of the result is 0xFFF80000	970 p. 61	the upper word is a copy of the lower one	UM p. 72
+high-word	fctiwz	fc00001e/fc0007fe	look	the upper word of the result is 0xFFF80000	970 p. 61	the upper word is a copy of the lower one	UM p. 72
+high-word	mffs	fc00048e/fc0007fe	look	the upper word of the result is 0xFFF80000	970 p. 61	the upper word is FPSCR 0:31, its first 29 bits zero	UM p. 73
+high-word	mfocrf	7c100026/fc1007fe	look	the bits of the other fields are zero	970 p. 60	the field after the one asked for holds a copy of it	UM p. 67
