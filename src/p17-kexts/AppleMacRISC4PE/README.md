@@ -35,4 +35,5 @@ with the kernel. For the others these are missing, each marked in MacRISC4CPU.cp
 - numCPUs, now 1, for IOCPUInterruptController: it waits until as many processors have come as it was told
 - idle: supports_nap stays 0 until machine_idle uses POWER8's nap instruction
 
-Also not here: an interrupt controller for devices, a clock driver, restart and power off.
+Also not here: a clock driver, restart and power off. The interrupt controller for devices is a kext of its own, as the PCI host
+bridges are (src/p17-kexts/PowerNVPCI/); IOCPUInterruptController, which this driver makes, is the processors' side it hooks into.
