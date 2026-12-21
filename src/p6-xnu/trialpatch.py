@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Writes the five trial changes for POWER8 into a copy of a ppc mach_kernel. A bench: the port's own changes are
+"""Writes the six trial changes for POWER8 into a copy of a ppc mach_kernel. A bench: the port's own changes are
 made in xnu's source.
 
-usage: trialpatch.py [--pvr VERSION] <kernel> <copy>
+usage: trialpatch.py [--pvr VERSION] [--without CHANGE] <kernel> <copy>
 
 <kernel> is a thin 32-bit ppc Mach-O (a fat file's slice: tests/p6/kernel_entry_check.py slice). VERSION is the
 upper half of the POWER8's PVR, 0x004D unless given (skiboot include/processor.h lines 208-210: 0x004b Murano,
-0x004d Venice, 0x004c Naples). The changes are those src/sl-powernv8/main.c makes in memory to the 10A190
-kernel, each explained there above its function:
+0x004d Venice, 0x004c Naples). --without leaves one change out, for a test that shows what it is for. The first
+five changes are those src/sl-powernv8/main.c makes in memory to the 10A190 kernel, each explained there above its
+function, but that dseg clears the whole
+DSISR here and dsiMiss alone there; the sixth is the project's records
+"The segment entry xnu makes for copyin and copyout on POWER8":
 
   pvr970  processor_types: the 970 entry matches the POWER8's PVR
   dcbz32  mapalc1, mapalc2: std loops, placed in 32-bit paths a 64-bit processor never runs, for 32-byte dcbz
   hvrfid  switch_in, EmulExit: MSR[HV] set in SRR1 before rfid
   noscc   PE_find_scc returns 0
-  dseg    handleDSeg clears the stale dsiMiss of the saved DSISR
+  dseg    handleDSeg clears the saved DSISR, which is another fault's
+  segesid handlePF gives slbmte an ESID without the page and byte of the faulting address
 
 A place is found from a symbol of the kernel by the instructions expected there. Every word a change replaces, and
 the words that show it is the right place, must be the expected ones, and in one place only. If not, the word that
@@ -194,15 +198,28 @@ def noscc(p):
 def dseg(p):
     # li r11,T_DATA_ACCESS; stw r11,saveexception(r13); b handlePF; the padding before handleISeg
     at, pf = p.symbol('dseg', '_handleDSeg'), p.symbol('dseg', '_handlePF')
-    p.find('dseg', 'handleDSeg', '_handleDSeg', [0x3960000C, 0x916D01B8, branch(at + 8, pf), NOP, NOP, NOP])
-    # lwz r0,savedsisr(r13); rlwinm r0,r0,0,2,0; stw r0,savedsisr(r13); b handlePF
-    p.write('dseg', 'handleDSeg: clear dsiMiss', '_handleDSeg', at + 8,
-            [0x800D01B4, 0x54000080, 0x900D01B4, branch(at + 20, pf)])
+    p.find('dseg', 'handleDSeg', '_handleDSeg', [0x3960000C, 0x916D01B8, branch(at + 8, pf), NOP, NOP])
+    # li r0,0; stw r0,savedsisr(r13); b handlePF
+    p.write('dseg', 'handleDSeg: clear the DSISR', '_handleDSeg', at + 8, [0x38000000, 0x900D01B4, branch(at + 16, pf)])
+
+
+def segesid(p):
+    # hpfLoadSeg64: ld r16,validSegs(r19); sldi r8,r29,32; sldi r10,r14,32; not r3,r16; li r0,1; cntlzd r17,r3;
+    # xor r12,r12,r4; or r9,r8,r30; cmplwi r17,63
+    at = p.find('segesid', 'hpfLoadSeg64 of handlePF', '_handlePF',
+                [(0xEA130000, 0xFFFF0003), 0x7BA807C6, 0x79CA07C6, 0x7E0380F8, 0x38000001, 0x7C710074, 0x7D8C2278,
+                 0x7D09F378, 0x2811003F], 0x1000)
+    # sldi r9,r29,32; and in place of the or: rlwimi r9,r30,0,0,3, bits 32:35 alone
+    p.write('segesid', 'ESID, high half', '_handlePF', at + 4, [0x7BA907C6])
+    p.write('segesid', 'ESID, bits 32:35', '_handlePF', at + 28, [0x53C90006])
 
 
 def main():
-    ap = argparse.ArgumentParser(usage='trialpatch.py [--pvr VERSION] <kernel> <copy>')
+    changes = {'pvr970': lambda p: pvr970(p, args.pvr), 'dcbz32': dcbz32, 'hvrfid': hvrfid, 'noscc': noscc,
+               'dseg': dseg, 'segesid': segesid}
+    ap = argparse.ArgumentParser(usage='trialpatch.py [--pvr VERSION] [--without CHANGE] <kernel> <copy>')
     ap.add_argument('--pvr', type=lambda s: int(s, 0), default=0x004D)
+    ap.add_argument('--without', choices=list(changes))
     ap.add_argument('kernel')
     ap.add_argument('copy')
     args = ap.parse_args()
@@ -213,11 +230,9 @@ def main():
     with open(args.kernel, 'rb') as f:
         kernel = Kernel(f.read())
     p = Patcher(kernel)
-    pvr970(p, args.pvr)
-    dcbz32(p)
-    hvrfid(p)
-    noscc(p)
-    dseg(p)
+    for name, change in changes.items():
+        if name != args.without:
+            change(p)
     count = p.apply()
     with open(args.copy, 'xb') as f:
         f.write(kernel.image)

@@ -1,7 +1,7 @@
 #!/bin/bash
 # P6: makes work/p6-root/root.img, the root volume that goes beside the kernel as a memory disk (rd=md0 -s): one HFS+
 # volume, no partition map, with what src/p6-root/files.txt lists, taken from the PowerDarwin guest.
-#   usage: mkroot.sh
+#   usage: mkroot.sh [--commands]
 #   guest     src/p2-guests/run.sh --machine mac99, an overlay on work/p2-guests/powerdarwin-9L30-1.qcow2 and as second
 #             disk one on a blank raw image of SIZE bytes; the work is done over ssh, so that HFS+, owners and modes are
 #             the guest's own
@@ -12,8 +12,16 @@
 #   size      SIZE is 48 MiB: qemu's powernv machine takes at most 128 MiB as -initrd, and a kernel with its drivers needs 8 of them
 #   file      the overlay becomes the raw image, read-only, when the guest ended by its own power-off and the volume's header
 #             says it was unmounted; its sha256 is printed. An image made again has another one (times)
+# --commands makes work/p6-root/root-commands.img from root.img: the same volume with commands/ beside this script added, so
+# that the single-user shell runs a list of commands at its start and prints them with their answers (tests/p6/md0_prompt.sh):
+#   /private/var/root/.profile    commands/profile.sh, which the login shell reads after /etc/profile
+#   /private/var/root/commands    commands/list.txt, a command a line; no answer is on the volume
+#   /usr/local/bin/               the programs commands/*.c, compiled in the guest by its gcc
+#   /bin/sleep                    the guest's, with which .profile waits
+# In the guest root.img's own files are compared before and after; the volume holds these and nothing more, every library the
+# new programs name is there, and fsck_hfs finds nothing.
 # The record is runs/P6/mkroot/<UTC time>/: run.sh's, with listing.txt (what is in the volume) and fill.txt (what the guest
-# said). An image that is there already is not made again: move it away first.
+# said); with --commands listing-added.txt too. An image that is there already is not made again: move it away first.
 # Needs: what run.sh and src/p2-guests/screentext.py need; the guest (src/p2-guests/powerdarwin.sh). About 3 minutes.
 # Exits 0 when the image is made; 1 when a step fails, whose record tells where; 2 on a usage error.
 set -euo pipefail
@@ -24,13 +32,21 @@ main=$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-d
 guests=$here/../p2-guests
 base=$main/work/p2-guests/powerdarwin-9L30-1.qcow2
 config=$main/work/p2-guests/ssh/powerdarwin.config
-out=$main/work/p6-root/root.img
+first=$main/work/p6-root/root.img
+out=$first
+commands=
+added=(/bin/sleep /private/var/root/.profile /private/var/root/commands /usr/local /usr/local/bin)
 qemu_img=$main/work/p16-qemu/$(uname -m)/install/bin/qemu-img
 
 die() { echo "mkroot: $*" >&2; exit 1; }
-[ $# -eq 0 ] || { echo "usage: $0" >&2; exit 2; }
+case $#,${1:-} in
+  0,) ;;
+  1,--commands) commands=1 out=$main/work/p6-root/root-commands.img ;;
+  *) echo "usage: $0 [--commands]" >&2; exit 2 ;;
+esac
 [ ! -e "$out" ] || die "$out is there already"
 for f in "$base" "$config"; do [ -r "$f" ] || die "cannot read $f (src/p2-guests/powerdarwin.sh makes it)"; done
+[ -z "$commands" ] || [ -r "$first" ] || die "cannot read $first (mkroot.sh without --commands makes it)"
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/p6-mkroot.XXXXXX")
 runner='' new='' made='' run=''
@@ -52,9 +68,15 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM
 
 grep '^/' "$here/files.txt" > "$tmp/files"
-"$qemu_img" create -q -f raw "$tmp/blank.raw" $SIZE
+if [ -n "$commands" ]; then
+  second=$first
+  for f in "$here"/commands/*.c; do added+=("/usr/local/bin/$(basename "$f" .c)"); done
+else
+  second=$tmp/blank.raw
+  "$qemu_img" create -q -f raw "$second" $SIZE
+fi
 
-"$guests/run.sh" --machine mac99 --secs 86400 --keep --disk "$base" --disk "$tmp/blank.raw" p6-mkroot -- \
+"$guests/run.sh" --machine mac99 --secs 86400 --keep --disk "$base" --disk "$second" p6-mkroot -- \
   -icount shift=auto -prom-env boot-args=-v > "$tmp/out" &
 runner=$!
 until made=$(sed -n 's/^record: //p' "$tmp/out") && [ -n "$made" ] && grep -qs 'steps finished' "$made/logs/run.trace.txt"; do
@@ -77,12 +99,21 @@ root=$(mount | sed -n 's,^/dev/\(disk[0-9]*\)s[0-9]* on / .*,\1,p')
 case $root in disk0) disk=disk1 ;; disk1) disk=disk0 ;; *) die "the root is on '$root'" ;; esac
 [ -e /dev/$disk ] || die "no second disk"
 [ ! -e /dev/${disk}s1 ] || die "/dev/$disk has partitions"
-newfs_hfs -b 4096 -v root /dev/r$disk
-mkdir $vol
-mount_hfs /dev/$disk $vol
-cd /
 sed 's,^/,./,' /tmp/files > /tmp/paths
-pax -rw -d -pe $vol < /tmp/paths
+mkdir $vol
+if [ -d /tmp/commands ]; then
+  # the guest mounts a volume it finds at its start by itself
+  at=$(mount | sed -n "s,^/dev/$disk on \\(.*\\) (.*,\\1,p")
+  [ -z "$at" ] || umount "$at"
+  mount_hfs /dev/$disk $vol
+  # and leaves this folder on it
+  rm -rf $vol/.Trashes
+else
+  newfs_hfs -b 4096 -v root /dev/r$disk
+  mount_hfs /dev/$disk $vol
+  cd /
+  pax -rw -d -pe $vol < /tmp/paths
+fi
 
 # The same questions to the original and to the copy; a folder's size and time, and a link's time, are its own
 facts() {
@@ -94,8 +125,27 @@ facts() {
     else echo "$p is not there"; fi
   done < /tmp/paths
 }
-(facts /) > /tmp/original
-(facts $vol) > /tmp/listing
+if [ -d /tmp/commands ]; then
+  (facts $vol) > /tmp/original
+  cd /tmp/commands
+  mkdir -m 755 $vol/usr/local $vol/usr/local/bin
+  for c in *.c; do
+    gcc -O2 -Wall -Werror -o ${c%.c} $c
+    cp ${c%.c} $vol/usr/local/bin/
+  done
+  cp /bin/sleep $vol/bin/
+  cp profile.sh $vol/private/var/root/.profile
+  cp list.txt $vol/private/var/root/commands
+  chown -R root:wheel $vol/usr/local $vol/bin/sleep $vol/private/var/root/.profile $vol/private/var/root/commands
+  chmod 555 $vol/usr/local/bin/* $vol/bin/sleep
+  chmod 444 $vol/private/var/root/.profile $vol/private/var/root/commands
+  (facts $vol) > /tmp/listing
+  sed 's,^/,./,' /tmp/added > /tmp/paths
+  (facts $vol) > /tmp/listing-added
+else
+  (facts /) > /tmp/original
+  (facts $vol) > /tmp/listing
+fi
 ! grep ' is not there$' /tmp/original || die "not in the guest"
 cd $vol
 find . > /tmp/inside
@@ -113,10 +163,21 @@ fsck_hfs -n /dev/r$disk
 END
 guest 'cat > /tmp/files' < "$tmp/files"
 guest 'cat > /tmp/fill.sh' < "$tmp/fill.sh"
+if [ -n "$commands" ]; then
+  printf '%s\n' "${added[@]}" > "$tmp/added"
+  guest 'cat > /tmp/added' < "$tmp/added"
+  guest 'mkdir /tmp/commands'
+  for f in "$here"/commands/*; do guest "cat > /tmp/commands/$(basename "$f")" < "$f"; done
+  cat "$tmp/added" >> "$tmp/files"
+fi
 guest 'sh /tmp/fill.sh 2>&1' < /dev/null > "$made/fill.txt" || { tail -5 "$made/fill.txt" >&2; die "the volume was not filled"; }
 # PowerDarwin has no cmp or diff
 guest 'cat /tmp/listing' < /dev/null > "$made/listing.txt"
-guest 'cat /tmp/original' < /dev/null | diff - "$made/listing.txt" >&2 || die "a copy differs from its original"
+guest 'cat /tmp/original' < /dev/null | diff - "$made/listing.txt" >&2 || die "a file differs from its original"
+if [ -n "$commands" ]; then
+  guest 'cat /tmp/listing-added' < /dev/null > "$made/listing-added.txt"
+  ! grep ' is not there$' "$made/listing-added.txt" >&2 || die "not on the volume"
+fi
 guest 'cat /tmp/inside' < /dev/null | sed 's,^\.$,./,; s,^\.,,' | LC_ALL=C sort > "$tmp/inside"
 LC_ALL=C sort "$tmp/files" | diff - "$tmp/inside" >&2 || die "the volume holds something else than the list"
 sed -n '/^Filesystem/,$p' "$made/fill.txt"
