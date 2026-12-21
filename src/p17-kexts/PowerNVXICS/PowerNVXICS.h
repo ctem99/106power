@@ -33,7 +33,6 @@ private:
     UInt32 sourceCount;
     UInt32 *table;				/* number to place + 1, 0 for empty; open addressing */
     UInt32 tableMask;
-    UInt32 cpuCount;
     IOCPUInterruptController *platformCPUs;
 
     bool findPresenters(IOService *provider);

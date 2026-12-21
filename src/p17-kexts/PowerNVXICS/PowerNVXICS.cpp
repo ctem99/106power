@@ -198,8 +198,6 @@ bool org_106power_PowerNVXICS::start(IOService *provider)
     const OSSymbol *name = IODTInterruptControllerName(provider);
     org_106power_PowerNVXICSEntry *entry = new org_106power_PowerNVXICSEntry;
     org_106power_PowerNVXICSBootCPU *cpu = new org_106power_PowerNVXICSBootCPU;
-    IORegistryEntry *cpus;
-    OSIterator *nodes;
     boolean_t enabled;
     Presenter at;
     UInt32 thread;
@@ -211,14 +209,8 @@ bool org_106power_PowerNVXICS::start(IOService *provider)
         IOLog("PowerNVXICS: no presenters or no memory\n");
         return false;
     }
-    if ((cpus = IORegistryEntry::fromPath("/cpus", gIODTPlane))) {
-        if ((nodes = cpus->getChildIterator(gIODTPlane))) {
-            while (nodes->getNextObject())
-                cpuCount++;
-            nodes->release();
-        }
-        cpus->release();
-    }
+    /* a processor driver's controller that is there already is joined here, before the first interrupt can come */
+    addNotification(gIOPublishNotification, serviceMatching("IOCPUInterruptController"), cpusPublished, this, 0);
 
     /* The kernel runs on one thread until a processor driver starts others, on the one the layer gave the interrupts to. Its
        handler first, then the priority that lets interrupts through */
@@ -238,7 +230,6 @@ bool org_106power_PowerNVXICS::start(IOService *provider)
         IOLog("PowerNVXICS: no presenter for thread 0x%lx\n", (unsigned long)thread);
         return false;
     }
-    addNotification(gIOPublishNotification, serviceMatching("IOCPUInterruptController"), cpusPublished, this, 0);
 
     IOLog("PowerNVXICS: %ld sources, thread 0x%lx takes them at 0x%lx%08lx, %s\n", (long)sourceCount, (unsigned long)thread,
           (unsigned long)at.high, (unsigned long)at.low, name->getCStringNoCopy());
@@ -255,7 +246,21 @@ struct Join {
     int cpu;
 };
 
-/* a thread for each: registerInterrupt returns only when every processor is up */
+/* what the kernel's class keeps to itself and its children */
+class org_106power_PowerNVXICSPeek : public IOCPUInterruptController
+{
+public:
+    static int count(IOCPUInterruptController *cpus)
+    {
+        return ((org_106power_PowerNVXICSPeek *)cpus)->numCPUs;
+    }
+    static bool registered(IOCPUInterruptController *cpus, int cpu)
+    {
+        return ((org_106power_PowerNVXICSPeek *)cpus)->vectors[cpu].interruptRegistered;
+    }
+};
+
+/* a thread for each: registerInterrupt enters the handler at once and returns only when every processor is up */
 void org_106power_PowerNVXICS::joinCPUs(void *argument)
 {
     Join *join = (Join *)argument;
@@ -266,25 +271,31 @@ void org_106power_PowerNVXICS::joinCPUs(void *argument)
     IOExitThread();
 }
 
+/* Returns when the handlers are entered. The kernel's class ignores an interrupt for which it has none, and the interrupt
+   then comes again for ever; so a processor driver lets its controller become quiet (waitQuiet) before enableCPUInterrupt */
 bool org_106power_PowerNVXICS::cpusPublished(void *target, void *, IOService *service)
 {
     org_106power_PowerNVXICS *self = (org_106power_PowerNVXICS *)target;
     IOCPUInterruptController *cpus = OSDynamicCast(IOCPUInterruptController, service);
     Join *join;
-    UInt32 i;
+    int i, count;
 
     if (!cpus || self->platformCPUs)
         return true;
     self->platformCPUs = cpus;
     cpus->retain();
-    for (i = 0; i < self->cpuCount; i++) {
+    count = org_106power_PowerNVXICSPeek::count(cpus);
+    for (i = 0; i < count; i++) {
         if (!(join = (Join *)IOMalloc(sizeof(*join))))
             break;
         join->controller = self;
         join->cpus = cpus;
         join->cpu = i;
         IOCreateThread(joinCPUs, join);
+        while (!org_106power_PowerNVXICSPeek::registered(cpus, i))
+            IOSleep(1);
     }
+    IOLog("PowerNVXICS: joined the processor driver's controller, %d processor(s)\n", i);
     return true;
 }
 
