@@ -1,0 +1,96 @@
+# What src/p6-root/mkroot.sh copies from the PowerDarwin guest into the memory-disk root: one path a line, a folder
+# without what is in it, a link as the link; owner, group and mode are the guest's. A folder stands before what lies in
+# it. "#" at the start of a line is a comment. mkroot.sh refuses a list that lacks a library one of its programs or
+# libraries names (otool -L). Room for more: mkroot.sh prints it.
+
+/
+# The mount points: of devfs, which the kernel mounts, and of other volumes; the folders programs write to
+/dev
+/Volumes
+/etc
+/tmp
+/var
+/private
+/private/etc
+/private/tmp
+/private/var
+/private/var/root
+/private/var/run
+/private/var/tmp
+
+# The first process, and launchctl, which it runs as "launchctl bootstrap -s" when the kernel is booted with -s:
+# launchctl prints "Singleuser boot" and starts the shell (launchd-258.25 launchd/src/launchctl.c, do_single_user_mode2).
+# Without launchctl launchd reboots the machine. It takes kern.osversion from SystemVersion.plist
+/sbin
+/sbin/launchd
+/bin
+/bin/launchctl
+/System
+/System/Library
+/System/Library/CoreServices
+/System/Library/CoreServices/SystemVersion.plist
+
+# The shell, a login shell ("-sh"): /etc/profile reads /etc/bashrc, which sets the prompt; the user's name in it comes
+# from master.passwd, which root's programs read in place of passwd (Libinfo-278.0.3 gen.subproj/getpwent.c); without it
+# the prompt says "I have no name!". launchctl sets TERM=vt100
+/bin/sh
+/private/etc/profile
+/private/etc/bashrc
+/private/etc/master.passwd
+/private/etc/passwd
+/private/etc/group
+/usr
+/usr/share
+/usr/share/terminfo
+/usr/share/terminfo/76
+/usr/share/terminfo/76/vt100
+
+# The programs; echo is the one that prints its arguments. fsck and mount -uw / are what launchctl's text names to make
+# the root writable; mount runs mount_hfs for it, fsck runs fsck_hfs
+/bin/cat
+/bin/echo
+/bin/ls
+/bin/ps
+/sbin/fsck
+/sbin/fsck_hfs
+/sbin/mount
+/sbin/mount_hfs
+/usr/bin
+/usr/bin/uname
+/usr/sbin
+/usr/sbin/sysctl
+
+# The dynamic linker, and the libraries the programs above and these libraries themselves name. No shared cache
+# (/var/db/dyld): the linker then loads the files
+/usr/lib
+/usr/lib/dyld
+/usr/lib/libSystem.B.dylib
+/usr/lib/libauto.dylib
+/usr/lib/libbsm.dylib
+/usr/lib/libedit.2.dylib
+/usr/lib/libgcc_s.1.dylib
+/usr/lib/libiconv.2.dylib
+/usr/lib/libicucore.A.dylib
+/usr/lib/libncurses.5.4.dylib
+/usr/lib/libobjc.A.dylib
+/usr/lib/libstdc++.6.0.4.dylib
+/usr/lib/libstdc++.6.dylib
+/usr/lib/libutil.dylib
+/usr/lib/libutil1.0.dylib
+/usr/lib/libz.1.2.3.dylib
+/usr/lib/libz.1.dylib
+/usr/lib/system
+/usr/lib/system/libmathCommon.A.dylib
+/System/Library/Frameworks
+/System/Library/Frameworks/CoreFoundation.framework
+/System/Library/Frameworks/CoreFoundation.framework/Versions
+/System/Library/Frameworks/CoreFoundation.framework/Versions/A
+/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+/System/Library/Frameworks/IOKit.framework
+/System/Library/Frameworks/IOKit.framework/Versions
+/System/Library/Frameworks/IOKit.framework/Versions/A
+/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit
+/System/Library/Frameworks/Security.framework
+/System/Library/Frameworks/Security.framework/Versions
+/System/Library/Frameworks/Security.framework/Versions/A
+/System/Library/Frameworks/Security.framework/Versions/A/Security
