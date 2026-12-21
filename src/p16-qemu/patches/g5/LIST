@@ -4,7 +4,7 @@
 # Every non-merge commit of origin/master..origin/G5-openbios, 1474 (git rev-list --count --no-merges, 2026-12-17), in the
 # order of git log --reverse --topo-order --no-merges: 1164 upstream QEMU commits up to ff1d2d19d7 (the last upstream
 # merge on the branch's first-parent line) and 310 after it.
-# Taken: 223, as patches/g5/<patch> in this order, each with "Origin: tools/qemu/cat7-qemu <commit>"; 9 of them are ported
+# Taken: 223, as patches/g5/<patch> in this order, each with "Origin: tools/qemu/cat7-qemu <commit>"; 10 of them are ported
 # to 11.1.4 with the screamer series (a "Ported:" line says how); the others are the commit's git format-patch unchanged
 # apart from the Origin line. Left: 1251.
 # Columns, tab-separated: taken|left, commit, patch file (- when left), subject, why.
@@ -1205,7 +1205,7 @@ taken	a75fe8859c4f1c031e9d00fb68411b9d933cf547	0029-hw-misc-macio-K2-I2C-bus-wit
 taken	7435bd3373200e11c0e7fe75b431541009e506d9	0030-hw-misc-macio-K2-feature-control-registers-and-I2S-a.patch	hw/misc/macio: K2 feature control registers and I2S-a sound cell	I/O controller row: K2 sound (I2S with a TAS3004 codec)
 taken	b313007b9f051d6e3c8086686c9c4c1466e073d4	0031-hw-misc-macio-CS8420-S-PDIF-transceiver-on-the-K2-I2.patch	hw/misc/macio: CS8420 S/PDIF transceiver on the K2 I2C bus	I/O controller row: K2 sound (I2S with a TAS3004 codec)
 taken	4c9d8c6ff99457fbaa7a3eade21b51dd48d353d3	0032-hw-misc-macio-apply-the-TAS3004-volume-to-K2-sound-o.patch	hw/misc/macio: apply the TAS3004 volume to K2 sound output	I/O controller row: K2 sound (I2S with a TAS3004 codec)
-taken	838727fb4f67e6d98487e04fbfcd68b5797cf039	0033-hw-misc-macio-DBDMA-through-the-owning-PCI-function-.patch	hw/misc/macio: DBDMA through the owning PCI function's address space	Storage row: K2 ATA-100 and its optical drives
+taken	838727fb4f67e6d98487e04fbfcd68b5797cf039	0033-hw-misc-macio-DBDMA-through-the-owning-PCI-function-.patch	hw/misc/macio: DBDMA through the owning PCI function's address space	Storage row: K2 ATA-100 and its optical drives; ported (Ported line)
 taken	ddd97455cde96209ea3166c1f0219fb9d4a4be34	0034-hw-pci-host-U3-DART.patch	hw/pci-host: U3 DART	Host bridge row: U3 (AGP bus, HyperTransport, DART, MPIC)
 taken	4a7aa30bb2e3ef1d730de169d4418e797d36fcb6	0035-hw-ppc-mac_newworld-RAM-above-2-GiB-on-the-U3.patch	hw/ppc/mac_newworld: RAM above 2 GiB on the U3	the machine (hw/ppc/mac_newworld.c): Model PowerMac7,3, CPU, Memory and the devices of the table
 taken	cfe5de68cab45549fc962a82156ba4a83aa9381c	0036-hw-intc-openpic-big-endian-registers-for-the-KeyLarg.patch	hw/intc/openpic: big-endian registers for the KeyLargo model	Host bridge and I/O controller rows: the U3 and K2 MPIC
