@@ -1,0 +1,291 @@
+From b8c6d426883df7fa64e4f3bba7ed914f53f8cd0f Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Mon, 21 Dec 2026 17:31:44 +0300
+Subject: [PATCH 14] ppc/powernv: 970-class tree: the interrupt controllers and
+ interrupt-parent
+
+skiboot's interrupt sources node, its presentation nodes and the PSI host
+bridge of each chip come into the tree as root children, with skiboot's
+properties, reg in this root's two address cells and one size cell, and
+interrupt-parent as this tree's phandle of the sources node, the form a G5
+has for its MPIC and the devices on it. There is no MPIC on POWER8 and none
+is shown. The root writes its children's unit addresses with both cells,
+hi,lo as a G5's, since the presenters and the PSI bridge lie above 4 GiB.
+
+xnu-1228.15.4 takes a tree without any interrupt-parent for an Old World Mac
+(iokit/Kernel/IODeviceTreeSupport.cpp lines 210-211, 257-260) and reads the
+version of its 68k ROM at 0xFFC00010 (ApplePlatformExpert.cpp lines 61-69),
+where POWER8 has nothing: a machine check. With the PSI bridge's
+interrupt-parent Apple's AppleMacRISC4PE starts.
+---
+ arch/ppc/powernv/fdt.c     |  23 ++++++
+ arch/ppc/powernv/fdt.h     |   4 +
+ arch/ppc/powernv/init.c    |   1 +
+ arch/ppc/powernv/powernv.h |   1 +
+ arch/ppc/powernv/tree.fs   |  14 ++++
+ arch/ppc/powernv/tree970.c | 151 +++++++++++++++++++++++++++++++++++++
+ 6 files changed, 194 insertions(+)
+
+diff --git a/arch/ppc/powernv/fdt.c b/arch/ppc/powernv/fdt.c
+index 8a876a3..0aab6ad 100644
+--- a/arch/ppc/powernv/fdt.c
++++ b/arch/ppc/powernv/fdt.c
+@@ -237,6 +237,29 @@ pnv_fdt_prop(const void *fdt, int node, const char *name, int *len)
+     }
+ }
+ 
++const char *
++pnv_fdt_prop_n(const void *fdt, int node, int n, const void **val, int *len)
++{
++    const unsigned char *s = structure(fdt);
++    const char *strs = (const char *)fdt + hdr(fdt)->off_dt_strings;
++    int off, next;
++    uint32_t t;
++
++    if (tag(fdt, node, &off) != FDT_BEGIN_NODE)
++        return NULL;
++    while ((t = tag(fdt, off, &next)) == FDT_PROP || t == FDT_NOP) {
++        if (t == FDT_PROP && n-- == 0) {
++            uint32_t nameoff = be32(s + off + 8);
++
++            *val = s + off + 12;
++            *len = (int)be32(s + off + 4);
++            return nameoff < hdr(fdt)->size_dt_strings ? strs + nameoff : "";
++        }
++        off = next;
++    }
++    return NULL;
++}
++
+ int
+ pnv_fdt_u32(const void *fdt, int node, const char *name, uint32_t *val)
+ {
+diff --git a/arch/ppc/powernv/fdt.h b/arch/ppc/powernv/fdt.h
+index ed3f567..6d85569 100644
+--- a/arch/ppc/powernv/fdt.h
++++ b/arch/ppc/powernv/fdt.h
+@@ -35,6 +35,10 @@ extern int pnv_fdt_child(const void *fdt, int node, const char *name);
+ extern const char *pnv_fdt_name(const void *fdt, int node);
+ extern const void *pnv_fdt_prop(const void *fdt, int node, const char *name,
+                                 int *len);
++/* property n of the node, counted from 0, in the tree's order: its name and
++   value, or NULL past the last */
++extern const char *pnv_fdt_prop_n(const void *fdt, int node, int n,
++                                  const void **val, int *len);
+ /* 0 and the value when the property is one cell, -1 otherwise */
+ extern int pnv_fdt_u32(const void *fdt, int node, const char *name,
+                        uint32_t *val);
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+index 4b82d6b..c026f69 100644
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -262,6 +262,7 @@ arch_of_init(void)
+     powernv_tree970_root();
+     powernv_tree970_memory();
+     powernv_tree970_cpus();
++    powernv_tree970_interrupts();
+     printk("%s PVR 0x%X\n", POWERNV_970_CPU_NAME, mfpvr());
+ 
+     /* the boot thread's node, CPU 0, the first of that name */
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index 394040a..73bed33 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -111,6 +111,7 @@ extern uint32_t powernv_bus_frequency(void);
+ extern void powernv_tree970_root(void);
+ extern void powernv_tree970_cpus(void);
+ extern void powernv_tree970_memory(void);
++extern void powernv_tree970_interrupts(void);
+ extern void powernv_tree970_chosen(void);
+ 
+ #include "kernel.h"
+diff --git a/arch/ppc/powernv/tree.fs b/arch/ppc/powernv/tree.fs
+index 680e0ec..b184c73 100644
+--- a/arch/ppc/powernv/tree.fs
++++ b/arch/ppc/powernv/tree.fs
+@@ -37,6 +37,20 @@ include config.fs
+ 1 encode-int " #address-cells" property
+ 1 encode-int " #size-cells" property
+ 
++    \ The unit address of a root child. The 970-class root has two address
++    \ cells; a G5's is written hi,lo in hex (Part2.of 32780-32782,
++    \ parse-2hex), here 0 alone when both are 0.
++    : encode-unit ( phys.lo phys.hi -- str len )
++      2dup or 0= if drop pocket tohexstr exit then
++      swap pocket tohexstr
++      " ," pocket tmpstrcat >r
++      rot pocket tohexstr r> tmpstrcat drop
++    ;
++
++    : decode-unit ( str len -- phys.lo phys.hi )
++      2 parse-nhex
++    ;
++
+     : dma-sync
+       (dma-sync)
+     ;
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index 83bc212..35f0bbf 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -340,6 +340,157 @@ powernv_tree970_memory(void)
+     printk("tree970: /memory, %d bank(s)\n", n);
+ }
+ 
++/* the cells of one root child's reg as the 970-class root counts them */
++#define TREE970_MAX_REG		64
++
++/*
++ * reg of a root child of skiboot's tree, re-encoded with the 970-class
++ * root's two address cells and one size cell; a size over 2 GiB is cut into
++ * pieces, as in /memory's reg.
++ */
++static void
++copy_reg(const void *fdt, int node, phandle_t ph)
++{
++    uint32_t reg[3 * TREE970_MAX_REG], ac = 2, sc = 2;
++    const unsigned char *p;
++    int root = pnv_fdt_root(fdt), len, n = 0;
++
++    pnv_fdt_u32(fdt, root, "#address-cells", &ac);
++    pnv_fdt_u32(fdt, root, "#size-cells", &sc);
++    p = pnv_fdt_prop(fdt, node, "reg", &len);
++    if (!p || ac > 2 || sc > 2 || ac + sc == 0)
++        return;
++    for (; len >= (int)(4 * (ac + sc)); len -= 4 * (ac + sc),
++         p += 4 * (ac + sc)) {
++        uint64_t base = fdt_cells(p, ac), size = fdt_cells(p + 4 * ac, sc);
++
++        if (size) {
++            n = add_bank(reg, n, TREE970_MAX_REG, base, size);
++        } else if (n < TREE970_MAX_REG) {
++            /* an address without a size: the interrupt sources, 0 */
++            reg[3 * n] = base >> 32;
++            reg[3 * n + 1] = (uint32_t)base;
++            reg[3 * n + 2] = 0;
++            n++;
++        }
++    }
++    set_property(ph, "reg", (char *)reg, n * 12);
++}
++
++/*
++ * A root child of skiboot's tree as a root child here: its name without the
++ * unit address, its reg in this root's cells, every other property as
++ * skiboot gives it. Left out are phandle, a number of skiboot's tree (here
++ * AAPL,phandle is this tree's own, macosx.c), and interrupt-parent, which
++ * the caller translates.
++ */
++static phandle_t
++copy_root_child(const void *fdt, int node)
++{
++    const char *full = pnv_fdt_name(fdt, node), *prop;
++    const void *val;
++    char name[32];
++    phandle_t ph;
++    int i, len;
++
++    for (i = 0; i < 31 && full[i] && full[i] != '@'; i++)
++        name[i] = full[i];
++    name[i] = 0;
++
++    push_str("/");
++    fword("find-device");
++    fword("new-device");
++    push_str(name);
++    fword("device-name");
++    fword("active-package");
++    ph = POP();
++    copy_reg(fdt, node, ph);
++    for (i = 0; (prop = pnv_fdt_prop_n(fdt, node, i, &val, &len)); i++) {
++        if (!strcmp(prop, "phandle") || !strcmp(prop, "linux,phandle") ||
++            !strcmp(prop, "name") || !strcmp(prop, "reg") ||
++            !strcmp(prop, "interrupt-parent"))
++            continue;
++        set_property(ph, prop, val, len);
++    }
++    fword("finish-device");
++    device_end();
++    return ph;
++}
++
++/*
++ * The interrupt controllers and what hangs on them. A G5 has a node for its
++ * MPIC with interrupt-controller, #interrupt-cells 2 and #address-cells 0
++ * (Part2.of 96939-96964), and every device on it names it by phandle in
++ * interrupt-parent (96997-97000). POWER8 has no MPIC but the XICS: the
++ * sources, one node for all (skiboot core/interrupts.c add_ics_node, 158:
++ * device_type "PowerPC-Interrupt-Source-Controller", #interrupt-cells 2,
++ * the source's number and 1 for level or 0 for edge), and the presenters,
++ * one page per thread, a node per core or per chip (hdata/pcia.c
++ * add_xics_icp, 45; QEMU 11.1.4 hw/ppc/pnv.c pnv_dt_icp: device_type
++ * "PowerPC-External-Interrupt-Presentation"). They are here as skiboot
++ * describes them. On the sources hangs the PSI host bridge of each chip
++ * (hw/psi.c psi_create_mm_dtnode, 921), through which the service
++ * processor, the LPC bus and its serial port interrupt. The PCI host
++ * bridges and the OPAL node, which hang on them as well, are not presented
++ * yet.
++ *
++ * xnu-1228.15.4 takes a tree without any interrupt-parent for an Old World
++ * Mac and reads its 68k ROM (iokit/Kernel/IODeviceTreeSupport.cpp 210, 257;
++ * iokit/Drivers/platform/drvApplePlatformExpert/ApplePlatformExpert.cpp
++ * 61-69).
++ */
++#define TREE970_MAX_ICS		8
++
++void
++powernv_tree970_interrupts(void)
++{
++    const void *fdt = powernv_fdt();
++    struct { uint32_t fdt; phandle_t ph; } ics[TREE970_MAX_ICS];
++    uint32_t parent;
++    int root, c, i, nics = 0, nicp = 0, npsi = 0;
++
++    if (!fdt) {
++        printk("tree970: no skiboot tree, no interrupt controllers\n");
++        return;
++    }
++    root = pnv_fdt_root(fdt);
++    for (c = pnv_fdt_first_child(fdt, root); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c)) {
++        if (pnv_fdt_streq(fdt, c, "device_type",
++                          "PowerPC-Interrupt-Source-Controller")) {
++            if (nics == TREE970_MAX_ICS ||
++                pnv_fdt_u32(fdt, c, "phandle", &ics[nics].fdt))
++                continue;
++            ics[nics++].ph = copy_root_child(fdt, c);
++        } else if (pnv_fdt_streq(fdt, c, "device_type",
++                                 "PowerPC-External-Interrupt-Presentation")) {
++            copy_root_child(fdt, c);
++            nicp++;
++        }
++    }
++    for (c = pnv_fdt_first_child(fdt, root); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c)) {
++        const char *compatible;
++        int len;
++
++        compatible = pnv_fdt_prop(fdt, c, "compatible", &len);
++        if (!compatible || len < (int)sizeof("ibm,psi") ||
++            memcmp(compatible, "ibm,psi", sizeof("ibm,psi")) ||
++            pnv_fdt_u32(fdt, c, "interrupt-parent", &parent))
++            continue;
++        for (i = 0; i < nics; i++) {
++            if (ics[i].fdt == parent) {
++                set_int_property(copy_root_child(fdt, c), "interrupt-parent",
++                                 ics[i].ph);
++                npsi++;
++                break;
++            }
++        }
++    }
++    printk("tree970: %d interrupt source and %d presentation node(s), "
++           "%d PSI bridge(s)\n", nics, nicp, npsi);
++}
++
+ /*
+  * /chosen, /options and the aliases. /chosen keeps OpenBIOS's stdin,
+  * stdout, memory, mmu and cpu ihandles (the G5's stdin, stdout, memory,
+-- 
+2.54.0 (Apple Git-157)
+

@@ -48,6 +48,7 @@ Test: `tests/p6/openbios_build.sh` builds `powernv` from a clean `work/` and `mi
 | `patches/powernv/0007`–`0011` | The 970-class Apple device tree of src/p6-firmware/tree-970.txt, as the PowerMac7,2 boot ROM builds it: skiboot's flattened tree read in place (`fdt.c`); then, in `tree970.c`, the root (model, compatible, cells, bus clock), a `PowerPC,970` node per thread skiboot reports, `/memory` reg from skiboot's memory nodes, `/chosen`, the aliases and `/openprom` model. |
 | `patches/powernv/0012` | `flush_icache_range` and `flush_dcache_range` count their steps in the 128-byte lines they step by; the xbox360 original goes on past the end of the range. |
 | `patches/powernv/0013` | The start of the Mac OS X kernel in the initrd (`macosx.c`, `powernv_start_kernel` in `start.S`): "Starting a kernel" below. |
+| `patches/powernv/0014` | The interrupt controllers in the 970-class tree (src/p6-firmware/tree-970.txt): skiboot's interrupt sources node, its presenter nodes and the PSI bridges, copied as root children with `interrupt-parent` translated to this tree's phandle, and the root's unit addresses written `hi,lo`. Without an `interrupt-parent` xnu takes the machine for an Old World Mac and reads a 68k ROM at 0xFFC00010 (`tests/p6/apple_platform.sh`). |
 | `patches/powernv/0020` | `boot` also takes a bundle: the kernel with a driver package and a memory disk in one initrd ("Starting a kernel" below). |
 
 ## Starting a kernel (powernv)
