@@ -12,6 +12,7 @@
 #     --cd FILE            a medium, up to two, attached read-only
 #     --boot c|d           the disk or the CD (default: c when there is a --disk, else d)
 #     --ssh PORT           the port of 127.0.0.1 forwarded to the guest's ssh (default: a free one)
+#     --isolated           the guest reaches no other machine, only its ssh is reached from here (QEMU's restrict=on)
 #     --nvram FILE         a copy of FILE is the run's nvram.img (g5)
 #     --keep               the overlays stay in work/p2-guests/overlays/ (disks.txt names them) and are not removed
 #   A FILE without a slash is looked for in work/p2-guests/. More qemu args: -no-reboot, -prom-env boot-args=-v, ...
@@ -49,11 +50,12 @@ image() { case $1 in */*) f=$1 ;; *) f=$images/$1 ;; esac
   [ -f "$f" ] && [ -r "$f" ] || refuse "cannot read $f"
   echo "$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"; }
 
-machine=mac99 steps= secs=600 every=0 boot= ssh= nvram= keep=0 guest=
+machine=mac99 steps= secs=600 every=0 boot= ssh= nvram= keep=0 restrict= guest=
 disks=() cds=()
 while [ $# -gt 0 ]; do
   case $1 in
     --keep) keep=1; shift; continue ;;
+    --isolated) restrict=restrict=on,; shift; continue ;;
     --) shift; break ;;
     --machine|--steps|--secs|--every|--disk|--cd|--boot|--ssh|--nvram) [ $# -ge 2 ] || usage ;;
     -*) usage ;;
@@ -154,7 +156,7 @@ printf 'machine %s: %s %s\naccelerator tcg\nssh 127.0.0.1:%s\n' "$machine" "$bin
 
 cmd=("$qemu" "${opts[@]}" -accel tcg -display none -serial stdio
   -monitor unix:@SOCK@,server,nowait -qmp unix:@QMP@,server=on,wait=off
-  -device usb-tablet,edge-inset=15 -nic "user,model=sungem,hostfwd=tcp:127.0.0.1:$ssh-:22"
+  -device usb-tablet,edge-inset=15 -nic "user,model=sungem,${restrict}hostfwd=tcp:127.0.0.1:$ssh-:22"
   ${drives[@]+"${drives[@]}"} -boot "$boot" "$@")
 
 # drive.py ends by itself once qemu has: a signal ends qemu, whose pid is in the trace
