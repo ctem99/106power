@@ -1,6 +1,6 @@
-From 8814ea2dec6fc901a91baef51aabb2c6e9c3d9b5 Mon Sep 17 00:00:00 2001
+From 4c6dc83a5a859a6873ddfe15c8af77b16e4391ab Mon Sep 17 00:00:00 2001
 From: 106power <106power@local>
-Date: Mon, 21 Dec 2026 21:21:01 +0300
+Date: Mon, 21 Dec 2026 21:47:07 +0300
 Subject: [PATCH] ppc/powernv: the PCI host bridges, their devices and a
  display in the tree
 
@@ -27,12 +27,12 @@ The entry table goes to version 2: opal_call, a hook for any OPAL call with
  arch/ppc/build.xml         |   1 +
  arch/ppc/powernv/init.c    |   2 +
  arch/ppc/powernv/macosx.c  |   9 +
- arch/ppc/powernv/pci.c     | 796 +++++++++++++++++++++++++++++++++++++
+ arch/ppc/powernv/pci.c     | 844 +++++++++++++++++++++++++++++++++++++
  arch/ppc/powernv/pci.h     |  35 ++
  arch/ppc/powernv/powernv.h |  20 +-
  arch/ppc/powernv/start.S   |  73 +++-
  arch/ppc/powernv/tree970.c |  38 +-
- 8 files changed, 959 insertions(+), 15 deletions(-)
+ 8 files changed, 1007 insertions(+), 15 deletions(-)
  create mode 100644 arch/ppc/powernv/pci.c
  create mode 100644 arch/ppc/powernv/pci.h
 
@@ -97,10 +97,10 @@ index ab9f97f..e611147 100644
      memory_map_range("FrameBuffer", FB_BASE, FB_SIZE);
 diff --git a/arch/ppc/powernv/pci.c b/arch/ppc/powernv/pci.c
 new file mode 100644
-index 0000000..d035e55
+index 0000000..0846da0
 --- /dev/null
 +++ b/arch/ppc/powernv/pci.c
-@@ -0,0 +1,796 @@
+@@ -0,0 +1,844 @@
 +/*
 + *	<pci.c>
 + *
@@ -161,6 +161,7 @@ index 0000000..d035e55
 +#define CFG_ID			0x00
 +#define CFG_COMMAND		0x04
 +#define CFG_CLASS_REV		0x08
++#define CFG_STATUS		0x06
 +#define CFG_HEADER		0x0e
 +#define CFG_BAR0		0x10
 +#define CFG_BUSES		0x18
@@ -170,7 +171,7 @@ index 0000000..d035e55
 +#define CFG_PREF_BASE_HI	0x28
 +#define CFG_PREF_LIMIT_HI	0x2c
 +#define CFG_SUBSYSTEM		0x2c
-+#define CFG_ROM			0x30
++#define CFG_CAPABILITIES	0x34
 +#define CFG_INT_PIN		0x3d
 +#define CMD_MEMORY		0x0002
 +#define CMD_MASTER		0x0004
@@ -280,7 +281,29 @@ index 0000000..d035e55
 +    f->nbars++;
 +}
 +
-+static struct fn *scan_bus(const struct phb *phb, uint32_t bus,
++/* 1 for a bridge with one device alone behind it: the PCI Express port type
++   (capability 0x10, bits 4:7 of the word at 2) is root port, 4, or
++   downstream port of a switch, 6. No other device number is asked for there */
++static int
++one_device(const struct phb *phb, uint32_t bdfn)
++{
++    uint32_t cap, type;
++    int n;
++
++    if (!(cfg_read(phb, bdfn, CFG_STATUS, 2) & 0x10))
++        return 0;
++    cap = cfg_read(phb, bdfn, CFG_CAPABILITIES, 1) & 0xfc;
++    for (n = 0; cap >= 0x40 && n < 48; n++) {
++        if (cfg_read(phb, bdfn, cap, 1) == 0x10) {
++            type = cfg_read(phb, bdfn, cap + 2, 2) >> 4 & 0xf;
++            return type == 4 || type == 6;
++        }
++        cap = cfg_read(phb, bdfn, cap + 1, 1) & 0xfc;
++    }
++    return 0;
++}
++
++static struct fn *scan_bus(const struct phb *phb, uint32_t bus, int devices,
 +                           uint32_t *last_bus);
 +
 +static struct fn *
@@ -312,7 +335,8 @@ index 0000000..d035e55
 +        f->secondary = ++*last_bus;
 +        cfg_write(phb, bdfn, CFG_BUSES, 4,
 +                  0xff << 16 | f->secondary << 8 | bus);
-+        f->children = scan_bus(phb, f->secondary, last_bus);
++        f->children = scan_bus(phb, f->secondary,
++                               one_device(phb, bdfn) ? 1 : 32, last_bus);
 +        f->subordinate = *last_bus;
 +        cfg_write(phb, bdfn, CFG_BUSES, 4,
 +                  f->subordinate << 16 | f->secondary << 8 | bus);
@@ -321,14 +345,15 @@ index 0000000..d035e55
 +}
 +
 +static struct fn *
-+scan_bus(const struct phb *phb, uint32_t bus, uint32_t *last_bus)
++scan_bus(const struct phb *phb, uint32_t bus, int devices,
++         uint32_t *last_bus)
 +{
 +    struct fn *first = NULL, **tail = &first;
-+    uint32_t dev, func;
++    uint32_t func;
 +    struct fn *f;
++    int dev;
 +
-+    /* a host bridge's own bus holds its root port alone */
-+    for (dev = 0; dev < (bus ? 32 : 1); dev++) {
++    for (dev = 0; dev < devices; dev++) {
 +        for (func = 0; func < 8; func++) {
 +            f = probe_fn(phb, bus, dev, func, last_bus);
 +            if (f) {
@@ -590,6 +615,26 @@ index 0000000..d035e55
 +    free(copy);
 +}
 +
++/*
++ * What a Mac's Radeon 9700 Pro says of itself in its Open Firmware node, as
++ * ppc-osx-vgpu's boot command gives it for the same emulated card (its
++ * ppcosx, cmd_run); the emulated card has no ROM. Its memory is half of
++ * BAR 0, which shows it twice.
++ */
++static void
++radeon_9700_node(phandle_t ph, const struct fn *f)
++{
++    int i;
++
++    for (i = 0; i < f->nbars; i++)
++        if (f->bar[i].reg == CFG_BAR0)
++            set_int_property(ph, "VRAM,totalsize", f->bar[i].size / 2);
++    set_property(ph, "model", "ATY,R300", sizeof("ATY,R300"));
++    set_property(ph, "ATY,Rom#", "113-A06500-124", sizeof("113-A06500-124"));
++    set_property(ph, "ATY,Card#", "109-A06501-00", sizeof("109-A06501-00"));
++    set_property(ph, "ATY,Fcode", "1.88", sizeof("1.88"));
++}
++
 +static void
 +fn_node(const struct phb *phb, const struct fn *f)
 +{
@@ -665,6 +710,8 @@ index 0000000..d035e55
 +        if (powernv_display.rowbytes &&
 +            f == find_class(phb->devices, 3))
 +            set_property(ph, "AAPL,boot-display", NULL, 0);
++        if (f->id == 0x4e441002)
++            radeon_9700_node(ph, f);
 +    }
 +    fword("finish-device");
 +}
@@ -847,7 +894,8 @@ index 0000000..d035e55
 +
 +    for (i = 0; i < n; i++) {
 +        last = 0;
-+        phbs[i].devices = scan_bus(&phbs[i], 0, &last);
++        /* a host bridge's own bus holds its root port alone */
++        phbs[i].devices = scan_bus(&phbs[i], 0, 1, &last);
 +        size_windows(phbs[i].devices);
 +    }
 +    if (powernv_table.ram_size <= LOW_WINDOW) {
