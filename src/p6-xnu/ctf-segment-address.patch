@@ -1,0 +1,31 @@
+ctfmerge of dtrace-78 on a kernel that already has a __CTF segment (xnu-1504.15.3 links an empty one in, makedefs/MakeInc.def):
+the segment's address was taken without swapping it from the other byte order, and in 64-bit files from behind the last load
+command instead of from the __CTF one. xnu-1228.15.4 links none and never comes here.
+--- a/tools/ctfconvert/output.c
++++ b/tools/ctfconvert/output.c
+@@ -988,8 +988,11 @@
+ 
+ 	if (ctfcmd) {
+ 		/* CTF segment command exists: overwrite it */
++		uint32_t vmaddr = ctfcmd->vmaddr;
++		if (swap)
++			SWAP32(vmaddr);
+ 		fill_ctf_segments(&ctfseg_command, &ctf_sect, 
+-			((struct segment_command *)ctfcmd)->vmaddr, ctfsize, sz /* file offset */, swap);
++			vmaddr, ctfsize, sz /* file offset */, swap);
+ 
+ 		write(dst->ed_fd, p, sz); // byte-for-byte copy of input mach-o file
+ 		write(dst->ed_fd, ctfdata, ctfsize); // append CTF 
+@@ -1153,8 +1156,11 @@
+ 
+ 	if (ctfcmd) {
+ 		/* CTF segment command exists: overwrite it */
++		uint64_t vmaddr = ctfcmd->vmaddr;
++		if (swap)
++			SWAP64(vmaddr);
+ 		fill_ctf_segments_64(&ctfseg_command, &ctf_sect, 
+-			((struct segment_command_64 *)curcmd)->vmaddr, ctfsize, sz /* file offset */, swap);
++			vmaddr, ctfsize, sz /* file offset */, swap);
+ 
+ 		write(dst->ed_fd, p, sz); // byte-for-byte copy of input mach-o file
+ 		write(dst->ed_fd, ctfdata, ctfsize); // append CTF 
