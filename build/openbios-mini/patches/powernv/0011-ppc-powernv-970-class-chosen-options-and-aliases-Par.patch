@@ -1,0 +1,107 @@
+From b7490fe3c458876842f5dd50064f36fb115afe76 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Thu, 17 Dec 2026 12:32:38 +0300
+Subject: [PATCH 11/11] ppc/powernv: 970-class /chosen, /options and aliases
+ (Part2.of 35155-35214, 26827-26935, 109493-109497)
+
+/chosen of a Power Mac G5 (Part2.of lines 35155-35214) holds stdin,
+stdout, memory, mmu, nvram and pmu and an empty bootpath and bootargs.
+OpenBIOS gives stdin, stdout, memory, mmu and cpu; this adds the empty
+bootpath and bootargs where nothing has set them. The G5's nvram and pmu
+name devices this machine has not.
+
+/options stay OpenBIOS's: boot-args empty, as the G5's default
+(26931-26935); input-device and output-device the console, where the G5
+has keyboard and screen (26852-26859), which this machine has not.
+xnu-1228.15.4 reads input-device and output-device only for an "scca:"
+baud rate (pexpert/ppc/pe_kprintf.c lines 69-92).
+
+The aliases keep ttya and get scca, the G5's alias of its serial port
+(mac-io/escc/ch-a, 109493-109497), for /console, the OPAL console that
+is this machine's serial line. The G5's other aliases (aliases-common
+and the rest, 109439-109852) name mac-io and HyperTransport devices this
+machine has not.
+
+/openprom's model becomes the G5's "OpenFirmware 4" (35370) in place of
+tree.fs's "OpenFirmware 3"; name, device_type, relative-addressing,
+supports-bootinfo and boot-syntax are the G5's as they stand (35366-
+35383). BootX-81 takes 3 and 4 alike (bootx.tproj/sl.subproj/main.c lines
+1155-1161; its code only compares with versions 2 and 3).
+---
+ arch/ppc/powernv/init.c    |  3 +++
+ arch/ppc/powernv/powernv.h |  1 +
+ arch/ppc/powernv/tree970.c | 35 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 39 insertions(+)
+
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+index d744f1b..4b82d6b 100644
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -292,6 +292,9 @@ arch_of_init(void)
+ 
+     device_end();
+ 
++    /* /chosen, /options and the aliases of the 970-class tree */
++    powernv_tree970_chosen();
++
+     /* Implementation of filll word (required by BootX) */
+     bind_func("filll", ffilll);
+ 
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index 92946c6..394040a 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -111,6 +111,7 @@ extern uint32_t powernv_bus_frequency(void);
+ extern void powernv_tree970_root(void);
+ extern void powernv_tree970_cpus(void);
+ extern void powernv_tree970_memory(void);
++extern void powernv_tree970_chosen(void);
+ 
+ #include "kernel.h"
+ #endif
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index 27deea9..83bc212 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -339,3 +339,38 @@ powernv_tree970_memory(void)
+     set_property(find_dev("/memory"), "reg", (char *)reg, n * 12);
+     printk("tree970: /memory, %d bank(s)\n", n);
+ }
++
++/*
++ * /chosen, /options and the aliases. /chosen keeps OpenBIOS's stdin,
++ * stdout, memory, mmu and cpu ihandles (the G5's stdin, stdout, memory,
++ * mmu, Part2.of 35158-35190) and gets the G5's empty bootpath and bootargs
++ * (35205-35214) where they are not set yet; the G5's nvram and pmu name
++ * devices this machine has not. /options are OpenBIOS's (boot-args empty
++ * as the G5's, 26931-26935; input-device and output-device the console,
++ * where the G5 has keyboard and screen, 26852-26859, and none here). The
++ * aliases keep ttya and get scca, the G5's alias of its serial port
++ * (mac-io/escc/ch-a, 109493-109497), for the console, the OPAL console
++ * that is this machine's serial line; the G5's other aliases (109439-
++ * 109852) name mac-io and HyperTransport devices this machine has not.
++ * /openprom's model is the G5's "OpenFirmware 4" (35370), tree.fs's is
++ * "OpenFirmware 3"; its other properties are the G5's already (35366-
++ * 35383).
++ */
++void
++powernv_tree970_chosen(void)
++{
++    phandle_t chosen = find_dev("/chosen"), aliases = find_dev("/aliases");
++    phandle_t openprom = find_dev("/openprom");
++
++    if (chosen) {
++        if (!get_property(chosen, "bootpath", NULL))
++            set_property(chosen, "bootpath", "", 1);
++        if (!get_property(chosen, "bootargs", NULL))
++            set_property(chosen, "bootargs", "", 1);
++    }
++    if (aliases && !get_property(aliases, "scca", NULL))
++        set_property(aliases, "scca", "/console", sizeof("/console"));
++    if (openprom)
++        set_property(openprom, "model", "OpenFirmware 4",
++                     sizeof("OpenFirmware 4"));
++}
+-- 
+2.54.0 (Apple Git-157)
+

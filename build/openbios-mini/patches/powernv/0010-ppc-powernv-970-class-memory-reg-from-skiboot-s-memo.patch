@@ -1,0 +1,188 @@
+From f777ac2b4e90c60fed382c843fb12c33f9937c2c Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Thu, 17 Dec 2026 12:32:37 +0300
+Subject: [PATCH 10/11] ppc/powernv: 970-class /memory: reg from skiboot's
+ memory nodes (Part2.of 35238-35250, 112166-112211)
+
+/memory of a Power Mac G5 (Part2.of lines 35238-35250): name and
+device_type "memory", reg made by make-memory-"reg" (112166-112211) with
+two address cells and one size cell (encode-2ints, encode-int). The RAM
+is that of skiboot's tree: every (address, size) pair of the reg of each
+root child with device_type "memory", read with skiboot's root
+#address-cells and #size-cells (2 and 2), in address order, each pair cut
+into pieces of at most 2 GiB so that a size fits the one size cell. A
+loader collapses contiguous banks again, as BootX-81 does
+(bootx.tproj/sl.subproj/main.c lines 984-994), and takes the reg in page
+numbers when the root has more than one address cell (lines 947-953).
+Without a skiboot tree the bank is the entry table's ram_size from 0.
+
+The RAM OpenBIOS itself manages stays the part below 2 GiB
+(POWERNV_RAM_LIMIT); /memory's available keeps one address and one size
+cell, as on a G5 (cat7-openbios c08b8e4, "As on a real G5, /memory
+\"available\" lists the firmware's own RAM below 4 GiB with one address
+and one size cell").
+---
+ arch/ppc/powernv/init.c    | 30 +-------------
+ arch/ppc/powernv/powernv.h |  1 +
+ arch/ppc/powernv/tree970.c | 85 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 87 insertions(+), 29 deletions(-)
+
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+index 0052dd3..d744f1b 100644
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -100,37 +100,9 @@ entry(void)
+     }
+ }
+ 
+-/* -- phys.lo ... phys.hi */
+-static void
+-push_physaddr(phys_addr_t value)
+-{
+-    PUSH(value);
+-}
+-
+ /* From drivers/timer.c */
+ extern unsigned long timer_freq;
+ 
+-/* /memory: the RAM OpenBIOS manages; the 970-class tree replaces it */
+-static void
+-memory_powernv_init(void)
+-{
+-    ofmem_t *ofmem = ofmem_arch_get_private();
+-
+-    push_str("/memory");
+-    fword("find-device");
+-
+-    /* two address cells at the 970-class root: phys.lo, phys.hi */
+-    push_physaddr(0);
+-    push_physaddr(0);
+-    fword("encode-phys");
+-
+-    PUSH(ofmem->ramsize);
+-    fword("encode-int");
+-    fword("encode+");
+-    push_str("reg");
+-    fword("property");
+-}
+-
+ static void arch_go(void);
+ 
+ static void
+@@ -288,7 +260,7 @@ arch_of_init(void)
+     // Create the device tree info.
+     //
+     powernv_tree970_root();
+-    memory_powernv_init();
++    powernv_tree970_memory();
+     powernv_tree970_cpus();
+     printk("%s PVR 0x%X\n", POWERNV_970_CPU_NAME, mfpvr());
+ 
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index e37e6d2..92946c6 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -110,6 +110,7 @@ extern void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo);
+ extern uint32_t powernv_bus_frequency(void);
+ extern void powernv_tree970_root(void);
+ extern void powernv_tree970_cpus(void);
++extern void powernv_tree970_memory(void);
+ 
+ #include "kernel.h"
+ #endif
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index 2ce3848..27deea9 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -254,3 +254,88 @@ powernv_tree970_cpus(void)
+     }
+     printk("tree970: %d CPU node(s), boot thread PIR 0x%x\n", n, boot_pir);
+ }
++
++/* append one bank of the 970-class /memory reg: two address cells, one
++   size cell (Part2.of 112166-112211, encode-2ints and encode-int) */
++static int
++add_bank(uint32_t *reg, int n, int max, uint64_t base, uint64_t size)
++{
++    /* pieces of at most 2 GiB: a size fits the one size cell */
++    while (size && n < max) {
++        uint64_t piece = size > 0x80000000ULL ? 0x80000000ULL : size;
++
++        reg[3 * n] = base >> 32;
++        reg[3 * n + 1] = (uint32_t)base;
++        reg[3 * n + 2] = (uint32_t)piece;
++        n++;
++        base += piece;
++        size -= piece;
++    }
++    return n;
++}
++
++static uint64_t
++fdt_cells(const unsigned char *p, uint32_t cells)
++{
++    uint64_t v = 0;
++
++    while (cells--) {
++        v = (v << 32) | ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++            ((uint32_t)p[2] << 8) | p[3];
++        p += 4;
++    }
++    return v;
++}
++
++/*
++ * /memory (Part2.of 35238-35250: name and device_type memory; reg made by
++ * make-memory-"reg" with two address cells and one size cell) with the
++ * RAM of skiboot's memory nodes: every (address, size) pair of the reg of
++ * each root child with device_type "memory", in skiboot's root cells, in
++ * address order. Without a tree, the entry table's ram_size from 0.
++ */
++#define TREE970_MAX_BANKS	256
++
++void
++powernv_tree970_memory(void)
++{
++    static uint32_t reg[3 * TREE970_MAX_BANKS];
++    const void *fdt = powernv_fdt();
++    uint32_t ac = 2, sc = 2, tmp[3];
++    int root, m, len, n = 0, i, j;
++    const unsigned char *p;
++
++    if (fdt) {
++        root = pnv_fdt_root(fdt);
++        pnv_fdt_u32(fdt, root, "#address-cells", &ac);
++        pnv_fdt_u32(fdt, root, "#size-cells", &sc);
++        for (m = pnv_fdt_first_child(fdt, root); m >= 0 && ac <= 2 && sc <= 2;
++             m = pnv_fdt_next_sibling(fdt, m)) {
++            if (!pnv_fdt_streq(fdt, m, "device_type", "memory") ||
++                !(p = pnv_fdt_prop(fdt, m, "reg", &len)))
++                continue;
++            for (; len >= (int)(4 * (ac + sc)); len -= 4 * (ac + sc),
++                 p += 4 * (ac + sc))
++                n = add_bank(reg, n, TREE970_MAX_BANKS, fdt_cells(p, ac),
++                             fdt_cells(p + 4 * ac, sc));
++        }
++    }
++    if (!n) {
++        printk("tree970: no memory in a skiboot tree, ram_size from 0\n");
++        n = add_bank(reg, 0, TREE970_MAX_BANKS, 0, powernv_table.ram_size);
++    }
++
++    /* address order */
++    for (i = 1; i < n; i++) {
++        for (j = i; j > 0 && (((uint64_t)reg[3 * j - 3] << 32) |
++                              reg[3 * j - 2]) >
++                             (((uint64_t)reg[3 * j] << 32) | reg[3 * j + 1]);
++             j--) {
++            memcpy(tmp, &reg[3 * j - 3], sizeof(tmp));
++            memcpy(&reg[3 * j - 3], &reg[3 * j], sizeof(tmp));
++            memcpy(&reg[3 * j], tmp, sizeof(tmp));
++        }
++    }
++    set_property(find_dev("/memory"), "reg", (char *)reg, n * 12);
++    printk("tree970: /memory, %d bank(s)\n", n);
++}
+-- 
+2.54.0 (Apple Git-157)
+
