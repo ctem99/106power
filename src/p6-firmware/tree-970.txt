@@ -12,7 +12,8 @@
 #         skiboot's console line "INIT: Starting kernel at ..., fdt at <address> <size> bytes" gives
 #   skiboot R/tools/ibmpower/skiboot (0c32c70b9), how it reads its CPU nodes
 #
-# The tree is made by build/openbios-mini/patches/powernv/0007-0011 (arch/ppc/powernv/fdt.c, tree970.c).
+# The tree is made by build/openbios-mini/patches/powernv/0007-0011 and, for the interrupt
+# controllers, 0014 (arch/ppc/powernv/fdt.c, tree970.c, tree.fs).
 # The "check" lines at the end are what tests/p6/devtree.sh reads; everything else is for the reader.
 
 ## 1. What xnu-1228.15.4 reads from the device tree on its 970 path up to StartIOKit
@@ -47,6 +48,16 @@
 #   pexpert/ppc/pe_init.c PE_init_iokit 127-134: /chosen/memory-map BootCLUT and Pict-FailedBoot (optional),
 #     then StartIOKit at 147, where this list ends
 # osfmk/kern/kmod.c 1580-1602 (IODTGetLoaderInfo, /chosen/memory-map Kernel-*) runs after IOKit has started.
+#
+# What IOKit and Apple's platform driver read of interrupts after that:
+#   iokit/Kernel/IODeviceTreeSupport.cpp IODeviceTreeAlloc 210-211, 257-260: whether any node has
+#     interrupt-parent; if so the root gets the key IONWInterrupts (120-121)
+#   iokit/Drivers/platform/drvApplePlatformExpert/ApplePlatformExpert.cpp start 61-69: without that key the
+#     machine is an Old World Mac and its 68k ROM is read at 0xFFC00010, a machine check on POWER8
+#   IODeviceTreeSupport.cpp AddPHandle 396-406: a node with #interrupt-cells and AAPL,phandle may be an
+#     interrupt parent; IODTFindInterruptParent 438-458: interrupt-parent is the phandle of one, 4 bytes
+#   IODeviceTreeSupport.cpp IODTResolveAddressCell 988: of an address only the last cell is kept, so IOKit's
+#     device memory of a node above 4 GiB (the presenters, the PSI bridge) holds its low 32 bits only
 
 ## 2. What BootX-81 reads and what it adds to the flattened tree and boot_args
 
@@ -140,6 +151,33 @@
 #   available       OpenBIOS's, one address and one size cell, as on a G5 (cat7-openbios c08b8e4); its ranges
 #                   follow the image's own memory use, so only their form is checked
 #
+# The root's children above 4 GiB have unit addresses hi,lo in hex (ROM 32780-32782, parse-2hex), 0 when both
+# are 0.
+#
+# /interrupt-controller@0, the interrupt sources (XICS ICS), one node for all as skiboot has it
+# (core/interrupts.c add_ics_node 158)
+#   G5: the MPIC in mac-io, name "mpic", device_type "open-pic", compatible "chrp,open-pic", #interrupt-cells
+#   2, #address-cells 0, interrupt-controller empty (ROM 96937-96958), and interrupt-parent with its phandle on
+#   each device that hangs on it (ROM 96997-97000). POWER8 has no MPIC and none is shown.
+#   POWER8: every property as in the FDT: device_type "PowerPC-Interrupt-Source-Controller", compatible
+#   "IBM,ppc-xics", "IBM,opal-xics", #address-cells 0, #interrupt-cells 2 (the source's number, then 1 for
+#   level or 0 for edge), interrupt-controller empty, reg 0 of size 0 (the sources are reached by OPAL calls)
+#
+# /interrupt-controller@<hi>,<lo>, the presenters (XICS ICP), a node per core with a page per thread (skiboot
+# hdata/pcia.c add_xics_icp 45; QEMU 11.1.4 hw/ppc/pnv.c pnv_dt_icp)
+#   every property as in the FDT: device_type "PowerPC-External-Interrupt-Presentation", compatible,
+#   #address-cells 0, #interrupt-cells 1, ibm,interrupt-server-ranges (the first server number and how many),
+#   interrupt-controller empty; reg in this root's cells (3ffff,80008000 on qemu powernv8 for the core whose
+#   first thread has PIR 8)
+#
+# /psi@<hi>,<lo>, the PSI host bridge of each chip (skiboot hw/psi.c psi_create_mm_dtnode 921), through which the
+# service processor, the LPC bus and with it the serial port interrupt
+#   every property as in the FDT: compatible, interrupts (source 0x10, level, on qemu powernv8), ibm,chip-id; reg
+#   in this root's cells, its 4 GiB in two pieces; interrupt-parent: the phandle /interrupt-controller@0 has in
+#   this tree
+#   Not presented yet: the PCI host bridges (interrupt-map to the sources) and ibm,opal (its interrupts), which
+#   also hang on the sources in the FDT. phandle, a number of skiboot's tree, is left out of all three.
+#
 # /chosen  (ROM 35155-35214)
 #   stdin, stdout, memory, mmu  ihandles                 ROM 35168-35189; OpenBIOS's, plus its cpu
 #   bootpath ""  bootargs ""                             ROM 35205-35214
@@ -165,15 +203,18 @@
 #   relative-addressing, supports-bootinfo  empty; boot-syntax 1   ROM 35372-35383
 
 ## 4. Checks: check <node> <property> <form> [value]
-# node: the path typed after "dev"; /cpus/PowerPC,970@* stands for every thread's node.
+# node: the path typed after "dev"; /cpus/PowerPC,970@* stands for every thread's node,
+#   /interrupt-controller@* for every presenter's and /psi@* for every PSI bridge's of the FDT.
 # forms: str <text> (a string; nothing after str: ""), strs <a>|<b> (a string list), int <hex>, empty,
 #   ihandle (a non-zero cell), fdt <property> (that property of the FDT core node, a cell or empty: the
 #   thread's own core on a cpu node, else the boot thread's), fdt-or <a>|<b> (property a of that node, or b
 #   when it has no a), fdt-half <property> (half that cell of the boot thread's core), thread-reg,
 #   thread-pir, thread-server, thread-state (the thread's CPU number as 4 bytes, PIR, server number,
 #   "running" for CPU 0 and "stopped" else), memory-reg (the FDT memory banks as above), ranges (one or more
-#   pairs of cells).
-# Every node named here must also appear in show-devs; the cpu nodes exactly one per FDT thread.
+#   pairs of cells), node <property> (that property, whole, of the FDT node the node is made from), node-reg
+#   (that node's reg in this root's cells), phandle <path> (the phandle show-devs gives for that path).
+# Every node named here must also appear in show-devs; the cpu nodes exactly one per FDT thread, the
+# interrupt-controller and psi nodes exactly those of the FDT.
 
 check / name str device-tree
 check / device_type str bootrom
@@ -210,6 +251,27 @@ check /memory@0 name str memory
 check /memory@0 device_type str memory
 check /memory@0 reg memory-reg
 check /memory@0 available ranges
+check /interrupt-controller@0 name str interrupt-controller
+check /interrupt-controller@0 reg node-reg
+check /interrupt-controller@0 device_type node device_type
+check /interrupt-controller@0 compatible node compatible
+check /interrupt-controller@0 #address-cells node #address-cells
+check /interrupt-controller@0 #interrupt-cells node #interrupt-cells
+check /interrupt-controller@0 interrupt-controller node interrupt-controller
+check /interrupt-controller@* name str interrupt-controller
+check /interrupt-controller@* reg node-reg
+check /interrupt-controller@* device_type node device_type
+check /interrupt-controller@* compatible node compatible
+check /interrupt-controller@* #address-cells node #address-cells
+check /interrupt-controller@* #interrupt-cells node #interrupt-cells
+check /interrupt-controller@* ibm,interrupt-server-ranges node ibm,interrupt-server-ranges
+check /interrupt-controller@* interrupt-controller node interrupt-controller
+check /psi@* name str psi
+check /psi@* reg node-reg
+check /psi@* compatible node compatible
+check /psi@* interrupts node interrupts
+check /psi@* ibm,chip-id node ibm,chip-id
+check /psi@* interrupt-parent phandle /interrupt-controller@0
 check /chosen name str chosen
 check /chosen stdin ihandle
 check /chosen stdout ihandle
