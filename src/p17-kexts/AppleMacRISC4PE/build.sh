@@ -44,7 +44,7 @@ for p in "$here"/patches/*.patch; do
   (cd "$tmp/source" && patch -s -p1 -F0) < "$p" || fail "$(basename "$p") does not apply"
 done
 
-if [ -n "$wide" ]; then xnu=xnu-1504.15.3; else xnu=xnu-1228.15.4; fi
+if [ -n "$wide" ]; then xnu='xnu-1504.15.3'; else xnu='xnu-1228.15.4'; fi
 from_xnu() { git -C "$sources/xnu" show "$xnu:$1"; }
 from_xnu iokit/IOKit/IOCPU.h > "$tmp/include/IOKit/IOCPU.h"
 from_xnu osfmk/ppc/machine_routines.h > "$tmp/include/ppc/machine_routines.h"

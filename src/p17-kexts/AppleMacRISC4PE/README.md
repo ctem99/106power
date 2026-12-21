@@ -16,13 +16,14 @@ Each patch says in its head what it removes and which lines of xnu or skiboot th
 
 ## Apple's classes, patched
 
-Apple's classes were kept and not replaced by some of our own. What is left of them after the patches, about 400 lines, is what
+Apple's classes were kept and not replaced by some of our own. What is left of them after the patches, about 500 lines, is what
 IOKit asks of any platform driver, and it is matched by names the tree gives already ("MacRISC4", "cpu"). ApplePlatformExpert,
 the class below, is in the kernel; nothing it does stands in the way, but for the clock (patch 0003). A class of our own would
 have come to the same functions.
 
-It links against com.apple.kernel.iokit, .libkern and .mach and not against the com.apple.kpi ones: IOCPU,
-ml_processor_register and processor_start are in no KPI.
+It links against com.apple.kernel.iokit, .libkern and .mach and not against the com.apple.kpi ones: the class IOCPU is in no
+KPI of xnu-1228.15.4 (config/System6.0.exports has it, config/IOKit.exports and Unsupported.exports do not), and the kernel's
+loader refuses to mix the two (libsa/kext.cpp line 467).
 
 ## One processor so far
 
