@@ -19,13 +19,14 @@
 #   FILE        .c, .cpp, .cc, .cxx, .s or .S; the objects are linked in the order given
 # Exits 0 with the path of the kext, 1 when a step fails (then OUT has no NAME.kext), 2 on usage.
 #
-# Options of the compiler: those of analysis/improvements-2026-12-21.md section 5, idea 1, and what gcc's driver and -mkernel
-# add for kernel code, -mkernel itself left out since it also turns on long calls, whose relocations this ld64 refuses (Apple's
-# source gcc_42-5564, gcc/config: rs6000/rs6000.c lines 1240-1245; the disc's compiler is build 5621): -msoft-float (rs6000.c
-# line 2358 for -mkernel: no floating point registers in the kernel's code), -D__STATIC__ and `as -static` (darwin.h lines 162
-# and 300), for C++ -D__private_extern__=extern (darwin.h line 305), for C the parts of -fapple-kext that are not C++'s:
-# -fno-common and no AltiVec. -force_cpusubtype_ALL is what xnu passes for ppc (xnu-1228.15.4 makedefs/MakeInc.def lines 307
-# and 333).
+# Options of the compiler: those of analysis/improvements-2026-12-21.md section 5, idea 1, with -mkernel for what kernel code
+# needs: long calls, no floating point registers and no AltiVec in the kernel's code, no builtins, no common symbols, for C++
+# -fapple-kext without RTTI and exceptions (Apple's source gcc_42-5564, gcc/config: rs6000/rs6000.c lines 1240-1258 and
+# 2355-2358, darwin.h lines 280-293, darwin.c lines 2499-2510; the disc's compiler is build 5621). A long call is a branch
+# to a stub in the same function that jumps to any 32-bit address, with PPC_RELOC_JBSR, which the kernel's loader turns into
+# a direct branch where that reaches; a kext lies too far from the kernel for a short one. What gcc's driver adds for -mkernel is given here: -D__STATIC__ and `as -static`
+# (darwin.h lines 162 and 300), for C++ -D__private_extern__=extern (darwin.h line 305). -force_cpusubtype_ALL is what xnu
+# passes for ppc (xnu-1228.15.4 makedefs/MakeInc.def lines 307 and 333).
 # The kext is a relocatable object (MH_OBJECT), as Apple's ppc kexts of 10.5.8 and 10A190 are. Start and stop come from xnu's
 # libkern/kmod: the C++ ones when an object has constructors (it refers to .constructors_used, .destructors_used), else the C
 # ones. kmod_info is made of CFBundleIdentifier and CFBundleVersion.
@@ -155,9 +156,8 @@ mkdir "$work"
 
 common=(-quiet -nostdinc ${includes[@]+"${includes[@]}"} -isystem "$kernel" "-I$kernel/IOKit"
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -D__MACH__ -D__APPLE__ -D__STATIC__
-  -msoft-float -fno-builtin -Os "-mmacosx-version-min=$minimum")
-for_c=(-mno-altivec -fno-common)
-for_cxx=(-fapple-kext -fno-rtti -fno-exceptions -D__private_extern__=extern)
+  -mkernel -Os "-mmacosx-version-min=$minimum")
+for_cxx=(-D__private_extern__=extern)
 
 run() { printf '%q ' "$@" >> "$command"; echo >> "$command"; "$@"; }
 # compile FOLDER FILE OBJECT: run in the folder, so that __FILE__ does not depend on where it lies
@@ -166,7 +166,7 @@ compile() {
   local assembly=${object%.o}.s
   cd "$1"
   case $file in
-    *.c) run arch -x86_64 "$cc1" "${common[@]}" "${for_c[@]}" ${options[@]+"${options[@]}"} "$file" -o "$assembly" ;;
+    *.c) run arch -x86_64 "$cc1" "${common[@]}" ${options[@]+"${options[@]}"} "$file" -o "$assembly" ;;
     *.s|*.S) run arch -x86_64 "$cc1" -E -lang-asm "${common[@]}" ${options[@]+"${options[@]}"} "$file" -o "$assembly" ;;
     *) run arch -x86_64 "$cc1plus" "${common[@]}" "${for_cxx[@]}" ${options[@]+"${options[@]}"} "$file" -o "$assembly" ;;
   esac && run arch -x86_64 "$as" -arch ppc -static -force_cpusubtype_ALL -o "$object" "$assembly"
