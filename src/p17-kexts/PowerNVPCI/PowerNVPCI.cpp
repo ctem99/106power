@@ -14,7 +14,9 @@
  * The window must lie where the kernel can map it, below 4 GiB and at equal PCI and processor addresses; the layer puts one
  * bridge's there. A bridge whose window lies elsewhere is left alone, with a line in the log.
  *
- * Not here: DMA windows and partitionable endpoints, MSI, error (EEH) handling.
+ * DMA: the layer (0031) has put every device into one partitionable endpoint and shown it all RAM at bus addresses equal to
+ * its own, so IOKit's physical addresses go into a device as they are. The legacy interrupts are PowerNVXICS's.
+ * Not here: MSI, error (EEH) handling.
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceTreeSupport.h>
