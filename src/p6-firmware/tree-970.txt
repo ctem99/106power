@@ -1,0 +1,232 @@
+# src/p6-firmware/tree-970.txt: the 970-class Apple device tree the firmware layer presents. Made 2026-12-17, checked against the sources 2026-12-21.
+#
+# Sources, R = /Volumes/osport/resources:
+#   xnu   R/os/src/macosx/xnu at tag xnu-1228.15.4 (git show xnu-1228.15.4:<file>)
+#   BootX R/os/src/macosx/BootX at tag BootX-81 (814114e), under bootx.tproj/
+#   ROM   R/dumps/powermac/ROMDump/"ROM 5.1.4f0 Power Mac G5 (2003) Firmware"/Dump/Part2.of, the decode of the
+#         PowerMac7,2 boot ROM (its finish-platform-do-q37 words: the Q37 machine of the note below)
+#   Q37   R/docs/macintosh/Apple-Developer-Notes/Developer_Notes/Macintosh_CPUs-G5/PowerMacG5_Aug03/, the
+#         developer note of that machine (each page holds its text on line 100; places by section heading)
+#   FDT   the flattened tree skiboot hands the payload on qemu-system-ppc64 -M powernv8 (QEMU 11.1.4, Homebrew
+#         skiboot.lid), dumped by tests/p6/devtree.sh into runs/P6/devtree/<UTC time>/fdt.dtb from the address
+#         skiboot's console line "INIT: Starting kernel at ..., fdt at <address> <size> bytes" gives
+#   skiboot R/tools/ibmpower/skiboot (0c32c70b9), how it reads its CPU nodes
+#
+# The tree is made by build/openbios-mini/patches/powernv/0007-0011 (arch/ppc/powernv/fdt.c, tree970.c).
+# The "check" lines at the end are what tests/p6/devtree.sh reads; everything else is for the reader.
+
+## 1. What xnu-1228.15.4 reads from the device tree on its 970 path up to StartIOKit
+
+# osfmk/ppc makes no device-tree call of its own (git grep DTLookupEntry/DTGetProperty/DTFindEntry over osfmk:
+# only osfmk/i386/tsc.c); it reaches the tree through pexpert/ppc:
+#   pexpert/gen/device_tree.c 141-168, FindChild(), under every DTLookupEntry path: each child's name, up to
+#     the one looked for; a child without a name ends the search (155-156), so every node must have one
+#   pexpert/ppc/pe_init.c 182        DTInit(PE_state.deviceTreeHead): the flattened tree boot_args deviceTreeP gives
+#   pexpert/ppc/pe_identify_machine.c, pe_identify_machine(), called from pe_init.c 185:
+#     55-57   defaults when nothing is found (bus_clock_rate_hz 100000000, line 56)
+#     60      DTFindEntry("device_type", "cpu"): the first node with device_type "cpu"
+#     62      that node's timebase-frequency (4 bytes)
+#     71      that node's bus-frequency; when absent, 75-76: the root's clock-frequency
+#     87, 89  bus_clock_rate_hz = bus_frequency_hz, else 0xFFFFFFFF
+#     92      that node's clock-frequency
+#     113-119 2 * cpu_clock_rate_hz / bus_clock_rate_hz and bus_clock_rate_hz / dec_clock_rate_hz: a bus
+#             frequency must be there (the CPU's bus-frequency or the root's clock-frequency). The second
+#             quotient is 0 where the bus is slower than the timebase, as on qemu powernv8 (500 MHz, 512 MHz):
+#             bus_to_dec_rate_den is only written on ppc (git grep: read in pexpert/i386/pe_init.c alone)
+#   pexpert/ppc/pe_identify_machine.c get_io_base_addr() 126-143: a node with device_type "dbdma" or "mac-io"
+#     (132-133), its AAPL,address (135) or assigned-addresses (138), else panic (143); called by
+#     PE_find_scc() 147-176 (154), which then looks for name "escc-legacy" reg (165-166) or "escc" (171);
+#     PE_find_scc is called from pe_kprintf.c 98. No mac-io exists on POWER8 under OPAL: D29 carries the
+#     PE_find_scc change in xnu's source (the project's records "Snow Leopard on qemu powernv8 (SL-powernv8)").
+#   pexpert/ppc/pe_identify_machine.c PE_init_taproot 185-187: name "memory-map", its TapRoot (optional);
+#     called from osfmk/ppc/ppc_vm_init.c 377
+#   pexpert/ppc/pe_kprintf.c 69-92: /options input-device (70) and output-device (81), used only when they
+#     start "scca:" (71, 82) for a baud rate
+#   pexpert/ppc/pe_init.c PE_get_hotkey 217-224: the root's AAPL,adb-keymap (optional; called from
+#     osfmk/ppc/model_dep.c 237)
+#   pexpert/ppc/pe_init.c PE_init_iokit 127-134: /chosen/memory-map BootCLUT and Pict-FailedBoot (optional),
+#     then StartIOKit at 147, where this list ends
+# osfmk/kern/kmod.c 1580-1602 (IODTGetLoaderInfo, /chosen/memory-map Kernel-*) runs after IOKit has started.
+
+## 2. What BootX-81 reads and what it adds to the flattened tree and boot_args
+
+# Reads (sl.subproj/main.c): /openprom model (GetOFVersion 1129-1160: "Open Firmware, " 1139 or
+# "OpenFirmware " 1141, then the version digit); the root's #address-cells and #size-cells (573-574) and
+# the first string of its compatible, the platform name (606-608); /options and /chosen (582, 586); /chosen
+# mmu and memory, 4 bytes each (594, 599); /chosen stdout and stdin (611, 616) and the stdin node's name (620);
+# /options security-mode (637); the hibernation keys (664, 670); /chosen bootpath (688, 1236), else /options
+# boot-device (1239); /chosen bootargs, the boot file (1282); for a net boot /chosen bootp-response and
+# bsdp-response (1320-1328); /options boot-args (889, Open Firmware 3 and later; /chosen machargs and /options
+# boot-command before, 872-887); /memory reg (956-958); a screen's display-type, address, width, height,
+# depth and linebytes (display.c 515, 539-543).
+# Adds to /chosen: BootXCacheHits, BootXCacheMisses, BootXCacheEvicts (841-843), rootpath (1451),
+# boot-uuid (1465), the root-active crumb (1257); to the root: net-boot (1303, net boot only);
+# /chosen/memory-map (made 1106-1119): one (address, length) pair per range, AllocateMemoryRange 1692:
+# BootArgs (849), DeviceTree (1001), Kernel-__HEADER, Kernel-<segment>, Kernel-__SYMTAB (macho.c 141,
+# 170-171, 248), DriversPackage-<address>, Driver-<address> (drivers.c 239, 370), BootCLUT and
+# Pict-FailedBoot (display.c 404, 410); the screen's AAPL,boot-display (display.c 99).
+# Flattening (device_tree.c): each node gets AAPL,phandle (187) and AAPL,unit-string (193-203).
+# boot_args (include.subproj/boot_args.h): Revision 1 (58), Version 1 (59, main.c 855), or Version 2 (60)
+# with the banks in pages (bank_shift 12) when the root has more than one address or size cell (main.c
+# 949-953); CommandLine of BOOT_LINE_LENGTH 256 (62, 67); PhysicalDRAM, kMaxDRAMBanks 26 (47, 68), from
+# /memory reg (main.c 956-982), contiguous banks joined (984-995); Video (998-999); deviceTreeP (1014).
+# The kernel is entered with r3 = boot_args and r4 = kMacOSXSignature 0x4D4F5358 (main.c 1068,
+# include.subproj/sl.h 145).
+
+## 3. The tree, node by node: the G5's value, and POWER8's where it differs
+
+# /  (ROM 32582-32643)
+#   name            "device-tree"                        ROM 32614-32615
+#   device_type     "bootrom"                            ROM 32620-32621
+#   model           "PowerMac7,2"                        ROM 32584-32585 (platform model); Q37
+#                   1Introduction/Q37_intro.html, "Computer Identification": "For the Power Mac G5, the value
+#                   of the model property is PowerMac7,2"
+#   compatible      "PowerMac7,2", "MacRISC4", "Power Macintosh"   ROM 32586-32595 (platform, then the two)
+#   #address-cells  2                                    ROM 32626-32629
+#   #size-cells     1                                    ROM 32630-32633
+#   clock-frequency the bus clock (>busclock)            ROM 32634-32639; G5: 800, 900 or 1000 MHz with
+#                   cores of 1.6, 1.8 and 2.0 GHz (Q37 Q37_intro.html "Hardware Features Summary": "single
+#                   1.6 GHz, single 1.8 GHz, and dual 2.0 GHz"; 2Architecture/Q37_archi.html "PowerPC G5
+#                   Microprocessor": "core runs at twice the bus speed")
+#                   POWER8: no processor bus and no bus frequency in the FDT; the G5 ratio is kept: half of
+#                   the FDT core node's clock-frequency (0x3b9aca00 on qemu powernv8, so 0x1dcd6500)
+#   Not presented: serial-number, customer-sw-config, pid#, scb#, copyright, system-id, AAPL,add-fcode-file
+#   (ROM 32596-32643): read by neither xnu (section 1) nor BootX (section 2).
+#
+# /cpus  (ROM 34531-34544): #address-cells 1, #size-cells 0, unit address in hex (34562-34580)
+#
+# /cpus/PowerPC,970@<n>, one per thread skiboot reports  (ROM make-cpu-properties 33705-34021)
+#   name            "PowerPC,970"                        ROM 33710-33714 (" /cpus/PowerPC," and the CPU
+#                   case's string), 33621 (" 970" for case 39)
+#   device_type     "cpu"                                ROM 33729-33730
+#   reg             n, the CPU number                    ROM 33731-33734; n = 0 the boot thread
+#   cpu-version     the PVR                              ROM 33735-33738 (pvr@); POWER8: FDT cpu-version
+#                   (0x4d0200 on qemu powernv8)
+#   state           "running" (CPU 0), "stopped"         ROM 33757-33765
+#   clock-frequency >cpuclock                            ROM 33766-33771; POWER8: FDT clock-frequency
+#                   (0x3b9aca00, 1 GHz, on qemu powernv8)
+#   bus-frequency   >busclock                            ROM 33772-33777; POWER8: half the FDT
+#                   clock-frequency, as the root's clock-frequency
+#   timebase-frequency >tbclock                          ROM 33782-33787 (measured at run time; the G5's
+#                   value: unverified, no source on disk states it); POWER8: FDT timebase-frequency
+#                   (0x1e848000, 512 MHz, on qemu powernv8)
+#   i-cache-size    G5 64K, d-cache-size 32K             ROM 33902-33909 (case 39), 33935-33949; Q37
+#                   Q37_archi.html "PowerPC G5 Microprocessor": "64K L1 instruction cache, 32K L1 data
+#                   cache"; POWER8: FDT i-cache-size and d-cache-size (0x8000 each on qemu powernv8)
+#   i-/d-cache-line-size, i-/d-cache-block-size  0x80    ROM 33677-33692, 33962-33975; POWER8: FDT (0x80); a
+#                   line size the FDT leaves out, as skiboot does on a real machine when it equals the block
+#                   size (skiboot hdata/cpu-common.c 199-204), is the block size
+#   dcbz            0x80, the bytes dcbz clears          ROM 33994-33997; POWER8: FDT d-cache-block-size
+#   altivec         empty                                ROM 33986-33988; POWER8: present when the FDT's
+#                   ibm,vmx is not 0 (2 on qemu powernv8: VMX and VSX)
+#   64-bit          empty                                ROM 34002-34004; POWER8: FDT 64-bit
+#   ibm,vmx, ibm,chip-id                                 FDT, as skiboot gives them
+#   ibm,pir, ibm,ppc-interrupt-server#s                  the thread's PIR and server number: thread i of
+#                   an FDT core node (device_type "cpu", status "okay") has PIR ibm,pir + i and server
+#                   entry i of ibm,ppc-interrupt-server#s (skiboot core/cpu.c 1293-1310, 1351-1361)
+#   Not presented: cpu#, soft-reset, config-bus-frequency (ROM 33739-33781), graphics, performance-monitor,
+#   data-streams, general-purpose, 32-64-bridge (33976-34008), the tlb and set counts (33926-33961), the
+#   l2-cache child (34010-34021): read by neither xnu nor BootX.
+#   The order: the boot thread (mfspr PIR, as skiboot's "CPU: Boot CPU PIR is ..." line) is CPU 0, then every
+#   other thread of every FDT core node in the FDT's order.
+#
+# /memory  (ROM 35238-35252; reg by make-memory-"reg" 112166-112211, encode-2ints and encode-int)
+#   name, device_type "memory"
+#   reg             (address hi, address lo, size): the FDT memory nodes' reg pairs (FDT root #address-cells
+#                   2, #size-cells 2), in address order, each cut into pieces of at most 2 GiB (one size cell).
+#                   On qemu powernv8 -m 2G: 00000000 00000000 80000000. A tree with more than 26 pieces
+#                   passes BootX's kMaxDRAMBanks (section 2); the loader of the next row joins them first.
+#   available       OpenBIOS's, one address and one size cell, as on a G5 (cat7-openbios c08b8e4); its ranges
+#                   follow the image's own memory use, so only their form is checked
+#
+# /chosen  (ROM 35155-35214)
+#   stdin, stdout, memory, mmu  ihandles                 ROM 35168-35189; OpenBIOS's, plus its cpu
+#   bootpath ""  bootargs ""                             ROM 35205-35214
+#   Not presented: nvram, pmu (ROM 35196-35203): devices POWER8 under OPAL has not.
+#
+# /options  (ROM 26827-26935)
+#   boot-args       ""                                   ROM 26931-26935
+#   input-device, output-device                          G5 "keyboard", "screen" (ROM 26852-26859);
+#                   POWER8 under OPAL has neither: OpenBIOS's "/console", the OPAL console
+#   boot-device, boot-command and the rest stay OpenBIOS's (G5 "hd:,\\:tbxi" 26827, "mac-boot" 26887): the
+#   loader of the next row ("P6 kernel load and entry") starts the kernel itself.
+#
+# /aliases  (G5: aliases-ht-macio and the rest, ROM 109439-109852)
+#   scca            "/console"                           ROM 109493-109497, the G5's alias of mac-io/escc/ch-a,
+#                   its serial port; here the OPAL console
+#   ttya            "/console"                           OpenBIOS's
+#   The G5's other aliases name mac-io and HyperTransport devices POWER8 under OPAL has not.
+#
+# /openprom  (ROM 35362-35383)
+#   name "openprom", device_type "BootROM"                ROM 35366-35369
+#   model           "OpenFirmware 4"                     ROM 35370-35371 (OpenBIOS's own: "OpenFirmware 3");
+#                   BootX accepts both (GetOFVersion, main.c 1141, 1155-1161) and takes them alike
+#   relative-addressing, supports-bootinfo  empty; boot-syntax 1   ROM 35372-35383
+
+## 4. Checks: check <node> <property> <form> [value]
+# node: the path typed after "dev"; /cpus/PowerPC,970@* stands for every thread's node.
+# forms: str <text> (a string; nothing after str: ""), strs <a>|<b> (a string list), int <hex>, empty,
+#   ihandle (a non-zero cell), fdt <property> (that property of the FDT core node, a cell or empty: the
+#   thread's own core on a cpu node, else the boot thread's), fdt-or <a>|<b> (property a of that node, or b
+#   when it has no a), fdt-half <property> (half that cell of the boot thread's core), thread-reg,
+#   thread-pir, thread-server, thread-state (the thread's CPU number as 4 bytes, PIR, server number,
+#   "running" for CPU 0 and "stopped" else), memory-reg (the FDT memory banks as above), ranges (one or more
+#   pairs of cells).
+# Every node named here must also appear in show-devs; the cpu nodes exactly one per FDT thread.
+
+check / name str device-tree
+check / device_type str bootrom
+check / model str PowerMac7,2
+check / compatible strs PowerMac7,2|MacRISC4|Power Macintosh
+check / #address-cells int 2
+check / #size-cells int 1
+check / clock-frequency fdt-half clock-frequency
+check /cpus name str cpus
+check /cpus #address-cells int 1
+check /cpus #size-cells int 0
+check /cpus/PowerPC,970@* name str PowerPC,970
+check /cpus/PowerPC,970@* device_type str cpu
+check /cpus/PowerPC,970@* reg thread-reg
+check /cpus/PowerPC,970@* state thread-state
+check /cpus/PowerPC,970@* cpu-version fdt cpu-version
+check /cpus/PowerPC,970@* clock-frequency fdt clock-frequency
+check /cpus/PowerPC,970@* bus-frequency fdt-half clock-frequency
+check /cpus/PowerPC,970@* timebase-frequency fdt timebase-frequency
+check /cpus/PowerPC,970@* i-cache-size fdt i-cache-size
+check /cpus/PowerPC,970@* d-cache-size fdt d-cache-size
+check /cpus/PowerPC,970@* i-cache-line-size fdt-or i-cache-line-size|i-cache-block-size
+check /cpus/PowerPC,970@* d-cache-line-size fdt-or d-cache-line-size|d-cache-block-size
+check /cpus/PowerPC,970@* i-cache-block-size fdt i-cache-block-size
+check /cpus/PowerPC,970@* d-cache-block-size fdt d-cache-block-size
+check /cpus/PowerPC,970@* dcbz fdt d-cache-block-size
+check /cpus/PowerPC,970@* altivec empty
+check /cpus/PowerPC,970@* 64-bit fdt 64-bit
+check /cpus/PowerPC,970@* ibm,vmx fdt ibm,vmx
+check /cpus/PowerPC,970@* ibm,chip-id fdt ibm,chip-id
+check /cpus/PowerPC,970@* ibm,pir thread-pir
+check /cpus/PowerPC,970@* ibm,ppc-interrupt-server#s thread-server
+check /memory@0 name str memory
+check /memory@0 device_type str memory
+check /memory@0 reg memory-reg
+check /memory@0 available ranges
+check /chosen name str chosen
+check /chosen stdin ihandle
+check /chosen stdout ihandle
+check /chosen memory ihandle
+check /chosen mmu ihandle
+check /chosen cpu ihandle
+check /chosen bootpath str
+check /chosen bootargs str
+check /options name str options
+check /options boot-args str
+check /options input-device str /console
+check /options output-device str /console
+check /aliases name str aliases
+check /aliases scca str /console
+check /aliases ttya str /console
+check /openprom name str openprom
+check /openprom device_type str BootROM
+check /openprom model str OpenFirmware 4
+check /openprom relative-addressing empty
+check /openprom supports-bootinfo empty
+check /openprom boot-syntax int 1

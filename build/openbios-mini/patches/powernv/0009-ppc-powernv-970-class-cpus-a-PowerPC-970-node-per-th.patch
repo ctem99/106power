@@ -1,0 +1,284 @@
+From 5110888a20a2f40b1e161c4369802faa45e82b98 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Thu, 17 Dec 2026 12:32:36 +0300
+Subject: [PATCH 09/11] ppc/powernv: 970-class /cpus: a PowerPC,970 node per
+ thread skiboot reports (Part2.of 33705-34009)
+
+The CPU nodes of a Power Mac G5 as make-cpu-properties builds them
+(Part2.of lines 33705-34009): name PowerPC,970 (" /cpus/PowerPC," and the
+CPU case's " 970", 33619-33621, 33710-33728), device_type cpu, reg the
+CPU number, cpu-version the PVR, state "running" for the boot CPU and
+"stopped" for the others, clock-, bus- and timebase-frequency, the cache
+sizes, line and block sizes, dcbz (0x80, the block dcbz clears), altivec
+and 64-bit; /cpus with one address cell and none for size (34531-34544),
+as tree.fs makes it.
+
+One node per thread skiboot reports: every thread of every core node
+under skiboot's /cpus with device_type "cpu" and status "okay" (skiboot
+core/cpu.c lines 1293-1310), thread i with PIR ibm,pir + i and the
+server number of entry i of ibm,ppc-interrupt-server#s (lines 1301,
+1351-1361). The boot thread (mfspr PIR) is CPU 0, the others follow in
+the tree's order. Where POWER8 under OPAL differs the value is that of
+skiboot's core node: cpu-version, clock-frequency, timebase-frequency,
+i-/d-cache-size, -line-size and -block-size, ibm,vmx (altivec when it is
+not 0), 64-bit, ibm,chip-id; dcbz is skiboot's d-cache-block-size; a
+line size skiboot leaves out, as it does on a real machine when it equals
+the block size (hdata/cpu-common.c lines 199-204), is the block size;
+bus-frequency is powernv_bus_frequency(). Each node keeps its thread's
+ibm,pir and ibm,ppc-interrupt-server#s (one cell) for the interrupt
+controller and SMT work that follows.
+
+xnu-1228.15.4 finds the first node with device_type "cpu" and reads its
+timebase-frequency, bus-frequency and clock-frequency
+(pexpert/ppc/pe_identify_machine.c lines 60-95).
+
+The MMU methods and /chosen mmu and cpu now go to /cpus/PowerPC,970, the
+boot thread's node, the first of that name. Without a skiboot tree one
+node for the boot thread is made from the PVR and the entry table's
+timebase, as before.
+---
+ arch/ppc/powernv/init.c    |  49 ++-----------
+ arch/ppc/powernv/powernv.h |   4 ++
+ arch/ppc/powernv/tree970.c | 139 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 147 insertions(+), 45 deletions(-)
+
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+index 1749447..0052dd3 100644
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -131,48 +131,6 @@ memory_powernv_init(void)
+     fword("property");
+ }
+ 
+-/* One CPU node, the boot thread, under skiboot's name for it; the
+-   970-class tree replaces it */
+-static void
+-cpu_powernv_init(void)
+-{
+-    push_str("/cpus");
+-    fword("find-device");
+-
+-    fword("new-device");
+-
+-    push_str(POWERNV_CPU_NAME);
+-    fword("device-name");
+-
+-    push_str("cpu");
+-    fword("device-type");
+-
+-    PUSH(mfpvr());
+-    fword("encode-int");
+-    push_str("cpu-version");
+-    fword("property");
+-
+-    timer_freq = powernv_table.timebase_freq ? powernv_table.timebase_freq
+-                                             : POWERNV_TIMEBASE_FREQ;
+-    PUSH(timer_freq);
+-    fword("encode-int");
+-    push_str("timebase-frequency");
+-    fword("property");
+-
+-    push_str("running");
+-    fword("encode-string");
+-    push_str("state");
+-    fword("property");
+-
+-    PUSH(0);
+-    fword("encode-int");
+-    push_str("reg");
+-    fword("property");
+-
+-    fword("finish-device");
+-}
+-
+-
+ static void arch_go(void);
+ 
+ static void
+@@ -331,10 +289,11 @@ arch_of_init(void)
+     //
+     powernv_tree970_root();
+     memory_powernv_init();
+-    cpu_powernv_init();
+-    printk("%s PVR 0x%X\n", POWERNV_CPU_NAME, mfpvr());
++    powernv_tree970_cpus();
++    printk("%s PVR 0x%X\n", POWERNV_970_CPU_NAME, mfpvr());
+ 
+-    snprintf(buf, sizeof(buf), "/cpus/%s", POWERNV_CPU_NAME);
++    /* the boot thread's node, CPU 0, the first of that name */
++    snprintf(buf, sizeof(buf), "/cpus/%s", POWERNV_970_CPU_NAME);
+     ofmem_register(find_dev("/memory"), find_dev(buf));
+     node_methods_init(buf);
+ 
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index 484f0ba..e37e6d2 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -48,6 +48,9 @@
+ /* skiboot names POWER8 CPU nodes so (hdata/cpu-common.c line 80) */
+ #define POWERNV_CPU_NAME	"PowerPC,POWER8"
+ 
++/* the 970-class tree names its CPU nodes as a G5 does (tree970.c) */
++#define POWERNV_970_CPU_NAME	"PowerPC,970"
++
+ /*
+  * The entry table: at POWERNV_OF_BASE + POWERNV_TABLE_OFFSET, big-endian.
+  * OpenBIOS sets magic and version; the payload fills the rest before it
+@@ -106,6 +109,7 @@ extern void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo);
+ /* tree970.c: the 970-class Apple device tree */
+ extern uint32_t powernv_bus_frequency(void);
+ extern void powernv_tree970_root(void);
++extern void powernv_tree970_cpus(void);
+ 
+ #include "kernel.h"
+ #endif
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index 34b2237..2ce3848 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -115,3 +115,142 @@ powernv_tree970_root(void)
+     else
+         printk("tree970: no skiboot tree, no root clock-frequency\n");
+ }
++
++/* copy a property of skiboot's core node to the thread node, if there */
++static void
++copy_prop(const void *fdt, int core, phandle_t ph, const char *name)
++{
++    int len;
++    const char *p = pnv_fdt_prop(fdt, core, name, &len);
++
++    if (p)
++        set_property(ph, name, p, len);
++}
++
++/*
++ * One 970-class CPU node (Part2.of 33705-34009, make-cpu-properties):
++ * name PowerPC,970 (" /cpus/PowerPC," and the CPU case's " 970", 33619-
++ * 33621, 33710-33728), device_type cpu, reg the CPU number, state
++ * "running" for the boot CPU and "stopped" for the others, clock-,
++ * bus- and timebase-frequency, the cache sizes and block sizes, dcbz the
++ * block size dcbz clears (0x80 on the 970, 33994-33997), altivec and
++ * 64-bit. POWER8's values come from skiboot's core node: cpu-version
++ * (the PVR, as the G5's pvr@ 33735-33738), clock-frequency,
++ * timebase-frequency, the cache properties, ibm,vmx (altivec when not 0)
++ * and 64-bit; bus-frequency is powernv_bus_frequency(). Each thread keeps
++ * its PIR, server number and chip as ibm,pir, ibm,ppc-interrupt-server#s
++ * and ibm,chip-id, as skiboot reports them.
++ */
++static void
++cpu_node(const void *fdt, int core, uint32_t n, uint32_t pir,
++         uint32_t server, int boot)
++{
++    static const char * const copied[] = {
++        "cpu-version", "clock-frequency", "timebase-frequency",
++        "i-cache-size", "d-cache-size", "i-cache-line-size",
++        "d-cache-line-size", "i-cache-block-size", "d-cache-block-size",
++        "ibm,vmx", "64-bit", "ibm,chip-id",
++    };
++    const char *state = boot ? "running" : "stopped";
++    uint32_t v, bus = powernv_bus_frequency();
++    phandle_t ph;
++    unsigned int i;
++
++    push_str("/cpus");
++    fword("find-device");
++    fword("new-device");
++    push_str(POWERNV_970_CPU_NAME);
++    fword("device-name");
++    push_str("cpu");
++    fword("device-type");
++    fword("active-package");
++    ph = POP();
++
++    set_int_property(ph, "reg", n);
++    for (i = 0; i < sizeof(copied) / sizeof(copied[0]); i++)
++        copy_prop(fdt, core, ph, copied[i]);
++    /* skiboot leaves out a line size equal to the block size on a real
++       machine (hdata/cpu-common.c 199-204); a G5 gives both */
++    if (!pnv_fdt_prop(fdt, core, "i-cache-line-size", NULL) &&
++        !pnv_fdt_u32(fdt, core, "i-cache-block-size", &v))
++        set_int_property(ph, "i-cache-line-size", v);
++    if (!pnv_fdt_prop(fdt, core, "d-cache-line-size", NULL) &&
++        !pnv_fdt_u32(fdt, core, "d-cache-block-size", &v))
++        set_int_property(ph, "d-cache-line-size", v);
++    set_property(ph, "state", state, strlen(state) + 1);
++    if (bus)
++        set_int_property(ph, "bus-frequency", bus);
++    if (!pnv_fdt_u32(fdt, core, "d-cache-block-size", &v))
++        set_int_property(ph, "dcbz", v);
++    if (!pnv_fdt_u32(fdt, core, "ibm,vmx", &v) && v)
++        set_property(ph, "altivec", NULL, 0);
++    set_int_property(ph, "ibm,pir", pir);
++    set_int_property(ph, "ibm,ppc-interrupt-server#s", server);
++
++    fword("finish-device");
++}
++
++/*
++ * /cpus (Part2.of 34531-34544: #address-cells 1, #size-cells 0, as
++ * tree.fs makes it) with a node per thread skiboot reports: the boot
++ * thread first as CPU 0, then every thread of every core node in the
++ * tree's order. Without a tree, one node for the boot thread from the PVR
++ * and the entry table's timebase.
++ */
++void
++powernv_tree970_cpus(void)
++{
++    const void *fdt = powernv_fdt();
++    uint32_t boot_pir = mfpir(), n = 1, core_pir, t;
++    const unsigned char *servers;
++    int cpus, c, len, pass;
++
++    if (!fdt || fdt_boot_core(fdt) < 0) {
++        phandle_t ph;
++
++        printk("tree970: no skiboot tree, one CPU node\n");
++        push_str("/cpus");
++        fword("find-device");
++        fword("new-device");
++        push_str(POWERNV_970_CPU_NAME);
++        fword("device-name");
++        push_str("cpu");
++        fword("device-type");
++        fword("active-package");
++        ph = POP();
++        set_int_property(ph, "reg", 0);
++        set_int_property(ph, "cpu-version", mfpvr());
++        set_int_property(ph, "timebase-frequency",
++                         powernv_table.timebase_freq ?
++                         powernv_table.timebase_freq : POWERNV_TIMEBASE_FREQ);
++        set_property(ph, "state", "running", sizeof("running"));
++        fword("finish-device");
++        return;
++    }
++
++    cpus = pnv_fdt_child(fdt, pnv_fdt_root(fdt), "cpus");
++    /* pass 0: the boot thread; pass 1: the others */
++    for (pass = 0; pass < 2; pass++) {
++        for (c = pnv_fdt_first_child(fdt, cpus); c >= 0;
++             c = pnv_fdt_next_sibling(fdt, c)) {
++            if (!fdt_cpu_core(fdt, c) ||
++                pnv_fdt_u32(fdt, c, "ibm,pir", &core_pir) ||
++                !(servers = pnv_fdt_prop(fdt, c, "ibm,ppc-interrupt-server#s",
++                                         &len)))
++                continue;
++            for (t = 0; t < (uint32_t)len / 4; t++) {
++                uint32_t server = ((uint32_t)servers[4 * t] << 24) |
++                                  ((uint32_t)servers[4 * t + 1] << 16) |
++                                  ((uint32_t)servers[4 * t + 2] << 8) |
++                                  servers[4 * t + 3];
++                int boot = core_pir + t == boot_pir;
++
++                if (pass == 0 && boot)
++                    cpu_node(fdt, c, 0, core_pir + t, server, 1);
++                else if (pass == 1 && !boot)
++                    cpu_node(fdt, c, n++, core_pir + t, server, 0);
++            }
++        }
++    }
++    printk("tree970: %d CPU node(s), boot thread PIR 0x%x\n", n, boot_pir);
++}
+-- 
+2.54.0 (Apple Git-157)
+

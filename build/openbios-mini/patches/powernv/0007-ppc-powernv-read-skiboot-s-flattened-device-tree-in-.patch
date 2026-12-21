@@ -1,0 +1,360 @@
+From 6bbef2e0da947eb5bfac9557fda5d2546ea9d0f5 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Thu, 17 Dec 2026 12:32:34 +0300
+Subject: [PATCH 07/11] ppc/powernv: read skiboot's flattened device tree in
+ place
+
+The 970-class tree takes the values where POWER8 under OPAL differs from
+a Power Mac G5 (the threads, their clock and timebase frequencies, cache
+sizes, VMX, the memory) from the tree skiboot hands the payload, whose
+address the entry table carries (fdt, powernv.h). fdt.c reads that tree
+in place in 32-bit mode: a flattened device tree of version 17, header,
+structure block of FDT_BEGIN_NODE, FDT_PROP, FDT_NOP and FDT_END_NODE
+tokens and strings block, big-endian (Devicetree Specification,
+"Flattened Devicetree (DTB) Format"; skiboot core/fdt.c builds it with
+libfdt). powernv_fdt() gives the tree when the address lies below 4 GiB
+and the header is a version 17 one whose blocks lie inside totalsize;
+nodes are walked by child and sibling, properties looked up by name.
+Every read stays inside the structure and strings blocks.
+
+OpenBIOS maps an address it has no translation for 1:1 on the DSI
+(ofmem.c ea_to_phys), so the tree is read where skiboot left it.
+---
+ arch/ppc/build.xml     |   1 +
+ arch/ppc/powernv/fdt.c | 259 +++++++++++++++++++++++++++++++++++++++++
+ arch/ppc/powernv/fdt.h |  45 +++++++
+ 3 files changed, 305 insertions(+)
+ create mode 100644 arch/ppc/powernv/fdt.c
+ create mode 100644 arch/ppc/powernv/fdt.h
+
+diff --git a/arch/ppc/build.xml b/arch/ppc/build.xml
+index 3f6f749..95222ac 100644
+--- a/arch/ppc/build.xml
++++ b/arch/ppc/build.xml
+@@ -203,6 +203,7 @@
+   <object source="powernv/main.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/methods.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/console.c" flags="-I$(SRCDIR)/arch/ppc"/>
++  <object source="powernv/fdt.c" flags="-I$(SRCDIR)/arch/ppc"/>
+  </library>
+ 
+  <executable name="openbios-briq.elf" target="target" condition="BRIQ">
+diff --git a/arch/ppc/powernv/fdt.c b/arch/ppc/powernv/fdt.c
+new file mode 100644
+index 0000000..8a876a3
+--- /dev/null
++++ b/arch/ppc/powernv/fdt.c
+@@ -0,0 +1,259 @@
++/*
++ *	<fdt.c>
++ *
++ *	OpenBIOS for PowerNV: skiboot's flattened device tree, read in place
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libc/string.h"
++#include "powernv/powernv.h"
++#include "powernv/fdt.h"
++
++/* Devicetree Specification, "Flattened Devicetree (DTB) Format": the
++   header fields and the structure block tokens */
++struct pnv_fdt_header {
++    uint32_t magic;
++    uint32_t totalsize;
++    uint32_t off_dt_struct;
++    uint32_t off_dt_strings;
++    uint32_t off_mem_rsvmap;
++    uint32_t version;
++    uint32_t last_comp_version;
++    uint32_t boot_cpuid_phys;
++    uint32_t size_dt_strings;
++    uint32_t size_dt_struct;
++};
++
++#define FDT_BEGIN_NODE	1
++#define FDT_END_NODE	2
++#define FDT_PROP	3
++#define FDT_NOP		4
++#define FDT_END		9
++
++#define ALIGN4(x)	(((x) + 3) & ~3)
++
++static const struct pnv_fdt_header *
++hdr(const void *fdt)
++{
++    return (const struct pnv_fdt_header *)fdt;
++}
++
++static const unsigned char *
++structure(const void *fdt)
++{
++    return (const unsigned char *)fdt + hdr(fdt)->off_dt_struct;
++}
++
++static uint32_t
++be32(const unsigned char *p)
++{
++    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++           ((uint32_t)p[2] << 8) | p[3];
++}
++
++int
++pnv_fdt_valid(const void *fdt)
++{
++    const struct pnv_fdt_header *h = hdr(fdt);
++
++    if (!fdt || h->magic != PNV_FDT_MAGIC)
++        return 0;
++    /* size_dt_struct came with version 17 */
++    if (h->version < 17 || h->last_comp_version > 17)
++        return 0;
++    if (h->off_dt_struct > h->totalsize ||
++        h->size_dt_struct > h->totalsize - h->off_dt_struct)
++        return 0;
++    if (h->off_dt_strings > h->totalsize ||
++        h->size_dt_strings > h->totalsize - h->off_dt_strings)
++        return 0;
++    return 1;
++}
++
++const void *
++powernv_fdt(void)
++{
++    uint64_t a = powernv_table.fdt;
++    const void *fdt;
++
++    if (!a || a >= 0x100000000ULL - sizeof(struct pnv_fdt_header))
++        return NULL;
++    fdt = (const void *)(unsigned long)a;
++    return pnv_fdt_valid(fdt) ? fdt : NULL;
++}
++
++/* The token at off; the offset after it in *next (-1 past the block) */
++static uint32_t
++tag(const void *fdt, int off, int *next)
++{
++    const unsigned char *s = structure(fdt);
++    uint32_t size = hdr(fdt)->size_dt_struct;
++    uint32_t t, len;
++
++    *next = -1;
++    if (off < 0 || (uint32_t)off + 4 > size)
++        return FDT_END;
++    t = be32(s + off);
++    off += 4;
++    switch (t) {
++    case FDT_BEGIN_NODE:
++        len = 0;
++        while ((uint32_t)off + len < size && s[off + len])
++            len++;
++        off += ALIGN4(len + 1);
++        break;
++    case FDT_PROP:
++        if ((uint32_t)off + 8 > size)
++            return FDT_END;
++        len = be32(s + off);
++        off += 8 + ALIGN4(len);
++        break;
++    case FDT_END_NODE:
++    case FDT_NOP:
++        break;
++    default:
++        return FDT_END;
++    }
++    if ((uint32_t)off > size)
++        return FDT_END;
++    *next = off;
++    return t;
++}
++
++int
++pnv_fdt_root(const void *fdt)
++{
++    int off = 0, next;
++    uint32_t t;
++
++    while ((t = tag(fdt, off, &next)) == FDT_NOP)
++        off = next;
++    return t == FDT_BEGIN_NODE ? off : -1;
++}
++
++/* The first child of node, or -1 */
++int
++pnv_fdt_first_child(const void *fdt, int node)
++{
++    int off, next;
++    uint32_t t;
++
++    if (tag(fdt, node, &off) != FDT_BEGIN_NODE)
++        return -1;
++    for (;;) {
++        t = tag(fdt, off, &next);
++        if (t == FDT_BEGIN_NODE)
++            return off;
++        if (t != FDT_PROP && t != FDT_NOP)
++            return -1;
++        off = next;
++    }
++}
++
++/* The node after node at the same depth, or -1 */
++int
++pnv_fdt_next_sibling(const void *fdt, int node)
++{
++    int off = node, next, depth = 0;
++    uint32_t t;
++
++    do {
++        t = tag(fdt, off, &next);
++        if (t == FDT_BEGIN_NODE)
++            depth++;
++        else if (t == FDT_END_NODE)
++            depth--;
++        else if (t != FDT_PROP && t != FDT_NOP)
++            return -1;
++        off = next;
++    } while (depth > 0);
++
++    for (;;) {
++        t = tag(fdt, off, &next);
++        if (t == FDT_BEGIN_NODE)
++            return off;
++        if (t != FDT_NOP)
++            return -1;
++        off = next;
++    }
++}
++
++const char *
++pnv_fdt_name(const void *fdt, int node)
++{
++    int next;
++
++    if (tag(fdt, node, &next) != FDT_BEGIN_NODE)
++        return "";
++    return (const char *)structure(fdt) + node + 4;
++}
++
++int
++pnv_fdt_child(const void *fdt, int node, const char *name)
++{
++    int c;
++    size_t n = strlen(name);
++
++    for (c = pnv_fdt_first_child(fdt, node); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c)) {
++        const char *cn = pnv_fdt_name(fdt, c);
++
++        if (!strncmp(cn, name, n) && (cn[n] == 0 || cn[n] == '@'))
++            return c;
++    }
++    return -1;
++}
++
++const void *
++pnv_fdt_prop(const void *fdt, int node, const char *name, int *len)
++{
++    const unsigned char *s = structure(fdt);
++    const char *strs = (const char *)fdt + hdr(fdt)->off_dt_strings;
++    uint32_t nstrs = hdr(fdt)->size_dt_strings;
++    int off, next;
++    uint32_t t;
++
++    if (tag(fdt, node, &off) != FDT_BEGIN_NODE)
++        return NULL;
++    for (;;) {
++        t = tag(fdt, off, &next);
++        if (t == FDT_PROP) {
++            uint32_t plen = be32(s + off + 4), nameoff = be32(s + off + 8);
++
++            if (nameoff < nstrs && !strcmp(strs + nameoff, name)) {
++                if (len)
++                    *len = (int)plen;
++                return s + off + 12;
++            }
++        } else if (t != FDT_NOP) {
++            return NULL;
++        }
++        off = next;
++    }
++}
++
++int
++pnv_fdt_u32(const void *fdt, int node, const char *name, uint32_t *val)
++{
++    int len;
++    const unsigned char *p = pnv_fdt_prop(fdt, node, name, &len);
++
++    if (!p || len != 4)
++        return -1;
++    *val = be32(p);
++    return 0;
++}
++
++int
++pnv_fdt_streq(const void *fdt, int node, const char *name, const char *str)
++{
++    int len;
++    const char *p = pnv_fdt_prop(fdt, node, name, &len);
++
++    return p && len == (int)strlen(str) + 1 && !memcmp(p, str, len);
++}
+diff --git a/arch/ppc/powernv/fdt.h b/arch/ppc/powernv/fdt.h
+new file mode 100644
+index 0000000..ed3f567
+--- /dev/null
++++ b/arch/ppc/powernv/fdt.h
+@@ -0,0 +1,45 @@
++/*
++ *	<fdt.h>
++ *
++ *	OpenBIOS for PowerNV: skiboot's flattened device tree, read in place
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#ifndef _H_POWERNV_FDT
++#define _H_POWERNV_FDT
++
++/*
++ * The tree skiboot hands the payload (its address in the entry table, fdt)
++ * is a flattened device tree of version 17: a header, the structure block
++ * of tokens and the strings block, all big-endian as this target is
++ * (Devicetree Specification, "Flattened Devicetree (DTB) Format"; skiboot
++ * builds it with libfdt, core/fdt.c). A node is named here by the offset
++ * of its FDT_BEGIN_NODE token in the structure block; -1 is none.
++ */
++#define PNV_FDT_MAGIC		0xd00dfeed
++
++/* the tree of the entry table, or NULL when there is none or it is not
++   a version 17 tree below 4 GiB */
++extern const void *powernv_fdt(void);
++
++extern int pnv_fdt_valid(const void *fdt);
++extern int pnv_fdt_root(const void *fdt);
++extern int pnv_fdt_first_child(const void *fdt, int node);
++extern int pnv_fdt_next_sibling(const void *fdt, int node);
++/* the child whose name, or name before '@', equals name */
++extern int pnv_fdt_child(const void *fdt, int node, const char *name);
++extern const char *pnv_fdt_name(const void *fdt, int node);
++extern const void *pnv_fdt_prop(const void *fdt, int node, const char *name,
++                                int *len);
++/* 0 and the value when the property is one cell, -1 otherwise */
++extern int pnv_fdt_u32(const void *fdt, int node, const char *name,
++                       uint32_t *val);
++/* 1 when the property is a string equal to str */
++extern int pnv_fdt_streq(const void *fdt, int node, const char *name,
++                         const char *str);
++
++#endif
+-- 
+2.54.0 (Apple Git-157)
+

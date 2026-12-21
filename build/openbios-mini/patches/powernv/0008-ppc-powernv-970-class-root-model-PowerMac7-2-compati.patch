@@ -1,0 +1,210 @@
+From f6877239a52aa70b9316d006606c4a8ee00f2eb5 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Thu, 17 Dec 2026 12:32:35 +0300
+Subject: [PATCH 08/11] ppc/powernv: 970-class root: model PowerMac7,2,
+ compatible MacRISC4 (Part2.of 32582-32639)
+
+The root of a Power Mac G5 as its boot ROM 5.1.4f0 builds it
+(R/dumps/powermac/ROMDump/"ROM 5.1.4f0 Power Mac G5 (2003) Firmware"/
+Dump/Part2.of lines 32582-32639): model and the first compatible entry
+the platform name, then "MacRISC4" and "Power Macintosh"; two address
+cells and one size cell; clock-frequency the processor bus clock
+(>busclock). The platform name of that machine is PowerMac7,2
+(Macintosh_CPUs-G5/PowerMacG5_Aug03, "Computer Identification"), the
+model the 10A190 kernel named on qemu powernv8. name "device-tree" and
+device_type "bootrom" stay tree.fs's.
+
+POWER8 has no processor bus and skiboot gives no bus frequency; the G5's
+core runs at twice its bus ("core runs at twice the bus speed", the same
+note), so the bus frequency is half the clock-frequency of skiboot's core
+node for the boot thread (tree970.c powernv_bus_frequency). xnu-1228.15.4
+takes it as the CPU's bus-frequency or the root's clock-frequency and
+divides by it (pexpert/ppc/pe_identify_machine.c lines 70-81, 113-119).
+The boot thread's core is the core node whose ibm,pir and
+ibm,ppc-interrupt-server#s cover the PIR (skiboot core/cpu.c lines 1301,
+1351-1361).
+
+With two address cells at the root, /memory's reg is encoded with two;
+the next patches build /memory and /cpus from skiboot's tree.
+---
+ arch/ppc/build.xml         |   1 +
+ arch/ppc/powernv/init.c    |   3 +
+ arch/ppc/powernv/powernv.h |   4 ++
+ arch/ppc/powernv/tree970.c | 117 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 125 insertions(+)
+ create mode 100644 arch/ppc/powernv/tree970.c
+
+diff --git a/arch/ppc/build.xml b/arch/ppc/build.xml
+index 95222ac..984716e 100644
+--- a/arch/ppc/build.xml
++++ b/arch/ppc/build.xml
+@@ -204,6 +204,7 @@
+   <object source="powernv/methods.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/console.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/fdt.c" flags="-I$(SRCDIR)/arch/ppc"/>
++  <object source="powernv/tree970.c" flags="-I$(SRCDIR)/arch/ppc"/>
+  </library>
+ 
+  <executable name="openbios-briq.elf" target="target" condition="BRIQ">
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+index adeee7a..1749447 100644
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -119,6 +119,8 @@ memory_powernv_init(void)
+     push_str("/memory");
+     fword("find-device");
+ 
++    /* two address cells at the 970-class root: phys.lo, phys.hi */
++    push_physaddr(0);
+     push_physaddr(0);
+     fword("encode-phys");
+ 
+@@ -327,6 +329,7 @@ arch_of_init(void)
+     //
+     // Create the device tree info.
+     //
++    powernv_tree970_root();
+     memory_powernv_init();
+     cpu_powernv_init();
+     printk("%s PVR 0x%X\n", POWERNV_CPU_NAME, mfpvr());
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index 2614417..484f0ba 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -103,6 +103,10 @@ extern struct powernv_table powernv_table;
+ extern int powernv_call_hook(unsigned long fn, unsigned long a, unsigned long b);
+ extern void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo);
+ 
++/* tree970.c: the 970-class Apple device tree */
++extern uint32_t powernv_bus_frequency(void);
++extern void powernv_tree970_root(void);
++
+ #include "kernel.h"
+ #endif
+ 
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+new file mode 100644
+index 0000000..34b2237
+--- /dev/null
++++ b/arch/ppc/powernv/tree970.c
+@@ -0,0 +1,117 @@
++/*
++ *	<tree970.c>
++ *
++ *	OpenBIOS for PowerNV: the 970-class Apple device tree
++ *
++ *	The tree a Power Mac G5 (PowerMac7,2) presents, as its boot ROM
++ *	5.1.4f0 builds it (R/dumps/powermac/ROMDump/"ROM 5.1.4f0 Power Mac G5
++ *	(2003) Firmware"/Dump/Part2.of, lines cited below), with the values
++ *	where POWER8 under OPAL differs taken from the flattened tree skiboot
++ *	hands the payload (fdt.c). What xnu-1228.15.4 and BootX-81 read from
++ *	it: src/p6-firmware/tree-970.txt of the 106power project.
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libc/string.h"
++#include "libc/vsprintf.h"
++#include "powernv/powernv.h"
++#include "powernv/fdt.h"
++#define NO_QEMU_PROTOS
++#include "arch/ppc/processor.h"
++
++static inline uint32_t
++mfpir(void)
++{
++    uint32_t pir;
++
++    /* SPR 1023, readable in hypervisor state (Power ISA 2.07B Book III-S) */
++    asm volatile("mfspr %0, 1023" : "=r" (pir));
++    return pir;
++}
++
++/* skiboot's CPU nodes: the children of /cpus with device_type "cpu" and
++   status "okay" (skiboot core/cpu.c lines 1293-1310) */
++static int
++fdt_cpu_core(const void *fdt, int node)
++{
++    return pnv_fdt_streq(fdt, node, "device_type", "cpu") &&
++           pnv_fdt_streq(fdt, node, "status", "okay");
++}
++
++/*
++ * The core node skiboot reports for the thread this code runs on: thread
++ * i of a core has PIR ibm,pir + i and the server number of entry i of
++ * ibm,ppc-interrupt-server#s (skiboot core/cpu.c lines 1301, 1351-1361).
++ */
++static int
++fdt_boot_core(const void *fdt)
++{
++    uint32_t pir = mfpir(), core_pir;
++    int cpus, c, len;
++
++    cpus = pnv_fdt_child(fdt, pnv_fdt_root(fdt), "cpus");
++    for (c = pnv_fdt_first_child(fdt, cpus); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c)) {
++        if (!fdt_cpu_core(fdt, c) ||
++            pnv_fdt_u32(fdt, c, "ibm,pir", &core_pir) ||
++            !pnv_fdt_prop(fdt, c, "ibm,ppc-interrupt-server#s", &len))
++            continue;
++        if (pir >= core_pir && pir < core_pir + (uint32_t)len / 4)
++            return c;
++    }
++    return -1;
++}
++
++/*
++ * The bus frequency of the 970-class tree. A G5 gives its processor bus
++ * clock as the root's clock-frequency and the CPU's bus-frequency
++ * (Part2.of 32634-32639, 33772-33777); its core runs at twice that bus
++ * (Macintosh_CPUs-G5/PowerMacG5_Aug03, "PowerPC G5 Microprocessor": "core
++ * runs at twice the bus speed"). POWER8 has no such bus and skiboot gives
++ * no bus frequency, so the G5 ratio is kept: half the clock-frequency of
++ * skiboot's core node. xnu-1228.15.4 divides by it (pexpert/ppc/
++ * pe_identify_machine.c lines 113-119): 0 when there is no tree.
++ */
++uint32_t
++powernv_bus_frequency(void)
++{
++    const void *fdt = powernv_fdt();
++    uint32_t clock;
++    int core;
++
++    if (!fdt || (core = fdt_boot_core(fdt)) < 0 ||
++        pnv_fdt_u32(fdt, core, "clock-frequency", &clock))
++        return 0;
++    return clock / 2;
++}
++
++/*
++ * The root (Part2.of 32582-32639): model and the first compatible entry
++ * are the platform name, PowerMac7,2 for this ROM's machine
++ * (Macintosh_CPUs-G5/PowerMacG5_Aug03 "Computer Identification": "the
++ * value of the model property is PowerMac7,2"), then MacRISC4 and Power
++ * Macintosh; two address cells and one size cell; clock-frequency the
++ * bus clock. name "device-tree" and device_type "bootrom" are tree.fs's.
++ */
++void
++powernv_tree970_root(void)
++{
++    static const char compatible[] = "PowerMac7,2\0MacRISC4\0Power Macintosh";
++    phandle_t root = find_dev("/");
++    uint32_t bus = powernv_bus_frequency();
++
++    set_property(root, "model", "PowerMac7,2", sizeof("PowerMac7,2"));
++    set_property(root, "compatible", compatible, sizeof(compatible));
++    set_int_property(root, "#address-cells", 2);
++    set_int_property(root, "#size-cells", 1);
++    if (bus)
++        set_int_property(root, "clock-frequency", bus);
++    else
++        printk("tree970: no skiboot tree, no root clock-frequency\n");
++}
+-- 
+2.54.0 (Apple Git-157)
+
