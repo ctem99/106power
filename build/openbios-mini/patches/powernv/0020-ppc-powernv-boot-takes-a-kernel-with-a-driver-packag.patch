@@ -1,0 +1,295 @@
+From 650eccbf1139217281155a7bb4d60035c1ea3be2 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Mon, 21 Dec 2026 16:19:02 +0300
+Subject: [PATCH 20] ppc/powernv: boot takes a kernel with a driver package and a
+ memory disk
+
+The initrd may be a bundle, one file with a page of header ("OSXBUNDL",
+version, length, offset and length of each part) made by the 106power
+project's src/p6-firmware/bundle.py: a kernel, a driver package (mkext) and
+a disk image, the last two optional. A file shorter than its header says, or
+with a part outside it, is refused with a message before anything is loaded.
+A plain kernel starts as before.
+
+The package and then the disk are copied to the pages after the kernel's
+last segment; boot_args, the tree and topOfKernelData follow them, the order
+of BootX-81. xnu leaves them alone there, and nowhere else can it reach them
+(xnu-1228.15.4, the same in xnu-1504.15.3):
+
+- it reads both at their physical address: the package through
+  ml_static_ptovirt (libsa/catalogue.cpp line 977), which answers only below
+  static_memory_end = topOfKernelData (osfmk/ppc/machine_routines.c lines
+  178-189, ppc_init.c line 202), and the disk as a virtual address, mdevadd
+  with phys 0 (iokit/bsddev/IOKitBSDInit.cpp line 572);
+- ppc_vm_init.c lines 314-320 maps exactly what lies between the last
+  segment and static_memory_end V=R, page by page;
+- its own tables and the free pages begin above that (ppc_vm_init.c line
+  209, pmap.c pmap_bootstrap, mrAStart of the first bank), so the bank that
+  holds the disk does not give it to the kernel as free. The package's pages
+  are given back by xnu itself once read (catalogue.cpp line 2029,
+  ml_static_mfree, whole pages only), so each part has its own pages.
+
+/chosen/memory-map names them "DriversPackage-<address>" (catalogue.cpp
+line 660; BootX-81 sl.subproj/drivers.c line 239) and "RAMDisk"
+(IOKitBSDInit.cpp lines 567-572). The disk is refused unless it is whole
+pages, since mdevadd takes its size in pages.
+---
+ arch/ppc/powernv/macosx.c | 147 ++++++++++++++++++++++++++++++++++++--
+ arch/ppc/powernv/macosx.h |  20 ++++++
+ 2 files changed, 160 insertions(+), 7 deletions(-)
+
+diff --git a/arch/ppc/powernv/macosx.c b/arch/ppc/powernv/macosx.c
+index 34d8872..ab9f97f 100644
+--- a/arch/ppc/powernv/macosx.c
++++ b/arch/ppc/powernv/macosx.c
+@@ -2,7 +2,8 @@
+  *	<macosx.c>
+  *
+  *	OpenBIOS for PowerNV: loads and starts the Mac OS X kernel the payload
+- *	hands over as its initrd (powernv.h, initrd_start and initrd_size)
++ *	hands over as its initrd (powernv.h, initrd_start and initrd_size),
++ *	alone or in a bundle with a driver package and a disk image
+  *
+  *	There is no BootX and no patch of the kernel in memory: the kernel
+  *	carries what POWER8 needs in its source. Written after the 106power
+@@ -13,6 +14,8 @@
+  *	high addresses:
+  *
+  *		the kernel's segments, at their addresses
++ *		the driver package, when there is one, on the next page
++ *		the disk image, when there is one, on the next page
+  *		boot_args, on the next page
+  *		the device tree, flattened, on the next page
+  *		topOfKernelData, the next page
+@@ -74,6 +77,112 @@ memory_map_range(const char *name, uint32_t base, uint32_t size)
+     set_property(memory_map, name, (char *)range, sizeof(range));
+ }
+ 
++/************************************************************************/
++/*	the bundle							*/
++/************************************************************************/
++
++struct part {
++    const uint8_t *data;
++    uint32_t size;
++};
++
++/*
++ * The parts of the initrd: those a bundle's header names (macosx.h), or the
++ * file itself as the kernel. A part a bundle leaves out has size 0. 0 when the
++ * header is wrong or the file is shorter than it says.
++ */
++static int
++open_parts(const uint8_t *file, uint32_t size, struct part *part)
++{
++    const uint32_t *w = (const uint32_t *)file;
++    uint32_t total, i;
++
++    memset(part, 0, BUNDLE_PARTS * sizeof(*part));
++    if (size < BUNDLE_MAGIC_SIZE ||
++        memcmp(file, BUNDLE_MAGIC, BUNDLE_MAGIC_SIZE)) {
++        part[BUNDLE_KERNEL].data = file;
++        part[BUNDLE_KERNEL].size = size;
++        return 1;
++    }
++    if (size < BUNDLE_HEADER_SIZE) {
++        printk("macosx: the bundle is cut short: 0x%x bytes, its header is "
++               "0x%x\n", size, BUNDLE_HEADER_SIZE);
++        return 0;
++    }
++    if (w[2] != BUNDLE_VERSION) {
++        printk("macosx: the bundle has version %d, not %d\n", w[2],
++               BUNDLE_VERSION);
++        return 0;
++    }
++    total = w[3];
++    if (size < total) {
++        printk("macosx: the bundle is cut short: 0x%x bytes of 0x%x\n", size,
++               total);
++        return 0;
++    }
++    for (i = 0; i < BUNDLE_PARTS; i++) {
++        uint32_t off = w[4 + 2 * i], len = w[5 + 2 * i];
++
++        if (!len)
++            continue;
++        if (off < BUNDLE_HEADER_SIZE || (off & 0xfff) || off > total ||
++            len > total - off) {
++            printk("macosx: part %d of the bundle, 0x%x+0x%x, is not inside "
++                   "its 0x%x bytes\n", i, off, len, total);
++            return 0;
++        }
++        part[i].data = file + off;
++        part[i].size = len;
++    }
++    if (!part[BUNDLE_KERNEL].size) {
++        printk("macosx: the bundle has no kernel\n");
++        return 0;
++    }
++    /* xnu takes the disk in whole pages (IOKitBSDInit.cpp, mdevadd) */
++    if (part[BUNDLE_DISK].size & 0xfff) {
++        printk("macosx: the disk image, 0x%x bytes, is not whole pages\n",
++               part[BUNDLE_DISK].size);
++        return 0;
++    }
++    return 1;
++}
++
++/*
++ * Copies a part to the page after *top and moves *top to its end; *base is
++ * where it lies. 0 when it does not fit below the frame buffer.
++ *
++ * Between the kernel's last segment and topOfKernelData, because xnu reaches
++ * both parts at their physical address (xnu-1228.15.4): libsa/catalogue.cpp
++ * line 977 through ml_static_ptovirt, which gives an address only below
++ * static_memory_end, that is topOfKernelData (osfmk/ppc/machine_routines.c
++ * lines 178-189, ppc_init.c line 202); iokit/bsddev/IOKitBSDInit.cpp line 572
++ * hands the disk's address to mdevadd as a virtual one (phys 0). ppc_vm_init.c
++ * lines 314-320 maps just this range, from the end of the last segment to
++ * static_memory_end, V=R and page by page, and pmap_bootstrap starts its own
++ * tables and the free pages above it (ppc_vm_init.c line 209, pmap.c
++ * mrAStart). Whole pages for each, since xnu gives the package's pages back
++ * when it has read it (catalogue.cpp line 2029, ml_static_mfree).
++ */
++static int
++place(const char *what, const struct part *part, uint32_t *top, uint32_t *base)
++{
++    uint32_t end;
++
++    *base = PAGE_ROUND(*top);
++    if (*base > FB_BASE - BOOT_DATA_ROOM ||
++        part->size > FB_BASE - BOOT_DATA_ROOM - *base) {
++        printk("macosx: no room for the %s, 0x%x bytes, at 0x%x\n", what,
++               part->size, *base);
++        return 0;
++    }
++    end = *base + part->size;
++    memcpy((void *)*base, part->data, part->size);
++    memset((void *)end, 0, PAGE_ROUND(end) - end);
++    printk("macosx: %s at 0x%x+0x%x\n", what, *base, part->size);
++    *top = end;
++    return 1;
++}
++
+ /************************************************************************/
+ /*	the kernel							*/
+ /************************************************************************/
+@@ -154,7 +263,7 @@ load_kernel(const uint8_t *img, uint32_t size, uint32_t *entry, uint32_t *top)
+     if (size < MACH_HEADER_SIZE || mh[0] != MH_MAGIC ||
+         mh[1] != CPU_TYPE_POWERPC) {
+         printk("macosx: the initrd is not a ppc Mach-O kernel (magic "
+-               "0xfeedface, cputype 18) or a fat file with one\n");
++               "0xfeedface, cputype 18), a fat file with one or a bundle\n");
+         return 0;
+     }
+     low_start = LOW_IMAGE_SIZE;
+@@ -420,7 +529,9 @@ split(struct bank *b, int n)
+  * the frame buffer, and the RAM at the addresses of a G5's I/O hole: xnu
+  * maps the hole as I/O next to the banks and panics when a bank is there
+  * (xnu-1228.15.4 osfmk/ppc/pmap.c lines 311-332, 552). The initrd's memory
+- * is the kernel's: it has been copied out. When there are more banks than
++ * is the kernel's: it has been copied out. The driver package and the disk
++ * stay in the first bank, as the kernel does: xnu takes as free only what
++ * lies above topOfKernelData (place). When there are more banks than
+  * xnu has room for, the smallest are left out.
+  */
+ static int
+@@ -468,7 +579,8 @@ set_banks(struct boot_args *args)
+         printk("macosx: bank %d: page 0x%x, 0x%x pages\n", i,
+                args->PhysicalDRAM[i].base, args->PhysicalDRAM[i].size);
+     }
+-    /* the kernel, boot_args and the tree lie in the first */
++    /* the kernel, the driver package, the disk, boot_args and the tree lie in
++       the first */
+     if (!n || b[0].start || b[0].end < args->topOfKernelData) {
+         printk("macosx: no memory from 0 to the end of the kernel's data\n");
+         return 0;
+@@ -497,8 +609,10 @@ powernv_boot_macosx(void)
+ {
+     uint32_t start = (uint32_t)powernv_table.initrd_start;
+     uint32_t size = (uint32_t)powernv_table.initrd_size;
+-    const uint8_t *img = (const uint8_t *)start;
+-    uint32_t entry, top, tree_len;
++    struct part part[BUNDLE_PARTS];
++    const uint8_t *img;
++    uint32_t entry, top, tree_len, base;
++    char name[32];
+     struct boot_args *args;
+     const char *line;
+     int len;
+@@ -512,14 +626,33 @@ powernv_boot_macosx(void)
+         return;
+     }
+     printk("\n");
++    if (!open_parts((const uint8_t *)start, size, part))
++        return;
+     memory_map = memory_map_node();
++    img = part[BUNDLE_KERNEL].data;
++    size = part[BUNDLE_KERNEL].size;
+     if (!ppc_slice(&img, &size) || !load_kernel(img, size, &entry, &top))
+         return;
+ 
++    /* named as BootX-81 names the package (sl.subproj/drivers.c line 239) and
++       as xnu looks for them (catalogue.cpp line 660, IOKitBSDInit.cpp line
++       568) */
++    if (part[BUNDLE_DRIVERS].size) {
++        if (!place("driver package", &part[BUNDLE_DRIVERS], &top, &base))
++            return;
++        snprintf(name, sizeof(name), "DriversPackage-%x", base);
++        memory_map_range(name, base, part[BUNDLE_DRIVERS].size);
++    }
++    if (part[BUNDLE_DISK].size) {
++        if (!place("disk image", &part[BUNDLE_DISK], &top, &base))
++            return;
++        memory_map_range("RAMDisk", base, part[BUNDLE_DISK].size);
++    }
++
+     /* room for boot_args and at least a page of tree below the frame
+        buffer; flatten_tree checks the tree's own length */
+     args = (struct boot_args *)PAGE_ROUND(top);
+-    if ((uint32_t)args > FB_BASE - 0x2000) {
++    if ((uint32_t)args > FB_BASE - BOOT_DATA_ROOM) {
+         printk("macosx: no room for boot_args above the kernel\n");
+         return;
+     }
+diff --git a/arch/ppc/powernv/macosx.h b/arch/ppc/powernv/macosx.h
+index bd8dcd1..9666b6e 100644
+--- a/arch/ppc/powernv/macosx.h
++++ b/arch/ppc/powernv/macosx.h
+@@ -27,6 +27,23 @@
+ #define SEGMENT_COMMAND_SIZE	56
+ #define THREAD_SRR0_END		20	/* cmd, cmdsize, flavor, count, srr0 */
+ 
++/*
++ * A bundle, the file src/p6-firmware/bundle.py of the 106power project makes:
++ * a kernel, a driver package (mkext) and a disk image in one initrd. A page of
++ * header, then the parts, each from a page boundary. The header is big-endian
++ * 32-bit words after the magic: version, length of the whole file, then an
++ * offset and a length for each part in the order below; 0 and 0 for one left
++ * out. Only the kernel is always there.
++ */
++#define BUNDLE_MAGIC		"OSXBUNDL"
++#define BUNDLE_MAGIC_SIZE	8
++#define BUNDLE_VERSION		1
++#define BUNDLE_HEADER_SIZE	0x1000
++#define BUNDLE_KERNEL		0
++#define BUNDLE_DRIVERS		1
++#define BUNDLE_DISK		2
++#define BUNDLE_PARTS		3
++
+ /*
+  * boot_args as xnu takes it, the same in xnu-1228.15.4, xnu-1456.1.26 and
+  * xnu-1504.15.3 (pexpert/pexpert/ppc/boot.h). In Version 2 the banks are in
+@@ -87,6 +104,9 @@ _Static_assert(sizeof(struct boot_args) == 516, "boot_args size");
+ #define FB_ROWBYTES		(FB_WIDTH * (FB_DEPTH / 8))
+ #define FB_SIZE			(FB_ROWBYTES * FB_HEIGHT)
+ 
++/* The least left below it for boot_args and the tree: a page each */
++#define BOOT_DATA_ROOM		0x2000
++
+ /* start.S; does not return */
+ extern void powernv_start_kernel(uint32_t entry, uint32_t boot_args,
+                                  const void *low, uint32_t low_addr,
+-- 
+2.54.0 (Apple Git-157)
+
