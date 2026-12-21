@@ -10,13 +10,14 @@ engine rather than in system memory.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Origin: tools/qemu/cat7-qemu 838727fb4f67e6d98487e04fbfcd68b5797cf039
+Ported: mac_dbdma_reset() keeps each channel's address space, which the screamer series' reset (its 0017-screamer-read-guest-audio-at-the-sample-rate.patch) cleared with the rest of the I/O state, so that the first DMA after a reset had none and QEMU crashed; cat7's own reset clears only io.processing
 ---
  hw/ide/macio.c             |  7 ++++---
  hw/misc/macio/k2_sound.c   |  4 ++--
- hw/misc/macio/mac_dbdma.c  | 19 +++++++++++++++----
+ hw/misc/macio/mac_dbdma.c  | 20 ++++++++++++++++----
  hw/misc/macio/macio.c      |  1 +
  include/hw/ppc/mac_dbdma.h |  2 ++
- 5 files changed, 24 insertions(+), 9 deletions(-)
+ 5 files changed, 25 insertions(+), 9 deletions(-)
 
 diff --git a/hw/ide/macio.c b/hw/ide/macio.c
 index c03ccb9c7a..8bda1c5764 100644
@@ -83,7 +84,7 @@ diff --git a/hw/misc/macio/mac_dbdma.c b/hw/misc/macio/mac_dbdma.c
 index 7fac064850..dae3fa4f73 100644
 --- a/hw/misc/macio/mac_dbdma.c
 +++ b/hw/misc/macio/mac_dbdma.c
-@@ -93,7 +93,7 @@ static void dbdma_cmdptr_load(DBDMA_channel *ch)
+@@ -88,7 +88,7 @@ static void dbdma_cmdptr_load(DBDMA_channel *ch)
  {
      DBDMA_DPRINTFCH(ch, "dbdma_cmdptr_load 0x%08x\n",
                      ch->regs[DBDMA_CMDPTR_LO]);
@@ -92,7 +93,7 @@ index 7fac064850..dae3fa4f73 100644
                      &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
  }
  
-@@ -103,7 +103,7 @@ static void dbdma_cmdptr_save(DBDMA_channel *ch)
+@@ -98,7 +98,7 @@ static void dbdma_cmdptr_save(DBDMA_channel *ch)
                      ch->regs[DBDMA_CMDPTR_LO],
                      le16_to_cpu(ch->current.xfer_status),
                      le16_to_cpu(ch->current.res_count));
@@ -101,7 +102,7 @@ index 7fac064850..dae3fa4f73 100644
                       &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
  }
  
-@@ -382,7 +382,7 @@ static void load_word(DBDMA_channel *ch, int key, uint32_t addr,
+@@ -390,7 +390,7 @@ static void load_word(DBDMA_channel *ch, int key, uint32_t addr,
          return;
      }
  
@@ -109,8 +110,8 @@ index 7fac064850..dae3fa4f73 100644
 +    dma_memory_read(ch->io.as, addr, &current->cmd_dep, len,
                      MEMTXATTRS_UNSPECIFIED);
  
-     if (conditional_wait(ch))
-@@ -415,7 +415,7 @@ static void store_word(DBDMA_channel *ch, int key, uint32_t addr,
+     dbdma_cmd_done(ch);
+@@ -412,7 +412,7 @@ static void store_word(DBDMA_channel *ch, int key, uint32_t addr,
          return;
      }
  
@@ -118,9 +119,9 @@ index 7fac064850..dae3fa4f73 100644
 +    dma_memory_write(ch->io.as, addr, &current->cmd_dep, len,
                       MEMTXATTRS_UNSPECIFIED);
  
-     if (conditional_wait(ch))
-@@ -608,6 +608,16 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
-     ch->io.opaque = opaque;
+     dbdma_cmd_done(ch);
+@@ -578,6 +578,16 @@ DBDMA_channel *DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
+     return ch;
  }
  
 +/* Bus addresses of every channel resolve in @as */
@@ -136,7 +137,15 @@ index 7fac064850..dae3fa4f73 100644
  static void dbdma_control_write(DBDMA_channel *ch)
  {
      uint16_t mask, value;
-@@ -955,6 +965,7 @@ static void mac_dbdma_init(Object *obj)
+@@ -922,6 +932,7 @@ static void mac_dbdma_reset(DeviceState *d)
+         memset(&ch->current, 0, sizeof(ch->current));
+         ch->io = (DBDMA_io) {
+             .channel = ch, .opaque = ch->io.opaque, .dma_end = dbdma_end,
++            .as = ch->io.as,
+         };
+         ch->waiting = false;
+     }
+@@ -965,6 +976,7 @@ static void mac_dbdma_init(Object *obj)
          ch->flush = dbdma_unassigned_flush;
          ch->channel = i;
          ch->io.channel = ch;

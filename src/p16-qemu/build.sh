@@ -29,7 +29,8 @@
 # the docker image's id and the installed openbios-ppc's sha256; with g5, the G5 OpenBIOS commit and the installed
 # openbios-ppc-g5's sha256.
 # Environment: P16_TARBALL names another tarball (still checked against TARBALL_SHA256), P16_SERIES another series file
-# (its folders under patches/ beside it); both for tests/p16/build.sh.
+# (its folders under patches/ beside it); both for tests/p16/build.sh. P16_WORK names another work folder in place of
+# work/p16-qemu/$(uname -m) (src/p2-guests/run.sh in a worktree builds into the main checkout's).
 # Needs: Xcode command line tools, Python 3.9 or later (QEMU's configure), and from Homebrew glib, pixman, pkgconf,
 # ninja and libslirp (--enable-slirp); with patches/openbios-ppc/ or g5, docker with the image OPENBIOS_IMAGE; with g5, git
 # and G5_OPENBIOS_TREE; with vgpu, shaderc and spirv-cross from Homebrew (the series' hw/display/meson.build requires
@@ -53,9 +54,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 tarball=${P16_TARBALL:-/Volumes/osport/resources/tools/qemu/qemu-$VERSION/qemu-$VERSION.tar.xz}
 series=${P16_SERIES:-$here/series}
-work=$root/work/p16-qemu/$(uname -m)
+work=${P16_WORK:-$root/work/p16-qemu/$(uname -m)}
 
-[ $# -eq 0 ] || { echo "usage: $0 (P16_TARBALL, P16_SERIES in the environment)" >&2; exit 2; }
+[ $# -eq 0 ] || { echo "usage: $0 (P16_TARBALL, P16_SERIES, P16_WORK in the environment)" >&2; exit 2; }
 
 refuse() { echo "build: refused: $*" >&2; exit 1; }
 sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
