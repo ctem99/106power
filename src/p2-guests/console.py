@@ -6,13 +6,17 @@ usage: console.py <record> text                      prints the screen's text (s
                                                      then prints the screen's text
        console.py <record> type [<line>]             types the line, or without it the line of standard input (a password:
                                                      so it is in no command line), and Return
+       console.py <record> enter <line>              types the line where the screen shows what is typed, three characters
+                                                     at a time, each three once those before them are on the screen, and
+                                                     Return: QEMU's USB keyboard holds 16 key events (hw/input/hid.h
+                                                     QUEUE_LENGTH) and drops the rest while a slow guest reads them
        console.py <record> shot <png>                a screendump
        console.py <record> quit                      ends the guest as the monitor's "quit" does
 
 <record> is the folder run.sh prints. wait judges by progress, not by a time for the whole boot, since the Mac's load
 changes that: it gives up when the screen has stayed the same for <still> seconds (default 900), when a panic is on it, or
 when the guest has ended. The cursor, a cell that is no character, is left out of the text.
-Exits 0 when it is done, 1 when the wait gave up (the screen's text goes to standard error) or the guest is gone, 2 on a
+Exits 0 when it is done, 1 when the wait or enter gave up (the reason goes to standard error) or the guest is gone, 2 on a
 usage error.
 """
 import os, re, subprocess, sys, tempfile, time
@@ -82,6 +86,22 @@ def wait(record, pattern, still):
         time.sleep(2)
 
 
+def enter(record, line, still=300):
+    start, typed = screen(record)[1].rpartition("\n")[2], ""
+    for i in range(0, len(line), 3):
+        typed += line[i:i + 3]
+        monitor(record, *[drive.sendkey_cmd(c) for c in line[i:i + 3]])
+        since = time.monotonic()
+        # the screen's text has no blanks at a line's end, so the prompt's own is not in start
+        while not re.search(re.escape(start) + " ?" + re.escape(typed.rstrip()) + r"\Z", screen(record)[1]):
+            if time.monotonic() - since > still:
+                sys.stderr.write("console: the screen does not show %r typed after %r\n" % (typed, start))
+                return 1
+            time.sleep(0.5)
+    monitor(record, drive.sendkey_cmd("\r"))
+    return 0
+
+
 def main(args):
     if len(args) < 2:
         return None
@@ -93,6 +113,8 @@ def main(args):
     elif what == "type" and len(rest) <= 1:
         line = rest[0] if rest else sys.stdin.readline().rstrip("\n")
         monitor(record, *[drive.sendkey_cmd(c) for c in line + "\r"])
+    elif what == "enter" and len(rest) == 1:
+        return enter(record, rest[0])
     elif what == "shot" and len(rest) == 1:
         shot(record, os.path.abspath(rest[0]))
     elif what == "quit" and not rest:
