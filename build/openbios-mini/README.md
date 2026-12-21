@@ -46,11 +46,29 @@ Test: `tests/p6/openbios_build.sh` builds `powernv` from a clean `work/` and `mi
 | `patches/powernv/0002` | Build plumbing: `switch-arch powernv-ppc`, `config/examples/ppc_powernv_config.xml`, `arch/ppc/build.xml` rules, `drivers/timer.c` and the `is_apple` declarations for `CONFIG_POWERNV`. |
 | `patches/powernv/0003`–`0006` | Taken from the G5 OpenBIOS branches where the xbox360 target lacked it, each naming its origin commit: the whole 256 KiB hash table cleared (cat7-openbios `7d6cfda`), the vectors mapped 1:1 (cat7-openbios `216927e`), `/chosen cpu` (cat7-openbios `06f97da`), the timebase rate taken before anything waits (evanboonie-openbios `f3326d6`). Not taken: HID5 32-byte `dcbz` for an XCOFF client (evanboonie `c17b8c5`), a client-start matter of the kernel-load step, where D29 carries 32-byte `dcbz` in xnu's source; the 970MP `ppc_defs` entry (evanboonie `0e85a09`) and the U3/K2 nodes, which belong to `arch/ppc/qemu`'s CPU table and tree, not this target; cat7 `c2a34a8` (own memory without the client's SDR1), since this target places its memory at link-time addresses. |
 | `patches/powernv/0007`–`0011` | The 970-class Apple device tree of src/p6-firmware/tree-970.txt, as the PowerMac7,2 boot ROM builds it: skiboot's flattened tree read in place (`fdt.c`); then, in `tree970.c`, the root (model, compatible, cells, bus clock), a `PowerPC,970` node per thread skiboot reports, `/memory` reg from skiboot's memory nodes, `/chosen`, the aliases and `/openprom` model. |
+| `patches/powernv/0012` | `flush_icache_range` and `flush_dcache_range` count their steps in the 128-byte lines they step by; the xbox360 original goes on past the end of the range. |
+| `patches/powernv/0013` | The start of the Mac OS X kernel in the initrd (`macosx.c`, `powernv_start_kernel` in `start.S`): "Starting a kernel" below. |
+
+## Starting a kernel (powernv)
+
+`boot` at the "0 > " prompt starts the kernel the payload hands over as its initrd (QEMU's `-initrd`; petitboot's kexec in
+P7); `setenv boot-args <args>` before it gives the kernel's command line. Without an initrd, `boot` goes on to
+`boot-device`. The kernel is a thin ppc Mach-O or a fat file with a ppc slice, and it is not changed in memory (D29). An
+initrd that is not one, or that does not fit, is reported and the prompt comes back ("Aborted.").
+
+In memory: the segments at their addresses, `boot_args` (Version 2) on the next page, the flattened device tree on the one
+after, then `topOfKernelData`; the frame buffer (1024 x 768 x 32) at 0x1e000000. The kernel's memory banks leave out
+skiboot's memory, the payload's and OpenBIOS's (0x20000000–0x20d00000), the frame buffer and a G5's I/O hole
+(0x80000000–0xffffffff), and are cut so that xnu can map each as one block. The
+initrd must lie between 0x1e300000 and 2 GiB, where OpenBIOS reads it. A kernel that returns, as xnu does on a processor
+its `processor_types` does not know, ends in the line "the kernel returned (PVR ...), halted".
+
+Test: `tests/p6/kernel_entry.sh` stops the 10A190 kernel at its entry and checks registers, `boot_args` and tree.
 
 ## Outputs
 
 | Item | State |
 |---|---|
 | `out/openbios-ppc`, `-upstream`, `-baseline`, `-s11` | 32-bit big-endian PowerPC OpenBIOS images for qemu `mac99`, built for the AmigaOS bench (`file`: ELF 32-bit MSB PowerPC). Not registered for this project's use. |
-| `out/openbios-powernv.elf` | OpenBIOS for PowerNV: ELF 32-bit MSB PowerPC, one load segment at 0x20800000, entry `_entry`; the image the P6 firmware layer (src/p6-firmware/) carries at its link address and enters; tests/p6/prompt.sh boots it to the "0 > " prompt, tests/p6/devtree.sh checks its device tree. |
+| `out/openbios-powernv.elf` | OpenBIOS for PowerNV: ELF 32-bit MSB PowerPC, one load segment at 0x20800000, entry `_entry`; the image the P6 firmware layer (src/p6-firmware/) carries at its link address and enters; tests/p6/prompt.sh boots it to the "0 > " prompt, tests/p6/devtree.sh checks its device tree, tests/p6/kernel_entry.sh the start of a kernel. |
 | `RUN.md` | The earlier project's run record: AmigaOS loader runs and the patch description (§2). The run logs, screenshots, scripts and evidence it cites are in `To-Be-Deleted/Build/openbios-mini/`. |

@@ -135,7 +135,8 @@
 #   reg             (address hi, address lo, size): the FDT memory nodes' reg pairs (FDT root #address-cells
 #                   2, #size-cells 2), in address order, each cut into pieces of at most 2 GiB (one size cell).
 #                   On qemu powernv8 -m 2G: 00000000 00000000 80000000. A tree with more than 26 pieces
-#                   passes BootX's kMaxDRAMBanks (section 2); the loader of the next row joins them first.
+#                   passes BootX's kMaxDRAMBanks (section 2); the layer's own loader (patches/powernv/0013,
+#                   macosx.c set_banks) joins them first and gives xnu at most its 11 regions.
 #   available       OpenBIOS's, one address and one size cell, as on a G5 (cat7-openbios c08b8e4); its ranges
 #                   follow the image's own memory use, so only their form is checked
 #
@@ -148,8 +149,8 @@
 #   boot-args       ""                                   ROM 26931-26935
 #   input-device, output-device                          G5 "keyboard", "screen" (ROM 26852-26859);
 #                   POWER8 under OPAL has neither: OpenBIOS's "/console", the OPAL console
-#   boot-device, boot-command and the rest stay OpenBIOS's (G5 "hd:,\\:tbxi" 26827, "mac-boot" 26887): the
-#   loader of the next row ("P6 kernel load and entry") starts the kernel itself.
+#   boot-device, boot-command and the rest stay OpenBIOS's (G5 "hd:,\\:tbxi" 26827, "mac-boot" 26887): `boot`
+#   starts the kernel in the initrd itself (patches/powernv/0013, macosx.c).
 #
 # /aliases  (G5: aliases-ht-macio and the rest, ROM 109439-109852)
 #   scca            "/console"                           ROM 109493-109497, the G5's alias of mac-io/escc/ch-a,
