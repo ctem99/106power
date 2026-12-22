@@ -1,8 +1,9 @@
 #!/bin/bash
-# P2: makes the Leopard guest images of work/p2-guests/ with src/p2-guests/run.sh on mac99.
+# P2: makes the Leopard guest images of work/p2-guests/ with src/p2-guests/run.sh, on mac99 and, the last, on its G5 machine.
 #   usage: leopard.sh install
 #          leopard.sh setup <disk>
 #          leopard.sh update
+#          leopard.sh g5
 #     install   work/p2-guests/leopard-10.5.4.qcow2, from the Leopard 10.5.4 install DVD on a blank 40 GB disk, in two runs
 #               whose steps are the lists of src/p2-guests/leopard-install.json, run by src/p2-guests/steps.py, which waits
 #               for the pictures of src/p2-guests/leopard-screens/ to show, not for a time:
@@ -29,6 +30,11 @@
 #               machine all the while (run.sh --isolated), so Software Update finds nothing to download at a login. Its disk
 #               is made one read-only file, whose sha256 is printed. Record runs/P2/leopard-update/: update.txt (what the
 #               guest said, with the time), installer.txt, install.log (the guest's own), verify.txt
+#     g5        work/p2-guests/leopard-g5-10.5.8.qcow2, from leopard-10.5.8.qcow2: the system installed on mac99 starts on the
+#               G5 machine (970FX, two CPUs) as it is, no new installation needed. This run is its first start there, in which
+#               kextcache makes the caches for that machine; when that and Spotlight's index are done the guest is shut down,
+#               and its disk made one read-only file, whose sha256 is printed. The run's NVRAM goes beside it as
+#               leopard-g5-10.5.8.nvram.img, for run.sh's --nvram. Isolated as the update. Record runs/P2/leopard-g5-first/
 # An image that is there already is not made again: move it away first.
 # work/p2-guests/ssh/ holds the guest's ssh key (id_rsa, id_rsa.pub) and the password of `user` (password; six
 # characters, as the picture setup-account-filled shows), made here when missing; the steps name the password @PASSWORD@, as
@@ -36,7 +42,8 @@
 # ssh -F work/p2-guests/ssh/config -p <port> leopard [command].
 # The guests run with -icount shift=auto, without which their kernel can panic ("Lock timeout"): the clock QEMU
 # reads on macOS can step back, and the guest's timebase with it. Needs: what run.sh needs, ImageMagick (magick). About two hours when
-# the Mac does little else; the update several hours, as the package's last script calls pkgutil for each of up to 4282 files.
+# the Mac does little else; the update several hours, as the package's last script calls pkgutil for each of up to 4282 files;
+# g5 about ten minutes.
 # Exits 0 when the image is made; 1 when a run or a check fails, whose record tells where; 2 on a usage error.
 set -euo pipefail
 
@@ -48,6 +55,8 @@ dvd="/Volumes/osport/resources/os/install/macosx/MacOSX-10.5.4/691-6232-A,2Z,Mac
 combo=/Volumes/osport/resources/os/install/macosx/MacOSX-10.5.8-Combo/MacOSXUpdCombo10.5.8.dmg
 out=$images/leopard-10.5.4.qcow2
 updated=$images/leopard-10.5.8.qcow2
+g5=$images/leopard-g5-10.5.8.qcow2
+g5_nvram=$images/leopard-g5-10.5.8.nvram.img
 
 usage() { sed -n '/^#   usage:/,/^#          leopard/s/^# \{0,3\}//p' "$0" >&2; exit 2; }
 die() { echo "leopard: $*" >&2; exit 1; }
@@ -209,17 +218,9 @@ indexed() {
   note "Spotlight's index was not done in $1 s ($said)"
 }
 
-update() {
-  local port boot= progress= last= rc=0 end
-  [ ! -e "$updated" ] || die "$updated is there already"
-  [ -r "$out" ] || die "no $out"
-  mkdir -p "$images/overlays"
-  credentials
-  combo_cd=$images/leopard-combo-$$.cdr
-  grep -F "\`$(basename "$combo")\`" "$(dirname "$combo")/_SOURCE.md" \
-    | grep -qF "$(openssl dgst -sha256 -r "$combo" | cut -d' ' -f1)" || die "$combo has not the sha256 of its _SOURCE.md"
-  hdiutil convert -quiet "$combo" -format UDTO -o "$combo_cd" 2> /dev/null || die "hdiutil cannot convert $combo"
-  "$here/run.sh" --secs 172800 --keep --isolated --disk "$out" --cd "$combo_cd" leopard-update -- -icount shift=auto > "$tmp/out" &
+# start <run.sh options> <guest>: starts it isolated, its overlay kept, and sets $rec, the record, $disk, the overlay, and $port
+start() {
+  "$here/run.sh" --keep --isolated "$@" -- -icount shift=auto > "$tmp/out" &
   runner=$!
   until rec=$(sed -n 's/^record: //p' "$tmp/out") && [ -n "$rec" ] && [ -s "$rec/logs/run.trace.txt" ]; do
     kill -0 $runner 2>/dev/null || die "the guest did not start"
@@ -228,6 +229,29 @@ update() {
   disk=$(sed -n 's/.* overlay //p' "$rec/disks.txt")
   port=$(sed -n 's/^ssh 127.0.0.1://p' "$rec/machine.txt")
   note "record: $rec"
+}
+
+# shut_down: shuts the guest down and waits until it has ended by itself
+shut_down() {
+  local rc=0
+  in_guest shutdown -h
+  wait $runner || rc=$?
+  runner=
+  [ $rc -eq 0 ] && grep -q '\] qemu exited by itself, rc=0$' "$rec/trace.txt" \
+    || die "the guest did not end by itself: $rec; its disk is $disk"
+}
+
+update() {
+  local port boot= progress= last= end
+  [ ! -e "$updated" ] || die "$updated is there already"
+  [ -r "$out" ] || die "no $out"
+  mkdir -p "$images/overlays"
+  credentials
+  combo_cd=$images/leopard-combo-$$.cdr
+  grep -F "\`$(basename "$combo")\`" "$(dirname "$combo")/_SOURCE.md" \
+    | grep -qF "$(openssl dgst -sha256 -r "$combo" | cut -d' ' -f1)" || die "$combo has not the sha256 of its _SOURCE.md"
+  hdiutil convert -quiet "$combo" -format UDTO -o "$combo_cd" 2> /dev/null || die "hdiutil cannot convert $combo"
+  start --secs 172800 --disk "$out" --cd "$combo_cd" leopard-update
   settled 10.5.4 14400
   in_guest install "/Volumes/Mac OS X Update Combined/$(basename "$combo" .dmg).pkg" || die "the installer did not start: $rec"
   end=$((SECONDS + 57600))
@@ -246,12 +270,28 @@ update() {
   indexed 14400
   in_guest log > "$rec/install.log"
   in_guest clean
-  in_guest shutdown -h
-  wait $runner || rc=$?
-  runner=
-  [ $rc -eq 0 ] && grep -q '\] qemu exited by itself, rc=0$' "$rec/trace.txt" \
-    || die "the guest did not end by itself: $rec; its disk is $disk"
+  shut_down
   one_file "$disk" "$updated"
+  rm -f "$disk"
+}
+
+g5() {
+  local port boot=
+  [ ! -e "$g5" ] && [ ! -e "$g5_nvram" ] || die "$g5 or $g5_nvram is there already"
+  [ -r "$updated" ] || die "no $updated"
+  mkdir -p "$images/overlays"
+  [ -r "$images/ssh/config" ] && [ -r "$images/ssh/password" ] || die "no login settings in $images/ssh"
+  start --secs 21600 --machine g5 --disk "$updated" leopard-g5-first
+  settled 10.5.8 3600
+  indexed 7200
+  boot=                           # kextcache starts only a while after the desktop shows: looked at again
+  settled 10.5.8 3600
+  in_guest clean
+  shut_down
+  one_file "$disk" "$g5"
+  cp "$rec/nvram.img" "$g5_nvram"
+  chmod 444 "$g5_nvram"
+  echo "$g5_nvram sha256 $(openssl dgst -sha256 -r "$g5_nvram" | cut -d' ' -f1)"
   rm -f "$disk"
 }
 
@@ -259,5 +299,6 @@ case ${1:-}:$# in
   install:1) install ;;
   setup:2) setup "$2" ;;
   update:1) update ;;
+  g5:1) g5 ;;
   *) usage ;;
 esac
