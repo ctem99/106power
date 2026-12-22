@@ -17,6 +17,15 @@ Linux's callers of them do the work; a file of registers stands in for the card.
 | `extract.sh` | what is taken from Linux's radeon driver |
 | `answers.tsv` | what the card is made to answer where a program waits for it, with the reason |
 | `registers.tsv` | the registers used, with counts; made from the log by `registers.awk` |
+| `stages.tsv` | what a driver touches from the PCI match to the ROM's start-up program: see below |
+
+## What a driver's start touches
+
+`stages.tsv` has a row for each configuration word, BAR, register, fixed place in the ROM and ROM table that the driver Firebrand
+(github.com/jbettcher-wg/firebrand, commit 8e91246) touches when it starts such a card. Stage 1 is the PCI match and the BARs, stage 2
+the ROM, its tables and its start-up program. Columns: the places in Firebrand; the page of AMD's register guide for the RV630, an
+older chip, where name and address are the same there, else "not in R/docs/amd", which means in none of AMD's public documents that were
+read; the places in Linux (commit ca20d5a); offset and revision in the ROM; what a model of the card must answer; who swaps the bytes.
 
 ## Limits
 
