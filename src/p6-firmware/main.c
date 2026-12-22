@@ -43,6 +43,7 @@ void p6_enter32(uint64_t entry32, void *fdt, uint64_t opal_base, uint64_t opal_e
 long opal_console_write(long term, int64_t *length, const char *buffer);
 long opal_cec_power_down(long request);
 long opal_query_cpu_status(uint64_t server, uint8_t *status);
+long opal_reinit_cpus(uint64_t flags);
 void p6_move_self(void *code, uint64_t to, uint64_t from, uint64_t bytes, void *fdt,
 		  uint64_t opal_base, uint64_t opal_entry);
 
@@ -337,6 +338,44 @@ static void hold_release(const void *fdt, uint64_t opal_base, uint64_t opal_entr
 		*(volatile uint32_t *)&copy[i] = 0;
 }
 
+/* --- big-endian interrupts --- */
+
+#define HID0_HILE	(1UL << (63 - 19))	/* skiboot include/processor.h, SPR_HID0_POWER8_HILE */
+
+static uint64_t mfhid0(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("mfspr %0, 1008" : "=r"(v));
+	return v;
+}
+
+/*
+ * A POWER8 takes its interrupts in hypervisor state with the byte order of HID0[HILE], bit 19. A
+ * little-endian Linux has OPAL set it on every thread and leaves it so when it starts this layer by kexec;
+ * the kernel's handlers are big-endian. OPAL clears it on all threads, for which all but this one have to be
+ * in OPAL (doc/opal-api/opal-reinit-cpus-70.rst): so skiboot leaves them, and a Linux that ends, or
+ * hold_release() above. OPAL itself waits a second for one still on its way. A refusal matters only when
+ * the bit is set.
+ */
+static void big_endian_interrupts(void)
+{
+	struct line l = { .len = 0 };
+	uint64_t before = mfhid0(), after;
+	long rc = opal_reinit_cpus(OPAL_REINIT_CPUS_HILE_BE);
+
+	after = mfhid0();
+	line_str(&l, "p6-firmware: big-endian interrupts asked of OPAL, answer ");
+	line_hex(&l, (uint64_t)rc);
+	line_str(&l, ", HID0 ");
+	line_hex(&l, before);
+	line_str(&l, " to ");
+	line_hex(&l, after);
+	line_end(&l);
+	if (after & HID0_HILE)
+		fail("interrupts are still taken little-endian");
+}
+
 /* --- the places --- */
 
 /*
@@ -581,6 +620,7 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry, uint64_t here)
 	fdt_read(fdt, &in);
 	hold_release(fdt, opal_base, opal_entry);
 	put_in_place(fdt, &in, here, opal_base, opal_entry);
+	big_endian_interrupts();
 
 	/* over low memory, where before this the kernel file, the tree or the image may have lain */
 	exc_install();
