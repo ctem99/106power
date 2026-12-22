@@ -1,0 +1,103 @@
+#!/bin/sh
+# P2: the guest's side of src/p2-guests/leopard.sh's update run, which sends it to the Leopard guest over ssh and runs it
+# as root there:
+#   install <pkg>     starts /usr/sbin/installer on <pkg> with / as the target, in the background, so that a lost connection
+#                     does not end it; its messages go to $dir/installer.txt, its status at the end to $dir/installer.rc
+#   progress          the last line of the installer's messages, and after its end "exit <status>"
+#   messages, log     the installer's messages; the system's /var/log/install.log
+#   state             one line per fact: boot (the time of this start), version (sw_vers -productVersion), pending (what of
+#                     the update still waits for a start of the system, else "nothing"), desktop (yes when Finder and Dock
+#                     run as `user`), busy (what still builds a cache, else "nothing"). It also gives what builds a cache the
+#                     processor: kextcache, which kextd starts at the lowest priority, gets the ordinary one, and
+#                     Spotlight's menu is stopped (SIGSTOP) until the next restart. While Spotlight indexes, the pulsing dot
+#                     in its icon keeps WindowServer drawing, two thirds of the emulated processor (measured), and
+#                     kextcache got next to nothing of the rest
+#   indexing          looks for a minute how much of the processor Spotlight's indexing (mds, mdworker) takes: "indexing yes"
+#                     from 3 s on, else "indexing no", each with the seconds
+#   verify <id>       compares each file that the bill of materials of the package <id> lists with the disk, by its size and
+#                     CRC, and prints "same <n>", "missing <path>" and "different <path>"
+#   shutdown -r|-h    restarts the guest or shuts it down (Spotlight's menu going on, so that it can end)
+#   clean             removes $dir
+# What an update cannot replace in the running system it leaves in /System/InstallAtStartup; at the next start launchctl
+# runs /etc/rc.installer_cleanup (Install.framework's), which moves it into place, removes both and restarts once more. A
+# LaunchDaemon com.apple.su.startup of the package does the last step and removes itself.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+dir=/private/var/root/p2-update  # /tmp is emptied at each start
+
+# pids <extended regular expression>: of the processes whose command line has it
+pids() { ps -axo pid,command | egrep "$1" | grep -v egrep | awk '{ print $1 }'; }
+spotlight_menu='/Spotlight\.app/Contents/MacOS/Spotlight'
+
+case $1 in
+install)
+  [ -f "$2" ] || { echo "no package $2" >&2; exit 1; }
+  rm -rf $dir
+  mkdir $dir
+  pkg=$2 nohup sh -c 'installer -verboseR -pkg "$pkg" -target / > '$dir'/installer.txt 2>&1
+echo $? > '$dir'/installer.rc
+sync' > /dev/null 2>&1 < /dev/null &
+  ;;
+progress)
+  grep '^installer:' $dir/installer.txt | tail -1
+  [ ! -s $dir/installer.rc ] || echo "exit $(cat $dir/installer.rc)"
+  ;;
+messages)
+  cat $dir/installer.txt
+  ;;
+log)
+  cat /var/log/install.log
+  ;;
+state)
+  echo "boot $(sysctl -n kern.boottime)"
+  echo "version $(sw_vers -productVersion 2> /dev/null)"
+  pending=
+  for f in /System/InstallAtStartup /etc/rc.installer_cleanup /etc/com.apple.su.startup \
+    /System/Library/LaunchDaemons/com.apple.su.startup.plist; do
+    [ ! -e $f ] || pending="$pending $f"
+  done
+  echo "pending ${pending:-nothing}"
+  ps -axo user,command > /private/tmp/p2-ps
+  desktop=yes
+  for a in Finder Dock; do
+    grep -q "^user  *[^ ]*/$a\.app/Contents/MacOS/$a" /private/tmp/p2-ps || desktop=no
+  done
+  echo "desktop $desktop"
+  busy=$(sed -n 's/^[^ ]* *\([^ ]*\).*/\1/p' /private/tmp/p2-ps | sed 's,.*/,,' \
+    | egrep '^(kextcache|update_dyld_shared_cache|installer|translate|lsregister)$' | sort -u | tr '\n' ' ')
+  echo "busy ${busy:-nothing}"
+  rm -f /private/tmp/p2-ps
+  for p in $(pids '^ *[0-9]+ ([^ ]*/)?kextcache '); do renice 0 -p $p; done > /dev/null 2>&1
+  for p in $(pids "$spotlight_menu"); do kill -STOP $p; done 2> /dev/null
+  ;;
+indexing)
+  used() { ps -axo time,command | egrep '/(mds|mdworker)( |$)' | grep -v egrep \
+    | awk '{ n = split($1, t, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + t[i]; sum += s } END { print sum + 0 }'; }
+  before=$(used)
+  sleep 60
+  echo "$before $(used)" | awk '{ d = $2 - $1; if (d < 0) d = -d; print "indexing " (d >= 3 ? "yes" : "no") " " d }'
+  ;;
+verify)
+  bom=/Library/Receipts/boms/$2.bom
+  [ -f "$bom" ] || { echo "no $bom" >&2; exit 1; }
+  cd /
+  lsbom -f -p csf "$bom" | sed 's/	/ /;s/	/ /' | sort > $dir/want
+  sed 's/^[0-9]* [0-9]* //' $dir/want | tr '\n' '\0' | xargs -0 cksum 2> /dev/null | sort > $dir/have
+  echo "same $(comm -12 $dir/want $dir/have | wc -l | tr -d ' ')"
+  comm -23 $dir/want $dir/have | sed 's/^[0-9]* [0-9]* //' | while IFS= read -r f; do
+    if [ -f "$f" ]; then echo "different $f"; else echo "missing $f"; fi
+  done
+  ;;
+shutdown)
+  sync
+  for p in $(pids "$spotlight_menu"); do kill -CONT $p; done 2> /dev/null
+  # in the background, so that ssh can end first
+  (sleep 3; shutdown "$2" now) > /dev/null 2>&1 < /dev/null &
+  ;;
+clean)
+  rm -rf $dir
+  ;;
+*)
+  sed -n '/^#   install/,/^#   clean/s/^#   //p' "$0" >&2
+  exit 2
+  ;;
+esac
