@@ -149,25 +149,51 @@ State of 22 December 2026. All results are from QEMU. Nothing has run on the S82
 
 ## Test machines
 
-Two IBM Power System S822 servers, model 8284-22A. S822 #1 is the target of the port. S822 #2 has the same
-specifications, without a graphics card and without a SAS adapter.
-
-### Fitted
-
-Source: the records of S822 #1 from November 2026.
-
-| Item | S822 #1 |
+| Machine | Role |
 |---|---|
-| Firmware | FW860.30, OPAL with petitboot |
-| Graphics | AMD Radeon R7 430 (Oland, PCI ID 1002:6611); IBM GXT145 |
-| Ethernet | 2 × Broadcom BCM5719, 4 ports of 1 Gb/s each |
-| Fibre Channel | Emulex adapter, not in use |
-| Storage | SAS adapter with SAS disks |
-| USB | Texas Instruments TUSB73x0 (xHCI), 2 USB 3.0 ports at the front |
-| Console | Serial over LAN through the service processor (IPMI) |
-| Host system | Gentoo Linux, ppc64 big-endian |
-| Processor modules, number of cores | Not recorded |
-| Installed memory | Not recorded |
+| S822 #1 | Target of the port |
+| S822 #2 | Second server, planned as an extension of S822 #1 in memory and processors |
+| Development Mac | Build host; runs every test in QEMU |
+
+### S822 #1 and S822 #2
+
+Both are IBM Power System S822 servers, model 8284-22A. S822 #2 has the same specifications and connections as S822 #1, but no
+graphics card and no SAS adapter. Source: the records of the machines from November 2026.
+
+| Item | S822 #1 | S822 #2 |
+|---|---|---|
+| Processors | POWER8; number of modules and cores not recorded | As S822 #1 |
+| Memory | Capacity not recorded | As S822 #1 |
+| Firmware | FW860.30, OPAL with petitboot | Not recorded |
+| Graphics | AMD Radeon R7 430 (Oland, PCI ID 1002:6611); IBM GXT145 | None |
+| Ethernet | 2 × Broadcom BCM5719, 8 ports of 1 Gb/s in total | 2 × Broadcom BCM5719, 8 ports of 1 Gb/s in total |
+| Fibre Channel | Emulex adapter, not in use | Not recorded |
+| Storage | SAS adapter with SAS disks | None; start over the network from a disk of S822 #1 planned |
+| USB | Texas Instruments TUSB73x0 (xHCI), 2 USB 3.0 ports at the front | Not recorded |
+| Console | Serial over LAN through the service processor (IPMI) | Not recorded |
+| Host system | Gentoo Linux, ppc64 big-endian | None recorded |
+
+Planned connection of the two servers: 4 SFP+ adapters in each, and the free 1 Gb/s ports. It is not part of the port and not
+yet in place.
+
+### Development Mac
+
+| Item | Specification |
+|---|---|
+| Model | MacBook Pro (MacBookPro18,2) |
+| Processor | Apple M1 Max, 10 cores |
+| Memory | 64 GB |
+| System | macOS 27.2.1 (26B131) |
+
+### Emulated machines
+
+The tests run these configurations of QEMU on the development Mac. The processor is emulated in software (TCG).
+
+| Machine | Processor | Memory | Use |
+|---|---|---|---|
+| `powernv8` | POWER8, 1 thread | 2 GB | Firmware layer, kernel, drivers |
+| `powernv8` | POWER8, 2 cores with 8 threads each | 5 GB | Memory above 4 GB; device tree with 16 threads |
+| `mac99` | PowerPC G4 | 2 GB; 1 GB with the emulated Radeon 9700 | Leopard, PowerDarwin and Snow Leopard guests |
 
 ### Model 8284-22A
 
@@ -187,7 +213,7 @@ per core: IBM, *POWER8 Processor User's Manual* v1.3, section 1.1.
 
 ## Development environment
 
-Development takes place on a Mac with an Apple silicon processor. The S822 serves for trials.
+Development takes place on the Mac described above. S822 #1 serves for trials.
 
 | Tool | Version | Use |
 |---|---|---|
