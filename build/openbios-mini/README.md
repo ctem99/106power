@@ -54,6 +54,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0031` | DMA and interrupts of PCI devices: one endpoint for each bridge, with a DMA window that shows all RAM at equal bus addresses, and the four legacy interrupts of the bridge routed to the thread that starts the kernel. The kernel starts with LPCR[LPES] = 1, by which external interrupts use SRR0 and SRR1 |
 | `patches/powernv/0040` | Room for 64 reserved ranges, where the entry table held eight. A running skiboot, with a HOMER image per chip and its allocations per memory node, reports more. The list lies in `.data`; the entry table, version 3, gives its address and room |
 | `patches/powernv/0041` | `reg` of `/memory` holds 4 TiB, before 512 GiB; memory that has no room is named on the console |
+| `patches/powernv/0070` | OPAL's clock, `/ibm,opal/rtc`, as skiboot describes it. `src/p17-kexts/PowerNVClock` reads and sets the date through it |
 
 Not taken from the branches for the G5:
 

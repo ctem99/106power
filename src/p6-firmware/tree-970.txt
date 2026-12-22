@@ -186,9 +186,11 @@
 #                   enters (0x30000000 and 0x30003770 on qemu powernv8)
 #   every other property as in the FDT, name and compatible among them; interrupts are the sources OPAL wants
 #   handled; interrupt-parent: the phandle of /interrupt-controller@0 in this tree
-#   Its children (consoles, rtc, nvram, flash, sensors) are not presented: the kernel's console is terminal 0
-#   without asking, and AppleMacRISC4PE as changed for POWER8 waits for a clock's driver when it finds the rtc node
-#   (src/p17-kexts/AppleMacRISC4PE/patches/0003)
+#   Of its children one is presented, /ibm,opal/rtc (patches/powernv/0070), the clock, compatible with ibm,opal-rtc:
+#   every property as in the FDT, its name as skiboot gives it. src/p17-kexts/PowerNVClock serves it, and
+#   AppleMacRISC4PE as changed for POWER8 waits for that driver when it finds the node
+#   (src/p17-kexts/AppleMacRISC4PE/patches/0003). The others (consoles, nvram, flash, sensors) are not: no driver
+#   serves them, and the kernel's console is terminal 0 without asking
 #
 # /pciex@<hi>,<lo>, the PCI host bridges (PHB3), made by patches/powernv/0030 (arch/ppc/powernv/pci.c) after the
 # IEEE 1275 PCI binding; what a G5 has as /pci, /ht and /pci@0,f0000000 with Apple's own bridges
@@ -307,6 +309,8 @@ check /ibm,opal opal-base-address node opal-base-address
 check /ibm,opal opal-entry-address node opal-entry-address
 check /ibm,opal interrupts node interrupts
 check /ibm,opal interrupt-parent phandle /interrupt-controller@0
+check /ibm,opal/rtc name str rtc
+check /ibm,opal/rtc compatible node compatible
 check /pciex@* name str pciex
 check /pciex@* reg node-reg
 check /pciex@* compatible node compatible

@@ -8,18 +8,21 @@ ApplePlatformExpert's getGMTTimeOfDay and setGMTTimeOfDay each wait up to 30
 seconds for a driver to publish IORTC (xnu-1228.15.4 ApplePlatformExpert.cpp
 lines 127-160), at every start. skiboot names the machine's clock by a node
 compatible with "ibm,opal-rtc" (hw/lpc-rtc.c line 228, hw/ipmi/ipmi-rtc.c
-line 183, hw/fsp/fsp-rtc.c line 552). Only with such a node in the tree is
-it worth waiting for its driver.
+line 183, hw/fsp/fsp-rtc.c line 552), rtc below /ibm,opal, and the firmware
+layer hands it on under that name. Only with it in the tree is it worth
+waiting for its driver, PowerNVClock. The node is looked for by its path: a
+node that is no IOService matches by its name alone (IORegistryEntry.cpp
+lines 796-812), not by compatible.
 ---
- MacRISC4PE.cpp | 34 ++++++++++++++++++++++++++++++++++
+ MacRISC4PE.cpp | 31 +++++++++++++++++++++++++++++++
  MacRISC4PE.h   |  3 +++
- 2 files changed, 37 insertions(+)
+ 2 files changed, 34 insertions(+)
 
 diff --git a/MacRISC4PE.cpp b/MacRISC4PE.cpp
 index a13cdd0..b74b0ab 100644
 --- a/MacRISC4PE.cpp
 +++ b/MacRISC4PE.cpp
-@@ -150,3 +150,37 @@ void MacRISC4PE::PMInstantiatePowerDomains ( void )
+@@ -150,3 +150,34 @@ void MacRISC4PE::PMInstantiatePowerDomains ( void )
      super::PMInstantiatePowerDomains ();
      root->setSleepSupported (kPCICantSleep);
  }
@@ -28,23 +31,20 @@ index a13cdd0..b74b0ab 100644
 +// getGMTTimeOfDay, setGMTTimeOfDay
 +//
 +// ApplePlatformExpert waits up to 30 seconds for a clock driver to publish IORTC, also
-+// where there is no clock for a driver to find.  skiboot names the machine's clock with a
-+// node compatible with ibm,opal-rtc; without one the answer is ApplePlatformExpert's for
-+// no clock, at once.
++// where there is no clock for a driver to find.  The machine's clock is OPAL's, the node
++// /ibm,opal/rtc; without it the answer is ApplePlatformExpert's for no clock, at once.
 +//*********************************************************************************
 +
 +bool MacRISC4PE::hasClock ( void )
 +{
-+    OSCollectionIterator	*clocks = IODTFindMatchingEntries (getProvider (), kIODTRecursive, "'ibm,opal-rtc'");
-+    bool					found = false;
++    IORegistryEntry	*clock = IORegistryEntry::fromPath ("/ibm,opal/rtc", gIODTPlane);
 +
-+    if (clocks) {
-+        found = (clocks->getNextObject () != 0);
-+        clocks->release ();
-+    }
-+    if (!found)
++    if (!clock) {
 +        IOLog ("MacRISC4PE: no clock in the device tree, the date is not known\n");
-+    return found;
++        return false;
++    }
++    clock->release ();
++    return true;
 +}
 +
 +long MacRISC4PE::getGMTTimeOfDay ( void )

@@ -6,6 +6,7 @@
 #include "treetest.h"
 
 struct powernv_display powernv_display;
+struct powernv_io powernv_io;		/* no display, no window above all memory: set_banks takes nothing for them */
 
 void powernv_quiesce(void) { abort(); }
 void powernv_start_kernel(uint32_t entry, uint32_t args, const void *low, uint32_t low_addr, uint32_t low_len)

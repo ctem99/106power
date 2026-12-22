@@ -1,0 +1,89 @@
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 21:10:00 +0300
+Subject: [PATCH 70] ppc/powernv: 970-class tree: OPAL's clock
+
+The node below /ibm,opal that names the machine's clock (compatible with
+ibm,opal-rtc) comes into the tree: Mac OS X now has a driver for it, which
+reads and sets the date through OPAL.
+---
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -384,14 +384,14 @@
+ }
+ 
+ /*
+- * A root child of skiboot's tree as a root child here: its name without the
++ * A node of skiboot's tree as a child of parent here: its name without the
+  * unit address, its reg in this root's cells, every other property as
+  * skiboot gives it. Left out are phandle, a number of skiboot's tree (here
+  * AAPL,phandle is this tree's own, macosx.c), and interrupt-parent, which
+  * the caller translates.
+  */
+ static phandle_t
+-copy_root_child(const void *fdt, int node)
++copy_child(const char *parent, const void *fdt, int node)
+ {
+     const char *full = pnv_fdt_name(fdt, node), *prop;
+     const void *val;
+@@ -403,7 +403,7 @@
+         name[i] = full[i];
+     name[i] = 0;
+ 
+-    push_str("/");
++    push_str(parent);
+     fword("find-device");
+     fword("new-device");
+     push_str(name);
+@@ -423,6 +423,12 @@
+     return ph;
+ }
+ 
++static phandle_t
++copy_root_child(const void *fdt, int node)
++{
++    return copy_child("/", fdt, node);
++}
++
+ /*
+  * The interrupt controllers and what hangs on them. A G5 has a node for its
+  * MPIC with interrupt-controller, #interrupt-cells 2 and #address-cells 0
+@@ -518,9 +524,10 @@
+  * opal-base-address goes into r2 and opal-entry-address is where a call
+  * enters, two cells each), with its other properties as they are. A G5 has
+  * nothing like it. Its interrupts, those OPAL_HANDLE_INTERRUPT serves, name
+- * the sources node as their parent. Its children, a node for each service
+- * (consoles, rtc, nvram, ...), are not here: a driver that finds one waits
+- * for it to be served.
++ * the sources node as their parent. Of its children, a node for each
++ * service (consoles, rtc, nvram, ...), those are here that a driver serves:
++ * the clock, compatible with ibm,opal-rtc (hw/ipmi/ipmi-rtc.c 182-183,
++ * hw/fsp/fsp-rtc.c 551-552). For the others a driver would wait in vain.
+  */
+ void
+ powernv_tree970_opal(void)
+@@ -528,7 +535,7 @@
+     const void *fdt = powernv_fdt();
+     uint32_t parent;
+     phandle_t ph, ics_ph = 0;
+-    int c, len;
++    int c, n, len, clock = 0;
+ 
+     if (!fdt)
+         return;
+@@ -544,7 +551,14 @@
+             ics_ph = powernv_ics_phandle(parent);
+         if (ics_ph)
+             set_int_property(ph, "interrupt-parent", ics_ph);
+-        printk("tree970: /ibm,opal\n");
++        for (n = pnv_fdt_first_child(fdt, c); n >= 0;
++             n = pnv_fdt_next_sibling(fdt, n)) {
++            if (pnv_fdt_streq(fdt, n, "compatible", "ibm,opal-rtc")) {
++                copy_child("/ibm,opal", fdt, n);
++                clock = 1;
++            }
++        }
++        printk("tree970: /ibm,opal%s\n", clock ? " with a clock" : "");
+         return;
+     }
+     printk("tree970: no OPAL node with a base and an entry\n");
