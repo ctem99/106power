@@ -19,8 +19,7 @@ stop the time bases is given: skiboot synchronizes those of all threads
 before it starts a payload (core/init.c line 1312, hw/chiptod.c), and stops
 none.
 
-Properties of the tree are read as cells of 4 bytes; no address is held
-.
+Properties of the tree are read as cells of 4 bytes; no address is held.
 ---
  MacRISC4CPU.cpp | 742 +++---------------------------------------------
  MacRISC4CPU.h   |  69 +----

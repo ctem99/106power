@@ -5,11 +5,10 @@ Subject: [PATCH] MacRISC4PE: without the parts of a G5 that a POWER8 machine
  lacks
 
 Out of MacRISC4PE go what it asks of a G5's chips and firmware, none of which
-is in the firmware layer's tree (src/p6-firmware/tree-970.txt; the project's records row
-"What AppleMacRISC4PE-204.0.9 waits for or asks of parts a POWER8 has not"):
-the SPU version and U3 revision that decide about sleep, power-mgt, the DART
-and the two MPICs, the nub for platform functions, the nub and the table for
-the platform plug-in that runs a G5's fans, and the corrections of
+is in the firmware layer's tree (src/p6-firmware/tree-970.txt): the SPU
+version and U3 revision that decide about sleep, power-mgt, the DART and the
+two MPICs, the nub for platform functions, the nub and the table for the
+platform plug-in that runs a G5's fans, and the corrections of
 platformAdjustService for mac-io, the Ethernet PHY, AirPort, SMU, PMU, VIA
 and the HyperTransport interrupt sequencer. IOPlatformFunction, U3.cpp,
 IOPMSlotsMacRISC4.cpp and IOPMUSBMacRISC4.cpp are no longer built.
