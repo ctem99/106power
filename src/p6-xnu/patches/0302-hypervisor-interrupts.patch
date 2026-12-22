@@ -1,0 +1,195 @@
+The hypervisor's own interrupts of a POWER8. xnu runs in hypervisor state there (MSR[HV]), so they come to it, with HSRR0 and
+HSRR1, whenever MSR[EE] is on or a program runs. xnu had nothing at their vectors.
+0xE60, hypervisor maintenance (Power ISA 2.07B, Book III-S, 6.5.19, pp. 963-964): HMER has the causes; its bits stay until mtspr
+clears them, which ands into the register (6.2.9, p. 938). The handler keeps the causes and the place in the per_proc, counts the
+interrupt in hwMaintenances and clears what it has seen. A bit that is still there would bring the interrupt again without
+end: its source is turned off in HMEER and kept in hvHmerOff.
+0x980, hypervisor decrementer (6.5.12, p. 959): nobody uses it, but firmware can leave it running. It is set to its largest
+value, which ends the exception (7.5, p. 975).
+0xE80, directed hypervisor doorbell (6.5.20, p. 964): counted.
+They return by themselves with hrfid and leave SRR0, SRR1, SPRG2, SPRG3 and the saveareas alone. HSPRG1 (free so far) and room in
+the first page of the per_proc, which is reached with translation off, keep what they need. The offsets of all other fields stay.
+--- a/osfmk/ppc/asm.h
++++ b/osfmk/ppc/asm.h
+@@ -189,6 +189,8 @@
+ #define hsrr1		315
+ #define lpcr		318
+ #define lpidr		319
++#define hmer		336
++#define hmeer		337
+ 
+ #define ummcra_gp	770
+ #define upmc1_gp	771
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -204,7 +204,8 @@
+ 	unsigned int	hwrsvd14;				/* Reserved */
+ 	unsigned int 	hwhdec;					/* 0B4 Hypervisor decrementer */
+ 
+-	unsigned int	hwspare0[11];			/* 0B8 Reserved */
++	unsigned int	hwhdbell;				/* 0B8 Hypervisor doorbell */
++	unsigned int	hwspare0[10];			/* 0BC Reserved */
+ 	unsigned int	hwspare0a;				/* 0E4 Reserved */
+ 	unsigned int	hwspare0b;				/* 0E8 Reserved */
+ 	unsigned int	hwspare0c;				/* 0EC Reserved */
+@@ -524,7 +525,14 @@
+ 	pmsd			pms;					/* Power Management Stepper control */
+ 	unsigned int	pprsvd0A40[16];			/* Reserved */
+ /*								   - A80 */
+-	uint32_t		pprsvd0A80[16];			/* Reserved */
++	addr64_t		hvR11;					/* R11 of what an interruption with HSRR0 and HSRR1 came to */
++	addr64_t		hvR12;					/* Its R12 */
++	uint32_t		hvCR;					/* Its CR */
++	uint32_t		hvrsvd;					/* Reserved */
++	uint64_t		hvHmer;					/* Every bit a hypervisor maintenance interruption found in HMER */
++	uint64_t		hvHmerOff;				/* Those that could not be cleared, turned off in HMEER */
++	addr64_t		hvMaintPC;				/* Where the last of them came */
++	uint32_t		pprsvd0AB0[4];			/* Reserved */
+ 	
+ 	unsigned int	pprsvd0AC0[336];		/* Reserved out to next page boundary */
+ /*								   - 1000 */
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -371,6 +371,12 @@
+ 	DECLARE("ppeSize",				sizeof(struct per_proc_entry));
+ 	DECLARE("MAX_CPUS",				MAX_CPUS);
+ 	DECLARE("patcharea", 			offsetof(struct per_proc_info *, patcharea));
++	DECLARE("hvR11",				offsetof(struct per_proc_info *, hvR11));
++	DECLARE("hvR12",				offsetof(struct per_proc_info *, hvR12));
++	DECLARE("hvCR",				offsetof(struct per_proc_info *, hvCR));
++	DECLARE("hvHmer",			offsetof(struct per_proc_info *, hvHmer));
++	DECLARE("hvHmerOff",			offsetof(struct per_proc_info *, hvHmerOff));
++	DECLARE("hvMaintPC",			offsetof(struct per_proc_info *, hvMaintPC));
+ 
+ 	DECLARE("hwCounts",				offsetof(struct per_proc_info *, hwCtr));
+ 	DECLARE("hwInVains",			offsetof(struct per_proc_info *, hwCtr.hwInVains));
+@@ -420,6 +426,7 @@
+ 	DECLARE("hwRedrives",			offsetof(struct per_proc_info *, hwCtr.hwRedrives));
+ 	DECLARE("hwIgnored",			offsetof(struct per_proc_info *, hwCtr.hwIgnored));
+ 	DECLARE("hwhdec",				offsetof(struct per_proc_info *, hwCtr.hwhdec));
++	DECLARE("hwhdbell",				offsetof(struct per_proc_info *, hwCtr.hwhdbell));
+ 	DECLARE("hwSteals",				offsetof(struct per_proc_info *, hwCtr.hwSteals));
+ 	
+ 	DECLARE("hwWalkPhys",			offsetof(struct per_proc_info *, hwCtr.hwWalkPhys));
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -323,6 +323,17 @@
+ 			b		.L_exception_entry				/* Join common... */
+ 
+ /*
++ *			Hypervisor decrementer - nothing here uses it
++ */
++
++			. = 0x980
++.L_handler980:
++			mtspr	hsprg1,r13						; Save R13, not in an SPRG: this can come to any code
++			mfsprg	r13,0							; Get the per_proc
++			std		r11,hvR11(r13)					; Save R11
++			b		hvDecr          				; There is no room for the rest before the next vector
++
++/*
+  * 			I/O controller interface error - MACH does not use this
+  */
+ 
+@@ -427,8 +438,30 @@
+ 			mtsprg	3,r11							; Save R11
+ 			b		hvIllegal						; There is no room for the rest before the next vector
+ 
++/*
++ *			Hypervisor maintenance
++ */
+ 
++			. = 0xE60
++.L_handlerE60:
++			mtspr	hsprg1,r13						; Save R13, not in an SPRG: this can come to any code
++			mfsprg	r13,0							; Get the per_proc
++			std		r11,hvR11(r13)					; Save R11
++			b		hvMaint         				; There is no room for the rest before the next vector
++
+ /*
++ *			Directed hypervisor doorbell - nothing here sends one
++ */
++
++			. = 0xE80
++.L_handlerE80:
++			mtspr	hsprg1,r13						; Save R13, not in an SPRG: this can come to any code
++			mfsprg	r13,0							; Get the per_proc
++			std		r11,hvR11(r13)					; Save R11
++			b		hvDbell         				; There is no room for the rest before the next vector
++
++
++/*
+  *			Performance monitor interruption
+  */
+ 
+@@ -594,6 +627,70 @@
+ 			mtsrr1	r11								; Hand on the MSR
+ 			li		r11,T_PROGRAM|T_FAM				; Set program interruption code
+ 			b		.L_exception_entry				; Join common...
++
++;
++;			The interruptions that have HSRR0 and HSRR1 and are not ours to pass up. They can come to any code, also where SRR0,
++;			SRR1, SPRG2, SPRG3 or the savearea of another interruption are in use, so they touch none of these and return by
++;			themselves. Here R13 is saved in HSPRG1 and points to the per_proc, R11 is saved in hvR11, and external
++;			interruptions are off, so that none of them comes to another.
++;
++
++;			Hypervisor decrementer: a positive value ends the exception
++
++hvDecr:		lwz		r11,hwhdec(r13)					; Get the count of these
++			addi	r11,r11,1						; Count this one
++			stw		r11,hwhdec(r13)					; Save it
++			lis		r11,0x7FFF						; Get the farthest time
++			ori		r11,r11,0xFFFF					; And its low half
++			mtspr	hdec,r11						; Not again before that
++			b		hvReturn11						; Go back...
++
++;			Directed hypervisor doorbell: the exception ended when the interruption was taken
++
++hvDbell:	lwz		r11,hwhdbell(r13)				; Get the count of these
++			addi	r11,r11,1						; Count this one
++			stw		r11,hwhdbell(r13)				; Save it
++			b		hvReturn11						; Go back...
++
++;			Hypervisor maintenance: keep the cause and clear it. The bits of HMER stay until they are cleared, and mtspr ands
++;			into it, so that a bit that comes meanwhile is kept for the next interruption. A bit that does not go
++;			would bring us here without end: its source is turned off.
++
++hvMaint:	mfcr	r11								; Get the CR
++			std		r12,hvR12(r13)					; Save R12
++			stw		r11,hvCR(r13)					; Save the CR
++			lwz		r11,hwMaintenances(r13)			; Get the count of these
++			addi	r11,r11,1						; Count this one
++			stw		r11,hwMaintenances(r13)			; Save it
++			mfspr	r11,hsrr0						; Get where it came
++			std		r11,hvMaintPC(r13)				; Remember it
++			mfspr	r11,hmer						; Get the causes
++			ld		r12,hvHmer(r13)					; Get those we had before
++			or		r12,r12,r11						; Add these
++			std		r12,hvHmer(r13)					; Remember them
++			nor		r12,r11,r11						; All bits but the causes
++			mtspr	hmer,r12						; Clear the causes
++			isync									; Make sure of it
++hvMaintLook:
++			mfspr	r12,hmer						; Look again
++			and.	r12,r12,r11						; Is one of them still there?
++			beq++	hvMaintDone						; No, as it should be...
++			ld		r11,hvHmerOff(r13)				; Get those turned off before
++			or		r11,r11,r12						; Add these
++			std		r11,hvHmerOff(r13)				; Remember them
++			mfspr	r11,hmeer						; Get the sources that are on
++			andc	r11,r11,r12						; Take these out
++			mtspr	hmeer,r11						; They come no more
++hvMaintDone:
++			ld		r12,hvR12(r13)					; Restore R12
++
++;			The way back
++
++hvReturn:	lwz		r11,hvCR(r13)					; Get the CR
++			mtcrf	255,r11							; Restore it
++hvReturn11:	ld		r11,hvR11(r13)					; Restore R11
++			mfspr	r13,hsprg1						; Restore R13
++			.long	0x4C000224						; hrfid: back to where we came from
+ 
+ /*
+  * 			Instrumentation interruption

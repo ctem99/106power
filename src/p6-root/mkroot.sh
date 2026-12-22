@@ -1,7 +1,7 @@
 #!/bin/bash
 # P6: makes work/p6-root/root.img, the root volume that goes beside the kernel as a memory disk (rd=md0 -s): one HFS+
 # volume, no partition map, with what src/p6-root/files.txt lists, taken from the PowerDarwin guest.
-#   usage: mkroot.sh [--commands]
+#   usage: mkroot.sh [--commands | --vectors]
 #   guest     src/p2-guests/run.sh --machine mac99, an overlay on work/p2-guests/powerdarwin-9L30-1.qcow2 and as second
 #             disk one on a blank raw image of SIZE bytes; the work is done over ssh, so that HFS+, owners and modes are
 #             the guest's own
@@ -19,10 +19,12 @@
 #   /private/var/root/commands    commands/list.txt, a command a line; no answer is on the volume
 #   /usr/local/bin/               the programs commands/*.c, compiled in the guest by its gcc
 #   /bin/sleep                    the guest's, with which .profile waits
+# --vectors makes work/p6-root/root-vectors.img in the same way, with the list and the programs of vectors/ (and commands/'s
+# profile.sh): what interrupts in ways of its own on a POWER8, first of all a program that compares denormalized numbers.
 # In the guest root.img's own files are compared before and after; the volume holds these and nothing more, every library the
 # new programs name is there, and fsck_hfs finds nothing.
 # The record is runs/P6/mkroot/<UTC time>/: run.sh's, with listing.txt (what is in the volume) and fill.txt (what the guest
-# said); with --commands listing-added.txt too. An image that is there already is not made again: move it away first.
+# said); with --commands or --vectors listing-added.txt too. An image that is there already is not made again: move it away first.
 # Needs: what run.sh and src/p2-guests/screentext.py need; the guest (src/p2-guests/powerdarwin.sh). About 3 minutes.
 # Exits 0 when the image is made; 1 when a step fails, whose record tells where; 2 on a usage error.
 set -euo pipefail
@@ -42,12 +44,13 @@ qemu_img=$main/work/p16-qemu/$(uname -m)/install/bin/qemu-img
 die() { echo "mkroot: $*" >&2; exit 1; }
 case $#,${1:-} in
   0,) ;;
-  1,--commands) commands=1 out=$main/work/p6-root/root-commands.img ;;
-  *) echo "usage: $0 [--commands]" >&2; exit 2 ;;
+  1,--commands) commands=$here/commands out=$main/work/p6-root/root-commands.img ;;
+  1,--vectors) commands=$here/vectors out=$main/work/p6-root/root-vectors.img ;;
+  *) echo "usage: $0 [--commands | --vectors]" >&2; exit 2 ;;
 esac
 [ ! -e "$out" ] || die "$out is there already"
 for f in "$base" "$config"; do [ -r "$f" ] || die "cannot read $f (src/p2-guests/powerdarwin.sh makes it)"; done
-[ -z "$commands" ] || [ -r "$first" ] || die "cannot read $first (mkroot.sh without --commands makes it)"
+[ -z "$commands" ] || [ -r "$first" ] || die "cannot read $first (mkroot.sh alone makes it)"
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/p6-mkroot.XXXXXX")
 runner='' new='' made='' run=''
@@ -71,7 +74,7 @@ trap 'exit 1' INT TERM
 grep '^/' "$here/files.txt" > "$tmp/files"
 if [ -n "$commands" ]; then
   second=$first
-  for f in "$here"/commands/*.c; do added+=("/usr/local/bin/$(basename "$f" .c)"); done
+  for f in "$commands"/*.c; do added+=("/usr/local/bin/$(basename "$f" .c)"); done
 else
   second=$tmp/blank.raw
   "$qemu_img" create -q -f raw "$second" $SIZE
@@ -168,7 +171,7 @@ if [ -n "$commands" ]; then
   printf '%s\n' "${added[@]}" > "$tmp/added"
   guest 'cat > /tmp/added' < "$tmp/added"
   guest 'mkdir /tmp/commands'
-  for f in "$here"/commands/*; do guest "cat > /tmp/commands/$(basename "$f")" < "$f"; done
+  for f in "$here/commands/profile.sh" "$commands"/list.txt "$commands"/*.c; do guest "cat > /tmp/commands/$(basename "$f")" < "$f"; done
   cat "$tmp/added" >> "$tmp/files"
 fi
 guest 'sh /tmp/fill.sh 2>&1' < /dev/null > "$made/fill.txt" || { tail -5 "$made/fill.txt" >&2; die "the volume was not filled"; }

@@ -1,0 +1,76 @@
+Illegal instructions and VSX instructions of a POWER8.
+0xE40, hypervisor emulation assistance: the POWER8 sends an illegal instruction here, with the address of the instruction in HSRR0
+and the MSR in HSRR1, bits 33:36 and 42:47 zero (Power ISA 2.07B, Book III-S, 6.5.18, p. 963). xnu had nothing here, and zero is an
+illegal instruction itself, so that the processor came here again without end. The handler hands HSRR0 and HSRR1 on as SRR0 and
+SRR1, sets the bit of SRR1 that says "illegal instruction" (SRR1[44], as the programming note on p. 959 asks) and goes on as from
+0x700: Emulate64.s emulates what it knows, a program gets its signal for the rest, and the kernel stops with a message.
+0xF40, VSX unavailable: SRR0 and SRR1 are set as from 0xF20 (p. 964). MSR[VSX] is never on for a program, since xnu does not save
+the VSX registers, so the instruction is one the system does not have: the same way.
+The code that does not fit between two vectors is in the gap before 0x2000.
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -417,7 +417,17 @@
+ 			li		r11,T_FP_ASSIST					/* Set 'rupt code */
+ 			b		.L_exception_entry				/* Join common... */
+ 
++/*
++ *			Hypervisor emulation assistance - an illegal instruction, on a processor that sends it here and not to 0x700
++ */
+ 
++			. = 0xE40
++.L_handlerE40:
++			mtsprg	2,r13							; Save R13
++			mtsprg	3,r11							; Save R11
++			b		hvIllegal						; There is no room for the rest before the next vector
++
++
+ /*
+  *			Performance monitor interruption
+  */
+@@ -441,6 +451,20 @@
+ 			li		r11,T_VMX						/* Set 'rupt code */
+ 			b		.L_exception_entry				/* Join common... */
+ 
++/*
++ *			VSX unavailable - VSX is off for all, as we do not save its registers: an illegal instruction
++ */
++
++			. = 0xF40
++.L_handlerF40:
++			mtsprg	2,r13							; Save R13
++			mtsprg	3,r11							; Save R11
++			mfsrr1	r11								; Get the interrupted MSR
++			oris	r11,r11,hi16(MASK(SRR1_PRG_ILL_INS))	; Say that the instruction is illegal
++			mtsrr1	r11								; Where a program interruption has it
++			li		r11,T_PROGRAM|T_FAM				; Set program interruption code
++			b		.L_exception_entry				; Join common...
++
+ 	
+ 
+ ;
+@@ -551,6 +575,25 @@
+ /*
+  * There is now a large gap of reserved traps
+  */
++
++/*
++ *			The parts of the handlers above that have no room at their vectors
++ */
++
++			. = 0x1900
++
++;
++;			An illegal instruction from 0xE40. HSRR0 and HSRR1 have what SRR0 and SRR1 have at 0x700, but for the reason.
++;			R13 and R11 are saved already.
++;
++
++hvIllegal:	mfspr	r13,hsrr0						; Get the address of the instruction
++			mfspr	r11,hsrr1						; Get the interrupted MSR
++			mtsrr0	r13								; Hand on the address
++			oris	r11,r11,hi16(MASK(SRR1_PRG_ILL_INS))	; Say that the instruction is illegal
++			mtsrr1	r11								; Hand on the MSR
++			li		r11,T_PROGRAM|T_FAM				; Set program interruption code
++			b		.L_exception_entry				; Join common...
+ 
+ /*
+  * 			Instrumentation interruption

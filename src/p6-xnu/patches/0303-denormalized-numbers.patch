@@ -1,0 +1,104 @@
+Denormalized numbers on a POWER8. A load can leave a denormalized number in a register in a form that some instructions, fcmpu
+among them, do not take: they interrupt to 0x1500 with HSRR1[43] set, for the hypervisor to run xvcpsgndp on the source registers
+or, as it is allowed to, on all 64, and then the instruction again (POWER8 User's Manual 1.3, 3.2.8.1 and 3.2.8.2, pp. 71-72;
+the instructions: table 10-17, p. 258). xnu's table sent the interrupt to WhoaBaby, an endless loop.
+The handler does all 64: the instruction need not be decoded, and no value changes. It can come to any code that uses floating
+point, the kernel's own as well, so it returns by itself like the handlers of 0302. The manual does not say where HSRR0 points;
+4 bytes behind the instruction is what other systems for this processor count on.
+A soft patch without HSRR1[43] is handed on and ends with a message, not in WhoaBaby.
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -562,15 +562,15 @@
+ 
+ 
+ /*
+- * 			Soft Patch
++ * 			Soft Patch - on a POWER8 a denormalized number in a register whose instruction cannot take it
+  */
+ 
+ 			. = 0x1500
+ .L_handler1500:
+-			mtsprg	2,r13							/* Save R13 */
+-			mtsprg	3,r11							/* Save R11 */
+-			li		r11,T_SOFT_PATCH				/* Set 'rupt code */
+-			b		.L_exception_entry				/* Join common... */
++			mtspr	hsprg1,r13						; Save R13, not in an SPRG: this can come to any code
++			mfsprg	r13,0							; Get the per_proc
++			std		r11,hvR11(r13)					; Save R11
++			b		hvSoftPatch						; The rest is with the others of its kind
+ 
+ ;
+ ; 			Altivec Java Mode Assist interrupt or Maintenace interrupt
+@@ -692,6 +692,63 @@
+ 			mfspr	r13,hsprg1						; Restore R13
+ 			.long	0x4C000224						; hrfid: back to where we came from
+ 
++;			Soft patch. HSRR1[43] says that a source register has a denormalized number in the form a load leaves it in. A copy of
++;			the register onto itself puts it into the form every instruction takes. It is done for all 64 registers, which spares
++;			us the decoding of the instruction, and changes no value. Then the instruction runs again: HSRR0 is behind it.
++
++#define vsrAgain(n) (0xF0000780|(((n)&31)*0x00210800)|(((n)>>5)*7))
++
++hvSoftPatch:
++			mfcr	r11								; Get the CR
++			stw		r11,hvCR(r13)					; Save it
++			mfspr	r11,hsrr1						; Get the reason
++			andis.	r11,r11,0x0010					; Is it a denormalized number?
++			beq--	hvSoftOther						; No, we do not know what it is...
++			lwz		r11,hwSoftPatches(r13)			; Get the count of these
++			addi	r11,r11,1						; Count this one
++			stw		r11,hwSoftPatches(r13)			; Save it
++			mfmsr	r11								; Get our MSR
++			oris	r11,r11,hi16(MASK(MSR_VEC)|0x00800000)	; Vectors and VSX (MSR[40]) on
++			ori		r11,r11,lo16(MASK(MSR_FP))		; Floating point too
++			mtmsrd	r11								; For us alone, the way back has the old MSR
++			isync									; Make sure of it
++			.long	vsrAgain(0),vsrAgain(1),vsrAgain(2),vsrAgain(3)	; xvcpsgndp vsN,vsN,vsN for each of the 64
++			.long	vsrAgain(4),vsrAgain(5),vsrAgain(6),vsrAgain(7)
++			.long	vsrAgain(8),vsrAgain(9),vsrAgain(10),vsrAgain(11)
++			.long	vsrAgain(12),vsrAgain(13),vsrAgain(14),vsrAgain(15)
++			.long	vsrAgain(16),vsrAgain(17),vsrAgain(18),vsrAgain(19)
++			.long	vsrAgain(20),vsrAgain(21),vsrAgain(22),vsrAgain(23)
++			.long	vsrAgain(24),vsrAgain(25),vsrAgain(26),vsrAgain(27)
++			.long	vsrAgain(28),vsrAgain(29),vsrAgain(30),vsrAgain(31)
++			.long	vsrAgain(32),vsrAgain(33),vsrAgain(34),vsrAgain(35)
++			.long	vsrAgain(36),vsrAgain(37),vsrAgain(38),vsrAgain(39)
++			.long	vsrAgain(40),vsrAgain(41),vsrAgain(42),vsrAgain(43)
++			.long	vsrAgain(44),vsrAgain(45),vsrAgain(46),vsrAgain(47)
++			.long	vsrAgain(48),vsrAgain(49),vsrAgain(50),vsrAgain(51)
++			.long	vsrAgain(52),vsrAgain(53),vsrAgain(54),vsrAgain(55)
++			.long	vsrAgain(56),vsrAgain(57),vsrAgain(58),vsrAgain(59)
++			.long	vsrAgain(60),vsrAgain(61),vsrAgain(62),vsrAgain(63)
++			mfspr	r11,hsrr0						; Get the address behind the instruction
++			addi	r11,r11,-4						; That of the instruction
++			mtspr	hsrr0,r11						; It runs again
++			b		hvReturn						; Go back...
++
++;			A soft patch for another reason: hand it on, it ends with a message
++
++hvSoftOther:
++			lwz		r11,hvCR(r13)					; Get the CR
++			mtcrf	255,r11							; Restore it
++			mfspr	r11,hsrr0						; Get the address
++			mtsrr0	r11								; Hand it on
++			mfspr	r11,hsrr1						; Get the MSR
++			mtsrr1	r11								; Hand it on
++			ld		r11,hvR11(r13)					; Get the interrupted R11
++			mtsprg	3,r11							; Save it where the common code has it
++			mfspr	r13,hsprg1						; Get the interrupted R13
++			mtsprg	2,r13							; The same
++			li		r11,T_SOFT_PATCH				; Set 'rupt code
++			b		.L_exception_entry				; Join common...
++
+ /*
+  * 			Instrumentation interruption
+  */
+@@ -2167,7 +2224,7 @@
+ 			.long	EXT(handleDSeg)					; T_DATA_SEGMENT			
+ 			.long	EXT(handleISeg)					; T_INSTRUCTION_SEGMENT	
+ 
+-			.long	WhoaBaby						; T_SOFT_PATCH			
++			.long	PassUpTrap						; T_SOFT_PATCH			
+ 			.long	WhoaBaby						; T_MAINTENANCE			
+ 			.long	WhoaBaby						; T_INSTRUMENTATION		
+ 			.long	WhoaBaby						; T_ARCHDEP0

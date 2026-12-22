@@ -1,0 +1,6 @@
+/usr/local/bin/denormal
+/usr/local/bin/traps dcba
+/usr/local/bin/traps mcrxr
+/usr/local/bin/traps illegal
+/usr/local/bin/traps vsx
+/usr/local/bin/denormal
