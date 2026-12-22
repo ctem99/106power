@@ -4,3 +4,4 @@ vgpu
 strict
 card-dma
 bmc
+card-aperture
