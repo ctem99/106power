@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>AppleMacRISC4PE</string>
+	<key>CFBundleGetInfoString</key>
+	<string>AppleMacRISC4PE 2.0.4, changed by 106power for POWER8 under OPAL</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.apple.driver.AppleMacRISC4PE</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AppleMacRISC4PE</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.0.4</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>CFBundleVersion</key>
+	<string>2.0.4d106</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>MacRISC4CPU</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.apple.driver.AppleMacRISC4PE</string>
+			<key>IOClass</key>
+			<string>MacRISC4CPU</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOPropertyMatch</key>
+			<dict>
+				<key>cpu-device-type</key>
+				<string>MacRISC4CPU</string>
+			</dict>
+			<key>IOProviderClass</key>
+			<string>IOPlatformDevice</string>
+		</dict>
+		<key>MacRISC4PE</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.apple.driver.AppleMacRISC4PE</string>
+			<key>IOClass</key>
+			<string>MacRISC4PE</string>
+			<key>IONameMatch</key>
+			<string>MacRISC4</string>
+			<key>IOProbeScore</key>
+			<integer>10000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPlatformExpertDevice</string>
+		</dict>
+	</dict>
+	<key>OSBundleCompatibleVersion</key>
+	<string>1.0.0</string>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.kernel.iokit</key>
+		<string>1.1</string>
+		<key>com.apple.kernel.libkern</key>
+		<string>1.1</string>
+		<key>com.apple.kernel.mach</key>
+		<string>1.1</string>
+	</dict>
+	<key>OSBundleRequired</key>
+	<string>Root</string>
+</dict>
+</plist>

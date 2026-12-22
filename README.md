@@ -140,6 +140,7 @@ State of 22 December 2026. All results come from QEMU. No part has been run on t
 | Kernel start | Shown | xnu-1228.15.4 starts through the firmware layer and prints its version |
 | Command prompt | Shown | A shell runs from a memory disk and executes programs. One thread is in use. The prompt takes no keyboard input |
 | Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device |
+| Platform driver built from Apple's source | Shown | AppleMacRISC4PE with 3 patches starts the boot processor and does not wait for parts that POWER8 lacks. The kernel reaches the same prompt. One thread is in use |
 | PCI bus and emulated Radeon 9700 on `powernv8` | Shown | The console appears on the card, and Apple's driver starts its accelerator |
 | DMA and interrupts for PCI devices on `powernv8` | Shown | QEMU's test device `edu` copies blocks to and from memory, and each of its interrupts reaches the driver once |
 | Leopard 10.5.4 on `mac99` | Shown | The desktop runs on the emulated Radeon 9700 with Quartz Extreme and Core Image |
@@ -149,7 +150,6 @@ State of 22 December 2026. All results come from QEMU. No part has been run on t
 | Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches |
 | Strict POWER8 mode of the project's QEMU | Shown | Keeps an old address translation until the correct instruction removes it, and reports instructions that POWER8 executes differently |
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
-| Platform driver built from Apple's source | In progress | |
 | Update of the Leopard guest to 10.5.8 | In progress | |
 | Leopard from a disk, then its desktop, on `powernv8` | Not started | |
 | Use of all threads | Not started | |
@@ -253,7 +253,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p6-xnu` | `trialpatch.py`: the 6 changes; `p8scan.py`: the list of instructions; `tools.sh`: the tools that Apple's makefiles require; `build.sh`: the kernel built from Apple's source, with or without the project's patches |
 | `src/p6-root` | Memory disk with a shell and test programs |
 | `src/p6-gdb` | gdb commands for xnu: function names, back trace, panic, registers |
-| `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller |
+| `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller. `AppleMacRISC4PE` is Apple's platform driver with patches for POWER8 |
 | `src/p2-kextbuild` | Toolchain and build script for PowerPC kernel extensions |
 | `src/sl-powernv8` | Loader for the trial of the Snow Leopard kernel |
 
