@@ -1,5 +1,5 @@
 #!/bin/bash
-# P6: builds the kernel of tag xnu-1228.15.4 (D25, D29) on this Mac: RELEASE PPC, by the tag's own makefiles and /usr/bin/make,
+# P6: builds the kernel of tag xnu-1228.15.4 on this Mac: RELEASE PPC, by the tag's own makefiles and /usr/bin/make,
 # with the tools of src/p6-xnu/tools.sh (its head says how the makefiles are given them).
 #   plain    the tag as it is
 #   patched  with every src/p6-xnu/patches/*.patch, in name order (patch -p1 -F0: no fuzz, an offset is allowed)
