@@ -36,7 +36,7 @@
 # ssh -F work/p2-guests/ssh/config -p <port> leopard [command].
 # The guests run with -icount shift=auto, without which their kernel can panic ("Lock timeout"): the clock QEMU
 # reads on macOS can step back, and the guest's timebase with it. Needs: what run.sh needs, ImageMagick (magick). About two hours when
-# the Mac does little else; the update about UPDATETIME.
+# the Mac does little else; the update several hours, as the package's last script calls pkgutil for each of up to 4282 files.
 # Exits 0 when the image is made; 1 when a run or a check fails, whose record tells where; 2 on a usage error.
 set -euo pipefail
 
