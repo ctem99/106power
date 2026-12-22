@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Puts kernel extensions into a driver package (Extensions.mkext, version 1), which BootX or the firmware layer hands to xnu.
-usage: mkext.py -o OUT [--from PACKAGE] [KEXT.kext ...]     the package's extensions, each KEXT added or put in the place of the
-                                                            one with its CFBundleIdentifier
+usage: mkext.py -o OUT [--from PACKAGE] [--without ID ...] [KEXT.kext ...]     the package's extensions, each KEXT added or put in
+                                                            the place of the one with its CFBundleIdentifier; without those
+                                                            of the CFBundleIdentifiers ID, which PACKAGE must have
        mkext.py --list PACKAGE                              identifier, version and size of the binary of each
 The format is xnu-1228.15.4 libsa/libsa/mkext.h: "MKXT", "MOSX", length, adler32 of everything from the version field on,
 version 0x01008000, number of extensions, cputype, cpusubtype, then for each extension the Info.plist and the binary as
@@ -130,7 +131,7 @@ def main(args):
             print(identifier, info.get("CFBundleVersion", "-"), binary[2] if binary else 0)
         return
     out = package = None
-    kexts = []
+    kexts, without = [], []
     while args:
         a = args.pop(0)
         if a in ("-o", "--from") and args:
@@ -138,6 +139,8 @@ def main(args):
                 out = args.pop(0)
             else:
                 package = args.pop(0)
+        elif a == "--without" and args:
+            without.append(args.pop(0))
         elif a.startswith("-"):
             sys.exit(__doc__)
         else:
@@ -146,6 +149,11 @@ def main(args):
         sys.exit(__doc__)
     # CPU_TYPE_POWERPC 18, CPU_SUBTYPE_POWERPC_ALL 0
     entries, cpu, sub = read_package(package) if package else ([], 18, 0)
+    for identifier in without:
+        if not any(e[0] == identifier for e in entries):
+            sys.exit(f"mkext: {package}: no {identifier} to leave out")
+        entries = [e for e in entries if e[0] != identifier]
+        print(f"mkext: without {identifier}")
     for path in kexts:
         new = read_kext(path)
         for i, entry in enumerate(entries):
