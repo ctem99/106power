@@ -1,0 +1,154 @@
+The memory disk of /chosen/memory-map is taken by its physical address.
+Taken as a virtual one it had to lie where the kernel maps memory at its own address, below the end of the kernel's data. Its
+RAMDisk property is two numbers of 32 bits or, for a disk above 4 GiB, two of 64. memdev.c computes places and sizes in 64 bits;
+it did in 32 where a program reads blocks and where it tells the size. A read of /dev/rmdN from the kernel's own memory went to a
+program's, and one past the end of the disk went on in the memory after it: the disk ends there now.
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -569,7 +569,23 @@
+ 			if(data) {											/* We found one */
+ 
+ 				ramdParms = (UInt32 *)data->getBytesNoCopy();	/* Point to the ram disk base and size */
++#ifdef __ppc__
++				UInt64 ramdBase = 0, ramdSize = 0;
++				if(data->getLength() == 2 * sizeof(UInt32)) {	/* Two numbers of 32 bits */
++					ramdBase = ramdParms[0];
++					ramdSize = ramdParms[1];
++				}
++				else if(data->getLength() == 4 * sizeof(UInt32)) {	/* Two of 64 bits */
++					ramdBase = ((UInt64)ramdParms[0] << 32) | ramdParms[1];
++					ramdSize = ((UInt64)ramdParms[2] << 32) | ramdParms[3];
++				}
++				if((ramdSize >> 12) && !(ramdBase >> 44) && !(ramdSize >> 44))	/* A page number has 32 bits */
++					(void)mdevadd(-1, (ppnum_t)(ramdBase >> 12), (unsigned int)(ramdSize >> 12), 1);	/* Add it by its physical address */
++				else
++					IOLog("RAMDisk: no disk at %016llX for %016llX\n", ramdBase, ramdSize);
++#else
+ 				(void)mdevadd(-1, ramdParms[0] >> 12, ramdParms[1] >> 12, 0);	/* Initialize it and pass back the device number */
++#endif
+ 			}
+ 			regEntry->release();								/* Toss the entry */
+ 		}
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -153,8 +153,8 @@
+ };
+ 
+ struct mdev {
+-	vm_offset_t	mdBase;		/* file size in bytes */
+-	uint32_t	mdSize;		/* file size in bytes */
++	ppnum_t		mdBase;		/* first page, a physical one with mdPhys */
++	uint32_t	mdSize;		/* size in pages */
+ 	int			mdFlags;	/* flags */
+ 	int			mdSecsize;	/* sector size */
+ 	int			mdBDev;		/* Block device number */
+@@ -198,6 +198,7 @@
+ static int mdevrw(dev_t dev, struct uio *uio, __unused int ioflag) {
+ 	int 			status;
+ 	addr64_t		mdata;
++	uint64_t		left;
+ 	int 			devid;
+ 	enum uio_seg 	saveflag;
+ 
+@@ -206,6 +207,12 @@
+ 	if (devid > 16) return (ENXIO);						/* Not valid */
+ 	if (!(mdev[devid].mdFlags & mdInited))  return (ENXIO);	/* Have we actually been defined yet? */
+ 
++	if (uio->uio_offset < 0) return (EINVAL);
++	if ((uint64_t)uio->uio_offset >= ((uint64_t)mdev[devid].mdSize << 12))	/* At or after the end? */
++		return ((uio->uio_rw == UIO_READ) ? 0 : ENXIO);
++	left = ((uint64_t)mdev[devid].mdSize << 12) - uio->uio_offset;	/* Memory after the disk is not the disk's */
++	if (left > (uint64_t)uio_resid(uio)) left = uio_resid(uio);
++
+ 	mdata = ((addr64_t)mdev[devid].mdBase << 12) + uio->uio_offset;	/* Point to the area in "file" */
+ 	
+ 	saveflag = uio->uio_segflg;							/* Remember what the request is */
+@@ -220,10 +227,12 @@
+ 			uio->uio_segflg = UIO_PHYS_USERSPACE64;	
+ 		else if (uio->uio_segflg == UIO_USERSPACE32)
+ 			uio->uio_segflg = UIO_PHYS_USERSPACE32;	
++		else if (uio->uio_segflg == UIO_SYSSPACE || uio->uio_segflg == UIO_SYSSPACE32)
++			uio->uio_segflg = UIO_PHYS_SYSSPACE32;	
+ 		else
+ 			uio->uio_segflg = UIO_PHYS_USERSPACE;	
+ 	}
+-	status = uiomove64(mdata, uio_resid(uio), uio);		/* Move the data */
++	status = uiomove64(mdata, (int)left, uio);		/* Move the data */
+ 	uio->uio_segflg = saveflag;							/* Restore the flag */
+ 
+ 	return (status);
+@@ -231,7 +240,8 @@
+ 
+ static void mdevstrategy(struct buf *bp) {
+ 	unsigned int left, lop, csize;
+-	vm_offset_t vaddr, blkoff;
++	vm_offset_t vaddr;
++	uint64_t blkoff, mdend;
+ 	int devid;
+ 	addr64_t paddr, fvaddr;
+ 	ppnum_t pp;
+@@ -246,23 +256,24 @@
+ 
+ 	buf_setresid(bp, buf_count(bp));						/* Set byte count */
+ 	
+-	blkoff = buf_blkno(bp) * mdev[devid].mdSecsize;		/* Get offset into file */
++	blkoff = (uint64_t)buf_blkno(bp) * mdev[devid].mdSecsize;	/* Get offset into file */
++	mdend = ((uint64_t)mdev[devid].mdSize << 12);	/* and where it ends */
+ 
+ /*
+  *	Note that reading past end is an error, but reading at end is an EOF.  For these
+  *	we just return with resid == count.
+  */
+ 
+-	if (blkoff >= (mdev[devid].mdSize << 12)) {			/* Are they trying to read/write at/after end? */
+-		if(blkoff != (mdev[devid].mdSize << 12)) {		/* Are we trying to read after EOF? */
++	if (blkoff >= mdend) {			/* Are they trying to read/write at/after end? */
++		if(blkoff != mdend) {		/* Are we trying to read after EOF? */
+ 		        buf_seterror(bp, EINVAL);						/* Yeah, this is an error */
+ 		}
+ 		buf_biodone(bp);								/* Return */
+ 		return;
+ 	}
+ 
+-	if ((blkoff + buf_count(bp)) > (mdev[devid].mdSize << 12)) {		/* Will this read go past end? */
+-		buf_setcount(bp, ((mdev[devid].mdSize << 12) - blkoff));	/* Yes, trim to max */
++	if ((blkoff + buf_count(bp)) > mdend) {		/* Will this read go past end? */
++		buf_setcount(bp, (uint32_t)(mdend - blkoff));	/* Yes, trim to max */
+ 	}
+ 	/*
+ 	 * make sure the buffer's data area is
+@@ -271,7 +282,7 @@
+ 	if (buf_map(bp, (caddr_t *)&vaddr))
+ 	        panic("ramstrategy: buf_map failed\n");
+ 
+-	fvaddr = (mdev[devid].mdBase << 12) + blkoff;		/* Point to offset into ram disk */
++	fvaddr = ((addr64_t)mdev[devid].mdBase << 12) + blkoff;		/* Point to offset into ram disk */
+ 	
+ 	if (buf_flags(bp) & B_READ) {					/* Is this a read? */
+ 		if(!(mdev[devid].mdFlags & mdPhys)) {			/* Physical mapped disk? */
+@@ -398,12 +409,12 @@
+ 			
+ 		case DKIOCGETBLOCKCOUNT32:
+ 			if(!(mdev[devid].mdFlags & mdInited)) return (ENXIO);
+-			*f = ((mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
++			*f = (((uint64_t)mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
+ 			break;
+ 			
+ 		case DKIOCGETBLOCKCOUNT:
+ 			if(!(mdev[devid].mdFlags & mdInited)) return (ENXIO);
+-			*o = ((mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
++			*o = (((uint64_t)mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
+ 			break;
+ 			
+ 		default:
+@@ -604,8 +615,8 @@
+ 	mdev[devid].mdSecsize = DEV_BSIZE;					/* Set starting block size */
+ 	if(phys) mdev[devid].mdFlags |= mdPhys;				/* Show that we are in physical memory */
+ 	mdev[devid].mdFlags |= mdInited;					/* Show we are all set up */
+-	printf("Added memory device md%x/rmd%x (%08X/%08X) at %08X for %08X\n", 
+-		devid, devid, mdev[devid].mdBDev, mdev[devid].mdCDev, base << 12, size << 12);
++	printf("Added memory device md%x/rmd%x (%08X/%08X) at %08llX for %08llX\n", 
++		devid, devid, mdev[devid].mdBDev, mdev[devid].mdCDev, (uint64_t)base << 12, (uint64_t)size << 12);
+ 	return mdev[devid].mdBDev;
+ }
+ 
