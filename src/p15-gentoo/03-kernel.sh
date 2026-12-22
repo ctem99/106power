@@ -1,15 +1,15 @@
 #!/bin/bash
-# P15 step 3: the host kernel of the new install in /mnt/gentoo (02-base.sh done), carried from the earlier tries'
-# sources/s822-2026-12-16/gentoo/02-kernel.sh: its Portage settings (package.accept_keywords, package.use, the
-# linux-firmware savedconfig of the radeon files) and its packages; gentoo-sources configured from the install ISO's ppc64
-# kernel configuration (kernel/ppc64-config here, the ISO's boot/ppc64-config) with 02-kernel.sh's scripts/config options,
-# KVM-PR as a module and VFIO for PCI with the sPAPR TCE IOMMU; the book3s.c fix (patches/, sources/s822-2026-12-16/the project's records
-# line 26) applied in the source with patch -p1, unless the source already carries it or Linux's own fix of the same
-# fault (commit 3aa91029deda, find_first_bit in place of __ffs), which then stays as it is. Built twice out of the source tree, 64 KB pages (LOCALVERSION -s822-64k)
-# and 4 KB pages (-s822-4k), each installed with make modules_install and make install. Then /etc/default/grub with no "#"
-# line and grub.cfg by grub-mkconfig: console=hvc0 video=offb:off rootwait, root=PARTUUID=
-# (line 20), the 64 KB kernel the first entry and the default (lines 22, 26), checked in the grub.cfg written. At the end
-# the logs of runs/P15/ are copied to /home/user/106power/runs/P15/ of the new system, as 02-base.sh does.
+# P15 step 3: the host kernel of the new install in /mnt/gentoo (02-base.sh done), carried from the machine's earlier
+# Gentoo install: its Portage settings (package.accept_keywords, package.use, the linux-firmware savedconfig of the
+# radeon files) and its packages; gentoo-sources configured from the install ISO's ppc64 kernel configuration
+# (kernel/ppc64-config here, the ISO's boot/ppc64-config) with the earlier install's scripts/config options, KVM-PR as a
+# module and VFIO for PCI with the sPAPR TCE IOMMU; the book3s.c fix (patches/) applied in the source with patch -p1,
+# unless the source already carries it or Linux's own fix of the same fault (commit 3aa91029deda, find_first_bit in
+# place of __ffs), which then stays as it is. Built twice out of the source tree, 64 KB pages (LOCALVERSION -s822-64k)
+# and 4 KB pages (-s822-4k), each installed with make modules_install and make install. Then /etc/default/grub with no
+# "#" line and grub.cfg by grub-mkconfig: console=hvc0 video=offb:off rootwait, root=PARTUUID=<the root partition's>,
+# the 64 KB kernel the first entry and the default, checked in the grub.cfg written. At the end the logs of runs/P15/
+# are copied to /home/user/106power/runs/P15/ of the new system, as 02-base.sh does.
 # Usage: 03-kernel.sh (no arguments), as root on the install ISO's live system. Modes for the tests and for itself:
 #   --print-config 64k|4k                       the scripts/config arguments, one per line
 #   --print-want 64k|4k                         the .config lines the build needs, SYMBOL=value (n: not set)

@@ -2,7 +2,7 @@
 # p15_start <name> sends the script's output to runs/P15/<name>.<UTC time>.log as well as to the terminal; the folder is
 # runs/P15/ two levels above this one (the checkout or the folder the scripts were brought in), or P15_RUNS when set.
 # p15_refuse <text> stops with exit 3; p15_write <path> writes its standard input to <path>, refusing content with a "#"
-# line and logging the file's former content first.
+# line and logging the file's former content first, so that no file is written over unread.
 
 p15_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 p15_runs=${P15_RUNS:-$p15_root/runs/P15}
@@ -44,7 +44,7 @@ p15_write() {
   local path=$1 content old
   content=$(cat)
   if printf '%s\n' "$content" | grep -qE '^[[:space:]]*#'; then
-    p15_refuse "content for $path has a # line (D9)"
+    p15_refuse "content for $path has a # line"
   fi
   if [ -e "$path" ] || [ -L "$path" ]; then
     if ! old=$(cat -- "$path"); then

@@ -1,5 +1,5 @@
 #!/bin/bash
-# P2: the tools that build PowerPC kernel extensions on this Mac (D22), put into work/p2-kextbuild/ of the main checkout
+# P2: the tools that build PowerPC kernel extensions on this Mac, put into work/p2-kextbuild/ of the main checkout
 # (git-ignored, so a worktree's own ignored files do not take them along). Only what is missing there is made.
 #   gcc/           the ppc side of Apple gcc 4.2.1 (gcc4.2.pkg): cc1, cc1plus, libcc_kext.a; and the ppc assembler
 #                  (DeveloperToolsCLI.pkg), all with an x86_64 slice, which macOS runs through Rosetta

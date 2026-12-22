@@ -9,8 +9,9 @@
 #      7450: 2004_MPC7450UM; all in R/docs/ppc. UM: POWER8_UM_v1.3_16MAR2016_pub.pdf; ISA: PowerISA_V2.07B.pdf, both in
 #      R/docs/ibmpower. Pages as printed (PDF pages of 970, UM: the same; ISA: 31 more; 2.01 III: 8 more; 2.01 I: 10 more).
 # SPRs POWER8 has: UM Table 3-8, pp. 87-92, and 274 (SPRG2), which that table leaves out (ISA p. 881, SPR 272-275).
-# Not seen from one word, so not listed: MSR[POW], the 970's way to nap (970 p. 41), set by mtmsr or mtmsrd; single
-# denormal numbers (UM pp. 71-72, 258); an SLB index in a register, save as the class slb.
+# Not seen from one word, so not listed: MSR[POW], the 970's way to nap (970 p. 41), set by mtmsr or mtmsrd; single denormal
+# numbers (UM pp. 71-72, 258: a soft patch interrupt, for which xnu's handler is an endless loop); an SLB index in a
+# register, save as the class slb.
 class	name	match	effect	on the 970	source	on POWER8	source
 tlbie-rs0	tlbie	7c000264/ffe007fe	wrong	RB names the page by its bits 16:51, bits 0:15 must be zero; the entry goes in the partition the processor is in; the bits of RS are reserved, bit 10 is L	2.01 III p. 45	RS 32:63 names the partition, here whatever r0 holds: the entry goes only when that is its partition; RB 0:51 are all compared (bits 14:65 of the virtual address), so with 0:15 cleared a page whose address has bits there stays; MSR[SF] must be 1	ISA pp. 928-929
 tlbie-large	tlbie L=1	7c200264/ffe007fe	wrong	bit 10 of the instruction says large page	2.01 III p. 45	the bit is part of RS: r1 is read as the partition; large pages are named by RB 63	ISA pp. 928-929

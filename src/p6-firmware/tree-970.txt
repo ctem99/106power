@@ -1,4 +1,5 @@
-# src/p6-firmware/tree-970.txt: the 970-class Apple device tree the firmware layer presents. Made 2026-12-17, checked against the sources 2026-12-21.
+# src/p6-firmware/tree-970.txt: the 970-class Apple device tree the firmware layer presents. Made 2026-12-17,
+# checked against the sources 2026-12-21.
 #
 # Sources, R = /Volumes/osport/resources:
 #   xnu   R/os/src/macosx/xnu at tag xnu-1228.15.4 (git show xnu-1228.15.4:<file>)
@@ -37,8 +38,8 @@
 #   pexpert/ppc/pe_identify_machine.c get_io_base_addr() 126-143: a node with device_type "dbdma" or "mac-io"
 #     (132-133), its AAPL,address (135) or assigned-addresses (138), else panic (143); called by
 #     PE_find_scc() 147-176 (154), which then looks for name "escc-legacy" reg (165-166) or "escc" (171);
-#     PE_find_scc is called from pe_kprintf.c 98. No mac-io exists on POWER8 under OPAL: D29 carries the
-#     PE_find_scc change in xnu's source (the project's records "Snow Leopard on qemu powernv8 (SL-powernv8)").
+#     PE_find_scc is called from pe_kprintf.c 98. No mac-io exists on POWER8 under OPAL: the port changes
+#     PE_find_scc in xnu's source.
 #   pexpert/ppc/pe_identify_machine.c PE_init_taproot 185-187: name "memory-map", its TapRoot (optional);
 #     called from osfmk/ppc/ppc_vm_init.c 377
 #   pexpert/ppc/pe_kprintf.c 69-92: /options input-device (70) and output-device (81), used only when they
