@@ -1,0 +1,519 @@
+From: 106power <106power@local>
+Date: Wed, 23 Dec 2026 12:00:00 +0300
+Subject: [PATCH 100] ppc/powernv: boot starts a 64-bit kernel
+
+`boot` takes a ppc64 Mach-O kernel as well: LC_SEGMENT_64, and the entry from
+the PPC_THREAD_STATE64 of LC_UNIXTHREAD. It is entered with MSR[SF] on. Its
+segments may lie in any free memory above the frame buffer too; OpenBIOS runs
+in 32-bit mode with 2 GiB translated, so powernv_put_real writes there in real
+mode. The ranges of /chosen/memory-map are 64-bit for such a kernel. A 32-bit
+kernel starts as before; a fat file's ppc slice comes before its ppc64 one.
+---
+diff --git a/arch/ppc/powernv/macosx.c b/arch/ppc/powernv/macosx.c
+index 27a8971..4eed5fc 100644
+--- a/arch/ppc/powernv/macosx.c
++++ b/arch/ppc/powernv/macosx.c
+@@ -22,6 +22,9 @@
+  *		0x1e000000	the frame buffer
+  *		0x20000000	the payload and OpenBIOS (powernv.h)
+  *
++ *	A 64-bit kernel may have segments in any other free memory as well,
++ *	above 4 GiB too; it is entered in 64-bit mode.
++ *
+  *   This program is free software; you can redistribute it and/or
+  *   modify it under the terms of the GNU General Public License
+  *   version 2
+@@ -45,6 +48,7 @@ static uint8_t low_image[LOW_IMAGE_SIZE] __attribute__((aligned(16)));
+ static uint32_t low_start, low_end;
+ 
+ static phandle_t memory_map;
++static int kernel64;		/* the kernel is a 64-bit one */
+ 
+ /************************************************************************/
+ /*	/chosen/memory-map						*/
+@@ -70,12 +74,17 @@ memory_map_node(void)
+     return ph;
+ }
+ 
++/* a range: base and size, for a 64-bit kernel of 64 bits each */
+ static void
+-memory_map_range(const char *name, uint32_t base, uint32_t size)
++memory_map_range(const char *name, uint64_t base, uint64_t size)
+ {
+     uint32_t range[2] = { base, size };
++    uint64_t range64[2] = { base, size };
+ 
+-    set_property(memory_map, name, (char *)range, sizeof(range));
++    if (kernel64)
++        set_property(memory_map, name, (char *)range64, sizeof(range64));
++    else
++        set_property(memory_map, name, (char *)range, sizeof(range));
+ }
+ 
+ /************************************************************************/
+@@ -188,12 +197,13 @@ place(const char *what, const struct part *part, uint32_t *top, uint32_t *base)
+ /*	the kernel							*/
+ /************************************************************************/
+ 
+-/* the ppc slice of a fat file, or the file itself; 0 when it has none */
++/* the ppc slice of a fat file, its ppc64 slice when it has no ppc one, or the
++   file itself; 0 when it has none */
+ static int
+ ppc_slice(const uint8_t **img, uint32_t *size)
+ {
+     const uint32_t *w = (const uint32_t *)*img;
+-    const uint32_t *arch;
++    const uint32_t *arch, *found = NULL;
+     uint32_t i;
+ 
+     if (*size < 4 * FAT_HEADER_WORDS || w[0] != FAT_MAGIC)
+@@ -202,18 +212,24 @@ ppc_slice(const uint8_t **img, uint32_t *size)
+         if (i >= (*size - 4 * FAT_HEADER_WORDS) / (4 * FAT_ARCH_WORDS))
+             break;
+         arch = w + FAT_HEADER_WORDS + i * FAT_ARCH_WORDS;
+-        if (arch[0] != CPU_TYPE_POWERPC)
+-            continue;
+-        if (arch[2] > *size || arch[3] > *size - arch[2] || (arch[2] & 3)) {
+-            printk("macosx: the ppc slice runs past the end of the file\n");
+-            return 0;
++        if (arch[0] == CPU_TYPE_POWERPC) {
++            found = arch;
++            break;
+         }
+-        *img += arch[2];
+-        *size = arch[3];
+-        return 1;
++        if (arch[0] == CPU_TYPE_POWERPC64 && !found)
++            found = arch;
++    }
++    if (!found) {
++        printk("macosx: no ppc or ppc64 slice in the fat file\n");
++        return 0;
++    }
++    if (found[2] > *size || found[3] > *size - found[2] || (found[2] & 3)) {
++        printk("macosx: the ppc slice runs past the end of the file\n");
++        return 0;
+     }
+-    printk("macosx: no ppc slice in the fat file\n");
+-    return 0;
++    *img += found[2];
++    *size = found[3];
++    return 1;
+ }
+ 
+ /* copy (src set) or clear len bytes at addr; what lies below LOW_IMAGE_SIZE
+@@ -256,7 +272,7 @@ put(uint32_t addr, const uint8_t *src, uint32_t len)
+  * 0 on a failure.
+  */
+ static int
+-load_kernel(const uint8_t *img, uint32_t size, uint32_t *entry, uint32_t *top)
++load_kernel(const uint8_t *img, uint32_t size, uint64_t *entry, uint32_t *top)
+ {
+     const uint32_t *mh = (const uint32_t *)img;
+     uint32_t off = MACH_HEADER_SIZE, i, have_entry = 0, start = 0xffffffff;
+@@ -264,7 +280,8 @@ load_kernel(const uint8_t *img, uint32_t size, uint32_t *entry, uint32_t *top)
+     if (size < MACH_HEADER_SIZE || mh[0] != MH_MAGIC ||
+         mh[1] != CPU_TYPE_POWERPC) {
+         printk("macosx: the initrd is not a ppc Mach-O kernel (magic "
+-               "0xfeedface, cputype 18), a fat file with one or a bundle\n");
++               "0xfeedface, cputype 18) or a ppc64 one (0xfeedfacf, "
++               "0x1000012), a fat file with one or a bundle\n");
+         return 0;
+     }
+     low_start = LOW_IMAGE_SIZE;
+@@ -422,7 +439,10 @@ flatten_tree(uint32_t base, uint32_t limit)
+         printk("macosx: no room for the device tree at 0x%x\n", base);
+         return 0;
+     }
+-    if (dt_own_range) {
++    if (dt_own_range && kernel64) {
++        dt_own_range[1] = base;		/* the low halves of 64-bit values */
++        dt_own_range[3] = dt_cur - base;
++    } else if (dt_own_range) {
+         dt_own_range[0] = base;
+         dt_own_range[1] = dt_cur - base;
+     }
+@@ -523,7 +543,7 @@ split(struct bank *b, int n)
+ }
+ 
+ /*
+- * PhysicalDRAM: the RAM of /memory reg (two address cells and one size cell,
++ * The RAM a kernel may have, its number of banks: the RAM of /memory reg (two address cells and one size cell,
+  * in address order, tree970.c), banks that touch joined (BootX-81 main.c
+  * lines 984-995). Left out are the ranges of the entry table (skiboot, its
+  * tree, the payload), OpenBIOS, which a kernel that returns comes back to,
+@@ -533,15 +553,11 @@ split(struct bank *b, int n)
+  * Without a window there it is left out, for xnu maps the hole as I/O next to
+  * the banks and panics when a bank is there (xnu-1228.15.4 osfmk/ppc/pmap.c
+  * lines 311-332, 552). The initrd's memory
+- * is the kernel's: it has been copied out. The driver package and the disk
+- * stay in the first bank, as the kernel does: xnu takes as free only what
+- * lies above topOfKernelData (place). When there are more banks than
+- * xnu has room for, the smallest are left out.
++ * is the kernel's: it has been copied out.
+  */
+ static int
+-set_banks(struct boot_args *args)
++free_ram(struct bank *b)
+ {
+-    static struct bank b[MAX_BANKS];
+     const uint32_t *reg;
+     int len, n = 0, i;
+ 
+@@ -569,7 +585,22 @@ set_banks(struct boot_args *args)
+                 (uint64_t)powernv_io.table + powernv_io.table_size);
+     else
+         n = cut(b, n, IO_HOLE_BASE, IO_HOLE_END);
+-    n = split(b, n);
++    return n;
++}
++
++/*
++ * PhysicalDRAM: that RAM. The driver package and the disk
++ * stay in the first bank, as the kernel does: xnu takes as free only what
++ * lies above topOfKernelData (place). When there are more banks than
++ * xnu has room for, the smallest are left out.
++ */
++static int
++set_banks(struct boot_args *args)
++{
++    static struct bank b[MAX_BANKS];
++    int n, i;
++
++    n = split(b, free_ram(b));
+     while (n > XNU_MEM_REGIONS) {
+         int least = 1;
+ 
+@@ -597,6 +628,125 @@ set_banks(struct boot_args *args)
+     return 1;
+ }
+ 
++/************************************************************************/
++/*	the 64-bit kernel						*/
++/************************************************************************/
++
++/* the load command at *off, *off moved to the next; NULL when it runs past
++   the end of the kernel */
++static const uint32_t *
++next_command(const uint8_t *img, uint32_t size, uint32_t *off)
++{
++    const uint32_t *lc = (const uint32_t *)(img + *off);
++
++    if (*off > size || size - *off < 8 || lc[1] < 8 || lc[1] > size - *off ||
++        (lc[1] & 3)) {
++        printk("macosx: a load command at 0x%x runs past the end of the "
++               "kernel\n", *off);
++        return NULL;
++    }
++    *off += lc[1];
++    return lc;
++}
++
++static uint64_t
++quad(const uint32_t *w)
++{
++    return ((uint64_t)w[0] << 32) | w[1];
++}
++
++/*
++ * load_kernel for a thin ppc64 Mach-O: LC_SEGMENT_64, and srr0 of
++ * LC_UNIXTHREAD's PPC_THREAD_STATE64. A segment lies whole below the frame
++ * buffer, as those of a 32-bit kernel do, or whole in RAM above it that is
++ * free (free_ram) and does not hold the initrd, which is still read from.
++ * OpenBIOS runs in 32-bit mode, so what lies above goes there in real mode
++ * (powernv_put_real). *top is the end of the highest segment below the frame
++ * buffer: driver package, disk, boot_args and tree follow it there.
++ */
++static int
++load_kernel64(const uint8_t *img, uint32_t size, uint64_t *entry,
++              uint32_t *top)
++{
++    static struct bank b[MAX_BANKS];
++    const uint32_t *mh = (const uint32_t *)img, *lc;
++    uint32_t off, i, have_entry = 0, inside = 0;
++    int n, j;
++
++    if (size < MACH_HEADER_64_SIZE || mh[1] != CPU_TYPE_POWERPC64) {
++        printk("macosx: the 64-bit kernel is not a ppc64 one (cputype "
++               "0x1000012)\n");
++        return 0;
++    }
++    n = cut(b, free_ram(b), 0, FB_BASE + FB_SIZE);
++    n = cut(b, n, powernv_table.initrd_start,
++            powernv_table.initrd_start + powernv_table.initrd_size);
++    low_start = LOW_IMAGE_SIZE;
++    low_end = 0;
++    memset(low_image, 0, sizeof(low_image));
++    *top = LOW_IMAGE_SIZE;		/* nothing goes over the vectors */
++
++    for (i = 0, off = MACH_HEADER_64_SIZE; i < mh[4]; i++) {
++        lc = next_command(img, size, &off);
++        if (!lc)
++            return 0;
++        if (lc[0] == LC_UNIXTHREAD && lc[1] >= THREAD64_SRR0_END &&
++            lc[2] == PPC_THREAD_STATE64) {
++            *entry = quad(lc + 4);
++            have_entry = 1;
++        }
++    }
++
++    for (i = 0, off = MACH_HEADER_64_SIZE; i < mh[4]; i++) {
++        uint64_t vmaddr, vmsize, fileoff, filesize;
++        char name[32] = "Kernel-";
++
++        lc = next_command(img, size, &off);
++        if (lc[0] != LC_SEGMENT_64 || lc[1] < SEGMENT_COMMAND_64_SIZE)
++            continue;
++        vmaddr = quad(lc + 6);
++        vmsize = quad(lc + 8);
++        fileoff = quad(lc + 10);
++        filesize = quad(lc + 12);
++        memcpy(name + 7, lc + 2, 16);	/* segname, up to 16 bytes */
++        if (filesize > vmsize)
++            filesize = vmsize;
++        if (fileoff > size || filesize > size - fileoff) {
++            printk("macosx: %s runs past the end of the kernel\n", name);
++            return 0;
++        }
++        printk("macosx: %s at 0x%llx+0x%llx from 0x%llx+0x%llx\n", name,
++               vmaddr, vmsize, fileoff, filesize);
++        if (vmaddr <= FB_BASE && vmsize <= FB_BASE - vmaddr) {
++            put(vmaddr, img + fileoff, filesize);
++            put(vmaddr + filesize, NULL, vmsize - filesize);
++            if (vmsize && vmaddr + vmsize > *top)
++                *top = vmaddr + vmsize;
++        } else {
++            for (j = 0; j < n; j++) {
++                if (vmaddr >= b[j].start && vmaddr < b[j].end &&
++                    vmsize <= b[j].end - vmaddr)
++                    break;
++            }
++            if (j == n) {
++                printk("macosx: %s is neither below 0x%x nor in free "
++                       "memory\n", name, FB_BASE);
++                return 0;
++            }
++            powernv_put_real(vmaddr, filesize, img + fileoff);
++            powernv_put_real(vmaddr + filesize, vmsize - filesize, NULL);
++        }
++        memory_map_range(name, vmaddr, vmsize);
++        if (*entry >= vmaddr && *entry - vmaddr < vmsize)
++            inside = 1;
++    }
++    if (!have_entry || !inside) {
++        printk("macosx: no entry (LC_UNIXTHREAD) inside the segments\n");
++        return 0;
++    }
++    return 1;
++}
++
+ /************************************************************************/
+ /*	the start							*/
+ /************************************************************************/
+@@ -620,7 +770,8 @@ powernv_boot_macosx(void)
+     uint32_t size = (uint32_t)powernv_table.initrd_size;
+     struct part part[BUNDLE_PARTS];
+     const uint8_t *img;
+-    uint32_t entry, top, tree_len, base;
++    uint32_t top, tree_len, base;
++    uint64_t entry = 0;
+     char name[32];
+     struct boot_args *args;
+     const char *line;
+@@ -640,7 +791,11 @@ powernv_boot_macosx(void)
+     memory_map = memory_map_node();
+     img = part[BUNDLE_KERNEL].data;
+     size = part[BUNDLE_KERNEL].size;
+-    if (!ppc_slice(&img, &size) || !load_kernel(img, size, &entry, &top))
++    if (!ppc_slice(&img, &size))
++        return;
++    kernel64 = size >= 4 && *(const uint32_t *)img == MH_MAGIC_64;
++    if (kernel64 ? !load_kernel64(img, size, &entry, &top) :
++                   !load_kernel(img, size, &entry, &top))
+         return;
+ 
+     /* named as BootX-81 names the package (sl.subproj/drivers.c line 239) and
+@@ -708,10 +863,12 @@ powernv_boot_macosx(void)
+     printk("macosx: boot_args 0x%x, device tree 0x%x+0x%x, top 0x%x, "
+            "command line \"%s\"\n", (uint32_t)args, args->deviceTreeP,
+            tree_len, args->topOfKernelData, args->CommandLine);
+-    printk("macosx: starting the kernel at 0x%x\n", entry);
++    printk("macosx: starting the kernel at 0x%llx%s\n", entry,
++           kernel64 ? " in 64-bit mode" : "");
+     powernv_quiesce();
+     if (low_end)
+         low_start &= ~0xfU;
+     powernv_start_kernel(entry, (uint32_t)args, low_image + low_start,
+-                         low_start, low_end ? low_end - low_start : 0);
++                         low_start, low_end ? low_end - low_start : 0,
++                         kernel64);
+ }
+diff --git a/arch/ppc/powernv/macosx.h b/arch/ppc/powernv/macosx.h
+index 9666b6e..5d844c6 100644
+--- a/arch/ppc/powernv/macosx.h
++++ b/arch/ppc/powernv/macosx.h
+@@ -27,6 +27,18 @@
+ #define SEGMENT_COMMAND_SIZE	56
+ #define THREAD_SRR0_END		20	/* cmd, cmdsize, flavor, count, srr0 */
+ 
++/* The same for a 64-bit kernel (loader.h struct mach_header_64 and struct
++   segment_command_64, mach/ppc/thread_status.h, mach/machine.h of
++   MacOSX10.6.sdk): one more word in the header; the addresses, sizes and
++   offsets of a segment and the registers of the thread are 64 bits wide */
++#define MH_MAGIC_64		0xfeedfacf
++#define CPU_TYPE_POWERPC64	0x01000012
++#define MACH_HEADER_64_SIZE	32
++#define LC_SEGMENT_64		0x19
++#define PPC_THREAD_STATE64	5
++#define SEGMENT_COMMAND_64_SIZE	72
++#define THREAD64_SRR0_END	24
++
+ /*
+  * A bundle, the file src/p6-firmware/bundle.py of the 106power project makes:
+  * a kernel, a driver package (mkext) and a disk image in one initrd. A page of
+@@ -107,10 +119,13 @@ _Static_assert(sizeof(struct boot_args) == 516, "boot_args size");
+ /* The least left below it for boot_args and the tree: a page each */
+ #define BOOT_DATA_ROOM		0x2000
+ 
+-/* start.S; does not return */
+-extern void powernv_start_kernel(uint32_t entry, uint32_t boot_args,
++/* start.S; does not return. mode64: entered with MSR[SF] on */
++extern void powernv_start_kernel(uint64_t entry, uint32_t boot_args,
+                                  const void *low, uint32_t low_addr,
+-                                 uint32_t low_len);
++                                 uint32_t low_len, int mode64);
++/* start.S: copies len bytes to a 64-bit real address, or clears them there
++   when src is NULL */
++extern void powernv_put_real(uint64_t addr, uint64_t len, const void *src);
+ extern void powernv_kernel_returned(void);
+ 
+ /* methods.c */
+diff --git a/arch/ppc/powernv/start.S b/arch/ppc/powernv/start.S
+index 1c36ba5..5c3ea14 100644
+--- a/arch/ppc/powernv/start.S
++++ b/arch/ppc/powernv/start.S
+@@ -506,6 +506,69 @@ _GLOBAL(powernv_ci_write):
+     mtmsrd  r8
+     blr
+ 
++/*
++ * void powernv_put_real(uint64_t addr, uint64_t len, const void *src)
++ *
++ * Copies len bytes from src, in OpenBIOS's memory, to the real address addr,
++ * or clears them when src is 0, and makes them visible to instruction
++ * fetches. In real mode and with MSR[SF], as powernv_ci_read: OpenBIOS's
++ * translation ends at 2 GiB. r3:r4 addr, r5:r6 len, r7 src.
++ */
++    .balign 128
++_GLOBAL(powernv_put_real):
++    mfmsr   r8
++    li      r0, (MSR_IR | MSR_DR)
++    andc    r9, r8, r0
++    mtmsrd  r9                  /* real mode */
++    li      r0, 1
++    rldicr  r0, r0, 63, 0       /* MSR[SF] */
++    or      r9, r9, r0
++    mtmsrd  r9
++    clrldi  r4, r4, 32
++    rldimi  r4, r3, 32, 0       /* r4 = addr */
++    clrldi  r6, r6, 32
++    rldimi  r6, r5, 32, 0       /* r6 = len */
++    clrldi  r7, r7, 32
++    cmpdi   r6, 0
++    beq     9f
++    rldicr  r10, r4, 0, 56      /* the first cache line, for the end */
++    add     r11, r4, r6
++    li      r0, 0
++    cmpdi   1, r7, 0
++    srdi    r9, r6, 3
++    cmpdi   r9, 0
++    beq     3f
++    mtctr   r9
++1:  beq     1, 2f
++    ld      r0, 0(r7)
++    addi    r7, r7, 8
++2:  std     r0, 0(r4)
++    addi    r4, r4, 8
++    bdnz    1b
++3:  andi.   r9, r6, 7
++    beq     6f
++    mtctr   r9
++4:  beq     1, 5f
++    lbz     r0, 0(r7)
++    addi    r7, r7, 1
++5:  stb     r0, 0(r4)
++    addi    r4, r4, 1
++    bdnz    4b
++6:  mr      r9, r10
++7:  dcbst   0, r9
++    addi    r9, r9, 128
++    cmpld   r9, r11
++    blt     7b
++    sync
++8:  icbi    0, r10
++    addi    r10, r10, 128
++    cmpld   r10, r11
++    blt     8b
++    sync
++    isync
++9:  mtmsrd  r8
++    blr
++
+ /*
+  * void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo)
+  *
+@@ -536,9 +599,9 @@ _GLOBAL(powernv_tlbie):
+     blr
+ 
+ /*
+- * void powernv_start_kernel(uint32_t entry, uint32_t boot_args,
++ * void powernv_start_kernel(uint64_t entry, uint32_t boot_args,
+  *                           const void *low, uint32_t low_addr,
+- *                           uint32_t low_len)
++ *                           uint32_t low_len, int mode64)
+  *
+  * Leaves OpenBIOS for a Mac OS X kernel. In real mode with interrupts off:
+  * the thread's TLB and the whole SLB invalidated, so that no translation of
+@@ -551,6 +614,7 @@ _GLOBAL(powernv_tlbie):
+  * MSR = HV | ME: 32-bit mode, big-endian, MMU and interrupts off, the ME
+  * alone of BootX's MSR 0x1000 plus the MSR[HV] the payload came with. hrfid
+  * sets it, as mtmsrd does not change ME (p. 887). LR = kernel_returned.
++ * A 64-bit kernel (mode64) gets MSR[SF] as well.
+  *
+  * LPCR[LPES] (bit 60) goes on: with 0, as skiboot leaves it (asm/head.S), an
+  * external interrupt puts the address and MSR it came from into HSRR0 and
+@@ -559,14 +623,16 @@ _GLOBAL(powernv_tlbie):
+  * running under a hypervisor", Power ISA 2.07B Book III-S p. 848, 6.5.7.1).
+  */
+ _GLOBAL(powernv_start_kernel):
+-    clrldi  r31, r3, 32
+-    mr      r30, r4
+-    mr      r4, r5
+-    mr      r3, r6
+-    mr      r5, r7
+     li      r0, 0
+     mtmsrd  r0                  /* IR, DR, EE, SF clear; HV stays */
+     isync
++    clrldi  r31, r4, 32         /* no storage interrupt cuts it from here on */
++    rldimi  r31, r3, 32, 0      /* entry */
++    clrldi  r30, r5, 32
++    mr      r29, r9             /* mode64 */
++    mr      r4, r6
++    mr      r3, r7
++    mr      r5, r8
+ 
+     li      r8, 1
+     rldicr  r8, r8, 63, 0       /* MSR[SF] */
+@@ -595,6 +661,12 @@ _GLOBAL(powernv_start_kernel):
+     li      r8, 1
+     rldicr  r8, r8, 60, 3       /* MSR[HV] */
+     ori     r8, r8, MSR_ME
++    cmpwi   r29, 0
++    beq     3f
++    li      r9, 1
++    rldicr  r9, r9, 63, 0       /* MSR[SF] */
++    or      r8, r8, r9
++3:
+     mfspr   r9, 318             /* LPCR */
+     ori     r9, r9, 8           /* LPES */
+     mtspr   318, r9
