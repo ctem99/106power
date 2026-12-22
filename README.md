@@ -42,5 +42,6 @@ petitboot. Until then it is developed on a Mac, in QEMU's POWER8 machine (`power
     tests/p6/prompt.sh                        # builds both and starts them in QEMU
 
 These need a GCC cross compiler and binutils for `powerpc64-linux-gnu`, QEMU 11.1.4 and Docker. The scripts expect them,
-the sources of other projects and the Mac OS X discs at fixed places on the development Mac. Nothing of Apple's system is
+the sources of other projects and the Mac OS X discs at fixed places on the development Mac. A few tests also look
+up checksums in working notes that are kept there and not here. Nothing of Apple's system is
 included: the scripts take it from discs you own.
