@@ -268,7 +268,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p2-guests` | Start, recording and unattended installation of Mac OS X guests |
 | `src/p10-atom` | The programs in the ROM of the Radeon R7 430, run without the card; list of the registers they use |
 | `src/p4-cards` | Start of Leopard with the emulated Radeon 9700 |
-| `src/p2-snowleopard` | List of the PowerPC parts that Snow Leopard needs, with their state in each build, and the adaptation of `ApplePMU.kext` |
+| `src/p2-snowleopard` | List of the PowerPC parts that Snow Leopard needs, with their state in each build, the adaptation of `ApplePMU.kext`, and `build.sh`, which builds the missing kernel extensions from Apple's source with the patches here |
 
 ### Translation engine
 

@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 15:31:42 +0300
+Subject: [PATCH] AppleDART: builds with the public headers of the 10.6 SDK
+
+The source was written against the private headers of the kernel. With those
+of the 10.6 SDK on the DVDs of 10A96 and 10A190:
+- pmap_t and kernel_pmap are declared here, as vm/pmap.h does; both kernels
+  export kernel_pmap and pmap_find_phys.
+- The wait for the TLB counts in uint64_t, which clock_get_uptime() and
+  clock_interval_to_deadline() take, and not in AbsoluteTime, a structure
+  there.
+- upl_page_info is opaque. Its first word is the number of the physical page:
+  IOMapper::iovmInsert(ppnum_t, IOItemCount, upl_page_info_t *, IOItemCount)
+  of both kernels reads it there, 8 bytes to an entry. upl_phys_page(), which
+  gives the same, is not exported.
+---
+ AppleDART.cpp | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/AppleDART.cpp b/AppleDART.cpp
+index 1e45668..feb25d6 100644
+--- a/AppleDART.cpp
++++ b/AppleDART.cpp
+@@ -30,6 +30,9 @@
+ #include <IOKit/IOMapper.h>
+ 
+ extern "C" {
++// vm/pmap.h is in no Kernel.framework
++typedef struct pmap *pmap_t;
++extern pmap_t kernel_pmap;
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ }
+ 
+@@ -475,7 +478,7 @@ void AppleDART::tlbInvalidate(ppnum_t pnum, IOItemCount size)
+ 
+     writeReg(fDARTCNTLReg, fDARTCNTLVal); // Invalidate the tlb
+     if (readReg(fDARTCNTLReg) & setIALLTLB()) {
+-	AbsoluteTime now, expirationTime;
++	uint64_t     now, expirationTime;
+ 	bool	     ok;
+ 	UInt32       loops = 0;
+ 
+@@ -486,7 +489,7 @@ void AppleDART::tlbInvalidate(ppnum_t pnum, IOItemCount size)
+ 		if (ok)
+ 		    break;
+ 		clock_get_uptime(&now);
+-	    } while (CMP_ABSOLUTETIME(&now, &expirationTime) < 0);
++	    } while (now < expirationTime);
+ 	    if (ok)
+ 		break;
+ 
+@@ -643,8 +646,9 @@ void AppleDART::iovmInsert(ppnum_t addr, IOItemCount offset,
+     IOItemCount i;
+     volatile ppnum_t *activeDART = &fMappings[addr];
+ 
++    // opaque[0] is phys_addr, the page's number
+     for (i = 0; i < pageCount; i++)
+-	activeDART[i] = pageList[i].phys_addr | kValidEntry;
++	activeDART[i] = pageList[i].opaque[0] | kValidEntry;
+ 
+     // Flush changes out to the U3
+     flushMappings(activeDART, pageCount);
