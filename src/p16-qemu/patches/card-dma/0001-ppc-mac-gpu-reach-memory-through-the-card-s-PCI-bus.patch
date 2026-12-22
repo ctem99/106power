@@ -1,0 +1,167 @@
+From: 106power
+Subject: [PATCH] ppc-mac-gpu: reach memory through the card's PCI bus
+
+Origin: 106power P36
+
+A PCI card names memory by bus addresses, and the host bridge decides what
+they are. The model took them for physical addresses where it reads its page
+table, vertices, textures and copies' sources and where it writes scratch
+registers and fences; only the ring and the indirect buffers went through the
+card's address space. That holds as long as the bridge translates nothing. A
+bridge that translates (the PHB3 of the powernv8 machine, with a table for a
+guest of more than 2 GiB) gives the driver bus addresses at which there is
+other memory: the fence never reached the driver, which waited for ever.
+
+Every access of the card now goes through pci_get_address_space(). The page
+table of the AGP bridge (uninorth) is the bridge's own and is still read at its
+physical address. On a bridge without translation nothing changes.
+---
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -2274,7 +2274,7 @@
+ 
+     if (ppc_mac_gpu_gart_translate(s, wb_addr, &phys) ||
+         ppc_mac_gpu_agp_translate(s, wb_addr, &phys)) {
+-        address_space_write(&address_space_memory, phys,
++        address_space_write(pci_get_address_space(&s->pci), phys,
+                             MEMTXATTRS_UNSPECIFIED, &wire_val, 4);
+         gpu_debug_log("SCRATCH_WB reg%d=0x%x -> GART[0x%x] phys=0x%"PRIx64,
+                       reg_idx, wb_val, wb_addr, (uint64_t)phys);
+@@ -2288,7 +2288,7 @@
+                       reg_idx, wb_val, off);
+     } else {
+         /* Straight out to memory, as a card whose translation is off does. */
+-        address_space_write(&address_space_memory, wb_addr,
++        address_space_write(pci_get_address_space(&s->pci), wb_addr,
+                             MEMTXATTRS_UNSPECIFIED, &wire_val, 4);
+         gpu_debug_log("SCRATCH_WB reg%d=0x%x -> memory[0x%x]", reg_idx, wb_val,
+                       wb_addr);
+@@ -2326,12 +2326,12 @@
+                    &wire_val, 4);
+             memory_region_set_dirty(&s->vram, off, 4);
+         } else {
+-            address_space_write(&address_space_memory, addr,
++            address_space_write(pci_get_address_space(&s->pci), addr,
+                                 MEMTXATTRS_UNSPECIFIED, &wire_val, 4);
+         }
+         return;
+     }
+-    address_space_write(&address_space_memory, phys, MEMTXATTRS_UNSPECIFIED,
++    address_space_write(pci_get_address_space(&s->pci), phys, MEMTXATTRS_UNSPECIFIED,
+                         &wire_val, 4);
+ }
+ 
+@@ -2600,7 +2600,8 @@
+     }
+     if (ppc_mac_gpu_agp_translate(s, gpu_addr, &phys) ||
+         ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
+-        cpu_physical_memory_write(phys, bytes, 4);
++        address_space_write(pci_get_address_space(&s->pci), phys,
++                            MEMTXATTRS_UNSPECIFIED, bytes, 4);
+         return true;
+     }
+     return false;
+@@ -3701,8 +3702,8 @@
+     uint32_t page_idx = offset >> 12;       /* 4KB pages */
+     uint32_t page_off = offset & 0xFFF;
+ 
+-    /* Read page table entry from guest physical memory.
+-     * PTE is stored at aic_pt_base + page_idx * 4.
++    /* Read page table entry over the PCI bus, as the card does.
++     * PTE is stored at bus address aic_pt_base + page_idx * 4.
+      * On PPC Mac, the AGP GART driver writes PTEs as physical page addresses.
+      * We use ldl_be_p semantics: read as big-endian 32-bit from system RAM. */
+     /*
+@@ -3714,7 +3715,7 @@
+     hwaddr pte_addr = (hwaddr)pt_base + page_idx * 4;
+     uint32_t pte_raw = 0;
+     MemTxResult r = address_space_read(
+-        &address_space_memory, pte_addr,
++        pci_get_address_space(&s->pci), pte_addr,
+         MEMTXATTRS_UNSPECIFIED, &pte_raw, 4);
+     if (r != MEMTX_OK) {
+         return false;
+@@ -3787,9 +3788,11 @@
+      * This is programmed by the kext via PCI config space (offset 0x8C)
+      * and is often different from the GPU's AIC_PT_BASE. */
+     hwaddr gart_table = uninorth_get_agp_gart_base();
++    AddressSpace *table_as = &address_space_memory;    /* the bridge reads its own table */
+     if (gart_table == 0) {
+         /* Fall back to AIC_PT_BASE if bridge GART not yet programmed */
+         gart_table = (hwaddr)s->regs.aic_pt_base;
++        table_as = pci_get_address_space(&s->pci);
+         if (gart_table == 0) {
+             return false;
+         }
+@@ -3803,7 +3806,7 @@
+     /* Read GART PTE from system RAM */
+     hwaddr pte_addr = gart_table + page_idx * 4;
+     uint32_t pte_raw = 0;
+-    MemTxResult r = address_space_read(&address_space_memory, pte_addr,
++    MemTxResult r = address_space_read(table_as, pte_addr,
+                                         MEMTXATTRS_UNSPECIFIED, &pte_raw, 4);
+     if (r != MEMTX_OK) {
+         return false;
+@@ -4942,7 +4945,7 @@
+                     uint32_t pixel = 0;
+ 
+                     if (ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
+-                        address_space_read(&address_space_memory, phys,
++                        address_space_read(pci_get_address_space(&s->pci), phys,
+                                            MEMTXATTRS_UNSPECIFIED,
+                                            &pixel, 4);
+                     }
+@@ -5915,7 +5918,7 @@
+     }
+     RCU_READ_LOCK_GUARD();
+     hwaddr xlat, plen = 0x1000;
+-    MemoryRegion *mr = address_space_translate(&address_space_memory,
++    MemoryRegion *mr = address_space_translate(pci_get_address_space(&s->pci),
+                                                phys & ~(hwaddr)0xFFF, &xlat,
+                                                &plen, false,
+                                                MEMTXATTRS_UNSPECIFIED);
+@@ -5967,7 +5970,7 @@
+                 !ppc_mac_gpu_gart_translate(s, a, &phys)) {
+                 return false;
+             }
+-            if (address_space_read(&address_space_memory, phys,
++            if (address_space_read(pci_get_address_space(&s->pci), phys,
+                                    MEMTXATTRS_UNSPECIFIED, buf + done,
+                                    chunk) != MEMTX_OK) {
+                 return false;
+@@ -6148,7 +6151,7 @@
+             }
+             if ((!ppc_mac_gpu_agp_translate(s, a, &phys) &&
+                  !ppc_mac_gpu_gart_translate(s, a, &phys)) ||
+-                address_space_read(&address_space_memory, phys,
++                address_space_read(pci_get_address_space(&s->pci), phys,
+                                    MEMTXATTRS_UNSPECIFIED, buf + done,
+                                    chunk) != MEMTX_OK) {
+                 r200_warn_once(&r200_warned, 2, "AGP texture at 0x%08x not "
+@@ -7761,7 +7764,7 @@
+                 chunk = total_bytes - bytes_read;
+             }
+             MemTxResult r = address_space_read(
+-                &address_space_memory, phys,
++                pci_get_address_space(&s->pci), phys,
+                 MEMTXATTRS_UNSPECIFIED,
+                 ((uint8_t *)gart_vb_data) + bytes_read, chunk);
+             if (r != MEMTX_OK) {
+@@ -8402,7 +8405,7 @@
+                                     if (ppc_mac_gpu_agp_translate(s, gpu_addr, &phys) ||
+                                         ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
+                                         address_space_read(
+-                                            &address_space_memory, phys,
++                                            pci_get_address_space(&s->pci), phys,
+                                             MEMTXATTRS_UNSPECIFIED,
+                                             &pixel, 4);
+                                     }
+@@ -9848,7 +9851,7 @@
+                 if (ppc_mac_gpu_gart_translate(s, s->regs.scratch_addr, &ph) ||
+                     ppc_mac_gpu_agp_translate(s, s->regs.scratch_addr, &ph)) {
+                     uint32_t page[16];
+-                    address_space_read(&address_space_memory, ph,
++                    address_space_read(pci_get_address_space(&s->pci), ph,
+                                        MEMTXATTRS_UNSPECIFIED, page, sizeof(page));
+                     fprintf(stderr, "  that page (guest address 0x%" PRIx64 "), "
+                             "as words, each shown both ways round:\n", (uint64_t)ph);
