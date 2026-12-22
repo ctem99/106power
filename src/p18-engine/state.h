@@ -1,0 +1,48 @@
+// The engine's state block: one for each guest thread, used by the translator (for the offsets), the routines and the
+// runtime. At every region boundary the whole guest state is in it; inside a region it is what the fault map says.
+// Numbers are in the host's byte order, and the layout is the same whatever that order is.
+#pragma once
+#include "insn.h"
+
+namespace p18 {
+
+// Whose flags `flag_bits`, `flag_result` and `flag_operand` hold: flag_kind = kind | size in bits << 8. The two numbers
+// may hold anything above their size.
+enum flag_kind : u64 {
+    flags_plain,          // flag_bits has all six, at their places in EFLAGS
+    flags_add,            // result = a + operand + carry; the carry that went in is bit 0 of flag_bits
+    flags_sub,            // result = a - operand - borrow; the borrow that went in is bit 0 of flag_bits
+    flags_result,         // ZF, SF and PF by the result; CF, AF and OF in flag_bits, at their places
+};
+
+enum flag_place : u64 { at_cf = 0, at_pf = 2, at_af = 4, at_zf = 6, at_sf = 7, at_of = 11 };
+constexpr u64 six_flags = 1u << at_cf | 1u << at_pf | 1u << at_af | 1u << at_zf | 1u << at_sf | 1u << at_of;
+
+struct x87_value {
+    u64 significand;
+    u64 sign_exponent;    // 16 bits
+};
+
+struct state {
+    // the engine's own
+    u64 lookup;           // the table of regions
+    u64 poll_page;
+    u64 host_stack_limit;
+    u64 scratch[5];       // the runtime's; no region touches them
+    // the guest's
+    u64 gpr[16];          // in the order of the encodings
+    u64 rip;              // set before a trap or a call of a routine: the instruction. A region returns where to go on
+    u64 flag_kind, flag_result, flag_operand, flag_bits;
+    u64 other_flags;      // EFLAGS without the six: bit 1, TF, IF, DF, NT, AC, ID
+    u64 fs_base, gs_base;
+    u64 mxcsr;
+    u64 x87_control, x87_status, x87_tag;     // the tag as fxsave has it: bit n set, register n is not empty
+    x87_value x87[8];     // by register, not from the top
+    alignas(16) u64 xmm[16][2];               // the low half first
+};
+static_assert(sizeof(state) == 0x40 + 28 * 8 + 128 + 256 && __builtin_offsetof(state, xmm) % 16 == 0);
+
+// A region: runs from its entry until control leaves it, and returns the guest address to go on at.
+using region = u64 (*)(state *);
+
+}  // namespace p18
