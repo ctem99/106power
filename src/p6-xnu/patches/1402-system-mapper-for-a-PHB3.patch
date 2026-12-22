@@ -1,0 +1,447 @@
+With memory above 2 GiB a device with 32-bit addresses reaches it through a table only. IOTCEMapper is IOKit's system mapper on
+the table of a POWER8's PCI Express host bridge, as a G5's DART is through its platform driver: IOMemoryDescriptor, IODMACommand
+and the network buffers give drivers addresses below 2 GiB and enter the pages behind them, so a driver made for a G5 needs no
+change. It also turns the devices' own 32-bit addresses, from 2 GiB on, into the physical ones of 1401.
+It is part of the kernel and started by IOPlatformExpert, not a driver package's: the network buffers ask for the mapper when
+they are made (bsd/kern/uipc_mbuf.c), before a driver has to be there, and wait for ever for one that is only promised.
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -105,6 +105,16 @@ __END_DECLS
+ 
+ static IOMapper * gIOSystemMapper = NULL;
+ 
++// The system's mapper as soon as it runs, not only after the first descriptor that was made for it: the registers of a
++// device mapped before that would be sought at their address on the bus
++static inline IOMapper * systemMapper(void)
++{
++    // 1 to 3 are no mapper but what is known of one (IOMapper.h)
++    if (!gIOSystemMapper && !((vm_address_t) IOMapper::gSystem & 3))
++	gIOSystemMapper = IOMapper::gSystem;
++    return gIOSystemMapper;
++}
++
+ IOCopyMapper *	  gIOCopyMapper = NULL;
+ 
+ static ppnum_t	  gIOMaximumMappedIOPageCount = atop_32(kIOMaximumMappedIOByteCount);
+@@ -1358,6 +1368,10 @@ IOReturn IOGeneralMemoryDescriptor::dmaCommandOperation(DMACommandOps op, void *
+ 	// Check for direct device non-paged memory
+ 	if ( ioplInfo.fFlags & kIOPLOnDevice ) {
+ 	    address = ptoa_64(pageList->phys_addr) + offset;
++#ifdef __ppc__
++	    if (mapped)
++		address = ml_io_bus_address(address);	// as the other devices see it
++#endif
+ 	    continue;	// Done leave do/while(false) now
+ 	}
+ 
+@@ -1405,7 +1419,7 @@ IOGeneralMemoryDescriptor::getPhysicalSegment64(IOByteCount offset, IOByteCount
+     IOByteCount length  = 0;
+     addr64_t    address = 0;
+ 
+-    if (gIOSystemMapper && (kIOMemoryTypePhysical == (_flags & kIOMemoryTypeMask)))
++    if (systemMapper() && (kIOMemoryTypePhysical == (_flags & kIOMemoryTypeMask)))
+ 	return (super::getPhysicalSegment64(offset, lengthOfSegment));
+ 
+     if (offset < _length) // (within bounds?)
+@@ -1497,8 +1511,7 @@ IOMemoryDescriptor::getPhysicalSegment64(IOByteCount offset, IOByteCount *length
+     if (!phys32)
+ 	return 0;
+ 
+-    if (gIOSystemMapper)
+-	mapper = gIOSystemMapper;
++    mapper = systemMapper();
+ 
+     if (mapper)
+     {
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -44,6 +44,9 @@
+ #include <IOKit/IOUserClient.h>
+ 
+ #include <IOKit/system.h>
++#ifdef __ppc__
++#include "ppc/IOTCEMapper.h"
++#endif
+ 
+ #include <libkern/c++/OSContainers.h>
+ #include <libkern/crypto/sha1.h>
+@@ -112,6 +115,9 @@ bool IOPlatformExpert::start( IOService * provider )
+     
+     // Register the presence or lack thereof a system 
+     // PCI address mapper with the IOMapper class
++#ifdef __ppc__
++    if (!IOTCEMapper::startForPlatform(this))
++#endif
+     IOMapper::setMapperRequired(0 != getProperty(kIOPlatformMapperPresentKey));
+     
+     gIOInterruptControllers = OSDictionary::withCapacity(1);
+--- /dev/null
++++ b/iokit/Kernel/ppc/IOTCEMapper.cpp
+@@ -0,0 +1,289 @@
++/*
++ * IOTCEMapper: see IOTCEMapper.h.
++ *
++ * The pages of the table are given out in blocks of a power of two, at a multiple of their size. A free block's first
++ * entry holds its place in the list of its size; without its two permission bits a TCE lets no device through, whatever
++ * else is in it.
++ */
++#include <IOKit/IOLib.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/OSAtomic.h>
++#include <machine/machine_routines.h>
++#include "IOTCEMapper.h"
++
++extern "C" vm_offset_t io_map(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
++
++#define super IOMapper
++OSDefineMetaClassAndStructors(IOTCEMapper, IOMapper);
++
++// A TCE
++#define kTCERead	1ULL
++#define kTCEWrite	2ULL
++#define kTCEValid	(kTCERead | kTCEWrite)
++
++// A free block's first entry
++#define kFree		(1ULL << 63)
++#define freeEntry(order, prev, next) \
++			(kFree | ((UInt64)(order) << 56) | ((UInt64)(prev) << 32) | ((UInt64)(next) << 4))
++#define freeOrder(entry) ((UInt32)((entry) >> 56) & 0x3f)
++#define freePrev(entry)	((UInt32)((entry) >> 32) & 0xffffff)
++#define freeNext(entry)	((UInt32)(entry) >> 4)
++
++// PHB_TCE_KILL: one entry of an endpoint, by its address, or all of an endpoint (Linux, pci-ioda.c, PHB3_TCE_KILL_INVAL_*)
++#define kKillEndpoint	(1ULL << 62)
++#define kKillOne	(1ULL << 61)
++#define kKillOneMax	16	// more than this are dropped by the endpoint
++
++bool IOTCEMapper::startForPlatform(IOService * platform)
++{
++    IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++    IOTCEMapper *     mapper;
++    bool              there;
++
++    if (!chosen)
++	return false;
++    there = (0 != chosen->getProperty("powernv,dma-table"));
++    chosen->release();
++    if (!there)
++	return false;
++
++    mapper = new IOTCEMapper;
++    if (!mapper || !mapper->init() || !mapper->attach(platform) || !mapper->start(platform))
++	panic("IOTCEMapper: no mapper, and memory where a G5 has its I/O");
++    return true;
++}
++
++bool IOTCEMapper::initHardware(IOService * provider)
++{
++    IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++    OSData *          data = 0;
++    const UInt32 *    cell;
++    UInt32            page;
++
++    if (chosen)
++	data = OSDynamicCast(OSData, chosen->getProperty("powernv,dma-table"));
++    if (!data || data->getLength() != 8 * sizeof(UInt32)) {
++	if (chosen)
++	    chosen->release();
++	return false;
++    }
++    cell = (const UInt32 *) data->getBytesNoCopy();
++    fPages        = cell[2];
++    fEndpoint     = cell[3];
++    fKillRegister = ((addr64_t) cell[4] << 32) | cell[5];
++    fBypass       = ((addr64_t) cell[6] << 32) | cell[7];
++    if (cell[0] || (cell[1] >> 31) || (fPages & (fPages - 1)) || fPages > (0x80000000UL >> 12)
++     || fPages < kLowPages + (1 << kMaxOrder)) {
++	chosen->release();
++	return false;
++    }
++    fEntries = (volatile UInt32 *) io_map(cell[1], fPages * sizeof(UInt64), 0);
++    chosen->release();
++    fLock = IOLockAlloc();
++    if (!fEntries || !fLock)
++	return false;
++
++    for (page = 0; page < fPages; page++)
++	setEntry(page, 0);
++    for (page = fPages; page > kLowPages; ) {
++	page -= 1 << kMaxOrder;
++	link(page, kMaxOrder);
++    }
++    forget(0, fPages);
++
++    fIsSystem = true;
++    IOLog("IOTCEMapper: %ld MB of DMA addresses from 0x%x on, I/O at 0x%qx, 64-bit addresses %s\n",
++	(unsigned long)((fPages - kLowPages) >> 8), kLowPages << 12, ml_io_address(0x80000000ULL),
++	fBypass ? "go around the table" : "do not go around the table");
++    return true;
++}
++
++void IOTCEMapper::free()
++{
++    if (fLock) {
++	IOLockFree(fLock);
++	fLock = 0;
++    }
++    super::free();
++}
++
++// A device never sees half of a change: the permission bits are in the low word
++void IOTCEMapper::setEntry(UInt32 page, UInt64 entry)
++{
++    if (entry & kTCEValid) {
++	fEntries[2 * page] = (UInt32)(entry >> 32);
++	OSSynchronizeIO();
++	fEntries[2 * page + 1] = (UInt32) entry;
++    } else {
++	fEntries[2 * page + 1] = (UInt32) entry;
++	OSSynchronizeIO();
++	fEntries[2 * page] = (UInt32)(entry >> 32);
++    }
++}
++
++UInt64 IOTCEMapper::getEntry(UInt32 page) const
++{
++    return ((UInt64) fEntries[2 * page] << 32) | fEntries[2 * page + 1];
++}
++
++void IOTCEMapper::link(UInt32 page, UInt32 order)
++{
++    UInt32 next = fFree[order];
++
++    if (next)
++	setEntry(next, freeEntry(order, page, freeNext(getEntry(next))));
++    setEntry(page, freeEntry(order, 0, next));
++    fFree[order] = page;
++}
++
++void IOTCEMapper::unlink(UInt32 page, UInt32 order)
++{
++    UInt64 entry = getEntry(page);
++    UInt32 prev = freePrev(entry), next = freeNext(entry);
++
++    if (prev)
++	setEntry(prev, freeEntry(order, freePrev(getEntry(prev)), next));
++    else
++	fFree[order] = next;
++    if (next)
++	setEntry(next, freeEntry(order, prev, freeNext(getEntry(next))));
++    setEntry(page, 0);
++}
++
++// The bridge drops what it has read of these entries; ml_io_write_double_64 lets every store before it go first
++void IOTCEMapper::forget(UInt32 page, UInt32 count)
++{
++    if (count > kKillOneMax)
++	ml_io_write_double_64(fKillRegister, kKillEndpoint | fEndpoint);
++    else for (; count; page++, count--)
++	ml_io_write_double_64(fKillRegister, kKillOne | ((UInt64) page << 12) | fEndpoint);
++}
++
++void IOTCEMapper::check(ppnum_t addr, IOItemCount offset, IOItemCount count) const
++{
++    if (addr < kLowPages || addr >= fPages || offset + count > fPages - addr)
++	panic("IOTCEMapper: pages 0x%x + 0x%lx, 0x%lx are not of the table", addr, offset, count);
++}
++
++static UInt32 orderOf(IOItemCount pages)
++{
++    UInt32 order = 0;
++
++    while ((1UL << order) < pages)
++	order++;
++    return order;
++}
++
++ppnum_t IOTCEMapper::iovmAlloc(IOItemCount pages)
++{
++    UInt32 order, found, page;
++
++    if (!pages || pages > (1 << kMaxOrder))
++	panic("IOTCEMapper: 0x%lx pages in one piece", pages);
++    order = orderOf(pages);
++
++    IOLockLock(fLock);
++    for (;;) {
++	for (found = order; found <= kMaxOrder && !fFree[found]; found++)
++	    ;
++	if (found <= kMaxOrder)
++	    break;
++	fSleepers++;
++	IOLockSleep(fLock, fFree, THREAD_UNINT);
++	fSleepers--;
++    }
++    page = fFree[found];
++    unlink(page, found);
++    while (found > order) {
++	found--;
++	link(page + (1 << found), found);
++    }
++    IOLockUnlock(fLock);
++
++    return page;
++}
++
++void IOTCEMapper::iovmFree(ppnum_t addr, IOItemCount pages)
++{
++    UInt32 order, page = addr, pair, i;
++    UInt64 entry;
++
++    if (!pages)
++	return;
++    check(addr, 0, pages);
++    order = orderOf(pages);
++
++    for (i = 0; i < pages; i++)
++	setEntry(page + i, 0);
++    forget(page, pages);
++
++    IOLockLock(fLock);
++    for (; order < kMaxOrder; order++) {
++	pair = page ^ (1 << order);
++	entry = getEntry(pair);
++	if (!(entry & kFree) || (entry & kTCEValid) || freeOrder(entry) != order)
++	    break;
++	unlink(pair, order);
++	if (pair < page)
++	    page = pair;
++    }
++    link(page, order);
++    if (fSleepers)
++	IOLockWakeup(fLock, fFree, /* oneThread */ false);
++    IOLockUnlock(fLock);
++}
++
++void IOTCEMapper::iovmInsert(ppnum_t addr, IOItemCount offset, ppnum_t page)
++{
++    check(addr, offset, 1);
++    setEntry(addr + offset, ((UInt64) page << 12) | kTCEValid);
++    forget(addr + offset, 1);
++}
++
++void IOTCEMapper::iovmInsert(ppnum_t addr, IOItemCount offset,
++			     ppnum_t *pageList, IOItemCount pageCount)
++{
++    IOItemCount i;
++
++    check(addr, offset, pageCount);
++    for (i = 0; i < pageCount; i++)
++	setEntry(addr + offset + i, ((UInt64) pageList[i] << 12) | kTCEValid);
++    forget(addr + offset, pageCount);
++}
++
++void IOTCEMapper::iovmInsert(ppnum_t addr, IOItemCount offset,
++			     upl_page_info_t *pageList, IOItemCount pageCount)
++{
++    IOItemCount i;
++
++    check(addr, offset, pageCount);
++    for (i = 0; i < pageCount; i++)
++	setEntry(addr + offset + i, ((UInt64) pageList[i].phys_addr << 12) | kTCEValid);
++    forget(addr + offset, pageCount);
++}
++
++// From 2GB on are the devices' own registers and memory. Below 512MB no address is given out: there a 32-bit physical
++// address is what the firmware speaks of, its frame buffer or the device tree
++addr64_t IOTCEMapper::mapAddr(IOPhysicalAddress addr)
++{
++    UInt32 page = addr >> 12;
++    UInt64 entry;
++
++    if (addr >> 31)
++	return ml_io_address(addr);
++    if (page < kLowPages)
++	return addr;
++    entry = (page < fPages) ? getEntry(page) : 0;
++    if (!(entry & kTCEValid))
++	panic("IOTCEMapper: address 0x%lx is not mapped", (unsigned long) addr);
++    return (entry & ~0xfffULL) | (addr & 0xfff);
++}
++
++bool IOTCEMapper::getBypassMask(addr64_t *maskP) const
++{
++    if (!fBypass)
++	return false;
++    *maskP = fBypass;
++    return true;
++}
+--- /dev/null
++++ b/iokit/Kernel/ppc/IOTCEMapper.h
+@@ -0,0 +1,65 @@
++/*
++ * The system mapper for a PCI Express host bridge of a POWER8 (PHB3): a table of translation control entries (TCEs), 8
++ * bytes for each 4K page, stands between the 32-bit addresses devices use and all of memory, as a G5's DART does.
++ *
++ * The firmware has made the table and given it to the bridge. /chosen says where they are, in 32-bit cells:
++ *   powernv,dma-table   0, 1  physical address of the table, below 2GB
++ *                       2     entries, a power of two, at most 2GB of pages
++ *                       3     the endpoint number (PE) the devices behind the bridge have
++ *                       4, 5  physical address of the bridge's register that drops cached entries (PHB_TCE_KILL)
++ *                       6, 7  what is added to a physical address for a device with 64-bit addresses to go around the
++ *                             table, 0 when nothing does
++ */
++#ifndef _IOTCEMAPPER_H
++#define _IOTCEMAPPER_H
++
++#include <IOKit/IOMapper.h>
++#include <IOKit/IOLocks.h>
++
++class IOTCEMapper : public IOMapper
++{
++    OSDeclareDefaultStructors(IOTCEMapper);
++
++private:
++    enum {
++	kLowPages  = 0x20000000 >> 12,	// never given out, see mapAddr
++	kMaxOrder  = 17,		// 512M in one piece
++    };
++
++    volatile UInt32 *	fEntries;	// two each, the high word first
++    UInt32		fPages;
++    UInt32		fEndpoint;
++    addr64_t		fKillRegister;
++    addr64_t		fBypass;
++    IOLock *		fLock;
++    UInt32		fSleepers;
++    UInt32		fFree[kMaxOrder + 1];	// first page of the first free block of 1 << n pages
++
++    void setEntry(UInt32 page, UInt64 entry);
++    UInt64 getEntry(UInt32 page) const;
++    void link(UInt32 page, UInt32 order);
++    void unlink(UInt32 page, UInt32 order);
++    void forget(UInt32 page, UInt32 count);
++    void check(ppnum_t addr, IOItemCount offset, IOItemCount count) const;
++
++    virtual bool initHardware(IOService * provider);
++    virtual void free();
++
++public:
++    // false, and nothing done, where the firmware has made no table
++    static bool startForPlatform(IOService * platform);
++
++    virtual ppnum_t iovmAlloc(IOItemCount pages);
++    virtual void iovmFree(ppnum_t addr, IOItemCount pages);
++
++    virtual void iovmInsert(ppnum_t addr, IOItemCount offset, ppnum_t page);
++    virtual void iovmInsert(ppnum_t addr, IOItemCount offset,
++                            ppnum_t *pageList, IOItemCount pageCount);
++    virtual void iovmInsert(ppnum_t addr, IOItemCount offset,
++                            upl_page_info_t *pageList, IOItemCount pageCount);
++
++    virtual addr64_t mapAddr(IOPhysicalAddress addr);
++    virtual bool getBypassMask(addr64_t *maskP) const;
++};
++
++#endif /* _IOTCEMAPPER_H */
+--- a/iokit/conf/files.ppc
++++ b/iokit/conf/files.ppc
+@@ -1,6 +1,7 @@
+ 
+ iokit/Kernel/ppc/IOAsmSupport.s					standard
+ iokit/Kernel/ppc/IODBDMA.cpp					optional iokitcpp
++iokit/Kernel/ppc/IOTCEMapper.cpp				optional iokitcpp
+ iokit/Kernel/ppc/IOSharedLock.s					standard
+ 
+ iokit/Families/IONVRAM/IONVRAMController.cpp			optional iokitcpp

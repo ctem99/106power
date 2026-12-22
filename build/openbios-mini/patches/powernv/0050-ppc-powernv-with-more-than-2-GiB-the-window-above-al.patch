@@ -1,0 +1,298 @@
+From 35c0cdc06268b9593429dc0d1b04675b645d72ea Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 18:34:09 +0300
+Subject: [PATCH] ppc/powernv: with more than 2 GiB, the window above all RAM
+ and a DMA table
+
+Memory from 2 to 4 GiB lay under a G5's I/O hole and was left out, and with
+more than 2 GiB no bridge got a window a 32-bit kernel reaches. The bridge
+with the display, else the first one with a device, now gets its window above all
+RAM, 2 GiB from a multiple of 4 GiB, so that the low 32 bits stay the bus
+address. Its devices reach memory by a table of 4 KiB pages the kernel fills
+in, and with address bit 59 all of it. /chosen says where both are, in
+powernv,io-window and powernv,dma-table; the kernel gets the memory from 2 to
+4 GiB, and the RAM frame buffer's when a card has the display. Nothing changes
+up to 2 GiB.
+---
+ arch/ppc/powernv/macosx.c |  18 ++++--
+ arch/ppc/powernv/pci.c    | 124 +++++++++++++++++++++++++++++++-------
+ arch/ppc/powernv/pci.h    |  10 +++
+ 3 files changed, 124 insertions(+), 28 deletions(-)
+
+diff --git a/arch/ppc/powernv/macosx.c b/arch/ppc/powernv/macosx.c
+index dc02092..27a8971 100644
+--- a/arch/ppc/powernv/macosx.c
++++ b/arch/ppc/powernv/macosx.c
+@@ -527,9 +527,12 @@ split(struct bank *b, int n)
+  * in address order, tree970.c), banks that touch joined (BootX-81 main.c
+  * lines 984-995). Left out are the ranges of the entry table (skiboot, its
+  * tree, the payload), OpenBIOS, which a kernel that returns comes back to,
+- * the frame buffer, and the RAM at the addresses of a G5's I/O hole: xnu
+- * maps the hole as I/O next to the banks and panics when a bank is there
+- * (xnu-1228.15.4 osfmk/ppc/pmap.c lines 311-332, 552). The initrd's memory
++ * the frame buffer where it is RAM, and the DMA table. The RAM at the
++ * addresses of a G5's I/O hole is given where the devices' window is above
++ * all RAM (/chosen powernv,io-window, pci.c): the kernel must know of it.
++ * Without a window there it is left out, for xnu maps the hole as I/O next to
++ * the banks and panics when a bank is there (xnu-1228.15.4 osfmk/ppc/pmap.c
++ * lines 311-332, 552). The initrd's memory
+  * is the kernel's: it has been copied out. The driver package and the disk
+  * stay in the first bank, as the kernel does: xnu takes as free only what
+  * lies above topOfKernelData (place). When there are more banks than
+@@ -559,8 +562,13 @@ set_banks(struct boot_args *args)
+         n = cut(b, n, powernv_reserved[i].base,
+                 powernv_reserved[i].base + powernv_reserved[i].size);
+     n = cut(b, n, POWERNV_PAYLOAD_BASE, POWERNV_OF_END);
+-    n = cut(b, n, FB_BASE, FB_BASE + FB_SIZE);
+-    n = cut(b, n, IO_HOLE_BASE, IO_HOLE_END);
++    if (!powernv_io.window || !powernv_display.rowbytes)
++        n = cut(b, n, FB_BASE, FB_BASE + FB_SIZE);
++    if (powernv_io.window)
++        n = cut(b, n, powernv_io.table,
++                (uint64_t)powernv_io.table + powernv_io.table_size);
++    else
++        n = cut(b, n, IO_HOLE_BASE, IO_HOLE_END);
+     n = split(b, n);
+     while (n > XNU_MEM_REGIONS) {
+         int least = 1;
+diff --git a/arch/ppc/powernv/pci.c b/arch/ppc/powernv/pci.c
+index 841d801..5f034b9 100644
+--- a/arch/ppc/powernv/pci.c
++++ b/arch/ppc/powernv/pci.c
+@@ -39,6 +39,7 @@
+ 
+ #include "config.h"
+ #include "libopenbios/bindings.h"
++#include "libopenbios/ofmem.h"
+ #include "libc/string.h"
+ #include "libc/vsprintf.h"
+ #include "powernv/powernv.h"
+@@ -52,6 +53,7 @@
+ #define OPAL_PCI_SET_PE			31
+ #define OPAL_PCI_SET_PELTV		32
+ #define OPAL_PCI_MAP_PE_DMA_WINDOW	44
++#define OPAL_PCI_MAP_PE_DMA_WINDOW_REAL	45
+ #define OPAL_XSCOM_READ			65
+ #define OPAL_XSCOM_WRITE		66
+ 
+@@ -113,6 +115,7 @@ struct fn {
+ };
+ 
+ struct powernv_display powernv_display;
++struct powernv_io powernv_io;
+ 
+ /************************************************************************/
+ /*	OPAL and the registers						*/
+@@ -385,10 +388,10 @@ write_bars(const struct phb *phb, struct fn *bus)
+     }
+ }
+ 
+-/* the bridge's 32-bit window to 0x80000000: the BAR off, moved, on, then the
+-   window's base in the bridge */
++/* the bridge's 32-bit window to a processor address: the BAR off, moved, on,
++   then the window's base in the bridge */
+ static int
+-move_window(struct phb *phb)
++move_window(struct phb *phb, uint64_t to)
+ {
+     int failed = 0;
+     uint64_t en = xscom_read(phb, PBCQ_BAR_EN, &failed);
+@@ -400,15 +403,15 @@ move_window(struct phb *phb)
+         (~mask >> 14) + 1 != 0x80000000ULL || phb->pci != LOW_WINDOW)
+         return 0;
+     xscom_write(phb, PBCQ_BAR_EN, en & ~PBCQ_BAR_EN_MMIO1, &failed);
+-    xscom_write(phb, PBCQ_MMIO_BAR1, LOW_WINDOW << 14, &failed);
++    xscom_write(phb, PBCQ_MMIO_BAR1, to << 14, &failed);
+     xscom_write(phb, PBCQ_BAR_EN, en, &failed);
+     /* last: QEMU maps the window when this register changes, if the BAR is
+        on by then (hw/pci-host/pnv_phb3.c pnv_phb3_check_m32) */
+     powernv_ci_write(phb->regs >> 32, (uint32_t)phb->regs + PHB_M32_BASE_ADDR,
+-                     LOW_WINDOW >> 32, (uint32_t)LOW_WINDOW, 8);
++                     to >> 32, (uint32_t)to, 8);
+     if (failed)
+         return 0;
+-    phb->cpu = LOW_WINDOW;
++    phb->cpu = to;
+     return 1;
+ }
+ 
+@@ -835,6 +838,74 @@ open_dma(const struct phb *phb)
+                (uint32_t)ram_end());
+ }
+ 
++/*
++ * With memory above 2 GiB, for the bridge whose devices a kernel uses. A
++ * 32-bit bus address reaches 4 GiB, and from 0x80000000 on the bridge takes
++ * it for its own window. So the endpoint's window 0 is a table of 4 KiB pages
++ * for the 2 GiB below, empty: the kernel enters the pages a device is to
++ * reach, as it does in a G5's DART. Window 1, the bus addresses with bit 59
++ * set, is all memory without a table, for devices with 64-bit addresses.
++ * /chosen tells the kernel of the table, in 32-bit cells: its address (2),
++ * its entries, the endpoint, the bridge's register that drops what it has
++ * read of it (2), what an address needs for window 1 (2).
++ */
++#define HIGH_TCE_SHIFT		12
++#define HIGH_TABLE		((uint32_t)(LOW_WINDOW >> HIGH_TCE_SHIFT) * 8)
++#define BYPASS_HI		0x08000000	/* bit 59 */
++
++static void
++high_dma(const struct phb *phb)
++{
++    uint64_t kill = phb->regs + PHB_TCE_KILL, size = 1ULL << 24;
++    uint64_t pe[7] = { phb->opal_id, DMA_PE, 0, 0, 0, 0, 1 };
++    phys_addr_t table = ofmem_claim_phys(-1, HIGH_TABLE, HIGH_TABLE);
++    uint64_t window[7] = { phb->opal_id, DMA_PE, DMA_PE << 1, 1, table,
++                           HIGH_TABLE, 1ULL << HIGH_TCE_SHIFT };
++    uint64_t all[7] = { phb->opal_id, DMA_PE, DMA_PE << 1 | 1,
++                        (uint64_t)BYPASS_HI << 32 };
++    uint32_t cells[8] = { 0, table, HIGH_TABLE / 8, DMA_PE, kill >> 32,
++                          (uint32_t)kill, BYPASS_HI, 0 };
++    int rc;
++
++    if (table == (phys_addr_t)-1) {
++        printk("pci: no memory for the DMA table\n");
++        return;
++    }
++    memset((void *)(uint32_t)table, 0, HIGH_TABLE);
++    asm volatile("sync");
++    while (size < ram_end())
++        size <<= 1;
++    all[4] = size;
++    rc = opal7(OPAL_PCI_SET_PE, pe);
++    if (!rc)
++        rc = opal(OPAL_PCI_SET_PELTV, phb->opal_id, DMA_PE, DMA_PE, 1);
++    if (!rc)
++        rc = opal7(OPAL_PCI_MAP_PE_DMA_WINDOW, window);
++    powernv_ci_write(phb->regs >> 32, (uint32_t)phb->regs + PHB_TCE_KILL,
++                     PHB_TCE_KILL_ALL_HI, 0, 8);
++    if (rc) {
++        printk("pci: bridge %d: OPAL gives no DMA window, %d\n",
++               (int)phb->opal_id, rc);
++        return;
++    }
++    rc = opal7(OPAL_PCI_MAP_PE_DMA_WINDOW_REAL, all);
++    if (rc) {
++        printk("pci: bridge %d: OPAL gives no window without a table, %d\n",
++               (int)phb->opal_id, rc);
++        cells[6] = 0;
++    }
++    powernv_io.table = table;
++    powernv_io.table_size = HIGH_TABLE;
++    powernv_io.window = phb->cpu;
++    set_property(find_dev("/chosen"), "powernv,dma-table", (char *)cells,
++                 sizeof(cells));
++    set_property(find_dev("/chosen"), "powernv,io-window",
++                 (char *)&powernv_io.window, sizeof(powernv_io.window));
++    printk("pci: bridge %d: DMA by a table at 0x%x, %s\n", (int)phb->opal_id,
++           (uint32_t)table, rc ? "32-bit addresses only" :
++           "and to all RAM with address bit 59");
++}
++
+ /*
+  * The four legacy interrupts to the thread this runs on, the one that starts
+  * the kernel. They reach it once its presenter lets their priority through:
+@@ -894,10 +965,10 @@ set_display(const struct phb *phb)
+         { 4, 0x41 },
+     };
+     const struct fn *f = find_class(phb->devices, 3);
+-    uint32_t fb = 0, regs = 0, i, k;
++    uint32_t fb = 0, regs = 0, i, k, hi = phb->cpu >> 32;
+     int b;
+ 
+-    if (!f || phb->cpu != phb->pci)
++    if (!f || (uint32_t)phb->cpu != phb->pci)
+         return;
+     for (i = 0; i < sizeof(bochs_cards) / sizeof(bochs_cards[0]); i++)
+         if (bochs_cards[i].id == f->id)
+@@ -915,12 +986,12 @@ set_display(const struct phb *phb)
+     if (!fb || !regs)
+         return;
+     if (bochs_cards[i].byteorder)
+-        powernv_ci_write(0, regs + 0x604, 0, 0xbebebebe, 4);
++        powernv_ci_write(hi, regs + 0x604, 0, 0xbebebebe, 4);
+     for (k = 0; k < sizeof(mode) / sizeof(mode[0]); k++)
+-        powernv_ci_write(0, regs + 0x500 + 2 * mode[k][0], 0,
++        powernv_ci_write(hi, regs + 0x500 + 2 * mode[k][0], 0,
+                          (mode[k][1] & 0xff) << 8 | mode[k][1] >> 8, 2);
+     for (k = 0; k < DISPLAY_WIDTH * DISPLAY_HEIGHT * 4; k += 8)
+-        powernv_ci_write(0, fb + k, 0, 0, 8);
++        powernv_ci_write(hi, fb + k, 0, 0, 8);
+     powernv_display.base = fb;
+     powernv_display.rowbytes = DISPLAY_WIDTH * 4;
+     powernv_display.width = DISPLAY_WIDTH;
+@@ -986,6 +1057,7 @@ powernv_pci_init(void)
+     struct phb *phbs = NULL, *low = NULL;
+     int root, c, n = 0, i;
+     uint32_t last;
++    uint64_t window = LOW_WINDOW;
+ 
+     if (!fdt || !powernv_table.opal_call)
+         return;
+@@ -1009,17 +1081,20 @@ powernv_pci_init(void)
+         phbs[i].devices = scan_bus(&phbs[i], 0, 1, &last);
+         size_windows(phbs[i].devices);
+     }
+-    if (powernv_table.ram_size <= LOW_WINDOW) {
+-        for (i = 0; i < n && !low; i++)
+-            if (find_class(phbs[i].devices, 3))
+-                low = &phbs[i];
+-        for (i = 0; i < n && !low; i++)
+-            if (find_class(phbs[i].devices, 0xff))
+-                low = &phbs[i];
+-        if (low && !move_window(low)) {
+-            printk("pci: bridge %d keeps its window\n", (int)low->opal_id);
+-            low = NULL;
+-        }
++    /* Memory up to 2 GiB leaves 0x80000000 on to the window. Above more it
++       lies 2 GiB from a multiple of 4 GiB: the low 32 bits stay the bus
++       address, all a kernel with 32-bit addresses carries of a device's */
++    if (ram_end() > LOW_WINDOW)
++        window += (ram_end() + 0xffffffffULL) & ~0xffffffffULL;
++    for (i = 0; i < n && !low; i++)
++        if (find_class(phbs[i].devices, 3))
++            low = &phbs[i];
++    for (i = 0; i < n && !low; i++)
++        if (find_class(phbs[i].devices, 0xff))
++            low = &phbs[i];
++    if (low && !move_window(low, window)) {
++        printk("pci: bridge %d keeps its window\n", (int)low->opal_id);
++        low = NULL;
+     }
+     for (i = 0; i < n; i++) {
+         struct phb *phb = &phbs[i];
+@@ -1054,7 +1129,10 @@ powernv_pci_init(void)
+         printk("pci: bridge %d, %d device(s), window 0x%x%08x\n",
+                (int)phb->opal_id, count_fns(phb->devices),
+                (uint32_t)(phb->cpu >> 32), (uint32_t)phb->cpu);
+-        open_dma(phb);
++        if (phb == low && window != LOW_WINDOW)
++            high_dma(phb);
++        else
++            open_dma(phb);
+         route_pins(phb);
+     }
+ }
+diff --git a/arch/ppc/powernv/pci.h b/arch/ppc/powernv/pci.h
+index fa300e8..aff5034 100644
+--- a/arch/ppc/powernv/pci.h
++++ b/arch/ppc/powernv/pci.h
+@@ -27,6 +27,16 @@ struct powernv_display {
+ 
+ extern struct powernv_display powernv_display;
+ 
++/* With memory above 2 GiB: where the processor finds the window of the
++   bridge a kernel uses, its bus addresses 0x80000000 and up, and the table
++   that takes a device's 32-bit addresses to all of memory (pci.c high_dma).
++   Both 0 with less memory, and without a device */
++struct powernv_io {
++    uint64_t window;
++    uint32_t table, table_size;
++};
++extern struct powernv_io powernv_io;
++
+ /* tree970.c: a root child of skiboot's tree as a root child here; and the phandle here
+    of an interrupt source controller of skiboot's tree, 0 for none */
+ extern phandle_t powernv_tree970_copy(int fdt_node);
+-- 
+2.54.0 (Apple Git-157)
+

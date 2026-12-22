@@ -219,9 +219,10 @@ def segesid(p):
 
 def undo_segesid(p):
     # the words of segesid() above, as they are in the source, and rldicr r9,r9,0,35 behind them
+    # cmplwi r17,63 in the source, r17,31 with patches/0108-slb-of-32-entries.patch
     at = p.find('undo segesid', 'hpfLoadSeg64 of handlePF', '_handlePF',
                 [(0xEA130000, 0xFFFF0003), 0x7BA807C6, 0x79CA07C6, 0x7E0380F8, 0x38000001, 0x7C710074, 0x7D8C2278,
-                 0x7D09F378, 0x2811003F, 0x792900E4], 0x1000)
+                 0x7D09F378, (0x2811001F, 0xFFFFFFDF), 0x792900E4], 0x1000)
     p.write('undo segesid', 'ESID, bits 36:63 kept', '_handlePF', at + 36, [NOP])
 
 

@@ -11,14 +11,18 @@
  * 1 PiB, beyond the 32-bit page numbers of xnu-1228 (osfmk/mach/vm_types.h line 68), so ci.s reaches them by real address
  * with the cache-inhibited loads and stores of hypervisor state; the kernel must run with MSR[HV] set, as the port's does.
  *
- * The window must lie where the kernel can map it, below 4 GiB and at equal PCI and processor addresses; the layer puts one
- * bridge's there. A bridge whose window lies elsewhere is left alone, with a line in the log.
+ * The window must lie where the kernel can map it: below 4 GiB at equal PCI and processor addresses, or, with memory above
+ * 2 GiB, where the kernel's system mapper says that these PCI addresses are (src/p6-xnu/patches/1401, 1402); the layer puts
+ * one bridge's there. A bridge whose window lies elsewhere is left alone, with a line in the log.
  *
- * DMA: the layer (0031) has put every device into one partitionable endpoint and shown it all RAM at bus addresses equal to
- * its own, so IOKit's physical addresses go into a device as they are. The legacy interrupts are PowerNVXICS's.
+ * DMA: up to 2 GiB of memory the layer (0031) has put every device into one partitionable endpoint and shown it all RAM at
+ * bus addresses equal to its own, so IOKit's physical addresses go into a device as they are. With more, the system mapper
+ * enters the pages in the bridge's table (0050) and IOKit gives the drivers bus addresses. The legacy interrupts are
+ * PowerNVXICS's.
  * Not here: MSI, error (EEH) handling.
  */
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMapper.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/OSByteOrder.h>
 #include "PowerNVPCI.h"
@@ -47,6 +51,17 @@ static const UInt32 *cells(IOService *provider, const char *name, unsigned int c
     return (const UInt32 *)data->getBytesNoCopy();
 }
 
+/* PCI memory from bus on is what the kernel maps when a driver asks for these addresses */
+static bool reached(UInt32 high, UInt32 low, UInt32 bus)
+{
+    if (low != bus)
+        return false;
+    if (!high)
+        return true;
+    IOMapper::checkForSystemMapper();
+    return IOMapper::gSystem && IOMapper::gSystem->mapAddr(bus) == ((addr64_t)high << 32 | low);
+}
+
 bool org_106power_PowerNVPCI::start(IOService *provider)
 {
     const UInt32 *reg = cells(provider, "reg", 3);
@@ -60,7 +75,7 @@ bool org_106power_PowerNVPCI::start(IOService *provider)
     }
     regsHigh = reg[0];
     regsLow = reg[1];
-    if (ranges[3] || ranges[4] != ranges[2] || ranges[5]) {
+    if (ranges[5] || !reached(ranges[3], ranges[4], ranges[2])) {
         IOLog("PowerNVPCI: bridge at 0x%lx%08lx: its window at 0x%lx%08lx is out of this kernel's reach\n",
               (unsigned long)regsHigh, (unsigned long)regsLow, (unsigned long)ranges[3], (unsigned long)ranges[4]);
         return false;
@@ -72,8 +87,9 @@ bool org_106power_PowerNVPCI::start(IOService *provider)
     reservedPE = pe ? pe[0] : 0;
     if (!(lock = IOSimpleLockAlloc()))
         return false;
-    IOLog("PowerNVPCI: bridge at 0x%lx%08lx, buses %d to %d, window 0x%08lx + 0x%lx\n", (unsigned long)regsHigh,
-          (unsigned long)regsLow, firstBus, lastBus, (unsigned long)windowStart, (unsigned long)windowLength);
+    IOLog("PowerNVPCI: bridge at 0x%lx%08lx, buses %d to %d, window 0x%08lx + 0x%lx at 0x%lx%08lx\n",
+          (unsigned long)regsHigh, (unsigned long)regsLow, firstBus, lastBus, (unsigned long)windowStart,
+          (unsigned long)windowLength, (unsigned long)ranges[3], (unsigned long)ranges[4]);
     if (!super::start(provider)) {
         IOLog("PowerNVPCI: IOPCIBridge did not start\n");
         return false;

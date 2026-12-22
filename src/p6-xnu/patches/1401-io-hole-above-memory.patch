@@ -1,0 +1,341 @@
+A G5 has no memory from 2 to 4 GiB of its physical addresses: its I/O is there, and xnu knows it. pmap.c maps the hole as I/O
+next to the banks of memory, mappings.c takes its pages for I/O, and assembler code that reaches memory by its physical address
+tests bit 32 for it: bcopy_phys, copypv, the cache operations, ml_phys_read and ml_phys_write (osfmk/ppc/pmap.c, mappings.c,
+bcopy.s, movc.s, cache.s, machine_routines_asm.s, bsd/dev/ppc/mem.c). On a POWER8 a bridge's window can lie anywhere, and
+memory runs through these addresses.
+The hole now has a start, io_mem_window, 2 GiB as before. The firmware can name another one in /chosen, powernv,io-window, above
+all memory and with the same low 32 bits; each test asks for it. I/O addresses stay the 32-bit ones of the devices, in the
+device tree, in boot_args and in IOKit: io_map and io_map_spec add the rest (ml_io_address). ml_io_write_double_64 writes a
+register anywhere with stdcix.
+--- a/bsd/dev/ppc/mem.c
++++ b/bsd/dev/ppc/mem.c
+@@ -91,6 +91,7 @@
+ 
+ static caddr_t devzerobuf;
+ 
++extern addr64_t io_mem_window;		/* Physical address of the I/O hole, 2GB long */
+ extern boolean_t kernacc(off_t, size_t );
+ extern int setup_kmem;
+ 
+@@ -165,7 +166,7 @@ mmrw(dev, uio, rw)
+ 			if (setup_kmem == 0)
+ 				return(ENODEV);
+ 			vll = trunc_page_64(uio->uio_offset);
+-			if(((vll >> 31) == 1) || vll >= ((dgWork.dgFlags & enaDiagDM) ? mem_actual : max_mem))
++			if(((vll - io_mem_window) >> 31) == 0 || vll >= ((dgWork.dgFlags & enaDiagDM) ? mem_actual : max_mem))
+ 				goto fault;
+ 
+ 			if(dgWork.dgFlags & enaDiagDM) {			/* Can we really get all memory? */
+--- a/osfmk/ppc/bcopy.s
++++ b/osfmk/ppc/bcopy.s
+@@ -199,13 +199,18 @@ bcopy_phys1:									; enter from bcopy_physvir with pf64Bit in cr6 and parms in
+ 
+ bcopy_phys64:									; r9 = MSR with DP, VEC, and FP off
+             ori     r8,r9,lo16(MASK(MSR_DR))    ; make a copy with DR back on... this is what we return to caller
+-			srdi	r2,r3,31					; Get a 1 if source is in I/O memory
++			lis		r10,hi16(EXT(io_mem_window))	; Get the address of the I/O hole's address
++			ori		r10,r10,lo16(EXT(io_mem_window))
++			ld		r10,0(r10)					; Get the start of the I/O hole
++			sub		r2,r3,r10					; Get offset of source in it
++			sub		r10,r4,r10					; Get offset of sink in it
++			srdi	r2,r2,31					; Get a 0 if source is in I/O memory
+             li		r0,1						; Note - we use this in a couple places below
+-			srdi	r10,r4,31					; Get a 1 if sink is in I/O memory
++			srdi	r10,r10,31					; Get a 0 if sink is in I/O memory
+             std     r8,BCOPY_SF_MSR(r1)         ; save caller's MSR so we remember whether EE was on
+             rldimi	r9,r0,63,MSR_SF_BIT			; set SF on in MSR we will copy with
+-			cmpldi	cr0,r2,1					; Is source in I/O memory?
+-			cmpldi	cr7,r10,1					; Is sink in I/O memory?
++			cmpldi	cr0,r2,0					; Is source in I/O memory?
++			cmpldi	cr7,r10,0					; Is sink in I/O memory?
+             mtmsrd	r9							; turn 64-bit addressing on, data translation off
+             isync								; wait for it to happen
+ 			cror	cr7_eq,cr0_eq,cr7_eq		; See if either source or sink is in I/O area
+--- a/osfmk/ppc/cache.s
++++ b/osfmk/ppc/cache.s
+@@ -218,8 +218,11 @@ cache_op_join:								// here with r3=addr, r4=count, r5=phys flag, r0=bits
+         
+         bf--	pf64Bitb,cache_op_not64		// This is not a 64-bit machine
+        
+-        srdi	r12,r3,31					// Slide bit 32 to bit 63
+-        cmpldi	r12,1						// Are we in the I/O mapped area?
++        lis		r12,hi16(EXT(io_mem_window))	// Get the address of the I/O hole's address
++        ori		r12,r12,lo16(EXT(io_mem_window))
++        ld		r12,0(r12)					// Get the start of the I/O hole
++        sub		r12,r3,r12					// Get our offset in it
++        srdi.	r12,r12,31					// Are we in the I/O mapped area?
+         beqlr--								// No cache ops allowed here...
+         
+ cache_op_not64:
+@@ -297,8 +300,11 @@ _dcache_incoherent_io_store64:
+         
+         bf--	pf64Bitb,cache_ios_not64	// This is not a 64-bit machine
+        
+-        srdi	r12,r3,31					// Slide bit 32 to bit 63
+-        cmpldi	r12,1						// Are we in the I/O mapped area?
++        lis		r12,hi16(EXT(io_mem_window))	// Get the address of the I/O hole's address
++        ori		r12,r12,lo16(EXT(io_mem_window))
++        ld		r12,0(r12)					// Get the start of the I/O hole
++        sub		r12,r3,r12					// Get our offset in it
++        srdi.	r12,r12,31					// Are we in the I/O mapped area?
+         beqlr--								// No cache ops allowed here...
+         
+ cache_ios_not64:
+@@ -355,8 +361,11 @@ _dcache_incoherent_io_flush64:
+         
+         bf--	pf64Bitb,cache_iof_not64	// This is not a 64-bit machine
+        
+-        srdi	r12,r3,31					// Slide bit 32 to bit 63
+-        cmpldi	r12,1						// Are we in the I/O mapped area?
++        lis		r12,hi16(EXT(io_mem_window))	// Get the address of the I/O hole's address
++        ori		r12,r12,lo16(EXT(io_mem_window))
++        ld		r12,0(r12)					// Get the start of the I/O hole
++        sub		r12,r3,r12					// Get our offset in it
++        srdi.	r12,r12,31					// Are we in the I/O mapped area?
+         beqlr--								// No cache ops allowed here...
+         
+ cache_iof_not64:
+--- a/osfmk/ppc/io_map.c
++++ b/osfmk/ppc/io_map.c
+@@ -40,9 +40,30 @@
+ #include <ppc/Firmware.h>
+ #include <ppc/mappings.h>
+ #include <ppc/proc_reg.h>
++#include <ppc/machine_routines.h>
+ 
+ extern vm_offset_t	virtual_avail;
+ 
++/*
++ * The callers of io_map, the device tree, boot_args and IOKit's 32-bit physical addresses give I/O the addresses from 2GB
++ * on that the devices know. Its physical address is another one where the I/O hole is not there (pmap_find_iohole).
++ */
++addr64_t
++ml_io_address(addr64_t bus)
++{
++	if (((bus >> 31) == 1) && (io_mem_window != IO_MEM_WINDOW_NONE))
++		return io_mem_window | (bus & (IO_MEM_WINDOW_SIZE - 1));
++	return bus;
++}
++
++addr64_t
++ml_io_bus_address(addr64_t pa)
++{
++	if ((pa - io_mem_window) < IO_MEM_WINDOW_SIZE)
++		return (uint32_t)pa;
++	return pa;
++}
++
+ /*
+  * Allocate and map memory for devices that may need to be mapped 
+  * outside the usual physical memory. If phys_addr is NULL then
+@@ -71,7 +92,7 @@ io_map(vm_offset_t phys_addr, vm_size_t size, unsigned int flags)
+ 
+ 		(void) kmem_alloc_pageable(kernel_map, &start, size);	/* Get some virtual addresses to use */
+ 		
+-		(void)mapping_make(kernel_pmap, (addr64_t)start, (ppnum_t)(phys_addr >> 12), 
++		(void)mapping_make(kernel_pmap, (addr64_t)start, (ppnum_t)(ml_io_address(phys_addr) >> 12), 
+ 			mflags,					/* Map with requested cache mode */
+ 			(size >> 12), VM_PROT_READ|VM_PROT_WRITE);
+ 
+@@ -123,7 +144,7 @@ vm_offset_t io_map_spec(vm_offset_t phys_addr, vm_size_t size, unsigned int flag
+ 	size = round_page(size + (phys_addr - (phys_addr & -PAGE_SIZE)));	/* Extend the length to include it all */
+ 	start = pmap_boot_map(size);				/* Get me some virtual address */
+ 
+-	(void)mapping_make(kernel_pmap, (addr64_t)start, (ppnum_t)(phys_addr >> 12), 
++	(void)mapping_make(kernel_pmap, (addr64_t)start, (ppnum_t)(ml_io_address(phys_addr) >> 12), 
+ 		mflags,					/* Map with requested cache mode */
+ 		(size >> 12), VM_PROT_READ|VM_PROT_WRITE);
+ 
+--- a/osfmk/ppc/machine_routines.h
++++ b/osfmk/ppc/machine_routines.h
+@@ -186,6 +186,18 @@ extern void				ml_phys_write_double_64(
+ 							addr64_t paddr,
+ 							unsigned long long	 data);
+ 
++/* Write a device's double word with stdcix, for a real address outside the I/O hole */
++extern void				ml_io_write_double_64(
++							addr64_t paddr,
++							unsigned long long	 data);
++
++/* The physical address of an I/O address from 2GB to 4GB, where the I/O hole is elsewhere (io_map.c), and back */
++extern addr64_t			ml_io_address(
++							addr64_t bus);
++
++extern addr64_t			ml_io_bus_address(
++							addr64_t paddr);
++
+ /* Struct for ml_processor_register */
+ struct ml_processor_info {
+ 	cpu_id_t			cpu_id;
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -619,6 +619,34 @@ ml_phys_write_double_join:							; r3 = address to write (reg64_t), r4,r5 = data
+ 			b		rdwrpost						; Clean up and leave...
+ 
+ 
++/*
++ *	void ml_io_write_double_64(addr64_t paddr, unsigned long long data)
++ *
++ *	Writes a double word of a device at any real address: stdcix takes one in hypervisor state with MSR[DR] off (Power ISA
++ *	2.07B, Book III-S 4.4.1). The assembler does not know it.
++ */
++
++			.align	5
++			.globl	EXT(ml_io_write_double_64)
++
++LEXT(ml_io_write_double_64)
++			rldimi	r4,r3,32,0						; Combine address
++			rldimi	r6,r5,32,0						; Combine data
++			mfmsr	r8								; Save the MSR
++			li		r0,1							; Prepare for 64 bit
++			ori		r9,r8,lo16(MASK(MSR_EE)|MASK(MSR_DR))
++			xori	r9,r9,lo16(MASK(MSR_EE)|MASK(MSR_DR))	; Drop EE and DR
++			rldimi	r9,r0,63,MSR_SF_BIT				; Set SF bit (bit 0)
++			sync									; What was stored before comes first
++			mtmsrd	r9
++			isync
++			.long	0x7CC00000|(4<<11)|(1013<<1)	; stdcix r6,0,r4
++			sync
++			mtmsrd	r8								; Restore the MSR
++			isync
++			blr
++
++
+ 			.align	5
+ 
+ rdwrpre:	mfsprg	r12,2							; Get feature flags 
+@@ -632,9 +660,13 @@ rdwrpre:	mfsprg	r12,2							; Get feature flags
+ 			andc	r9,r10,r9						; Clear VEC, FP, DR, and EE
+ 			bf--	pf64Bitb,rdwrpre32				; Join 32-bit code...
+ 			
+-			srdi	r7,r3,31						; Get a 1 if address is in I/O memory
++			lis		r7,hi16(EXT(io_mem_window))		; Get the address of the I/O hole's address
++			ori		r7,r7,lo16(EXT(io_mem_window))
++			ld		r7,0(r7)						; Get the start of the I/O hole
++			sub		r7,r3,r7						; Get our offset in it
++			srdi	r7,r7,31						; Get a 0 if address is in I/O memory
+ 			rldimi	r9,r2,63,MSR_SF_BIT				; set SF bit (bit 0)
+-			cmpldi	cr7,r7,1						; Is source in I/O memory?
++			cmpldi	cr7,r7,0						; Is source in I/O memory?
+ 			mtmsrd	r9								; set 64-bit mode, turn off EE, DR, and IR
+ 			isync									; synchronize
+ 
+--- a/osfmk/ppc/mappings.c
++++ b/osfmk/ppc/mappings.c
+@@ -348,7 +348,7 @@ addr64_t mapping_make(pmap_t pmap, addr64_t va, ppnum_t pa, unsigned int flags,
+ 		if(!physent) {											/* Did we find the physical page? */
+ 			mflags |= mpBlock;									/* Force this to a block if no physent */
+ 			pattr = 0;											/* Assume normal, non-I/O memory */
+-			if((pa & 0xFFF80000) == 0x00080000) pattr = mmFlgCInhib | mmFlgGuarded;	/* If this page is in I/O range, set I/O attributes */
++			if((pa & 0xFFF80000) == (ppnum_t)(io_mem_window >> 12)) pattr = mmFlgCInhib | mmFlgGuarded;	/* If this page is in I/O range, set I/O attributes */
+ 		}
+ 		else pattr = ((physent->ppLink & (ppI | ppG)) >> 60);	/* Get the default attributes from physent */
+ 		
+--- a/osfmk/ppc/movc.s
++++ b/osfmk/ppc/movc.s
+@@ -1121,15 +1121,18 @@ copypv_nomapping:
+ // we'll set the pvNoCache flag, forcing use of non-caching bcopy_nc() to do the copy.
+ copypv_phys:
+ 		ld		r6,lgPMWvaddr(0)				// get physical memory window virtual address
++		lis		r3,hi16(EXT(io_mem_window))		// get the address of the I/O hole's address
++		ori		r3,r3,lo16(EXT(io_mem_window))
++		ld		r3,0(r3)						// get the start of the I/O hole
+ 		bf		pvPsnk,copypv_dstvirt			// is destination address virtual?
+-		cntlzd	r4,r30							// count leading zeros in destination address
+-		cmplwi	r4,32							// if it's 32, then it's in the I/O hole (2**30 to 2**31-1)
++		sub		r4,r30,r3						// get offset of destination address in the I/O hole
++		srdi.	r4,r4,31						// if it's below 2**31, then it's in the I/O hole
+ 		cror	pvNoCache,cr0_eq,pvNoCache		// use bcopy_nc for I/O hole locations		
+ 		add		r28,r30,r6						// relocate physical destination into physical window
+ copypv_dstvirt:
+ 		bf		pvPsrc,copypv_srcvirt			// is source address virtual?
+-		cntlzd	r4,r29							// count leading zeros in source address
+-		cmplwi	r4,32							// if it's 32, then it's in the I/O hole (2**30 to 2**31-1)
++		sub		r4,r29,r3						// get offset of source address in the I/O hole
++		srdi.	r4,r4,31						// if it's below 2**31, then it's in the I/O hole
+ 		cror	pvNoCache,cr0_eq,pvNoCache		// use bcopy_nc for I/O hole locations		
+ 		add		r27,r29,r6						// relocate physical source into physical window
+ copypv_srcvirt:
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -125,6 +125,7 @@
+ #include <ppc/lowglobals.h>
+ #include <ppc/limits.h>
+ #include <ddb/db_output.h>
++#include <pexpert/device_tree.h>
+ #include <machine/cpu_capabilities.h>
+ 
+ #include <vm/vm_protos.h> /* must be last */
+@@ -160,6 +161,7 @@ boolean_t	pmap_initialized = FALSE;
+ int ppc_max_pmaps;					/* Maximum number of concurrent address spaces allowed. This is machine dependent */	
+ addr64_t vm_max_address;			/* Maximum effective address supported */
+ addr64_t vm_max_physical;			/* Maximum physical address supported */
++addr64_t io_mem_window = IO_MEM_WINDOW_VADDR;	/* Physical address of the I/O hole; assembler code reads it with translation off */
+ 
+ /*
+  * Physical-to-virtual translations are handled by inverted page table
+@@ -333,6 +335,39 @@ pmap_map_iohole(addr64_t paddr, addr64_t size)
+ 	}	
+ }
+ 
++/*
++ * pmap_find_iohole(void)
++ *	A G5 has no memory from 2GB to 4GB, its I/O is there. Where the firmware has put the I/O elsewhere, above all memory,
++ *	it says so in /chosen, and the memory there is memory like any other. The low 32 bits stay: I/O addresses are 32 bits
++ *	wide in the device tree, in the PCI devices and in IOKit.
++ *	With memory in the hole and no word from the firmware there is no I/O hole at all.
++ *
++ */
++static void
++pmap_find_iohole(void)
++{
++	DTEntry chosen;
++	uint32_t *cell;
++	unsigned int size, region;
++	addr64_t window;
++
++	if ((DTLookupEntry(0, "/chosen", &chosen) == kSuccess) &&
++		(DTGetProperty(chosen, "powernv,io-window", (void **)&cell, &size) == kSuccess) && (size == 8)) {
++		window = ((addr64_t)cell[0] << 32) | cell[1];
++		if ((cell[1] != (uint32_t)IO_MEM_WINDOW_VADDR) || (window >> 44))	/* A page number has 32 bits */
++			panic("pmap_find_iohole: I/O at %016llX\n", window);
++		io_mem_window = window;
++	}
++
++	for (region = 0; region < (unsigned)pmap_mem_regions_count; region++) {
++		if (((addr64_t)pmap_mem_regions[region].mrStart << 12) < (io_mem_window + IO_MEM_WINDOW_SIZE) &&
++			(((addr64_t)pmap_mem_regions[region].mrEnd + 1) << 12) > io_mem_window) {
++			io_mem_window = IO_MEM_WINDOW_NONE;
++			break;
++		}
++	}
++}
++
+ /*
+  *	Bootstrap the system enough to run with virtual memory.
+  *	Map the kernel's code and data, and allocate the system page table.
+@@ -549,7 +584,9 @@ pmap_bootstrap(uint64_t msize, vm_offset_t *first_avail, unsigned int kmapsize)
+ 
+ 		pmap_map_physical();								/* Block map physical memory into the window */
+ 		
+-		pmap_map_iohole(IO_MEM_WINDOW_VADDR, IO_MEM_WINDOW_SIZE);
++		pmap_find_iohole();									/* Where it is */
++		if (io_mem_window != IO_MEM_WINDOW_NONE)
++			pmap_map_iohole(io_mem_window, IO_MEM_WINDOW_SIZE);
+ 															/* Block map the I/O hole */
+ 	}
+ 
+--- a/osfmk/ppc/pmap.h
++++ b/osfmk/ppc/pmap.h
+@@ -257,8 +257,11 @@ extern pmapTransTab *pmapTrans;			/* Space to pmap translate table */
+ #define PHYS_MEM_WINDOW_VADDR	0x0000000100000000ULL
+ #define IO_MEM_WINDOW_VADDR		0x0000000080000000ULL
+ #define IO_MEM_WINDOW_SIZE		0x0000000080000000ULL
++#define IO_MEM_WINDOW_NONE		0xFFFFFFFF80000000ULL	/* An io_mem_window no address lies in */
+ #define pmapSmallBlock 65536
+ 
++extern addr64_t	io_mem_window;			/* Physical address of the I/O hole, IO_MEM_WINDOW_SIZE long */
++
+ #define pmap_kernel()			(kernel_pmap)
+ #define	pmap_resident_count(pmap)	((pmap)->stats.resident_count)
+ #define	pmap_resident_max(pmap)		((pmap)->stats.resident_max)
