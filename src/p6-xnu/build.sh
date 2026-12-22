@@ -78,36 +78,38 @@ dir=$(cd "$(dirname "$dir")" && pwd)/$(basename "$dir")
 src=$dir/$tag obj=$dir/$tag.obj sym=$dir/$tag.sym
 if [ -e "$dir" ] && [ ! -f "$dir/basis" ]; then fail "$dir is not from build.sh"; fi
 
-# take LOCK [try]: one run at a time; a lock whose process is gone is taken over
+# take LOCK [try]: one run at a time, by the kernel's lock on the file, which lasts as long as this shell or a compiler it started
+# has descriptor 9 open: a run that was killed or a Mac that restarted leaves none behind. Whoever holds it removes the file.
 take() {
-  local holder told=''
-  until mkdir "$1" 2> /dev/null; do
-    [ -d "$1" ] || fail "cannot make $1"
-    holder=$(cat "$1/pid" 2> /dev/null || true)
-    if [ -n "$holder" ] && ! kill -0 "$holder" 2> /dev/null; then rm -rf "${1:?}"; continue; fi
-    if [ "${2:-}" = try ]; then return 1; fi
-    [ -n "$told" ] || { echo "build: waiting for process $holder, which builds in ${1%.lock}" >&2; told=yes; }
-    sleep 2
+  while :; do
+    exec 9> "$1" || fail "cannot make $1"
+    if ! /usr/bin/lockf -s -t 0 9; then
+      [ "${2:-}" != try ] || return 1
+      echo "build: waiting for the run that builds in ${1%.lock}" >&2
+      /usr/bin/lockf -s 9 || fail "no lock on $1"
+    fi
+    # else it is a file that the run before has removed
+    if [ "$(/usr/bin/stat -f %i "$1" 2> /dev/null || true)" = "$(/usr/bin/stat -f %i /dev/fd/9)" ]; then return 0; fi
   done
-  echo $$ > "$1/pid"
 }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/p6-xnu-build.XXXXXX")
-locks=()
-finish() { rm -rf "${tmp:?}"; [ ${#locks[@]} -eq 0 ] || rm -rf "${locks[@]}"; }
+lock=''
+finish() { rm -rf "${tmp:?}"; [ -z "$lock" ] || rm -f "$lock"; }
 trap finish EXIT
 trap 'exit 1' INT TERM
 set -E
 trap 'echo "build: stopped at line $LINENO: $BASH_COMMAND" >&2' ERR       # no silent end
 take "$dir.lock"
-locks+=("$dir.lock")
+lock=$dir.lock
 
 for d in "$work"/patched-*/; do
   d=${d%/}
   of=$(cat "$d/worktree" 2> /dev/null || true)
-  if [ -n "$of" ] && [ ! -e "$of" ] && [ "$d" != "$dir" ] && take "$d.lock" try; then
-    locks+=("$d.lock")
-    echo "build: $d goes, as its worktree did" >&2
-    rm -rf "${d:?}"
+  if [ -n "$of" ] && [ ! -e "$of" ] && [ "$d" != "$dir" ]; then
+    (if take "$d.lock" try; then            # in a shell of its own, whose end gives the lock back
+      echo "build: $d goes, as its worktree did" >&2
+      rm -rf "${d:?}" "$d.lock"
+    fi)
   fi
 done
 
