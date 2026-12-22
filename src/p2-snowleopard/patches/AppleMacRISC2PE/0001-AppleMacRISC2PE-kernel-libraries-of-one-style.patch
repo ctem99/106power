@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 15:31:42 +0300
+Subject: [PATCH] AppleMacRISC2PE: kernel libraries of one style
+
+The kext names com.apple.kernel.libkern beside three com.apple.kpi
+libraries. The kernels of 10A96 and 10A190 warn of that ("has immediate
+dependencies on both com.apple.kernel and com.apple.kpi components; use only
+one style"). It now names the com.apple.kernel libraries alone, the three
+that the other kexts of this project name. Through them it reaches
+com.apple.kernel.6.0, which has the class IOCPU.
+---
+ AppleMacRISC2PE.xcodeproj/project.pbxproj | 10 ++++------
+ 1 file changed, 4 insertions(+), 6 deletions(-)
+
+diff --git a/AppleMacRISC2PE.xcodeproj/project.pbxproj b/AppleMacRISC2PE.xcodeproj/project.pbxproj
+index 75579c0..bf27b19 100644
+--- a/AppleMacRISC2PE.xcodeproj/project.pbxproj
++++ b/AppleMacRISC2PE.xcodeproj/project.pbxproj
+@@ -561,14 +561,12 @@
+ 		<string>1.0.0</string>
+ 		<key>com.apple.iokit.IOPCIFamily</key>
+ 		<string>1.1</string>
++		<key>com.apple.kernel.iokit</key>
++		<string>1.1</string>
+ 		<key>com.apple.kernel.libkern</key>
+ 		<string>1.1</string>
+-		<key>com.apple.kpi.iokit</key>
+-		<string>8.7.2</string>
+-		<key>com.apple.kpi.libkern</key>
+-		<string>8.7.2</string>
+-		<key>com.apple.kpi.unsupported</key>
+-		<string>8.7.2</string>
++		<key>com.apple.kernel.mach</key>
++		<string>1.1</string>
+ 	</dict>
+ 	<key>OSBundleRequired</key>
+ 	<string>Root</string>

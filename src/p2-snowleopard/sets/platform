@@ -1,0 +1,35 @@
+# The platform driver of a Mac with a G4, the library of its device tree's functions, and its PCI bridges.
+# The keys are in the head of build.sh.
+
+kext IOPlatformFunction
+tag AppleMacRISC2PE AppleMacRISC2PE-187.0.5
+plist AppleMacRISC2PE.xcodeproj/project.pbxproj:IOPlatformFunction
+-D _BIG_ENDIAN
+-I IOPlatformFunction
+file IOPlatformFunction/IOPlatformFunction.cpp
+file IOPlatformFunction/IOPlatformFunctionDriver.cpp
+
+# IOCPU.h, and machine_routines.h with ml_processor_info, are private headers of the kernel, in no Kernel.framework. Both
+# tags on either side of the builds' kernels, xnu-1228.15.4 and xnu-1456.1.26, have the same class and the same structure.
+kext AppleMacRISC2PE
+tag AppleMacRISC2PE AppleMacRISC2PE-187.0.5
+plist AppleMacRISC2PE.xcodeproj/project.pbxproj:AppleMacRISC2PE
+also xnu xnu-1456.1.26 iokit/IOKit/IOCPU.h IOKit/IOCPU.h
+also xnu xnu-1456.1.26 osfmk/ppc/machine_routines.h ppc/machine_routines.h
+beside IOPlatformFunction
+-D _BIG_ENDIAN
+-I .
+-I IOPlatformFunction
+file IOPMSlotsMacRISC2.cpp
+file IOPMUSBMacRISC2.cpp
+file MacRISC2.cpp
+file MacRISC2CPU.cpp
+file UniN.cpp
+file IOPlatformMonitor.cpp
+
+kext AppleMacRiscPCI
+tag AppleMacRiscPCI AppleMacRiscPCI-3.4
+plist AppleMacRiscPCI.pbproj/project.pbxproj:AppleMacRiscPCI
+-I .
+file AppleMacRiscPCI.cpp
+file AppleDART.cpp
