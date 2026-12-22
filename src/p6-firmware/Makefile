@@ -89,7 +89,7 @@ $(O)/ofw.o: ofw.S $(O)/ofw.bin | $(O)
 $(O)/%.o: %.S payload.h | $(O)
 	$(CC) $(ASFLAGS) -c -o $@ $<
 
-$(O)/%.o: %.c payload.h | $(O)
+$(O)/%.o: %.c payload.h skitree.h | $(O)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # Checked: every relocation left is the one kind entry.S applies, and the one segment lies in the file where

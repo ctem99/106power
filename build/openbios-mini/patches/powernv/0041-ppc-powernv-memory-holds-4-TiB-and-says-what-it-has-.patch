@@ -1,0 +1,40 @@
+From 65e71c2935fa98d1dc16c5021f40fd1b4b511323 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 14:47:19 +0300
+Subject: [PATCH] ppc/powernv: /memory holds 4 TiB, and says what it has no
+ room for
+
+The reg was built from at most 256 pieces of 2 GiB, 512 GiB, and what lay
+above was dropped without a word.
+---
+ arch/ppc/powernv/tree970.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index 93555d1..f8a5d6f 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -272,6 +272,10 @@ add_bank(uint32_t *reg, int n, int max, uint64_t base, uint64_t size)
+         base += piece;
+         size -= piece;
+     }
++    if (size)
++        printk("tree970: no room for memory from 0x%x%08x on, 0x%x%08x bytes\n",
++               (uint32_t)(base >> 32), (uint32_t)base,
++               (uint32_t)(size >> 32), (uint32_t)size);
+     return n;
+ }
+ 
+@@ -295,7 +299,8 @@ fdt_cells(const unsigned char *p, uint32_t cells)
+  * each root child with device_type "memory", in skiboot's root cells, in
+  * address order. Without a tree, the entry table's ram_size from 0.
+  */
+-#define TREE970_MAX_BANKS	256
++/* 4 TiB in pieces of 2 GiB; what goes past them is named on the console */
++#define TREE970_MAX_BANKS	2048
+ 
+ void
+ powernv_tree970_memory(void)
+-- 
+2.54.0 (Apple Git-157)
+

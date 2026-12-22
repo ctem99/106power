@@ -107,18 +107,18 @@ name:						\
 #endif /* __ASSEMBLER__ && __powerpc64__ */
 
 /*
- * The entry table of OpenBIOS for PowerNV (build/openbios-mini/patches/powernv/0001, arch/ppc/powernv/
- * powernv.h): at the image base + 0x10, big-endian; OpenBIOS sets magic and version, the payload fills
- * the rest before it enters the image in 32-bit big-endian mode with MSR[HV] set. The console hooks are
+ * The entry table of OpenBIOS for PowerNV (build/openbios-mini/patches/powernv/0001 and, for version 3,
+ * 0040: arch/ppc/powernv/powernv.h): at the image base + 0x10, big-endian. OpenBIOS sets magic, version and
+ * the address and room of its list of reserved ranges, which lies in its image; the payload fills that list
+ * and the rest before it enters the image in 32-bit big-endian mode with MSR[HV] set. The console hooks are
  * 32-bit SysV-ABI functions int f(char *buf, int len) returning the bytes moved, 0 for none now, a
- * negative value on an error; opal_call, from version 2 on, is int f(const uint64_t args[7], uint32_t token), any
- * OPAL call; a version 1 image ends at 0xb8 and is not written there. The same layout under -m64 and -m32 (each
- * 64-bit field 8-aligned).
+ * negative value on an error; opal_call is int f(const uint64_t args[7], uint32_t token), any OPAL call.
+ * The same layout under -m64 and -m32 (each 64-bit field 8-aligned).
  */
 #define OFW_TABLE_OFFSET	0x10
 #define OFW_TABLE_MAGIC		0x504e4f46	/* "PNOF" */
-#define OFW_TABLE_VERSION	2
-#define OFW_MAX_RESERVED	8
+#define OFW_TABLE_VERSION	3
+#define OFW_MAX_RESERVED	64
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -139,18 +139,19 @@ struct ofw_table {
 	uint64_t fdt;			/* 0x28 skiboot's flattened tree */
 	uint32_t timebase_freq;		/* 0x30 Hz, 0: OpenBIOS's default */
 	uint32_t nr_reserved;		/* 0x34 */
-	struct ofw_range reserved[OFW_MAX_RESERVED];	/* 0x38 */
-	uint32_t opal_call;		/* 0xb8 */
-	uint32_t pad;			/* 0xbc */
+	uint32_t reserved;		/* 0x38 address of the list of reserved ranges, in OpenBIOS's image */
+	uint32_t max_reserved;		/* 0x3c its room */
+	uint32_t opal_call;		/* 0x40 */
+	uint32_t pad;			/* 0x44 */
 };
 
-_Static_assert(sizeof(struct ofw_table) == 0xc0, "entry table size");
+_Static_assert(sizeof(struct ofw_table) == 0x48, "entry table size");
 _Static_assert(__builtin_offsetof(struct ofw_table, console_read) == 0x0c, "console_read");
 _Static_assert(__builtin_offsetof(struct ofw_table, ram_size) == 0x10, "ram_size");
 _Static_assert(__builtin_offsetof(struct ofw_table, fdt) == 0x28, "fdt");
 _Static_assert(__builtin_offsetof(struct ofw_table, timebase_freq) == 0x30, "timebase_freq");
 _Static_assert(__builtin_offsetof(struct ofw_table, reserved) == 0x38, "reserved");
-_Static_assert(__builtin_offsetof(struct ofw_table, opal_call) == 0xb8, "opal_call");
+_Static_assert(__builtin_offsetof(struct ofw_table, opal_call) == 0x40, "opal_call");
 #endif
 
 #endif /* P6_PAYLOAD_H */

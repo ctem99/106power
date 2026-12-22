@@ -1,0 +1,269 @@
+/*
+ * treetest: the firmware layer's own code that reads skiboot's flattened device tree and makes the kernel's,
+ * as an ordinary program on the build machine, fed the tree of any machine:
+ *	treetest <tree.dtb> <boot PIR> <tree's address> <end of the layer's image> <topOfKernelData>
+ * It runs skitree.h (the 64-bit part), then of OpenBIOS for PowerNV fdt.c, tree970.c and macosx.c's set_banks,
+ * in the order init.c calls them, and prints the lines these print, then
+ *	bank <n> <first page> <pages>
+ *	node <path>
+ *	prop <name> <bytes in hex, "-" for none>
+ * for every bank of the kernel's boot_args and every node and property the code made.
+ *
+ * What is not the layer's here: the Forth words that make nodes (below), and powernv_fdt(), which on the
+ * machine only checks that the tree lies below 4 GiB. On a little-endian machine the tree's header, the one
+ * part the code reads as whole words, is turned round first; "reg", which tree970.c builds as an array of
+ * words, is turned round in the output. pci.c, which needs the machine, is left out.
+ * Exits 0 when all ran, 3 when the layer stops, 4 when it gives the kernel no banks.
+ */
+#include <stdlib.h>
+#include "shim.h"
+#include "powernv/powernv.h"
+#include "powernv/fdt.h"
+#include "treetest.h"
+
+struct powernv_table powernv_table;
+struct powernv_range powernv_reserved[POWERNV_MAX_RESERVED];
+
+static unsigned char *blob;
+static uint32_t boot_pir;
+
+uint32_t treetest_pir(void) { return boot_pir; }
+
+const void *powernv_fdt(void) { return pnv_fdt_valid(blob) ? blob : NULL; }
+
+static void die(const char *what, const char *arg)
+{
+	fprintf(stderr, "treetest: %s %s\n", what, arg);
+	exit(2);
+}
+
+/* --- the kernel's tree --- */
+
+struct prop {
+	struct prop *next;
+	char *name, *val;
+	int len, words;
+};
+
+struct node {
+	struct node *next;
+	int parent;		/* phandle; 0 for the root */
+	char name[64];
+	struct prop *props;
+};
+
+#define MAX_NODES	65536
+static struct node *nodes[MAX_NODES];	/* by phandle, from 1 */
+static int nnodes, active;
+
+static struct node *node(phandle_t ph)
+{
+	if (!ph || ph > (phandle_t)nnodes)
+		die("no such node", "");
+	return nodes[ph];
+}
+
+static int new_node(int parent, const char *name)
+{
+	if (nnodes + 1 == MAX_NODES || !(nodes[++nnodes] = calloc(1, sizeof(struct node))))
+		die("too many nodes", "");
+	nodes[nnodes]->parent = parent;
+	snprintf(nodes[nnodes]->name, sizeof(nodes[nnodes]->name), "%s", name);
+	return nnodes;
+}
+
+phandle_t find_dev(const char *path)
+{
+	int i;
+
+	if (!strcmp(path, "/"))
+		return 1;
+	for (i = 2; i <= nnodes; i++)
+		if (nodes[i]->parent == 1 && !strcmp(nodes[i]->name, path + 1))
+			return i;
+	return 0;
+}
+
+static struct prop *find_prop(phandle_t ph, const char *name)
+{
+	struct prop *p;
+
+	for (p = node(ph)->props; p && strcmp(p->name, name); p = p->next)
+		;
+	return p;
+}
+
+static struct prop *put_prop(phandle_t ph, const char *name, const void *val, int len)
+{
+	struct prop *p = find_prop(ph, name), **at;
+
+	if (!p) {
+		for (at = &node(ph)->props; *at; at = &(*at)->next)
+			;
+		p = *at = calloc(1, sizeof(*p));
+		p->name = strdup(name);
+	}
+	free(p->val);
+	p->val = malloc(len + 1);
+	if (len)
+		memcpy(p->val, val, len);
+	p->len = len;
+	p->words = 0;
+	return p;
+}
+
+void set_property(phandle_t ph, const char *name, const char *val, int len)
+{
+	put_prop(ph, name, val, len)->words = !strcmp(name, "reg");
+}
+
+void set_int_property(phandle_t ph, const char *name, uint32_t val)
+{
+	unsigned char b[4] = { val >> 24, val >> 16, val >> 8, val };
+
+	put_prop(ph, name, b, 4);
+}
+
+char *get_property(phandle_t ph, const char *name, int *len)
+{
+	struct prop *p = find_prop(ph, name);
+
+	if (len)
+		*len = p ? p->len : -1;
+	return p ? p->val : NULL;
+}
+
+/* --- the Forth words --- */
+
+static const char *str;
+
+void push_str(const char *s) { str = s; }
+ucell treetest_pop(void) { return active; }
+void device_end(void) { active = 0; }
+
+void fword(const char *w)
+{
+	if (!strcmp(w, "find-device")) {
+		if (!(active = find_dev(str)))
+			die("no device", str);
+	} else if (!strcmp(w, "new-device")) {
+		active = new_node(active, "");
+	} else if (!strcmp(w, "device-name")) {
+		snprintf(node(active)->name, sizeof(node(active)->name), "%s", str);
+		put_prop(active, "name", str, strlen(str) + 1);
+	} else if (!strcmp(w, "device-type")) {
+		put_prop(active, "device_type", str, strlen(str) + 1);
+	} else if (!strcmp(w, "finish-device")) {
+		active = node(active)->parent;
+	} else if (strcmp(w, "active-package")) {
+		die("a word it has not:", w);
+	}
+}
+
+/* --- output --- */
+
+static uint32_t word(const char *p)
+{
+	uint32_t v;
+
+	memcpy(&v, p, 4);
+	return v;
+}
+
+/* the unit address as OpenBIOS shows it: one cell under /cpus, else the two address cells, "0" for 0 */
+static void path(int ph)
+{
+	struct prop *reg = find_prop(ph, "reg");
+	int cpu;
+
+	if (ph == 1) {
+		printf("node /\n");
+		return;
+	}
+	cpu = node(ph)->parent != 1;
+	printf("node %s/%s", cpu ? "/cpus" : "", node(ph)->name);
+	if (cpu && reg) {
+		unsigned char *b = (unsigned char *)reg->val;
+
+		printf("@%x", (unsigned)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
+	} else if (reg && reg->len >= 8) {
+		uint32_t hi = word(reg->val), lo = word(reg->val + 4);
+
+		if (hi)
+			printf("@%x,%x", hi, lo);
+		else
+			printf(lo ? "@0,%x" : "@0", lo);
+	}
+	printf("\n");
+}
+
+static void dump(void)
+{
+	struct prop *p;
+	int i, j;
+
+	for (i = 1; i <= nnodes; i++) {
+		path(i);
+		for (p = nodes[i]->props; p; p = p->next) {
+			printf("prop %s ", p->name);
+			for (j = 0; j < p->len; j++) {
+				if (p->words)
+					printf("%02x", word(p->val + (j & ~3)) >> (24 - 8 * (j & 3)) & 0xff);
+				else
+					printf("%02x", (unsigned char)p->val[j]);
+			}
+			printf(p->len ? "\n" : "-\n");
+		}
+	}
+}
+
+int main(int argc, char **argv)
+{
+	static const char * const base[] = { "cpus", "memory", "chosen", "aliases", "openprom" };
+	uint32_t bank[64][2], one = 1;
+	unsigned long long at, end, top;
+	unsigned int i;
+	long size = 0;
+	FILE *f;
+	int n;
+
+	if (argc != 6)
+		die("usage: treetest <tree.dtb> <boot PIR> <tree's address> <end of the layer's image>", "<topOfKernelData>");
+	if (!(f = fopen(argv[1], "rb")) || fseek(f, 0, SEEK_END) || (size = ftell(f)) < 40)
+		die("cannot read", argv[1]);
+	rewind(f);
+	/* 16 bytes of zeros behind it */
+	if (!(blob = calloc(1, size + 16)) || fread(blob, 1, size, f) != (size_t)size)
+		die("cannot read", argv[1]);
+	fclose(f);
+	if (*(unsigned char *)&one)
+		for (i = 0; i < 10; i++) {
+			uint32_t v = (uint32_t)blob[4 * i] << 24 | blob[4 * i + 1] << 16 | blob[4 * i + 2] << 8 | blob[4 * i + 3];
+
+			memcpy(blob + 4 * i, &v, 4);
+		}
+	if (!pnv_fdt_valid(blob) || word((char *)blob + 4) > (uint32_t)size)
+		die("no whole version 17 device tree in", argv[1]);
+	boot_pir = strtoul(argv[2], NULL, 0);
+	at = strtoull(argv[3], NULL, 0);
+	end = strtoull(argv[4], NULL, 0);
+	top = strtoull(argv[5], NULL, 0);
+
+	treetest_layer(blob, at, end);
+
+	/* the nodes tree.fs makes, then what init.c calls */
+	new_node(0, "/");
+	for (i = 0; i < sizeof(base) / sizeof(base[0]); i++)
+		new_node(1, base[i]);
+	powernv_tree970_root();
+	powernv_tree970_memory();
+	powernv_tree970_cpus();
+	powernv_tree970_interrupts();
+	powernv_tree970_chosen();
+
+	n = treetest_banks(top, bank);
+	for (i = 0; (int)i < n; i++)
+		printf("bank %u 0x%x 0x%x\n", i, bank[i][0], bank[i][1]);
+	dump();
+	return n < 0 ? 4 : 0;
+}

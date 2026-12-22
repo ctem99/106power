@@ -157,8 +157,7 @@ void p32_main(uint32_t ofw_entry, uint32_t table)
 
 	t->console_write = (uint32_t)p32_console_write;
 	t->console_read = (uint32_t)p32_console_read;
-	if (t->version >= 2)
-		t->opal_call = (uint32_t)p32_opal_call64;
+	t->opal_call = (uint32_t)p32_opal_call64;
 
 	read_msr(&msr_hi, &msr_lo);
 	l.len = 0;

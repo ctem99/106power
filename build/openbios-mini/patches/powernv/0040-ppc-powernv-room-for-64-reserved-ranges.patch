@@ -1,0 +1,139 @@
+From a0199810c80a9d5cbb35e82bb46c27ec6b29f15e Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 14:44:40 +0300
+Subject: [PATCH] ppc/powernv: room for 64 reserved ranges
+
+The entry table held eight. A real machine has more: skiboot reserves its own
+memory, what it allocates on each memory node (core/mem_region.c), the HOMER
+image of each chip and the OCC's common area (hw/homer.c) and hostboot's
+runtime images, and a kexec adds the tree and the kernel file. The payload
+stopped there. The list now stands in this image's .data, outside the vector
+page, and the table, version 3, gives its address and room.
+---
+ arch/ppc/powernv/macosx.c  |  4 ++--
+ arch/ppc/powernv/ofmem.c   |  2 +-
+ arch/ppc/powernv/powernv.h | 27 +++++++++++++++++----------
+ arch/ppc/powernv/start.S   | 11 ++++++++++-
+ 4 files changed, 30 insertions(+), 14 deletions(-)
+
+diff --git a/arch/ppc/powernv/macosx.c b/arch/ppc/powernv/macosx.c
+index e611147..dc02092 100644
+--- a/arch/ppc/powernv/macosx.c
++++ b/arch/ppc/powernv/macosx.c
+@@ -556,8 +556,8 @@ set_banks(struct boot_args *args)
+         }
+     }
+     for (i = 0; i < powernv_table.nr_reserved && i < POWERNV_MAX_RESERVED; i++)
+-        n = cut(b, n, powernv_table.reserved[i].base,
+-                powernv_table.reserved[i].base + powernv_table.reserved[i].size);
++        n = cut(b, n, powernv_reserved[i].base,
++                powernv_reserved[i].base + powernv_reserved[i].size);
+     n = cut(b, n, POWERNV_PAYLOAD_BASE, POWERNV_OF_END);
+     n = cut(b, n, FB_BASE, FB_BASE + FB_SIZE);
+     n = cut(b, n, IO_HOLE_BASE, IO_HOLE_END);
+diff --git a/arch/ppc/powernv/ofmem.c b/arch/ppc/powernv/ofmem.c
+index 6192a74..9aac3bf 100644
+--- a/arch/ppc/powernv/ofmem.c
++++ b/arch/ppc/powernv/ofmem.c
+@@ -512,7 +512,7 @@ ofmem_init(void)
+ 
+     /* skiboot's memory, the payload and the initramfs: never handed out */
+     for (unsigned int i = 0; i < powernv_table.nr_reserved && i < POWERNV_MAX_RESERVED; i++) {
+-        claim_range(powernv_table.reserved[i].base, powernv_table.reserved[i].size);
++        claim_range(powernv_reserved[i].base, powernv_reserved[i].size);
+     }
+     claim_range(powernv_table.initrd_start, powernv_table.initrd_size);
+ }
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index d141141..947dade 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -53,7 +53,8 @@
+ 
+ /*
+  * The entry table: at POWERNV_OF_BASE + POWERNV_TABLE_OFFSET, big-endian.
+- * OpenBIOS sets magic and version; the payload fills the rest before it
++ * OpenBIOS sets magic, version, reserved and max_reserved; the payload fills
++ * the list at reserved, nr_reserved long, and the rest before it
+  * enters the image, at the ELF entry (_entry) or at the image base (a branch
+  * to _entry), in 32-bit big-endian mode with MSR[HV] set and MSR[IR,DR,EE]
+  * clear, as skiboot's start_kernel32 enters a 32-bit payload. No register
+@@ -74,13 +75,17 @@
+  * makes the OPAL call with that token and the seven 64-bit arguments and
+  * returns its return code; a pointer among them is a real address.
+  *
+- * The ranges in reserved[] (skiboot's own memory, the payload's image) and
+- * the initramfs are claimed at start, so OpenBIOS never hands them out.
++ * The ranges in the list, powernv_reserved (skiboot's own memory, the
++ * payload's image), and the initramfs are claimed at start, so OpenBIOS never
++ * hands them out.
+  */
+ #define POWERNV_TABLE_OFFSET	0x10
++#define POWERNV_TABLE_SIZE	0x48
+ #define POWERNV_TABLE_MAGIC	0x504e4f46	/* "PNOF" */
+-#define POWERNV_TABLE_VERSION	2
+-#define POWERNV_MAX_RESERVED	8
++#define POWERNV_TABLE_VERSION	3
++/* skiboot alone reports a range per part of its own memory, per memory node
++   and per chip, and kexec adds its own */
++#define POWERNV_MAX_RESERVED	64
+ 
+ #ifndef __ASSEMBLER__
+ struct powernv_range {
+@@ -99,17 +104,19 @@ struct powernv_table {
+     uint64_t fdt;			/* 0x28 skiboot's flattened tree */
+     uint32_t timebase_freq;		/* 0x30 Hz, 0: POWERNV_TIMEBASE_FREQ */
+     uint32_t nr_reserved;		/* 0x34 */
+-    struct powernv_range reserved[POWERNV_MAX_RESERVED];	/* 0x38 */
+-    uint32_t opal_call;			/* 0xb8 */
+-    uint32_t pad;			/* 0xbc */
+-};					/* 0xc0 bytes */
++    uint32_t reserved;			/* 0x38 powernv_reserved, set here */
++    uint32_t max_reserved;		/* 0x3c its room, set here */
++    uint32_t opal_call;			/* 0x40 */
++    uint32_t pad;			/* 0x44 */
++};					/* 0x48 bytes */
+ 
+-_Static_assert(sizeof(struct powernv_table) == 0xc0, "entry table size");
++_Static_assert(sizeof(struct powernv_table) == POWERNV_TABLE_SIZE, "entry table size");
+ _Static_assert(__builtin_offsetof(struct powernv_table, ram_size) == 0x10, "ram_size");
+ _Static_assert(__builtin_offsetof(struct powernv_table, reserved) == 0x38, "reserved");
+ 
+ /* start.S */
+ extern struct powernv_table powernv_table;
++extern struct powernv_range powernv_reserved[POWERNV_MAX_RESERVED];
+ extern int powernv_call_hook(unsigned long fn, unsigned long a, unsigned long b);
+ extern void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo);
+ /* cache-inhibited access to a 64-bit real address, big-endian: 1, 2, 4 or 8
+diff --git a/arch/ppc/powernv/start.S b/arch/ppc/powernv/start.S
+index 3a5a55a..20c53d3 100644
+--- a/arch/ppc/powernv/start.S
++++ b/arch/ppc/powernv/start.S
+@@ -103,6 +103,13 @@ __exception_stack:
+ /*	vectors								*/
+ /************************************************************************/
+ 
++    /* the table's list of reserved ranges: in the image, filled before entry,
++       so not in .bss, which is cleared */
++    .data
++    .balign	8
++GLOBL(powernv_reserved):
++    .space	16 * POWERNV_MAX_RESERVED
++
+     .section .text.vectors, "ax"
+ GLOBL(__vectors):
+ 	b	_entry	// the image base, the other way in
+@@ -112,7 +119,9 @@ GLOBL(__vectors):
+ GLOBL(powernv_table):
+ 	.long	POWERNV_TABLE_MAGIC
+ 	.long	POWERNV_TABLE_VERSION
+-	.space	0xc0 - 8
++	.space	0x38 - 8
++	.long	powernv_reserved, POWERNV_MAX_RESERVED
++	.space	POWERNV_TABLE_SIZE - 0x40
+ 
+ 	/* 0x0-0xff stay skiboot's: only 0x100 on is copied (start below) */
+ 
+-- 
+2.54.0 (Apple Git-157)
+
