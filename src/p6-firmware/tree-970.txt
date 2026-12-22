@@ -189,7 +189,7 @@
 #   Of its children two are presented: /ibm,opal/rtc (patches/powernv/0070), the clock, compatible with ibm,opal-rtc:
 #   every property as in the FDT, its name as skiboot gives it. src/p17-kexts/PowerNVClock serves it, and
 #   AppleMacRISC4PE as changed for POWER8 waits for that driver when it finds the node
-#   (src/p17-kexts/AppleMacRISC4PE/patches/0003); and /ibm,opal/nvram (patches/powernv/0080), the NVRAM, compatible
+#   (src/p17-kexts/AppleMacRISC4PE/patches/0003); and /ibm,opal/nvram (patches/powernv/0090), the NVRAM, compatible
 #   with ibm,opal-nvram: every property as in the FDT, and under QEMU, where the FDT's root is compatible with
 #   qemu,powernv, the empty os-may-write, without which src/p17-kexts/PowerNVNVRAM does not write it. The others
 #   (consoles, flash, sensors) are not: no driver serves them, and the kernel's console is terminal 0 without asking

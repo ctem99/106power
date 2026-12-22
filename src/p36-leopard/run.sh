@@ -1,0 +1,151 @@
+#!/bin/bash
+# Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
+# with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window.
+#
+#   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--kernel <mach_kernel>] [--folder <folder>]
+#   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
+#   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
+#   src/p36-leopard/run.sh status [--folder <folder>]
+#
+# start   returns once the kernel starts; the guest runs on in the background, and its desktop comes one to three minutes
+#         later. The network leads to this Mac's end of the ssh connection only. --no-window: the same machine without a window
+# stop    shuts Mac OS X down, which ends QEMU: what "Shut Down" in the guest's Apple menu does too. --now ends QEMU at once, as
+#         if the plug were pulled: for a guest that does not answer
+# ssh     a shell in the guest, or one command
+# The guest's folder, --folder, is work/p36/leopard/ of the main checkout. In it are
+#   leopard.qcow2   the disk, kept from start to start: what is done in the guest is still there. It is an overlay of
+#                   src/p36-leopard/disk.sh's image, which must stay. For a fresh system move leopard.qcow2 away
+#   nvram.pnor      the machine's flash, in which its NVRAM is: Open Firmware's variables, kept like the disk. Made from
+#                   QEMU's when it is not there
+#   serial.txt      what the firmware said at the last start      machine.json   QEMU's process and the ssh port, a free one each time
+#   lock, qmp       held and served by the QEMU that runs: a second start on the same disk is refused
+#   bundle          kernel and drivers, made afresh at each start: src/p6-xnu/build.sh patched (or --kernel), drivers.sh --desktop
+# FAST_INSTALL=<folder>   another QEMU than the project's, work/p16-qemu/<architecture>/install
+# Exits 0 when it is done; 1 when not, or when status finds no guest running; 2 on a usage error. ssh gives the command's status.
+set -euo pipefail
+
+usage() { sed -n 's/^#   \(src\/p36-leopard\/run.sh.*\)/usage: \1/p' "$0" >&2; exit 2; }
+fail() { echo "leopard: $*" >&2; exit 1; }
+here=$(cd "$(dirname "$0")" && pwd)
+me=$here/run.sh
+root=$(cd "$here/../.." && pwd)
+main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
+login=$main/work/p2-guests/ssh
+install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
+folder=$main/work/p36/leopard
+
+action=start window=1 memory=16G kernel='' now=''
+case ${1:-} in start | stop | ssh | status) action=$1; shift ;; esac
+while [ $# -gt 0 ]; do
+  case $action:$1 in
+    *:--folder) [ $# -ge 2 ] && [ -n "$2" ] || usage; folder=$2; shift ;;
+    start:--memory) [ $# -ge 2 ] || usage; memory=$2; shift ;;
+    start:--kernel) [ $# -ge 2 ] || usage; kernel=$2; shift ;;
+    start:--no-window) window='' ;;
+    stop:--now) now=--now ;;
+    ssh:-*) usage ;;
+    ssh:*) break ;;
+    *) usage ;;
+  esac
+  shift
+done
+
+value() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$folder/machine.json" "$1"; }
+runs() { [ -e "$folder/lock" ] && ! /usr/bin/lockf -s -k -t 0 "$folder/lock" /usr/bin/true 2> /dev/null; }
+guest() { ssh -F "$login/config" -p "$(value port)" "$@"; }
+
+if [ "$action" != start ]; then
+  runs || { echo "leopard: no guest runs in $folder"; [ "$action" = stop ]; exit; }
+  [ -s "$folder/machine.json" ] || fail "the guest in $folder is only being started"
+fi
+case $action in
+  status) echo "leopard: the guest runs: QEMU $(value qemu), ssh port $(value port), $folder"; exit ;;
+  ssh)
+    if [ $# -gt 0 ]; then guest leopard "$@"; else guest -t leopard; fi
+    exit ;;
+  stop)
+    if [ -z "$now" ]; then
+      guest -o ConnectTimeout=60 leopard true 2> /dev/null || fail "Mac OS X does not answer over ssh: wait until it is up, shut it down in its window, or $me stop --now"
+      # the connection can be cut off by the shutdown: only the end of QEMU counts
+      { cat "$login/password"; echo; } | guest leopard 'sudo -k; sudo -S -p "" shutdown -h now' > /dev/null 2>&1 || true
+    fi
+    python3 -I "$here/machine.py" stop "$folder" $now || fail "the guest has not ended; $me stop --now ends it at once"
+    echo "leopard: the guest has ended"
+    exit ;;
+esac
+
+case $(uname -m) in
+  arm64)  lid=/opt/homebrew/share/qemu/skiboot.lid ;;
+  x86_64) lid=/usr/local/share/qemu/skiboot.lid ;;
+  *) fail "no host build for $(uname -m)" ;;
+esac
+qemu=$install/bin/qemu-system-ppc64
+flash=$install/share/qemu/pnv-pnor.bin
+for f in "$qemu" "$install/bin/qemu-img" "$flash" "$lid" ${kernel:+"$kernel"}; do [ -r "$f" ] || fail "cannot read $f"; done
+for p in card-dma bmc card-aperture; do
+  grep -q "^$p/" "$install/BUILD.txt" 2> /dev/null || fail "$install is built without src/p16-qemu/patches/$p: src/p16-qemu/build.sh makes one with it"
+done
+
+mkdir -p "$folder"
+folder=$(cd "$folder" && pwd -P)
+[ $((${#folder} + 4)) -lt 104 ] || fail "the path of $folder is too long for QEMU's socket"
+disk=$folder/leopard.qcow2
+exec 8>> "$folder/lock"
+/usr/bin/lockf -s -t 1 8 || fail "a guest runs from $disk already: $me status, $me stop"
+if [ -e "$disk" ]; then      # also one that a QEMU has open which was started in another way
+  other=$(/usr/sbin/lsof -t -- "$disk" 2> /dev/null | tr '\n' ' ') || true
+  [ -z "$other" ] || fail "$disk is in use by process $other"
+fi
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/p36run.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
+
+# what is built must not hold the lock: 8 is closed for it
+echo "leopard: preparing kernel, drivers and firmware" >&2
+rm -f "$folder/machine.json" "$folder/qmp"
+[ -n "$kernel" ] || kernel=$("$root/src/p6-xnu/build.sh" patched 8>&-)/mach_kernel || fail "no kernel"
+layer=$("$here/layer.sh" "$folder/layer.txt" 8>&-) || fail "no firmware"
+"$here/drivers.sh" --desktop "$tmp/drivers" > "$tmp/drivers.txt" 8>&- || fail "no driver package"
+python3 -I "$root/src/p6-firmware/bundle.py" -o "$tmp/bundle" --drivers "$tmp/drivers" "$kernel" > "$tmp/bundle.txt" || fail "no bundle"
+mv -f "$tmp/bundle" "$folder/bundle"
+if [ ! -e "$disk" ]; then
+  base=$("$here/disk.sh" 8>&-) || fail "no disk"
+  "$install/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$base" "$tmp/disk"
+  mv -n "$tmp/disk" "$disk"
+fi
+if [ ! -e "$folder/nvram.pnor" ]; then
+  install -m 644 "$flash" "$tmp/pnor"
+  mv -n "$tmp/pnor" "$folder/nvram.pnor"
+fi
+display=none
+if [ -n "$window" ]; then
+  display=cocoa,zoom-to-fit=on
+  /usr/bin/clang -dynamiclib -fobjc-arc -framework Foundation -o "$tmp/awake.dylib" "$here/awake.m" || fail "awake.m does not build"
+  mv -f "$tmp/awake.dylib" "$folder/awake.dylib"
+  export P36_AWAKE=$folder/awake.dylib
+fi
+P36_PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+export P36_PORT
+
+python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on POWER8' -M powernv8 -accel tcg -smp 1 -m "$memory" \
+  -bios "$lid" -kernel "$layer" -initrd "$folder/bundle" -vga none \
+  -device x3130-upstream,id=up,bus=pcie.0,addr=0 \
+  -device xio3130-downstream,id=d1,bus=up,addr=0,chassis=1,slot=1 -device ati-radeon-9700,bus=d1,addr=0 \
+  -device xio3130-downstream,id=d2,bus=up,addr=1,chassis=2,slot=2 -device ich9-ahci,id=sata0,bus=d2,addr=0 \
+  -drive "file=${disk//,/,,},format=qcow2,if=none,id=hd" -device ide-hd,drive=hd,bus=sata0.0 \
+  -drive "file=${folder//,/,,}/nvram.pnor,format=raw,if=mtd" \
+  -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=3,slot=3 -device pci-ohci,id=usb0,bus=d3,addr=0 \
+  -device usb-kbd,bus=usb0.0,port=1 -device usb-tablet,bus=usb0.0,port=2,edge-inset=15 \
+  -device xio3130-downstream,id=d4,bus=up,addr=3,chassis=4,slot=4 -device e1000-82545em,netdev=n0,bus=d4,addr=0 \
+  -netdev "user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:$P36_PORT-:22" -qmp "unix:${folder//,/,,}/qmp,server=on,wait=off" \
+  -display "$display" -serial stdio -monitor none ||
+  { tail -5 "$folder/serial.txt" >&2; fail "the kernel was not started: $folder/serial.txt"; }
+
+more=''
+[ "$folder" = "$main/work/p36/leopard" ] || more=" --folder $folder"
+cat <<T
+Mac OS X 10.5.8 is starting; its desktop comes in one to three minutes.
+  a shell in it:  $me ssh$more        (port $P36_PORT of this Mac)
+  end it:         $me stop$more       or Shut Down in its Apple menu
+  its disk:       $disk
+T
