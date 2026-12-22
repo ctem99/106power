@@ -35,8 +35,6 @@ Docker image: `aos41femac/openbios-builder:bookworm`, built from `docker/Dockerf
 `build.sh` sets `GIT_CEILING_DIRECTORIES` before it applies the patches. Without this setting, `git apply` inside another
 repository skips every path ("Skipped patch"), and the build continues without the patches.
 
-Test: `tests/p6/openbios_build.sh` builds the modes `powernv` and `mini` from an empty `work/`, and checks the images and the logs.
-
 ## Patches
 
 | Patch | Content |
@@ -50,7 +48,7 @@ Test: `tests/p6/openbios_build.sh` builds the modes `powernv` and `mini` from an
 | `patches/powernv/0007`–`0011` | Device tree of the PowerPC 970 class, defined in `src/p6-firmware/tree-970.txt` after the boot ROM of the PowerMac7,2. `fdt.c` reads the flattened tree of skiboot in place. `tree970.c` makes the root (model, compatible, cells, bus clock), one `PowerPC,970` node per thread that skiboot reports, `reg` of `/memory`, `/chosen`, the aliases and the model of `/openprom` |
 | `patches/powernv/0012` | `flush_icache_range` and `flush_dcache_range` count in cache lines of 128 bytes. The original of xbox360 exceeds the end of the range |
 | `patches/powernv/0013` | Start of the Mac OS X kernel in the initrd (`macosx.c`, `powernv_start_kernel` in `start.S`); see [Start of a kernel](#start-of-a-kernel) |
-| `patches/powernv/0014` | Interrupt controllers in the device tree: the interrupt sources, the presenters and the PSI bridges of skiboot as children of the root, with `interrupt-parent` translated to the phandles of this tree, and unit addresses in the form `hi,lo`. Without an `interrupt-parent`, xnu treats the machine as an Old World Mac and reads a 68k ROM at 0xFFC00010 (`tests/p6/apple_platform.sh`) |
+| `patches/powernv/0014` | Interrupt controllers in the device tree: the interrupt sources, the presenters and the PSI bridges of skiboot as children of the root, with `interrupt-parent` translated to the phandles of this tree, and unit addresses in the form `hi,lo`. Without an `interrupt-parent`, xnu treats the machine as an Old World Mac and reads a 68k ROM at 0xFFC00010 |
 | `patches/powernv/0020` | `boot` accepts a bundle: kernel, driver package and memory disk in one initrd; see [Start of a kernel](#start-of-a-kernel) |
 | `patches/powernv/0030` | PCI host bridges, their devices and a display device (`pci.c`): bus numbers, base addresses and bridge windows, which skiboot leaves unset on `powernv8`, and the nodes `/pciex`, `/pciex/pci` and those of the devices |
 
@@ -100,14 +98,9 @@ it as one block.
 
 A kernel that does not recognise the processor returns. OpenBIOS then reports "the kernel returned (PVR ...), halted".
 
-Tests:
-
-- `tests/p6/kernel_entry.sh` stops the kernel of the build 10A190 at its entry, and checks registers, `boot_args` and device tree.
-- `tests/p6/bundle.sh` repeats this with bundles, and compares the driver package and the disk image in memory.
-
 ## Images
 
 | Image | Content |
 |---|---|
-| `out/openbios-powernv.elf` | OpenBIOS for PowerNV: ELF 32-bit MSB PowerPC, one load segment at 0x20800000, entry `_entry`. Tests: `tests/p6/prompt.sh` (prompt), `tests/p6/devtree.sh` (device tree), `tests/p6/kernel_entry.sh` (start of a kernel) |
+| `out/openbios-powernv.elf` | OpenBIOS for PowerNV: ELF 32-bit MSB PowerPC, one load segment at 0x20800000, entry `_entry`. |
 | `out/openbios-ppc`, `out/openbios-ppc-upstream`, `out/openbios-ppc-baseline` | OpenBIOS for `mac99`: ELF 32-bit MSB PowerPC. The port does not use these images |

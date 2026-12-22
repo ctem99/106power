@@ -12,7 +12,7 @@ The port consists of three parts:
 - a kernel adapted to POWER8
 - kernel extensions for the hardware of the S822
 
-The repository contains these parts, the tools that build them and the tests that check them.
+The repository contains the source of these parts and of the tools that build them.
 
 - [Targets](#targets)
 - [Method](#method)
@@ -22,7 +22,6 @@ The repository contains these parts, the tools that build them and the tests tha
 - [Development environment](#development-environment)
 - [Source](#source)
 - [Build and start](#build-and-start)
-- [Tests](#tests)
 - [Origin and licences](#origin-and-licences)
 - [Terms](#terms)
 
@@ -133,29 +132,29 @@ translation engine. Leopard has precedence.
 
 State of 22 December 2026. All results come from QEMU. No part has been run on the S822.
 
-| Part | State | Result | Test |
-|---|---|---|---|
-| Payload under OPAL | Shown | Starts in 64-bit mode, changes to 32-bit mode, writes to the console | `tests/p13` |
-| OpenBIOS on `powernv8` | Shown | Reaches its prompt and accepts commands | `tests/p6/prompt.sh` |
-| Device tree of the 970 class | Shown | Has the properties and values that xnu reads | `tests/p6/devtree.sh` |
-| Kernel start | Shown | xnu-1228.15.4 starts through the firmware layer and prints its version | `tests/p6/powerdarwin_kernel.sh` |
-| Command prompt | Shown | A shell runs from a memory disk and executes programs. One thread is in use. The prompt takes no keyboard input | `tests/p6/md0_prompt.sh` |
-| Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device | `tests/p6/apple_platform.sh` |
-| PCI bus and emulated Radeon 9700 on `powernv8` | Shown | The console appears on the card, and Apple's driver starts its accelerator | `tests/p4/emulated_cards.sh` |
-| Leopard 10.5.4 on `mac99` | Shown | The desktop runs on the emulated Radeon 9700 with Quartz Extreme and Core Image | `tests/p4/emulated_cards.sh` |
-| Kernel extensions built on the development Mac | Shown | Load and run in a PowerPC guest | `tests/p2/kextload.sh` |
-| Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches | `tests/sl-powernv8/boot.sh` |
-| x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for the differences listed in `tests/p18/decoder/differ.tsv` | `tests/p18/decoder.sh` |
-| DMA and interrupts for PCI devices | In progress | | |
-| Platform driver built from Apple's source | In progress | | |
-| xnu-1228.15.4 built from source | In progress | | |
-| Update of the Leopard guest to 10.5.8 | In progress | | |
-| POWER8 mode of QEMU that reports what the processor leaves undefined | In progress | | |
-| Leopard from a disk, then its desktop, on `powernv8` | Not started | | |
-| Use of all threads | Not started | | |
-| Driver for the R7 430 | Not started | | |
-| Start on the S822 | Not started | | |
-| macOS 27 | Not started | | |
+| Part | State | Result |
+|---|---|---|
+| Payload under OPAL | Shown | Starts in 64-bit mode, changes to 32-bit mode, writes to the console |
+| OpenBIOS on `powernv8` | Shown | Reaches its prompt and accepts commands |
+| Device tree of the 970 class | Shown | Has the properties and values that xnu reads |
+| Kernel start | Shown | xnu-1228.15.4 starts through the firmware layer and prints its version |
+| Command prompt | Shown | A shell runs from a memory disk and executes programs. One thread is in use. The prompt takes no keyboard input |
+| Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device |
+| PCI bus and emulated Radeon 9700 on `powernv8` | Shown | The console appears on the card, and Apple's driver starts its accelerator |
+| Leopard 10.5.4 on `mac99` | Shown | The desktop runs on the emulated Radeon 9700 with Quartz Extreme and Core Image |
+| Kernel extensions built on the development Mac | Shown | Load and run in a PowerPC guest |
+| Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches |
+| x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
+| DMA and interrupts for PCI devices | In progress | |
+| Platform driver built from Apple's source | In progress | |
+| xnu-1228.15.4 built from source | In progress | |
+| Update of the Leopard guest to 10.5.8 | In progress | |
+| POWER8 mode of QEMU that reports what the processor leaves undefined | In progress | |
+| Leopard from a disk, then its desktop, on `powernv8` | Not started | |
+| Use of all threads | Not started | |
+| Driver for the R7 430 | Not started | |
+| Start on the S822 | Not started | |
+| macOS 27 | Not started | |
 
 ## Test machines
 
@@ -163,7 +162,7 @@ State of 22 December 2026. All results come from QEMU. No part has been run on t
 |---|---|
 | S822 #1 | Target of the port |
 | S822 #2 | Second server, planned as an extension of S822 #1 in memory and processors |
-| Development Mac | Build machine; runs the tests in QEMU |
+| Development Mac | Build machine; runs QEMU |
 
 ### S822 #1 and S822 #2
 
@@ -197,7 +196,7 @@ port.
 
 ### Emulated machines
 
-Configurations of QEMU in the tests. QEMU emulates the processor in software (TCG).
+Configurations of QEMU for development. QEMU emulates the processor in software (TCG).
 
 | Machine | Processor | Memory | Use |
 |---|---|---|---|
@@ -290,22 +289,7 @@ The labels `p2` to `p18` number the parts of the project. The numbers do not sta
    `qemu-system-ppc64 -M powernv8 -m 2G -nographic -kernel src/p6-firmware/out/payload64.elf`\
    Result: the prompt `0 >` of OpenBIOS on the console
 
-`tests/p6/prompt.sh` carries out the three steps and checks the result. `tests/p6/md0_prompt.sh` starts the kernel up to the
-command prompt. It requires PowerDarwin's disk image.
-
 The compiler paths are those of the development Mac. `CROSS=<prefix>` selects another compiler in step 2.
-
-## Tests
-
-- Each script in `tests` checks one result. The comment at its head states what the script checks, what it requires
-  and when it succeeds.
-- Exit status: 0 only when every check passes.
-- Each run writes its commands, versions, checksums, console output and screen images to a folder in `runs`, which is not
-  part of the repository.
-- Many tests include a counter-check: a deliberately wrong copy, which the test shall reject.
-- The tests expect tools, sources and installation discs at fixed paths on the development Mac. Some read checksums that are
-  not part of this repository. On another
-  computer they require changes.
 
 ## Origin and licences
 
