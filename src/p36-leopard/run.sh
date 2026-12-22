@@ -120,7 +120,7 @@ fi
 display=none
 if [ -n "$window" ]; then
   display=cocoa,zoom-to-fit=on
-  /usr/bin/clang -dynamiclib -fobjc-arc -framework Foundation -o "$tmp/awake.dylib" "$here/awake.m" || fail "awake.m does not build"
+  /usr/bin/clang -dynamiclib -fobjc-arc -framework AppKit -o "$tmp/awake.dylib" "$here/awake.m" || fail "awake.m does not build"
   mv -f "$tmp/awake.dylib" "$folder/awake.dylib"
   export P36_AWAKE=$folder/awake.dylib
 fi
