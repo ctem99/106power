@@ -2,13 +2,14 @@
 # Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
 # with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window.
 #
-#   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--kernel <mach_kernel>] [--folder <folder>]
+#   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--kernel <mach_kernel>] [--card <card>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
 #   src/p36-leopard/run.sh status [--folder <folder>]
 #
 # start   returns once the kernel starts; the guest runs on in the background, and its desktop comes one to three minutes
-#         later. The network leads to this Mac's end of the ssh connection only. --no-window: the same machine without a window
+#         later. The network leads to this Mac's end of the ssh connection only. --no-window: the same machine without a window.
+#         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws
 # stop    shuts Mac OS X down, which ends QEMU: what "Shut Down" in the guest's Apple menu does too. --now ends QEMU at once, as
 #         if the plug were pulled: for a guest that does not answer
 # ssh     a shell in the guest, or one command
@@ -34,13 +35,14 @@ login=$main/work/p2-guests/ssh
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
 folder=$main/work/p36/leopard
 
-action=start window=1 memory=16G kernel='' now=''
+action=start window=1 memory=16G kernel='' card=ati-radeon-9700 now=''
 case ${1:-} in start | stop | ssh | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
     *:--folder) [ $# -ge 2 ] && [ -n "$2" ] || usage; folder=$2; shift ;;
     start:--memory) [ $# -ge 2 ] || usage; memory=$2; shift ;;
     start:--kernel) [ $# -ge 2 ] || usage; kernel=$2; shift ;;
+    start:--card) [ $# -ge 2 ] && [ -n "$2" ] || usage; card=$2; shift ;;
     start:--no-window) window='' ;;
     stop:--now) now=--now ;;
     ssh:-*) usage ;;
@@ -130,7 +132,7 @@ export P36_PORT
 python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on POWER8' -M powernv8 -accel tcg -smp 1 -m "$memory" \
   -bios "$lid" -kernel "$layer" -initrd "$folder/bundle" -vga none \
   -device x3130-upstream,id=up,bus=pcie.0,addr=0 \
-  -device xio3130-downstream,id=d1,bus=up,addr=0,chassis=1,slot=1 -device ati-radeon-9700,bus=d1,addr=0 \
+  -device xio3130-downstream,id=d1,bus=up,addr=0,chassis=1,slot=1 -device "$card,bus=d1,addr=0" \
   -device xio3130-downstream,id=d2,bus=up,addr=1,chassis=2,slot=2 -device ich9-ahci,id=sata0,bus=d2,addr=0 \
   -drive "file=${disk//,/,,},format=qcow2,if=none,id=hd" -device ide-hd,drive=hd,bus=sata0.0 \
   -drive "file=${folder//,/,,}/nvram.pnor,format=raw,if=mtd" \
