@@ -90,9 +90,9 @@ verify)
 shutdown)
   sync
   for p in $(pids "$spotlight_menu"); do kill -CONT $p; done 2> /dev/null
-  # in the background, so that ssh can end first; from launchd's own context (bsexec 1), because the login's is gone by then
-  # and shutdown, which asks launchd for the restart, would end without one
-  (sleep 3; launchctl bsexec 1 shutdown "$2" now) > /dev/null 2>&1 < /dev/null &
+  # as a job of launchd's, so that ssh can end first: a process left behind by the login loses its way to launchd when ssh
+  # has ended, and shutdown, which asks launchd for the restart, then ends without one. The job is gone with the restart
+  launchctl submit -l p2.shutdown -- /bin/sh -c 'sleep 3; shutdown "$1" now; sleep 600' sh "$2"
   ;;
 clean)
   rm -rf $dir
