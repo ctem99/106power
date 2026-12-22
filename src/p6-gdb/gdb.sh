@@ -1,6 +1,6 @@
 #!/bin/bash
-# Starts the cross gdb on a ppc xnu kernel running in QEMU, with the kernel's function names
-# (names.py) and the commands xnu-where, xnu-panic and xnu-regs (xnu.py).
+# Starts the cross gdb 18.1 for powerpc64-linux-gnu on a ppc xnu kernel running in QEMU, with the kernel's function
+# names (names.py) and the commands xnu-where, xnu-panic and xnu-regs (xnu.py).
 #
 #   gdb.sh <port> <kernel> [gdb's arguments]
 #

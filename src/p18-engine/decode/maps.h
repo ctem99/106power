@@ -1,9 +1,9 @@
 // The opcode maps, written from Intel's manual (R/docs/x86/325462-sdm-combined.pdf, "SDM"; pages are those of the PDF
-// file): Tables A-2 to A-6, pp. 2995-3008, and A-7 to A-22, pp. 3009-3017, with the pages of the single instructions for
-// operand sizes and for "NP" (p. 688: 66, F2, F3 not allowed). One line for each opcode with its form. What the
-// presented processor lacks (analysis/translation-engine.md "The x86-64 level and CPUID") and what the maps leave blank
-// has no line and is #UD; so are the instructions that raise #UD for a program there: ud1, ud0 (p. 2026), rsm (outside
-// SMM), those of VMX, SMX and MONITOR, which CPUID does not name.
+// file): Tables A-2 to A-6, pp. 2995-3008, and A-7 to A-22, pp. 3009-3017, with the pages of the single instructions
+// for operand sizes and for "NP" (p. 688: 66, F2, F3 not allowed). One line for each opcode with its form. What the
+// presented processor lacks and what the maps leave blank has no line and is #UD; so are the instructions that raise
+// #UD for a program there: ud1, ud0 (p. 2026), rsm (outside SMM), those of VMX, SMX and MONITOR, which CPUID does not
+// name.
 #pragma once
 #include "insn.h"
 

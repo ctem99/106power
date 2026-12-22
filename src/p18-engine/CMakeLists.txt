@@ -1,4 +1,4 @@
-# The translation engine (analysis/translation-engine.md). Here: the decoder, a library that needs nothing.
+# The translation engine. Here: the decoder, a library that needs nothing.
 #   cmake -G Ninja -S src/p18-engine -B <dir> [-DP18_TESTS=ON]; cmake --build <dir> -j ${P18_JOBS:-4}
 # Languages: Homebrew's LLVM 23.1.7 CMake files, which P18_TESTS reads, need both C and CXX.
 cmake_minimum_required(VERSION 3.24)

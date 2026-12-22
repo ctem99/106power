@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""P2: ApplePMU.kext for each Apple 10.6 build, adapted from the binary 10.5.8 runs; Apple's lists have no source of it (D32).
+"""P2: ApplePMU.kext for each Apple 10.6 build, adapted from the binary 10.5.8 runs; Apple's lists have no source of it.
 
 Usage: applepmu.py [--media DIR] [-o DIR] [BUILD ...]
   --media DIR  the folder of `parts.py unpack`; without it the media are unpacked into a temp folder, removed at the end
   -o DIR       where BUILD/ApplePMU.kext is written (an older one is replaced); default out/ beside this file (git-ignored)
-  BUILD        10A96 or 10A190 (D19); default both
+  BUILD        10A96 or 10A190; default both
 
 Prints one line per change and the sha256 of each file written; the same media give the same bytes. Exits 0 when every kext
 is written, 1 when a check fails (nothing is written for that build), 2 on a usage error.

@@ -1,7 +1,7 @@
 # sl-powernv8 loader: loads the ppc slice of a Mach-O mach_kernel (QEMU -initrd) under skiboot on
 # qemu-system-ppc64 -M powernv8 and enters it in 32-bit big-endian mode with MSR[HV] set. Made from a
-# copy of the P13 payload (src/p13-payload/); built with the cross GCC of the project's records D14 and binutils
-# 2.47 (host builds per architecture, /Volumes/osport/common/docs/Notes.md "Host").
+# copy of the P13 payload (src/p13-payload/); built with the cross GCC 16.2.0 for powerpc64-linux-gnu and
+# binutils 2.47 (host builds per architecture, /Volumes/osport/common/docs/Notes.md "Host").
 #   make -C src/sl-powernv8 [O=<dir>] [CROSS=<prefix>]
 # $(O)/sl-loader.elf is the file to boot (-kernel); $(O)/p32.elf is its 32-bit part, whose bytes
 # ($(O)/p32.bin) p32.S includes at P32_BASE (p32-base.ld). exc-vecs.S, opal.S, opal32.S, ld.script,
