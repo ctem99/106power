@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Writes the six trial changes for POWER8 into a copy of a ppc mach_kernel. A bench: the port's own changes are
-made in xnu's source.
+made in xnu's source (src/p6-xnu/patches/).
 
 usage: trialpatch.py [--pvr VERSION] [--without CHANGE] <kernel> <copy>
+       trialpatch.py --undo segesid <kernel> <copy>
 
 <kernel> is a thin 32-bit ppc Mach-O (a fat file's slice: tests/p6/kernel_entry_check.py slice). VERSION is the
 upper half of the POWER8's PVR, 0x004D unless given (skiboot include/processor.h lines 208-210: 0x004b Murano,
@@ -17,6 +18,9 @@ too, and the segment fault repeats without end. The sixth is for the segment tha
   noscc   PE_find_scc returns 0
   dseg    handleDSeg clears the saved DSISR, which is another fault's
   segesid handlePF gives slbmte an ESID without the page and byte of the faulting address
+
+--undo writes no change into the copy but takes one out of it, from a kernel built with src/p6-xnu/patches/, again for a test
+that shows what it is for: segesid is one instruction there, `rldicr r9,r9,0,35`, which becomes a nop.
 
 A place is found from a symbol of the kernel by the instructions expected there. Every word a change replaces, and
 the words that show it is the right place, must be the expected ones, and in one place only. If not, the word that
@@ -213,12 +217,22 @@ def segesid(p):
     p.write('segesid', 'ESID, bits 32:35', '_handlePF', at + 28, [0x53C90006])
 
 
+def undo_segesid(p):
+    # the words of segesid() above, as they are in the source, and rldicr r9,r9,0,35 behind them
+    at = p.find('undo segesid', 'hpfLoadSeg64 of handlePF', '_handlePF',
+                [(0xEA130000, 0xFFFF0003), 0x7BA807C6, 0x79CA07C6, 0x7E0380F8, 0x38000001, 0x7C710074, 0x7D8C2278,
+                 0x7D09F378, 0x2811003F, 0x792900E4], 0x1000)
+    p.write('undo segesid', 'ESID, bits 36:63 kept', '_handlePF', at + 36, [NOP])
+
+
 def main():
     changes = {'pvr970': lambda p: pvr970(p, args.pvr), 'dcbz32': dcbz32, 'hvrfid': hvrfid, 'noscc': noscc,
                'dseg': dseg, 'segesid': segesid}
-    ap = argparse.ArgumentParser(usage='trialpatch.py [--pvr VERSION] [--without CHANGE] <kernel> <copy>')
+    ap = argparse.ArgumentParser(usage='trialpatch.py [--pvr VERSION] [--without CHANGE | --undo segesid] <kernel> <copy>')
     ap.add_argument('--pvr', type=lambda s: int(s, 0), default=0x004D)
-    ap.add_argument('--without', choices=list(changes))
+    one = ap.add_mutually_exclusive_group()
+    one.add_argument('--without', choices=list(changes))
+    one.add_argument('--undo', choices=['segesid'])
     ap.add_argument('kernel')
     ap.add_argument('copy')
     args = ap.parse_args()
@@ -229,6 +243,8 @@ def main():
     with open(args.kernel, 'rb') as f:
         kernel = Kernel(f.read())
     p = Patcher(kernel)
+    if args.undo:
+        changes = {'undo segesid': undo_segesid}
     for name, change in changes.items():
         if name != args.without:
             change(p)

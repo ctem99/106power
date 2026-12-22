@@ -1,0 +1,89 @@
+mapalc1 and mapalc2 clear a new mapping of 64 or 128 bytes with dcbz of 32 bytes each. The 970 has that size by a bit of HID5;
+"the data cache block size for dcbz on the POWER8 core is 128 bytes" (POWER8 Processor User's Manual for the SCM, v1.3, p. 78),
+so a dcbz clears neighbours too, and the block's list of free mappings with them ("mapping_alloc - empty mapping block
+detected"). Every 64-bit processor now clears with doubleword stores, which do not depend on that size or on the
+mapping's alignment; the 32-bit ones keep dcbz.
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -4944,7 +4944,10 @@ mapalc1f:
+             stw		r5,mbfree+4(r12)
+             
+             slwi	r6,r3,6						; get (n * mpBasicSize), ie offset of mapping in block
++			mfsprg	r8,2						; Get feature flags
+             addi	r7,r6,32
++			mtcrf	0x02,r8						; move pf64Bit to cr6, leaving cr0
++			bt++	pf64Bitb,mapalc1x			; 64-bit machines do not depend on the size of dcbz...
+             dcbz	r6,r12						; clear the 64-byte mapping
+             dcbz	r7,r12
+             
+@@ -4953,6 +4956,22 @@ mapalc1f:
+             neg		r3,r3						; indicate we just returned the last bit
+             blr
+ 
++mapalc1x:	add		r6,r6,r12					; Point to the mapping
++			li		r0,0						; Get a zero
++			std		r0,0(r6)
++			std		r0,8(r6)
++			std		r0,16(r6)
++			std		r0,24(r6)
++			std		r0,32(r6)
++			std		r0,40(r6)
++			std		r0,48(r6)
++			std		r0,56(r6)
++
++			bnelr++								; return if another bit remains set
++
++			neg		r3,r3						; indicate we just returned the last bit
++			blr
++
+ 
+ /*			int mapalc2(struct mappingblok *mb) - Finds, allocates, and zero's a free 2-bit mapping entry
+  *
+@@ -4997,18 +5016,45 @@ mapalc2a:
+             stw		r4,mbfree(r12)				; update bitmasks
+             stw		r5,mbfree+4(r12)
+             slwi	r6,r3,6						; get (n * mpBasicSize), ie offset of mapping in block
++			mfsprg	r8,2						; Get feature flags
+             addi	r7,r6,32
++			mtcrf	0x02,r8						; move pf64Bit to cr6, leaving cr0
++			bt++	pf64Bitb,mapalc2x			; 64-bit machines do not depend on the size of dcbz...
+             addi	r8,r6,64
+             addi	r9,r6,96
+             dcbz	r6,r12						; zero out the 128-byte mapping
+-            dcbz	r7,r12						; we use the slow 32-byte dcbz even on 64-bit machines
+-            dcbz	r8,r12						; because the mapping may not be 128-byte aligned
++            dcbz	r7,r12
++            dcbz	r8,r12
+             dcbz	r9,r12
+             
+             bnelr++								; return if another bit remains set
+             
+             neg		r3,r3						; indicate we just returned the last bit
+             blr
++
++mapalc2x:	add		r6,r6,r12					; Point to the mapping, which may not be 128-byte aligned
++			li		r0,0						; Get a zero
++			std		r0,0(r6)
++			std		r0,8(r6)
++			std		r0,16(r6)
++			std		r0,24(r6)
++			std		r0,32(r6)
++			std		r0,40(r6)
++			std		r0,48(r6)
++			std		r0,56(r6)
++			std		r0,64(r6)
++			std		r0,72(r6)
++			std		r0,80(r6)
++			std		r0,88(r6)
++			std		r0,96(r6)
++			std		r0,104(r6)
++			std		r0,112(r6)
++			std		r0,120(r6)
++
++			bnelr++								; return if another bit remains set
++
++			neg		r3,r3						; indicate we just returned the last bit
++			blr
+             
+ mapalc2c:
+             rlwinm	r7,r5,1,31,31				; move bit 0 of 2nd word to bit 31

@@ -1,0 +1,64 @@
+POWER8 in processor_types. The kernel looks its processor up by PVR; one that only the last entry matches is unsupported, and
+the kernel returns to its loader. The version, PVR[0:15], is 0x004D for the POWER8 of the single-chip module (POWER8
+Processor User's Manual for the SCM, v1.3, p. 86) and 0x004B for another POWER8 chip (skiboot,
+include/processor.h: PVR_TYPE_P8E 0x004b Murano, PVR_TYPE_P8 0x004d Venice). Both take the 970's path, whose entries stay.
+What differs from the 970: L1 caches of 32 KB for instructions and 64 KB for data, real addresses of 50 bits (manual pp. 23, 24;
+the L2 cache has the 512 KB init970 sets); no pfSCOMFixUp, a fault of the first 970's SCOM data; no pmPowerTune. The virtual
+address stays at the 65 bits hw_vm.s trims its VSIDs to.
+--- a/osfmk/ppc/spec_reg.h
++++ b/osfmk/ppc/spec_reg.h
+@@ -43,5 +43,7 @@
+ #define PROCESSOR_VERSION_7447A		0x8003	/* ? */
+ #define PROCESSOR_VERSION_970		0x0039	/* ? */
+ #define PROCESSOR_VERSION_970FX		0x003C	/* ? */
++#define PROCESSOR_VERSION_POWER8E	0x004B	/* Murano */
++#define PROCESSOR_VERSION_POWER8	0x004D	/* Venice */
+ 
+ #endif /* _PPC_SPEC_REG_H_ */
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -1262,6 +1262,44 @@ processor_types:
+ 			.long	42
+ 
+ 
++;	POWER8 (Murano)
++
++			.align	2
++			.long	0xFFFF0000		; All revisions
++			.short	PROCESSOR_VERSION_POWER8E
++			.short	0
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
++			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
++			.long	0
++			.long	PatchLwsync
++			.long	init970
++			.long	CPU_SUBTYPE_POWERPC_970
++			.long	128
++			.long	32*1024
++			.long	64*1024
++			.long	128
++			.long	65				; What the VSIDs made here are trimmed to, the processor has 68
++			.long	50
++
++;	POWER8 (Venice)
++
++			.align	2
++			.long	0xFFFF0000		; All revisions
++			.short	PROCESSOR_VERSION_POWER8
++			.short	0
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
++			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
++			.long	0
++			.long	PatchLwsync
++			.long	init970
++			.long	CPU_SUBTYPE_POWERPC_970
++			.long	128
++			.long	32*1024
++			.long	64*1024
++			.long	128
++			.long	65				; What the VSIDs made here are trimmed to, the processor has 68
++			.long	50
++
+ ;	All other processors are not supported
+ 
+ 			.align	2
