@@ -176,8 +176,19 @@
 #   every property as in the FDT: compatible, interrupts (source 0x10, level, on qemu powernv8), ibm,chip-id; reg
 #   in this root's cells, its 4 GiB in two pieces; interrupt-parent: the phandle /interrupt-controller@0 has in
 #   this tree
-#   Not presented yet: ibm,opal (its interrupts), which also hangs on the sources in the FDT. phandle, a number of
-#   skiboot's tree, is left out of all of these.
+#   phandle, a number of skiboot's tree, is left out of all of these.
+#
+# /ibm,opal, the firmware that stays below the kernel (skiboot core/opal.c add_opal_node), made by
+# patches/powernv/0060 (tree970.c powernv_tree970_opal)
+#   G5: nothing like it. The node is there only when the FDT has it, and it is how the kernel knows of OPAL: without
+#   it the kernel makes no OPAL call (src/p6-xnu/patches/0501)
+#   opal-base-address, opal-entry-address   8 bytes each, real addresses: what a caller has in r2, and where it
+#                   enters (0x30000000 and 0x30003770 on qemu powernv8)
+#   every other property as in the FDT, name and compatible among them; interrupts are the sources OPAL wants
+#   handled; interrupt-parent: the phandle of /interrupt-controller@0 in this tree
+#   Its children (consoles, rtc, nvram, flash, sensors) are not presented: the kernel's console is terminal 0
+#   without asking, and AppleMacRISC4PE as changed for POWER8 waits for a clock's driver when it finds the rtc node
+#   (src/p17-kexts/AppleMacRISC4PE/patches/0003)
 #
 # /pciex@<hi>,<lo>, the PCI host bridges (PHB3), made by patches/powernv/0030 (arch/ppc/powernv/pci.c) after the
 # IEEE 1275 PCI binding; what a G5 has as /pci, /ht and /pci@0,f0000000 with Apple's own bridges
@@ -290,6 +301,12 @@ check /psi@* compatible node compatible
 check /psi@* interrupts node interrupts
 check /psi@* ibm,chip-id node ibm,chip-id
 check /psi@* interrupt-parent phandle /interrupt-controller@0
+check /ibm,opal name str ibm,opal
+check /ibm,opal compatible node compatible
+check /ibm,opal opal-base-address node opal-base-address
+check /ibm,opal opal-entry-address node opal-entry-address
+check /ibm,opal interrupts node interrupts
+check /ibm,opal interrupt-parent phandle /interrupt-controller@0
 check /pciex@* name str pciex
 check /pciex@* reg node-reg
 check /pciex@* compatible node compatible

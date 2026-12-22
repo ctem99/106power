@@ -52,7 +52,7 @@ kernel. Further processors require these parts, each marked in `MacRISC4CPU.cpp`
 
 | Part | Requirement |
 |---|---|
-| `startCPU` | `OPAL_START_CPU` with the PIR and the reset vector of the kernel, and access to OPAL from a kext |
+| `startCPU` | `OPAL_START_CPU` with the PIR and the reset vector of the kernel, called through `callPlatformFunction("ml_opal_call")` (`src/p6-xnu/patches/0501-opal-calls.patch`) |
 | `signalCPU`, `ipi_handler` | Signals between threads through the interrupt presenters. Each further thread sets the priority of its own presenter |
 | `numCPUs` | The number of processors that start, in place of 1. `IOCPUInterruptController` waits until this number of processors is present |
 | Idle | The nap instruction of POWER8 in `machine_idle`. Until then `supports_nap` is 0 |

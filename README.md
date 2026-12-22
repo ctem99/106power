@@ -75,7 +75,8 @@ The 6 changes of both stages:
 | Fault register at segment faults | POWER8 leaves an old value in the register, and the kernel repeats the fault endlessly |
 | Segment entry for copies to and from programs | POWER8 rejects an address with bits the 970 ignores |
 
-The present kernel has one more: it uses 32 segment entries, as many as POWER8 has. The 970 has 64.
+The present kernel also uses 32 segment entries, as many as POWER8 has; the 970 has 64. It writes its text to the console of the
+machine's firmware (OPAL) as well as to the screen, from the first line to a panic.
 
 `src/p6-xnu/p8scan.py` lists the instructions of a kernel that POWER8 executes differently from the 970: 974 places in
 PowerDarwin's xnu-1228.15.4.

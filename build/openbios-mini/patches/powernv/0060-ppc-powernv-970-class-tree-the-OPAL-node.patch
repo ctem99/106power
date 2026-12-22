@@ -1,0 +1,101 @@
+From 0f1d9ae77530e31ea9c54fdf39017eacba968743 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 20:12:54 +0300
+Subject: [PATCH 60] ppc/powernv: 970-class tree: the OPAL node
+
+skiboot's /ibm,opal comes into the tree with its properties, so that the
+kernel finds OPAL's base and entry (opal-base-address, opal-entry-address) and
+can call the firmware: its console first. interrupt-parent is this tree's
+phandle of the interrupt sources node. The services below the node are left
+out until something in the kernel serves them.
+---
+ arch/ppc/powernv/init.c    |  1 +
+ arch/ppc/powernv/powernv.h |  1 +
+ arch/ppc/powernv/tree970.c | 40 +++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+index d0789fb..9cde8df 100644
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -264,6 +264,7 @@ arch_of_init(void)
+     powernv_tree970_memory();
+     powernv_tree970_cpus();
+     powernv_tree970_interrupts();
++    powernv_tree970_opal();
+     powernv_pci_init();
+     printk("%s PVR 0x%X\n", POWERNV_970_CPU_NAME, mfpvr());
+ 
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index 947dade..66e5857 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -133,6 +133,7 @@ extern void powernv_tree970_root(void);
+ extern void powernv_tree970_cpus(void);
+ extern void powernv_tree970_memory(void);
+ extern void powernv_tree970_interrupts(void);
++extern void powernv_tree970_opal(void);
+ extern void powernv_tree970_chosen(void);
+ 
+ #include "kernel.h"
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index f8a5d6f..1b44495 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -437,7 +437,7 @@ copy_root_child(const void *fdt, int node)
+  * describes them. On the sources hangs the PSI host bridge of each chip
+  * (hw/psi.c psi_create_mm_dtnode, 921), through which the service
+  * processor, the LPC bus and its serial port interrupt. The PCI host
+- * bridges hang on them as well (pci.c); the OPAL node is not presented yet.
++ * bridges (pci.c) and the OPAL node (below) hang on them as well.
+  *
+  * xnu-1228.15.4 takes a tree without any interrupt-parent for an Old World
+  * Mac and reads its 68k ROM (iokit/Kernel/IODeviceTreeSupport.cpp 210, 257;
+@@ -512,6 +512,44 @@ powernv_tree970_interrupts(void)
+            "%d PSI bridge(s)\n", nics, nicp, npsi);
+ }
+ 
++/*
++ * /ibm,opal, what a kernel needs to call the firmware below it: the node of
++ * that name in skiboot's tree (core/opal.c add_opal_node, 409-410:
++ * opal-base-address goes into r2 and opal-entry-address is where a call
++ * enters, two cells each), with its other properties as they are. A G5 has
++ * nothing like it. Its interrupts, those OPAL_HANDLE_INTERRUPT serves, name
++ * the sources node as their parent. Its children, a node for each service
++ * (consoles, rtc, nvram, ...), are not here: a driver that finds one waits
++ * for it to be served.
++ */
++void
++powernv_tree970_opal(void)
++{
++    const void *fdt = powernv_fdt();
++    uint32_t parent;
++    phandle_t ph, ics_ph = 0;
++    int c, len;
++
++    if (!fdt)
++        return;
++    for (c = pnv_fdt_first_child(fdt, pnv_fdt_root(fdt)); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c)) {
++        if (strcmp(pnv_fdt_name(fdt, c), "ibm,opal"))
++            continue;
++        if (!pnv_fdt_prop(fdt, c, "opal-base-address", &len) || len != 8 ||
++            !pnv_fdt_prop(fdt, c, "opal-entry-address", &len) || len != 8)
++            break;
++        ph = copy_root_child(fdt, c);
++        if (!pnv_fdt_u32(fdt, c, "interrupt-parent", &parent))
++            ics_ph = powernv_ics_phandle(parent);
++        if (ics_ph)
++            set_int_property(ph, "interrupt-parent", ics_ph);
++        printk("tree970: /ibm,opal\n");
++        return;
++    }
++    printk("tree970: no OPAL node with a base and an entry\n");
++}
++
+ /*
+  * /chosen, /options and the aliases. /chosen keeps OpenBIOS's stdin,
+  * stdout, memory, mmu and cpu ihandles (the G5's stdin, stdout, memory,
+-- 
+2.54.0 (Apple Git-157)
+
