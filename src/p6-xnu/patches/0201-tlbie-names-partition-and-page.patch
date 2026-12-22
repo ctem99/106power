@@ -1,0 +1,200 @@
+On a POWER8 the kernel's TLB invalidations name what they mean. The kernel writes "tlbie RB" as the 970 has it. On POWER8 that word is
+"tlbie RB,RS" with RS = r0 (Power ISA 2.07B, Book III-S, pp. 928-929): RS 32:63 is the number of the partition, and r0 held the lock's
+value or whatever was there. For a 4 KB page in a 256 MB segment RB 0:51 is VA 14:65, RB 52:63 is zero, and MSR[SF] must be 1. The
+TLB drops an entry only when all of this matches (POWER8 Processor User's Manual for the SCM, v1.3, p. 103); the 970 compared fewer
+bits, so the kernel cleared RB 0:15 and in two places left flags in RB 52:63. The old translation could stay in use.
+
+Each place that runs on a POWER8 (feature flag pfPower8, of the patch that takes away the HID writes) takes the partition from LPIDR
+(SPR 319), keeps RB 0:51, clears the rest, and orders the invalid PTE before the tlbie with ptesync (5.10.1.2, p. 936). The 970's
+instructions stay beside them, behind the flag:
+
+hrmPtlb64       hw_rem_map, one page
+hrmBTLBj        hw_rem_map, a block: the 970 purges at most 256 pages, which between them empty every congruence class of its TLB. A
+                POWER8 drops only the page named, so all pages of the block are named, one tlbie each.
+hpfTLBIE64      the page fault that takes another mapping's PTE
+mITLBIE64       mapInvPte64: RB 52:63 held the flags of the mapping
+cipurgeTLB      cacheInit: 1024 pages from 0 up empty the TLB of a 970, not of a POWER8. There tlbiel with IS = 0b11 drops a whole set
+                for all partitions (pp. 930-931), 512 sets (User's Manual 3.8.17, p. 111), in the TLB of this processor.
+tlbie()         called by nothing; brought in line.
+
+The four tlbie of the 32-bit code (hrmPtlb32, hrmBTLBi, hpfTLBIE32, mITLBIE32) are behind the test of pf64Bit and stay.
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -1124,15 +1124,24 @@ hrmSplit64:	rlwinm	r9,r21,27,5,29				; Convert PTEG to PCA entry
+ 			sync								; Make sure the invalid PTE is actually in memory
+ 
+ hrmPtlb64:	lwarx	r5,0,r9						; Get the TLBIE lock 
+-			rldicl	r23,r23,0,16				; Clear bits 0:15 cause they say to
+ 			mr.		r5,r5						; Is it locked?
+ 			li		r5,1						; Get locked indicator
+ 			bne--	hrmPtlb64w					; It is locked, go spin...
+ 			stwcx.	r5,0,r9						; Try to get it
+ 			bne--	hrmPtlb64					; We was beat... 
+ 					
++			bf--	pfPower8b,hrmPtlb970		; Not a POWER8, its TLBIE has one operand...
++
++			mfspr	r2,319						; Get the partition we are in (LPIDR)
++			rldicr	r23,r23,0,51				; Only the VPN, base page size, 4K page, 256MB segment
++			ptesync								; The invalid PTE is seen by all table walks
++			.long	0x7C000264|(2<<21)|(23<<11)	; tlbie r23,r2 - Invalidate all corresponding TLB entries
++			b		hrmPtlbDone					; Go wait for it...
++
++hrmPtlb970:	rldicl	r23,r23,0,16				; Clear bits 0:15 cause they say to
+ 			tlbie	r23							; Invalidate all corresponding TLB entries
+ 			
++hrmPtlbDone:
+ 			eieio								; Make sure that the tlbie happens first
+ 			tlbsync								; Wait for everyone to catch up
+ 			
+@@ -1352,6 +1361,11 @@ hrmBNone64:	eieio								; Make sure all updates come first
+ 			li		r7,tlbieLock				; Get the TLBIE lock
+ 			or		r5,r5,r6					; Get number of TLBIEs needed		
+ 			
++			bf--	pfPower8b,hrmBTLBlcl		; Not a POWER8, enough of any pages purge its TLB...
++			mr		r5,r25						; POWER8 drops only the page named, so name them all
++			mfspr	r4,319						; Get the partition we are in (LPIDR)
++			ptesync								; The invalid PTEs are seen by all table walks
++			
+ hrmBTLBlcl:	lwarx	r2,0,r7						; Get the TLBIE lock
+ 			mr.		r2,r2						; Is it locked?
+ 			li		r2,1						; Get our lock value
+@@ -1364,10 +1378,16 @@ hrmBTLBj:	sldi	r2,r27,maxAdrSpb			; Move to make room for address space ID
+ 			addic.	r5,r5,-1					; See if we did them all
+ 			xor		r2,r2,r24					; Make the VSID
+ 			rldimi	r2,r27,0,36					; Insert the page portion of the VPN
+-			rldicl	r2,r2,0,16					; Clear bits 0:15 cause they say we gotta
++			bf--	pfPower8b,hrmBTLB970		; Not a POWER8, its TLBIE has one operand...
++
++			rldicr	r2,r2,0,51					; Only the VPN, base page size, 4K page, 256MB segment
++			.long	0x7C000264|(4<<21)|(2<<11)	; tlbie r2,r4 - Invalidate it everywhere
++			b		hrmBTLBnxt					; Go on with the next...
++
++hrmBTLB970:	rldicl	r2,r2,0,16					; Clear bits 0:15 cause they say we gotta
+ 
+ 			tlbie	r2							; Invalidate it everywhere
+-			addi	r27,r27,0x1000				; Up to the next page
++hrmBTLBnxt:	addi	r27,r27,0x1000				; Up to the next page
+ 			bge++	hrmBTLBj					; Make sure we have done it all...
+ 			
+ 			eieio								; Make sure that the tlbie happens first
+@@ -4562,11 +4582,21 @@ hpfTLBIE64:	lwarx	r0,0,r9						; Get the TLBIE lock
+ 			bne--	hpfTLBIE64					; We was beat...
+ 			addi	r10,r10,1					; Bump the steal count
+ 			
+-			rldicl	r11,r12,0,16				; Clear cause the book says so
+ 			li		r0,0						; Lock clear value 
++			bf--	pfPower8b,hpfTLBIE970		; Not a POWER8, its TLBIE has one operand...
++
++			mfspr	r7,319						; Get the partition we are in (LPIDR)
++			rldicr	r11,r12,0,51				; Only the VPN, base page size, 4K page, 256MB segment
++			ptesync								; The invalid PTE is seen by all table walks
++			.long	0x7C000264|(7<<21)|(11<<11)	; tlbie r11,r7 - Invalidate it everywhere
++			b		hpfTLBIEdn					; Go wait for it...
++
++hpfTLBIE970:
++			rldicl	r11,r12,0,16				; Clear cause the book says so
+ 
+ 			tlbie	r11							; Invalidate it everywhere 
+ 
++hpfTLBIEdn:
+ 			mr		r7,r8						; Get a copy of the space ID
+ 			eieio								; Make sure that the tlbie happens first
+ 			rldimi	r7,r7,14,36					; Copy address space to make hash value
+@@ -8436,12 +8466,20 @@ mITLBIE64:	lwarx	r0,0,r8						; Get the TLBIE lock
+ 			stwcx.	r0,0,r8						; Try to get it
+ 			bne--	mITLBIE64					; We was beat...
+ 
+-			rldicl	r2,r2,0,16					; Clear bits 0:15 because we are under orders
+-			
+ 			li		r0,0						; Lock clear value 
++			bf--	pfPower8b,mITLBIE970		; Not a POWER8, its TLBIE has one operand...
++
++			mfspr	r10,319						; Get the partition we are in (LPIDR)
++			rldicr	r2,r2,0,51					; Only the VPN (the flags of the mapping are below), 4K page, 256MB segment
++			ptesync								; The invalid PTE is seen by all table walks
++			.long	0x7C000264|(10<<21)|(2<<11)	; tlbie r2,r10 - Invalidate it everywhere
++			b		mITLBIEdn					; Go wait for it...
+ 
++mITLBIE970:	rldicl	r2,r2,0,16					; Clear bits 0:15 because we are under orders
++			
+ 			tlbie	r2							; Invalidate it everywhere 
+ 
++mITLBIEdn:
+ 			eieio								; Make sure that the tlbie happens first 
+ 			tlbsync								; Wait for everyone to catch up 
+ 			ptesync								; Wait for quiet again
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -1238,6 +1238,7 @@ cinoDSS:	li		r5,tlbieLock					; Get the TLBIE lock
+ 			li		r0,128							; Get number of TLB entries
+ 			
+ 			li		r6,0							; Start at 0
++			bt		pfPower8b,ciP8TLB				; POWER8 purges its TLB by set...
+ 			bf--	pf64Bitb,citlbhang				; Skip if 32-bit...
+ 			li		r0,1024							; Get the number of TLB entries
+ 
+@@ -1268,8 +1269,33 @@ cipurgeTLB:	tlbie	r6								; Purge this entry
+ 			sync
+ 			
+ cinoSMP:	stw		r2,tlbieLock(0)					; Unlock TLBIE lock
++			b		ciTLBdone						; The TLB is empty...
+ 
+-			bt++	pf64Bitb,cin64					; Skip if 64-bit...
++;
++;			POWER8: TLBIE drops the one page it names, so 1024 pages from 0 up say nothing about the rest.  TLBIEL with IS=0b11
++;			drops a whole set, of all partitions, in the TLB of this processor; there are 512 sets.
++;
++
++ciP8TLB:	mfmsr	r4								; Save the MSR
++			li		r8,1							; Prepare for 64 bit
++			mr		r0,r4							; Copy the MSR
++			rldimi	r0,r8,63,MSR_SF_BIT				; TLBIEL is defined in 64-bit mode only
++			li		r8,512							; Get the number of sets
++			mtmsrd	r0								; Go to 64-bit mode
++			isync									; Make sure of it
++			li		r6,0x0C00						; Set 0, IS=0b11
++			mtctr	r8								; Set the CTR
++			ptesync									; Everything before is done
++
++ciP8purge:	.long	0x7C000224|(6<<11)				; tlbiel r6 - Purge this set
++			addi	r6,r6,4096						; Next set
++			bdnz++	ciP8purge						; Do them all...
++
++			ptesync									; Wait for quiet again
++			mtmsrd	r4								; Back to the mode we came in
++			isync									; Toss prefetch
++
++ciTLBdone:	bt++	pf64Bitb,cin64					; Skip if 64-bit...
+ 
+ 			rlwinm.	r0,r9,0,ice,dce					; Were either of the level 1s on?
+ 			beq-	cinoL1							; No, no need to flush...
+--- a/osfmk/ppc/misc_asm.s
++++ b/osfmk/ppc/misc_asm.s
+@@ -191,9 +191,27 @@ ENTRY(mfrtcu, TAG_NO_FRAME_USED)
+ 	blr
+ 
+ ENTRY(tlbie, TAG_NO_FRAME_USED)
++	mfsprg	r5,2							/* Get the feature flags */
++	mtcrf	0x02,r5
++	bt	pfPower8b,tlbiePower8
+ 	tlbie	ARG0
+ 	blr
+ 
++tlbiePower8:
++	mfmsr	r5								/* Save the MSR */
++	li	r6,1
++	mr	r7,r5
++	rldimi	r7,r6,63,MSR_SF_BIT				/* tlbie is defined in 64-bit mode only */
++	mfspr	r4,319							/* The partition we are in (LPIDR) */
++	rldicr	r3,r3,0,51						/* Only the page */
++	mtmsrd	r7
++	isync
++	ptesync
++	.long	0x7C000264|(4<<21)|(3<<11)		/* tlbie r3,r4 */
++	mtmsrd	r5								/* Restore the MSR */
++	isync
++	blr
++
+ 
+ /*
+  * Performance Monitor Register Support
