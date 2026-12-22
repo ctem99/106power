@@ -51,6 +51,8 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0014` | Interrupt controllers in the device tree: the interrupt sources, the presenters and the PSI bridges of skiboot as children of the root, with `interrupt-parent` translated to the phandles of this tree, and unit addresses in the form `hi,lo`. Without an `interrupt-parent`, xnu treats the machine as an Old World Mac and reads a 68k ROM at 0xFFC00010 |
 | `patches/powernv/0020` | `boot` accepts a bundle: kernel, driver package and memory disk in one initrd; see [Start of a kernel](#start-of-a-kernel) |
 | `patches/powernv/0030` | PCI host bridges, their devices and a display device (`pci.c`): bus numbers, base addresses and bridge windows, which skiboot leaves unset on `powernv8`, and the nodes `/pciex`, `/pciex/pci` and those of the devices |
+| `patches/powernv/0040` | Room for 64 reserved ranges, where the entry table held eight. A running skiboot, with a HOMER image per chip and its allocations per memory node, reports more. The list lies in `.data`; the entry table, version 3, gives its address and room |
+| `patches/powernv/0041` | `reg` of `/memory` holds 4 TiB, before 512 GiB; memory that has no room is named on the console |
 
 Not taken from the branches for the G5:
 
