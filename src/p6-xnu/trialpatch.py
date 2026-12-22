@@ -8,9 +8,8 @@ usage: trialpatch.py [--pvr VERSION] [--without CHANGE] <kernel> <copy>
 upper half of the POWER8's PVR, 0x004D unless given (skiboot include/processor.h lines 208-210: 0x004b Murano,
 0x004d Venice, 0x004c Naples). --without leaves one change out, for a test that shows what it is for. The first
 five changes are those src/sl-powernv8/main.c makes in memory to the 10A190 kernel, each explained there above its
-function, but that dseg clears the whole
-DSISR here and dsiMiss alone there; the sixth is the project's records
-"The segment entry xnu makes for copyin and copyout on POWER8":
+function, but that dseg clears the whole DSISR here and dsiMiss alone there: with a stale dsiProt handlePF gives up
+too, and the segment fault repeats without end. The sixth is for the segment that copyin and copyout use:
 
   pvr970  processor_types: the 970 entry matches the POWER8's PVR
   dcbz32  mapalc1, mapalc2: std loops, placed in 32-bit paths a 64-bit processor never runs, for 32-byte dcbz

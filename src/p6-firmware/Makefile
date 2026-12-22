@@ -2,9 +2,9 @@
 # petitboot's kexec on the S822 (P7): a 64-bit ELF that skiboot enters in 64-bit mode, holding a 32-bit
 # part (built with -m32: the entry glue and OpenBIOS's console hooks) and OpenBIOS for PowerNV's bytes at
 # their link address, which it enters in 32-bit big-endian mode with MSR[HV] set. Made from
-# src/p13-payload/Makefile. Built with the cross GCC of the project's records D14 and binutils 2.47 (host builds per
-# architecture, /Volumes/osport/common/docs/Notes.md "Host"). Output goes to $(O) (default out/,
-# git-ignored).
+# src/p13-payload/Makefile. Built with the cross GCC 16.2.0 for powerpc64-linux-gnu and binutils 2.47
+# (host builds per architecture, /Volumes/osport/common/docs/Notes.md "Host"). Output goes to $(O)
+# (default out/, git-ignored).
 #   make -C src/p6-firmware [O=<dir>] [CROSS=<prefix>] [OFW=<openbios-powernv.elf>]
 # $(O)/payload64.elf is the file to boot; $(O)/p32.elf is its 32-bit part (bytes $(O)/p32.bin at
 # P32_BASE, p32-base.ld); $(O)/ofw.bin is OFW's load segment and $(O)/ofw.ld its address and entry.

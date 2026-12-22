@@ -1,4 +1,5 @@
-# src/p6-firmware/tree-970.txt: the 970-class Apple device tree the firmware layer presents. Made 2026-12-17, checked against the sources 2026-12-21.
+# src/p6-firmware/tree-970.txt: the 970-class Apple device tree the firmware layer presents. Made 2026-12-17,
+# checked against the sources 2026-12-21.
 #
 # Sources, R = /Volumes/osport/resources:
 #   xnu   R/os/src/macosx/xnu at tag xnu-1228.15.4 (git show xnu-1228.15.4:<file>)
@@ -12,8 +13,8 @@
 #         skiboot's console line "INIT: Starting kernel at ..., fdt at <address> <size> bytes" gives
 #   skiboot R/tools/ibmpower/skiboot (0c32c70b9), how it reads its CPU nodes
 #
-# The tree is made by build/openbios-mini/patches/powernv/0007-0011 and, for the interrupt
-# controllers, 0014 (arch/ppc/powernv/fdt.c, tree970.c, tree.fs).
+# The tree is made by build/openbios-mini/patches/powernv/0007-0011, for the interrupt controllers 0014
+# (arch/ppc/powernv/fdt.c, tree970.c, tree.fs) and for PCI 0030 (pci.c).
 # The "check" lines at the end are what tests/p6/devtree.sh reads; everything else is for the reader.
 
 ## 1. What xnu-1228.15.4 reads from the device tree on its 970 path up to StartIOKit
@@ -37,8 +38,8 @@
 #   pexpert/ppc/pe_identify_machine.c get_io_base_addr() 126-143: a node with device_type "dbdma" or "mac-io"
 #     (132-133), its AAPL,address (135) or assigned-addresses (138), else panic (143); called by
 #     PE_find_scc() 147-176 (154), which then looks for name "escc-legacy" reg (165-166) or "escc" (171);
-#     PE_find_scc is called from pe_kprintf.c 98. No mac-io exists on POWER8 under OPAL: D29 carries the
-#     PE_find_scc change in xnu's source (the project's records "Snow Leopard on qemu powernv8 (SL-powernv8)").
+#     PE_find_scc is called from pe_kprintf.c 98. No mac-io exists on POWER8 under OPAL: the port changes
+#     PE_find_scc in xnu's source.
 #   pexpert/ppc/pe_identify_machine.c PE_init_taproot 185-187: name "memory-map", its TapRoot (optional);
 #     called from osfmk/ppc/ppc_vm_init.c 377
 #   pexpert/ppc/pe_kprintf.c 69-92: /options input-device (70) and output-device (81), used only when they
@@ -175,8 +176,24 @@
 #   every property as in the FDT: compatible, interrupts (source 0x10, level, on qemu powernv8), ibm,chip-id; reg
 #   in this root's cells, its 4 GiB in two pieces; interrupt-parent: the phandle /interrupt-controller@0 has in
 #   this tree
-#   Not presented yet: the PCI host bridges (interrupt-map to the sources) and ibm,opal (its interrupts), which
-#   also hang on the sources in the FDT. phandle, a number of skiboot's tree, is left out of all three.
+#   Not presented yet: ibm,opal (its interrupts), which also hangs on the sources in the FDT. phandle, a number of
+#   skiboot's tree, is left out of all of these.
+#
+# /pciex@<hi>,<lo>, the PCI host bridges (PHB3), made by patches/powernv/0030 (arch/ppc/powernv/pci.c) after the
+# IEEE 1275 PCI binding; what a G5 has as /pci, /ht and /pci@0,f0000000 with Apple's own bridges
+#   every property as in the FDT but these: reg in this root's cells; #address-cells 3, #size-cells 2, bus-range as
+#   the layer numbered the buses; interrupt-parent: the phandle of /interrupt-controller@0 in this tree; ranges: one
+#   line, the 32-bit memory window where it lies now (7 cells: PCI address, CPU address, size). On a machine whose
+#   RAM ends at or below 2 GiB the window of the bridge that holds a display is moved to 0x80000000, in reach of the
+#   32-bit kernel; without a display, and on every other bridge, it stays as skiboot set it
+#   pci@<device>  a PCI-to-PCI bridge (the root port, a switch's ports): compatible pci<vendor>,<device>,
+#     pciclass,<class>, pci-bridge; bus-range, ranges (its window), interrupt-map and interrupt-map-mask by device
+#     number and pin, in place of skiboot's by pin alone
+#   display@<device>, pci<vendor>,<device>@<device>  a device: reg, assigned-addresses (its BARs as placed; one in I/O
+#     space is left out, a PHB3 has none), compatible, vendor-id, device-id, revision-id, class-code,
+#     subsystem-vendor-id, subsystem-id, interrupts (the pin). The display the console is on has AAPL,boot-display
+#     (IONDRVFramebuffer, IOBootFramebuffer); 1002:4e44 also has the Mac card's VRAM,totalsize, model, ATY,Rom#,
+#     ATY,Card#, ATY,Fcode. Checked by tests/p4/emulated_cards.sh, through what the kernel's drivers find
 #
 # /chosen  (ROM 35155-35214)
 #   stdin, stdout, memory, mmu  ihandles                 ROM 35168-35189; OpenBIOS's, plus its cpu
@@ -204,7 +221,8 @@
 
 ## 4. Checks: check <node> <property> <form> [value]
 # node: the path typed after "dev"; /cpus/PowerPC,970@* stands for every thread's node,
-#   /interrupt-controller@* for every presenter's and /psi@* for every PSI bridge's of the FDT.
+#   /interrupt-controller@* for every presenter's, /psi@* for every PSI bridge's and /pciex@* for every PCI host
+#   bridge's of the FDT.
 # forms: str <text> (a string; nothing after str: ""), strs <a>|<b> (a string list), int <hex>, empty,
 #   ihandle (a non-zero cell), fdt <property> (that property of the FDT core node, a cell or empty: the
 #   thread's own core on a cpu node, else the boot thread's), fdt-or <a>|<b> (property a of that node, or b
@@ -214,7 +232,7 @@
 #   pairs of cells), node <property> (that property, whole, of the FDT node the node is made from), node-reg
 #   (that node's reg in this root's cells), phandle <path> (the phandle show-devs gives for that path).
 # Every node named here must also appear in show-devs; the cpu nodes exactly one per FDT thread, the
-# interrupt-controller and psi nodes exactly those of the FDT.
+# interrupt-controller, psi and pciex nodes exactly those of the FDT.
 
 check / name str device-tree
 check / device_type str bootrom
@@ -272,6 +290,14 @@ check /psi@* compatible node compatible
 check /psi@* interrupts node interrupts
 check /psi@* ibm,chip-id node ibm,chip-id
 check /psi@* interrupt-parent phandle /interrupt-controller@0
+check /pciex@* name str pciex
+check /pciex@* reg node-reg
+check /pciex@* compatible node compatible
+check /pciex@* device_type node device_type
+check /pciex@* ibm,chip-id node ibm,chip-id
+check /pciex@* #address-cells int 3
+check /pciex@* #size-cells int 2
+check /pciex@* interrupt-parent phandle /interrupt-controller@0
 check /chosen name str chosen
 check /chosen stdin ihandle
 check /chosen stdout ihandle

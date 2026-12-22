@@ -1,9 +1,9 @@
 /*
  * P6 firmware layer: the C side of the 32-bit part. Made from src/p13-payload/main32.c. Built with the
- * cross GCC with -m32, big-endian, and entered from entry32.S in 32-bit mode with MSR[HV]
- * set. Puts OpenBIOS's console hooks into its entry table (payload.h), writes its line through OPAL and
- * enters OpenBIOS at its ELF entry with nothing in the registers (build/openbios-mini/patches/powernv/
- * 0001, powernv.h: "No register carries anything in").
+ * cross GCC with -m32, big-endian, and entered from entry32.S in 32-bit mode with MSR[HV] set. Puts
+ * OpenBIOS's console hooks into its entry table (payload.h), writes its line through OPAL and enters
+ * OpenBIOS at its ELF entry with nothing in the registers (build/openbios-mini/patches/powernv/0001,
+ * powernv.h: "No register carries anything in").
  *
  * The hooks serve OpenBIOS's console (its arch/ppc/powernv/console.c) with OPAL_CONSOLE_WRITE and
  * OPAL_CONSOLE_READ on terminal 0 through opal32.S, which switches to 64-bit mode around each OPAL call.
@@ -28,6 +28,7 @@ int32_t p32_opal_call(uint32_t token, uint32_t a0, uint32_t a1, uint32_t a2);
 void p32_main(uint32_t ofw_entry, uint32_t table);
 int p32_console_write(const char *buf, int len);
 int p32_console_read(char *buf, int len);
+int32_t p32_opal_call64(const uint64_t *args, uint32_t token);	/* opal32.S */
 
 /* Called by the compiler for block copies and clears; the build turns off loop-to-call rewriting. */
 void *memcpy(void *dst, const void *src, size_t n)
@@ -156,6 +157,8 @@ void p32_main(uint32_t ofw_entry, uint32_t table)
 
 	t->console_write = (uint32_t)p32_console_write;
 	t->console_read = (uint32_t)p32_console_read;
+	if (t->version >= 2)
+		t->opal_call = (uint32_t)p32_opal_call64;
 
 	read_msr(&msr_hi, &msr_lo);
 	l.len = 0;

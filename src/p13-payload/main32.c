@@ -1,7 +1,7 @@
 /*
- * P13 payload: the C side of the 32-bit part. Built with the cross GCC with -m32,
- * big-endian, and entered from entry32.S in 32-bit mode with MSR[HV] set. Writes one line from 32-bit
- * mode to the OPAL console through opal32.S, then asks OPAL to power down from 32-bit mode.
+ * P13 payload: the C side of the 32-bit part. Built with the cross GCC with -m32, big-endian, and
+ * entered from entry32.S in 32-bit mode with MSR[HV] set. Writes one line from 32-bit mode to the OPAL
+ * console through opal32.S, then asks OPAL to power down from 32-bit mode.
  */
 #include <stddef.h>
 #include <stdint.h>

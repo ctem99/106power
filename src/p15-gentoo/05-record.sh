@@ -1,7 +1,7 @@
 #!/bin/bash
-# P15 step 5: the record of the new install, run on the booted new install, not on the install
-# ISO's live system: refuses unless the running kernel is one of 03-kernel.sh's (release ending in -s822-64k or -s822-4k).
-# Writes runs/P15/<UTC time>/ under the work directory:
+# P15 step 5: the record of the new install, run on the booted new install, not on the install ISO's live system:
+# refuses unless the running kernel is one of 03-kernel.sh's (release ending in -s822-64k or -s822-4k). Writes
+# runs/P15/<UTC time>/ under the work directory (the folder two levels above this one, or P15_RUNS):
 #   uname-a.txt                  uname -a
 #   cmdline.txt                  /proc/cmdline, the kernel options
 #   lsmod-kvm.txt                the kvm lines of lsmod
@@ -10,8 +10,8 @@
 #   stage3-sha256.txt            the stage3's sha256 and name from the "sha256 OK" line of 01-stage3.sh's newest log
 #                                (01-stage3.sh deletes the stage3 after unpacking it)
 #   logs/                        the logs of 00-04 (runs/P15/0[0-4]-*.log, copied there by 02-04.sh)
-# Each item is written even when another fails. Fails (exit 1) when a command fails, when no kvm_pr line is among the kvm
-# lines, when a step of 00-04 has no log with its DONE line, or when the stage3's sha256 differs from 01-stage3.sh's
+# Each item is written even when another fails. Fails (exit 1) when a command fails, when no kvm_pr line is among the
+# kvm lines, when a step of 00-04 has no log with its DONE line, or when the stage3's sha256 differs from 01-stage3.sh's
 # STAGE3_SHA256. Run as user or as root; as root the record is given to user, as 02-04.sh do with runs/.
 # Usage: 05-record.sh (no arguments). P15_CMDLINE=<file> reads the kernel options from <file> in place of /proc/cmdline
 # (tests/p15/scripts.sh record). Exit: 0 done, 1 failed, 2 usage, 3 refused.
