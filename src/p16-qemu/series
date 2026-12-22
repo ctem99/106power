@@ -3,3 +3,4 @@ g5
 vgpu
 strict
 card-dma
+card-aperture

@@ -1,0 +1,169 @@
+From: 106power
+Subject: [PATCH] ppc-mac-gpu: end the card's memory where MC_FB_LOCATION does
+
+Origin: 106power P36
+
+MC_FB_LOCATION tells the chip where its own memory lies among the addresses it
+uses, and a driver may end it below the VRAM fitted. Leopard's ATIRadeon9700
+writes 0x07bf0000: the memory ends at 124 MB of 128, and the GART aperture
+begins right there, at 0x07c00000. The 3D paths looked only at the size of the
+VRAM, so vertex arrays in the first 4 MB of the aperture were read from the
+unused top of the VRAM, as zeros, and what they described was not drawn. The
+Dock's icons are such arrays: most of them were missing until something had the
+Dock draw itself again.
+
+One function now decides for the vertex arrays, the textures, the render
+targets and the 3D engine's writes: an address past the end of the card's
+memory that lies in the GART or AGP aperture is guest memory. The older chip's
+texture path had this for the AGP aperture alone. The 2D copies, the
+write-backs and the indirect buffers ask the aperture first already.
+---
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -2231,7 +2231,40 @@
+                                         hwaddr *phys_out);
+ static bool ppc_mac_gpu_agp_translate(PPCMacGPUState *s, uint32_t gpu_addr,
+                                        hwaddr *phys_out);
++
++/*
++ * Whether [gpu_addr, gpu_addr + len) is the card's own memory; its offset in
++ * VRAM goes to *off.  MC_FB_LOCATION says where that memory ends for the
++ * chip, and a driver may end it below the VRAM fitted: ATIRadeon9700 ends it
++ * at 124 MB of 128 and starts the GART aperture there.  An address past the
++ * end that lies in the GART or AGP aperture is therefore guest memory; one in
++ * no aperture still reaches the VRAM fitted.
++ */
++static bool ppc_mac_gpu_in_vram(PPCMacGPUState *s, uint32_t gpu_addr,
++                                uint64_t len, uint32_t *off)
++{
++    uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
++    uint32_t fb_top = s->regs.mc_fb_location | 0xFFFF;
++    uint32_t agp = s->regs.mc_agp_location;
++    uint32_t agp_base = (agp & 0xFFFF) << 16, agp_top = agp | 0xFFFF;
++    uint64_t last = (uint64_t)gpu_addr + (len ? len - 1 : 0);
+ 
++    if (gpu_addr < fb_base || (uint64_t)gpu_addr - fb_base + len > s->vram_size) {
++        return false;
++    }
++    if (last > fb_top) {
++        if ((s->regs.aic_ctrl & 1) && last >= s->regs.aic_lo_addr &&
++            gpu_addr <= s->regs.aic_hi_addr) {
++            return false;
++        }
++        if (agp && last >= agp_base && gpu_addr <= agp_top) {
++            return false;
++        }
++    }
++    *off = gpu_addr - fb_base;
++    return true;
++}
++
+ static void ppc_mac_gpu_scratch_writeback_val(PPCMacGPUState *s, int reg_idx,
+                                              uint32_t wb_val)
+ {
+@@ -2554,12 +2587,11 @@
+                           uint32_t len)
+ {
+     PPCMacGPUState *s = opaque;
+-    uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
+     uint8_t *out = dst;
++    uint32_t off;
+ 
+-    if (gpu_addr >= fb_base && (uint64_t)gpu_addr - fb_base + len <= s->vram_size) {
+-        memcpy(dst, (uint8_t *)memory_region_get_ram_ptr(&s->vram) +
+-                    (gpu_addr - fb_base), len);
++    if (ppc_mac_gpu_in_vram(s, gpu_addr, len, &off)) {
++        memcpy(dst, (uint8_t *)memory_region_get_ram_ptr(&s->vram) + off, len);
+         return true;
+     }
+     while (len) {
+@@ -2586,11 +2618,10 @@
+ static bool r300_write_raw(PPCMacGPUState *s, uint32_t gpu_addr,
+                            const uint8_t bytes[4])
+ {
+-    uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
++    uint32_t off;
+     hwaddr phys;
+ 
+-    if (gpu_addr >= fb_base && (uint64_t)gpu_addr - fb_base + 4 <= s->vram_size) {
+-        uint64_t off = gpu_addr - fb_base;
++    if (ppc_mac_gpu_in_vram(s, gpu_addr, 4, &off)) {
+         /* Only batched work that touches these four bytes has to finish
+          * first; a write-back next to rendering keeps the GPU running. */
+         r200_vram_access(s, off, off + 4, true, 6);
+@@ -2768,13 +2799,7 @@
+ 
+ static bool r300_to_vram(PPCMacGPUState *s, uint32_t *addr, uint64_t len)
+ {
+-    uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
+-
+-    if (*addr < fb_base || (uint64_t)*addr - fb_base + len > s->vram_size) {
+-        return false;
+-    }
+-    *addr -= fb_base;
+-    return true;
++    return ppc_mac_gpu_in_vram(s, *addr, len, addr);
+ }
+ 
+ static void r300_warn_once(const char *what, const char *detail)
+@@ -5934,14 +5959,13 @@
+ static bool r200_read_dwords(PPCMacGPUState *s, uint32_t gpu_addr,
+                              uint32_t *dst, uint32_t count)
+ {
+-    uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
+-    uint32_t len = count * 4;
++    uint32_t len = count * 4, off;
+     uint8_t buf[256];
+ 
+     if (len > sizeof(buf)) {
+         return false;
+     }
+-    if (gpu_addr >= fb_base && gpu_addr - fb_base + len <= s->vram_size) {
++    if (ppc_mac_gpu_in_vram(s, gpu_addr, len, &off)) {
+         /*
+          * Byte-swap straight out of VRAM.  Going via the bounce buffer made
+          * a second copy of every vertex fetched, and this is the path
+@@ -5949,7 +5973,7 @@
+          * the emulator spent in memmove.
+          */
+         const uint8_t *src = (const uint8_t *)
+-            memory_region_get_ram_ptr(&s->vram) + (gpu_addr - fb_base);
++            memory_region_get_ram_ptr(&s->vram) + off;
+         for (uint32_t i = 0; i < count; i++) {
+             dst[i] = ldl_be_p(src + i * 4);
+         }
+@@ -6125,7 +6149,8 @@
+     bool in_agp = agp_loc != 0 &&
+                   offset >= ((agp_loc & 0xFFFF) << 16) &&
+                   offset <= ((((agp_loc >> 16) & 0xFFFF) << 16) | 0xFFFF);
+-    if (in_agp || offset < fb_base || offset - fb_base >= s->vram_size) {
++    uint32_t vram_off;
++    if (in_agp || !ppc_mac_gpu_in_vram(s, offset, 1, &vram_off)) {
+         /*
+          * AGP/GART texture (client storage / texture range): copy the texels
+          * out of guest memory.  Level 0 only; the caller frees host_data.
+@@ -6192,7 +6217,7 @@
+         t->offset = 0;
+         return;
+     }
+-    t->offset = offset - fb_base;
++    t->offset = vram_off;
+ }
+ 
+ /* TCL constant memory accessors (vector address, component). */
+@@ -6625,12 +6650,12 @@
+      * memory that is not simply there.
+      */
+     uint8_t *const vram_host = memory_region_get_ram_ptr(&s->vram);
+-    const uint32_t arr_fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
+     uint32_t arr_off[16];
+     bool arr_fast[16];
+     for (uint32_t a = 0; a < narrays && a < 16; a++) {
+-        arr_fast[a] = vram_host && arr_addr[a] >= arr_fb_base;
+-        arr_off[a] = arr_fast[a] ? arr_addr[a] - arr_fb_base : 0;
++        arr_off[a] = 0;
++        arr_fast[a] = vram_host &&
++                      ppc_mac_gpu_in_vram(s, arr_addr[a], 4, &arr_off[a]);
+     }
+ 
+     /*
