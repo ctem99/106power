@@ -1,11 +1,10 @@
 #!/bin/bash
-# P15 step 2: the base settings of the new install in /mnt/gentoo (unpacked by 01-stage3.sh), carried from the earlier
-# tries' sources/s822-2026-12-16/gentoo/01-base-config.sh: make.conf, the Gentoo repository configuration, DNS, timezone,
-# locales, hostname, fstab by LABEL, a login on the hvc0 console, root's SSH keys and the chroot mounts. Adds the user
-# `user` in group kvm (sources/s822-2026-12-16/the project's records line 22) and clones the work directory /home/user/106power
-# from a git bundle of this repository brought with the scripts (made on this Mac with
-# `git bundle create 106power.bundle --all`), installing git in the new system first (the stage3 has none). Every
-# configuration file written carries no "#" line: where the stage3's file is kept in part, its comment
+# P15 step 2: the base settings of the new install in /mnt/gentoo (unpacked by 01-stage3.sh), carried from the machine's
+# earlier Gentoo install: make.conf, the Gentoo repository configuration, DNS, timezone, locales, hostname, fstab by
+# LABEL, a login on the hvc0 console, root's SSH keys and the chroot mounts. Adds the user `user` in group kvm and
+# clones the work directory /home/user/106power from a git bundle of this repository brought with the scripts (made on
+# this Mac with `git bundle create 106power.bundle --all`), installing git in the new system first (the stage3 has
+# none). Every configuration file written carries no "#" line: where the stage3's file is kept in part, its comment
 # lines are left out. At the end the logs of runs/P15/ are copied to /home/user/106power/runs/P15/ of the new system.
 # Usage: 02-base.sh (no arguments). P15_BUNDLE=<file> names the bundle (default: 106power.bundle in the folder above
 # src/); P15_AUTHORIZED_KEYS=<file> the SSH keys for root (default: the live system's /root/.ssh/authorized_keys).

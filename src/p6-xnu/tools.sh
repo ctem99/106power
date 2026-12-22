@@ -1,7 +1,8 @@
 #!/bin/bash
-# P6: the tools that the makefiles of xnu-1228.15.4 call (makedefs/MakeInc.cmd) and this Mac lacks, put into work/p6-xnu/tools/
-# of the main checkout as those makefiles expect them under NEXT_ROOT. tools.tsv names each, its source and version. Those that
-# xnu-1504.15.3 needs in another version or place lie under 1504/ in it; the others serve both.
+# P6: the tools that the makefiles of xnu-1228.15.4 call (makedefs/MakeInc.cmd) and this Mac lacks, put into
+# work/p6-xnu/tools/ of the main checkout as those makefiles expect them under NEXT_ROOT. tools.tsv names each, its
+# source and version. Those that xnu-1504.15.3 needs in another version or place lie under 1504/ in it; the others serve
+# both.
 #   package  taken from the 10A190 DVD, where they have an x86_64 slice, which macOS runs through Rosetta
 #   source   built here for x86_64 from Apple's source: the DVD has them not at all or for i386 and ppc alone
 #   wrapper  cc, c++, as and ld: Apple's gcc driver and the compilers and assembler of work/p2-kextbuild/, which

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P2: the PowerPC parts Mac OS X needs on the fork's mac99,via=pmu, and where each Apple 10.6 build gets them (D19, D32).
+"""P2: the PowerPC parts Mac OS X needs on the fork's mac99,via=pmu, and where each Apple 10.6 build gets them.
 
 Usage:
   parts.py list [--media DIR] [-o FILE]                 writes the table (parts.tsv) to FILE or standard output
@@ -14,9 +14,9 @@ Media: BaseSystem.pkg and iPodSupport.pkg of the 10.5.4, 10A96 and 10A190 DVDs, 
   folder is a temp folder, removed at the end.
 KEXT:  SYSTEM:NAME (a bundle's name or identifier in one of the four systems, e.g. 10.5.4:AppleVIA), NAME (the same as
   10.5.8:NAME), or the path of a .kext bundle (with a "/" in it).
-BUILD: 10A96 or 10A190 (D19), or 10.5.8.
+BUILD: 10A96 or 10A190, or 10.5.8.
 
-Architectures come from the fat header, never from lipo.
+Architectures come from the fat header, never from lipo, which leaves the ppc slice out on this Mac.
 
 link prints one finding per line and exits 1 when there is one, 0 when there is none, 2 on an error:
   undefined SYMBOL [-> METHOD]   neither the build's ppc kernel nor its kexts nor the kexts named beside KEXT define it. A
@@ -75,10 +75,11 @@ class Failed(Exception):
 
 # ---- the machine ---------------------------------------------------------------------------------------------------------
 
-# The nodes of the project's records row "The fork's mac99,via=pmu device tree" with their children, and for each the class of the nub a
-# driver matches on, with its superclasses, and the properties the matching reads. The properties are those `dev <node>
-# .properties` prints at the OpenBIOS prompt of the fork's qemu-system-ppc (command in that row, 2026-12-21). pci: vendor and
-# device, class and revision, subsystem, as the registers 0x00, 0x08 and 0x2c hold them.
+# The nodes of the fork's mac99,via=pmu device tree with their children, and for each the class of the nub a driver
+# matches on, with its superclasses, and the properties the matching reads. The properties are those `dev <node>
+# .properties` prints at the OpenBIOS prompt of the fork's qemu-system-ppc (-M mac99,via=pmu -m 512 -nographic -prom-env
+# 'auto-boot?=false' -device usb-tablet, 2026-12-21). pci: vendor and device, class and revision, subsystem, as the
+# registers 0x00, 0x08 and 0x2c hold them.
 #   nubs  the root: IOPlatformExpertDevice; its children: IOPlatformDevice. The descendants of mac-io: AppleMacIODevice,
 #         which AppleMacIO::publishBelow publishes recursively (xnu-1228.15.4 iokit/Drivers/platform/drvAppleMacIO/
 #         AppleMacIO.cpp lines 116-152); those with "gpio" in compatible also MacIOGPIODevice, from MacIOGPIO::publishBelow

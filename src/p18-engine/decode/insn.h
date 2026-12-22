@@ -1,6 +1,6 @@
-// The decoder of the translation engine (analysis/translation-engine.md "Decoder"): the bytes of one x86-64 or i386
-// instruction to a record of fixed size. It is a function of the bytes and the mode alone, allocates nothing, needs no
-// library, and gives the same record on a big-endian host.
+// The decoder of the translation engine: the bytes of one x86-64 or i386 instruction to a record of fixed size. It is
+// a function of the bytes and the mode alone, allocates nothing, needs no library, and gives the same record on a
+// big-endian host.
 #pragma once
 
 namespace p18 {

@@ -6,8 +6,8 @@ usage: bundle.py -o <bundle> [--drivers <mkext>] [--disk <image>] <kernel>
 <kernel> is a ppc mach_kernel, --drivers a driver package (mkext), --disk a disk image that xnu shows as /dev/md0.
 Of a fat kernel or a fat mkext the ppc slice is taken, as BootX-81 does (fs.subproj/fs.c LoadThinFatFile). The disk
 image must be whole 4096-byte pages: xnu takes its size in pages (xnu-1228.15.4 iokit/bsddev/IOKitBSDInit.cpp line
-572). The layer reads the file as its initrd: QEMU's -initrd, at most 128 MiB (hw/ppc/pnv.c INITRD_MAX_SIZE;
-the project's records "Memory skiboot leaves to a payload"), so a larger one is refused.
+572). The layer reads the file as its initrd: QEMU's -initrd, at most 128 MiB (hw/ppc/pnv.c INITRD_MAX_SIZE), so a
+larger one is refused.
 
 The format, read by build/openbios-mini/patches/powernv/0020 (macosx.h BUNDLE_*), 32-bit words big-endian: "OSXBUNDL",
 version 1, length of the whole file, then offset and length of kernel, driver package and disk (0 and 0 for one left
