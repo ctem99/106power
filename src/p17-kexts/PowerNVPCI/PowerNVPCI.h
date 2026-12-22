@@ -14,7 +14,7 @@ class org_106power_PowerNVPCI : public IOPCIBridge
 private:
     IOSimpleLock *lock;
     UInt32 regsHigh, regsLow;		/* the bridge's registers, a real address */
-    UInt32 windowStart, windowLength;	/* PCI memory, at the same processor address */
+    UInt32 windowStart, windowLength;	/* PCI memory */
     UInt32 reservedPE;
     UInt8 firstBus, lastBus;
 
