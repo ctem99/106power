@@ -11,14 +11,14 @@
 #                            with X11; the installer's check of the DVD is skipped, as run.sh has compared its sha256.
 #                            The installer ends with "Install Failed ... could not make the computer start up from the
 #                            volume": mac99's NVRAM has no variables for Mac OS X, so `bless --setBoot` crashes; the
-#                            system is complete and the volume blessed. Its
-#                            button Restart ends the run. Record runs/P2/leopard-install/
+#                            system is complete and the volume blessed. Its button Restart ends the run. Record runs/P2/leopard-install/
 #                 "setup"    the first boot: Setup Assistant without registration, account `user`; the network unplugged, as
 #                            Software Update would download 1 GB of updates at the first login; then, in Terminal,
 #                            src/p2-guests/leopard-setup.sh from a disk image (Remote Login, the ssh key, no sleep, no
 #                            screen saver, no scheduled Software Update), and the shutdown. Record runs/P2/leopard-setup/
 #               A run in which a picture does not show in time is ended and tried again, up to three times in all.
-#               The disk of the two is made one read-only qcow2 file, whose sha256 is printed.
+#               The disk of the two is made one read-only qcow2 file, whose sha256 is printed; it belongs in
+#               src/p2-guests/images.sha256, which tests/p2/leopard.sh reads.
 #     setup     the second run alone, on <disk>, what an "install" run left in work/p2-guests/overlays/
 #     update    work/p2-guests/leopard-10.5.8.qcow2, from leopard-10.5.4.qcow2 and Apple's combo update: the update's disk
 #               image, made raw, is the guest's CD, and src/p2-guests/leopard-update.sh, sent over ssh, installs its package
@@ -34,7 +34,8 @@
 # characters, as the picture setup-account-filled shows), made here when missing; the steps name the password @PASSWORD@, as
 # do the records once a run has ended. Its file config, written here, holds the options this Mac's ssh needs:
 # ssh -F work/p2-guests/ssh/config -p <port> leopard [command].
-# The guests run with -icount shift=auto, without which their kernel can panic ("Lock timeout"). Needs: what run.sh needs, ImageMagick (magick). About two hours when
+# The guests run with -icount shift=auto, without which their kernel can panic ("Lock timeout"): the clock QEMU
+# reads on macOS can step back, and the guest's timebase with it. Needs: what run.sh needs, ImageMagick (magick). About two hours when
 # the Mac does little else; the update about UPDATETIME.
 # Exits 0 when the image is made; 1 when a run or a check fails, whose record tells where; 2 on a usage error.
 set -euo pipefail

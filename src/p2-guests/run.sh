@@ -27,7 +27,8 @@
 #   command.txt   the full qemu command line; console.log its serial port and messages; trace.txt drive.py's events;
 #                 monitor.txt the monitor's replies; screens/run_*.png the screendumps, run_stopped.png the last one when a
 #                 step stopped the run (all but screens/ in logs/ as run.* while the guest runs)
-# The display is -display none, not -nographic, under which OpenBIOS never opens the screen, at 1024x768 on both machines (mac99's own 800x600 cuts off the Leopard installer's window; the
+# The display is -display none, not -nographic, under which OpenBIOS never opens the screen and a
+# screendump is QEMU's placeholder, at 1024x768 on both machines (mac99's own 800x600 cuts off the Leopard installer's window; the
 # G5 has 1024x768 by itself). The pointer is a usb-tablet with edge-inset=15, with which Mac OS X puts it where the click
 # is (src/p16-qemu/patches/screamer/0020: without it the guest maps only the inner 85 % of the range). While the guest runs, common/tools/qemu/mon.py reaches it at the socket after "unix:" of the
 # -monitor argument in logs/run.cmdline ("click X Y" too). SIGTERM or SIGINT to run.sh ends the guest and finishes the record.
