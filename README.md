@@ -144,12 +144,12 @@ State of 22 December 2026. All results come from QEMU. No part has been run on t
 | Leopard 10.5.4 on `mac99` | Shown | The desktop runs on the emulated Radeon 9700 with Quartz Extreme and Core Image |
 | Kernel extensions built on the development Mac | Shown | Load and run in a PowerPC guest |
 | Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches |
+| Strict POWER8 mode of the project's QEMU | Shown | Keeps an old address translation until the correct instruction removes it, and reports instructions that POWER8 executes differently |
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
 | DMA and interrupts for PCI devices | In progress | |
 | Platform driver built from Apple's source | In progress | |
 | xnu-1228.15.4 built from source | In progress | |
 | Update of the Leopard guest to 10.5.8 | In progress | |
-| POWER8 mode of QEMU that reports what the processor leaves undefined | In progress | |
 | Leopard from a disk, then its desktop, on `powernv8` | Not started | |
 | Use of all threads | Not started | |
 | Driver for the R7 430 | Not started | |
@@ -227,7 +227,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | Tool | Version | Use |
 |---|---|---|
 | QEMU | 11.1.4 | `powernv8`: the POWER8 machine; `mac99`: a Power Mac for guests |
-| Project's QEMU | 11.1.4 with patches | Power Mac G5 machine, Radeon cards and Screamer sound device |
+| Project's QEMU | 11.1.4 with patches | Power Mac G5 machine, Radeon cards, Screamer sound device and strict POWER8 mode |
 | GCC | 16.2.0 for `powerpc64-linux-gnu` | Firmware layer and payloads |
 | binutils | 2.47 for `powerpc64-linux-gnu` | Assembler and linker for these |
 | gdb | 18.1 for `powerpc64-linux-gnu` | Kernel debugging through QEMU |
