@@ -22,7 +22,7 @@
 #     setup     the second run alone, on <disk>, what an "install" run left in work/p2-guests/overlays/
 #     update    work/p2-guests/leopard-10.5.8.qcow2, from leopard-10.5.4.qcow2 and Apple's combo update: the update's disk
 #               image, made raw, is the guest's CD, and src/p2-guests/leopard-update.sh, sent over ssh, installs its package
-#               with /usr/sbin/installer. The guest restarts; what the running system could not take is moved into place
+#               with /usr/sbin/installer and restarts the guest; what the running system could not take is moved into place
 #               during that start, and it restarts by itself once more. When nothing is pending, no cache is being built and
 #               the desktop is there, each file of the package's bill of materials is compared with the disk, the guest is
 #               restarted once more, looked at again and, when Spotlight's index is done, shut down. It reaches no other
@@ -238,9 +238,7 @@ update() {
   done
   in_guest messages > "$rec/installer.txt" || true
   grep -q '^exit 0$' <<< "$progress" || die "the installer failed: $rec; its disk is $disk"
-  note "state:"$'\n'"$(in_guest state)"
-  in_guest shutdown -r
-  settled 10.5.8 43200
+  settled 10.5.8 43200           # leopard-update.sh has restarted the guest at the installer's end
   in_guest verify com.apple.pkg.update.os.10.5.8.combo > "$rec/verify.txt" || die "the files are not compared: $rec"
   note "files: $(cut -d' ' -f1 "$rec/verify.txt" | sort | uniq -c | tr '\n' ' ')($(head -1 "$rec/verify.txt"))"
   in_guest shutdown -r

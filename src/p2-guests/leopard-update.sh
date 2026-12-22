@@ -2,8 +2,12 @@
 # P2: the guest's side of src/p2-guests/leopard.sh's update run, which sends it to the Leopard guest over ssh and runs it
 # as root there:
 #   install <pkg>     starts /usr/sbin/installer on <pkg> with / as the target, in the background, so that a lost connection
-#                     does not end it; its messages go to $dir/installer.txt, its status at the end to $dir/installer.rc
-#   progress          the last line of the installer's messages, and after its end "exit <status>"
+#                     does not end it; its messages go to $dir/installer.txt, its status at the end to $dir/installer.rc.
+#                     Then it restarts the guest itself: once the package's files are written, the launchd in memory can
+#                     no longer make a session ("Bug: launchd_core_logic.c:6362" in system.log), so sshd ends each login
+#                     with status 254 until a restart, and nobody could ask for one from outside
+#   progress          the last line of the installer's messages, and after its end "exit <status>"; while the installer
+#                     runs the package's scripts no login comes this far
 #   messages, log     the installer's messages; the system's /var/log/install.log
 #   state             one line per fact: boot (the time of this start), version (sw_vers -productVersion), pending (what of
 #                     the update still waits for a start of the system, else "nothing"), desktop (yes when Finder and Dock
@@ -33,9 +37,10 @@ install)
   [ -f "$2" ] || { echo "no package $2" >&2; exit 1; }
   rm -rf $dir
   mkdir $dir
-  pkg=$2 nohup sh -c 'installer -verboseR -pkg "$pkg" -target / > '$dir'/installer.txt 2>&1
+  pkg=$2 me=$0 nohup sh -c 'installer -verboseR -pkg "$pkg" -target / > '$dir'/installer.txt 2>&1
 echo $? > '$dir'/installer.rc
-sync' > /dev/null 2>&1 < /dev/null &
+sync
+sh "$me" shutdown -r' > /dev/null 2>&1 < /dev/null &
   ;;
 progress)
   grep '^installer:' $dir/installer.txt | tail -1
