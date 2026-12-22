@@ -1,0 +1,1106 @@
+From: 106power
+Subject: [PATCH] target/ppc: strict: scalar single-precision denormals
+
+Origin: 106power P6
+
+POWER8 keeps a denormal that a scalar single-precision instruction or load has
+left in a register in a form of its own and marks the register "dirty". An
+instruction that cannot take such a register "generates a denormal input
+exception that results in a soft patch interrupt to the hypervisor with
+HSRR1[43] = '1'" (POWER8 Processor User's Manual v1.3, 3.2.8.2), at 0x1500; its
+handler writes the register anew with xvcpsgndp and runs the instruction
+again. An operating system written for the PowerPC 970 has nothing there.
+
+With the property "strict" the registers are marked as section 3.2.8.1 says,
+and the instructions of the manual's table 10-17 (pp. 258-268) bring the
+interrupt, with HEIR the instruction and HSRR0 the address behind it. So do 28
+instructions the table leaves out, though section 3.2.8.2 names their kinds.
+The registers' values are those of double precision all the time, so a wrong
+handler shows as an endless interrupt and not as a wrong value.
+
+With the property off nothing changes, the translated code included.
+---
+ target/ppc/cpu.h               |   5 +
+ target/ppc/cpu_init.c          |   7 +
+ target/ppc/excp_helper.c       |  20 ++
+ target/ppc/helper.h            |   3 +
+ target/ppc/meson.build         |   1 +
+ target/ppc/strict-power8-vsr.c | 640 +++++++++++++++++++++++++++++++++++++++++
+ target/ppc/strict-power8-vsr.h |  27 ++
+ target/ppc/strict-power8.c     |  88 ++++++
+ target/ppc/strict-power8.h     |   6 +-
+ target/ppc/translate.c         |  89 ++++++
+ 10 files changed, 885 insertions(+), 1 deletion(-)
+
+diff --git a/target/ppc/cpu.h b/target/ppc/cpu.h
+index 08c52e8..6e2c232 100644
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -1489,6 +1489,11 @@ struct CPUArchState {
+      * running cycles.
+      */
+     uint64_t pmu_base_time;
++
++#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++    /* strict: bit n, VSR n holds a scalar single-precision denormal */
++    uint64_t strict_dirty;
++#endif
+ };
+ 
+ #define THREAD_SIBLING_FOREACH(cs, cs_sibling)                  \
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index ff6eae1..16777f4 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -6329,6 +6329,10 @@ static void init_proc_POWER8(CPUPPCState *env)
+ 
+     /* Allocate hardware IRQ controller */
+     init_excp_POWER8(env);
++#if !defined(CONFIG_USER_ONLY)
++    /* Raised only with the property "strict" */
++    env->excp_vectors[POWERPC_EXCP_SOFTP] = 0x00001500;
++#endif
+     ppcPOWER7_irq_init(env_archcpu(env));
+ }
+ 
+@@ -7330,6 +7334,9 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+ 
+ #if !defined(CONFIG_USER_ONLY)
+     env->nip = env->hreset_vector | env->excp_prefix;
++#if defined(TARGET_PPC64)
++    env->strict_dirty = 0;
++#endif
+ 
+     if (tcg_enabled()) {
+         cpu_breakpoint_remove_all(cs, BP_CPU);
+diff --git a/target/ppc/excp_helper.c b/target/ppc/excp_helper.c
+index 6080d95..6a0ab28 100644
+--- a/target/ppc/excp_helper.c
++++ b/target/ppc/excp_helper.c
+@@ -25,6 +25,7 @@
+ #include "system/runstate.h"
+ #include "cpu.h"
+ #include "internal.h"
++#include "strict-power8.h"
+ #include "helper_regs.h"
+ #include "hw/ppc/ppc.h"
+ #include "qemu/plugin.h"
+@@ -1520,6 +1521,9 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
+              * so always use store_next and claim we are precise in the MSR.
+              */
+             msr |= 0x00100000;
++#ifdef CONFIG_TCG
++            ppc_strict_fp_exception(cpu);
++#endif
+             break;
+         case POWERPC_EXCP_INVAL:
+             trace_ppc_excp_inval(env->nip);
+@@ -1640,6 +1644,22 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
+         new_msr |= env->msr & ((target_ulong)1 << MSR_RI);
+         break;
+     }
++    case POWERPC_EXCP_SOFTP:     /* Soft patch: strict, a denormal input     */
++        /*
++         * The User's Manual says in 3.2.8.2 that HSRR1[43] is set and that
++         * HEIR has the instruction, not what HSRR0 is. It is the address
++         * after the instruction, though that was not executed: Linux
++         * (exceptions-64s.S, denorm_done) and FreeBSD (powerpc/trap.c,
++         * EXC_SOFT_PATCH) both go back by 4 to execute it again.
++         */
++        env->spr[SPR_HEIR] = ppc_ldl_code(env, env->nip);
++        env->nip += 4;
++        msr |= PPC_BIT(43);
++        srr0 = SPR_HSRR0;
++        srr1 = SPR_HSRR1;
++        new_msr |= (target_ulong)MSR_HVB;
++        new_msr |= env->msr & ((target_ulong)1 << MSR_RI);
++        break;
+ #endif
+     case POWERPC_EXCP_VPU:       /* Vector unavailable exception             */
+     case POWERPC_EXCP_VSXU:       /* VSX unavailable exception               */
+diff --git a/target/ppc/helper.h b/target/ppc/helper.h
+index 82f020a..afc5137 100644
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -686,6 +686,9 @@ DEF_HELPER_FLAGS_4(tlbie_isa300, TCG_CALL_NO_WG, void, \
+         env, tl, tl, i32)
+ DEF_HELPER_5(strict_tlbie, void, env, tl, tl, tl, i32)
+ DEF_HELPER_4(strict_mtspr, void, env, i32, tl, tl)
++DEF_HELPER_3(strict_denormal, noreturn, env, i32, tl)
++DEF_HELPER_2(strict_fsel, void, env, i32)
++DEF_HELPER_2(strict_written, void, env, i32)
+ DEF_HELPER_FLAGS_3(SLBMTE, TCG_CALL_NO_RWG, void, env, tl, tl)
+ DEF_HELPER_2(SLBMFEE, tl, env, tl)
+ DEF_HELPER_2(SLBMFEV, tl, env, tl)
+diff --git a/target/ppc/meson.build b/target/ppc/meson.build
+index 5ad988d..8d18f7f 100644
+--- a/target/ppc/meson.build
++++ b/target/ppc/meson.build
+@@ -59,6 +59,7 @@ ppc_system_ss.add(when: 'TARGET_PPC64', if_true: files(
+   'mmu-hash64.c',
+   'mmu-radix64.c',
+   'strict-power8.c',
++  'strict-power8-vsr.c',
+ ))
+ 
+ target_arch += {'ppc': ppc_ss}
+diff --git a/target/ppc/strict-power8-vsr.c b/target/ppc/strict-power8-vsr.c
+new file mode 100644
+index 0000000..71f23cd
+--- /dev/null
++++ b/target/ppc/strict-power8-vsr.c
+@@ -0,0 +1,640 @@
++/*
++ * The "strict" property of the POWER8 CPU models: which instructions take a
++ * scalar single-precision denormal from a register, and which leave one
++ *
++ * POWER8 Processor User's Manual 3.2.8. The refusing instructions are those
++ * of its table 10-17, "the explicit list of instructions that trigger a
++ * normalization interrupt (soft patch)", except vbrd, vbrdxor, vbrw and
++ * vbrwxor, which have no encoding in the Power ISA or in the manual. At the
++ * end of the table here stand 28 more that it leaves out, though section
++ * 3.2.8.2 refuses their kinds ("any instruction operating on 32-bit
++ * operands", "any VSX fixed-point arithmetic, logical, or permute
++ * instruction", "any DFU instructions") and table 10-16 has them on the same
++ * pipelines as their listed neighbours: xxleqv beside xxland, and so on.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "strict-power8-vsr.h"
++
++/* The extended opcode of each form, the record bit left out */
++enum {
++    FORM_X   = 0x7fe,
++    FORM_Z22 = 0x3fe,
++    FORM_Z23 = 0x1fe,
++    FORM_VA  = 0x03f,
++    FORM_VC  = 0x3ff,
++    FORM_VX  = 0x7ff,
++    FORM_VXB = 0x5ff,           /* bcdadd., bcdsub.: without PS */
++    FORM_XX2 = 0x7fc,
++    FORM_XX3 = 0x7f8,
++    FORM_XXC = 0x3f8,           /* the compares with a record bit */
++    FORM_XXD = 0x4f8,           /* xxpermdi, xxsldwi: without DM, SHW */
++    FORM_XX4 = 0x030,
++};
++
++/* Register fields: the usual places of A, B and C, T the target's */
++enum {
++    A  = 0x01,
++    B  = 0x02,
++    C  = 0x04,
++    T  = 0x08,
++    A2 = 0x10,                  /* and the next one, a quadword operand */
++    B2 = 0x20,
++};
++
++static const struct {
++    const char *name;
++    uint8_t opcode;
++    uint16_t form;
++    uint16_t xo;
++    uint8_t fields;
++} refusing[] = {
++    { "vmhaddshs", 4, FORM_VA, 0x020, A | B | C },
++    { "vmhraddshs", 4, FORM_VA, 0x021, A | B | C },
++    { "vmladduhm", 4, FORM_VA, 0x022, A | B | C },
++    { "vmsumubm", 4, FORM_VA, 0x024, A | B | C },
++    { "vmsummbm", 4, FORM_VA, 0x025, A | B | C },
++    { "vmsumuhm", 4, FORM_VA, 0x026, A | B | C },
++    { "vmsumuhs", 4, FORM_VA, 0x027, A | B | C },
++    { "vmsumshm", 4, FORM_VA, 0x028, A | B | C },
++    { "vmsumshs", 4, FORM_VA, 0x029, A | B | C },
++    { "vsel", 4, FORM_VA, 0x02a, A | B | C },
++    { "vperm", 4, FORM_VA, 0x02b, A | B | C },
++    { "vsldoi", 4, FORM_VA, 0x02c, A | B },
++    { "vpermxor", 4, FORM_VA, 0x02d, A | B | C },
++    { "vmaddfp", 4, FORM_VA, 0x02e, A | B | C },
++    { "vnmsubfp", 4, FORM_VA, 0x02f, A | B | C },
++    { "vcmpequb", 4, FORM_VC, 0x006, A | B },
++    { "vcmpequh", 4, FORM_VC, 0x046, A | B },
++    { "vcmpequw", 4, FORM_VC, 0x086, A | B },
++    { "vcmpeqfp", 4, FORM_VC, 0x0c6, A | B },
++    { "vcmpequd", 4, FORM_VC, 0x0c7, A | B },
++    { "vcmpgefp", 4, FORM_VC, 0x1c6, A | B },
++    { "vcmpgtub", 4, FORM_VC, 0x206, A | B },
++    { "vcmpgtuh", 4, FORM_VC, 0x246, A | B },
++    { "vcmpgtuw", 4, FORM_VC, 0x286, A | B },
++    { "vcmpgtfp", 4, FORM_VC, 0x2c6, A | B },
++    { "vcmpgtud", 4, FORM_VC, 0x2c7, A | B },
++    { "vcmpgtsb", 4, FORM_VC, 0x306, A | B },
++    { "vcmpgtsh", 4, FORM_VC, 0x346, A | B },
++    { "vcmpgtsw", 4, FORM_VC, 0x386, A | B },
++    { "vcmpbfp", 4, FORM_VC, 0x3c6, A | B },
++    { "vcmpgtsd", 4, FORM_VC, 0x3c7, A | B },
++    { "vaddubm", 4, FORM_VX, 0x000, A | B },
++    { "vmaxub", 4, FORM_VX, 0x002, A | B },
++    { "vrlb", 4, FORM_VX, 0x004, A | B },
++    { "vmuloub", 4, FORM_VX, 0x008, A | B },
++    { "vaddfp", 4, FORM_VX, 0x00a, A | B },
++    { "vmrghb", 4, FORM_VX, 0x00c, A | B },
++    { "vpkuhum", 4, FORM_VX, 0x00e, A | B },
++    { "vadduhm", 4, FORM_VX, 0x040, A | B },
++    { "vmaxuh", 4, FORM_VX, 0x042, A | B },
++    { "vrlh", 4, FORM_VX, 0x044, A | B },
++    { "vmulouh", 4, FORM_VX, 0x048, A | B },
++    { "vsubfp", 4, FORM_VX, 0x04a, A | B },
++    { "vmrghh", 4, FORM_VX, 0x04c, A | B },
++    { "vpkuwum", 4, FORM_VX, 0x04e, A | B },
++    { "vadduwm", 4, FORM_VX, 0x080, A | B },
++    { "vmaxuw", 4, FORM_VX, 0x082, A | B },
++    { "vrlw", 4, FORM_VX, 0x084, A | B },
++    { "vmrghw", 4, FORM_VX, 0x08c, A | B },
++    { "vpkuhus", 4, FORM_VX, 0x08e, A | B },
++    { "vaddudm", 4, FORM_VX, 0x0c0, A | B },
++    { "vmaxud", 4, FORM_VX, 0x0c2, A | B },
++    { "vrld", 4, FORM_VX, 0x0c4, A | B },
++    { "vpkuwus", 4, FORM_VX, 0x0ce, A | B },
++    { "vmaxsb", 4, FORM_VX, 0x102, A | B },
++    { "vslb", 4, FORM_VX, 0x104, A | B },
++    { "vmulosb", 4, FORM_VX, 0x108, A | B },
++    { "vrefp", 4, FORM_VX, 0x10a, B },
++    { "vmrglb", 4, FORM_VX, 0x10c, A | B },
++    { "vpkshus", 4, FORM_VX, 0x10e, A | B },
++    { "vmaxsh", 4, FORM_VX, 0x142, A | B },
++    { "vslh", 4, FORM_VX, 0x144, A | B },
++    { "vmulosh", 4, FORM_VX, 0x148, A | B },
++    { "vrsqrtefp", 4, FORM_VX, 0x14a, B },
++    { "vmrglh", 4, FORM_VX, 0x14c, A | B },
++    { "vpkswus", 4, FORM_VX, 0x14e, A | B },
++    { "vaddcuw", 4, FORM_VX, 0x180, A | B },
++    { "vmaxsw", 4, FORM_VX, 0x182, A | B },
++    { "vslw", 4, FORM_VX, 0x184, A | B },
++    { "vexptefp", 4, FORM_VX, 0x18a, B },
++    { "vmrglw", 4, FORM_VX, 0x18c, A | B },
++    { "vpkshss", 4, FORM_VX, 0x18e, A | B },
++    { "vmaxsd", 4, FORM_VX, 0x1c2, A | B },
++    { "vsl", 4, FORM_VX, 0x1c4, A | B },
++    { "vlogefp", 4, FORM_VX, 0x1ca, B },
++    { "vpkswss", 4, FORM_VX, 0x1ce, A | B },
++    { "vaddubs", 4, FORM_VX, 0x200, A | B },
++    { "vminub", 4, FORM_VX, 0x202, A | B },
++    { "vsrb", 4, FORM_VX, 0x204, A | B },
++    { "vmuleub", 4, FORM_VX, 0x208, A | B },
++    { "vrfin", 4, FORM_VX, 0x20a, B },
++    { "vspltb", 4, FORM_VX, 0x20c, B },
++    { "vupkhsb", 4, FORM_VX, 0x20e, B },
++    { "vadduhs", 4, FORM_VX, 0x240, A | B },
++    { "vminuh", 4, FORM_VX, 0x242, A | B },
++    { "vsrh", 4, FORM_VX, 0x244, A | B },
++    { "vmuleuh", 4, FORM_VX, 0x248, A | B },
++    { "vrfiz", 4, FORM_VX, 0x24a, B },
++    { "vsplth", 4, FORM_VX, 0x24c, B },
++    { "vupkhsh", 4, FORM_VX, 0x24e, B },
++    { "vadduws", 4, FORM_VX, 0x280, A | B },
++    { "vminuw", 4, FORM_VX, 0x282, A | B },
++    { "vsrw", 4, FORM_VX, 0x284, A | B },
++    { "vrfip", 4, FORM_VX, 0x28a, B },
++    { "vspltw", 4, FORM_VX, 0x28c, B },
++    { "vupklsb", 4, FORM_VX, 0x28e, B },
++    { "vminud", 4, FORM_VX, 0x2c2, A | B },
++    { "vsr", 4, FORM_VX, 0x2c4, A | B },
++    { "vrfim", 4, FORM_VX, 0x2ca, B },
++    { "vupklsh", 4, FORM_VX, 0x2ce, B },
++    { "vaddsbs", 4, FORM_VX, 0x300, A | B },
++    { "vminsb", 4, FORM_VX, 0x302, A | B },
++    { "vsrab", 4, FORM_VX, 0x304, A | B },
++    { "vmulesb", 4, FORM_VX, 0x308, A | B },
++    { "vcfux", 4, FORM_VX, 0x30a, B },
++    { "vpkpx", 4, FORM_VX, 0x30e, A | B },
++    { "vaddshs", 4, FORM_VX, 0x340, A | B },
++    { "vminsh", 4, FORM_VX, 0x342, A | B },
++    { "vsrah", 4, FORM_VX, 0x344, A | B },
++    { "vmulesh", 4, FORM_VX, 0x348, A | B },
++    { "vcfsx", 4, FORM_VX, 0x34a, B },
++    { "vupkhpx", 4, FORM_VX, 0x34e, B },
++    { "vaddsws", 4, FORM_VX, 0x380, A | B },
++    { "vminsw", 4, FORM_VX, 0x382, A | B },
++    { "vsraw", 4, FORM_VX, 0x384, A | B },
++    { "vctuxs", 4, FORM_VX, 0x38a, B },
++    { "vminsd", 4, FORM_VX, 0x3c2, A | B },
++    { "vsrad", 4, FORM_VX, 0x3c4, A | B },
++    { "vctsxs", 4, FORM_VX, 0x3ca, B },
++    { "vupklpx", 4, FORM_VX, 0x3ce, B },
++    { "vsububm", 4, FORM_VX, 0x400, A | B },
++    { "vavgub", 4, FORM_VX, 0x402, A | B },
++    { "vand", 4, FORM_VX, 0x404, A | B },
++    { "vpmsumb", 4, FORM_VX, 0x408, A | B },
++    { "vmaxfp", 4, FORM_VX, 0x40a, A | B },
++    { "vslo", 4, FORM_VX, 0x40c, A | B },
++    { "vsubuhm", 4, FORM_VX, 0x440, A | B },
++    { "vavguh", 4, FORM_VX, 0x442, A | B },
++    { "vandc", 4, FORM_VX, 0x444, A | B },
++    { "vpmsumh", 4, FORM_VX, 0x448, A | B },
++    { "vminfp", 4, FORM_VX, 0x44a, A | B },
++    { "vsro", 4, FORM_VX, 0x44c, A | B },
++    { "vpkudum", 4, FORM_VX, 0x44e, A | B },
++    { "vsubuwm", 4, FORM_VX, 0x480, A | B },
++    { "vavguw", 4, FORM_VX, 0x482, A | B },
++    { "vor", 4, FORM_VX, 0x484, A | B },
++    { "vpmsumw", 4, FORM_VX, 0x488, A | B },
++    { "vsubudm", 4, FORM_VX, 0x4c0, A | B },
++    { "vxor", 4, FORM_VX, 0x4c4, A | B },
++    { "vpmsumd", 4, FORM_VX, 0x4c8, A | B },
++    { "vpkudus", 4, FORM_VX, 0x4ce, A | B },
++    { "vavgsb", 4, FORM_VX, 0x502, A | B },
++    { "vnor", 4, FORM_VX, 0x504, A | B },
++    { "vcipher", 4, FORM_VX, 0x508, A | B },
++    { "vcipherlast", 4, FORM_VX, 0x509, A | B },
++    { "vgbbd", 4, FORM_VX, 0x50c, B },
++    { "vavgsh", 4, FORM_VX, 0x542, A | B },
++    { "vncipher", 4, FORM_VX, 0x548, A | B },
++    { "vncipherlast", 4, FORM_VX, 0x549, A | B },
++    { "vpksdus", 4, FORM_VX, 0x54e, A | B },
++    { "vsubcuw", 4, FORM_VX, 0x580, A | B },
++    { "vavgsw", 4, FORM_VX, 0x582, A | B },
++    { "vsld", 4, FORM_VX, 0x5c4, A | B },
++    { "vsbox", 4, FORM_VX, 0x5c8, A },
++    { "vpksdss", 4, FORM_VX, 0x5ce, A | B },
++    { "vsububs", 4, FORM_VX, 0x600, A | B },
++    { "vsum4ubs", 4, FORM_VX, 0x608, A | B },
++    { "vsubuhs", 4, FORM_VX, 0x640, A | B },
++    { "mtvscr", 4, FORM_VX, 0x644, B },
++    { "vsum4shs", 4, FORM_VX, 0x648, A | B },
++    { "vupkhsw", 4, FORM_VX, 0x64e, B },
++    { "vsubuws", 4, FORM_VX, 0x680, A | B },
++    { "vshasigmaw", 4, FORM_VX, 0x682, A },
++    { "vsum2sws", 4, FORM_VX, 0x688, A | B },
++    { "vmrgow", 4, FORM_VX, 0x68c, A | B },
++    { "vshasigmad", 4, FORM_VX, 0x6c2, A },
++    { "vsrd", 4, FORM_VX, 0x6c4, A | B },
++    { "vupklsw", 4, FORM_VX, 0x6ce, B },
++    { "vsubsbs", 4, FORM_VX, 0x700, A | B },
++    { "vclzb", 4, FORM_VX, 0x702, B },
++    { "vsum4sbs", 4, FORM_VX, 0x708, A | B },
++    { "vsubshs", 4, FORM_VX, 0x740, A | B },
++    { "vclzh", 4, FORM_VX, 0x742, B },
++    { "vsubsws", 4, FORM_VX, 0x780, A | B },
++    { "vclzw", 4, FORM_VX, 0x782, B },
++    { "vsumsws", 4, FORM_VX, 0x788, A | B },
++    { "vmrgew", 4, FORM_VX, 0x78c, A | B },
++    { "mfvsrd", 31, FORM_X, 0x066, T },
++    { "mfvsrwz", 31, FORM_X, 0x0e6, T },
++    { "dadd", 59, FORM_X, 0x004, A | B },
++    { "dmul", 59, FORM_X, 0x044, A | B },
++    { "dcmpo", 59, FORM_X, 0x104, A | B },
++    { "dtstex", 59, FORM_X, 0x144, A | B },
++    { "dctdp", 59, FORM_X, 0x204, B },
++    { "dctfix", 59, FORM_X, 0x244, B },
++    { "ddedpd", 59, FORM_X, 0x284, B },
++    { "dxex", 59, FORM_X, 0x2c4, B },
++    { "dsub", 59, FORM_X, 0x404, A | B },
++    { "ddiv", 59, FORM_X, 0x444, A | B },
++    { "dcmpu", 59, FORM_X, 0x504, A | B },
++    { "dtstsf", 59, FORM_X, 0x544, A | B },
++    { "drsp", 59, FORM_X, 0x604, B },
++    { "dcffix", 59, FORM_X, 0x644, B },
++    { "denbcd", 59, FORM_X, 0x684, B },
++    { "fcfids", 59, FORM_X, 0x69c, B },
++    { "diex", 59, FORM_X, 0x6c4, A | B },
++    { "fcfidus", 59, FORM_X, 0x79c, B },
++    { "dscli", 59, FORM_Z22, 0x084, A },
++    { "dscri", 59, FORM_Z22, 0x0c4, A },
++    { "dtstdc", 59, FORM_Z22, 0x184, A },
++    { "dtstdg", 59, FORM_Z22, 0x1c4, A },
++    { "dqua", 59, FORM_Z23, 0x006, A | B },
++    { "drrnd", 59, FORM_Z23, 0x046, A | B },
++    { "dquai", 59, FORM_Z23, 0x086, B },
++    { "drintx", 59, FORM_Z23, 0x0c6, B },
++    { "drintn", 59, FORM_Z23, 0x1c6, B },
++    { "xstsqrtdp", 60, FORM_XX2, 0x1a8, B },
++    { "xvcvspuxws", 60, FORM_XX2, 0x220, B },
++    { "xvrspi", 60, FORM_XX2, 0x224, B },
++    { "xvrsqrtesp", 60, FORM_XX2, 0x228, B },
++    { "xvsqrtsp", 60, FORM_XX2, 0x22c, B },
++    { "xvcvspsxws", 60, FORM_XX2, 0x260, B },
++    { "xvrspiz", 60, FORM_XX2, 0x264, B },
++    { "xvresp", 60, FORM_XX2, 0x268, B },
++    { "xxspltw", 60, FORM_XX2, 0x290, B },
++    { "xvcvuxwsp", 60, FORM_XX2, 0x2a0, B },
++    { "xvrspip", 60, FORM_XX2, 0x2a4, B },
++    { "xvtsqrtsp", 60, FORM_XX2, 0x2a8, B },
++    { "xvrspic", 60, FORM_XX2, 0x2ac, B },
++    { "xvcvsxwsp", 60, FORM_XX2, 0x2e0, B },
++    { "xvrspim", 60, FORM_XX2, 0x2e4, B },
++    { "xvcvuxwdp", 60, FORM_XX2, 0x3a0, B },
++    { "xvtsqrtdp", 60, FORM_XX2, 0x3a8, B },
++    { "xvcvsxwdp", 60, FORM_XX2, 0x3e0, B },
++    { "xscvuxdsp", 60, FORM_XX2, 0x4a0, B },
++    { "xscvsxdsp", 60, FORM_XX2, 0x4e0, B },
++    { "xscvspdp", 60, FORM_XX2, 0x524, B },
++    { "xscvuxddp", 60, FORM_XX2, 0x5a0, B },
++    { "xscvsxddp", 60, FORM_XX2, 0x5e0, B },
++    { "xvcvspuxds", 60, FORM_XX2, 0x620, B },
++    { "xvcvspsxds", 60, FORM_XX2, 0x660, B },
++    { "xvabssp", 60, FORM_XX2, 0x664, B },
++    { "xvcvuxdsp", 60, FORM_XX2, 0x6a0, B },
++    { "xvnabssp", 60, FORM_XX2, 0x6a4, B },
++    { "xvcvsxdsp", 60, FORM_XX2, 0x6e0, B },
++    { "xvnegsp", 60, FORM_XX2, 0x6e4, B },
++    { "xvcvspdp", 60, FORM_XX2, 0x724, B },
++    { "xvcvuxddp", 60, FORM_XX2, 0x7a0, B },
++    { "xvcvsxddp", 60, FORM_XX2, 0x7e0, B },
++    { "xxmrghw", 60, FORM_XX3, 0x090, A | B },
++    { "xscmpudp", 60, FORM_XX3, 0x118, A | B },
++    { "xscmpodp", 60, FORM_XX3, 0x158, A | B },
++    { "xxmrglw", 60, FORM_XX3, 0x190, A | B },
++    { "xstdivdp", 60, FORM_XX3, 0x1e8, A | B },
++    { "xvaddsp", 60, FORM_XX3, 0x200, A | B },
++    { "xvmaddasp", 60, FORM_XX3, 0x208, A | B | T },
++    { "xvsubsp", 60, FORM_XX3, 0x240, A | B },
++    { "xvmaddmsp", 60, FORM_XX3, 0x248, A | B | T },
++    { "xvmulsp", 60, FORM_XX3, 0x280, A | B },
++    { "xvmsubasp", 60, FORM_XX3, 0x288, A | B | T },
++    { "xvdivsp", 60, FORM_XX3, 0x2c0, A | B },
++    { "xvmsubmsp", 60, FORM_XX3, 0x2c8, A | B | T },
++    { "xvtdivsp", 60, FORM_XX3, 0x2e8, A | B },
++    { "xvtdivdp", 60, FORM_XX3, 0x3e8, A | B },
++    { "xxland", 60, FORM_XX3, 0x410, A | B },
++    { "xxlandc", 60, FORM_XX3, 0x450, A | B },
++    { "xxlor", 60, FORM_XX3, 0x490, A | B },
++    { "xxlxor", 60, FORM_XX3, 0x4d0, A | B },
++    { "xsmaxdp", 60, FORM_XX3, 0x500, A | B },
++    { "xxlnor", 60, FORM_XX3, 0x510, A | B },
++    { "xsmindp", 60, FORM_XX3, 0x540, A | B },
++    { "xvmaxsp", 60, FORM_XX3, 0x600, A | B },
++    { "xvnmaddasp", 60, FORM_XX3, 0x608, A | B | T },
++    { "xvminsp", 60, FORM_XX3, 0x640, A | B },
++    { "xvnmaddmsp", 60, FORM_XX3, 0x648, A | B | T },
++    { "xvcpsgnsp", 60, FORM_XX3, 0x680, A | B },
++    { "xvnmsubasp", 60, FORM_XX3, 0x688, A | B | T },
++    { "xvnmsubmsp", 60, FORM_XX3, 0x6c8, A | B | T },
++    { "xvmaxdp", 60, FORM_XX3, 0x700, A | B },
++    { "xvmindp", 60, FORM_XX3, 0x740, A | B },
++    { "xxsel", 60, FORM_XX4, 0x030, A | B | C },
++    { "xvcmpeqsp", 60, FORM_XXC, 0x218, A | B },
++    { "xvcmpgtsp", 60, FORM_XXC, 0x258, A | B },
++    { "xvcmpgesp", 60, FORM_XXC, 0x298, A | B },
++    { "xvcmpeqdp", 60, FORM_XXC, 0x318, A | B },
++    { "xvcmpgtdp", 60, FORM_XXC, 0x358, A | B },
++    { "xvcmpgedp", 60, FORM_XXC, 0x398, A | B },
++    { "xxsldwi", 60, FORM_XXD, 0x010, A | B },
++    { "xxpermdi", 60, FORM_XXD, 0x050, A | B },
++    { "fcmpu", 63, FORM_X, 0x000, A | B },
++    { "daddq", 63, FORM_X, 0x004, A | A2 | B | B2 },
++    { "fcmpo", 63, FORM_X, 0x040, A | B },
++    { "dmulq", 63, FORM_X, 0x044, A | A2 | B | B2 },
++    { "ftdiv", 63, FORM_X, 0x100, A | B },
++    { "dcmpoq", 63, FORM_X, 0x104, A | A2 | B | B2 },
++    { "ftsqrt", 63, FORM_X, 0x140, B },
++    { "dtstexq", 63, FORM_X, 0x144, A | A2 | B | B2 },
++    { "dctqpq", 63, FORM_X, 0x204, B },
++    { "dctfixq", 63, FORM_X, 0x244, B | B2 },
++    { "ddedpdq", 63, FORM_X, 0x284, B | B2 },
++    { "dxexq", 63, FORM_X, 0x2c4, B | B2 },
++    { "dsubq", 63, FORM_X, 0x404, A | A2 | B | B2 },
++    { "ddivq", 63, FORM_X, 0x444, A | A2 | B | B2 },
++    { "dcmpuq", 63, FORM_X, 0x504, A | A2 | B | B2 },
++    { "dtstsfq", 63, FORM_X, 0x544, A | B | B2 },
++    { "mtfsf", 63, FORM_X, 0x58e, B },
++    { "drdpq", 63, FORM_X, 0x604, B | B2 },
++    { "dcffixq", 63, FORM_X, 0x644, B },
++    { "denbcdq", 63, FORM_X, 0x684, B | B2 },
++    { "fmrgow", 63, FORM_X, 0x68c, A | B },
++    { "fcfid", 63, FORM_X, 0x69c, B },
++    { "diexq", 63, FORM_X, 0x6c4, A | B | B2 },
++    { "fmrgew", 63, FORM_X, 0x78c, A | B },
++    { "fcfidu", 63, FORM_X, 0x79c, B },
++    { "dscliq", 63, FORM_Z22, 0x084, A | A2 },
++    { "dscriq", 63, FORM_Z22, 0x0c4, A | A2 },
++    { "dtstdcq", 63, FORM_Z22, 0x184, A | A2 },
++    { "dtstdgq", 63, FORM_Z22, 0x1c4, A | A2 },
++    { "dquaq", 63, FORM_Z23, 0x006, A | A2 | B | B2 },
++    { "drrndq", 63, FORM_Z23, 0x046, A | B | B2 },
++    { "dquaiq", 63, FORM_Z23, 0x086, B | B2 },
++    { "drintxq", 63, FORM_Z23, 0x0c6, B | B2 },
++    { "drintnq", 63, FORM_Z23, 0x1c6, B | B2 },
++    /* Not in table 10-17, but of the kinds section 3.2.8.2 names */
++    { "vaddeuqm", 4, FORM_VA, 0x03c, A | B | C },
++    { "vaddecuq", 4, FORM_VA, 0x03d, A | B | C },
++    { "vsubeuqm", 4, FORM_VA, 0x03e, A | B | C },
++    { "vsubecuq", 4, FORM_VA, 0x03f, A | B | C },
++    { "vmulouw", 4, FORM_VX, 0x088, A | B },
++    { "vmuluwm", 4, FORM_VX, 0x089, A | B },
++    { "vadduqm", 4, FORM_VX, 0x100, A | B },
++    { "vaddcuq", 4, FORM_VX, 0x140, A | B },
++    { "vmulosw", 4, FORM_VX, 0x188, A | B },
++    { "vmuleuw", 4, FORM_VX, 0x288, A | B },
++    { "vmulesw", 4, FORM_VX, 0x388, A | B },
++    { "vsubuqm", 4, FORM_VX, 0x500, A | B },
++    { "vsubcuq", 4, FORM_VX, 0x540, A | B },
++    { "vorc", 4, FORM_VX, 0x544, A | B },
++    { "vbpermq", 4, FORM_VX, 0x54c, A | B },
++    { "vnand", 4, FORM_VX, 0x584, A | B },
++    { "veqv", 4, FORM_VX, 0x684, A | B },
++    { "vpopcntb", 4, FORM_VX, 0x703, B },
++    { "vpopcnth", 4, FORM_VX, 0x743, B },
++    { "vpopcntw", 4, FORM_VX, 0x783, B },
++    { "vclzd", 4, FORM_VX, 0x7c2, B },
++    { "vpopcntd", 4, FORM_VX, 0x7c3, B },
++    { "bcdadd", 4, FORM_VXB, 0x401, A | B },
++    { "bcdsub", 4, FORM_VXB, 0x441, A | B },
++    { "xscvspdpn", 60, FORM_XX2, 0x52c, B },
++    { "xxlorc", 60, FORM_XX3, 0x550, A | B },
++    { "xxlnand", 60, FORM_XX3, 0x590, A | B },
++    { "xxleqv", 60, FORM_XX3, 0x5d0, A | B },
++};
++
++static unsigned field(uint32_t insn, unsigned shift)
++{
++    return insn >> shift & 0x1f;
++}
++
++/* The VSR that a register field names; @x is the bit that extends it */
++static unsigned vsr(uint32_t insn, unsigned shift, unsigned x)
++{
++    unsigned opcode = insn >> 26;
++
++    switch (opcode) {
++    case 4:
++        return 32 + field(insn, shift);
++    case 31:
++    case 60:
++        return (insn >> x & 1) << 5 | field(insn, shift);
++    default:
++        return field(insn, shift);
++    }
++}
++
++uint64_t ppc_strict_vsr_refused(uint32_t insn, const char **name)
++{
++    unsigned i;
++
++    for (i = 0; i < ARRAY_SIZE(refusing); i++) {
++        unsigned fields = refusing[i].fields;
++        uint64_t set = 0;
++
++        if (insn >> 26 != refusing[i].opcode ||
++            (insn & refusing[i].form) != refusing[i].xo) {
++            continue;
++        }
++        if (fields & A) {
++            set |= 1ULL << vsr(insn, 16, 2);
++        }
++        if (fields & A2) {
++            set |= 1ULL << (vsr(insn, 16, 2) | 1);
++        }
++        if (fields & B) {
++            set |= 1ULL << vsr(insn, 11, 1);
++        }
++        if (fields & B2) {
++            set |= 1ULL << (vsr(insn, 11, 1) | 1);
++        }
++        if (fields & C) {
++            set |= 1ULL << vsr(insn, 6, 3);
++        }
++        if (fields & T) {
++            set |= 1ULL << vsr(insn, 21, 0);
++        }
++        *name = refusing[i].name;
++        return set;
++    }
++    return 0;
++}
++
++uint64_t ppc_strict_vsr_written(uint32_t insn, StrictVSRResult *result)
++{
++    unsigned opcode = insn >> 26;
++    unsigned x = insn >> 1 & 0x3ff;     /* X-form extended opcode */
++    unsigned a = insn >> 1 & 0x1f;      /* A-form */
++    uint64_t t = 1ULL << vsr(insn, 21, 0);
++
++    *result = STRICT_VSR_CLEAN;
++    switch (opcode) {
++    case 4:
++        return (insn & 0x7ff) == 0x644 ? 0 : t; /* mtvscr */
++
++    case 31:
++        switch (x) {
++        case 535:                       /* lfsx */
++        case 567:                       /* lfsux */
++            *result = STRICT_VSR_LOAD;
++            /* fall through */
++        case 599:                       /* lfdx */
++        case 631:                       /* lfdux */
++        case 855:                       /* lfiwax */
++        case 887:                       /* lfiwzx */
++            return 1ULL << field(insn, 21);
++        case 791:                       /* lfdpx */
++            return 3ULL << (field(insn, 21) & ~1);
++        case 6:                         /* lvsl */
++        case 7:                         /* lvebx */
++        case 38:                        /* lvsr */
++        case 39:                        /* lvehx */
++        case 71:                        /* lvewx */
++        case 103:                       /* lvx */
++        case 359:                       /* lvxl */
++            return 1ULL << (32 + field(insn, 21));
++        case 524:                       /* lxsspx */
++            *result = STRICT_VSR_LOAD;
++            /* fall through */
++        case 12:                        /* lxsiwzx */
++        case 76:                        /* lxsiwax */
++        case 332:                       /* lxvdsx */
++        case 588:                       /* lxsdx */
++        case 780:                       /* lxvw4x */
++        case 844:                       /* lxvd2x */
++        case 179:                       /* mtvsrd */
++        case 211:                       /* mtvsrwa */
++        case 243:                       /* mtvsrwz */
++            return t;
++        }
++        return 0;
++
++    case 48:                            /* lfs */
++    case 49:                            /* lfsu */
++        *result = STRICT_VSR_LOAD;
++        return t;
++    case 50:                            /* lfd */
++    case 51:                            /* lfdu */
++        return t;
++    case 57:                            /* lfdp */
++        return insn & 3 ? 0 : 3ULL << (field(insn, 21) & ~1);
++
++    case 59:
++        switch (a) {
++        case 18:                        /* fdivs */
++        case 20:                        /* fsubs */
++        case 21:                        /* fadds */
++        case 22:                        /* fsqrts */
++        case 24:                        /* fres */
++        case 25:                        /* fmuls */
++        case 26:                        /* frsqrtes */
++        case 28:                        /* fmsubs */
++        case 29:                        /* fmadds */
++        case 30:                        /* fnmsubs */
++        case 31:                        /* fnmadds */
++            *result = STRICT_VSR_ARITH;
++            return t;
++        }
++        switch (x) {
++        case 130:                       /* dcmpo */
++        case 162:                       /* dtstex */
++        case 642:                       /* dcmpu */
++        case 674:                       /* dtstsf */
++            return 0;
++        }
++        switch (x & 0x1ff) {
++        case 194:                       /* dtstdc */
++        case 226:                       /* dtstdg */
++            return 0;
++        }
++        return t;
++
++    case 60:
++        if ((insn & FORM_XX4) == 0x30) {
++            return t;                   /* xxsel */
++        }
++        switch (x >> 2) {               /* XX3-form */
++        case 0:                         /* xsaddsp */
++        case 1:                         /* xsmaddasp */
++        case 8:                         /* xssubsp */
++        case 9:                         /* xsmaddmsp */
++        case 16:                        /* xsmulsp */
++        case 17:                        /* xsmsubasp */
++        case 24:                        /* xsdivsp */
++        case 25:                        /* xsmsubmsp */
++        case 129:                       /* xsnmaddasp */
++        case 137:                       /* xsnmaddmsp */
++        case 145:                       /* xsnmsubasp */
++        case 153:                       /* xsnmsubmsp */
++            *result = STRICT_VSR_ARITH;
++            return t;
++        case 35:                        /* xscmpudp */
++        case 43:                        /* xscmpodp */
++        case 61:                        /* xstdivdp */
++        case 93:                        /* xvtdivsp */
++        case 125:                       /* xvtdivdp */
++            return 0;
++        }
++        switch (x >> 1) {               /* XX2-form */
++        case 10:                        /* xsrsqrtesp */
++        case 11:                        /* xssqrtsp */
++        case 26:                        /* xsresp */
++        case 281:                       /* xsrsp */
++            *result = STRICT_VSR_ARITH;
++            return t;
++        case 106:                       /* xstsqrtdp */
++        case 170:                       /* xvtsqrtsp */
++        case 234:                       /* xvtsqrtdp */
++            return 0;
++        }
++        return t;
++
++    case 63:
++        if (a == 23) {                  /* fsel */
++            *result = STRICT_VSR_SELECT;
++            return t;
++        }
++        if (a >= 18) {
++            return t;                   /* the arithmetic, A-form */
++        }
++        switch (x) {
++        case 12:                        /* frsp */
++            *result = STRICT_VSR_ARITH;
++            return t;
++        case 0:                         /* fcmpu */
++        case 32:                        /* fcmpo */
++        case 38:                        /* mtfsb1 */
++        case 64:                        /* mcrfs */
++        case 70:                        /* mtfsb0 */
++        case 128:                       /* ftdiv */
++        case 134:                       /* mtfsfi */
++        case 160:                       /* ftsqrt */
++        case 711:                       /* mtfsf */
++        case 130:                       /* dcmpoq */
++        case 162:                       /* dtstexq */
++        case 642:                       /* dcmpuq */
++        case 674:                       /* dtstsfq */
++            return 0;
++        case 2:                         /* daddq */
++        case 34:                        /* dmulq */
++        case 258:                       /* dctqpq */
++        case 322:                       /* ddedpdq */
++        case 514:                       /* dsubq */
++        case 546:                       /* ddivq */
++        case 770:                       /* drdpq */
++        case 802:                       /* dcffixq */
++        case 834:                       /* denbcdq */
++        case 866:                       /* diexq */
++            return 3ULL << (field(insn, 21) & ~1);
++        }
++        switch (x & 0x1ff) {
++        case 194:                       /* dtstdcq */
++        case 226:                       /* dtstdgq */
++            return 0;
++        case 66:                        /* dscliq */
++        case 98:                        /* dscriq */
++            return 3ULL << (field(insn, 21) & ~1);
++        }
++        switch (x & 0xff) {
++        case 3:                         /* dquaq */
++        case 35:                        /* drrndq */
++        case 67:                        /* dquaiq */
++        case 99:                        /* drintxq */
++        case 227:                       /* drintnq */
++            return 3ULL << (field(insn, 21) & ~1);
++        }
++        return t;
++    }
++    return 0;
++}
+diff --git a/target/ppc/strict-power8-vsr.h b/target/ppc/strict-power8-vsr.h
+new file mode 100644
+index 0000000..de37ef2
+--- /dev/null
++++ b/target/ppc/strict-power8-vsr.h
+@@ -0,0 +1,27 @@
++/*
++ * Which instructions of POWER8 take, and which leave, a scalar
++ * single-precision denormal in a VSX register: strict-power8-vsr.c
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef PPC_STRICT_POWER8_VSR_H
++#define PPC_STRICT_POWER8_VSR_H
++
++/* What an instruction leaves in the register it writes */
++typedef enum StrictVSRResult {
++    STRICT_VSR_CLEAN,       /* no such denormal, whatever the value */
++    STRICT_VSR_LOAD,        /* one if single-precision memory held it */
++    STRICT_VSR_ARITH,       /* one if FPSCR[UE] = 0 and the result is it */
++    STRICT_VSR_SELECT,      /* fsel: one if the selected register has it */
++} StrictVSRResult;
++
++/*
++ * The registers from which @insn cannot take such a denormal, bit n for VSR n;
++ * 0 when it takes it from all. @name is set to its mnemonic, without a dot.
++ */
++uint64_t ppc_strict_vsr_refused(uint32_t insn, const char **name);
++
++/* The registers @insn writes, and what it leaves there */
++uint64_t ppc_strict_vsr_written(uint32_t insn, StrictVSRResult *result);
++
++#endif /* PPC_STRICT_POWER8_VSR_H */
+diff --git a/target/ppc/strict-power8.c b/target/ppc/strict-power8.c
+index 6749be3..bbf2178 100644
+--- a/target/ppc/strict-power8.c
++++ b/target/ppc/strict-power8.c
+@@ -23,6 +23,14 @@
+  *   unless it is one of the caching-inhibited instructions (lwzcix and its
+  *   kin): in hypervisor real mode the others are made with I = 0 (User's
+  *   Manual table 3-10).
++ * - a scalar single-precision result or load that is a denormal marks its
++ *   register "dirty", and an instruction that cannot take such a register
++ *   brings a soft patch interrupt (0x1500, HSRR1[43] = 1) and is not executed
++ *   (User's Manual 3.2.8). Every other write of the register takes the mark
++ *   away, as xvcpsgndp in the interrupt's handler does. QEMU's registers hold
++ *   the value in double-precision format all the while; only the mark tells
++ *   the difference, and a register written by a debugger keeps its mark.
++ *   Which instructions these are is in strict-power8-vsr.c.
+  *
+  * A case is reported once for each address of an instruction, in the log (-d,
+  * -D) or, when there is none, on stderr. Its line starts "strict-power8: ".
+@@ -39,13 +47,17 @@
+ #include "exec/cputlb.h"
+ #include "exec/log.h"
+ #include "exec/target_page.h"
++#include "fpu/softfloat.h"
+ #include "hw/core/boards.h"
+ #include "qemu/error-report.h"
++#include "qemu/host-utils.h"
+ #include "qemu/rcu.h"
+ #include "system/memory.h"
+ #include "system/memory-internal.h"
++#include "internal.h"
+ #include "mmu-hash64.h"
+ #include "strict-power8.h"
++#include "strict-power8-vsr.h"
+ 
+ #ifdef CONFIG_TCG
+ #include "accel/tcg/cpu-loop.h"
+@@ -62,6 +74,7 @@ typedef enum StrictKind {
+     STRICT_TLBIE_SF,
+     STRICT_MTSPR,
+     STRICT_CACHED,
++    STRICT_DENORMAL,
+ } StrictKind;
+ 
+ static QemuMutex strict_lock;
+@@ -595,6 +608,81 @@ void helper_strict_mtspr(CPUPPCState *env, uint32_t sprn, target_ulong val,
+                   (uint64_t)pc, name, sprn, (uint64_t)val);
+ }
+ 
++/* The scalar single-precision denormals */
++
++static bool strict_is_denormal(uint64_t value)
++{
++    /* 2^-149 to just below 2^-126 */
++    return value << 1 && extract64(value, 52, 11) < 1023 - 126;
++}
++
++/* @insn has written its register: mark it or take its mark away */
++static void strict_written(CPUPPCState *env, uint32_t insn)
++{
++    StrictVSRResult result;
++    uint64_t set = ppc_strict_vsr_written(insn, &result);
++
++    if ((result == STRICT_VSR_LOAD ||
++         (result == STRICT_VSR_ARITH && !(env->fpscr & FP_UE))) &&
++        strict_is_denormal(env->vsr[ctz64(set)].VsrD(0))) {
++        env->strict_dirty |= set;
++    } else {
++        env->strict_dirty &= ~set;
++    }
++}
++
++void helper_strict_written(CPUPPCState *env, uint32_t insn)
++{
++    strict_written(env, insn);
++}
++
++/* fsel, before it writes its register: the selected one gives the mark */
++void helper_strict_fsel(CPUPPCState *env, uint32_t insn)
++{
++    float64 a = env->vsr[extract32(insn, 16, 5)].VsrD(0);
++    bool ge = (!float64_is_neg(a) || float64_is_zero(a)) &&
++              !float64_is_any_nan(a);
++    unsigned from = ge ? extract32(insn, 6, 5) : extract32(insn, 11, 5);
++
++    env->strict_dirty = deposit64(env->strict_dirty, extract32(insn, 21, 5), 1,
++                                  extract64(env->strict_dirty, from, 1));
++}
++
++/*
++ * A floating-point exception interrupts the instruction at NIP. After an
++ * overflow, underflow or inexact result, and an ordered compare, it has
++ * written its register (float_check_status), otherwise not.
++ */
++void ppc_strict_fp_exception(PowerPCCPU *cpu)
++{
++    CPUPPCState *env = &cpu->env;
++
++    if (!ppc_strict_tlb_on(cpu)) {
++        return;
++    }
++    switch (env->error_code & 0xf) {
++    case POWERPC_EXCP_FP_OX:
++    case POWERPC_EXCP_FP_UX:
++    case POWERPC_EXCP_FP_XX:
++    case POWERPC_EXCP_FP_VXVC:
++        strict_written(env, ppc_ldl_code(env, env->nip));
++        break;
++    }
++}
++
++/* @insn at @pc finds a marked register that it cannot take */
++void helper_strict_denormal(CPUPPCState *env, uint32_t insn, target_ulong pc)
++{
++    const char *name = NULL;
++    uint64_t set = ppc_strict_vsr_refused(insn, &name) & env->strict_dirty;
++
++    strict_report(STRICT_DENORMAL, 0, pc,
++                  "denormal input at 0x%016" PRIx64 ": %s (0x%08" PRIx32
++                  ") takes a single-precision denormal from VSR %d: soft "
++                  "patch interrupt", (uint64_t)pc, name, insn, ctz64(set));
++    raise_exception_err_ra(env, POWERPC_EXCP_SOFTP, 0, GETPC());
++}
++
+ /*
+  * A page mapped with translation off, from ppc_cpu_tlb_fill(): whether it
+  * belongs to a device. The caller then maps it so that every access comes
+diff --git a/target/ppc/strict-power8.h b/target/ppc/strict-power8.h
+index 0590319..cea14a4 100644
+--- a/target/ppc/strict-power8.h
++++ b/target/ppc/strict-power8.h
+@@ -18,7 +18,10 @@
+ 
+ #if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
+ 
+-/* @cpu translates through the TLB of strict-power8.c */
++/*
++ * @cpu translates through the TLB of strict-power8.c, and is told scalar
++ * single-precision denormals from other values
++ */
+ static inline bool ppc_strict_tlb_on(PowerPCCPU *cpu)
+ {
+     return cpu->strict && !cpu->vhyp;
+@@ -31,6 +34,7 @@ void ppc_strict_tlb_insert(PowerPCCPU *cpu, const ppc_slb_t *slb, vaddr ea,
+                            hwaddr pte_addr);
+ void ppc_strict_tlb_clear(PowerPCCPU *cpu);
+ void ppc_strict_tlb_sync(PowerPCCPU *cpu);
++void ppc_strict_fp_exception(PowerPCCPU *cpu);
+ bool ppc_strict_real_access(PowerPCCPU *cpu, hwaddr raddr, int size,
+                             MMUAccessType access_type, uintptr_t retaddr);
+ 
+diff --git a/target/ppc/translate.c b/target/ppc/translate.c
+index bd33e57..d445603 100644
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -36,6 +36,7 @@
+ #include "spr_common.h"
+ #include "power8-pmu.h"
+ #include "strict-power8.h"
++#include "strict-power8-vsr.h"
+ 
+ #include "qemu/qemu-print.h"
+ #include "qapi/error.h"
+@@ -175,6 +176,7 @@ struct DisasContext {
+     bool pr, hv, dr, le_mode;
+     bool lazy_tlb_flush;
+     bool strict; /* CPU property "strict" of the POWER8 models */
++    bool strict_vsr; /* and scalar single-precision denormals are marked */
+     bool need_access_type;
+     int mem_idx;
+     int access_type;
+@@ -6618,6 +6620,9 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+     ctx->has_bhrb = !!(env->flags & POWERPC_FLAG_BHRB);
+ #endif
+     ctx->strict = env_archcpu(env)->strict;
++#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++    ctx->strict_vsr = ppc_strict_tlb_on(env_archcpu(env));
++#endif
+     ctx->lazy_tlb_flush = env->mmu_model == POWERPC_MMU_32B
+         || env->mmu_model & POWERPC_MMU_64;
+ 
+@@ -6660,6 +6665,80 @@ static bool is_prefix_insn(DisasContext *ctx, uint32_t insn)
+     return opc1(insn) == 1;
+ }
+ 
++#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++/*
++ * With the CPU property "strict", before the code of @insn: the interrupt if
++ * one of its registers holds a scalar single-precision denormal that it cannot
++ * take. An instruction whose facility is off brings that interrupt instead.
++ */
++static void gen_strict_vsr_before(DisasContext *ctx, uint32_t insn)
++{
++    const char *name;
++    uint64_t refused = ppc_strict_vsr_refused(insn, &name);
++    StrictVSRResult result;
++    bool enabled;
++
++    switch (opc1(insn)) {
++    case 4:
++        enabled = ctx->altivec_enabled;
++        break;
++    case 31:                    /* mfvsrd, mfvsrwz */
++        enabled = refused >> 32 ? ctx->altivec_enabled : ctx->fpu_enabled;
++        break;
++    case 60:
++        enabled = ctx->vsx_enabled;
++        break;
++    default:
++        enabled = ctx->fpu_enabled;
++        break;
++    }
++    if (!enabled) {
++        return;
++    }
++    if (refused) {
++        TCGLabel *clean = gen_new_label();
++        TCGv_i64 t = tcg_temp_new_i64();
++
++        tcg_gen_ld_i64(t, tcg_env, offsetof(CPUPPCState, strict_dirty));
++        tcg_gen_andi_i64(t, t, refused);
++        tcg_gen_brcondi_i64(TCG_COND_EQ, t, 0, clean);
++        gen_helper_strict_denormal(tcg_env, tcg_constant_i32(insn),
++                                   tcg_constant_tl(ctx->cia));
++        gen_set_label(clean);
++    }
++    if (ppc_strict_vsr_written(insn, &result) && result == STRICT_VSR_SELECT) {
++        gen_helper_strict_fsel(tcg_env, tcg_constant_i32(insn));
++    }
++}
++
++/* And after it: what it has left in the register it writes */
++static void gen_strict_vsr_after(DisasContext *ctx, uint32_t insn)
++{
++    StrictVSRResult result;
++    uint64_t written = ppc_strict_vsr_written(insn, &result);
++
++    if (!written || ctx->base.is_jmp == DISAS_NORETURN) {
++        return;
++    }
++    switch (result) {
++    case STRICT_VSR_CLEAN: {
++        TCGv_i64 t = tcg_temp_new_i64();
++
++        tcg_gen_ld_i64(t, tcg_env, offsetof(CPUPPCState, strict_dirty));
++        tcg_gen_andi_i64(t, t, ~written);
++        tcg_gen_st_i64(t, tcg_env, offsetof(CPUPPCState, strict_dirty));
++        break;
++    }
++    case STRICT_VSR_LOAD:
++    case STRICT_VSR_ARITH:
++        gen_helper_strict_written(tcg_env, tcg_constant_i32(insn));
++        break;
++    case STRICT_VSR_SELECT:
++        break;                  /* done before it */
++    }
++}
++#endif
++
+ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
+ {
+     DisasContext *ctx = container_of(dcbase, DisasContext, base);
+@@ -6680,8 +6759,18 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
+ 
+     if (!is_prefix_insn(ctx, insn)) {
+         ctx->opcode = insn;
++#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++        if (unlikely(ctx->strict_vsr)) {
++            gen_strict_vsr_before(ctx, insn);
++        }
++#endif
+         ok = (decode_insn32(ctx, insn) ||
+               decode_legacy(cpu, ctx, insn));
++#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++        if (unlikely(ctx->strict_vsr) && ok) {
++            gen_strict_vsr_after(ctx, insn);
++        }
++#endif
+     } else if ((pc & 63) == 0) {
+         /*
+          * Power v3.1, section 1.9 Exceptions:

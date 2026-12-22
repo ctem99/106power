@@ -1,0 +1,17 @@
+handleDSeg clears the saved DSISR. A Data Segment interrupt sets the DSISR "to an undefined value" (Power ISA 2.07B, Book III-S,
+p. 954; the same in PowerPC Operating Environment Architecture 2.01, p. 57), so what is saved can be that of an earlier fault.
+With its dsiMiss handlePF takes the segment for loaded, with its dsiProt it gives up: either way no segment is loaded and the
+access faults again without end. A program's first store after another one's protection fault does so. Nothing of the register
+is of use here; the fault that follows once the segment is there sets it.
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -3705,7 +3705,9 @@ mapDrainBusy:
+ LEXT(handleDSeg)
+ 
+ 			li		r11,T_DATA_ACCESS			; Change fault to DSI
++			li		r0,0						; Get a zero
+ 			stw		r11,saveexception(r13)		; Change the exception code from seg fault to PTE miss
++			stw		r0,savedsisr(r13)			; A segment fault leaves the DSISR undefined, so forget it all
+ 			b		EXT(handlePF)				; Join common...
+ 
+ 			.align	5

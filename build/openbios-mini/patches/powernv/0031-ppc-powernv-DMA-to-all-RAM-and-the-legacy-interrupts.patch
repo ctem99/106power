@@ -1,0 +1,293 @@
+From 5cc8491c7d4363a35c555d89507b5d2f885e0e83 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Mon, 21 Dec 2026 23:57:41 +0300
+Subject: [PATCH] ppc/powernv: DMA to all RAM and the legacy interrupts behind
+ the PCI host bridges
+
+A PHB3 refuses a device's access to memory until the device's partitionable
+endpoint has a window. Every device of a bridge goes into endpoint 0, whose
+window 0 shows all RAM at equal bus addresses: one table of 256 MiB pages in
+OpenBIOS's heap, for all bridges. OPAL's window without a table
+(OPAL_PCI_MAP_PE_DMA_WINDOW_REAL) would do on QEMU, but on POWER8 not for bus
+addresses below 4 GiB, by QEMU's note in hw/pci-host/pnv_phb3.c.
+
+The four legacy interrupts of each bridge go to the thread that starts the
+kernel. The kernel is entered with LPCR[LPES] = 1, so that external
+interrupts come by SRR0 and SRR1 (Power ISA 2.07B Book III-S 6.5.7.1).
+---
+ arch/ppc/powernv/pci.c   | 189 +++++++++++++++++++++++++++++++++++++--
+ arch/ppc/powernv/start.S |  10 +++
+ 2 files changed, 191 insertions(+), 8 deletions(-)
+
+diff --git a/arch/ppc/powernv/pci.c b/arch/ppc/powernv/pci.c
+index bba722b..841d801 100644
+--- a/arch/ppc/powernv/pci.c
++++ b/arch/ppc/powernv/pci.c
+@@ -22,8 +22,14 @@
+  *	bridges, and every bridge of a machine with more RAM, keep the windows
+  *	skiboot gave them.
+  *
+- *	Not here yet: the partitionable endpoints and the DMA windows a device
+- *	needs that reads memory through the bridge.
++ *	DMA and interrupts. A bridge refuses a device's access to memory, and
++ *	its interrupts go nowhere, until its payload has said otherwise. Every
++ *	device of a bridge goes into partitionable endpoint 0, whose window 0
++ *	shows all RAM at bus addresses equal to its own; the four legacy
++ *	interrupts of each bridge go to the boot thread (open_dma, route_pins).
++ *
++ *	Not here yet: message signalled interrupts, a window for a device that
++ *	is to reach the RAM behind the bridge's own 32-bit window (2 to 4 GiB).
+  *
+  *   This program is free software; you can redistribute it and/or
+  *   modify it under the terms of the GNU General Public License
+@@ -42,6 +48,10 @@
+ /* OPAL's calls (skiboot include/opal-api.h) */
+ #define OPAL_PCI_CONFIG_READ_BYTE	13	/* 14 half word, 15 word */
+ #define OPAL_PCI_CONFIG_WRITE_BYTE	16	/* 17 half word, 18 word */
++#define OPAL_SET_XIVE			19
++#define OPAL_PCI_SET_PE			31
++#define OPAL_PCI_SET_PELTV		32
++#define OPAL_PCI_MAP_PE_DMA_WINDOW	44
+ #define OPAL_XSCOM_READ			65
+ #define OPAL_XSCOM_WRITE		66
+ 
+@@ -51,6 +61,8 @@
+ #define PBCQ_BAR_EN		0x45
+ #define PBCQ_BAR_EN_MMIO1	0x4000000000000000ULL
+ #define PHB_M32_BASE_ADDR	0x190
++#define PHB_TCE_KILL		0x210
++#define PHB_TCE_KILL_ALL_HI	0x80000000
+ 
+ #define LOW_WINDOW		0x80000000ULL
+ 
+@@ -115,6 +127,14 @@ opal(uint32_t token, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+                              token);
+ }
+ 
++/* a call with more arguments than four */
++static int
++opal7(uint32_t token, const uint64_t args[7])
++{
++    return powernv_call_hook(powernv_table.opal_call, (unsigned long)args,
++                             token);
++}
++
+ static uint32_t
+ cfg_read(const struct phb *phb, uint32_t bdfn, uint32_t reg, int size)
+ {
+@@ -688,6 +708,163 @@ phb_node(struct phb *phb)
+     device_end();
+ }
+ 
++/************************************************************************/
++/*	DMA and interrupts						*/
++/************************************************************************/
++
++#define DMA_PE			0
++#define TCE_SHIFT		28		/* 256 MiB, ibm,supported-tce-sizes 0x1c */
++#define TCE_READ		1
++#define TCE_WRITE		2
++#define TCE_TABLE_MIN		0x1000
++#define INTERRUPT_PRIORITY	5		/* 0 the highest, 0xff off */
++
++static uint64_t
++be_cells(const uint32_t *p)
++{
++    return (uint64_t)p[0] << 32 | p[1];
++}
++
++static inline uint32_t
++this_server(void)
++{
++    uint32_t pir;
++
++    /* a thread's interrupt server number is its PIR on POWER8 (skiboot
++       core/cpu.c line 1301) */
++    asm volatile("mfspr %0, 1023" : "=r" (pir));
++    return pir;
++}
++
++/* the end of the last bank of RAM in skiboot's tree: every chip's, also with
++   holes between them */
++static uint64_t
++ram_end(void)
++{
++    const void *fdt = powernv_fdt();
++    uint64_t end = powernv_table.ram_size;
++    const uint32_t *reg;
++    int c, len;
++
++    for (c = pnv_fdt_first_child(fdt, pnv_fdt_root(fdt)); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c)) {
++        if (!pnv_fdt_streq(fdt, c, "device_type", "memory") ||
++            !(reg = pnv_fdt_prop(fdt, c, "reg", &len)))
++            continue;
++        /* the root's cells are two and two in skiboot (core/device.c) */
++        for (; len >= 16; reg += 4, len -= 16)
++            if (be_cells(reg) + be_cells(reg + 2) > end)
++                end = be_cells(reg) + be_cells(reg + 2);
++    }
++    return end;
++}
++
++/*
++ * The table behind every bridge's window: entry n lets a device read and
++ * write the 256 MiB of RAM at n * 256 MiB. It lies in OpenBIOS's heap, which
++ * no kernel gets as free memory (macosx.c set_banks), so it stays when
++ * OpenBIOS is gone. One level of at least 4 KiB, a power of two, at a
++ * multiple of its size.
++ *
++ * Why a table, where OPAL has a window without one
++ * (OPAL_PCI_MAP_PE_DMA_WINDOW_REAL): on POWER8 that window works for bus
++ * addresses with bit 59 set, "Venice/Murano support it on bottom window above
++ * 4G" (QEMU hw/pci-host/pnv_phb3.c, pnv_phb3_translate_tve), and few devices
++ * can send such an address. Linux gives a PHB3's window 0 a table for the
++ * same reason and with the same 256 MiB pages when it shows all RAM
++ * (arch/powerpc/platforms/powernv/pci-ioda.c, pnv_pci_ioda_dma_64bit_bypass).
++ */
++static uint64_t *
++ram_table(uint32_t *size)
++{
++    static uint64_t *table;
++    static uint32_t bytes;
++    uint64_t end = ram_end(), a;
++    uint32_t n;
++
++    if (!table && end) {
++        bytes = TCE_TABLE_MIN;
++        while ((uint64_t)bytes << (TCE_SHIFT - 3) < end)
++            bytes <<= 1;
++        table = malloc(2 * bytes);
++        if (!table)
++            return NULL;
++        table = (uint64_t *)(((uint32_t)table + bytes - 1) & ~(bytes - 1));
++        memset(table, 0, bytes);
++        for (n = 0, a = 0; a < end; n++, a += 1ULL << TCE_SHIFT)
++            table[n] = a | TCE_READ | TCE_WRITE;
++        asm volatile("sync");
++    }
++    *size = bytes;
++    return table;
++}
++
++/* every device behind the bridge into one endpoint, the one the bridge's
++   memory window belongs to already (skiboot hw/phb3.c line 764: all its
++   segments are endpoint 0's), and all RAM into that endpoint's window 0 */
++static void
++open_dma(const struct phb *phb)
++{
++    uint32_t size;
++    uint64_t *table = ram_table(&size);
++    /* bus, device and function 0 compared with nothing: all of them; 1 maps */
++    uint64_t pe[7] = { phb->opal_id, DMA_PE, 0, 0, 0, 0, 1 };
++    uint64_t window[7] = { phb->opal_id, DMA_PE, DMA_PE << 1, 1,
++                           (uint32_t)table, size, 1ULL << TCE_SHIFT };
++    int rc;
++
++    if (!table) {
++        printk("pci: no memory for the DMA table\n");
++        return;
++    }
++    rc = opal7(OPAL_PCI_SET_PE, pe);
++    /* an endpoint is in its own error domain */
++    if (!rc)
++        rc = opal(OPAL_PCI_SET_PELTV, phb->opal_id, DMA_PE, DMA_PE, 1);
++    if (!rc)
++        rc = opal7(OPAL_PCI_MAP_PE_DMA_WINDOW, window);
++    /* what a kernel before this one (petitboot's) left in the bridge */
++    powernv_ci_write(phb->regs >> 32, (uint32_t)phb->regs + PHB_TCE_KILL,
++                     PHB_TCE_KILL_ALL_HI, 0, 8);
++    if (rc)
++        printk("pci: bridge %d: OPAL gives no DMA window, %d\n",
++               (int)phb->opal_id, rc);
++    else
++        printk("pci: bridge %d: DMA to all RAM below 0x%x%08x\n",
++               (int)phb->opal_id, (uint32_t)(ram_end() >> 32),
++               (uint32_t)ram_end());
++}
++
++/*
++ * The four legacy interrupts to the thread this runs on, the one that starts
++ * the kernel. They reach it once its presenter lets their priority through:
++ * skiboot leaves it at 0, nothing (core/interrupts.c reset_cpu_icp), and the
++ * kernel's driver raises it. OPAL takes the server shifted left by two
++ * (doc/opal-api/opal-set-xive-19.rst).
++ */
++static void
++route_pins(const struct phb *phb)
++{
++    uint32_t pins[4][3];
++    int i, rc = 0;
++
++    if (!root_pins(phb, pins)) {
++        printk("pci: bridge %d: no legacy interrupts in skiboot's tree\n",
++               (int)phb->opal_id);
++        return;
++    }
++    for (i = 0; i < 4 && !rc; i++)
++        rc = opal(OPAL_SET_XIVE, pins[i][1], this_server() << 2,
++                  INTERRUPT_PRIORITY, 0);
++    if (rc)
++        printk("pci: bridge %d: interrupt 0x%x: OPAL says %d\n",
++               (int)phb->opal_id, pins[i - 1][1], rc);
++    else
++        printk("pci: bridge %d: interrupts 0x%x 0x%x 0x%x 0x%x to thread "
++               "0x%x\n", (int)phb->opal_id, pins[0][1], pins[1][1],
++               pins[2][1], pins[3][1], this_server());
++}
++
+ /************************************************************************/
+ /*	the display							*/
+ /************************************************************************/
+@@ -757,12 +934,6 @@ set_display(const struct phb *phb)
+ /*	the start							*/
+ /************************************************************************/
+ 
+-static uint64_t
+-be_cells(const uint32_t *p)
+-{
+-    return (uint64_t)p[0] << 32 | p[1];
+-}
+-
+ static int
+ read_phb(const void *fdt, int node, struct phb *phb)
+ {
+@@ -883,5 +1054,7 @@ powernv_pci_init(void)
+         printk("pci: bridge %d, %d device(s), window 0x%x%08x\n",
+                (int)phb->opal_id, count_fns(phb->devices),
+                (uint32_t)(phb->cpu >> 32), (uint32_t)phb->cpu);
++        open_dma(phb);
++        route_pins(phb);
+     }
+ }
+diff --git a/arch/ppc/powernv/start.S b/arch/ppc/powernv/start.S
+index 3a5a55a..e11bbe3 100644
+--- a/arch/ppc/powernv/start.S
++++ b/arch/ppc/powernv/start.S
+@@ -542,6 +542,12 @@ _GLOBAL(powernv_tlbie):
+  * MSR = HV | ME: 32-bit mode, big-endian, MMU and interrupts off, the ME
+  * alone of BootX's MSR 0x1000 plus the MSR[HV] the payload came with. hrfid
+  * sets it, as mtmsrd does not change ME (p. 887). LR = kernel_returned.
++ *
++ * LPCR[LPES] (bit 60) goes on: with 0, as skiboot leaves it (asm/head.S), an
++ * external interrupt puts the address and MSR it came from into HSRR0 and
++ * HSRR1; with 1 into SRR0 and SRR1, where the kernel looks for them, and
++ * MSR[HV] stays as it is ("LPES = 1 should be used by operating systems not
++ * running under a hypervisor", Power ISA 2.07B Book III-S p. 848, 6.5.7.1).
+  */
+ _GLOBAL(powernv_start_kernel):
+     clrldi  r31, r3, 32
+@@ -580,6 +586,10 @@ _GLOBAL(powernv_start_kernel):
+     li      r8, 1
+     rldicr  r8, r8, 60, 3       /* MSR[HV] */
+     ori     r8, r8, MSR_ME
++    mfspr   r9, 318             /* LPCR */
++    ori     r9, r9, 8           /* LPES */
++    mtspr   318, r9
++    isync
+     mtspr   314, r31            /* HSRR0 */
+     mtspr   315, r8             /* HSRR1 */
+     mr      r3, r30
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,16 @@
+The ESID handlePF gives slbmte. In RB bits 0:35 are the ESID, bit 36 the valid bit, "RB37:51 must be 0b000 || 0x000" and RB 52:63
+the entry's index, whose high-order bits beyond the size of the SLB "must be zeros" (Power ISA 2.07B, Book III-S, p. 921; PowerPC
+Operating Environment Architecture 2.01, p. 43). A comment before hpfNoBlow takes bits 36:63 for clear, but they are only when
+the segment was put into the pmap's cache on the way; for the segment of copyin and copyout, and for one that was in the cache
+already, they hold the page and byte of the fault. The byte's bits 52:57 stay in the index then. They are now cleared where the
+address is formed, for the slbie before it as well.
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -4159,6 +4159,7 @@ hpfLoadSeg64:
+ 			xor		r12,r12,r4					; Alter the storage key before loading segment table entry
+ 			or		r9,r8,r30					; Form full 64-bit address
+ 			cmplwi	r17,63						; Did we find a free SLB entry?		
++			rldicr	r9,r9,0,35					; Keep the ESID, clear the page and byte
+ 			sldi	r0,r0,63					; Get bit 0 set
+ 			or		r10,r10,r12					; Move in low part and keys
+ 			addi	r17,r17,1					; Skip SLB 0 always

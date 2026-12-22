@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Mon, 21 Dec 2026 23:17:17 +0300
+Subject: [PATCH] MacRISC4PE: no wait of 30 seconds for a clock that is not
+ there
+
+ApplePlatformExpert's getGMTTimeOfDay and setGMTTimeOfDay each wait up to 30
+seconds for a driver to publish IORTC (xnu-1228.15.4 ApplePlatformExpert.cpp
+lines 127-160), at every start. skiboot names the machine's clock by a node
+compatible with "ibm,opal-rtc" (hw/lpc-rtc.c line 228, hw/ipmi/ipmi-rtc.c
+line 183, hw/fsp/fsp-rtc.c line 552). Only with such a node in the tree is
+it worth waiting for its driver.
+---
+ MacRISC4PE.cpp | 34 ++++++++++++++++++++++++++++++++++
+ MacRISC4PE.h   |  3 +++
+ 2 files changed, 37 insertions(+)
+
+diff --git a/MacRISC4PE.cpp b/MacRISC4PE.cpp
+index a13cdd0..b74b0ab 100644
+--- a/MacRISC4PE.cpp
++++ b/MacRISC4PE.cpp
+@@ -150,3 +150,37 @@ void MacRISC4PE::PMInstantiatePowerDomains ( void )
+     super::PMInstantiatePowerDomains ();
+     root->setSleepSupported (kPCICantSleep);
+ }
++
++//*********************************************************************************
++// getGMTTimeOfDay, setGMTTimeOfDay
++//
++// ApplePlatformExpert waits up to 30 seconds for a clock driver to publish IORTC, also
++// where there is no clock for a driver to find.  skiboot names the machine's clock with a
++// node compatible with ibm,opal-rtc; without one the answer is ApplePlatformExpert's for
++// no clock, at once.
++//*********************************************************************************
++
++bool MacRISC4PE::hasClock ( void )
++{
++    OSCollectionIterator	*clocks = IODTFindMatchingEntries (getProvider (), kIODTRecursive, "'ibm,opal-rtc'");
++    bool					found = false;
++
++    if (clocks) {
++        found = (clocks->getNextObject () != 0);
++        clocks->release ();
++    }
++    if (!found)
++        IOLog ("MacRISC4PE: no clock in the device tree, the date is not known\n");
++    return found;
++}
++
++long MacRISC4PE::getGMTTimeOfDay ( void )
++{
++    return hasClock () ? super::getGMTTimeOfDay () : 0;
++}
++
++void MacRISC4PE::setGMTTimeOfDay ( long secs )
++{
++    if (hasClock ())
++        super::setGMTTimeOfDay (secs);
++}
+diff --git a/MacRISC4PE.h b/MacRISC4PE.h
+index 2dec403..d837760 100644
+--- a/MacRISC4PE.h
++++ b/MacRISC4PE.h
+@@ -50,6 +50,7 @@ private:
+     void getDefaultBusSpeeds(long *numSpeeds, unsigned long **speedList);
+   
+     void PMInstantiatePowerDomains ( void );
++    bool hasClock ( void );
+ 
+ public:
+     virtual bool start(IOService *provider);
+@@ -57,6 +58,8 @@ public:
+     virtual IOReturn callPlatformFunction(const OSSymbol *functionName,
+ 					bool waitForFunction, void *param1, void *param2,
+                     void *param3, void *param4);
++    virtual long getGMTTimeOfDay(void);
++    virtual void setGMTTimeOfDay(long secs);
+ };
+ 
+ #endif // _IOKIT_MACRISC4PE_H
+\ No newline at end of file
