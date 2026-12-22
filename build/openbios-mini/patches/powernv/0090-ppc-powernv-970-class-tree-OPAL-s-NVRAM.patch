@@ -1,0 +1,68 @@
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 22:40:00 +0300
+Subject: [PATCH 90] ppc/powernv: 970-class tree: OPAL's NVRAM
+
+The node below /ibm,opal that names the machine's NVRAM (compatible with
+ibm,opal-nvram) comes into the tree: Mac OS X now has a driver for it. Under
+QEMU the node also has the empty property os-may-write, without which the
+driver only reads the NVRAM.
+---
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index 57bd816..5d54c55 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -527,15 +527,35 @@ powernv_tree970_interrupts(void)
+  * the sources node as their parent. Of its children, a node for each
+  * service (consoles, rtc, nvram, ...), those are here that a driver serves:
+  * the clock, compatible with ibm,opal-rtc (hw/ipmi/ipmi-rtc.c 182-183,
+- * hw/fsp/fsp-rtc.c 551-552). For the others a driver would wait in vain.
++ * hw/fsp/fsp-rtc.c 551-552), and the NVRAM, compatible with ibm,opal-nvram
++ * (core/nvram.c). For the others a driver would wait in vain.
++ *
++ * os-may-write, empty, is this layer's: the driver writes the NVRAM only
++ * where the node has it. A machine's own NVRAM is its firmware's as well,
++ * so only QEMU's gets it, known by the root's compatible (qemu,powernv).
+  */
++static int
++root_is_qemu(const void *fdt)
++{
++    int len, i;
++    const char *p = pnv_fdt_prop(fdt, pnv_fdt_root(fdt), "compatible", &len);
++
++    if (!p || len < 1 || p[len - 1])
++        return 0;
++    for (i = 0; i < len; i += strlen(p + i) + 1) {
++        if (!strcmp(p + i, "qemu,powernv"))
++            return 1;
++    }
++    return 0;
++}
++
+ void
+ powernv_tree970_opal(void)
+ {
+     const void *fdt = powernv_fdt();
+     uint32_t parent;
+     phandle_t ph, ics_ph = 0;
+-    int c, n, len, clock = 0;
++    int c, n, len, clock = 0, nvram = 0;
+ 
+     if (!fdt)
+         return;
+@@ -557,8 +577,15 @@ powernv_tree970_opal(void)
+                 copy_child("/ibm,opal", fdt, n);
+                 clock = 1;
+             }
++            if (pnv_fdt_streq(fdt, n, "compatible", "ibm,opal-nvram")) {
++                ph = copy_child("/ibm,opal", fdt, n);
++                if (root_is_qemu(fdt))
++                    set_property(ph, "os-may-write", "", 0);
++                nvram = 1;
++            }
+         }
+-        printk("tree970: /ibm,opal%s\n", clock ? " with a clock" : "");
++        printk("tree970: /ibm,opal%s%s\n", clock ? " with a clock" : "",
++               nvram ? " with an NVRAM" : "");
+         return;
+     }
+     printk("tree970: no OPAL node with a base and an entry\n");

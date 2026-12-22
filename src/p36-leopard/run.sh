@@ -15,6 +15,8 @@
 # The guest's folder, --folder, is work/p36/leopard/ of the main checkout. In it are
 #   leopard.qcow2   the disk, kept from start to start: what is done in the guest is still there. It is an overlay of
 #                   src/p36-leopard/disk.sh's image, which must stay. For a fresh system move leopard.qcow2 away
+#   nvram.pnor      the machine's flash, in which its NVRAM is: Open Firmware's variables, kept like the disk. Made from
+#                   QEMU's when it is not there
 #   serial.txt      what the firmware said at the last start      machine.json   QEMU's process and the ssh port, a free one each time
 #   lock, qmp       held and served by the QEMU that runs: a second start on the same disk is refused
 #   bundle          kernel and drivers, made afresh at each start: src/p6-xnu/build.sh patched (or --kernel), drivers.sh --desktop
@@ -78,8 +80,9 @@ case $(uname -m) in
   *) fail "no host build for $(uname -m)" ;;
 esac
 qemu=$install/bin/qemu-system-ppc64
-for f in "$qemu" "$install/bin/qemu-img" "$lid" ${kernel:+"$kernel"}; do [ -r "$f" ] || fail "cannot read $f"; done
-for p in card-dma bmc; do
+flash=$install/share/qemu/pnv-pnor.bin
+for f in "$qemu" "$install/bin/qemu-img" "$flash" "$lid" ${kernel:+"$kernel"}; do [ -r "$f" ] || fail "cannot read $f"; done
+for p in card-dma bmc card-aperture; do
   grep -q "^$p/" "$install/BUILD.txt" 2> /dev/null || fail "$install is built without src/p16-qemu/patches/$p: src/p16-qemu/build.sh makes one with it"
 done
 
@@ -110,6 +113,10 @@ if [ ! -e "$disk" ]; then
   "$install/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$base" "$tmp/disk"
   mv -n "$tmp/disk" "$disk"
 fi
+if [ ! -e "$folder/nvram.pnor" ]; then
+  install -m 644 "$flash" "$tmp/pnor"
+  mv -n "$tmp/pnor" "$folder/nvram.pnor"
+fi
 display=none
 if [ -n "$window" ]; then
   display=cocoa,zoom-to-fit=on
@@ -126,6 +133,7 @@ python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on
   -device xio3130-downstream,id=d1,bus=up,addr=0,chassis=1,slot=1 -device ati-radeon-9700,bus=d1,addr=0 \
   -device xio3130-downstream,id=d2,bus=up,addr=1,chassis=2,slot=2 -device ich9-ahci,id=sata0,bus=d2,addr=0 \
   -drive "file=${disk//,/,,},format=qcow2,if=none,id=hd" -device ide-hd,drive=hd,bus=sata0.0 \
+  -drive "file=${folder//,/,,}/nvram.pnor,format=raw,if=mtd" \
   -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=3,slot=3 -device pci-ohci,id=usb0,bus=d3,addr=0 \
   -device usb-kbd,bus=usb0.0,port=1 -device usb-tablet,bus=usb0.0,port=2,edge-inset=15 \
   -device xio3130-downstream,id=d4,bus=up,addr=3,chassis=4,slot=4 -device e1000-82545em,netdev=n0,bus=d4,addr=0 \
