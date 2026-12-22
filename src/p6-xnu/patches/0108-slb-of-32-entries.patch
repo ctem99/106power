@@ -1,0 +1,75 @@
+The POWER8 has 32 SLB entries for each thread (POWER8 Processor User's Manual for the SCM, v1.3, p. 36), the 970 has 64 (970FX
+User's Manual, p. 108). handlePF and hw_map_seg took a free entry up to 63 and, with none free, one of 17 to 63 in turn;
+slbmte of entry 32 or above is an invalid one, for which QEMU sends a program interrupt inside handlePF ("Corrupt stack"). That
+comes with the first program that uses more than 31 segments at a time. Both now stay at 1 to 31, entry 0 unused as before and
+1 to 16 for the pmap's segment cache; so do the search and the clearing after an SLB parity error, and the copy of the SLB in
+stSpecrs. A 970 runs with this too, on half its entries.
+--- a/osfmk/ppc/Firmware.s
++++ b/osfmk/ppc/Firmware.s
+@@ -2350,7 +2350,7 @@
+ 			std		r6,0(r4)
+ 			std		r7,8(r4)
+ 			addi	r5,r5,1
+-			cmplwi	r5,64
++			cmplwi	r5,32
+ 			addi	r4,r4,16
+ 			blt		stsslbm
+ 			
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -4158,7 +4158,7 @@
+ 			cntlzd	r17,r3						; Find a free SLB	
+ 			xor		r12,r12,r4					; Alter the storage key before loading segment table entry
+ 			or		r9,r8,r30					; Form full 64-bit address
+-			cmplwi	r17,63						; Did we find a free SLB entry?		
++			cmplwi	r17,31						; Did we find a free SLB entry?		
+ 			rldicr	r9,r9,0,35					; Keep the ESID, clear the page and byte
+ 			sldi	r0,r0,63					; Get bit 0 set
+ 			or		r10,r10,r12					; Move in low part and keys
+@@ -4172,7 +4172,7 @@
+ 			addi	r17,r4,pmapSegCacheUse+1	; Select stealee from non-cached slots only
+ 			addi	r4,r4,1						; Set next slot to steal
+ 			slbmfee	r7,r17						; Get the entry that is in the selected spot
+-			subi	r2,r4,63-pmapSegCacheUse	; Force steal to wrap
++			subi	r2,r4,31-pmapSegCacheUse	; Force steal to wrap
+ 			rldicr	r7,r7,0,35					; Clear the valid bit and the rest
+ 			srawi	r2,r2,31					; Get -1 if steal index still in range
+ 			slbie	r7							; Invalidate the in-use SLB entry
+@@ -5358,7 +5358,7 @@
+ 			not		r3,r6						; Make valids be 0s
+ 			
+ 			cntlzd	r7,r3						; Find a free SLB	
+-			cmplwi	r7,63						; Did we find a free SLB entry?		
++			cmplwi	r7,31						; Did we find a free SLB entry?		
+ 			
+ 			slbie	r4							; Since this ESID may still be in an SLBE, kill it
+ 
+@@ -5373,7 +5373,7 @@
+ 			addi	r7,r2,pmapSegCacheUse+1		; Select stealee from non-cached slots only
+ 			addi	r2,r2,1						; Set next slot to steal
+ 			slbmfee	r3,r7						; Get the entry that is in the selected spot
+-			subi	r8,r2,64-(pmapSegCacheUse+1)	; Force steal to wrap
++			subi	r8,r2,32-(pmapSegCacheUse+1)	; Force steal to wrap
+ 			rldicr	r3,r3,0,35					; Clear the valid bit and the rest
+ 			srawi	r8,r8,31					; Get -1 if steal index still in range
+ 			slbie	r3							; Invalidate the in-use SLB entry
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -2764,7 +2764,7 @@
+ 			b		mckSLBck2						; Check the next...
+ 
+ mckSLBnx:	addi	r5,r5,1							; Point to next SLBE
+-			cmplwi	r5,64							; Have we checked all of them?
++			cmplwi	r5,32							; Have we checked all of them?
+ 			bne++	mckSLBck						; Not yet, check again...
+ 			b		mckSLBrec						; We looked at them all, go recover...
+ 			
+@@ -2784,7 +2784,7 @@
+ 			
+ mckSLBclr:	slbmte	r0,r3							; Clear the whole entry to 0s
+ 			addi	r3,r3,1							; Bump index
+-			cmplwi	cr1,r3,64						; Have we done them all?
++			cmplwi	cr1,r3,32						; Have we done them all?
+ 			bne++	cr1,mckSLBclr					; Yup....
+ 			
+ 			sth		r3,ppInvSeg(r2)					; Store non-zero to trigger SLB reload 
