@@ -137,6 +137,7 @@ State of 22 December 2026. All results come from QEMU. No part has been run on t
 | Payload under OPAL | Shown | Starts in 64-bit mode, changes to 32-bit mode, writes to the console |
 | OpenBIOS on `powernv8` | Shown | Reaches its prompt and accepts commands |
 | Device tree of the 970 class | Shown | Has the properties and values that xnu reads |
+| Firmware layer started from any address, as `kexec` leaves it | Shown | A stand-in for `kexec` places the layer and the kernel; the layer moves both and starts the kernel |
 | Kernel start | Shown | xnu-1228.15.4 starts through the firmware layer and prints its version |
 | Command prompt | Shown | A shell runs from a memory disk and executes programs. One thread is in use. The prompt takes no keyboard input |
 | Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device |
