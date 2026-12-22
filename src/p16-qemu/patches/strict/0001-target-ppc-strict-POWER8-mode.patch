@@ -311,9 +311,9 @@ index 0000000..6749be3
 + * -D) or, when there is none, on stderr. Its line starts "strict-power8: ".
 + *
 + * The TLB is kept per thread, not per core, and is not limited to the
-+ * processor's 2048 entries: an entry stays until it is dropped, so what a
-+ * missing invalidation does is always seen, where the processor may have
-+ * replaced the entry in time.
++ * processor's 2048 entries: an entry stays until it is dropped or the TLB,
++ * at STRICT_TLB_MAX entries, is emptied. A missing invalidation shows here
++ * where the processor may have replaced the entry in time.
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
