@@ -6,8 +6,9 @@
 #            TARBALL_SHA256 below, the value of R/tools/qemu/_SOURCE.md line 57 (gpg-verified there, lines 56-58)
 #   series   src/p16-qemu/series: the patch folders under patches/ beside it, in the order they apply, one per line
 #            (blank lines skipped); each folder's *.patch files apply in name order (LC_ALL=C) with patch -p1
-#   Origin   every patch carries a line "Origin: <tree under R> <commit>" before its first diff line (D23: each patch
-#            names the commit it comes from); the whole series is checked before anything is unpacked
+#   Origin   every patch carries a line "Origin: <tree under R> <commit>" before its first diff line,
+#            naming the commit it comes from; a patch the project wrote itself carries "Origin: 106power <plan part>" (as
+#            "Origin: 106power P6"); the whole series is checked before anything is unpacked
 #   OpenBIOS the patch folder patches/openbios-ppc/ beside the series file, when it is there: its *.patch files (with
 #            Origin lines, checked as above) apply in name order with patch -p1 to the tarball's roms/openbios, which is
 #            then built in the docker image OPENBIOS_IMAGE below as /Volumes/osport/projects/106power/build/openbios-mini/
@@ -30,7 +31,8 @@
 # openbios-ppc-g5's sha256.
 # Environment: P16_TARBALL names another tarball (still checked against TARBALL_SHA256), P16_SERIES another series file
 # (its folders under patches/ beside it); both for tests/p16/build.sh. P16_WORK names another work folder in place of
-# work/p16-qemu/$(uname -m) (src/p2-guests/run.sh in a worktree builds into the main checkout's).
+# work/p16-qemu/$(uname -m) (src/p2-guests/run.sh in a worktree builds into the main checkout's). P16_JOBS sets how many
+# compile jobs run at once (default: one per processor of this Mac).
 # Needs: Xcode command line tools, Python 3.9 or later (QEMU's configure), and from Homebrew glib, pixman, pkgconf,
 # ninja and libslirp (--enable-slirp); with patches/openbios-ppc/ or g5, docker with the image OPENBIOS_IMAGE; with g5, git
 # and G5_OPENBIOS_TREE; with vgpu, shaderc and spirv-cross from Homebrew (the series' hw/display/meson.build requires
@@ -56,7 +58,7 @@ tarball=${P16_TARBALL:-/Volumes/osport/resources/tools/qemu/qemu-$VERSION/qemu-$
 series=${P16_SERIES:-$here/series}
 work=${P16_WORK:-$root/work/p16-qemu/$(uname -m)}
 
-[ $# -eq 0 ] || { echo "usage: $0 (P16_TARBALL, P16_SERIES, P16_WORK in the environment)" >&2; exit 2; }
+[ $# -eq 0 ] || { echo "usage: $0 (P16_TARBALL, P16_SERIES, P16_WORK, P16_JOBS in the environment)" >&2; exit 2; }
 
 refuse() { echo "build: refused: $*" >&2; exit 1; }
 sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
@@ -110,9 +112,9 @@ for p in ${patches[@]+"${patches[@]}"} ${ob_patches[@]+"${ob_patches[@]}"}; do
   f=$patch_root/$p
   [ -r "$f" ] || refuse "cannot read patch $f"
   o=$(origin_of "$f")
-  [ -n "$o" ] || refuse "patch $p has no Origin line before its first diff (D23: Origin: <tree under R> <commit>)"
-  [[ $o =~ ^Origin:\ [A-Za-z0-9._-][A-Za-z0-9._/-]*\ [0-9a-f]{7,40}$ ]] \
-    || refuse "patch $p: '$o' is not 'Origin: <tree under R> <commit>'"
+  [ -n "$o" ] || refuse "patch $p has no Origin line before its first diff (Origin: <tree under R> <commit>)"
+  [[ $o =~ ^Origin:\ 106power\ P[1-9][0-9]*$ || $o =~ ^Origin:\ [A-Za-z0-9._-][A-Za-z0-9._/-]*\ [0-9a-f]{7,40}$ ]] \
+    || refuse "patch $p: '$o' is not 'Origin: <tree under R> <commit>' nor 'Origin: 106power <plan part>'"
 done
 
 # Unpack
@@ -170,7 +172,7 @@ if [ $g5 -eq 1 ]; then
 fi
 
 # Configure, build, install
-jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+jobs=${P16_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 (cd "$work/build" && "$work/src/configure" "${CONFIGURE_OPTS[@]}" --prefix="$work/install")
 make -C "$work/build" -j"$jobs"
 make -C "$work/build" install

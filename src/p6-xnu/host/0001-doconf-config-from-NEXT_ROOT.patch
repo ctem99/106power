@@ -1,0 +1,81 @@
+xnu's config tool is started where src/p6-xnu/tools.sh puts it. The seven doconf.csh name /usr/bin/config, which came with a
+Mac OS X of 2009 (bootstrap_cmds) and which this Mac lacks; no variable of the makefiles changes that path. NEXT_ROOT is the
+folder makedefs/MakeInc.cmd already puts before other tools' paths (mig, relpath, seg_hack); build.sh gives it on make's command
+line, which puts it into the environment of the script.
+--- a/bsd/conf/tools/doconf/doconf.csh
++++ b/bsd/conf/tools/doconf/doconf.csh
+@@ -72,7 +72,7 @@
+ if ("`/usr/bin/uname`" == "Rhapsody" ) then
+ set CONFIG_DIR=/usr/local/bin
+ else
+-set CONFIG_DIR=/usr/bin
++set CONFIG_DIR=$NEXT_ROOT/usr/bin
+ endif
+ 
+ unset domake
+--- a/iokit/conf/tools/doconf/doconf.csh
++++ b/iokit/conf/tools/doconf/doconf.csh
+@@ -72,7 +72,7 @@
+ if ("`/usr/bin/uname`" == "Rhapsody" ) then
+ set CONFIG_DIR=/usr/local/bin
+ else
+-set CONFIG_DIR=/usr/bin
++set CONFIG_DIR=$NEXT_ROOT/usr/bin
+ endif
+ 
+ unset domake
+--- a/libkern/conf/tools/doconf/doconf.csh
++++ b/libkern/conf/tools/doconf/doconf.csh
+@@ -72,7 +72,7 @@
+ if ("`/usr/bin/uname`" == "Rhapsody" ) then
+ set CONFIG_DIR=/usr/local/bin
+ else
+-set CONFIG_DIR=/usr/bin
++set CONFIG_DIR=$NEXT_ROOT/usr/bin
+ endif
+ 
+ unset domake
+--- a/libsa/conf/tools/doconf/doconf.csh
++++ b/libsa/conf/tools/doconf/doconf.csh
+@@ -72,7 +72,7 @@
+ if ("`/usr/bin/uname`" == "Rhapsody" ) then
+ set CONFIG_DIR=/usr/local/bin
+ else
+-set CONFIG_DIR=/usr/bin
++set CONFIG_DIR=$NEXT_ROOT/usr/bin
+ endif
+ 
+ unset domake
+--- a/osfmk/conf/tools/doconf/doconf.csh
++++ b/osfmk/conf/tools/doconf/doconf.csh
+@@ -72,7 +72,7 @@
+ if ("`/usr/bin/uname`" == "Rhapsody" ) then
+ set CONFIG_DIR=/usr/local/bin
+ else
+-set CONFIG_DIR=/usr/bin
++set CONFIG_DIR=$NEXT_ROOT/usr/bin
+ endif
+ 
+ unset domake
+--- a/pexpert/conf/tools/doconf/doconf.csh
++++ b/pexpert/conf/tools/doconf/doconf.csh
+@@ -72,7 +72,7 @@
+ if ("`/usr/bin/uname`" == "Rhapsody" ) then
+ set CONFIG_DIR=/usr/local/bin
+ else
+-set CONFIG_DIR=/usr/bin
++set CONFIG_DIR=$NEXT_ROOT/usr/bin
+ endif
+ 
+ unset domake
+--- a/security/conf/tools/doconf/doconf.csh
++++ b/security/conf/tools/doconf/doconf.csh
+@@ -72,7 +72,7 @@
+ if ("`/usr/bin/uname`" == "Rhapsody" ) then
+ set CONFIG_DIR=/usr/local/bin
+ else
+-set CONFIG_DIR=/usr/bin
++set CONFIG_DIR=$NEXT_ROOT/usr/bin
+ endif
+ 
+ unset domake
