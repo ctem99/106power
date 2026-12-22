@@ -1,13 +1,14 @@
 #!/bin/bash
 # P36: the driver package with which Leopard 10.5.8 starts from its disk on qemu powernv8: PowerDarwin's own package
 # (tests/fast/boot.sh keeps it) with
-#   src/p17-kexts/PowerNVPCI, PowerNVXICS       the PCI host bridge and the interrupt controller, built for ppc by
-#                                               src/p2-kextbuild/kext.sh
+#   src/p17-kexts/PowerNVPCI, PowerNVXICS, PowerNVClock, PowerNVPower
+#                                               the PCI host bridge, the interrupt controller, OPAL's clock and its power switch,
+#                                               built for ppc by src/p2-kextbuild/kext.sh
 #   AppleAHCIPort, IOAHCIFamily and its plug-in IOAHCIBlockStorage
 #                                               Apple's, out of the 10.5.8 combo update, which is only read
 # With --desktop, the package for the system's own programs: the installed system's Extensions.mkext, which has the AHCI drivers,
 # and out of its Extensions folder IOGraphicsFamily and IONDRVSupport, which draw on the firmware's boot display; with
-#   PowerNVPCI, PowerNVXICS                     as above
+#   PowerNVPCI, PowerNVXICS, PowerNVClock, PowerNVPower       as above
 #   src/p17-kexts/AppleMacRISC4PE               in place of Apple's, which waits for a KeyLargo without end and keeps IOKit busy
 # kextd loads further kexts from the disk, and refuses them when a family in the kernel is of another build than the disk's.
 # Usage: src/p36-leopard/drivers.sh [--desktop] [--without <kext>] <out> [<further kext> ...]
@@ -64,10 +65,10 @@ if [ -z "$desktop" ] && [ ! -d "$apple" ]; then
 fi
 
 kexts=$root/src/p17-kexts
-sum=$(cd "$kexts" && find PowerNVPCI PowerNVXICS -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-12)
+sum=$(cd "$kexts" && find PowerNVPCI PowerNVXICS PowerNVClock PowerNVPower -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-12)
 own=$keep/kexts-$sum
 if [ ! -d "$own" ]; then
-  echo "drivers: building PowerNVPCI and PowerNVXICS" >&2
+  echo "drivers: building PowerNVPCI, PowerNVXICS, PowerNVClock and PowerNVPower" >&2
   kernel_headers
   mkdir -p "$tmp/hdrs" "$tmp/private/IOKit" "$tmp/private/ppc"
   bsdtar -xf "$headers" -C "$tmp/hdrs"
@@ -81,6 +82,8 @@ if [ ! -d "$own" ]; then
   }
   kext PowerNVPCI PowerNVPCI.cpp ci.s
   kext PowerNVXICS PowerNVXICS.cpp pir.s ../PowerNVPCI/ci.s
+  kext PowerNVClock PowerNVClock.cpp opalclock.cpp
+  kext PowerNVPower PowerNVPower.cpp
   mv "$tmp/kexts" "$own" 2>/dev/null || [ -d "$own" ] || fail "cannot keep $own"
 fi
 
@@ -105,13 +108,13 @@ if [ -n "$desktop" ]; then
     mv "$tmp/pe" "$pe" 2>/dev/null || [ -d "$pe" ] || fail "cannot keep $pe"
   fi
   package=$extensions.mkext
-  kexts=("$own/PowerNVPCI.kext" "$own/PowerNVXICS.kext" "$pe/AppleMacRISC4PE.kext" "$extensions/IOGraphicsFamily.kext"
-         "$extensions/IONDRVSupport.kext")
+  kexts=("$own/PowerNVPCI.kext" "$own/PowerNVXICS.kext" "$own/PowerNVClock.kext" "$own/PowerNVPower.kext" "$pe/AppleMacRISC4PE.kext"
+         "$extensions/IOGraphicsFamily.kext" "$extensions/IONDRVSupport.kext")
 else
   package=$main/work/fast/PowerDarwin-9L30-1.mkext
   [ -s "$package" ] || fail "no $package: tests/fast/boot.sh makes it"
-  kexts=("$own/PowerNVPCI.kext" "$own/PowerNVXICS.kext" "$apple/AppleAHCIPort.kext" "$apple/IOAHCIFamily.kext"
-         "$apple/IOAHCIFamily.kext/Contents/PlugIns/IOAHCIBlockStorage.kext")
+  kexts=("$own/PowerNVPCI.kext" "$own/PowerNVXICS.kext" "$own/PowerNVClock.kext" "$own/PowerNVPower.kext" "$apple/AppleAHCIPort.kext"
+         "$apple/IOAHCIFamily.kext" "$apple/IOAHCIFamily.kext/Contents/PlugIns/IOAHCIBlockStorage.kext")
 fi
 chosen=() found=''
 for k in "${kexts[@]}"; do

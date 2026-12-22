@@ -1,0 +1,321 @@
+On a POWER8 the kernel writes no HID register but in real-mode device access. The registers have the 970's numbers and other bits
+(POWER8 Processor User's Manual for the SCM, v1.3): HID0 bits 7 to 10, the 970's doze, nap, sleep and dpm, are reserved, 11 and 12
+split the core into LPARs, 19 makes interrupts little-endian (p. 94), and "reserved bits in the HID registers should not be set by
+software" (p. 93). Firmware sets them, the kernel leaves them. A new feature flag, pfPower8, tells the POWER8 from the 970, whose
+code stays; the reported subtype, 970, does not. What each write did there, and does here:
+
+start64         clears doze, nap, sleep and the attn bit of HID0. No such bits, and attn (31) is off from firmware: not at all.
+init970,        clear dnap of HID0, give a second or waking processor the first one's HID0, 1, 4, 5, force the icbi match in HID1
+ init970nb      and empty the I-cache, set HIOR. initPower8 stands in for both and does none: the HIDs are the core's own, dcbz
+                always clears 128 bytes, HIOR is not there.
+cacheInit       flushes L1 and L2 through HID1, HID4 and SCOM. The L1 D-cache is store-through, the L2 holds all of both L1s and
+                keeps them coherent (pp. 77, 127), so nothing is flushed; "sync, icbi (to any address), isync" shows stored code
+                (3.5.7.2, p. 77). The TLB is purged as before.
+0x200, mck64    invalidate the L1 D-cache through HID4, the I-cache through HID1, by the 970's fault registers. A POWER8 retries
+                after a parity error, flushes caches, ERATs and TLB itself and reports by an HMI (3.8.22.1, p. 113): a machine
+                check is passed on, only a failed ml_probe_read_64 is still told apart.
+extEntry64      clears nap and doze after a nap. The read of HID0 becomes li r1,0 through patch_table, so no bit is ever found on.
+ml_ppc_do_sleep sets nap in HID0 for the sleep. Not at all: the processor waits in the loop that follows for its reset.
+mcksoft, fwEmMck, chud: the boot argument is ignored, the injection of machine checks and the writes of HIDs are refused.
+--- a/osfmk/chud/ppc/chud_cpu_ppc.c
++++ b/osfmk/chud/ppc/chud_cpu_ppc.c
+@@ -282,7 +282,10 @@
+     per_proc = PerProcTable[cpu].ppe_vaddr;
+     target_cpu_subtype = per_proc->cpu_subtype;
+ 
+-    if(spr==chud_970_hid0) {
++    if(per_proc->pf.Available & pfPower8) { // the HIDs of a POWER8 are firmware's, it goes by the subtype of a 970
++        retval = KERN_FAILURE;
++    }
++    else if(spr==chud_970_hid0) {
+         switch(target_cpu_subtype) {
+         case CPU_SUBTYPE_POWERPC_970:
+             mtspr64(chud_970_hid0, &val);
+@@ -1012,6 +1015,11 @@
+         if(spr==chud_ppc64_ctrl) { retval = mtspr64(chud_ppc64_ctrl, val_p); break; }
+         
+         /* Implementation Specific SPRs */
++        if((PerProcTable[0].ppe_vaddr->pf.Available & pfPower8) && // the HIDs of a POWER8 are firmware's, it goes by the subtype of a 970
++           (spr==chud_970_hid0 || spr==chud_970_hid1 || spr==chud_970_hid4 || spr==chud_970_hid5)) {
++            retval = KERN_FAILURE;
++            break;
++        }
+         if(cpu_subtype()==CPU_SUBTYPE_POWERPC_970) {
+             if(spr==chud_970_hid0) { retval = mtspr64(chud_970_hid0, val_p); break; }
+             if(spr==chud_970_hid1) { retval = mtspr64(chud_970_hid1, val_p); break; }
+--- a/osfmk/ppc/Diagnostics.c
++++ b/osfmk/ppc/Diagnostics.c
+@@ -311,6 +311,7 @@
+  */
+ 		case dgmck:
+ 			if(!(PerProcTable[0].ppe_vaddr->pf.Available & pf64Bit)) return 0;	/* Leave if not correct machine */
++			if(PerProcTable[0].ppe_vaddr->pf.Available & pfPower8) return 0;	/* HID1 and HID4 inject nothing on a POWER8 */
+ 
+ 			fwEmMck(save->save_r4, save->save_r5, save->save_r6, save->save_r7, save->save_r8, save->save_r9);	/* Start injecting */ 
+ 
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -99,6 +99,8 @@
+ #define pfL3pdetb	22
+ #define	pf128Byte	0x00000080
+ #define	pf128Byteb	24
++#define	pfPower8	0x00000040	/* POWER8: no HID register is written */
++#define	pfPower8b	25
+ #define	pf32Byte	0x00000020
+ #define	pf32Byteb	26
+ #define	pf64Bit		0x00000010
+@@ -276,6 +278,8 @@
+ #define PatchExt32b		0
+ #define PatchLwsync		0x40000000
+ #define PatchLwsyncb	1
++#define PatchPower8		0x20000000
++#define PatchPower8b	2
+ 
+ /* When an exception is taken, this info is accessed via sprg0 */
+ /* We should always have this one on a cache line boundary */
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -203,6 +203,8 @@
+ 	DECLARE("pfL3pdetb",			pfL3pdetb);
+     DECLARE("pf128Byte",			pf128Byte);
+     DECLARE("pf128Byteb",			pf128Byteb);
++    DECLARE("pfPower8",				pfPower8);
++    DECLARE("pfPower8b",			pfPower8b);
+     DECLARE("pf32Byte",				pf32Byte);
+     DECLARE("pf32Byteb",			pf32Byteb);
+     DECLARE("pf64Bit",				pf64Bit);
+@@ -472,6 +474,8 @@
+ 	DECLARE("PatchExt32b",			PatchExt32b);
+ 	DECLARE("PatchLwsync",			PatchLwsync);
+ 	DECLARE("PatchLwsyncb",			PatchLwsyncb);
++	DECLARE("PatchPower8",			PatchPower8);
++	DECLARE("PatchPower8b",			PatchPower8b);
+ 
+ 	DECLARE("RESETHANDLER_TYPE", 	offsetof(struct resethandler *, type));
+ 	DECLARE("RESETHANDLER_CALL", 	offsetof(struct resethandler *, call_paddr));
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -153,9 +153,17 @@
+ 			b		h200aaa							; Skip 64-bit code... 
+ 
+ ;
+-;			Fall through here for 970 MCKs.
++;			Fall through here for 970 MCKs.  A POWER8 only passes it on: it flushes and reloads its caches and ERATs itself after an
++;			error in them, and its HID4 has no flash invalidate.
+ ;
+ 
++			mfcr	r13								; Save the CR
++			mfsprg	r11,0							; Get the per_proc
++			lwz		r11,pfAvailable(r11)			; Get the feature flags
++			mtcrf	0x02,r11						; Put the one we need in the CR
++			bt		pfPower8b,notDCache				; POWER8, restore the CR and join common...
++			mtcrf	255,r13							; Restore CRs
++
+ 			li		r11,1							; ?
+ 			sldi	r11,r11,32+3					; ?
+ 			mfspr	r13,hid4						; ?
+@@ -1816,6 +1824,8 @@
+ 			stwcx.	r2,0,r2							; Kill any pending reservation
+ 			dcbz128	r1,r13							; Blow away the line
+ 			sldi	r3,r3,32						; Position it
++			.globl	EXT(extPatchP8Nap)
++LEXT(extPatchP8Nap)									; This is patched to li r1,0 for POWER8, whose HID0 has no nap or doze
+ 			mfspr	r1,hid0							; Get HID0
+ 			andc	r3,r1,r3						; Clear nap and doze
+ 			xor		r11,r11,r4						; Transform 970 rupt code to standard keeping FAM bit
+@@ -2618,6 +2628,8 @@
+ 			ld		r20,savesrr1(r13)				; Grab the SRR1 so we can decode the thing
+ 			lwz		r21,savedsisr(r13)				; We might need this in a bit
+ 			ld		r22,savedar(r13)				; We might need this in a bit
++
++			bt		pfPower8b,mckDUE				; The FIRs and codes below are a 970's, on POWER8 only see if a probe failed...
+ 
+ 			lis		r8,AsyMCKSrc					; Get the Async MCK Source register address
+ 			mfsprg	r19,2							; Get the feature flags
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -1148,6 +1148,7 @@
+ 
+ 			ori		r3,r5,lo16(MASK(MSR_EE))		; Flip on EE
+ 			sync
++			bt		pfPower8b,mpsNoHID				; POWER8 has no sleep in HID0, it waits below for its reset
+ 			mtspr	hid0,r4							; Set up the HID to sleep
+ 			mfspr	r4,hid0							; Yes, this is silly, keep it here
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+@@ -1156,7 +1157,7 @@
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+ 
+-			mtmsr	r3								; Enable for interrupts to drain decrimenter
++mpsNoHID:	mtmsr	r3								; Enable for interrupts to drain decrimenter
+ 				
+ 			add		r6,r4,r5						; Just waste time
+ 			add		r6,r6,r4						; A bit more
+@@ -1240,7 +1241,8 @@
+ 			
+ 			sldi	r10,r10,32						; Position the masks
+ 
+-cIniNSF1:	andc	r4,r9,r10						; Clean up the old power bits		
++cIniNSF1:	bt--	pfPower8b,ciNoHID				; No power bits in the HID0 of a POWER8...
++			andc	r4,r9,r10						; Clean up the old power bits		
+ 			mtspr	hid0,r4							; Set up the HID
+ 			mfspr	r4,hid0							; Yes, this is silly, keep it here
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+@@ -1249,7 +1251,7 @@
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+ 
+-			bt		pfNoMSRirb,ciNoMSR				; No MSR...
++ciNoHID:	bt		pfNoMSRirb,ciNoMSR				; No MSR...
+ 
+ 			mtmsr	r5								; Translation and all off
+ 			isync									; Toss prefetch
+@@ -1675,7 +1677,24 @@
+ 			.align	5
+ 			
+ cin64:		
+-			mfspr	r10,hid1						; Save hid1
++			bf++	pfPower8b,cin970				; Not a POWER8, go do it by hand...
++
++;
++;			POWER8: the L1 D-cache is store-through, the L2 holds all of both L1s and keeps them coherent, itself being coherent
++;			in the system.  So there is nothing to flush or invalidate, and no HID or SCOM bit to do it with.  What was
++;			stored as code is seen after one sync, icbi of any address, and isync.
++;
++
++			sync									; All stores are done
++			icbi	0,r5							; Any address will do
++			isync									; Refetch
++			mtmsr	r7								; Restore MSR to entry
++			isync
++			blr										; Return...
++
++			.align	5
++
++cin970:		mfspr	r10,hid1						; Save hid1
+ 			mfspr	r4,hid4							; Save hid4
+ 			mr		r12,r10							; Really save hid1
+ 			mr		r11,r4							; Get a working copy of hid4
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -64,6 +64,7 @@
+ extern vm_offset_t	debstack;  
+ 
+ extern unsigned int extPatchMCK;
++extern unsigned int extPatchP8Nap;
+ extern unsigned int extPatch32;
+ extern unsigned int hwulckPatch_isync;
+ extern unsigned int hwulckPatch_eieio;
+@@ -95,6 +96,7 @@
+ patch_entry_t patch_table[] = {
+ 	{&extPatch32,			0x60000000, PATCH_FEATURE,		PatchExt32},
+ 	{&extPatchMCK,			0x60000000, PATCH_PROCESSOR,	CPU_SUBTYPE_POWERPC_970},
++	{&extPatchP8Nap,		0x38200000, PATCH_FEATURE,		PatchPower8},	/* li r1,0 */
+ 	{&hwulckPatch_isync,	0x60000000, PATCH_FEATURE,		PatchLwsync},
+ 	{&hwulckPatch_eieio,	0x7c2004ac, PATCH_FEATURE,		PatchLwsync},
+ 	{&hwulckbPatch_isync,   0x60000000, PATCH_FEATURE,		PatchLwsync},
+@@ -264,7 +266,8 @@
+ 			(void)ml_scom_write(GUSModeReg << 8, scdata);	/* Get GUS mode register */
+ 		}
+ 		
+-		if(PE_parse_boot_argn("mcksoft", &mcksoft, sizeof (mcksoft))) {	/* Have they supplied "machine check software recovery? */
++		if(!(BootProcInfo.pf.Available & pfPower8) &&	/* HID5 of a POWER8 is firmware's */
++		   PE_parse_boot_argn("mcksoft", &mcksoft, sizeof (mcksoft))) {	/* Have they supplied "machine check software recovery? */
+ 			newhid = BootProcInfo.pf.pfHID5;			/* Get the old HID5 */
+ 			if(mcksoft < 2) {
+ 				newhid &= 0xFFFFFFFFFFFFDFFFULL;		/* Clear the old one */
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -298,6 +298,7 @@
+ 			b		startcommon							; Go join up the common start routine
+ 			
+ start64:	lis		r5,hi16(startcommon)				; Get top of address of continue point
++			rlwinm.	r0,r17,0,pfPower8b,pfPower8b		; Is this a POWER8?
+ 			mfspr	r6,hid0								; Get the HID0
+ 			ori		r5,r5,lo16(startcommon)				; Get low of address of continue point
+ 			lis		r9,hi16(MASK(MSR_HV)|MASK(MSR_SF))	; ?
+@@ -308,6 +309,7 @@
+ 			sldi	r20,r20,32							; Slide power stuff into position
+ 			or		r9,r9,r7							; Form initial MSR
+ 			andc	r6,r6,r20							; Remove any vestiges of sleep
++			bne--	st64NoHID							; POWER8: 8 to 10 are reserved there, firmware has the attn bit, 31, off
+ 			isync
+ 			mtspr	hid0,r6								; Set the insominac HID0
+ 			mfspr	r6,hid0								; Get it
+@@ -316,7 +318,7 @@
+ 			mfspr	r6,hid0								; Get it
+ 			mfspr	r6,hid0								; Get it
+ 			mfspr	r6,hid0								; Get it
+-			isync
++st64NoHID:	isync
+ 			mtsrr0	r5									; Set the continue point
+ 			mtsrr1	r9									; Set our normal disabled MSR				
+ 			rfid										; Tally ho...
+@@ -775,6 +777,37 @@
+ 			b	init745X							; Continue with standard init
+ 
+ 
++;
++;			POWER8.  Every start, first, second or wake up, comes here.  HID0, 1, 4 and 5 stay as firmware set them: their
++;			reserved bits are not to be written, and what init970 and init970nb set has no use here.  There is no dnap bit, dcbz
++;			always clears 128 bytes, and the L2 keeps the instruction cache coherent.  0 is the interrupt prefix, there is no HIOR.
++;
++
++initPower8:
++			bflr	firstBoot							; HIDs are not ours, so a wakeup or second processor has nothing to restore
++
++			lis		r20,8								; Set up for 512K L2
++			lis		r0,0x8000							; Synthesize a "valid" but non-existant L2CR
++			stw		r0,pfl2crOriginal(r30)				; Set a dummy L2CR
++			stw		r0,pfl2cr(r30)						; Set a dummy L2CR
++			stw		r20,pfl2Size(r30)					; Set the L2 size
++
++			mfspr	r11,hid0							; Remember what firmware set, for those who show it
++			std		r11,pfHID0(r30)						;
++			mfspr	r11,hid1							;
++			std		r11,pfHID1(r30)						;
++			mfspr	r11,hid4							;
++			std		r11,pfHID4(r30)						;
++			mfspr	r11,hid5							;
++			std		r11,pfHID5(r30)						;
++
++			lis		r0,(pcfValid|pcfLarge|pcfDedSeg)<<8	; Set the valid bit, dedicated segment, and large page flags
++			ori		r0,r0,(24<<8)|24					; Add in the 16M page size
++			stw		r0,lgpPcfg+(pcfSize*pcfLargePcfg)(0)	; Set the 16M primary large page configuration entry
++
++			blr
++
++
+ init970:
+ 			lis		r20,8								; Set up for 512K L2
+ init970x:
+@@ -1268,11 +1301,11 @@
+ 			.long	0xFFFF0000		; All revisions
+ 			.short	PROCESSOR_VERSION_POWER8E
+ 			.short	0
+-			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+-			.long	PatchLwsync
+-			.long	init970
++			.long	PatchLwsync | PatchPower8
++			.long	initPower8
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+ 			.long	32*1024
+@@ -1287,11 +1320,11 @@
+ 			.long	0xFFFF0000		; All revisions
+ 			.short	PROCESSOR_VERSION_POWER8
+ 			.short	0
+-			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+-			.long	PatchLwsync
+-			.long	init970
++			.long	PatchLwsync | PatchPower8
++			.long	initPower8
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+ 			.long	32*1024

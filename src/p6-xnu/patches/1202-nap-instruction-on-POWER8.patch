@@ -1,0 +1,198 @@
+machine_idle naps by the nap instruction on a POWER8, which has no nap bit in HID0 and no MSR[POW]. Power ISA 2.07B, Book III-S:
+3.3.2.1 (p. 869) gives the MSR and the sequence before the instruction; LPCR[PECE] (2.2) says what ends the nap: external
+interrupts, the decrementer, machine check and HMI here, no doorbell, for which the kernel has no handler. It ends at the system
+reset vector with SRR1[46:47] not 0 (pp. 950, 951), whatever ended it; the vector asks for that first, as the reset type kept in
+memory can be meant for another processor. The cause stays pending and is taken when machine_idle_ret turns EE on.
+A thread can lose its state in the nap, except the SLB, the hypervisor's registers, DEC, SPRG0 to 3 and some more (POWER8 Processor
+User's Manual for the SCM, v1.3, 9.7.2.2, p. 185): registers go to the stack, live floating point and vectors to their owners.
+Whether it naps is asked as before: pfWillNap, from the platform's supports_nap or the boot argument fn.
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -37,6 +37,7 @@
+ #include <ppc/asm.h>
+ #include <ppc/proc_reg.h>
+ #include <ppc/exception.h>
++#include <ppc/spec_reg.h>
+ #include <ppc/Performance.h>
+ #include <ppc/savearea.h>
+ #include <mach/ppc/vm_param.h>
+@@ -83,8 +84,11 @@
+ .L_handler100:
+ 			mtsprg	2,r13			/* Save R13 */
+ 			mtsprg	3,r11			/* Save R11 */
+-			lwz		r13,lo16(EXT(ResetHandler)-EXT(ExceptionVectorsStart)+RESETHANDLER_TYPE)(br0)	; Get reset type
+ 			mfcr	r11
++			mfsrr1	r13								; Get the SRR1
++			rlwinm.	r13,r13,0,14,15					; Bits 46 and 47, did this end a power saving mode?
++			bne--	rxNapEnd						; Yes, see about it, before a reset type meant for another processor...
++rxNoNap:	lwz		r13,lo16(EXT(ResetHandler)-EXT(ExceptionVectorsStart)+RESETHANDLER_TYPE)(br0)	; Get reset type
+ 			cmpi	cr0,r13,RESET_HANDLER_START
+ 			bne		resetexc
+ 
+@@ -1785,6 +1789,42 @@
+ 			stw		r3,next_savearea+4(r2)			; Store the savearea for the next rupt
+ 
+ 			b		xcpCommon						; Go join the common interrupt processing...
++
++;
++;
++;			A POWER8 comes here from its reset vector when something ends the nap of machine_idle.  Nothing was interrupted.
++;			R11 has the CR for the way back.  The stack pointer and the MSR to go on with are in hsprg1 and hsprg0, which nap keeps.
++;
++
++			.align	5
++
++rxNapEnd:	mfpvr	r13								; We may have no per_proc yet, so ask the processor
++			srwi	r13,r13,16						; Get the version alone
++			cmplwi	r13,PROCESSOR_VERSION_POWER8	; Is it one POWER8...
++			cmplwi	cr1,r13,PROCESSOR_VERSION_POWER8E	; or the other?
++			cror	cr0_eq,cr0_eq,cr1_eq			; Either will do
++			bne--	rxNoNap							; No, a 970 only sleeps this way, treat it as any reset...
++
++			mfsprg	r12,0							; Get the per_proc
++			lwz		r11,pfAvailable(r12)			; Get the features
++			ld		r10,UAW(r12)					; Get the User Assist DoubleWord
++			mtsprg	2,r11							; Restore sprg2
++			mtsprg	3,r10							; Set the UAW in sprg3
++
++			mftb	r7								; Get the timebase
++			ld		r6,napStamp(r12)				; Pick up nap stamp
++			ld		r8,napTotal(r12)				; Pick up total
++			sub		r7,r7,r6						; Subtract stamp from now
++			add		r8,r8,r7						; Add to total
++			std		r8,napTotal(r12)				; Save the total
++
++			mfspr	r1,hsprg1						; Get the stack pointer back
++			mfspr	r5,hsprg0						; Get the MSR from before the nap, interruptions are off in it
++			lis		r4,hi16(EXT(machine_idle_p8ret))	; Get high part of where to go on
++			ori		r4,r4,lo16(EXT(machine_idle_p8ret))	; Get low part of where to go on
++			mtsrr0	r4								; Set it
++			mtsrr1	r5								; Translation is on again with this
++			rfid									; Finish machine_idle
+ 
+ ;
+ ;
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -929,7 +929,8 @@
+ 			bne-	clearpipe
+ 			isync
+ 
+-minovec:	rlwinm.	r7,r11,0,pfNoL2PFNapb,pfNoL2PFNapb	; Turn off L2 Prefetch before nap?
++minovec:	bt--	pfPower8b,miPower8				; POWER8 has an instruction for it...
++			rlwinm.	r7,r11,0,pfNoL2PFNapb,pfNoL2PFNapb	; Turn off L2 Prefetch before nap?
+ 			beq++	miL2PFok
+ 
+ 			mfspr	r7,msscr0						; Get currect MSSCR0 value
+@@ -1046,6 +1047,92 @@
+ 			li		r0,1							; Load 1
+ 			mtdec	r0								; Set decrementer to 1
+ 			blr										; Return...
++
++;
++;			The nap of a POWER8.
++;
++;			The nap instruction wants SF, HV and ME on and the rest of the MSR off, and before it a store, ptesync, a load of the
++;			same and a branch that depends on it, just as below.  What LPCR[PECE] allows ends it, although EE is off, and comes
++;			in at the reset vector, not at its own.  It stays pending: we turn EE on in machine_idle_ret and take it there.
++;
++;			A thread can lose its registers in a nap, when the core changes its SMT mode.  Kept are the SLB, the hypervisor's
++;			registers, SPRG0 to 3 and the decrementer.  So the live floating point and vectors go to their owners, and what our
++;			caller expects back goes to the stack.
++;
++;			Here R12 has the per_proc, R5 the MSR without EE, FP and VEC.  Interruptions are off.
++;
++
++miP8Size	=	160									; Our frame: linkage and parameters, then
++miP8Regs	=	64									; R13 to R31,
++miP8MSR		=	140									; the MSR to leave with,
++miP8VRS		=	144									; and the VRSave
++
++miPower8:	mflr	r0								; Get the return address
++			mfcr	r4								; Get the CR
++			stw		r0,8(r1)						; Save the return address
++			stw		r4,4(r1)						; Save the CR
++			stwu	r1,-miP8Size(r1)				; Get a frame
++			stmw	r13,miP8Regs(r1)				; Save what our caller needs
++			ori		r7,r5,lo16(MASK(MSR_EE))		; Flip on EE to make exit msr
++			mfspr	r8,vrsave						; Get the VRSave
++			stw		r7,miP8MSR(r1)					; Save the MSR to leave with
++			stw		r8,miP8VRS(r1)					; Save the VRSave
++			mr		r31,r12							; Keep the per_proc
++			li		r30,0							; Get a 0
++
++			lwz		r3,FPUowner(r31)				; Has anyone live floating point?
++			mr.		r3,r3							; Well?
++			beq++	miP8NoFP						; No...
++			bl		EXT(fpu_save)					; Save it
++			stw		r30,FPUowner(r31)				; Nobody has it now
++
++miP8NoFP:	lwz		r3,VMXowner(r31)				; Has anyone live vectors?
++			mr.		r3,r3							; Well?
++			beq++	miP8NoVMX						; No...
++			bl		EXT(vec_save)					; Save them
++			stw		r30,VMXowner(r31)				; Nobody has them now
++
++miP8NoVMX:	mfmsr	r4								; Get the MSR to come back with
++			mtspr	hsprg0,r4						; Remember it
++			mtspr	hsprg1,r1						; Remember the stack
++			mfsprg	r3,0							; Get the real address of the per_proc
++			lis		r5,hi16(MASK(MSR_HV)|MASK(MSR_SF))	; Hypervisor and 64-bit mode
++			sldi	r5,r5,32						; Slide into position
++			ori		r5,r5,lo16(MASK(MSR_ME))		; Machine checks, and nothing else
++			lis		r6,hi16(miP8Real)				; Get high part of what follows
++			ori		r6,r6,lo16(miP8Real)			; Get low part of what follows
++			mtsrr0	r6								; Set it
++			mtsrr1	r5								; Set the MSR to nap with
++			rfid									; Translation off
++
++			.align	5
++
++miP8Real:	ld		r4,napStamp(r3)					; Any doubleword that is ours will do
++			std		r4,napStamp(r3)					; Store it
++			ptesync									; All before is done
++			ld		r4,napStamp(r3)					; Load it again
++miP8Wait:	cmpd	r4,r4							; Depend on it
++			bne--	miP8Wait						; Never taken
++			.long	0x4C000364						; nap
++miP8Hang:	b		miP8Hang						; Never here, the reset vector is next
++
++;
++;			The reset vector sends us here, with the MSR and R1 of miP8NoVMX, SPRG2 and 3 set and the nap time counted.
++;
++
++			.align	5
++			.globl	EXT(machine_idle_p8ret)
++LEXT(machine_idle_p8ret)
++			lwz		r8,miP8VRS(r1)					; Get the VRSave
++			lwz		r7,miP8MSR(r1)					; Get the MSR to leave with, EE is on in it
++			mtspr	vrsave,r8						; Restore it
++			lmw		r13,miP8Regs(r1)				; Restore what our caller needs
++			addi	r1,r1,miP8Size					; Drop the frame
++			lwz		r4,4(r1)						; Get the CR
++			lwz		r0,8(r1)						; Get the return address
++			mtcrf	0x38,r4							; Restore the fields that are our caller's
++			mtlr	r0								; Set the return address
++			b		EXT(machine_idle_ret)			; Take what woke us, and return...
+ 
+ /*  Put machine to sleep. 
+  *	This call never returns. We always exit sleep via a soft reset.
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -782,8 +782,16 @@
+ ;			reserved bits are not to be written, and what init970 and init970nb set has no use here.  There is no dnap bit, dcbz
+ ;			always clears 128 bytes, and the L2 keeps the instruction cache coherent.  0 is the interrupt prefix, there is no HIOR.
+ ;
++;			LPCR[PECE] says what ends the nap of machine_idle.  It is each thread's own.
++;
+ 
+ initPower8:
++			mfspr	r11,lpcr							; Get the LPCR
++			li		r0,0x0E								; PECE, bits 47 to 51: external, decrementer, machine check and HMI, no doorbell; MER, 52: 0
++			rldimi	r11,r0,11,47						; Set these six bits
++			mtspr	lpcr,r11							; What we nap with
++			isync
++
+ 			bflr	firstBoot							; HIDs are not ours, so a wakeup or second processor has nothing to restore
+ 
+ 			lis		r20,8								; Set up for 512K L2

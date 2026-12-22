@@ -170,19 +170,19 @@ static uint32_t word(const char *p)
 	return v;
 }
 
-/* the unit address as OpenBIOS shows it: one cell under /cpus, else the two address cells, "0" for 0 */
+/* the unit address as OpenBIOS shows it: one cell for a child's child, those of /cpus, else the two address cells, "0" for 0 */
 static void path(int ph)
 {
 	struct prop *reg = find_prop(ph, "reg");
-	int cpu;
+	int parent = node(ph)->parent, below;
 
 	if (ph == 1) {
 		printf("node /\n");
 		return;
 	}
-	cpu = node(ph)->parent != 1;
-	printf("node %s/%s", cpu ? "/cpus" : "", node(ph)->name);
-	if (cpu && reg) {
+	below = parent != 1;
+	printf("node %s%s/%s", below ? "/" : "", below ? node(parent)->name : "", node(ph)->name);
+	if (below && reg) {
 		unsigned char *b = (unsigned char *)reg->val;
 
 		printf("@%x", (unsigned)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
@@ -259,6 +259,7 @@ int main(int argc, char **argv)
 	powernv_tree970_memory();
 	powernv_tree970_cpus();
 	powernv_tree970_interrupts();
+	powernv_tree970_opal();
 	powernv_tree970_chosen();
 
 	n = treetest_banks(top, bank);

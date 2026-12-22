@@ -1,0 +1,22 @@
+From: 106power
+Subject: [PATCH] ipmi_bmc_sim: the time that was set is the time that is read
+
+Origin: 106power P36
+
+Set SEL Time keeps the difference between the clock and the time it is given,
+and Get SEL Time and the time stamps of events add it to the clock. The
+difference was taken the wrong way round, now - set, so that after setting a
+time an hour ahead the BMC told one an hour behind. skiboot keeps the date of
+the powernv machines there (OPAL_RTC_READ, OPAL_RTC_WRITE).
+---
+--- a/hw/ipmi/ipmi_bmc_sim.c
++++ b/hw/ipmi/ipmi_bmc_sim.c
+@@ -1711,7 +1711,7 @@
+ 
+     val = cmd[2] | (cmd[3] << 8) | (cmd[4] << 16) | (cmd[5] << 24);
+     ipmi_gettime(&now);
+-    ibs->sel.time_offset = now.tv_sec - ((long) val);
++    ibs->sel.time_offset = ((long) val) - now.tv_sec;
+ }
+ 
+ static void platform_event_msg(IPMIBmcSim *ibs,
