@@ -528,12 +528,13 @@ static void wait_thread(uint32_t server)
 /*
  * When address 0 holds the copy kexec makes of this image's first bytes, threads may wait at 0x60 of it
  * (entry.S): they are told where OPAL is and sent back there, since the kernel is loaded over them. Done
- * when no thread but this one is outside OPAL.
+ * when no thread but this one is outside OPAL; then the copy is cleared, so that the start after a move does
+ * not take it for a second kexec.
  */
 static void hold_release(const void *fdt, uint64_t opal_base, uint64_t opal_entry)
 {
 	volatile uint64_t *low = (volatile uint64_t *)HOLD_GO;	/* HOLD_GO, _OPAL_BASE, _OPAL_ENTRY, _COUNT */
-	const uint32_t *copy = (const uint32_t *)HOLD_THREADS;
+	uint32_t *copy = (uint32_t *)HOLD_THREADS;
 	const uint32_t *own = (const uint32_t *)(_start + HOLD_THREADS);
 	struct line l = { .len = 0 };
 	unsigned int i;
@@ -554,6 +555,8 @@ static void hold_release(const void *fdt, uint64_t opal_base, uint64_t opal_entr
 	line_dec(&l, *(volatile uint32_t *)&low[3]);
 	line_str(&l, " waiting thread(s) given back to OPAL");
 	line_end(&l);
+	for (i = 0; i < (HOLD_SIZE - HOLD_THREADS) / 4; i++)
+		*(volatile uint32_t *)&copy[i] = 0;
 }
 
 /* --- the places --- */
@@ -805,8 +808,7 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry, uint64_t here)
 	if (!fdt || h->magic != 0xd00dfeed)
 		fail("no flattened device tree (magic 0xd00dfeed) at r3");
 	fdt_read(fdt, &in);
-	if (here != P6_LINK_BASE)
-		hold_release(fdt, opal_base, opal_entry);
+	hold_release(fdt, opal_base, opal_entry);
 	put_in_place(fdt, &in, here, opal_base, opal_entry);
 
 	/* over low memory, where before this the kernel file, the tree or the image may have lain */
