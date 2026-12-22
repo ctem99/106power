@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 20:00:00 +0300
+Subject: [PATCH] MacRISC4PE: a device's power parent is its provider
+
+IOPlatformExpert::PMRegisterDevice puts each device below the root domain
+(xnu-1228.15.4 IOPlatformExpert.cpp), so no device is the power child of the
+one it hangs from. AppleUSBHub then asks for power and its AppleUSBOHCI never
+hears of it: the controller stays suspended, with a change of its root hub
+pending, and neither keyboard nor tablet gets an address.
+
+This is the general half of Apple's own PMRegisterDevice of this tag, which
+the first patch took away with the domains for USB and the PCI slots: up the
+providers to the first in the power plane, else the root domain.
+---
+ MacRISC4PE.cpp | 17 +++++++++++++++++
+ MacRISC4PE.h   |  1 +
+ 2 files changed, 18 insertions(+)
+
+diff --git a/MacRISC4PE.cpp b/MacRISC4PE.cpp
+index b74b0ab..df68d9f 100644
+--- a/MacRISC4PE.cpp
++++ b/MacRISC4PE.cpp
+@@ -151,6 +151,23 @@ void MacRISC4PE::PMInstantiatePowerDomains ( void )
+     root->setSleepSupported (kPCICantSleep);
+ }
+ 
++//*********************************************************************************
++// PMRegisterDevice
++//
++// The power parent of a device is the nearest of its providers that is in the power plane,
++// and the root domain where there is none.  IOPlatformExpert puts every device below the
++// root domain, and then what a device needs never reaches the one it hangs from.
++//*********************************************************************************
++
++void MacRISC4PE::PMRegisterDevice ( IOService * theNub, IOService * theDevice )
++{
++    while (theNub && !theNub->inPlane (gIOPowerPlane))
++        theNub = theNub->getProvider ();
++
++    if ((!theNub || (theNub->addPowerChild (theDevice) != IOPMNoErr)) && (theDevice != root))
++        root->addPowerChild (theDevice);
++}
++
+ //*********************************************************************************
+ // getGMTTimeOfDay, setGMTTimeOfDay
+ //
+diff --git a/MacRISC4PE.h b/MacRISC4PE.h
+index d837760..5d9bf30 100644
+--- a/MacRISC4PE.h
++++ b/MacRISC4PE.h
+@@ -58,6 +58,7 @@ public:
+     virtual IOReturn callPlatformFunction(const OSSymbol *functionName,
+ 					bool waitForFunction, void *param1, void *param2,
+                     void *param3, void *param4);
++    virtual void PMRegisterDevice(IOService * theNub, IOService * theDevice);
+     virtual long getGMTTimeOfDay(void);
+     virtual void setGMTTimeOfDay(long secs);
+ };

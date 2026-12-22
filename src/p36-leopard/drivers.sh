@@ -5,14 +5,21 @@
 #                                               src/p2-kextbuild/kext.sh
 #   AppleAHCIPort, IOAHCIFamily and its plug-in IOAHCIBlockStorage
 #                                               Apple's, out of the 10.5.8 combo update, which is only read
-# Usage: src/p36-leopard/drivers.sh [--without <kext>] <out> [<further kext> ...]
-#   --without  leaves out one of the five, by its name, e.g. AppleAHCIPort
-# What is built and unpacked is kept in work/p36/ of the main checkout: kexts-<sum of the sources>/ and combo-10.5.8/.
+# With --desktop, the package for the system's own programs: the installed system's Extensions.mkext, which has the AHCI drivers,
+# and out of its Extensions folder IOGraphicsFamily and IONDRVSupport, which draw on the firmware's boot display; with
+#   PowerNVPCI, PowerNVXICS                     as above
+#   src/p17-kexts/AppleMacRISC4PE               in place of Apple's, which waits for a KeyLargo without end and keeps IOKit busy
+# kextd loads further kexts from the disk, and refuses them when a family in the kernel is of another build than the disk's.
+# Usage: src/p36-leopard/drivers.sh [--desktop] [--without <kext>] <out> [<further kext> ...]
+#   --without  leaves out one of the kexts named above, by its name, e.g. AppleAHCIPort; not one of an Extensions.mkext
+# What is built and unpacked is kept in work/p36/ of the main checkout: kexts-<sum of the sources>/, pe-<sum of the sources>/,
+# combo-10.5.8/ and installed-<size and time of the image>/. None of it goes into git.
 # Exits 0 when <out> is written; 1 when a step fails; 2 on a usage error.
 set -euo pipefail
 
 usage() { sed -n 's/^# Usage: /usage: /p' "$0" >&2; exit 2; }
-without=''
+without='' desktop=''
+[ "${1:-}" != --desktop ] || { desktop=1; shift; }
 [ "${1:-}" != --without ] || { [ $# -ge 3 ] || usage; without=$2; shift 2; }
 [ $# -ge 1 ] || usage
 out=$1; shift
@@ -23,6 +30,7 @@ xnu=/Volumes/osport/resources/os/src/macosx/xnu
 headers=/Volumes/osport/resources/os/src/macosx/PowerDarwin-roots-releases/roots-9L30/9J61_IOPCIFamily.hdrs.tar.gz
 combo=/Volumes/osport/resources/os/install/macosx/MacOSX-10.5.8-Combo/MacOSXUpdCombo10.5.8.dmg
 image=$main/work/p2-powerdarwin/PowerDarwin-9L30-1.img
+installed=$main/work/p2-guests/leopard-10.5.8.qcow2
 fail() { echo "drivers: $*" >&2; exit 1; }
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/p36drv.XXXXXX")
@@ -34,8 +42,18 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM
 mkdir -p "$keep" "$tmp/mnt"
 
+kernel_headers() { # makes $tmp/Kernel.framework
+  local framework=System/Library/Frameworks/Kernel.framework/Versions/A/Headers
+  [ ! -d "$tmp/Kernel.framework" ] || return 0
+  # 7-Zip leaves out a header that is a link out of the framework and says so by its status
+  7zz x -y -bso0 -bsp0 "-o$tmp/image" "$image" "PowerDarwin/$framework" PowerDarwin/usr/include/architecture/byte_order.h > "$tmp/image.txt" 2>&1 || true
+  mkdir -p "$tmp/Kernel.framework"
+  mv "$tmp/image/PowerDarwin/$framework" "$tmp/Kernel.framework/Headers"
+  cp "$tmp/image/PowerDarwin/usr/include/architecture/byte_order.h" "$tmp/Kernel.framework/Headers/architecture/byte_order.h"
+}
+
 apple=$keep/combo-10.5.8/System/Library/Extensions
-if [ ! -d "$apple" ]; then
+if [ -z "$desktop" ] && [ ! -d "$apple" ]; then
   echo "drivers: unpacking the AHCI drivers of the 10.5.8 combo update" >&2
   hdiutil attach -quiet -readonly -nobrowse -noverify -mountpoint "$tmp/mnt" "$combo"
   mkdir "$tmp/pkg" "$tmp/files"
@@ -50,12 +68,8 @@ sum=$(cd "$kexts" && find PowerNVPCI PowerNVXICS -type f -print0 | sort -z | xar
 own=$keep/kexts-$sum
 if [ ! -d "$own" ]; then
   echo "drivers: building PowerNVPCI and PowerNVXICS" >&2
-  framework=System/Library/Frameworks/Kernel.framework/Versions/A/Headers
-  # 7-Zip leaves out a header that is a link out of the framework and says so by its status
-  7zz x -y -bso0 -bsp0 "-o$tmp/image" "$image" "PowerDarwin/$framework" PowerDarwin/usr/include/architecture/byte_order.h > "$tmp/image.txt" 2>&1 || true
-  mkdir -p "$tmp/Kernel.framework" "$tmp/hdrs" "$tmp/private/IOKit" "$tmp/private/ppc"
-  mv "$tmp/image/PowerDarwin/$framework" "$tmp/Kernel.framework/Headers"
-  cp "$tmp/image/PowerDarwin/usr/include/architecture/byte_order.h" "$tmp/Kernel.framework/Headers/architecture/byte_order.h"
+  kernel_headers
+  mkdir -p "$tmp/hdrs" "$tmp/private/IOKit" "$tmp/private/ppc"
   bsdtar -xf "$headers" -C "$tmp/hdrs"
   git -C "$xnu" show xnu-1228.15.4:iokit/IOKit/IOCPU.h > "$tmp/private/IOKit/IOCPU.h"
   git -C "$xnu" show xnu-1228.15.4:osfmk/ppc/machine_routines.h > "$tmp/private/ppc/machine_routines.h"
@@ -70,11 +84,37 @@ if [ ! -d "$own" ]; then
   mv "$tmp/kexts" "$own" 2>/dev/null || [ -d "$own" ] || fail "cannot keep $own"
 fi
 
-package=$main/work/fast/PowerDarwin-9L30-1.mkext
-[ -s "$package" ] || fail "no $package: tests/fast/boot.sh makes it"
+if [ -n "$desktop" ]; then
+  [ -s "$installed" ] || fail "no $installed: src/p2-guests/leopard.sh makes it"
+  system=$keep/installed-$(/usr/bin/stat -f %z-%m "$installed")
+  extensions=$system/System/Library/Extensions
+  if [ ! -d "$system" ]; then
+    echo "drivers: unpacking the drivers of the installed system" >&2
+    e=Leopard/System/Library/Extensions
+    7zz x -y -bso0 -bsp0 "-o$tmp/system" "$installed" "$e.mkext" "$e/IOGraphicsFamily.kext" "$e/IONDRVSupport.kext" > "$tmp/system.txt" 2>&1 ||
+      { tail -5 "$tmp/system.txt" >&2; fail "cannot unpack $installed"; }
+    mv "$tmp/system/Leopard" "$system" 2>/dev/null || [ -d "$system" ] || fail "cannot keep $system"
+  fi
+  sum=$(cd "$kexts" && find AppleMacRISC4PE -type f ! -name README.md -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-12)
+  pe=$keep/pe-$sum
+  if [ ! -d "$pe" ]; then
+    echo "drivers: building AppleMacRISC4PE" >&2
+    kernel_headers
+    "$kexts/AppleMacRISC4PE/build.sh" -H "$tmp/Kernel.framework" -o "$tmp/pe" > "$tmp/pe.txt" 2>&1 ||
+      { tail -20 "$tmp/pe.txt" >&2; fail "AppleMacRISC4PE does not build"; }
+    mv "$tmp/pe" "$pe" 2>/dev/null || [ -d "$pe" ] || fail "cannot keep $pe"
+  fi
+  package=$extensions.mkext
+  kexts=("$own/PowerNVPCI.kext" "$own/PowerNVXICS.kext" "$pe/AppleMacRISC4PE.kext" "$extensions/IOGraphicsFamily.kext"
+         "$extensions/IONDRVSupport.kext")
+else
+  package=$main/work/fast/PowerDarwin-9L30-1.mkext
+  [ -s "$package" ] || fail "no $package: tests/fast/boot.sh makes it"
+  kexts=("$own/PowerNVPCI.kext" "$own/PowerNVXICS.kext" "$apple/AppleAHCIPort.kext" "$apple/IOAHCIFamily.kext"
+         "$apple/IOAHCIFamily.kext/Contents/PlugIns/IOAHCIBlockStorage.kext")
+fi
 chosen=() found=''
-for k in "$own/PowerNVPCI.kext" "$own/PowerNVXICS.kext" "$apple/AppleAHCIPort.kext" "$apple/IOAHCIFamily.kext" \
-         "$apple/IOAHCIFamily.kext/Contents/PlugIns/IOAHCIBlockStorage.kext"; do
+for k in "${kexts[@]}"; do
   if [ "$(basename "$k" .kext)" = "$without" ]; then found=1; else chosen+=("$k"); fi
 done
 [ -z "$without" ] || [ -n "$found" ] || usage
