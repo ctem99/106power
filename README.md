@@ -59,7 +59,7 @@ per core: IBM, *POWER8 Processor User's Manual* v1.3, section 1.1.
 | Threads | 8 per core (SMT8), at most 160 |
 | Cache | L2: 512 KB per core; L3: 8 MB per core; L4: at most 128 MB, in the memory buffers |
 | Memory | 16 CDIMM slots, DDR3 ECC at 1600 MHz, at most 1024 GB |
-| PCIe slots | Gen3, low profile, hot-swap: 9 with two modules (4 ×16, 5 × 8 lanes), 6 with one (2 × 16, 4 × 8 lanes) |
+| PCIe slots | Gen3, low profile, hot-swap: 9 with two modules (4 × 16, 5 × 8 lanes), 6 with one (2 × 16, 4 × 8 lanes) |
 | Drive bays | 12 SFF, or 8 SFF with 6 bays for 1.8-inch SSDs |
 | Power supplies | 2 × 1400 W, redundant, 200 V to 240 V AC |
 | Chassis | 2U rack mount, 443 mm × 755 mm × 87 mm, at most 28.6 kg |
