@@ -1,0 +1,29 @@
+MSR[HV] kept across rfid where the fast path of the virtual machine monitor resumes a guest: the MSR given to the guest is made
+from the bits a user may set, without hypervisor state, and rfid sets MSR3 to MSR3 & SRR1_3 (Power ISA 2.07B, Book III-S, p. 864).
+The next interrupt of the guest would find the kernel outside the state it was started in. The two places take the bit from the
+MSR they run with. The exits to the monitor keep the SRR1 of the interrupt and need nothing.
+--- a/osfmk/ppc/vmachmon_asm.s
++++ b/osfmk/ppc/vmachmon_asm.s
+@@ -2225,7 +2225,11 @@ ufprestore64:
+ 			ld		r31,saver31(r3)					; Load r31
+ ufpnokey:
+ 			mfsprg	r3,0							; Get the per_proc area
+-			mtsrr1	r4								; Set srr1
++			bf--	pf64Bitb,ufpnohv				; A 32-bit machine has no hypervisor state...
++			mfmsr	r5								; Get the MSR we run with
++			rldicl	r5,r5,MSR_HV_BIT+1,63			; Isolate hypervisor state
++			rldimi	r4,r5,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
++ufpnohv:	mtsrr1	r4								; Set srr1
+ 			lwz		r0,famguestr0(r13)				; Load r0 
+ 			lwz		r1,famguestr1(r13)				; Load r1
+ 			lwz		r2,famguestr2(r13)				; Load r2
+@@ -2351,6 +2355,9 @@ ufpXResumeGuest:
+ 			ld		r30,saver30(r3)					; Load r30
+ 			ld		r31,saver31(r3)					; Load r31
+ ufpXnokey:
++			mfmsr	r5								; Get the MSR we run with
++			rldicl	r5,r5,MSR_HV_BIT+1,63			; Isolate hypervisor state
++			rldimi	r4,r5,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
+ 			mtsrr1	r4								; Set srr1
+ 			ld		r0,famguestXr0(r13)				; Load r0 
+ 			ld		r1,famguestXr1(r13)				; Load r1

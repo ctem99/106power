@@ -1,0 +1,15 @@
+PE_find_scc on a machine without a Mac I/O controller. It asks get_io_base_addr, which panics when the device tree has neither a
+dbdma nor a mac-io node, although PE_find_scc, its only caller, is ready for an answer of 0 and PE_init_kprintf then prints
+on the screen. A POWER8 under OPAL has no such controller. The address is now 0 there.
+--- a/pexpert/ppc/pe_identify_machine.c
++++ b/pexpert/ppc/pe_identify_machine.c
+@@ -140,8 +140,7 @@ vm_offset_t get_io_base_addr(void)
+ 	return *(address+2);
+     }
+   
+-  panic("Can't find this machine's io base address\n");
+-  return 0;
++  return 0;	/* This machine has no Mac I/O controller */
+ }
+ 
+ vm_offset_t PE_find_scc(void)

@@ -1,0 +1,48 @@
+MSR[HV] kept across rfid. rfid sets MSR3 to MSR3 & SRR1_3 (Power ISA 2.07B, Book III-S, p. 864; the same in PowerPC Operating
+Environment Architecture 2.01, p. 11), and only an interrupt sets it again. The three places here give an SRR1 made without the
+bit, so a kernel that was started in hypervisor state leaves it at the first of them and cannot read a hypervisor register
+afterwards, HID0 being the first. They now put the bit of the MSR they run with into SRR1: a processor without hypervisor state,
+or one that has left it, sees no change. Programs run with it too, as sc and most other interrupts leave the bit as it is
+(Power ISA 2.07B, Figure 51), so that the kernel is back in the state it was started in.
+The other places need nothing: start.s sets the bit, the return from an ignored reset and from the ultra-fast traps have the SRR1
+of the interrupt. The ultra-fast trap loadMSR, which takes a new SRR1, is for 32-bit processors alone.
+--- a/osfmk/ppc/cswtch.s
++++ b/osfmk/ppc/cswtch.s
+@@ -368,6 +368,10 @@ LEXT(switch_in)
+ 			rfi										; Jam...
+ 			
+ siSixtyFour:
++			mfmsr	r5								; Get the MSR we run with
++			rldicl	r5,r5,MSR_HV_BIT+1,63			; Isolate hypervisor state
++			rldimi	r6,r5,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
++			mtsrr1	r6								; Set return MSR
+ 			rfid									; Jam...
+ 			
+ /*
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -3019,7 +3019,11 @@ notaninjct:	lwz		r10,SAVflags(r13)				; Pick up the flags
+ 
+ 			rfi										; Launch the exception handler
+ 			
+-puLaunch:	rfid									; Launch the exception handler
++puLaunch:	mfmsr	r20								; Get the MSR we run with
++			rldicl	r20,r20,MSR_HV_BIT+1,63			; Isolate hypervisor state
++			rldimi	r21,r20,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
++			mtsrr1	r21								; Set up our normal MSR value
++			rfid									; Launch the exception handler
+ 
+ /*
+  *			This routine is the main place where we return from an interruption.
+@@ -3420,8 +3424,11 @@ injected2:	lwz		r3,savesrr1+4(r31)				; Pass in the MSR we will be going to
+ 			bl		EXT(switchSegs)					; Go handle the segment registers/STB
+ 
+ 			ld		r8,savesrr1(r31)				; Get destination MSR
++			mfmsr	r6								; Get the MSR we run with
+ 			cmplw	cr3,r14,r14						; Set that we do not need to stop streams
++			rldicl	r6,r6,MSR_HV_BIT+1,63			; Isolate hypervisor state
+ 			li		r21,emfp0						; Point to a workarea
++			rldimi	r8,r6,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
+ 
+ 			ld		r25,savesrr0(r31)				; Get the SRR0 to use
+ 			la		r28,saver16(r31)				; Point to the 128-byte line with r16-r31
