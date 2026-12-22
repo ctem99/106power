@@ -10,7 +10,9 @@ petitboot. Until then it is developed on a Mac, in QEMU's POWER8 machine (`power
   command prompt from a memory disk. It uses one processor thread and takes no keyboard input yet.
 - Works in QEMU: an emulated Radeon 9700 shows the firmware's and the kernel's picture on the POWER8 machine. On QEMU's
   Power Mac machine the same card draws Leopard's desktop with Apple's own drivers.
-- Being worked on: disk and interrupt access for real devices, the platform driver, a kernel built from Apple's source,
+- Works on this Mac: the 10.5.8 kernel is built from Apple's source, and PowerDarwin starts with it on QEMU's Power Mac
+  machine.
+- Being worked on: disk and interrupt access for real devices, the platform driver, that kernel's changes for POWER8,
   Leopard updated to 10.5.8, and a stricter POWER8 mode in QEMU.
 - Not yet: Leopard's desktop on POWER8, the driver for the AMD Radeon R7 430, and any start on the S822 itself.
 

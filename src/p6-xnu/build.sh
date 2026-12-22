@@ -30,7 +30,7 @@
 # too. When nothing differs and the kernel there is whole, make is not started. When the files changed are C, C++, assembler or
 # headers alone, the tag's makefiles compile what depends on them (their Makedep, which md makes) and link. Else all is built:
 #   - there is no build, or the last one was killed or its volume went away (state "running")
-#   - other tools, host patches, folder or build.sh (basis)
+#   - other tools, host patches, folder or build.sh, its comments apart (basis)
 #   - a file added or taken away: it can hide another on the include path, or leave its object behind
 #   - a changed file of another kind (makefiles, conf/files*, MASTER*, *.defs, *.exports, scripts) or a header that a *.defs
 #     includes: the makefiles do not know all that depends on them
@@ -123,7 +123,7 @@ for p in ${all[@]+"${all[@]}"}; do
 done
 find "$new" -name '*.orig' -delete            # patch leaves one where a hunk applied at an offset; the tag has none
 
-basis=$(cat "$tools/stamp" "$main/work/p2-kextbuild/versions.txt"; cat "$here/build.sh" ${host[@]+"${host[@]}"} | shasum -a 256; echo "$dir")
+basis=$(cat "$tools/stamp" "$main/work/p2-kextbuild/versions.txt"; { sed '/^# /d' "$here/build.sh"; cat ${host[@]+"${host[@]}"} /dev/null; } | shasum -a 256; echo "$dir")
 mkdir -p "$dir"
 volume() { python3 -I "$here/volume.py" "$@"; }
 on=$(volume id "$dir")
