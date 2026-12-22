@@ -90,8 +90,9 @@ verify)
 shutdown)
   sync
   for p in $(pids "$spotlight_menu"); do kill -CONT $p; done 2> /dev/null
-  # in the background, so that ssh can end first
-  (sleep 3; shutdown "$2" now) > /dev/null 2>&1 < /dev/null &
+  # in the background, so that ssh can end first; from launchd's own context (bsexec 1), because the login's is gone by then
+  # and shutdown, which asks launchd for the restart, would end without one
+  (sleep 3; launchctl bsexec 1 shutdown "$2" now) > /dev/null 2>&1 < /dev/null &
   ;;
 clean)
   rm -rf $dir
