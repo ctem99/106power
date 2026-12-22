@@ -6,8 +6,8 @@
 #            TARBALL_SHA256 below, the value of R/tools/qemu/_SOURCE.md line 57 (gpg-verified there, lines 56-58)
 #   series   src/p16-qemu/series: the patch folders under patches/ beside it, in the order they apply, one per line
 #            (blank lines skipped); each folder's *.patch files apply in name order (LC_ALL=C) with patch -p1
-#   Origin   every patch carries a line "Origin: <tree under R> <commit>" before its first diff line (D23: each patch
-#            names the commit it comes from); a patch the project wrote itself carries "Origin: 106power <plan part>" (as
+#   Origin   every patch carries a line "Origin: <tree under R> <commit>" before its first diff line,
+#            naming the commit it comes from; a patch the project wrote itself carries "Origin: 106power <plan part>" (as
 #            "Origin: 106power P6"); the whole series is checked before anything is unpacked
 #   OpenBIOS the patch folder patches/openbios-ppc/ beside the series file, when it is there: its *.patch files (with
 #            Origin lines, checked as above) apply in name order with patch -p1 to the tarball's roms/openbios, which is
@@ -112,7 +112,7 @@ for p in ${patches[@]+"${patches[@]}"} ${ob_patches[@]+"${ob_patches[@]}"}; do
   f=$patch_root/$p
   [ -r "$f" ] || refuse "cannot read patch $f"
   o=$(origin_of "$f")
-  [ -n "$o" ] || refuse "patch $p has no Origin line before its first diff (D23: Origin: <tree under R> <commit>)"
+  [ -n "$o" ] || refuse "patch $p has no Origin line before its first diff (Origin: <tree under R> <commit>)"
   [[ $o =~ ^Origin:\ 106power\ P[1-9][0-9]*$ || $o =~ ^Origin:\ [A-Za-z0-9._-][A-Za-z0-9._/-]*\ [0-9a-f]{7,40}$ ]] \
     || refuse "patch $p: '$o' is not 'Origin: <tree under R> <commit>' nor 'Origin: 106power <plan part>'"
 done
