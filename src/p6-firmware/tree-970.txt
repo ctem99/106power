@@ -186,11 +186,13 @@
 #                   enters (0x30000000 and 0x30003770 on qemu powernv8)
 #   every other property as in the FDT, name and compatible among them; interrupts are the sources OPAL wants
 #   handled; interrupt-parent: the phandle of /interrupt-controller@0 in this tree
-#   Of its children one is presented, /ibm,opal/rtc (patches/powernv/0070), the clock, compatible with ibm,opal-rtc:
+#   Of its children two are presented: /ibm,opal/rtc (patches/powernv/0070), the clock, compatible with ibm,opal-rtc:
 #   every property as in the FDT, its name as skiboot gives it. src/p17-kexts/PowerNVClock serves it, and
 #   AppleMacRISC4PE as changed for POWER8 waits for that driver when it finds the node
-#   (src/p17-kexts/AppleMacRISC4PE/patches/0003). The others (consoles, nvram, flash, sensors) are not: no driver
-#   serves them, and the kernel's console is terminal 0 without asking
+#   (src/p17-kexts/AppleMacRISC4PE/patches/0003); and /ibm,opal/nvram (patches/powernv/0080), the NVRAM, compatible
+#   with ibm,opal-nvram: every property as in the FDT, and under QEMU, where the FDT's root is compatible with
+#   qemu,powernv, the empty os-may-write, without which src/p17-kexts/PowerNVNVRAM does not write it. The others
+#   (consoles, flash, sensors) are not: no driver serves them, and the kernel's console is terminal 0 without asking
 #
 # /pciex@<hi>,<lo>, the PCI host bridges (PHB3), made by patches/powernv/0030 (arch/ppc/powernv/pci.c) after the
 # IEEE 1275 PCI binding; what a G5 has as /pci, /ht and /pci@0,f0000000 with Apple's own bridges
@@ -243,7 +245,8 @@
 #   thread-pir, thread-server, thread-state (the thread's CPU number as 4 bytes, PIR, server number,
 #   "running" for CPU 0 and "stopped" else), memory-reg (the FDT memory banks as above), ranges (one or more
 #   pairs of cells), node <property> (that property, whole, of the FDT node the node is made from), node-reg
-#   (that node's reg in this root's cells), phandle <path> (the phandle show-devs gives for that path).
+#   (that node's reg in this root's cells), phandle <path> (the phandle show-devs gives for that path),
+#   qemu-only (empty where the FDT's root is compatible with qemu,powernv, and absent on any other machine).
 # Every node named here must also appear in show-devs; the cpu nodes exactly one per FDT thread, the
 # interrupt-controller, psi and pciex nodes exactly those of the FDT.
 
@@ -311,6 +314,10 @@ check /ibm,opal interrupts node interrupts
 check /ibm,opal interrupt-parent phandle /interrupt-controller@0
 check /ibm,opal/rtc name str rtc
 check /ibm,opal/rtc compatible node compatible
+check /ibm,opal/nvram name str nvram
+check /ibm,opal/nvram compatible node compatible
+check /ibm,opal/nvram #bytes node #bytes
+check /ibm,opal/nvram os-may-write qemu-only
 check /pciex@* name str pciex
 check /pciex@* reg node-reg
 check /pciex@* compatible node compatible

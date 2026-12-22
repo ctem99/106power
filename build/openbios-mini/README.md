@@ -55,6 +55,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0040` | Room for 64 reserved ranges, where the entry table held eight. A running skiboot, with a HOMER image per chip and its allocations per memory node, reports more. The list lies in `.data`; the entry table, version 3, gives its address and room |
 | `patches/powernv/0041` | `reg` of `/memory` holds 4 TiB, before 512 GiB; memory that has no room is named on the console |
 | `patches/powernv/0070` | OPAL's clock, `/ibm,opal/rtc`, as skiboot describes it. `src/p17-kexts/PowerNVClock` reads and sets the date through it |
+| `patches/powernv/0080` | OPAL's NVRAM, `/ibm,opal/nvram`, as skiboot describes it, and under QEMU with the empty property `os-may-write`. `src/p17-kexts/PowerNVNVRAM` keeps Mac OS X's variables in a partition of its own there, and writes only where the node has that property |
 
 Not taken from the branches for the G5:
 
