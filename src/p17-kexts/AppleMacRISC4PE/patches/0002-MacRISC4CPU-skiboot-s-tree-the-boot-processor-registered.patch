@@ -19,15 +19,21 @@ stop the time bases is given: skiboot synchronizes those of all threads
 before it starts a payload (core/init.c line 1312, hw/chiptod.c), and stops
 none.
 
+Before it starts the processor the driver waits until the controller of the
+processors is quiet. The driver of the device interrupts registers with that
+controller while it is being published. An interrupt that comes when nobody
+has registered is neither taken nor ended (iokit/Kernel/IOCPU.cpp,
+IOCPUInterruptController::handleInterrupt) and comes again at once.
+
 Properties of the tree are read as cells of 4 bytes; no address is held.
 ---
- MacRISC4CPU.cpp | 742 +++---------------------------------------------
- MacRISC4CPU.h   |  69 +----
+ MacRISC4CPU.cpp | 745 ++++----------------------------------------------------
+ MacRISC4CPU.h   |  69 +-----
  MacRISC4PE.h    |   5 -
- 3 files changed, 47 insertions(+), 769 deletions(-)
+ 3 files changed, 51 insertions(+), 768 deletions(-)
 
 diff --git a/MacRISC4CPU.cpp b/MacRISC4CPU.cpp
-index 4df47fd..a6f8877 100644
+index 4df47fd..6f14645 100644
 --- a/MacRISC4CPU.cpp
 +++ b/MacRISC4CPU.cpp
 @@ -30,123 +30,33 @@
@@ -432,7 +438,7 @@ index 4df47fd..a6f8877 100644
  	// necessary bootCPU initialization is done, so release other CPU drivers to do their thing
  	// other drivers need to be unblocked *before* we call processor_start otherwise we deadlock
  	if (bootCPU)
-@@ -417,423 +120,70 @@ bool MacRISC4CPU::start(IOService *provider)
+@@ -417,423 +120,75 @@ bool MacRISC4CPU::start(IOService *provider)
  
      if (physCPU < numCPUs)
      {
@@ -479,15 +485,19 @@ index 4df47fd..a6f8877 100644
 -	
 -		processor_start(machProcessor);
 -	}
--
--    // Finds PMU so in quiesce we can put the machine to sleep.
--    // I can not put these calls there because quiesce runs in interrupt
--    // context and waitForService may block.
--	if (!pmu) {
 +		if (result != KERN_SUCCESS) {
 +			IOLog("MacRISC4CPU::start(%lu) - the kernel does not take the processor: %d\n", (unsigned long)physCPU, result);
 +			return false;
 +		}
+ 
+-    // Finds PMU so in quiesce we can put the machine to sleep.
+-    // I can not put these calls there because quiesce runs in interrupt
+-    // context and waitForService may block.
+-	if (!pmu) {
++		// processor_start makes gCPUIC's handler the thread's.  The driver of the device interrupts enters its own in gCPUIC while
++		// gCPUIC is being published; without one a device's interrupt would be neither taken nor ended and come again for ever.
++		if (bootCPU)
++			gCPUIC->waitQuiet();
  
 -		service = waitForService(resourceMatching("IOPMU"));
 -		if (service) 
@@ -881,7 +891,7 @@ index 4df47fd..a6f8877 100644
  	return;
  }
  
-@@ -841,7 +191,7 @@ const OSSymbol *MacRISC4CPU::getCPUName(void)
+@@ -841,7 +196,7 @@ const OSSymbol *MacRISC4CPU::getCPUName(void)
  {
      char tmpStr[256];
    
