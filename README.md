@@ -6,7 +6,6 @@ Targets, in order:
 
 1. Mac OS X 10.5.8 Leopard
 2. Mac OS X 10.6 Snow Leopard, Apple's builds for PowerPC
-3. macOS 27, as a second system beside them
 
 The finished system starts from petitboot and runs on the machine itself. Development takes place in QEMU, on its POWER8
 machine `powernv8`.
@@ -77,7 +76,7 @@ per core: IBM, *POWER8 Processor User's Manual* v1.3, section 1.1.
 | `src/p17-kexts` | Kernel extensions for `powernv8` |
 | `src/p4-cards` | Start script for the emulated graphics card on `mac99` |
 | `src/p16-qemu` | Patches and build script of the project's QEMU |
-| `src/p18-engine` | Translation engine for x86 and arm64 programs; at present the x86 decoder |
+| `src/p18-engine` | Translation engine, to run x86 programs on Mac OS X for PowerPC; at present the x86 decoder only |
 | `src/p2-guests` | Installation and start of Mac OS X guests |
 | `src/p2-kextbuild` | Build of PowerPC kernel extensions on a Mac |
 | `src/p2-snowleopard` | PowerPC parts for Snow Leopard |
