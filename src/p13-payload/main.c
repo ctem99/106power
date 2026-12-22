@@ -4,8 +4,8 @@
  * hrfid (p13_enter32 in entry.S) into the 32-bit part (main32.c), which writes the second line and
  * powers down.
  *
- * Laid out after R/tools/ibmpower/ppc64le_hello (entry.S, exc-vecs.S, opal.S, main.c, console.c);
- * built big-endian, ELFv1, with the cross GCC of the project's records D14.
+ * Laid out after R/tools/ibmpower/ppc64le_hello (entry.S, exc-vecs.S, opal.S, main.c, console.c); built
+ * big-endian, ELFv1, with the cross GCC 16.2.0 for powerpc64-linux-gnu.
  */
 #include <stddef.h>
 #include <stdint.h>
