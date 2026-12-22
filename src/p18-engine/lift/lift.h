@@ -1,0 +1,170 @@
+// What a family of instructions (lift/<family>.cpp) is given to turn a decoded instruction into LLVM IR.
+//
+// A family is one function, lift_<family>(frame &f, const insn &i), entered in the frame by its name in
+// decode/families.inc. It returns not_translated BEFORE it has written any IR when it does not do the instruction (the
+// frame stops the program if it has), else it writes the whole instruction through `f` and returns translated.
+//
+// The rules:
+//   1. Order: read registers and memory first, make every guest access, and write registers and flags after the last
+//      one. A fault in an access then shows the state before the instruction, which is what x86 gives. An instruction
+//      that x86 leaves half done (rep movs) writes its registers after each element.
+//   2. Guest memory only by guest_load, guest_store and guest_exchange, or by access() for assembly of a family's own
+//      (its byte order by reversed()). Never an LLVM load or store on a guest address.
+//   3. A number of a lane never stands in a family: lane(bits, n) gives LLVM's number of x86's lane n, shuffle() takes a
+//      mask in x86's numbers. Lane 0 is the least significant one.
+//   4. Values have the width of the operand (i8 to i64), addresses are i64, an XMM register is <2 x i64>.
+//   5. Flags: one set_ call for each instruction that changes flags. A flag nobody reads costs nothing.
+//   6. A branch inside an instruction is made with new_block() and ir; registers may be written on either side.
+//   7. What is long or rare goes into a routine: a C++ function in routines/ (its head says how), called by call() when
+//      it works on values alone, by call_with_state() when it reads or changes the state block or a guest address.
+#pragma once
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Module.h>
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "insn.h"
+#include "state.h"
+
+namespace p18 {
+
+enum class outcome { translated, not_translated };
+
+struct options {
+    bool little = false;                     // the host's byte order: big (ELFv1) or little (ELFv2)
+    mode guest = mode_64;
+    u32 lifted = ~0u;                        // a bit for each family; those not set are "not translated"
+    outcome (*first)(class frame &, const insn &) = nullptr;     // asked before the family: for tests of the frame
+};
+
+enum class flag { cf, pf, af, zf, sf, of };
+
+class frame {
+public:
+    using value = llvm::Value *;
+    using values = llvm::ArrayRef<llvm::Value *>;
+
+    llvm::IRBuilder<> ir;
+    const options &opt;
+    u64 pc = 0, next = 0;                    // the instruction, and the one after it
+
+    // Operands. read: a register, memory (loaded) or an immediate, as wide as the operand says. write: a register by
+    // x86's rule (32 bits clear the upper half, 8 and 16 bits keep the rest) or memory.
+    // An immediate has the size of its encoding: give read() the operand's size in `bits` where it may be shorter.
+    value read(const operand &o);
+    value read(const operand &o, u32 bits);  // the same cut to, or filled with the sign up to, `bits`
+    void write(const operand &o, value v);
+    value gpr(u32 n, u32 bits = 64, bool high = false);
+    void set_gpr(u32 n, value v, bool high = false);
+    llvm::ConstantInt *number(u32 bits, u64 v) { return ir.getIntN(bits, bits < 64 ? v & ((u64{1} << bits) - 1) : v); }
+
+    // The address of a memory operand; `sp_moved` is added to RSP where the operand uses it (pop to memory).
+    value address(const operand &o, s64 sp_moved = 0);
+    value offset(const operand &o, s64 sp_moved = 0);   // without the segment's base: lea
+
+    // Guest memory: 8, 16, 32, 64 bits as a number, 128 as <2 x i64> like an XMM register. No alignment is asked or tested.
+    value guest_load(value at, u32 bits);
+    void guest_store(value at, value v);
+    value guest_exchange(value at, value v); // locked, with full barriers, at any alignment; gives what was there
+    // Assembly with one or more guest accesses: the faulting instructions carry the labels 1:, 2: ... `labels`.
+    // `clobbers` such as "~{cr0}"; memory is always one. Constraints as LLVM writes them: "=&r,r,^wa", VSRs being ^wa.
+    value access(const std::string &text, const std::string &constraints, const std::string &clobbers, llvm::Type *type,
+                 values operands, u32 labels = 1);
+    value reversed(value v);                 // a number as it lies in guest memory: turned on a big host, itself on a little one
+    value test_aligned(value at, u32 bytes); // i1: `at` is a multiple of `bytes`
+
+    // The stack: `sp` is the pointer to use, the new one is given back and stays to be written by set_sp.
+    value sp();
+    void set_sp(value v);
+    value moved_sp(value sp, s64 by);
+
+    // XMM registers. as(): the same register as lanes of `bits`.
+    value xmm(u32 n);
+    void set_xmm(u32 n, value v);
+    value as(value v, llvm::Type *lane_type);
+    value as_xmm(value v) { return ir.CreateBitCast(v, xmm_type); }
+    u32 lane(u32 bits, u32 n) const;
+    value extract(value v, u32 n) { return ir.CreateExtractElement(v, lane(v->getType()->getScalarSizeInBits(), n)); }
+    value insert(value v, value x, u32 n) { return ir.CreateInsertElement(v, x, lane(v->getType()->getScalarSizeInBits(), n)); }
+    value shuffle(value a, value b, llvm::ArrayRef<int> mask);     // mask in x86's lanes: 0 to n-1 of a, n to 2n-1 of b
+
+    // Flags. condition(): by x86's condition number, 0 (o) to 15 (g).
+    value read_flag(flag which);
+    value condition(u32 n);
+    void set_flags_add(value a, value b, value result, value carry = nullptr);
+    void set_flags_sub(value a, value b, value result, value borrow = nullptr);
+    void set_flags_result(value result, value cf, value af, value of);         // ZF SF PF by the result; null keeps a flag
+    void set_flags_logic(value result);                                        // CF, OF and AF are 0
+    void set_flag(flag which, value v);                                        // that one, the others stay
+    value eflags();                                                            // i64, all of it
+    void set_eflags(value v, u64 mask);                                        // the bits of `mask`
+
+    // Other fields of the state block (mxcsr, x87, bases); written after the last access, like a register.
+    value field(u64 at, llvm::Type *type);
+    void set_field(u64 at, value v);
+
+    // Control. Each of these but trap_if ends the instruction and its block.
+    void jump(u64 target);
+    void branch(value taken, u64 target);    // else to the next instruction
+    void leave(value target);                // an address known only when it runs, or outside
+    void trap(u32 vector, u64 error = 0, bool after = false);      // an x86 exception; after: RIP is the next instruction's
+    void trap_if(value when, u32 vector, u64 error = 0);           // goes on in a new block when it is not so
+    llvm::BasicBlock *new_block() { return llvm::BasicBlock::Create(ir.getContext(), "", function); }
+
+    value call(const char *routine, llvm::Type *type, values arguments);
+    value call_with_state(const char *routine, llvm::Type *type, values arguments, bool changes_state);
+
+    // The frame's own: makes one region. Families do not use what follows.
+    struct code {
+        const u8 *bytes;
+        u32 length;
+        u64 address;
+    };
+    frame(llvm::Module &module, const options &opt, const std::string &name, const code &c, u64 entry);
+    std::vector<std::pair<u64, u32>> untranslated;       // address and family of what no family did
+    llvm::Function *function;
+
+private:
+    enum : u32 { slot_flags = 16, slot_xmm = 32, slots = 48, mapped_numbers = 12 };
+    struct pending_access {
+        llvm::CallInst *call;
+        std::string text, constraints, clobbers;
+        u32 labels;
+        u64 pc;
+    };
+    llvm::Module &module;
+    code source;
+    llvm::Type *xmm_type;
+    llvm::Value *block_of_state;
+    llvm::AllocaInst *slot[slots] = {};      // gpr 0-15; flag_kind, _result, _operand, _bits, other_flags 16-20; xmm 32-47
+    llvm::AllocaInst *one_flag[6], *less, *less_equal, *below_equal;
+    std::map<u64, llvm::BasicBlock *> blocks;
+    std::vector<u64> waiting;
+    std::vector<pending_access> accesses;
+    std::vector<llvm::CallInst *> boundaries, reloads;
+    llvm::FunctionCallee boundary_mark, reload_mark;
+    bool ended = false;
+    u32 address_bits = 64;                   // of the instruction being lifted
+
+    static u64 slot_offset(u32 n);
+    value slot_from_state(u32 n);
+    void slot_to_state(u32 n);
+    void spread_flags(value word);
+    void derive_flags();
+    void set_record(u64 kind, u32 bits, value result, value operand, value word);
+    value wide(value v);
+    llvm::BasicBlock *block(u64 at);
+    void boundary() { boundaries.push_back(ir.CreateCall(boundary_mark)); }
+    void fill();
+    void finish();
+    std::string map_entry(u32 label, u64 at, const std::vector<std::pair<u32, std::string>> &registers) const;
+};
+
+#define FAMILY(name) outcome lift_##name(frame &f, const insn &i);
+#include "families.inc"
+#undef FAMILY
+
+}  // namespace p18
