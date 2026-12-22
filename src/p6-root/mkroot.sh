@@ -1,7 +1,7 @@
 #!/bin/bash
 # P6: makes work/p6-root/root.img, the root volume that goes beside the kernel as a memory disk (rd=md0 -s): one HFS+
 # volume, no partition map, with what src/p6-root/files.txt lists, taken from the PowerDarwin guest.
-#   usage: mkroot.sh [--commands | --vectors]
+#   usage: mkroot.sh [--commands | --vectors | --remap]
 #   guest     src/p2-guests/run.sh --machine mac99, an overlay on work/p2-guests/powerdarwin-9L30-1.qcow2 and as second
 #             disk one on a blank raw image of SIZE bytes; the work is done over ssh, so that HFS+, owners and modes are
 #             the guest's own
@@ -21,10 +21,12 @@
 #   /bin/sleep                    the guest's, with which .profile waits
 # --vectors makes work/p6-root/root-vectors.img in the same way, with the list and the programs of vectors/ (and commands/'s
 # profile.sh): what interrupts in ways of its own on a POWER8, first of all a program that compares denormalized numbers.
+# --remap makes work/p6-root/root-remap.img so, with those of remap/: a program that looks for old contents behind addresses mapped
+# again (tests/p6/xnu_strict.sh).
 # In the guest root.img's own files are compared before and after; the volume holds these and nothing more, every library the
 # new programs name is there, and fsck_hfs finds nothing.
 # The record is runs/P6/mkroot/<UTC time>/: run.sh's, with listing.txt (what is in the volume) and fill.txt (what the guest
-# said); with --commands or --vectors listing-added.txt too. An image that is there already is not made again: move it away first.
+# said); with one of the three listing-added.txt too. An image that is there already is not made again: move it away first.
 # Needs: what run.sh and src/p2-guests/screentext.py need; the guest (src/p2-guests/powerdarwin.sh). About 3 minutes.
 # Exits 0 when the image is made; 1 when a step fails, whose record tells where; 2 on a usage error.
 set -euo pipefail
@@ -46,7 +48,8 @@ case $#,${1:-} in
   0,) ;;
   1,--commands) commands=$here/commands out=$main/work/p6-root/root-commands.img ;;
   1,--vectors) commands=$here/vectors out=$main/work/p6-root/root-vectors.img ;;
-  *) echo "usage: $0 [--commands | --vectors]" >&2; exit 2 ;;
+  1,--remap) commands=$here/remap out=$main/work/p6-root/root-remap.img ;;
+  *) echo "usage: $0 [--commands | --vectors | --remap]" >&2; exit 2 ;;
 esac
 [ ! -e "$out" ] || die "$out is there already"
 for f in "$base" "$config"; do [ -r "$f" ] || die "cannot read $f (src/p2-guests/powerdarwin.sh makes it)"; done
