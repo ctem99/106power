@@ -1,0 +1,335 @@
+Calls to OPAL, the firmware of a POWER8.
+ml_opal_call makes any call with translation and interrupts off, from every place of the kernel; osfmk/ppc/opal.h says how, and
+how an extension makes one, through IOPlatformExpert::callPlatformFunction("ml_opal_call"). OPAL's base and entry come from the
+node /ibm,opal of the device tree; without one nothing changes. opal.c also has the console, OPAL_CONSOLE_WRITE on terminal 0.
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -55,6 +55,9 @@ extern "C" {
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <uuid/uuid.h>
++#ifdef __ppc__
++extern unsigned long long opal_entry;
++#endif
+ }
+ 
+ /* Delay period for UPS halt */
+@@ -928,6 +931,17 @@ IOReturn IOPlatformExpert::callPlatformFunction(const OSSymbol *functionName,
+ {
+   IOService *service, *_resources;
+   
++#ifdef __ppc__
++  // An extension's way to OPAL, the firmware of a POWER8: osfmk/ppc/opal.h
++  if (functionName->isEqualTo("ml_opal_call")) {
++    static const unsigned long long none[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++    SInt64 result = ml_opal_call((unsigned int)param1, param2 ? (const unsigned long long *)param2 : none);
++
++    if (param3) *(SInt64 *)param3 = result;
++    return opal_entry ? kIOReturnSuccess : kIOReturnUnsupported;
++  }
++#endif
++
+   if (waitForFunction) {
+     _resources = waitForService(resourceMatching(functionName));
+   } else {
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -55,6 +55,8 @@ osfmk/ppc/PseudoKernel.c	standard
+ osfmk/ppc/interrupt.c		standard
+ osfmk/ppc/machine_routines.c		standard
+ osfmk/ppc/machine_routines_asm.s		standard
++osfmk/ppc/opal.c			standard
++osfmk/ppc/opal_asm.s		standard
+ osfmk/ppc/Emulate.s			standard
+ osfmk/ppc/Emulate64.s		standard
+ osfmk/ppc/AltiAssist.s		standard
+--- a/osfmk/ppc/machine_routines.h
++++ b/osfmk/ppc/machine_routines.h
+@@ -332,6 +332,11 @@ extern unsigned int		ml_scom_read(
+ 
+ extern uint32_t 		ml_hdec_ratio(void);
+ 
++/* Any call of OPAL, the firmware of a POWER8: ppc/opal.h, which also says how an extension makes one */
++extern long long		ml_opal_call(
++							unsigned int		token,
++							const unsigned long long	args[8]);
++
+ extern int boffSettingsInit;
+ 
+ #endif /* KERNEL_PRIVATE */
+--- /dev/null
++++ b/osfmk/ppc/opal.c
+@@ -0,0 +1,132 @@
++/*
++ * OPAL's console as the kernel's serial line (ppc/opal.h).
++ */
++
++#include <mach/mach_types.h>
++#include <ppc/exception.h>
++#include <ppc/proc_reg.h>
++#include <ppc/machine_routines.h>
++#include <kern/cpu_number.h>
++#include <ppc/opal.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++/* For ml_opal_call, in opal_asm.s */
++unsigned long long	opal_base = 0;					/* What a call has in r2 */
++unsigned long long	opal_entry = 0;					/* Where it enters, 0 without an OPAL */
++
++int					opal_console = 0;
++
++static int			opal_can_flush = 0;				/* OPAL_CONSOLE_FLUSH is there */
++static volatile int	opal_stuck = 0;					/* The console did not take or send text in time */
++
++/*
++ * The text and its length where OPAL reads them.  Each processor has its own, used with interrupts off, so there is no lock that
++ * a processor stopped by a panic could hold.  Static, so that their addresses are real ones, before translation is on as well.
++ */
++static struct opal_text {
++	unsigned long long	length;
++	char				text[120];
++} opal_text[MAX_CPUS] __attribute__((aligned(128)));
++
++#define OPAL_CONSOLE_WAIT	51200000				/* 100 ms of a POWER8's time base, 512 MHz */
++
++static long long
++opal_call(unsigned int token, unsigned long long a0, unsigned long long a1, unsigned long long a2)
++{
++	unsigned long long args[8] = { a0, a1, a2, 0, 0, 0, 0, 0 };
++
++	return ml_opal_call(token, args);
++}
++
++void
++opal_init(void)
++{
++	DTEntry				node;
++	unsigned long long	*base, *entry;
++	unsigned int		base_size, entry_size;
++
++	if (DTLookupEntry(NULL, "/ibm,opal", &node) != kSuccess
++	    || DTGetProperty(node, "opal-base-address", (void **)&base, &base_size) != kSuccess || base_size != sizeof (*base)
++	    || DTGetProperty(node, "opal-entry-address", (void **)&entry, &entry_size) != kSuccess || entry_size != sizeof (*entry))
++		return;
++
++	opal_base = *base;
++	opal_entry = *entry;
++	opal_can_flush = opal_call(OPAL_CHECK_TOKEN, OPAL_CONSOLE_FLUSH, 0, 0) == OPAL_TOKEN_PRESENT;
++	opal_console = 1;
++}
++
++/*
++ * Nothing of the kernel calls OPAL regularly, so what the console still holds goes out now: a later stop would lose it.  A
++ * service processor's console has no flush; its text goes out as OPAL polls.
++ */
++static void
++opal_console_drain(struct opal_text *t)
++{
++	unsigned int	start = mftb();
++	long long		rc;
++
++	for (;;) {
++		rc = opal_can_flush ? opal_call(OPAL_CONSOLE_FLUSH, 0, 0, 0) : OPAL_UNSUPPORTED;
++		if (rc == OPAL_PARTIAL) {						/* Some went */
++			start = mftb();
++			continue;
++		}
++		if (rc != OPAL_SUCCESS && rc != OPAL_BUSY) {
++			t->length = 0;
++			if (opal_call(OPAL_POLL_EVENTS, (unsigned long)&t->length, 0, 0) != OPAL_SUCCESS
++			    || !(t->length & OPAL_EVENT_CONSOLE_OUTPUT))
++				rc = OPAL_SUCCESS;
++		}
++		if (rc == OPAL_SUCCESS) {
++			opal_stuck = 0;
++			return;
++		}
++		if (opal_stuck || mftb() - start > OPAL_CONSOLE_WAIT) {
++			opal_stuck = 1;								/* Nobody reads it: from now on without a wait */
++			return;
++		}
++	}
++}
++
++void
++opal_console_write(const char *text, unsigned int length)
++{
++	struct opal_text	*t;
++	unsigned int		start, i, n;
++	long long			rc;
++	boolean_t			state;
++
++	if (!opal_console)
++		return;
++
++	state = ml_set_interrupts_enabled(FALSE);
++	t = &opal_text[cpu_number()];
++	start = mftb();
++
++	while (length) {
++		n = length < sizeof (t->text) ? length : sizeof (t->text);
++		for (i = 0; i < n; i++)
++			t->text[i] = text[i];
++		t->length = n;
++		rc = opal_call(OPAL_CONSOLE_WRITE, 0, (unsigned long)&t->length, (unsigned long)t->text);
++		if (rc == OPAL_PARAMETER || rc == OPAL_CLOSED)	/* No such terminal, or closed */
++			break;
++		if (rc == OPAL_SUCCESS && t->length) {			/* It may have taken a part */
++			n = t->length < n ? (unsigned int)t->length : n;
++			text += n;
++			length -= n;
++			start = mftb();
++			continue;
++		}
++		if (opal_stuck || mftb() - start > OPAL_CONSOLE_WAIT) {
++			opal_stuck = 1;
++			break;
++		}
++		(void)opal_call(OPAL_POLL_EVENTS, 0, 0, 0);		/* Full: make it send */
++	}
++	opal_console_drain(t);
++
++	(void)ml_set_interrupts_enabled(state);
++}
+--- /dev/null
++++ b/osfmk/ppc/opal.h
+@@ -0,0 +1,59 @@
++/*
++ * Calls to OPAL, the firmware below the kernel on a POWER8 without a hypervisor (skiboot, doc/opal-spec.rst and
++ * doc/opal-api/).  The kernel's own use of it is here too: the console.
++ */
++
++#ifndef _PPC_OPAL_H_
++#define _PPC_OPAL_H_
++
++/* Tokens (skiboot include/opal-api.h) */
++#define OPAL_CONSOLE_WRITE		1
++#define OPAL_POLL_EVENTS		10
++#define OPAL_CHECK_TOKEN		80
++#define OPAL_CONSOLE_FLUSH		117
++
++/* What a call returns */
++#define OPAL_SUCCESS			0
++#define OPAL_PARAMETER			-1
++#define OPAL_BUSY				-2
++#define OPAL_PARTIAL			-3
++#define OPAL_CLOSED				-5
++#define OPAL_UNSUPPORTED		-7
++
++#define OPAL_TOKEN_PRESENT		1			/* OPAL_CHECK_TOKEN */
++#define OPAL_EVENT_CONSOLE_OUTPUT	0x8ULL	/* OPAL_POLL_EVENTS: the console has text it has not sent */
++
++/*
++ * long long ml_opal_call(unsigned int token, const unsigned long long args[8])
++ *
++ * Any call of OPAL's, from any place of the kernel, with translation and interrupts on or off and at any level: it is made with
++ * both off, in 64-bit mode, and the state before comes back.  It takes no lock (OPAL has its own) and does not sleep.  args are
++ * all of r3 to r10, those the call does not have are 0.  Returns the call's whole result; OPAL_UNSUPPORTED without a call when
++ * the device tree had no OPAL node.
++ *
++ * An address among args is a real address, and what it points to must be contiguous there.  Static data of the kernel lies at
++ * its own address; for all other memory ask pmap_find_phys(kernel_pmap, address), which gives the page's number, and keep the
++ * data within one page.  OPAL reads and writes its numbers big-endian, as this kernel does.  Calls that return OPAL_BUSY or
++ * OPAL_BUSY_EVENT are to be repeated by the caller, after OPAL_POLL_EVENTS for the latter, best with a wait between them.
++ *
++ * It is declared in <ppc/machine_routines.h>.  An extension cannot link against it, since the lists of symbols an extension may
++ * use come with the system on the disk, not with the kernel.  It calls the same function through its platform expert, on a
++ * thread, or in an interrupt with an OSSymbol made before:
++ *
++ *		UInt64 args[8] = { ... };
++ *		SInt64 result;
++ *		if (getPlatform()->callPlatformFunction("ml_opal_call", false, (void *)token, args, &result, 0) == kIOReturnSuccess)
++ *
++ * kIOReturnUnsupported says there is no OPAL.
++ */
++
++/* Finds the OPAL node of the device tree; the console works from then on.  Called once the tree can be read */
++extern void		opal_init(void);
++
++/* True when there is an OPAL whose console takes text */
++extern int		opal_console;
++
++/* Sends text to OPAL's terminal 0 and sees it out.  From any place, a panic included */
++extern void		opal_console_write(const char *text, unsigned int length);
++
++#endif /* _PPC_OPAL_H_ */
+--- /dev/null
++++ b/osfmk/ppc/opal_asm.s
+@@ -0,0 +1,76 @@
++/*
++ * long long ml_opal_call(unsigned int token, const unsigned long long args[8])
++ *
++ * ppc/opal.h says what it is for and how it is used.
++ *
++ * OPAL is entered at opal_entry in 64-bit mode, big-endian, with MSR[HV] on and translation and external interrupts off, the
++ * token in r0, its own base in r2 and the arguments in r3 to r10; it keeps r1 and r13 to r31, returns in r3 to LR and works on a
++ * stack of its own (skiboot doc/opal-spec.rst, asm/head.S opal_entry).  It does not set MSR[SF], so that is done here.  mtmsrd
++ * leaves HV and ME alone and is context synchronizing (Power ISA 2.07B, Book III-S, p. 887).  This code runs on at the same
++ * address with translation off, since the kernel's own text is mapped to its real address; the stack is not, and is not touched
++ * then.
++ */
++
++#include <ppc/asm.h>
++#include <ppc/proc_reg.h>
++#include <mach/ppc/vm_param.h>
++#include <assym.s>
++
++			.text
++			.align	5
++			.globl	EXT(ml_opal_call)
++
++LEXT(ml_opal_call)
++			mflr	r0
++			mfcr	r12
++			stw		r0,FM_LR_SAVE(r1)
++			stw		r12,FM_CR_SAVE(r1)
++			stwu	r1,-(FM_SIZE+16)(r1)
++			stw		r31,FM_SIZE(r1)
++
++			lis		r11,hi16(EXT(opal_entry))
++			ori		r11,r11,lo16(EXT(opal_entry))
++			ld		r12,0(r11)						; Where OPAL is entered
++			cmpldi	r12,0
++			beq--	opalnone						; There is none...
++			mtctr	r12
++			lis		r11,hi16(EXT(opal_base))
++			ori		r11,r11,lo16(EXT(opal_base))
++			ld		r2,0(r11)
++
++			rlwinm	r0,r3,0,0,31					; The token, high half clear
++			mr		r11,r4
++			ld		r3,0(r11)
++			ld		r4,8(r11)
++			ld		r5,16(r11)
++			ld		r6,24(r11)
++			ld		r7,32(r11)
++			ld		r8,40(r11)
++			ld		r9,48(r11)
++			ld		r10,56(r11)
++
++			mfmsr	r31								; Ours, SF clear; OPAL keeps r31
++			lis		r12,hi16(MASK(MSR_VEC))
++			ori		r12,r12,lo16(MASK(MSR_EE)|MASK(MSR_FP)|MASK(MSR_IR)|MASK(MSR_DR))
++			andc	r12,r31,r12
++			li		r11,1
++			rldimi	r12,r11,63,MSR_SF_BIT			; 64-bit mode
++			mtmsrd	r12
++			isync
++			bctrl
++			mtmsrd	r31								; 32-bit mode, translation and interrupts as before
++			isync
++
++			mr		r4,r3							; The low half
++			srdi	r3,r3,32						; The high half
++opalback:	lwz		r31,FM_SIZE(r1)
++			addi	r1,r1,FM_SIZE+16
++			lwz		r12,FM_CR_SAVE(r1)
++			lwz		r0,FM_LR_SAVE(r1)
++			mtcrf	255,r12
++			mtlr	r0
++			blr
++
++opalnone:	li		r3,-1							; OPAL_UNSUPPORTED
++			li		r4,-7
++			b		opalback
