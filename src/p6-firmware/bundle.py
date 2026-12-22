@@ -3,11 +3,11 @@
 
 usage: bundle.py -o <bundle> [--drivers <mkext>] [--disk <image>] <kernel>
 
-<kernel> is a ppc mach_kernel, --drivers a driver package (mkext), --disk a disk image that xnu shows as /dev/md0.
-Of a fat kernel or a fat mkext the ppc slice is taken, as BootX-81 does (fs.subproj/fs.c LoadThinFatFile). The disk
-image must be whole 4096-byte pages: xnu takes its size in pages (xnu-1228.15.4 iokit/bsddev/IOKitBSDInit.cpp line
-572). The layer reads the file as its initrd: QEMU's -initrd, at most 128 MiB (hw/ppc/pnv.c INITRD_MAX_SIZE), so a
-larger one is refused.
+<kernel> is a mach_kernel for ppc or ppc64, --drivers a driver package (mkext), --disk a disk image that xnu shows as
+/dev/md0. Of a fat kernel or a fat mkext the ppc slice is taken, as BootX-81 does (fs.subproj/fs.c LoadThinFatFile); of
+a kernel without one the ppc64 slice. The disk image must be whole 4096-byte pages: xnu takes its size in pages
+(xnu-1228.15.4 iokit/bsddev/IOKitBSDInit.cpp line 572). The layer reads the file as its initrd: QEMU's -initrd, at most
+128 MiB (hw/ppc/pnv.c INITRD_MAX_SIZE), so a larger one is refused.
 
 The format, read by build/openbios-mini/patches/powernv/0020 (macosx.h BUNDLE_*), 32-bit words big-endian: "OSXBUNDL",
 version 1, length of the whole file, then offset and length of kernel, driver package and disk (0 and 0 for one left
@@ -23,7 +23,8 @@ import sys
 
 MAGIC, VERSION, PAGE = b'OSXBUNDL', 1, 4096
 QEMU_INITRD_MAX = 128 << 20
-FAT_MAGIC, MH_MAGIC, CPU_TYPE_POWERPC = 0xCAFEBABE, 0xFEEDFACE, 18
+FAT_MAGIC, CPU_TYPE_POWERPC, CPU_TYPE_POWERPC64 = 0xCAFEBABE, 18, 0x01000012
+KERNELS = ((0xFEEDFACE, CPU_TYPE_POWERPC), (0xFEEDFACF, CPU_TYPE_POWERPC64))     # magic and cputype
 
 
 def stop(status, text):
@@ -42,15 +43,19 @@ def read(path):
     return data
 
 
-def ppc_slice(path, data):
-    """the ppc slice of a fat file, any other file as it is"""
+def ppc_slice(path, data, cputypes=(CPU_TYPE_POWERPC,)):
+    """the slice of a fat file for the first of these processors it has one for, any other file as it is"""
     if len(data) < 8 or struct.unpack_from('>I', data)[0] != FAT_MAGIC:
         return data
+    slices = {}
     for i in range(struct.unpack_from('>I', data, 4)[0]):
         if 28 + 20 * i > len(data):
             break
         cputype, _, off, size, _ = struct.unpack_from('>5I', data, 8 + 20 * i)
-        if cputype == CPU_TYPE_POWERPC:
+        slices.setdefault(cputype, (off, size))
+    for cputype in cputypes:
+        if cputype in slices:
+            off, size = slices[cputype]
             if off + size > len(data):
                 stop(1, 'refused: the ppc slice of %s runs past its end' % path)
             return data[off:off + size]
@@ -65,9 +70,9 @@ def main():
     p.add_argument('kernel')
     a = p.parse_args()
 
-    kernel = ppc_slice(a.kernel, read(a.kernel))
-    if len(kernel) < 28 or struct.unpack_from('>II', kernel) != (MH_MAGIC, CPU_TYPE_POWERPC):
-        stop(1, 'refused: %s is not a ppc Mach-O kernel' % a.kernel)
+    kernel = ppc_slice(a.kernel, read(a.kernel), (CPU_TYPE_POWERPC, CPU_TYPE_POWERPC64))
+    if len(kernel) < 28 or struct.unpack_from('>II', kernel) not in KERNELS:
+        stop(1, 'refused: %s is not a ppc or ppc64 Mach-O kernel' % a.kernel)
     drivers = ppc_slice(a.drivers, read(a.drivers)) if a.drivers else b''
     disk = read(a.disk) if a.disk else b''
     if len(disk) % PAGE:

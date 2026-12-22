@@ -1,8 +1,9 @@
 #!/bin/bash
 # P2: the tools that build PowerPC kernel extensions on this Mac, put into work/p2-kextbuild/ of the main checkout
 # (git-ignored, so a worktree's own ignored files do not take them along). Only what is missing there is made.
-#   gcc/           the ppc side of Apple gcc 4.2.1 (gcc4.2.pkg): cc1, cc1plus, libcc_kext.a; and the ppc assembler
-#                  (DeveloperToolsCLI.pkg), all with an x86_64 slice, which macOS runs through Rosetta
+#   gcc/           the ppc side of Apple gcc 4.2.1 (gcc4.2.pkg): cc1, cc1plus, libcc_kext.a; and the assemblers for
+#                  ppc and ppc64, darwin/ppc/as and darwin/ppc64/as (DeveloperToolsCLI.pkg), all with an x86_64 slice,
+#                  which macOS runs through Rosetta
 #   sdk/<build>/   MacOSX10.6.sdk of the build's DVD (MacOSX10.6.pkg): the Kernel.framework headers
 #   ld64/ld64      ld64-127.2 for x86_64, from the commit below of the ppc linker source and the patches beside this file:
 #                  ld64-version-min.patch (a field's name in the headers) and ld64-long-branch.patch: with -r it keeps a long
@@ -10,6 +11,8 @@
 #   kmod/          xnu's start and stop routines of a kext (libkern/kmod, tag below)
 #   media/         the four systems as `parts.py unpack` leaves them, for parts.py link
 #   versions.txt   what each came from, and what cc1, cc1plus, as and ld64 say their version is
+#   versions64.txt the same for the ppc64 assembler; apart, since src/p6-xnu/build.sh builds its 32-bit kernels anew
+#                  whenever versions.txt changes
 # Packages: gcc4.2.pkg and DeveloperToolsCLI.pkg of the 10A190 DVD, "Optional Installs.localized/Xcode Tools/Packages". The
 # DVD's own ld has no x86_64 slice (only i386 and ppc), hence ld64. kmod/ is built like the kext's own files.
 # The DVDs are attached read-only, with a shadow file (a second attach is refused without one), in a temp folder.
@@ -97,8 +100,12 @@ package() {
 if [ ! -d "$dir/gcc" ]; then
   package 10A190 gcc4.2 "$new/gcc" --include './usr/libexec/gcc/powerpc-apple-darwin10/*' \
     --include './usr/lib/gcc/powerpc-apple-darwin10/*' --include './usr/include/gcc/*'
-  package 10A190 DeveloperToolsCLI "$new/gcc" --include './usr/libexec/gcc/darwin/ppc/*'
+  package 10A190 DeveloperToolsCLI "$new/gcc" --include './usr/libexec/gcc/darwin/ppc/*' --include './usr/libexec/gcc/darwin/ppc64/*'
   mv "$new/gcc" "$dir/gcc"
+fi
+if [ ! -d "$dir/gcc/usr/libexec/gcc/darwin/ppc64" ]; then       # a folder made before the ppc64 assembler was taken
+  package 10A190 DeveloperToolsCLI "$new/as64" --include './usr/libexec/gcc/darwin/ppc64/*'
+  mv "$new/as64/usr/libexec/gcc/darwin/ppc64" "$dir/gcc/usr/libexec/gcc/darwin/ppc64"
 fi
 for b in "$@"; do
   if [ ! -d "$dir/sdk/$b" ]; then
@@ -148,5 +155,11 @@ libexec=$dir/gcc/usr/libexec/gcc
 } > "$new/versions.txt"
 [ "$(grep -c -E '^(cc1|cc1plus|as|ld64)  +.*[0-9]\.[0-9]' "$new/versions.txt")" = 4 ] \
   || fail "a tool does not name its version: $(sed -n 1,4p "$new/versions.txt")"
-mv "$new/versions.txt" "$dir/versions.txt"
+{
+  echo "as64     $(cd "$tmp" && arch -x86_64 "$libexec/darwin/ppc64/as" -arch ppc64 -v < /dev/null 2>&1 | sed -n 1p)"
+  echo "$(package_sum 10A190/DeveloperToolsCLI)  10A190/DeveloperToolsCLI.pkg"
+  (cd "$dir" && shasum -a 256 gcc/usr/libexec/gcc/darwin/ppc64/as)
+} > "$new/versions64.txt"
+grep -q -E '^as64  +.*[0-9]\.[0-9]' "$new/versions64.txt" || fail "a tool does not name its version: $(sed -n 1p "$new/versions64.txt")"
+mv "$new/versions.txt" "$new/versions64.txt" "$dir/"
 echo "$dir"
