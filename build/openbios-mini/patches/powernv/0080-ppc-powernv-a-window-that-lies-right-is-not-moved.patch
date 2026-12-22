@@ -1,0 +1,24 @@
+From: 106power <106power@local>
+Date: Tue, 22 Dec 2026 22:40:00 +0300
+Subject: [PATCH 80] ppc/powernv: a window that lies right is not moved
+
+After a restart of the machine the PBCQ's MMIO BAR 1 still has the address the
+start before gave it, and skiboot takes it from there. Moving the window to
+where it lies already takes it away in QEMU: the BAR is switched off and on,
+and QEMU maps the window again only when the bridge's base register gets
+another value (hw/pci-host/pnv_phb3.c, pnv_phb3_reg_write). The next read of
+a device ends in a checkstop.
+---
+diff --git a/arch/ppc/powernv/pci.c b/arch/ppc/powernv/pci.c
+--- a/arch/ppc/powernv/pci.c
++++ b/arch/ppc/powernv/pci.c
+@@ -402,6 +402,9 @@
+     if (failed || !(en & PBCQ_BAR_EN_MMIO1) || bar >> 14 != phb->cpu ||
+         (~mask >> 14) + 1 != 0x80000000ULL || phb->pci != LOW_WINDOW)
+         return 0;
++    /* there since the start before a restart */
++    if (phb->cpu == to)
++        return 1;
+     xscom_write(phb, PBCQ_BAR_EN, en & ~PBCQ_BAR_EN_MMIO1, &failed);
+     xscom_write(phb, PBCQ_MMIO_BAR1, to << 14, &failed);
+     xscom_write(phb, PBCQ_BAR_EN, en, &failed);

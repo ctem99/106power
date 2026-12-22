@@ -60,4 +60,4 @@ kernel. Further processors require these parts, each marked in `MacRISC4CPU.cpp`
 ## Not included
 
 - A clock driver
-- Restart and power off
+- Restart and power off: `src/p17-kexts/PowerNVPower`
