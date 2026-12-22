@@ -1,39 +1,62 @@
 # AppleMacRISC4PE for POWER8 under OPAL
 
-The platform driver of the port, for a kernel started through the firmware layer (src/p6-firmware/): Apple's AppleMacRISC4PE,
-tag AppleMacRISC4PE-204.0.9 (APSL), with the patches here. `build.sh` takes the source out of Apple's repository at each build;
-its head says how it is called. It replaces Apple's kext, whose identifier it keeps, in a driver package made by
-src/p6-firmware/mkext.py.
+The platform driver of Mac OS X for a kernel that the firmware layer (`src/p6-firmware`) starts. The base is Apple's
+AppleMacRISC4PE, tag AppleMacRISC4PE-204.0.9 (APSL). The patches of this folder remove the parts that need the hardware of a
+Power Mac G5 and bring the processor driver to the device tree of skiboot.
 
-| File | What |
+The kext keeps the identifier of Apple's kext and replaces it in the driver package. `src/p6-firmware/mkext.py` makes this package.
+
+## Build
+
+| Command | Result |
 |---|---|
-| `patches/0001` | MacRISC4PE without what it asks of a G5: the SPU, U3, power-mgt, the DART, the MPICs, platform functions, the platform plug-ins, the corrections for mac-io devices. The power domains are IOPlatformExpert's own; the machine dozes and never sleeps |
-| `patches/0002` | MacRISC4CPU on the processors of skiboot's tree: no wait for KeyLargo, MPIC, U3 and PMU, no search for a way to synchronize time bases; the boot processor is registered with the kernel and started |
-| `patches/0003` | no wait of 30 seconds for a clock where the tree has none |
-| `Info.plist` | written here, since the tag's project file gives it only in parts; version 2.0.4d106 |
+| `build.sh -H <headers> -o <folder> [-j <jobs>]` | `AppleMacRISC4PE.kext` for ppc. `<headers>` is the folder of the Kernel.framework headers |
+| `build.sh -6 -o <folder>` | Objects of a trial compile for ppc64 against the headers of xnu-1504.15.3. This mode makes no kext |
 
-Each patch says in its head what it removes and which lines of xnu or skiboot that rests on.
+`build.sh` exports the source from Apple's repository at each build and applies the patches in the order of their names.
 
-## Apple's classes, patched
+## Files
 
-Apple's classes were kept and not replaced by some of our own. What is left of them after the patches, about 500 lines, is what
-IOKit asks of any platform driver, and it is matched by names the tree gives already ("MacRISC4", "cpu"). ApplePlatformExpert,
-the class below, is in the kernel; nothing it does stands in the way, but for the clock (patch 0003). A class of our own would
-have come to the same functions.
+| File | Content |
+|---|---|
+| `patches/0001` | `MacRISC4PE` without SPU, U3, power management unit, DART, MPIC, platform functions, platform plug-ins and the corrections for mac-io devices. The power domains are those of `IOPlatformExpert`. The machine dozes and does not sleep |
+| `patches/0002` | `MacRISC4CPU` on the processor nodes of skiboot, without the wait for KeyLargo, MPIC, U3 and PMU and without the synchronization of time bases. The boot processor is registered with the kernel and started |
+| `patches/0003` | No wait of 30 seconds for a clock where the device tree has none |
+| `Info.plist` | Property list of the kext, version 2.0.4d106. The project file of the tag holds only parts of it |
 
-It links against com.apple.kernel.iokit, .libkern and .mach and not against the com.apple.kpi ones: the class IOCPU is in no
-KPI of xnu-1228.15.4 (config/System6.0.exports has it, config/IOKit.exports and Unsupported.exports do not), and the kernel's
-loader refuses to mix the two (libsa/kext.cpp line 467).
+The head of each patch names the removed parts and the lines of xnu or skiboot on which the change rests.
 
-## One processor so far
+## Base classes
 
-Every thread of the tree gets its MacRISC4CPU, which knows its number and its PIR; only the boot processor's is registered
-with the kernel. For the others these are missing, each marked in MacRISC4CPU.cpp:
+The classes of Apple stay in use. After the patches they hold about 500 lines, which IOKit requires of any platform driver. IOKit
+matches them by names that the device tree contains ("MacRISC4", "cpu"). Their superclass `ApplePlatformExpert` is part of the
+kernel.
 
-- startCPU: OPAL_START_CPU with the PIR and the kernel's reset vector; for that a kext must be able to call OPAL
-- signalCPU, and ipi_handler as the handler of the interprocessor interrupt: the interrupt presenters of the tree
-- numCPUs, now 1, for IOCPUInterruptController: it waits until as many processors have come as it was told
-- idle: supports_nap stays 0 until machine_idle uses POWER8's nap instruction
+The kext links against `com.apple.kernel.iokit`, `com.apple.kernel.libkern` and `com.apple.kernel.mach`. The class `IOCPU` is in no
+KPI of xnu-1228.15.4: `config/System6.0.exports` contains it, `config/IOKit.exports` and `config/Unsupported.exports` do not. The
+loader of the kernel refuses a kext that links against both kinds (`libsa/kext.cpp`, line 467).
 
-Also not here: a clock driver, restart and power off. The interrupt controller for devices is a kext of its own, as the PCI host
-bridges are (src/p17-kexts/PowerNVPCI/); IOCPUInterruptController, which this driver makes, is the processors' side it hooks into.
+## Interrupts
+
+`MacRISC4CPU` makes the `IOCPUInterruptController` of the processors. The driver of the interrupt controller for devices is a
+separate kext, `src/p17-kexts/PowerNVXICS`, and registers with this `IOCPUInterruptController`.
+
+`MacRISC4CPU` waits for this registration (`waitQuiet`) before it starts the boot processor. An interrupt that arrives between the
+start and the registration has no handler. It is neither accepted nor ended and arrives again at once.
+
+## Processors
+
+Each thread in the device tree has a `MacRISC4CPU` with its number and its PIR. Only the boot processor is registered with the
+kernel. Further processors require these parts, each marked in `MacRISC4CPU.cpp`:
+
+| Part | Requirement |
+|---|---|
+| `startCPU` | `OPAL_START_CPU` with the PIR and the reset vector of the kernel, and access to OPAL from a kext |
+| `signalCPU`, `ipi_handler` | Signals between threads through the interrupt presenters. Each further thread sets the priority of its own presenter |
+| `numCPUs` | The number of processors that start, in place of 1. `IOCPUInterruptController` waits until this number of processors is present |
+| Idle | The nap instruction of POWER8 in `machine_idle`. Until then `supports_nap` is 0 |
+
+## Not included
+
+- A clock driver
+- Restart and power off
