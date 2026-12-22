@@ -1,6 +1,8 @@
 /*
  * P6 firmware layer: the C side of the 64-bit part. Made from src/p13-payload/main.c (console,
- * exceptions, OPAL calls). Writes its line to the OPAL console, installs the exception vectors for its
+ * exceptions, OPAL calls). Writes its line to the OPAL console, gives waiting threads back to OPAL, moves
+ * the kernel file, the device tree and itself where they have to be ("the places" below), after which it
+ * starts again; then installs the exception vectors for its
  * own run, reads skiboot's flattened device tree, fills OpenBIOS's entry table (payload.h) with the
  * memory size, the initrd range, the FDT, the timebase rate and the reserved ranges, then drops to
  * 32-bit big-endian mode with MSR[HV] set through hrfid (p6_enter32 in entry.S) into the 32-bit part
@@ -15,6 +17,8 @@
  *    490-493), present when an initramfs was loaded;
  *  - the reserved ranges: the root's "reserved-ranges", pairs of 64-bit base and size
  *    (core/mem_region.c lines 1563-1568);
+ *  - the memory reservation block: skiboot's reserved-ranges again; a kexec adds the initrd and the tree
+ *    itself (R/tools/ibmpower/kexec-tools kexec/arch/ppc64/fs2dt.c);
  *  - the timebase rate: "timebase-frequency" of the first cpu node under /cpus.
  */
 #include <stddef.h>
@@ -26,17 +30,22 @@ uint64_t p6_opal_base;
 uint64_t p6_opal_entry;
 
 /* exc-vecs.S, opal.S, entry.S, p32.S, ofw.S, ld.script */
+extern char _start[];
 extern char p6_exc_base[], p6_exc_end[];
 extern char p6_p32_image[], p6_p32_image_end[];
 extern char p6_ofw_image[], p6_ofw_image_end[];
 extern char p6_ofw_entry[];
-extern char p6_image_end[];
+extern char p6_image_end[], p6_load_end[];
+extern char p6_move_code[], p6_move_code_end[];
 void p6_enter32(uint64_t entry32, void *fdt, uint64_t opal_base, uint64_t opal_entry,
 		uint64_t ofw_entry, uint64_t table);
 long opal_console_write(long term, int64_t *length, const char *buffer);
 long opal_cec_power_down(long request);
+long opal_query_cpu_status(uint64_t server, uint8_t *status);
+void p6_move_self(void *code, uint64_t to, uint64_t from, uint64_t bytes, void *fdt,
+		  uint64_t opal_base, uint64_t opal_entry);
 
-void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry);
+void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry, uint64_t here);
 
 struct exc_frame {
 	uint64_t gpr[32];
@@ -202,6 +211,14 @@ static uint64_t mfmsr(void)
 	return v;
 }
 
+static uint64_t mftb(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("mftb %0" : "=r"(v));
+	return v;
+}
+
 static void power_down(void)
 {
 	for (;;)
@@ -302,7 +319,8 @@ struct fdt_info {
 	struct ofw_range mem[MAX_MEM];
 	unsigned int nmem;
 	uint64_t initrd_start, initrd_end;
-	int have_initrd_start, have_initrd_end;
+	uint8_t *initrd_start_at, *initrd_end_at;	/* the two values in the tree, NULL when not there */
+	uint32_t initrd_start_cells, initrd_end_cells;
 	const uint8_t *rsv;			/* the root's reserved-ranges */
 	uint32_t rsv_len;
 	uint32_t timebase;
@@ -312,7 +330,7 @@ struct fdt_info {
  * One walk over the structure block. The root's #address-cells and #size-cells come before its child
  * nodes (properties precede subnodes in the structure block), so a memory node's reg is read with them.
  */
-static void fdt_read(const void *fdt, struct fdt_info *in)
+static void fdt_read(void *fdt, struct fdt_info *in)
 {
 	const struct fdt_hdr *h = fdt;
 	const uint8_t *p = (const uint8_t *)fdt + h->off_dt_struct;
@@ -378,10 +396,12 @@ static void fdt_read(const void *fdt, struct fdt_info *in)
 					reg_len = plen;
 				} else if (in_chosen && str_eq(pname, "linux,initrd-start") && (plen == 8 || plen == 4)) {
 					in->initrd_start = cells(v, plen / 4);
-					in->have_initrd_start = 1;
+					in->initrd_start_at = (uint8_t *)v;
+					in->initrd_start_cells = plen / 4;
 				} else if (in_chosen && str_eq(pname, "linux,initrd-end") && (plen == 8 || plen == 4)) {
 					in->initrd_end = cells(v, plen / 4);
-					in->have_initrd_end = 1;
+					in->initrd_end_at = (uint8_t *)v;
+					in->initrd_end_cells = plen / 4;
 				}
 			} else if (depth == 3 && in_cpu && !in->timebase &&
 				   str_eq(pname, "timebase-frequency") && (plen == 4 || plen == 8)) {
@@ -462,6 +482,281 @@ static void rsv_add(struct rsv_list *s, uint64_t base, uint64_t size)
 	}
 }
 
+/* --- the threads kexec may have left waiting --- */
+
+/* the threads of a cpu node are its ibm,ppc-interrupt-server#s (skiboot core/cpu.c lines 1351-1361) */
+static void each_thread(const void *fdt, void (*f)(uint32_t server))
+{
+	const struct fdt_hdr *h = fdt;
+	const uint8_t *p = (const uint8_t *)fdt + h->off_dt_struct;
+	const uint8_t *end = p + h->size_dt_struct;
+	const char *strs = (const char *)fdt + h->off_dt_strings;
+
+	while (p < end) {
+		uint32_t tok = be32(p), plen, i;
+
+		p += 4;
+		if (tok == 1) {
+			p += (str_len((const char *)p) + 4) & ~3UL;
+		} else if (tok == 3) {
+			plen = be32(p);
+			if (str_eq(strs + be32(p + 4), "ibm,ppc-interrupt-server#s"))
+				for (i = 0; i + 4 <= plen; i += 4)
+					f(be32(p + 8 + i));
+			p += 8 + ((plen + 3) & ~3U);
+		} else if (tok != 2 && tok != 4) {
+			break;
+		}
+	}
+}
+
+static uint32_t my_pir;
+
+static void wait_thread(uint32_t server)
+{
+	uint64_t began = mftb();
+	uint8_t status;
+
+	if (server == my_pir)
+		return;
+	/* a thread that OPAL does not have at all is none that kexec left */
+	while (opal_query_cpu_status(server, &status) == OPAL_SUCCESS && status == OPAL_THREAD_STARTED)
+		if (mftb() - began > 10 * 512000000UL)		/* 10 s of POWER8's timebase */
+			fail("a waiting thread did not go back to OPAL");
+}
+
+/*
+ * When address 0 holds the copy kexec makes of this image's first bytes, threads may wait at 0x60 of it
+ * (entry.S): they are told where OPAL is and sent back there, since the kernel is loaded over them. Done
+ * when no thread but this one is outside OPAL.
+ */
+static void hold_release(const void *fdt, uint64_t opal_base, uint64_t opal_entry)
+{
+	volatile uint64_t *low = (volatile uint64_t *)HOLD_GO;	/* HOLD_GO, _OPAL_BASE, _OPAL_ENTRY, _COUNT */
+	const uint32_t *copy = (const uint32_t *)HOLD_THREADS;
+	const uint32_t *own = (const uint32_t *)(_start + HOLD_THREADS);
+	struct line l = { .len = 0 };
+	unsigned int i;
+
+	__asm__("" : "+r"(copy));	/* an address the compiler does not take for a null pointer */
+	__asm__("" : "+r"(low));
+	for (i = 0; i < (HOLD_SIZE - HOLD_THREADS) / 4; i++)
+		if (copy[i] != own[i])
+			return;
+	low[1] = opal_base;
+	low[2] = opal_entry;
+	__asm__ volatile("sync" : : : "memory");
+	low[0] = 1;
+	__asm__ volatile("sync" : : : "memory");
+	__asm__ volatile("mfspr %0, 1023" : "=r"(my_pir));	/* PIR */
+	each_thread(fdt, wait_thread);
+	line_str(&l, "p6-firmware: entered as by kexec, ");
+	line_dec(&l, *(volatile uint32_t *)&low[3]);
+	line_str(&l, " waiting thread(s) given back to OPAL");
+	line_end(&l);
+}
+
+/* --- the places --- */
+
+/*
+ * What must lie somewhere: this image at P6_LINK_BASE, with OpenBIOS's memory behind it up to OFW_MEM_END;
+ * the kernel file and the tree where OpenBIOS reaches them and no kernel is loaded over them, from
+ * PLACE_LOW up to 2 GiB (build/openbios-mini/patches/powernv/0013, powernv_boot_macosx; 0001, powernv.h).
+ * skiboot leaves everything so. kexec does not: the image and the file at the lowest free RAM, the tree at
+ * the highest (kexec-elf-ppc64.c). What lies wrong is moved, first the file, then the tree, each to RAM that
+ * nothing holds, then the image, which by then has nothing but itself in its way.
+ */
+#define LAYER_BASE	0x20000000UL
+#define OFW_MEM_END	0x20d00000UL	/* POWERNV_OF_END */
+#define PLACE_LOW	0x1e300000UL	/* FB_BASE + FB_SIZE */
+#define PLACE_HIGH	0x80000000UL	/* POWERNV_RAM_LIMIT */
+#define PLACE_ALIGN	0x10000UL
+
+struct span {
+	uint64_t base, size;
+};
+
+static struct span taken[128];
+static unsigned int ntaken;
+
+static int overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn)
+{
+	return an && bn && a < b + bn && b < a + an;
+}
+
+static void take(uint64_t base, uint64_t size)
+{
+	if (ntaken == sizeof(taken) / sizeof(taken[0]))
+		fail("too many ranges to keep clear of");
+	taken[ntaken].base = base;
+	taken[ntaken++].size = size;
+}
+
+/* the lowest free place for size bytes behind the layer; the RAM that starts at 0 ends at ram */
+static uint64_t find_place(uint64_t size, uint64_t ram, const char *what)
+{
+	uint64_t top = ram < PLACE_HIGH ? ram : PLACE_HIGH, at = OFW_MEM_END;
+	struct line l = { .len = 0 };
+	unsigned int i;
+
+	for (i = 0; i < ntaken;) {
+		if (overlap(at, size, taken[i].base, taken[i].size)) {
+			at = (taken[i].base + taken[i].size + PLACE_ALIGN - 1) & ~(PLACE_ALIGN - 1);
+			i = 0;
+		} else {
+			i++;
+		}
+	}
+	if (at < top && size <= top - at)
+		return at;
+	line_str(&l, "no free RAM below 2 GiB for ");
+	line_str(&l, what);
+	l.buf[l.len] = 0;
+	fail(l.buf);
+	return 0;
+}
+
+static int well_placed(uint64_t base, uint64_t size, uint64_t ram)
+{
+	return base >= PLACE_LOW && base < PLACE_HIGH && size <= PLACE_HIGH - base && base + size <= ram &&
+	       !overlap(base, size, LAYER_BASE, OFW_MEM_END - LAYER_BASE);
+}
+
+/* from to, by doublewords where both and the size allow it, in the order that lets the two overlap */
+static void move(uint64_t to, uint64_t from, uint64_t size)
+{
+	uint64_t i;
+
+	if ((to | from) & 7) {
+		if (to < from)
+			for (i = 0; i < size; i++)
+				((uint8_t *)to)[i] = ((const uint8_t *)from)[i];
+		else
+			for (i = size; i--;)
+				((uint8_t *)to)[i] = ((const uint8_t *)from)[i];
+		return;
+	}
+	if (to < from) {
+		for (i = 0; i + 8 <= size; i += 8)
+			*(uint64_t *)(to + i) = *(const uint64_t *)(from + i);
+		for (; i < size; i++)
+			((uint8_t *)to)[i] = ((const uint8_t *)from)[i];
+	} else {
+		for (i = size; i & 7; i--)
+			((uint8_t *)to)[i - 1] = ((const uint8_t *)from)[i - 1];
+		for (; i; i -= 8)
+			*(uint64_t *)(to + i - 8) = *(const uint64_t *)(from + i - 8);
+	}
+}
+
+static void moved_line(const char *what, uint64_t from, uint64_t to, uint64_t size)
+{
+	struct line l = { .len = 0 };
+
+	line_str(&l, "p6-firmware: ");
+	line_str(&l, what);
+	line_str(&l, " moved from ");
+	line_hex(&l, from);
+	line_str(&l, " to ");
+	line_hex(&l, to);
+	line_str(&l, ", ");
+	line_dec(&l, size);
+	line_str(&l, " bytes");
+	line_end(&l);
+}
+
+static void put_cells(uint8_t *p, uint32_t ncells, uint64_t v)
+{
+	if (ncells == 2) {
+		*(uint32_t *)p = (uint32_t)(v >> 32);
+		p += 4;
+	}
+	*(uint32_t *)p = (uint32_t)v;
+}
+
+/* the entries of the memory reservation block, which ends with one of size 0 */
+static uint64_t *rsvmap(void *fdt)
+{
+	return (uint64_t *)((uint8_t *)fdt + ((const struct fdt_hdr *)fdt)->off_mem_rsvmap);
+}
+
+/* an entry for what lies at 'from' names its new place */
+static void rsvmap_moved(void *fdt, uint64_t from, uint64_t to)
+{
+	uint64_t *e;
+
+	for (e = rsvmap(fdt); e[1]; e += 2)
+		if (e[0] == from)
+			e[0] = to;
+}
+
+/*
+ * Moves what lies wrong and starts again in the right place, with the device tree in r3 telling where the
+ * kernel file is now; returns when everything lies right.
+ */
+static void put_in_place(void *fdt, struct fdt_info *in, uint64_t here, uint64_t opal_base, uint64_t opal_entry)
+{
+	uint64_t len = (uint64_t)(p6_load_end - _start), tree = (uint64_t)fdt;
+	uint64_t tree_size = ((const struct fdt_hdr *)fdt)->totalsize;
+	uint64_t file = in->initrd_start, file_size = 0, ram = ram_from_zero(in), to, code;
+	uint64_t *e;
+	uint32_t i;
+
+	if (in->initrd_start_at && in->initrd_end_at && in->initrd_end > file)
+		file_size = in->initrd_end - file;
+	if (here == P6_LINK_BASE && well_placed(tree, tree_size, ram) &&
+	    (!file_size || well_placed(file, file_size, ram)))
+		return;
+
+	/* kept clear of: the reserved ranges, and what is to be moved until it has been */
+	for (i = 0; in->rsv && i + 16 <= in->rsv_len; i += 16)
+		take(be64(in->rsv + i), be64(in->rsv + i + 8));
+	for (e = rsvmap(fdt); e[1]; e += 2)
+		if (e[0] != tree && !(file_size && e[0] == file))
+			take(e[0], e[1]);
+	for (i = 0; i < ntaken; i++)
+		if (overlap(taken[i].base, taken[i].size, P6_LINK_BASE, OFW_MEM_END - P6_LINK_BASE))
+			fail("a reserved range lies where the layer has to run");
+	if (ram < OFW_MEM_END)
+		fail("no RAM where the layer has to run");
+	take(LAYER_BASE, OFW_MEM_END - LAYER_BASE);
+	take(here, len);
+	take(tree, tree_size);
+
+	if (file_size && !well_placed(file, file_size, ram)) {
+		to = find_place(file_size, ram, "the kernel file");
+		moved_line("kernel file", file, to, file_size);
+		move(to, file, file_size);
+		put_cells(in->initrd_start_at, in->initrd_start_cells, to);
+		put_cells(in->initrd_end_at, in->initrd_end_cells, to + file_size);
+		rsvmap_moved(fdt, file, to);
+		file = to;
+	}
+	if (file_size)
+		take(file, file_size);
+
+	if (!well_placed(tree, tree_size, ram)) {
+		to = find_place(tree_size, ram, "the device tree");
+		moved_line("device tree", tree, to, tree_size);
+		rsvmap_moved(fdt, tree, to);
+		move(to, tree, tree_size);
+		take(to, tree_size);
+		tree = to;
+	}
+
+	if (here == P6_LINK_BASE) {
+		/* only the others lay wrong: they are read again where they are now */
+		to = here;
+	} else {
+		moved_line("layer", here, P6_LINK_BASE, len);
+		to = P6_LINK_BASE;
+	}
+	code = find_place((uint64_t)(p6_move_code_end - p6_move_code), ram, "the code of the last move");
+	memcpy((void *)code, p6_move_code, (size_t)(p6_move_code_end - p6_move_code));
+	cache_sync(code, (uint64_t)(p6_move_code_end - p6_move_code));
+	p6_move_self((void *)code, to, here, len, (void *)tree, opal_base, opal_entry);
+}
+
 /* --- the handoff --- */
 
 static void range_line(const char *what, uint64_t base, uint64_t size)
@@ -477,7 +772,7 @@ static void range_line(const char *what, uint64_t base, uint64_t size)
 	line_end(&l);
 }
 
-void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry)
+void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry, uint64_t here)
 {
 	static struct fdt_info in;
 	static struct rsv_list rsv;
@@ -487,6 +782,7 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry)
 	uint64_t ofw_base = (uint64_t)p6_ofw_image;
 	uint64_t ofw_len = (uint64_t)(p6_ofw_image_end - p6_ofw_image);
 	uint64_t ram, msr = mfmsr();
+	const uint64_t *e;
 	unsigned int i;
 
 	p6_opal_base = opal_base;
@@ -502,13 +798,19 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry)
 	line_hex(&l, opal_entry);
 	line_str(&l, ", fdt ");
 	line_hex(&l, (uint64_t)fdt);
+	line_str(&l, ", running at ");
+	line_hex(&l, here);
 	line_end(&l);
-
-	exc_install();
 
 	if (!fdt || h->magic != 0xd00dfeed)
 		fail("no flattened device tree (magic 0xd00dfeed) at r3");
 	fdt_read(fdt, &in);
+	if (here != P6_LINK_BASE)
+		hold_release(fdt, opal_base, opal_entry);
+	put_in_place(fdt, &in, here, opal_base, opal_entry);
+
+	/* over low memory, where before this the kernel file, the tree or the image may have lain */
+	exc_install();
 
 	/* OpenBIOS's bytes: in place, with its entry table */
 	line_str(&l, "p6-firmware: OpenBIOS at ");
@@ -533,7 +835,7 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry)
 	/* the initrd */
 	t->initrd_start = 0;
 	t->initrd_size = 0;
-	if (in.have_initrd_start && in.have_initrd_end && in.initrd_end > in.initrd_start) {
+	if (in.initrd_start_at && in.initrd_end_at && in.initrd_end > in.initrd_start) {
 		t->initrd_start = in.initrd_start;
 		t->initrd_size = in.initrd_end - in.initrd_start;
 	}
@@ -545,6 +847,9 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry)
 	rsv_add(&rsv, 0x20000000, (uint64_t)p6_image_end - 0x20000000);
 	for (i = 0; in.rsv && i + 16 <= in.rsv_len; i += 16)
 		rsv_add(&rsv, be64(in.rsv + i), be64(in.rsv + i + 8));
+	for (e = rsvmap(fdt); e[1]; e += 2)
+		if (e[0] != t->initrd_start)
+			rsv_add(&rsv, e[0], e[1]);
 	rsv_add(&rsv, (uint64_t)fdt, h->totalsize);
 	if (rsv.n > OFW_MAX_RESERVED)
 		fail("more reserved ranges than the entry table holds (8)");

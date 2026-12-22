@@ -31,7 +31,7 @@ ARCH_FLAGS = -m64 -mbig-endian -mabi=elfv1 -mcpu=power8 -mcmodel=medium \
 	-msoft-float -mno-altivec -mno-vsx
 CFLAGS = $(ARCH_FLAGS) $(COMMON_CFLAGS)
 ASFLAGS = $(ARCH_FLAGS) -Wa,--fatal-warnings
-LDFLAGS = $(ARCH_FLAGS) -nostdlib -static -T ld.script -L$(CURDIR) -L$(abspath $(O)) -Wl,--build-id=none \
+LDFLAGS = $(ARCH_FLAGS) -nostdlib -static-pie -T ld.script -L$(CURDIR) -L$(abspath $(O)) -Wl,--build-id=none \
 	-Wl,--no-warn-rwx-segments -Wl,--fatal-warnings -Wl,-Map,$(O)/payload64.map
 
 # 32-bit part: SysV 32-bit ABI, no small-data area, no PIC
@@ -92,8 +92,15 @@ $(O)/%.o: %.S payload.h | $(O)
 $(O)/%.o: %.c payload.h | $(O)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# Checked: every relocation left is the one kind entry.S applies, and the one segment lies in the file where
+# skiboot, which runs the file in place at 0x20000000, needs it.
 $(O)/payload64.elf: $(OBJS) ld.script p32-base.ld $(O)/ofw.ld
-	$(CC) $(LDFLAGS) -o $@ $(OBJS) -lgcc
+	$(CC) $(LDFLAGS) -o $@.tmp $(OBJS) -lgcc
+	$(READELF) -rlW $@.tmp | awk ' \
+		$$3 ~ /^R_PPC64_/ { r++; if ($$3 != "R_PPC64_RELATIVE") { print "payload64.elf: relocation " $$3 " at " $$1 > "/dev/stderr"; bad = 1 } } \
+		$$1 == "LOAD" { n++; if ($$2 != "0x001000" || $$3 != "0x0000000020001000") bad = 1 } \
+		END { if (bad || !r || n != 1) { print "payload64.elf: not one segment at offset 0x1000 for 0x20001000 with R_PPC64_RELATIVE alone" > "/dev/stderr"; exit 1 } }'
+	mv $@.tmp $@
 
 clean:
 	rm -f $(OBJS) $(OBJS32) $(O)/payload64.elf $(O)/payload64.map $(O)/p32.elf $(O)/p32.bin \

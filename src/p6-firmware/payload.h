@@ -12,6 +12,11 @@
 #define OPAL_CONSOLE_WRITE	1	/* doc/opal-api/opal-console-read-write-1-2.rst line 10 */
 #define OPAL_CONSOLE_READ	2	/* R/tools/ibmpower/skiboot/include/opal-api.h line 51 */
 #define OPAL_CEC_POWER_DOWN	5	/* R/tools/ibmpower/skiboot/include/opal-api.h line 54 */
+#define OPAL_QUERY_CPU_STATUS	42	/* the same, line 91 */
+#define OPAL_RETURN_CPU		69	/* the same, line 118 */
+
+/* OPAL_QUERY_CPU_STATUS's answer for a thread that is not in OPAL (the same, line 420) */
+#define OPAL_THREAD_STARTED	1
 
 /* OPAL return codes (R/tools/ibmpower/skiboot/include/opal-api.h lines 10, 12, 22) */
 #define OPAL_SUCCESS		0
@@ -41,6 +46,17 @@
  */
 #define EXC_COPY_START		0x100
 #define EXC_COMMON_START	0x1000
+
+/* The address _start is linked for: 0x20000000 + the segment's offset in the ELF, where skiboot runs it */
+#define P6_LINK_BASE		0x20001000
+
+/* The first bytes of the image as kexec uses them (entry.S), and what of them is the layer's own */
+#define HOLD_GO			0x08
+#define HOLD_OPAL_BASE		0x10
+#define HOLD_OPAL_ENTRY		0x18
+#define HOLD_COUNT		0x20
+#define HOLD_THREADS		0x60
+#define HOLD_SIZE		0x100
 
 /* Exception frame: what exc-vecs.S saves; struct exc_frame in main.c has the same layout. */
 #define EF_GPR(n)		((n) * 8)

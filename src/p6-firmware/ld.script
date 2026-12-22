@@ -2,13 +2,16 @@
  * P6 firmware layer: one load segment, linked at the address skiboot runs it at. Made from
  * src/p13-payload/ld.script. skiboot runs the ELF in place at 0x20000000 (KERNEL_LOAD_BASE,
  * R/tools/ibmpower/skiboot/include/mem-map.h line 139; core/init.c lines 167-215), so the file offset of
- * each byte plus 0x20000000 is its address: the headers start the segment and the sections follow them.
+ * each byte plus 0x20000000 is its address. The segment starts 0x1000 bytes into the file, behind the
+ * headers, with _start as its first byte, because kexec enters the segment there (entry.S).
  * The entry, _start, is code in .text, so skiboot does not read it as an ELFv1 function descriptor
- * (core/init.c lines 194-213). The 32-bit part (p32.S) sits at P32_BASE (p32-base.ld), the address
+ * (core/init.c lines 194-213). It is linked with -pie: .rela.dyn lists the absolute addresses entry.S sets
+ * when the image runs elsewhere; the other sections of a dynamic object are kept because ld makes them.
+ * The 32-bit part (p32.S) sits at P32_BASE (p32-base.ld), the address
  * p32.ld links it for; then the payload's .bss, its stacks among them; last OpenBIOS's bytes (ofw.S) at
  * OFW_BASE, the address openbios-powernv.elf is linked for, which the Makefile writes into ofw.ld with
  * its entry OFW_ENTRY. ld fills the gaps with zeros. Everything the payload keeps for itself lies below
- * p6_image_end, which main.c hands OpenBIOS as a reserved range.
+ * p6_image_end, which main.c hands OpenBIOS as a reserved range; p6_load_end ends the segment.
  */
 OUTPUT_FORMAT("elf64-powerpc")
 OUTPUT_ARCH(powerpc:common64)
@@ -18,12 +21,12 @@ INCLUDE ofw.ld
 
 PHDRS
 {
-	image PT_LOAD FILEHDR PHDRS FLAGS(7);
+	image PT_LOAD FLAGS(7);
 }
 
 SECTIONS
 {
-	. = 0x20000000 + SIZEOF_HEADERS;
+	. = 0x20001000;
 	.text : {
 		KEEP(*(.text.entry))
 		*(.text .text.*)
@@ -33,6 +36,16 @@ SECTIONS
 		KEEP(*(.p6vec))
 	} :image
 	.rodata : { *(.rodata .rodata.*) } :image
+	.rela.dyn : ALIGN(8) {
+		__rela_start = .;
+		*(.rela .rela.*)
+		__rela_end = .;
+	} :image
+	.dynamic : ALIGN(8) { *(.dynamic) } :image
+	.dynsym : ALIGN(8) { *(.dynsym) } :image
+	.dynstr : { *(.dynstr) } :image
+	.hash : ALIGN(8) { *(.hash) } :image
+	.gnu.hash : ALIGN(8) { *(.gnu.hash) } :image
 	.opd : ALIGN(8) { KEEP(*(.opd)) } :image
 	.data : { *(.data .data.*) } :image
 	.got : ALIGN(256) { *(.got .toc) } :image
@@ -49,8 +62,9 @@ SECTIONS
 	} :image
 	p6_image_end = ALIGN(4096);
 	ASSERT(p6_image_end <= OFW_BASE, "the payload runs into OpenBIOS at OFW_BASE")
-	.ofw OFW_BASE : { KEEP(*(.ofw)) } :image
+	.ofw OFW_BASE : { KEEP(*(.ofw)) . = ALIGN(8); p6_load_end = .; } :image
 	ASSERT(OFW_ENTRY >= OFW_BASE && OFW_ENTRY < OFW_BASE + SIZEOF(.ofw), "OpenBIOS's entry lies outside its bytes")
 	p6_ofw_entry = OFW_ENTRY;
+	ASSERT(_start == 0x20001000, "_start must be the segment's first byte, at P6_LINK_BASE")
 	/DISCARD/ : { *(.eh_frame) *(.comment) *(.note .note.*) }
 }
