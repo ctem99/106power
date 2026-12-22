@@ -1,0 +1,16 @@
+# What the card is made to answer where a table of the ROM waits for it. One line for each waiting instruction, found by
+# reading the loop in the trace: the value is the one that ends the wait, nothing more. Everywhere else a register gives what
+# was last written to it, 0 at the start. The names are from Linux's headers for this family (radeon/sid.h, amd/include/asic_reg).
+# The value a register gives there is (stored & ~mask) | value.
+# table	offset	register	mask	value	reason
+ClockSource	0x0A7	0x0728	0x00000001	0x00000000	writes a word with bit 0 set from a list in the ROM and waits until bit 0 is 0: the card takes the word and clears the bit
+SetEngineClock	0x06D	0x0614	0x00000002	0x00000002	waits after setting bit 23 of 0x0604 until bit 1 is 1: SPLL_CHG_STATUS (sid.h), the PLL of the engine clock has taken the change
+SetEngineClock	0x0B9	0x0614	0x00000002	0x00000002	the same after new dividers and bit 24 of 0x0604
+SetEngineClock	0x0FA	0x0614	0x00000002	0x00000002	the same after the dividers in 0x0600 and bit 23 of 0x0604
+SetEngineClock	0x111	0x0614	0x00000002	0x00000002	the same after bit 3 of 0x0600 is taken back
+MemoryPLLInit	0x154	0x2BB0	0x00010000	0x00010000	waits after setting bit 14 (MPLL_CTLREQ) until bit 16 is 1: MPLL_CHG_STATUS (gmc_6_0_sh_mask.h), the PLL of the memory clock has taken the change
+SetPixelClock	0x245	0x5C1C	0x00100000	0x00100000	waits after taking the PLL out of reset (bit 0) until bit 20 is 1: PLL_CALIB_DONE (dce_6_0_sh_mask.h)
+SetPixelClock	0x24D	0x5C1C	0x00200000	0x00200000	waits until bit 21 is 1: PLL_LOCKED (dce_6_0_sh_mask.h)
+SetPixelClock	0x245	0x5C5C	0x00100000	0x00100000	waits after taking the PLL out of reset (bit 0) until bit 20 is 1: PLL_CALIB_DONE (dce_6_0_sh_mask.h)
+SetPixelClock	0x24D	0x5C5C	0x00200000	0x00200000	waits until bit 21 is 1: PLL_LOCKED (dce_6_0_sh_mask.h)
+ProcessI2cChannelTransaction	0x1DA	0x60D8	0x00000010	0x00000010	waits at most 100 times 100 us until bit 4 is 1: GENERIC_I2C_DONE (dce_6_0_sh_mask.h); bits 9 and 10 (no acknowledge) stay 0, so the chip on the bus has taken the bytes

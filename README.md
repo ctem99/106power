@@ -155,6 +155,7 @@ State of 22 December 2026. All results come from QEMU. No part has been run on t
 | Update of the Leopard guest to 10.5.8 | In progress | |
 | Leopard from a disk, then its desktop, on `powernv8` | Not started | |
 | Use of all threads | Not started | |
+| Programs in the ROM of the R7 430 | Shown | The start of the card and the tables of one mode set, 1024x768, run to their end as a program on the Mac, with no card. A big-endian build writes the same log. The answers of the card are invented where a program waits |
 | Driver for the R7 430 | Not started | |
 | Start on the S822 | Not started | |
 | macOS 27 | Not started | |
@@ -265,6 +266,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 |---|---|
 | `src/p16-qemu` | Patches and build script of the project's QEMU |
 | `src/p2-guests` | Start, recording and unattended installation of Mac OS X guests |
+| `src/p10-atom` | The programs in the ROM of the Radeon R7 430, run without the card; list of the registers they use |
 | `src/p4-cards` | Start of Leopard with the emulated Radeon 9700 |
 | `src/p2-snowleopard` | List of the PowerPC parts that Snow Leopard needs, with their state in each build, and the adaptation of `ApplePMU.kext` |
 
