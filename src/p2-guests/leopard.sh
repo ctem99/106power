@@ -25,10 +25,10 @@
 #               with /usr/sbin/installer. The guest restarts; what the running system could not take is moved into place
 #               during that start, and it restarts by itself once more. When nothing is pending, no cache is being built and
 #               the desktop is there, each file of the package's bill of materials is compared with the disk, the guest is
-#               restarted once more, looked at again and shut down. It reaches no other machine all the while (run.sh
-#               --isolated), so Software Update finds nothing to download at a login. Its disk is made one read-only file,
-#               whose sha256 is printed. Record runs/P2/leopard-update/: update.txt (what the guest said, with the time),
-#               installer.txt, install.log (the guest's own), verify.txt
+#               restarted once more, looked at again and, when Spotlight's index is done, shut down. It reaches no other
+#               machine all the while (run.sh --isolated), so Software Update finds nothing to download at a login. Its disk
+#               is made one read-only file, whose sha256 is printed. Record runs/P2/leopard-update/: update.txt (what the
+#               guest said, with the time), installer.txt, install.log (the guest's own), verify.txt
 # An image that is there already is not made again: move it away first.
 # work/p2-guests/ssh/ holds the guest's ssh key (id_rsa, id_rsa.pub) and the password of `user` (password; six
 # characters, as the picture setup-account-filled shows), made here when missing; the steps name the password @PASSWORD@, as
@@ -193,6 +193,21 @@ settled() {
   die "the guest did not come to rest with version $1 in $2 s: $rec; its disk is $disk"
 }
 
+# indexed <secs>: waits until Spotlight's index is done, which while it is made takes the processor from everything else
+# at each start of the image. An index that is not done in that time is noted and is no failure: the image is as good
+indexed() {
+  local end=$((SECONDS + $1)) quiet=0 said=
+  while [ $SECONDS -lt $end ]; do
+    kill -0 $runner 2>/dev/null || die "the guest has ended: $rec; its disk is $disk"
+    if said=$(in_guest indexing); then
+      case $said in "indexing no"*) quiet=$((quiet + 1)) ;; *) quiet=0 ;; esac
+      [ $quiet -lt 3 ] || { note "Spotlight's index is done"; return; }
+    fi
+    sleep 15
+  done
+  note "Spotlight's index was not done in $1 s ($said)"
+}
+
 update() {
   local port boot= progress= last= rc=0 end
   [ ! -e "$updated" ] || die "$updated is there already"
@@ -229,6 +244,7 @@ update() {
   note "files: $(cut -d' ' -f1 "$rec/verify.txt" | sort | uniq -c | tr '\n' ' ')($(head -1 "$rec/verify.txt"))"
   in_guest shutdown -r
   settled 10.5.8 14400
+  indexed 14400
   in_guest log > "$rec/install.log"
   in_guest clean
   in_guest shutdown -h
