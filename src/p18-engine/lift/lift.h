@@ -14,9 +14,18 @@
 //      mask in x86's numbers. Lane 0 is the least significant one.
 //   4. Values have the width of the operand (i8 to i64), addresses are i64, an XMM register is <2 x i64>.
 //   5. Flags: one set_ call for each instruction that changes flags. A flag nobody reads costs nothing.
-//   6. A branch inside an instruction is made with new_block() and ir; registers may be written on either side.
+//   6. A branch inside an instruction is made with new_block() and ir; registers and flags may be written on either side,
+//      and what one side does not write keeps its value there. Loops are made the same way.
 //   7. What is long or rare goes into a routine: a C++ function in routines/ (its head says how), called by call() when
 //      it works on values alone, by call_with_state() when it reads or changes the state block or a guest address.
+//      What has to be one for the whole program (a lock) belongs to the runtime: every object has its own copy of them.
+//   8. The frame raises #UD and #GP for what the decoder refuses; every form with `lock` goes to lift_atomics. A trap the
+//      instruction itself decides on (alignment, division) is trap_if() before anything is written; it ends with every
+//      register as it was.
+//
+// lift/moves.cpp is an example for numbers, tests/p18/frame/probe.cpp for flags, conditions, control, XMM registers and
+// x87 fields. A family's test: tests/p18/<family>.sh, made with tests/p18/family.sh as tests/p18/moves.sh is; it needs
+// nothing of another family. Cases that jump or mix families run through p18-probe or once those families are there.
 #pragma once
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
@@ -105,6 +114,8 @@ public:
     // Other fields of the state block (mxcsr, x87, bases); written after the last access, like a register.
     value field(u64 at, llvm::Type *type);
     void set_field(u64 at, value v);
+    value field(value at, llvm::Type *type);         // the same at an offset known only when it runs: x87's st(i)
+    void set_field(value at, value v);
 
     // Control. Each of these but trap_if ends the instruction and its block.
     void jump(u64 target);
@@ -152,6 +163,7 @@ private:
     static u64 slot_offset(u32 n);
     value slot_from_state(u32 n);
     void slot_to_state(u32 n);
+    value halves(value v);
     void spread_flags(value word);
     void derive_flags();
     void set_record(u64 kind, u32 bits, value result, value operand, value word);

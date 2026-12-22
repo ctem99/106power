@@ -125,6 +125,8 @@ int main(int argc, char **argv) {
     new llvm::GlobalVariable(*module, i32, true, llvm::GlobalValue::ExternalLinkage,
                              llvm::ConstantInt::get(i32, table.size()), "p18_nroutines");
 
+    new llvm::GlobalVariable(*module, i32, false, llvm::GlobalValue::ExternalLinkage, llvm::ConstantInt::get(i32, 0),
+                             "p18_across");                  // the runtime's (routines/locked.cpp)
     link_routines(*module, opt.little ? P18_BENCH_LITTLE : P18_BENCH_BIG);
     link_routines(*module, opt.little ? P18_ROUTINES_LITTLE : P18_ROUTINES_BIG);
     write_object(*module, files[1]);

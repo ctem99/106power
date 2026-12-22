@@ -35,27 +35,32 @@ u64 frame::slot_offset(u32 n) {
 }
 static_assert(offsetof(state, other_flags) == offsetof(state, flag_kind) + 4 * 8);
 
-Value *frame::field(u64 at, llvm::Type *type) {
-    return ir.CreateAlignedLoad(type, ir.CreateConstInBoundsGEP1_64(ir.getInt8Ty(), block_of_state, at), llvm::Align(8));
+Value *frame::field(Value *at, llvm::Type *type) {
+    return ir.CreateAlignedLoad(type, ir.CreateInBoundsGEP(ir.getInt8Ty(), block_of_state, at), llvm::Align(8));
 }
 
-void frame::set_field(u64 at, Value *v) {
-    ir.CreateAlignedStore(v, ir.CreateConstInBoundsGEP1_64(ir.getInt8Ty(), block_of_state, at), llvm::Align(8));
+void frame::set_field(Value *at, Value *v) {
+    ir.CreateAlignedStore(v, ir.CreateInBoundsGEP(ir.getInt8Ty(), block_of_state, at), llvm::Align(8));
 }
 
-// The block has the low half of an XMM register first on either host; a little one numbers the lanes the other way.
+Value *frame::field(u64 at, llvm::Type *type) { return field(number(64, at), type); }
+void frame::set_field(u64 at, Value *v) { set_field(number(64, at), v); }
+
+// Between an XMM register and the block, which has its low half first on either host.
+Value *frame::halves(Value *v) {
+    return ir.CreateShuffleVector(v, llvm::ArrayRef<int>{int(lane(64, 0)), int(lane(64, 1))});
+}
+
 Value *frame::slot_from_state(u32 n) {
     if (n < slot_xmm)
         return field(slot_offset(n), ir.getInt64Ty());
     Value *v = field(slot_offset(n), xmm_type);
-    return opt.little ? ir.CreateShuffleVector(v, llvm::ArrayRef<int>{1, 0}) : v;
+    return halves(v);
 }
 
 void frame::slot_to_state(u32 n) {
     Value *v = ir.CreateLoad(slot[n]->getAllocatedType(), slot[n]);
-    if (n >= slot_xmm && opt.little)
-        v = ir.CreateShuffleVector(v, llvm::ArrayRef<int>{1, 0});
-    set_field(slot_offset(n), v);
+    set_field(slot_offset(n), n < slot_xmm ? v : halves(v));
 }
 
 void frame::fill() {

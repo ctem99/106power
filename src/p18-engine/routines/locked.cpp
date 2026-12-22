@@ -4,7 +4,9 @@
 
 namespace p18 {
 
-static u32 across;                                   // held by a locked instruction whose operand crosses 16 bytes
+// Held by a locked instruction whose operand crosses 16 bytes. The runtime's, one for the program: each object that is
+// translated has its own copy of these routines.
+extern "C" u32 p18_across;
 
 // lqarx and stqcx. on the 16 bytes at `at`: puts bytes `first` to `first` + `bytes` - 1, memory's order, and gives the old.
 static void exchange_inside(u64 at, u32 first, u32 bytes, const u8 *in, u8 *out) {
@@ -55,13 +57,13 @@ extern "C" u64 p18_exchange(state *, u64 at, u64 value, u64 bytes) {
     } else {
         probe(at);                                   // both ends, before the lock is taken and anything is changed
         probe(at + bytes - 1);
-        while (__atomic_exchange_n(&across, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_exchange_n(&p18_across, 1, __ATOMIC_ACQUIRE))
             ;
         for (u32 k = 0; k < bytes; k++)
             out[k] = load<u8>(at + k);
         for (u32 k = 0; k < bytes; k++)
             store<u8>(at + k, in[k]);
-        __atomic_store_n(&across, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&p18_across, 0, __ATOMIC_RELEASE);
     }
     asm volatile("sync" : : : "memory");
     u64 old = 0;
