@@ -75,6 +75,8 @@ The 6 changes of both stages:
 | Fault register at segment faults | POWER8 leaves an old value in the register, and the kernel repeats the fault endlessly |
 | Segment entry for copies to and from programs | POWER8 rejects an address with bits the 970 ignores |
 
+The present kernel has one more: it uses 32 segment entries, as many as POWER8 has. The 970 has 64.
+
 `src/p6-xnu/p8scan.py` lists the instructions of a kernel that POWER8 executes differently from the 970: 974 places in
 PowerDarwin's xnu-1228.15.4.
 
@@ -153,7 +155,8 @@ State of 22 December 2026. All results come from QEMU. No part has been run on t
 | Strict POWER8 mode of the project's QEMU | Shown | Keeps an old address translation until the correct instruction removes it, and reports instructions that POWER8 executes differently. Raises the interrupt of POWER8 at an instruction that does not accept a single-precision denormal |
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
 | Update of the Leopard guest to 10.5.8 | In progress | |
-| Leopard from a disk, then its desktop, on `powernv8` | Not started | |
+| Leopard 10.5.8 from its own disk on `powernv8` | Shown | Apple's AHCI driver runs an emulated AHCI disk. The single-user prompt appears, and a file written there is still there after a new start |
+| Leopard's desktop on `powernv8` | In progress | The start reaches the login window's programs. The picture is still the text console |
 | Use of all threads | Not started | |
 | Programs in the ROM of the R7 430 | Shown | The start of the card and the tables of one mode set, 1024x768, run to their end as a program on the Mac, with no card. A big-endian build writes the same log. The answers of the card are invented where a program waits |
 | Driver for the R7 430 | Not started | |
@@ -268,6 +271,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p2-guests` | Start, recording and unattended installation of Mac OS X guests |
 | `src/p10-atom` | The programs in the ROM of the Radeon R7 430, run without the card; list of the registers they use |
 | `src/p4-cards` | Start of Leopard with the emulated Radeon 9700 |
+| `src/p36-leopard` | Leopard's disk and driver package for `powernv8`; a QEMU plugin that finds each 32-byte `dcbz` a guest executes |
 | `src/p2-snowleopard` | List of the PowerPC parts that Snow Leopard needs, with their state in each build, the adaptation of `ApplePMU.kext`, and `build.sh`, which builds the missing kernel extensions from Apple's source with the patches here |
 
 ### Translation engine
