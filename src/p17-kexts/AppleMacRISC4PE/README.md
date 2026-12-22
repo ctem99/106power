@@ -3,7 +3,7 @@
 The platform driver of the port, for a kernel started through the firmware layer (src/p6-firmware/): Apple's AppleMacRISC4PE,
 tag AppleMacRISC4PE-204.0.9 (APSL), with the patches here. `build.sh` takes the source out of Apple's repository at each build;
 its head says how it is called. It replaces Apple's kext, whose identifier it keeps, in a driver package made by
-src/p6-firmware/mkext.py. tests/p6/platform_driver.sh is its check.
+src/p6-firmware/mkext.py.
 
 | File | What |
 |---|---|
