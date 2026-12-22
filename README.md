@@ -61,7 +61,7 @@ system on a disk.
 | Stage | Kernel | Purpose |
 |---|---|---|
 | Present | xnu-1228.15.4 (Mac OS X 10.5.8), 32-bit, PowerDarwin's build with 6 changes written into the binary | Finds what POWER8 requires |
-| In progress | xnu-1228.15.4 built from Apple's source | Carries the changes for POWER8 in source |
+| In progress | xnu-1228.15.4 built from Apple's source (`src/p6-xnu/build.sh`) | Carries the changes for POWER8 in source. The build is complete; the changes are not started |
 | Planned | xnu-1504.15.3 (Mac OS X 10.6.8) as a 64-bit PowerPC kernel | Runs Leopard and Snow Leopard without the memory limits of a 32-bit kernel |
 
 The 6 changes of the present stage (`src/p6-xnu/trialpatch.py`):
@@ -142,13 +142,14 @@ State of 22 December 2026. All results come from QEMU. No part has been run on t
 | Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device |
 | PCI bus and emulated Radeon 9700 on `powernv8` | Shown | The console appears on the card, and Apple's driver starts its accelerator |
 | Leopard 10.5.4 on `mac99` | Shown | The desktop runs on the emulated Radeon 9700 with Quartz Extreme and Core Image |
+| xnu-1228.15.4 built from source, without the changes for POWER8 | Shown | Has every function of PowerDarwin's kernel and starts PowerDarwin on `mac99` |
+| Changes for POWER8 in the source of xnu | Not started | |
 | Kernel extensions built on the development Mac | Shown | Load and run in a PowerPC guest |
 | Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches |
 | Strict POWER8 mode of the project's QEMU | Shown | Keeps an old address translation until the correct instruction removes it, and reports instructions that POWER8 executes differently |
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
 | DMA and interrupts for PCI devices | In progress | |
 | Platform driver built from Apple's source | In progress | |
-| xnu-1228.15.4 built from source | In progress | |
 | Update of the Leopard guest to 10.5.8 | In progress | |
 | Leopard from a disk, then its desktop, on `powernv8` | Not started | |
 | Use of all threads | Not started | |
@@ -249,7 +250,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 
 | Folder | Content |
 |---|---|
-| `src/p6-xnu` | `trialpatch.py`: the 6 changes; `p8scan.py`: the list of instructions; `tools.sh`: the tools that Apple's makefiles require |
+| `src/p6-xnu` | `trialpatch.py`: the 6 changes; `p8scan.py`: the list of instructions; `tools.sh`: the tools that Apple's makefiles require; `build.sh`: the kernel built from Apple's source, with or without the project's patches |
 | `src/p6-root` | Memory disk with a shell and test programs |
 | `src/p6-gdb` | gdb commands for xnu: function names, back trace, panic, registers |
 | `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge |
@@ -288,6 +289,9 @@ The labels `p2` to `p18` number the parts of the project. The numbers do not sta
 3. Start the firmware layer in QEMU:\
    `qemu-system-ppc64 -M powernv8 -m 2G -nographic -kernel src/p6-firmware/out/payload64.elf`\
    Result: the prompt `0 >` of OpenBIOS on the console
+
+`src/p6-xnu/build.sh plain` builds the kernel xnu-1228.15.4 from Apple's source and prints the folder that contains
+`mach_kernel`. This kernel has no changes for POWER8. It runs on `mac99`.
 
 The compiler paths are those of the development Mac. `CROSS=<prefix>` selects another compiler in step 2.
 
