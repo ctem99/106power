@@ -9,7 +9,8 @@
 #             modes kept. In the guest each copy is compared with its original (type, mode, owner, group; a file's size,
 #             time and cksum; a link's target), the volume holds the list and nothing beside it, every library a listed program
 #             or library names is there, and fsck_hfs finds nothing
-#   size      SIZE is 48 MiB: qemu's powernv machine takes at most 128 MiB as -initrd, and a kernel with its drivers needs 8 of them
+#   size      SIZE is 48 MiB: qemu's powernv machine takes at most 128 MiB as -initrd (hw/ppc/pnv.c INITRD_MAX_SIZE),
+#             and a kernel with its drivers needs 8 of them
 #   file      the overlay becomes the raw image, read-only, when the guest ended by its own power-off and the volume's header
 #             says it was unmounted; its sha256 is printed. An image made again has another one (times)
 # --commands makes work/p6-root/root-commands.img from root.img: the same volume with commands/ beside this script added, so

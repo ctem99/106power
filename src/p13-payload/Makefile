@@ -1,6 +1,6 @@
-# P13 payload: the big-endian payload for skiboot (OPAL) on qemu-system-ppc64 -M powernv8: a 64-bit
-# ELF that skiboot enters in 64-bit mode, holding a 32-bit part (built with -m32) that it drops into.
-# Built with the cross GCC of the project's records D14 and binutils 2.47 (host builds per architecture,
+# P13 payload: the big-endian payload for skiboot (OPAL) on qemu-system-ppc64 -M powernv8: a 64-bit ELF
+# that skiboot enters in 64-bit mode, holding a 32-bit part (built with -m32) that it drops into. Built
+# with the cross GCC 16.2.0 for powerpc64-linux-gnu and binutils 2.47 (host builds per architecture,
 # /Volumes/osport/common/docs/Notes.md "Host"). Output goes to $(O) (default out/, git-ignored).
 #   make -C src/p13-payload [O=<dir>] [CROSS=<prefix>]
 # $(O)/payload64.elf is the file to boot; $(O)/p32.elf is its 32-bit part, whose bytes ($(O)/p32.bin)

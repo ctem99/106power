@@ -1,5 +1,5 @@
 #!/bin/bash
-# P2: builds one PowerPC kernel extension on this Mac (D22) with the tools toolchain.sh puts into work/p2-kextbuild/.
+# P2: builds one PowerPC kernel extension on this Mac with the tools toolchain.sh puts into work/p2-kextbuild/.
 #
 # Usage: src/p2-kextbuild/kext.sh -s SOURCE -p PLIST -H HEADERS -o OUT [option ...] FILE ...
 #   -s SOURCE   the source folder; FILE, -I and -r are relative to it
@@ -19,14 +19,15 @@
 #   FILE        .c, .cpp, .cc, .cxx, .s or .S; the objects are linked in the order given
 # Exits 0 with the path of the kext, 1 when a step fails (then OUT has no NAME.kext), 2 on usage.
 #
-# Options of the compiler: those of analysis/improvements-2026-12-21.md section 5, idea 1, with -mkernel for what kernel code
-# needs: long calls, no floating point registers and no AltiVec in the kernel's code, no builtins, no common symbols, for C++
-# -fapple-kext without RTTI and exceptions (Apple's source gcc_42-5564, gcc/config: rs6000/rs6000.c lines 1240-1258 and
-# 2355-2358, darwin.h lines 280-293, darwin.c lines 2499-2510; the disc's compiler is build 5621). A long call is a branch
-# to a stub in the same function that jumps to any 32-bit address, with PPC_RELOC_JBSR, which the kernel's loader turns into
-# a direct branch where that reaches; a kext lies too far from the kernel for a short one. What gcc's driver adds for -mkernel is given here: -D__STATIC__ and `as -static`
-# (darwin.h lines 162 and 300), for C++ -D__private_extern__=extern (darwin.h line 305). -force_cpusubtype_ALL is what xnu
-# passes for ppc (xnu-1228.15.4 makedefs/MakeInc.def lines 307 and 333).
+# Options of the compiler: with -mkernel comes what kernel code needs: long calls, no floating point registers and no
+# AltiVec in the kernel's code, no builtins, no common symbols, for C++ -fapple-kext without RTTI and exceptions
+# (Apple's source gcc_42-5564, gcc/config: rs6000/rs6000.c lines 1240-1258 and 2355-2358, darwin.h lines 280-293,
+# darwin.c lines 2499-2510; the disc's compiler is build 5621). A long call is a branch to a stub in the same function
+# that jumps to any 32-bit address, with PPC_RELOC_JBSR, which the kernel's loader turns into a direct branch where that
+# reaches; a short one reaches 32 MB, and a kext lies farther from the kernel than that. What gcc's driver adds for
+# -mkernel is given here: -D__STATIC__ and `as -static` (darwin.h lines 162 and 300), for C++
+# -D__private_extern__=extern (darwin.h line 305). -force_cpusubtype_ALL is what xnu passes for ppc (xnu-1228.15.4
+# makedefs/MakeInc.def lines 307 and 333).
 # The kext is a relocatable object (MH_OBJECT), as Apple's ppc kexts of 10.5.8 and 10A190 are. Start and stop come from xnu's
 # libkern/kmod: the C++ ones when an object has constructors (it refers to .constructors_used, .destructors_used), else the C
 # ones. kmod_info is made of CFBundleIdentifier and CFBundleVersion.

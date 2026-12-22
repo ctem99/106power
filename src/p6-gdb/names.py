@@ -4,7 +4,7 @@
 usage: names.py <kernel> <symbols.elf>    writes the symbol file, prints what it holds
        names.py --list <kernel>           prints "<address> <name>" for each symbol, by address
 
-<kernel> is a 32-bit ppc Mach-O, thin or the ppc slice of a fat file. The gdb of D15 reads ELF, not Mach-O. The
+<kernel> is a 32-bit ppc Mach-O, thin or the ppc slice of a fat file. The cross gdb reads ELF, not Mach-O. The
 symbol file is a big-endian PowerPC ELF without code: one section per Mach-O section, at its address and of its size,
 and one symbol per entry of LC_SYMTAB that has an address (the debugger's entries, N_STAB, and undefined ones are left
 out). Symbols in sections that hold instructions are functions; each symbol reaches to the next one of its section.

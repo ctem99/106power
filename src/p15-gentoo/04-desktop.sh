@@ -1,15 +1,14 @@
 #!/bin/bash
-# P15 step 4: the desktop of the new install in /mnt/gentoo (03-kernel.sh done), carried from the earlier tries'
-# sources/s822-2026-12-16/gentoo/03-desktop.sh: X on the R7 430 by the radeon driver (BusID PCI:1@4:0:0), xdm, IceWM and
-# their packages, and the OpenRC services; its grub lines are left out (03-kernel.sh writes /etc/default/grub). The Gentoo
-# profile becomes default/linux/ppc64/23.0/desktop, the profile of the earlier install (sources/s822-2026-12-16/the project's records
-# line 6), and @world is updated for it. Mesa 26.1.8 with radeonsi and the seven big-endian patches of patches/mesa/
-# (sources/s822-2026-12-16/mesa-be-patches) is installed as the earlier install did (that the project's records, line 20):
+# P15 step 4: the desktop of the new install in /mnt/gentoo (03-kernel.sh done), carried from the machine's earlier
+# Gentoo install: X on the R7 430 by the radeon driver (BusID PCI:1@4:0:0), xdm, IceWM and their packages, and the
+# OpenRC services; its grub lines are left out (03-kernel.sh writes /etc/default/grub). The Gentoo profile becomes
+# default/linux/ppc64/23.0/desktop, the profile of the earlier install, and @world is updated for it. Mesa 26.1.8 with
+# radeonsi and the seven big-endian patches of patches/mesa/ is installed as the earlier install did:
 # /etc/portage/profile/use.mask with -video_cards_radeonsi and -video_cards_amdgpu, VIDEO_CARDS="radeon radeonsi" in
-# make.conf, /etc/portage/package.use/mesa-radeonsi, the patches in /etc/portage/patches/media-libs/mesa-26.1.8/, Mesa held
-# at 26.1.8 by /etc/portage/package.mask/mesa; the build log is checked for each patch applied. Then QEMU
-# (app-emulation/qemu, keyworded ~ppc64 only) with the ppc and ppc64 system emulators. No file written carries a "#" line
-#. At the end the logs of runs/P15/ are copied to /home/user/106power/runs/P15/ of the new system.
+# make.conf, /etc/portage/package.use/mesa-radeonsi, the patches in /etc/portage/patches/media-libs/mesa-26.1.8/, Mesa
+# held at 26.1.8 by /etc/portage/package.mask/mesa; the build log is checked for each patch applied. Then QEMU
+# (app-emulation/qemu, keyworded ~ppc64 only) with the ppc and ppc64 system emulators. No file written carries a "#"
+# line. At the end the logs of runs/P15/ are copied to /home/user/106power/runs/P15/ of the new system.
 # Usage: 04-desktop.sh (no arguments), as root on the install ISO's live system. Modes for the tests and for itself:
 #   --write-portage <root>        writes the Portage files of the step under <root> (the run uses /mnt/gentoo)
 #   --check-mesa-log <log>        checks an emerge log of Mesa for each patch applied
