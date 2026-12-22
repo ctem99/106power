@@ -14,6 +14,10 @@
 #define OPAL_CEC_POWER_DOWN	5	/* R/tools/ibmpower/skiboot/include/opal-api.h line 54 */
 #define OPAL_QUERY_CPU_STATUS	42	/* the same, line 91 */
 #define OPAL_RETURN_CPU		69	/* the same, line 118 */
+#define OPAL_REINIT_CPUS	70	/* the same, line 119; doc/opal-api/opal-reinit-cpus-70.rst */
+
+/* OPAL_REINIT_CPUS: interrupts to the hypervisor are taken big-endian (the same, line 950) */
+#define OPAL_REINIT_CPUS_HILE_BE 1
 
 /* OPAL_QUERY_CPU_STATUS's answer for a thread that is not in OPAL (the same, line 420) */
 #define OPAL_THREAD_STARTED	1

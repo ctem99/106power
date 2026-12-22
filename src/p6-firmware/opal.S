@@ -41,3 +41,5 @@ OPAL_CALL(opal_console_write, OPAL_CONSOLE_WRITE)
 OPAL_CALL(opal_cec_power_down, OPAL_CEC_POWER_DOWN)
 /* long opal_query_cpu_status(uint64_t server, uint8_t *status) */
 OPAL_CALL(opal_query_cpu_status, OPAL_QUERY_CPU_STATUS)
+/* long opal_reinit_cpus(uint64_t flags) */
+OPAL_CALL(opal_reinit_cpus, OPAL_REINIT_CPUS)

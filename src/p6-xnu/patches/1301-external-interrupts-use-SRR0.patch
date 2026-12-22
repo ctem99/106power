@@ -1,0 +1,30 @@
+External interrupts of a POWER8 as the kernel reads them. xnu runs in hypervisor state there, and its handler at 0x500 takes the
+interrupted address and MSR from SRR0 and SRR1. A POWER8 puts them into HSRR0 and HSRR1 while LPCR[LPES], bit 60, is 0, and into
+SRR0 and SRR1 when it is 1 (POWER8 Processor User's Manual for the SCM, v1.3, 3.8.23.6, p. 122; Power ISA 2.07B, Book III-S,
+p. 848 and 6.5.7.1). skiboot starts every thread with 0 (asm/head.S, init_replicated_sprs), so start.s sets the bit on each
+that comes through it: the first one, the others by _start_cpu, and one that wakes. A processor of another version keeps its code
+path: a 970 has no LPES to set here. The MSR keeps its HV bit in such an interrupt (6.5.7.1).
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -178,6 +178,21 @@
+ donePVR:	lwz		r20,ptInitRout(r26)					; Grab the special init routine
+ 			mtlr	r20									; Setup to call the init
+ 
++;
++;			POWER8: external interruptions put the address and MSR they came from into HSRR0 and HSRR1 while LPCR[LPES] is 0, as
++;			firmware leaves it. We read SRR0 and SRR1. Each processor that starts or wakes passes here and has its own LPCR.
++;
++			srwi	r9,r27,16							; Get the version alone
++			cmplwi	r9,PROCESSOR_VERSION_POWER8			; Is it one POWER8...
++			cmplwi	cr1,r9,PROCESSOR_VERSION_POWER8E	; or the other?
++			cror	cr0_eq,cr0_eq,cr1_eq				; Either will do
++			bne		noLPES								; No, there is no such register...
++			mfspr	r9,lpcr								; Get the LPCR
++			ori		r9,r9,8								; Set LPES, bit 60
++			mtspr	lpcr,r9								; External interruptions use SRR0 and SRR1
++			isync										; From here on
++noLPES:
++
+ 			bf		firstBoot,notFirst					; Not first boot, go...
+ 			
+ ;			
