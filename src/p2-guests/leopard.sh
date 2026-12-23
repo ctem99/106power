@@ -308,7 +308,7 @@ g5() {
   rm -f "$disk"
 }
 
-[ "${BASH_SOURCE[0]}" = "$0" ] || return 0  # xcode.sh takes the functions above
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0  # xcode.sh and snowleopard.sh take the functions above
 
 case ${1:-}:$# in
   install:1) install ;;
