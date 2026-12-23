@@ -1,0 +1,301 @@
+ppc_init says on its first lines what the kernel was started on and with: the processor's version, the thread's number, the MSR,
+the interrupt stack, and the memory handed over. What it sets in a 970's registers it leaves alone on a POWER8. The kernel's
+backtraces and panic lines have addresses of 64 bits.
+--- a/osfmk/ppc/model_dep.c
++++ b/osfmk/ppc/model_dep.c
+@@ -168,10 +168,10 @@ volatile unsigned int	cpus_holding_bkpts;	/* counter for number of cpus holding
+ void unlock_debugger(void);
+ void lock_debugger(void);
+ void dump_backtrace(struct savearea *sv,
+-		    unsigned int stackptr,
+-		    unsigned int fence);
++		    vm_offset_t stackptr,
++		    vm_offset_t fence);
+ void dump_savearea(struct savearea *sv,
+-		   unsigned int fence);
++		   vm_offset_t fence);
+ 
+ #if !MACH_KDB
+ boolean_t	db_breakpoints_inserted = TRUE;
+@@ -309,7 +309,7 @@ machine_boot_info(__unused char *buf, __unused vm_size_t size)
+ void
+ machine_conf(void)
+ {
+-	machine_info.memory_size = mem_size;	/* Note that this will be 2 GB for >= 2 GB machines */
++	machine_info.memory_size = (uint32_t)mem_size;	/* Note that this will be 2 GB for >= 2 GB machines */
+ }
+ 
+ void
+@@ -367,7 +367,7 @@ machine_callstack(__unused natural_t *buf, __unused vm_size_t callstack_max)
+ void
+ print_backtrace(struct savearea *ssp)
+ {
+-	unsigned int stackptr, fence;
++	vm_offset_t stackptr, fence;
+ 	struct savearea *sv, *svssp, *psv;
+ 	unsigned int cpu;
+ 
+@@ -387,8 +387,8 @@ print_backtrace(struct savearea *ssp)
+ 	if(current_thread())
+ 		sv = (struct savearea *)current_thread()->machine.pcb;	/* Find most current savearea if system has started */
+ 
+-	fence = 0xFFFFFFFF;						/* Show we go all the way */
+-	if(sv) fence = (unsigned int)sv->save_r1;	/* Stop at previous exception point */
++	fence = (vm_offset_t)-1;						/* Show we go all the way */
++	if(sv) fence = (vm_offset_t)sv->save_r1;	/* Stop at previous exception point */
+ 	
+ 	if(!svssp) {							/* Should we start from stack? */
+ 		kdb_printf("Latest stack backtrace for cpu %d:\n", cpu_number());
+@@ -400,11 +400,11 @@ print_backtrace(struct savearea *ssp)
+ 		}
+ 	}
+ 	else {									/* Were we passed an exception? */
+-		fence = 0xFFFFFFFF;					/* Show we go all the way */
++		fence = (vm_offset_t)-1;					/* Show we go all the way */
+ 		if(svssp->save_hdr.save_prev) {
+-			if((svssp->save_hdr.save_prev <= vm_last_addr) && ((unsigned int)pmap_find_phys(kernel_pmap, (addr64_t)svssp->save_hdr.save_prev))) {	/* Valid address? */	
+-				psv = (struct savearea *)((unsigned int)svssp->save_hdr.save_prev);	/* Get the 64-bit back chain converted to a regualr pointer */
+-				fence = (unsigned int)psv->save_r1;	/* Stop at previous exception point */
++			if((svssp->save_hdr.save_prev <= vm_last_addr) && pmap_find_phys(kernel_pmap, (addr64_t)svssp->save_hdr.save_prev)) {	/* Valid address? */	
++				psv = CAST_DOWN(struct savearea *, svssp->save_hdr.save_prev);	/* Get the 64-bit back chain converted to a regualr pointer */
++				fence = (vm_offset_t)psv->save_r1;	/* Stop at previous exception point */
+ 			}
+ 		}
+ 	
+@@ -422,7 +422,7 @@ print_backtrace(struct savearea *ssp)
+ 
+ 	while(sv) {								/* Do them all... */
+ 		if(!(((addr64_t)((uintptr_t)sv) <= vm_last_addr) && 
+-			(unsigned int)pmap_find_phys(kernel_pmap, (addr64_t)((uintptr_t)sv)))) {	/* Valid address? */	
++			pmap_find_phys(kernel_pmap, (addr64_t)((uintptr_t)sv)))) {	/* Valid address? */	
+ 			kdb_printf("   Exception state (sv=%p) Not mapped or invalid. stopping...\n", sv);
+ 			break;
+ 		}
+@@ -432,11 +432,11 @@ print_backtrace(struct savearea *ssp)
+ 			kdb_printf("      previously dumped as \"Latest\" state. skipping...\n");
+ 		}
+ 		else {
+-			fence = 0xFFFFFFFF;				/* Show we go all the way */
++			fence = (vm_offset_t)-1;				/* Show we go all the way */
+ 			if(sv->save_hdr.save_prev) {
+-				if((sv->save_hdr.save_prev <= vm_last_addr) && ((unsigned int)pmap_find_phys(kernel_pmap, (addr64_t)sv->save_hdr.save_prev))) {	/* Valid address? */	
+-					psv = (struct savearea *)((unsigned int)sv->save_hdr.save_prev);	/* Get the 64-bit back chain converted to a regualr pointer */
+-					fence = (unsigned int)psv->save_r1;	/* Stop at previous exception point */
++				if((sv->save_hdr.save_prev <= vm_last_addr) && pmap_find_phys(kernel_pmap, (addr64_t)sv->save_hdr.save_prev)) {	/* Valid address? */	
++					psv = CAST_DOWN(struct savearea *, sv->save_hdr.save_prev);	/* Get the 64-bit back chain converted to a regualr pointer */
++					fence = (vm_offset_t)psv->save_r1;	/* Stop at previous exception point */
+ 				}
+ 			}
+ 			dump_savearea(sv, fence);		/* Dump this savearea */	
+@@ -457,7 +457,7 @@ pbt_exit:
+ }
+ 
+ void
+-dump_savearea(struct savearea *sv, unsigned int fence)
++dump_savearea(struct savearea *sv, vm_offset_t fence)
+ {
+ 	const char *xcode;
+ 	
+@@ -466,31 +466,33 @@ dump_savearea(struct savearea *sv, unsigned int fence)
+ 	else
+ 		xcode = trap_type[sv->save_exception / 4];		/* Point to the type */
+ 	
+-	kdb_printf("      PC=0x%08X; MSR=0x%08X; DAR=0x%08X; DSISR=0x%08X; LR=0x%08X; R1=0x%08X; XCP=0x%08X (%s)\n",
+-		(unsigned int)sv->save_srr0, (unsigned int)sv->save_srr1, (unsigned int)sv->save_dar, sv->save_dsisr,
+-		(unsigned int)sv->save_lr, (unsigned int)sv->save_r1, sv->save_exception, xcode);
++	kdb_printf("      PC=0x%016llX; MSR=0x%016llX; DAR=0x%016llX; DSISR=0x%08X; LR=0x%016llX; R1=0x%016llX; XCP=0x%08X (%s)\n",
++		sv->save_srr0, sv->save_srr1, sv->save_dar, sv->save_dsisr,
++		sv->save_lr, sv->save_r1, sv->save_exception, xcode);
+ 	
+ 	if(!(sv->save_srr1 & MASK(MSR_PR))) {		/* Are we in the kernel? */
+-		dump_backtrace(sv, (unsigned int)sv->save_r1, fence);	/* Dump the stack back trace from  here if not user state */
++		dump_backtrace(sv, (vm_offset_t)sv->save_r1, fence);	/* Dump the stack back trace from  here if not user state */
+ 	}
+ 	
+ 	return;
+ }
+ 
+ #define DUMPFRAMES 34
+-#define LRindex 2
++#define LRindex 2							/* FM_LR_SAVE, in pointers: 8 bytes in 32 bits, 16 in 64 */
+ 
+-void dump_backtrace(struct savearea *sv, unsigned int stackptr, unsigned int fence) {
++void dump_backtrace(struct savearea *sv, vm_offset_t stackptr, vm_offset_t fence) {
+ 
+-	unsigned int bframes[DUMPFRAMES];
+-	unsigned int  sframe[8], raddr, dumbo;
++	vm_offset_t bframes[DUMPFRAMES];
++	vm_offset_t sframe[32 / sizeof(vm_offset_t)];			/* ReadReal gives 32 bytes */
++	ppnum_t raddr;
++	unsigned int dumbo;
+ 	int i, index=0;
+ //	char syminfo[80];
+ 	
+ 	kdb_printf("      Backtrace:\n");
+ 	if (sv != (struct savearea *)0) {
+-		bframes[0] = (unsigned int)sv->save_srr0;
+-		bframes[1] = (unsigned int)sv->save_lr;
++		bframes[0] = (vm_offset_t)sv->save_srr0;
++		bframes[1] = (vm_offset_t)sv->save_lr;
+ 		index = 2;
+ 	}
+ 	for(i = index; i < DUMPFRAMES; i++) {			/* Dump up to max frames */
+@@ -498,22 +500,22 @@ void dump_backtrace(struct savearea *sv, unsigned int stackptr, unsigned int fen
+ 		if(!stackptr || (stackptr == fence)) break;		/* Hit stop point or end... */
+ 		
+ 		if(stackptr & 0x0000000F) {				/* Is stack pointer valid? */
+-			kdb_printf("\n         backtrace terminated - unaligned frame address: 0x%08X\n", stackptr);	/* No, tell 'em */
++			kdb_printf("\n         backtrace terminated - unaligned frame address: %p\n", (void *)stackptr);	/* No, tell 'em */
+ 			break;
+ 		}
+ 
+-		raddr = (unsigned int)pmap_find_phys(kernel_pmap, (addr64_t)stackptr);	/* Get physical frame address */
++		raddr = pmap_find_phys(kernel_pmap, (addr64_t)stackptr);	/* Get physical frame address */
+ 		if(!raddr || (stackptr > vm_last_addr)) {		/* Is it mapped? */
+-			kdb_printf("\n         backtrace terminated - frame not mapped or invalid: 0x%08X\n", stackptr);	/* No, tell 'em */
++			kdb_printf("\n         backtrace terminated - frame not mapped or invalid: %p\n", (void *)stackptr);	/* No, tell 'em */
+ 			break;
+ 		}
+ 	
+ 		if(!mapping_phys_lookup(raddr, &dumbo)) {	/* Is it within physical RAM? */
+-			kdb_printf("\n         backtrace terminated - frame outside of RAM: v=0x%08X, p=%08X\n", stackptr, raddr);	/* No, tell 'em */
++			kdb_printf("\n         backtrace terminated - frame outside of RAM: v=%p, p=%08llX\n", (void *)stackptr, (uint64_t)raddr);	/* No, tell 'em */
+ 			break;
+ 		}
+ 	
+-		ReadReal((addr64_t)((raddr << 12) | (stackptr & 4095)), &sframe[0]);	/* Fetch the stack frame */
++		ReadReal(((addr64_t)raddr << 12) | (stackptr & 4095), (unsigned int *)&sframe[0]);	/* Fetch the stack frame */
+ 
+ 		bframes[i] = sframe[LRindex];				/* Save the link register */
+ 		
+@@ -521,13 +523,13 @@ void dump_backtrace(struct savearea *sv, unsigned int stackptr, unsigned int fen
+ //		kdb_printf("        %s\n", syminfo);
+ 		if(!i) kdb_printf("         ");				/* Indent first time */
+ 		else if(!(i & 7)) kdb_printf("\n         ");	/* Skip to new line every 8 */
+-		kdb_printf("0x%08X ", bframes[i]);			/* Dump the link register */
++		kdb_printf("%p ", (void *)bframes[i]);			/* Dump the link register */
+ 		
+ 		stackptr = sframe[0];						/* Chain back */
+ 	}
+ 	kdb_printf("\n");
+ 	if(i >= DUMPFRAMES) kdb_printf("      backtrace continues...\n");	/* Say we terminated early */
+-	if(i) kmod_panic_dump((vm_offset_t *)&bframes[0], i);	/* Show what kmods are in trace */
++	if(i) kmod_panic_dump(&bframes[0], i);	/* Show what kmods are in trace */
+ 	
+ }
+ 	
+@@ -568,7 +570,7 @@ void commit_paniclog(void) {
+ 			 * on command gate serialization).
+ 			 */
+ 			pi_size = PESavePanicInfo((unsigned char *)debug_buf,
+-			    ((pi_size > 2040) ? 2040 : pi_size));
++			    (UInt32)((pi_size > 2040) ? 2040 : pi_size));
+ 			/* Uncompress in-place, to allow debuggers to examine
+ 			 * the panic log.
+ 			 */
+@@ -654,7 +656,7 @@ Debugger(const char	*message) {
+ 	}
+ 
+ 	printf("\nNo debugger configured - dumping debug information\n");
+-	printf("MSR=%08X\n",mfmsr());
++	printf("MSR=%p\n",(void *)(uintptr_t)mfmsr());
+ 	print_backtrace(NULL);
+ 	splx(spl);
+ 	return;
+@@ -750,7 +752,7 @@ Call_DebuggerC(unsigned int type, struct savearea *saved_state)
+ 		   my_cpu, PerProcTable[my_cpu].ppe_vaddr->debugger_is_slave, debugger_cpu, saved_state->save_srr0);
+ 	}
+ 	
+-	instr_pp = (vm_offset_t)pmap_find_phys(kernel_pmap, (addr64_t)(saved_state->save_srr0));
++	instr_pp = pmap_find_phys(kernel_pmap, (addr64_t)(saved_state->save_srr0));
+ 
+ 	if (instr_pp) {
+ 		instr_ptr = (addr64_t)(((addr64_t)instr_pp << 12) | (saved_state->save_srr0 & 0xFFF));	/* Make physical address */
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -56,12 +56,11 @@
+ #include <ppc/locks.h>
+ #include <kern/pms.h>
+ #include <ppc/rtclock.h>
++#include <ppc/memory_handover.h>
+ 
+ #include <pexpert/pexpert.h>
+ 
+ extern unsigned int mckFlags;
+-extern vm_offset_t	intstack;
+-extern vm_offset_t	debstack;  
+ 
+ extern unsigned int extPatchMCK;
+ extern unsigned int extPatch32;
+@@ -130,6 +129,34 @@ void	ppc_init_cpu(
+ 			struct per_proc_info *proc_info);
+ 
+ 	
++/*
++ *		What the kernel was started on and with: the processor, its thread, and all memory as the firmware layer hands it over.
++ *		Translation is still off.
++ */
++
++static void
++ppc_init_report(void)
++{
++#ifdef __ppc64__
++	struct memory_list	banks, in_use;
++	uint64_t			msr, pir;
++
++	__asm__ volatile("mfmsr %0" : "=r" (msr));
++	__asm__ volatile("mfspr %0,1023" : "=r" (pir));
++
++	printf("Processor version %08X, thread 0x%llX, MSR %016llX, stack at %p\n",
++		mfpvr(), pir, msr, __builtin_frame_address(0));
++
++	if(!memory_handover(&banks, &in_use)) {
++		if(BootProcInfo.pf.Available & pfPower8) panic("The device tree does not say what memory there is\n");
++		return;											/* A 970's firmware has no such node */
++	}
++
++	printf("Memory: %llu bytes in %u banks, %llu bytes free, %u ranges in use\n",
++		memory_handover_size(&banks), banks.count, memory_handover_free(&banks, &in_use), in_use.count);
++#endif
++}
++
+ /*
+  *		Routine:		ppc_init
+  *		Function:
+@@ -156,8 +183,7 @@ ppc_init(
+ 	BootProcInfo.cpu_number = 0;
+ 	BootProcInfo.cpu_flags = 0;
+ 	BootProcInfo.istackptr = 0;							/* we're on the interrupt stack */
+-	BootProcInfo.intstack_top_ss = (vm_offset_t)&intstack + INTSTACK_SIZE - FM_SIZE;
+-	BootProcInfo.debstack_top_ss = (vm_offset_t)&debstack + kernel_stack_size - FM_SIZE;
++	/* start.s has set intstack_top_ss and debstack_top_ss: the stacks may lie where the compiler cannot form an address */
+ 	BootProcInfo.debstackptr = BootProcInfo.debstack_top_ss;
+ 	BootProcInfo.interrupts_enabled = 0;
+ 	BootProcInfo.pending_ast = AST_NONE;
+@@ -203,6 +229,8 @@ ppc_init(
+       
+ 	PE_init_platform(FALSE, args);						/* Get platform expert set up */
+ 
++	ppc_init_report();									/* The first lines */
++
+ 	if (!PE_parse_boot_argn("novmx", &novmx, sizeof (novmx))) novmx=0;	/* Special run without VMX? */
+ 	if(novmx) {											/* Yeah, turn it off */
+ 		BootProcInfo.pf.Available &= ~pfAltivec;		/* Turn off Altivec available */
+@@ -256,7 +284,7 @@ ppc_init(
+ 
+ 	ppc_vm_init(xmaxmem, args);
+ 	
+-	if(BootProcInfo.pf.Available & pf64Bit) {			/* Are we on a 64-bit machine */
++	if((BootProcInfo.pf.Available & (pf64Bit | pfPower8)) == pf64Bit) {			/* Are we on a 64-bit machine */
+ 		
+ 		if(!wcte) {
+ 			(void)ml_scom_read(GUSModeReg << 8, &scdata);	/* Get GUS mode register */
+@@ -290,7 +318,7 @@ ppc_init_cpu(
+ 
+ 	proc_info->cpu_flags &= ~SleepState;
+ 
+-	if((BootProcInfo.pf.Available & pf64Bit) && !wcte) {	/* Should we disable the store gather timer? */
++	if((BootProcInfo.pf.Available & (pf64Bit | pfPower8)) == pf64Bit && !wcte) {	/* Should we disable the store gather timer? */
+ 		(void)ml_scom_read(GUSModeReg << 8, &scdata);	/* Get GUS mode register */
+ 		scdata = scdata | GUSMstgttoff;					/* Disable the NCU store gather timer */
+ 		(void)ml_scom_write(GUSModeReg << 8, scdata);	/* Get GUS mode register */

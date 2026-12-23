@@ -1,0 +1,110 @@
+The kernel's console on OPAL's, from the first printf on. A machine without a Mac I/O controller has no serial chip to look for.
+--- a/osfmk/console/ppc/serial_console.c
++++ b/osfmk/console/ppc/serial_console.c
+@@ -50,6 +50,7 @@
+ #include <ppc/proc_reg.h>
+ #include <ppc/cpu_internal.h>
+ #include <ppc/exception.h>
++#include <ppc/opal.h>
+ #include <pexpert/pexpert.h>
+ 
+ /*
+@@ -124,9 +125,26 @@ void console_per_proc_free(void *per_proc_cbfr)
+ 		kfree(per_proc_cbfr, sizeof(ppcbfr_t));
+ }
+ 
++/*
++ * All the kernel prints comes through here.  OPAL's console, where there is one, is the machine's serial line: it gets all of it
++ * beside the screen, and in place of the Mac's serial chip.
++ */
++static void _cnputs(const char *s, unsigned int length)
++{
++	unsigned int	i;
++
++	if (opal_console) {
++		opal_console_write(s, length);
++		if (cons_ops_index == SERIAL_CONS_OPS)
++			return;
++	}
++	for (i = 0; i < length; i++)
++		cons_ops[cons_ops_index].putc(console_unit, console_chan, s[i]);
++}
++
+ static void _cnputc(char c)
+ {
+-	cons_ops[cons_ops_index].putc(console_unit, console_chan, c);
++	_cnputs(&c, 1);
+ }
+ 
+ void cnputc_unbuffered(char c) {
+@@ -153,7 +171,7 @@ void cnputcusr(char c) {										/* Echo input character directly */
+ void
+ cnputc(char c)
+ {
+-	unsigned int				oldpend, i, cpu, ourbit, sccpu;
++	unsigned int				oldpend, cpu, ourbit, sccpu;
+ 	struct per_proc_info		*procinfo;
+ 	ppcbfr_t					*cbfr, *cbfr_cpu;
+ 	spl_t 						s;
+@@ -264,9 +282,7 @@ cnputc(char c)
+ 					}
+ #endif
+ 					
+-					for(i=0; i<cbfr_cpu->pos; i++) {				/* Do the whole buffer */
+-						_cnputc(cbfr_cpu->buffer[i]);	 			/* Write it */
+-					}
++					_cnputs(cbfr_cpu->buffer, cbfr_cpu->pos);		/* Write the whole buffer */
+ 					
+ 					if(cbfr_cpu->buffer[cbfr_cpu->pos-1]!='\r') {	/* Was the last character a return? */
+ 						cbfr_cpu->noprompt = 1;						/* Remember not to prompt */
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -798,12 +798,14 @@ printf(const char *fmt, ...)
+ void
+ consdebug_putc(char c)
+ {
+-	if ((debug_mode && !disable_debug_output) || !disableConsoleOutput)
++	boolean_t shown = (debug_mode && !disable_debug_output) || !disableConsoleOutput;
++
++	if (shown)
+ 		cnputc(c);
+ 
+ 	debug_putc(c);
+ 
+-	if (!console_is_serial())
++	if (!console_is_serial() && !(shown && PE_kputc == cnputc))	/* Not twice on one console */
+ 		if (!disable_serial_output)
+ 			PE_kputc(c);
+ }
+--- a/pexpert/ppc/pe_identify_machine.c
++++ b/pexpert/ppc/pe_identify_machine.c
+@@ -140,8 +140,7 @@ vm_offset_t get_io_base_addr(void)
+ 	return *(address+2);
+     }
+   
+-  panic("Can't find this machine's io base address\n");
+-  return 0;
++  return 0;	/* This machine has no Mac I/O controller */
+ }
+ 
+ vm_offset_t PE_find_scc(void)
+--- a/pexpert/ppc/pe_init.c
++++ b/pexpert/ppc/pe_init.c
+@@ -41,6 +41,7 @@
+ 
+ 
+ /* extern references */
++extern void opal_init(void);			/* osfmk/ppc/opal.h */
+ void pe_identify_machine(void);
+ 
+ /* private globals */
+@@ -175,6 +176,9 @@ void PE_init_platform(boolean_t vm_initialized, void *_args)
+              * can be used..
+              */
+             DTInit(PE_state.deviceTreeHead);
++
++            /* The serial line of a POWER8 speaks from here on */
++            opal_init();
+ 	
+             /* Setup gPEClockFrequencyInfo */
+             pe_identify_machine();

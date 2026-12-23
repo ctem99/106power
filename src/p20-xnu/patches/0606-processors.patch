@@ -1,0 +1,188 @@
+Starting and signalling processors with addresses of 64 bits: the words of the reset handler, a signal's two parameters.
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -64,6 +64,13 @@
+ unsigned int		real_ncpus = 1;
+ unsigned int		max_ncpus  = MAX_CPUS;
+ 
++/* A physical write of the size of an address */
++#ifdef __ppc64__
++#define ml_phys_write_vm(paddr, data)	ml_phys_write_double((paddr), (data))
++#else
++#define ml_phys_write_vm(paddr, data)	ml_phys_write((paddr), (data))
++#endif
++
+ decl_simple_lock_data(static,rht_lock);
+ 
+ static unsigned int	rht_state = 0;
+@@ -232,7 +239,7 @@ cpu_per_proc_alloc(
+ 
+ 	/* Set physical address of the second page */
+ 	proc_info->pp2ndPage = (addr64_t)pmap_find_phys(kernel_pmap,
+-				((addr64_t)(unsigned int)proc_info) + 0x1000)
++				((addr64_t)(uintptr_t)proc_info) + 0x1000)
+ 			       << PAGE_SHIFT;
+ 	proc_info->next_savearea = (uint64_t)save_get_init();
+ 	proc_info->pf = BootProcInfo.pf;
+@@ -285,7 +292,7 @@ cpu_per_proc_register(
+ 	
+ 	proc_info->cpu_number = cpu;
+ 	PerProcTable[cpu].ppe_vaddr = proc_info;
+-	PerProcTable[cpu].ppe_paddr = (addr64_t)pmap_find_phys(kernel_pmap, (addr64_t)(unsigned int)proc_info) << PAGE_SHIFT;
++	PerProcTable[cpu].ppe_paddr = (addr64_t)pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)proc_info) << PAGE_SHIFT;
+ 	eieio();
+ 	return KERN_SUCCESS;
+ }
+@@ -340,9 +347,9 @@ cpu_start(
+ 
+ 			ml_phys_write((vm_offset_t)&ResetHandler + 0,
+ 					  RESET_HANDLER_START);
+-			ml_phys_write((vm_offset_t)&ResetHandler + 4,
++			ml_phys_write_vm((vm_offset_t)&ResetHandler.call_paddr,
+ 					  (vm_offset_t)_start_cpu);
+-			ml_phys_write((vm_offset_t)&ResetHandler + 8,
++			ml_phys_write_vm((vm_offset_t)&ResetHandler.arg__paddr,
+ 					  (vm_offset_t)&PerProcTable[cpu]);
+ 		}
+ /*
+@@ -448,9 +455,9 @@ cpu_sleep(
+ 		if (proc_info->start_paddr == EXCEPTION_VECTOR(T_RESET)) {
+ 			ml_phys_write((vm_offset_t)&ResetHandler + 0,
+ 					  RESET_HANDLER_START);
+-			ml_phys_write((vm_offset_t)&ResetHandler + 4,
++			ml_phys_write_vm((vm_offset_t)&ResetHandler.call_paddr,
+ 					  (vm_offset_t)_start_cpu);
+-			ml_phys_write((vm_offset_t)&ResetHandler + 8,
++			ml_phys_write_vm((vm_offset_t)&ResetHandler.arg__paddr,
+ 					  (vm_offset_t)&PerProcTable[master_cpu]);
+ 
+ 			__asm__ volatile("sync");
+@@ -500,8 +507,8 @@ kern_return_t
+ cpu_signal(
+ 	int target, 
+ 	int signal, 
+-	unsigned int p1, 
+-	unsigned int p2)
++	uintptr_t p1, 
++	uintptr_t p2)
+ {
+ 
+ 	unsigned int				holdStat;
+@@ -543,7 +550,7 @@ cpu_signal(
+ 	
+ 	if((busybitset == 0) && 
+ 	   (!hw_lock_mbits(&tpproc->MPsigpStat, MPsigpMsgp, 0, MPsigpBusy, 
+-	   (gPEClockFrequencyInfo.timebase_frequency_hz >> 11)))) {	/* Try to lock the message block with a .5ms timeout */
++	   (unsigned int)(gPEClockFrequencyInfo.timebase_frequency_hz >> 11)))) {	/* Try to lock the message block with a .5ms timeout */
+ 		mpproc->hwCtr.numSIGPtimo++;				/* Account for timeouts */
+ 		return KERN_FAILURE;						/* Timed out, take your ball and go home... */
+ 	}
+@@ -576,7 +583,8 @@ cpu_signal(
+ void 
+ cpu_signal_handler(void)
+ {
+-	unsigned int holdStat, holdParm0, holdParm1, holdParm2;
++	unsigned int holdStat, holdParm0;
++	uintptr_t holdParm1, holdParm2;
+ 	unsigned int *parmAddr;
+ 	struct per_proc_info	*proc_info;
+ 	int cpu;
+@@ -589,7 +597,7 @@ cpu_signal_handler(void)
+  *	Since we've been signaled, wait about 31 ms for the signal lock to pass
+  */
+ 	if(!hw_lock_mbits(&proc_info->MPsigpStat, (MPsigpMsgp | MPsigpAck), (MPsigpBusy | MPsigpPass),
+-	  (MPsigpBusy | MPsigpPass | MPsigpAck), (gPEClockFrequencyInfo.timebase_frequency_hz >> 5))) {
++	  (MPsigpBusy | MPsigpPass | MPsigpAck), (unsigned int)(gPEClockFrequencyInfo.timebase_frequency_hz >> 5))) {
+ 		panic("cpu_signal_handler: Lock pass timed out\n");
+ 	}
+ 	
+@@ -655,11 +663,11 @@ cpu_signal_handler(void)
+ 
+ 						case CPRQsps:
+ 							{
+-							ml_set_processor_speed_slave(holdParm2);
++							ml_set_processor_speed_slave((unsigned long)holdParm2);
+ 							return;
+ 						}
+ 						default:
+-							panic("cpu_signal_handler: unknown CPU request - %08X\n", holdParm1);
++							panic("cpu_signal_handler: unknown CPU request - %08X\n", (unsigned int)holdParm1);
+ 							return;
+ 					}
+ 					
+@@ -716,7 +724,7 @@ cpu_sync_timebase(
+ 	syncClkSpot.done = FALSE;
+ 
+ 	while (cpu_signal(master_cpu, SIGPcpureq, CPRQtimebase,
+-							(unsigned int)&syncClkSpot) != KERN_SUCCESS)
++							(uintptr_t)&syncClkSpot) != KERN_SUCCESS)
+ 		continue;
+ 
+ 	while (syncClkSpot.avail == FALSE)
+@@ -728,7 +736,7 @@ cpu_sync_timebase(
+ 	 * We do the following to keep the compiler from generating extra stuff 
+ 	 * in tb set part
+ 	 */
+-	tbu = syncClkSpot.abstime >> 32;
++	tbu = (uint32_t)(syncClkSpot.abstime >> 32);
+ 	tbl = (uint32_t)syncClkSpot.abstime;
+ 
+ 	mttb(0);
+@@ -996,12 +1004,12 @@ cpu_info(
+ 					  return(KERN_FAILURE);
+ 				  
+ 					oldlevel = ml_set_interrupts_enabled(FALSE);    /* disable interrupts */
+-					PERFMON_MMCR0(perf_regs) = mfmmcr0();
+-					PERFMON_PMC1(perf_regs)  = mfpmc1();
+-					PERFMON_PMC2(perf_regs)  = mfpmc2();
+-					PERFMON_MMCR1(perf_regs) = mfmmcr1();
+-					PERFMON_PMC3(perf_regs)  = mfpmc3();
+-					PERFMON_PMC4(perf_regs)  = mfpmc4();
++					PERFMON_MMCR0(perf_regs) = (unsigned int)mfmmcr0();
++					PERFMON_PMC1(perf_regs)  = (unsigned int)mfpmc1();
++					PERFMON_PMC2(perf_regs)  = (unsigned int)mfpmc2();
++					PERFMON_MMCR1(perf_regs) = (unsigned int)mfmmcr1();
++					PERFMON_PMC3(perf_regs)  = (unsigned int)mfpmc3();
++					PERFMON_PMC4(perf_regs)  = (unsigned int)mfpmc4();
+ 					ml_set_interrupts_enabled(oldlevel);     /* enable interrupts */
+ 		
+ 					*count = PROCESSOR_PM_REGS_COUNT_POWERPC_750;
+@@ -1014,13 +1022,13 @@ cpu_info(
+ 					  return(KERN_FAILURE);
+ 				  
+ 					oldlevel = ml_set_interrupts_enabled(FALSE);    /* disable interrupts */
+-					PERFMON_MMCR0(perf_regs) = mfmmcr0();
+-					PERFMON_PMC1(perf_regs)  = mfpmc1();
+-					PERFMON_PMC2(perf_regs)  = mfpmc2();
+-					PERFMON_MMCR1(perf_regs) = mfmmcr1();
+-					PERFMON_PMC3(perf_regs)  = mfpmc3();
+-					PERFMON_PMC4(perf_regs)  = mfpmc4();
+-					PERFMON_MMCR2(perf_regs) = mfmmcr2();
++					PERFMON_MMCR0(perf_regs) = (unsigned int)mfmmcr0();
++					PERFMON_PMC1(perf_regs)  = (unsigned int)mfpmc1();
++					PERFMON_PMC2(perf_regs)  = (unsigned int)mfpmc2();
++					PERFMON_MMCR1(perf_regs) = (unsigned int)mfmmcr1();
++					PERFMON_PMC3(perf_regs)  = (unsigned int)mfpmc3();
++					PERFMON_PMC4(perf_regs)  = (unsigned int)mfpmc4();
++					PERFMON_MMCR2(perf_regs) = (unsigned int)mfmmcr2();
+ 					ml_set_interrupts_enabled(oldlevel);     /* enable interrupts */
+ 		
+ 					*count = PROCESSOR_PM_REGS_COUNT_POWERPC_7400;
+@@ -1152,7 +1160,7 @@ cpu_threadtype(void)
+  */
+ 
+ int32_t
+-cpu_broadcast(uint32_t *synch, broadcastFunc func, uint32_t parm)
++cpu_broadcast(uint32_t *synch, broadcastFunc func, uintptr_t parm)
+ {
+ 	int failsig;
+ 	unsigned int cpu, ocpu;
+@@ -1169,7 +1177,7 @@ cpu_broadcast(uint32_t *synch, broadcastFunc func, uint32_t parm)
+ 			
+ 			if(ocpu == cpu)	continue;			/* If we talk to ourselves, people will wonder... */
+ 			
+-			if(KERN_SUCCESS != cpu_signal(ocpu, SIGPcall, (uint32_t)func, parm)) {	/* Call the function on the other processor */
++			if(KERN_SUCCESS != cpu_signal(ocpu, SIGPcall, (uintptr_t)func, parm)) {	/* Call the function on the other processor */
+ 				failsig++;				/* Count failed signals */
+ 			}
+ 		}
