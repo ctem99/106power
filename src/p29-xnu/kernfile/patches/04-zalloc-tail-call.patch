@@ -1,0 +1,15 @@
+A call the compiler cannot make a tail call on PowerPC.
+
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -6368,7 +6368,10 @@
+ 		}
+ 	}
+ 
++#if !defined(__powerpc64__)
++	/* there a call that may leave the module restores the TOC after it */
+ 	__attribute__((musttail))
++#endif
+ 	return zalloc_item(zone, zstats, flags);
+ }
+ 
