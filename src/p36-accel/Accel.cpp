@@ -262,6 +262,33 @@ bool org_106power_Accel::screen(AccelPixels *pixels, UInt32 *width, UInt32 *heig
 	return *width != 0;
 }
 
+IOReturn org_106power_Accel::copyScreen(org_106power_AccelBuffer **store, AccelSurfaceShape *shape)
+{
+	org_106power_AccelBuffer *buffer;
+
+	bzero(shape, sizeof(*shape));
+	if (!screen(&shape->pixels, &shape->width, &shape->height))
+		return kIOReturnNotReady;
+	/* buffers start with a page */
+	if (shape->pixels.address & (kAccelPageBytes - 1))
+		return kIOReturnNotAligned;
+	buffer = new org_106power_AccelBuffer;
+	if (!buffer || !buffer->init()) {
+		if (buffer)
+			buffer->release();
+		return kIOReturnNoMemory;
+	}
+	buffer->domain = kAccelVideo;
+	buffer->address = shape->pixels.address;
+	buffer->offset = buffer->address - layout()->videoBase;
+	buffer->size = ((UInt64)shape->pixels.pitch * shape->height + kAccelPageBytes - 1) & ~(UInt64)(kAccelPageBytes - 1);
+	buffer->fence = fChip->completed();
+	buffer->owners = 1;
+	buffer->lent = true;
+	*store = buffer;
+	return kIOReturnSuccess;
+}
+
 /* buffers */
 
 org_106power_AccelBuffer *org_106power_Accel::allocateLocked(UInt32 domain, UInt64 size, UInt64 align)
@@ -302,6 +329,7 @@ org_106power_AccelBuffer *org_106power_Accel::allocateLocked(UInt32 domain, UInt
 	buffer->size = size;
 	buffer->fence = fChip->completed();
 	buffer->owners = 1;
+	buffer->lent = false;
 	if (domain == kAccelVideo) {
 		buffer->address = l->videoBase + buffer->offset;
 		return buffer;
@@ -333,7 +361,7 @@ void org_106power_Accel::destroy(org_106power_AccelBuffer *buffer)
 		}
 		fSystem.release(buffer->offset);
 		buffer->memory->release();
-	} else
+	} else if (!buffer->lent)
 		fVideo.release(buffer->offset);
 	buffer->release();
 }

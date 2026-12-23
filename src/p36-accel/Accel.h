@@ -40,6 +40,7 @@ public:
 	UInt64 address, size;	/* the card's */
 	UInt32 fence;		/* the last one that may use it */
 	UInt32 owners;		/* releaseBuffer calls until it goes */
+	bool lent;		/* the screen's memory, which is in no heap */
 	org_106power_AccelMemory *memory;	/* kAccelSystem */
 	org_106power_AccelBuffer *next;		/* waiting for its fence */
 };
@@ -94,6 +95,8 @@ public:
 
 	/* the screen as it is scanned out; false without one */
 	bool screen(AccelPixels *pixels, UInt32 *width, UInt32 *height);
+	/* its memory as a buffer, with a reference for the caller */
+	IOReturn copyScreen(org_106power_AccelBuffer **store, AccelSurfaceShape *shape);
 
 	const AccelLayout *layout() const { return fChip->layout(); }
 	const char *chipName() const { return fChip->name(); }

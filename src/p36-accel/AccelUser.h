@@ -15,7 +15,7 @@
 
 enum {
 	kAccelClientType = 0x31303670,	/* '106p'; type 0 (kIOAccelSurfaceClientType) is a surface of IOAccelSurfaceConnect.h */
-	kAccelUserVersion = 1
+	kAccelUserVersion = 2
 };
 
 /* selectors: scalars in, structure in -> scalars out, structure out */
@@ -31,6 +31,7 @@ enum {
 	kAccelFill,		/* struct AccelUserFill, rectangles -> fence */
 	kAccelCopy,		/* struct AccelUserCopy, rectangles -> fence */
 	kAccelSurfaceBuffer,	/* a surface's window number -> struct AccelUserSurface; a handle to be freed */
+	kAccelScreenBuffer,	/* -> struct AccelUserSurface of the screen as it is scanned out; a handle to be freed */
 	kAccelSelectors
 };
 
@@ -103,6 +104,7 @@ struct AccelUserSurface {
 	uint32_t width, height, pitch, bytes;
 	int32_t screenX, screenY;	/* where its first pixel is shown */
 	uint32_t zero;
+	uint64_t address;		/* the card's, of the first pixel: the same store has the same one while a handle is kept */
 };
 
 #endif

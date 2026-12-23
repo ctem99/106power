@@ -88,6 +88,7 @@ IOReturn org_106power_AccelClient::externalMethod(uint32_t selector, IOExternalM
 		{0, 1, true, 0},			/* kAccelFill */
 		{0, 1, true, 0},			/* kAccelCopy */
 		{1, 0, false, sizeof(AccelUserSurface)},	/* kAccelSurfaceBuffer */
+		{0, 0, false, sizeof(AccelUserSurface)},	/* kAccelScreenBuffer */
 	};
 
 	if (!fAccel || isInactive())
@@ -110,6 +111,7 @@ IOReturn org_106power_AccelClient::externalMethod(uint32_t selector, IOExternalM
 	case kAccelFill: return fill(a);
 	case kAccelCopy: return copy(a);
 	case kAccelSurfaceBuffer: return surfaceBuffer(a);
+	case kAccelScreenBuffer: return screenBuffer(a);
 	}
 	return kIOReturnUnsupported;
 }
@@ -453,16 +455,9 @@ IOReturn org_106power_AccelClient::copy(IOExternalMethodArguments *a)
 	return result;
 }
 
-/* the surface's store as it is now: after a change of its size the program asks again */
-IOReturn org_106power_AccelClient::surfaceBuffer(IOExternalMethodArguments *a)
+/* a handle for the caller of a buffer that is not its own; the reference on it goes along */
+IOReturn org_106power_AccelClient::lend(org_106power_AccelBuffer *store, const AccelSurfaceShape *shape, AccelUserSurface *out)
 {
-	AccelUserSurface *out = (AccelUserSurface *)a->structureOutput;
-	org_106power_AccelBuffer *store;
-	AccelSurfaceShape shape;
-	IOReturn result = fAccel->copySurface((SInt32)a->scalarInput[0], 0, &store, &shape);
-
-	if (result != kIOReturnSuccess)
-		return result;
 	bzero(out, sizeof(*out));
 	IOLockLock(fLock);
 	out->handle = add(store);
@@ -471,11 +466,31 @@ IOReturn org_106power_AccelClient::surfaceBuffer(IOExternalMethodArguments *a)
 		fAccel->releaseBuffer(store);
 		return kIOReturnNoResources;
 	}
-	out->width = shape.width;
-	out->height = shape.height;
-	out->pitch = shape.pixels.pitch;
-	out->bytes = shape.pixels.bytes;
-	out->screenX = shape.screenX;
-	out->screenY = shape.screenY;
+	out->width = shape->width;
+	out->height = shape->height;
+	out->pitch = shape->pixels.pitch;
+	out->bytes = shape->pixels.bytes;
+	out->screenX = shape->screenX;
+	out->screenY = shape->screenY;
+	out->address = shape->pixels.address;
 	return kIOReturnSuccess;
+}
+
+/* the surface's store as it is now: after a change of its size the program asks again */
+IOReturn org_106power_AccelClient::surfaceBuffer(IOExternalMethodArguments *a)
+{
+	org_106power_AccelBuffer *store;
+	AccelSurfaceShape shape;
+	IOReturn result = fAccel->copySurface((SInt32)a->scalarInput[0], 0, &store, &shape);
+
+	return result == kIOReturnSuccess ? lend(store, &shape, (AccelUserSurface *)a->structureOutput) : result;
+}
+
+IOReturn org_106power_AccelClient::screenBuffer(IOExternalMethodArguments *a)
+{
+	org_106power_AccelBuffer *store;
+	AccelSurfaceShape shape;
+	IOReturn result = fAccel->copyScreen(&store, &shape);
+
+	return result == kIOReturnSuccess ? lend(store, &shape, (AccelUserSurface *)a->structureOutput) : result;
 }

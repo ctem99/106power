@@ -1,0 +1,16 @@
+r300: clear_texture
+
+The driver had none, and the frontend of the OpenGL bundle clears its new buffers with it: Mesa's own, by the draws that
+clear_render_target and clear_depth_stencil make.
+SPDX-License-Identifier: MIT
+
+--- a/src/gallium/drivers/r300/r300_blit.c
++++ b/src/gallium/drivers/r300/r300_blit.c
+@@ -919,6 +919,7 @@
+     r300->context.clear = r300_clear;
+     r300->context.clear_render_target = r300_clear_render_target;
+     r300->context.clear_depth_stencil = r300_clear_depth_stencil;
++    r300->context.clear_texture = u_default_clear_texture;
+     r300->context.resource_copy_region = r300_resource_copy_region;
+     r300->context.blit = r300_blit;
+     r300->context.flush_resource = r300_flush_resource;

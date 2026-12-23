@@ -1,0 +1,257 @@
+From: 106power
+Subject: [PATCH] the bundle with r300 over RadeonAccel.kext, and in Mac OS X 10.5.4
+
+Origin: 106power P36
+Applies to: Firebrand (https://github.com/jbettcher-wg/firebrand), commit 8e91246, MIT licence, after 0001
+
+With gallium's r300 in the build the bundle is linked with it and with r300_target.c, in the place of rdn_target.c and
+Firebrand's kext. There the kernel makes the store of a window's surface when the window server tells its shape
+(rdn_target_surface_kernel), and the bundle takes it as it is. rdn_engine.h gets the places in the engine of 10.5.4.
+---
+diff --git a/radeonni/gld/gen_dispatch.py b/radeonni/gld/gen_dispatch.py
+index 881d8d2..6de28cd 100644
+--- a/radeonni/gld/gen_dispatch.py
++++ b/radeonni/gld/gen_dispatch.py
+@@ -2787,6 +2787,8 @@ static void *byname_function(const char *name)
+  * X1", "ATI Radeon ", "NVIDIA GeForce ", "Intel ", ...); one it does not
+  * know gets no buffer formats and a speed of 0, and it filters on the CPU.
+  */
++const char *rdn_target_renderer(void);
++
+ static const char *renderer_name(void)
+ {
+ 	static const char *name;
+@@ -2798,7 +2800,7 @@ static const char *renderer_name(void)
+ 		/* RDN_RENDERER= (empty): Mesa's own name. Else the default is the
+ 		 * name Core Image knows (the user's decision, 2026-10-08). */
+ 		if (!name && (!rdn_ws_no_core_image()))
+-			name = "ATI Radeon HD 7570";
++			name = rdn_target_renderer();
+ 		if (name && !*name)
+ 			name = NULL;
+ 		if (name)
+diff --git a/radeonni/gld/rdn_engine.h b/radeonni/gld/rdn_engine.h
+index dcf1291..1e4c5af 100644
+--- a/radeonni/gld/rdn_engine.h
++++ b/radeonni/gld/rdn_engine.h
+@@ -11,6 +11,11 @@
+  *     gldCreateContext's sixth argument points rend+0x360.
+  *   10.5.8 (Darwin 9.8): the same offsets, but 757 dispatch entries;
+  *     CoreGraphics stores CGLContextObj->priv at context+0xbd8.
++ *   10.5.4 (Darwin 9.4): pointer to the application's table at rend+0x5c58,
++ *     driver table at rend+0x5c98, 759 entries (CGLContextObj->priv at
++ *     context+0xbe0); in 64 bits 0x6550, 0x65b0 and 759. From the
++ *     instructions of gliCreateContext and _CGLCreateContext, read beside
++ *     those of 10.5.8, which give the numbers above.
+  *   10.5.9 (Darwin 9.9): pointer to the application's table at rend+0x5c78,
+  *     driver table at rend+0x5cc4 (42 words), 759 entries in the table
+  *     (the 10.5 SDK's header declares 759); gldCreateContext's sixth
+@@ -47,6 +52,15 @@ static inline const struct rdn_engine_layout *rdn_engine_layout(void)
+ 	static const struct rdn_engine_layout tiger = {
+ 		"10.4", 0x4698, 0x18, 684, 33, 24, 0x360
+ 	};
++#ifdef __LP64__
++	static const struct rdn_engine_layout leopard_1054 = {
++		"10.5.4", 0x65b0, 0x60, 759, 42, -1, 0x7b0
++	};
++#else
++	static const struct rdn_engine_layout leopard_1054 = {
++		"10.5.4", 0x5c98, 0x40, 759, 42, -1, 0x780
++	};
++#endif
+ #ifdef __LP64__
+ 	/* Measured on 9.8: app table at 0x6570; gliCreateContext passes rend+0x7b0. */
+ 	static const struct rdn_engine_layout leopard_1058 = {
+@@ -69,7 +83,9 @@ static inline const struct rdn_engine_layout *rdn_engine_layout(void)
+ 		major = 0;
+ 		if (uname(&u) == 0) {
+ 			major = atoi(u.release);
+-			if (!strncmp(u.release, "9.8.", 4))
++			if (!strncmp(u.release, "9.4.", 4))
++				leopard_minor = 4;
++			else if (!strncmp(u.release, "9.8.", 4))
+ 				leopard_minor = 8;
+ 			else if (!strncmp(u.release, "9.9.", 4))
+ 				leopard_minor = 9;
+@@ -81,6 +97,8 @@ static inline const struct rdn_engine_layout *rdn_engine_layout(void)
+ #else
+ 		return &tiger;
+ #endif
++	if (major == 9 && leopard_minor == 4)
++		return &leopard_1054;
+ 	if (major == 9 && leopard_minor == 8)
+ 		return &leopard_1058;
+ 	if (major == 9 && leopard_minor == 9)
+diff --git a/radeonni/gld/rdn_mesa.c b/radeonni/gld/rdn_mesa.c
+index 2d37c19..12e0c96 100644
+--- a/radeonni/gld/rdn_mesa.c
++++ b/radeonni/gld/rdn_mesa.c
+@@ -1455,6 +1455,36 @@ static void surface_store(struct context *c, uint32_t width, uint32_t height)
+ 		else if (!s->id && !empty)
+ 			empty = s;
+ 	}
++	if (rdn_target_surface_kernel()) {
++		/* Not there, or of another size, until the window server has told the shape: then the next present asks again. */
++		if (!rdn_target_surface_query((uint32_t)c->surface, info, &found) || !found ||
++		    !info[2] || info[3] != width || info[4] != height)
++			goto out;
++		if (!store)
++			store = empty;
++		if (!store) {
++			store = calloc(1, sizeof(*store));
++			if (!store)
++				goto out;
++			store->next = surface_stores;
++			surface_stores = store;
++		}
++		if (store->id != c->surface || store->offset != info[1])
++			rdn_log("surface 0x%x: the kernel's store %ux%u at 0x%x, %u bytes a line", (unsigned)c->surface,
++				(unsigned)width, (unsigned)height, (unsigned)info[1], (unsigned)info[2]);
++		store->id = (uint32_t)c->surface;
++		store->offset = info[1];
++		store->row_bytes = info[2];
++		store->width = width;
++		store->height = height;
++		store->gl_attached = 1;
++		c->store_offset = store->offset;
++		c->store_row_bytes = store->row_bytes;
++		c->store_width = width;
++		c->store_height = height;
++		c->stored = 1;
++		goto out;
++	}
+ 	if (store && (store->width != width || store->height != height)) {
+ 		if (c->mesa && OSMesaGetCurrentContext() == c->mesa)
+ 			OSMesaFlushRender(c->mesa, GL_TRUE);
+@@ -2726,8 +2756,8 @@ void rdn_mesa_early(void *gld_ctx)
+ 	 */
+ 	if (!c || !c->early_rend || c->type)
+ 		return;
+-	/* Leopard 10.5.8 publishes the GL table after gldCreateContext returns. */
+-	if (rdn_engine_layout() && !strcmp(rdn_engine_layout()->os, "10.5.8") &&
++	/* Leopard 10.5.4 and 10.5.8 publish the GL table after gldCreateContext returns. */
++	if (rdn_engine_layout() && (!strcmp(rdn_engine_layout()->os, "10.5.8") || !strcmp(rdn_engine_layout()->os, "10.5.4")) &&
+ 	    !c->early_ready) {
+ 		static void *(*get_current)(void);
+ 		void *current;
+@@ -3751,6 +3781,8 @@ void rdn_mesa_present(void *gld_ctx)
+ 		return;
+ 	fps_count();
+ 	hitch_frame();
++	if (c->type == DRAWABLE_SURFACE && !c->stored && rdn_target_surface_kernel())
++		c->bound = 0;
+ 	/* A direct surface may have moved or been covered; stored surfaces only resize. */
+ 	if (c->rend != rdn_current_rend || !c->bound ||
+ 	    memcmp(&d, &c->drawable, sizeof(d)) != 0 ||
+diff --git a/radeonni/mesa/frontend/osmesa.c b/radeonni/mesa/frontend/osmesa.c
+index 73b258b..8c6edc3 100644
+--- a/radeonni/mesa/frontend/osmesa.c
++++ b/radeonni/mesa/frontend/osmesa.c
+@@ -1575,6 +1575,19 @@ OSMesaCreateContextAttribs(const int *attribList, OSMesaContext sharelist)
+    else if (depthBits >= 16) {
+       osmesa->depth_stencil_format = PIPE_FORMAT_Z16_UNORM;
+    }
++   /* r300 has 24 bits of depth above 8 of stencil only. */
++   if (osmesa->depth_stencil_format != PIPE_FORMAT_NONE) {
++      struct pipe_screen *screen = get_st_manager()->screen;
++      const enum pipe_format format = osmesa->depth_stencil_format;
++
++      if (!screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
++                                       PIPE_BIND_DEPTH_STENCIL)) {
++         if (format == PIPE_FORMAT_Z24X8_UNORM)
++            osmesa->depth_stencil_format = PIPE_FORMAT_X8Z24_UNORM;
++         else if (format != PIPE_FORMAT_Z16_UNORM)
++            osmesa->depth_stencil_format = PIPE_FORMAT_S8_UINT_Z24_UNORM;
++      }
++   }
+ 
+    /*
+     * Create the rendering context
+diff --git a/radeonni/mesa/target/meson.build b/radeonni/mesa/target/meson.build
+index 5262c02..3fbc3e6 100644
+--- a/radeonni/mesa/target/meson.build
++++ b/radeonni/mesa/target/meson.build
+@@ -24,22 +24,35 @@ rdn_inc = [
+   inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_gallium_winsys,
+   inc_gallium_drivers, inc_amd_common,
+ ]
+-rdn_sources = [files('rdn_target.c'), rdn_device]
++rdn_r300 = with_gallium_r300
++if rdn_r300
++  # r300 over RadeonAccel.kext: another driver, winsys and kext under the same bundle.
++  rdn_sources = [files('r300_target.c', 'accel_winsys.c')]
++else
++  rdn_sources = [files('rdn_target.c'), rdn_device]
++endif
+ rdn_link_whole = [librdn_st, libglapi]
+ rdn_link_with = [libr600, libmesa, libgallium, libgalliumvl, librdnwinsys]
+ rdn_c_args = []
++if rdn_r300
++  rdn_link_with = [libr300, libmesa, libgallium, libgalliumvl]
++endif
+ if with_gallium_radeonsi
+   # GCN cards: radeonsi (ACO, no LLVM) and the AMD common code it needs.
+   rdn_link_with += radeonsi_gfx_libs + [libradeonsi, amd_common_libs, libamdgpu_addrlib, libvpe, libgm, liblanczos]
+   rdn_c_args += ['-DRDN_HAVE_RADEONSI']
+ endif
+ rdn_deps = [dep_thread, idep_mesautil, idep_nir]
++if rdn_r300
++  rdn_deps += [idep_xmlconfig]
++endif
+ if with_gallium_radeonsi
+   # radeonsi's option cache (driQueryOption*) and its driinfo header's includes.
+   rdn_deps += [idep_xmlconfig]
+   rdn_inc += [include_directories('../../drivers/radeonsi')]
+ endif
+ 
++if not rdn_r300
+ librdngl = shared_library(
+   'rdngl',
+   rdn_sources,
+@@ -73,6 +86,7 @@ shared_library(
+   dependencies : rdn_deps,
+   install : false,
+ )
++endif
+ 
+ # The OpenGL driver bundle for Mac OS X: Apple's driver interface on the
+ # outside (gld/RadeonNIGLDriver.c), Mesa inside. The dispatch glue is
+diff --git a/radeonni/mesa/target/rdn_target.c b/radeonni/mesa/target/rdn_target.c
+index d8b01c4..5ecdcb1 100644
+--- a/radeonni/mesa/target/rdn_target.c
++++ b/radeonni/mesa/target/rdn_target.c
+@@ -257,6 +257,19 @@ rdn_target_surface_init(uint32_t id, uint32_t offset, uint32_t row_bytes,
+                                    old_width, old_height, keep_old, synced);
+ }
+ 
++/* The bundle makes the stores of Firebrand's kext. */
++bool
++rdn_target_surface_kernel(void)
++{
++   return false;
++}
++
++const char *
++rdn_target_renderer(void)
++{
++   return "ATI Radeon HD 7570";
++}
++
+ bool
+ rdn_target_surface_query(uint32_t id, uint32_t info[5], bool *found)
+ {
+diff --git a/radeonni/mesa/target/rdn_target.h b/radeonni/mesa/target/rdn_target.h
+index 54fbb9d..c214d66 100644
+--- a/radeonni/mesa/target/rdn_target.h
++++ b/radeonni/mesa/target/rdn_target.h
+@@ -77,6 +77,10 @@ bool rdn_target_surface_backing_stale(uint32_t id);
+ uint32_t rdn_target_surface_list(uint32_t (*list)[5], uint32_t max);
+ /* Distinguish an empty registry from a failed query before reclaiming storage. */
+ bool rdn_target_surface_snapshot(uint32_t (*list)[5], uint32_t max, uint32_t *count);
++/* true: the kernel makes a surface's store, when the window server tells its shape, and surface_query tells it */
++bool rdn_target_surface_kernel(void);
++/* GL_RENDERER for a program that does not name its own; Core Image needs "ATI Radeon " in front */
++const char *rdn_target_renderer(void);
+ bool rdn_target_surface_query(uint32_t id, uint32_t info[5], bool *found);
+ /* The surface that is locked for reading at this moment, or 0. */
+ uint32_t rdn_target_surface_locked(void);

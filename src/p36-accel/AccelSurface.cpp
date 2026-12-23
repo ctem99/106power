@@ -99,7 +99,8 @@ IOReturn org_106power_Accel::shapeSurface(org_106power_AccelSurface *surface, co
 	if (!surface->store || surface->width != (UInt32)region->bounds.w || surface->height != (UInt32)region->bounds.h) {
 		pixels.bytes = 4;
 		pixels.pitch = (region->bounds.w * 4 + layout()->pitchAlign - 1) & ~(layout()->pitchAlign - 1);
-		store = allocateBuffer(kAccelVideo, (UInt64)pixels.pitch * region->bounds.h, 0);
+		/* a 3D driver measures its pictures in whole tiles of up to 16 lines */
+		store = allocateBuffer(kAccelVideo, (UInt64)pixels.pitch * ((region->bounds.h + 15) & ~15), 0);
 		if (!store)
 			result = kIOReturnNoMemory;
 		else {
