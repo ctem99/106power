@@ -1,0 +1,28 @@
+From: 106power
+Subject: [PATCH] target/ppc: AMR read as SPR 13
+
+Origin: 106power P6
+
+The AMR is one register with two numbers, 13 for a program and 29 for the
+system (Power ISA 2.07B, Book III-S 5.7.9). spr_write_amr writes it as 29
+for both, but a read of 13 took the place of a register 13 that nothing
+writes, so that a program always read 0. It reads 29 now.
+---
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -238,11 +238,12 @@
+      *
+      * The AMR is accessible either via SPR 13 or SPR 29.  13 is
+      * userspace accessible, 29 is privileged.  So we only need to set
+-     * the kvm ONE_REG id on one of them, we use 29
++     * the kvm ONE_REG id on one of them, we use 29. spr_read_ureg reads
++     * the register 16 above, which is 29 for 13.
+      */
+     spr_register(env, SPR_UAMR, "UAMR",
+-                 &spr_read_generic, &spr_write_amr,
+-                 &spr_read_generic, &spr_write_amr,
++                 &spr_read_ureg, &spr_write_amr,
++                 &spr_read_ureg, &spr_write_amr,
+                  0);
+     spr_register_kvm_hv(env, SPR_AMR, "AMR",
+                      SPR_NOACCESS, SPR_NOACCESS,
