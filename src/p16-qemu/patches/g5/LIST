@@ -1321,7 +1321,7 @@ left	34b008abae9063167130157c556972dec200049b	-	audio/coreaudio: pick the host d
 left	364afc7820b3fe43d417a683dfed3d7a42a768e4	-	audio/coreaudio: capture from another input when the default is passed through	the host audio backend (coreaudio), not part of the machine
 left	64d4f64eb523eed1850d6244a53bf1367ef8a41b	-	hw/usb/dev-audio: offer 44.1 kHz on the stereo settings	the USB audio device (usb-audio), not in "The machine"
 taken	6682b594535c9c46e4b6e64ef8628ccf73161bab	0137-hw-display-ati_r350-BITBLT-pitch-offset-dwords.patch	hw/display/ati_r350: BITBLT pitch/offset dwords	Graphics row: the ATI Radeon 9800 (R350) in the AGP slot
-left	917e1bd107b19230c43c54f8be5ddf85ae1678ce	-	util/qemu-timer: wake qemu_poll_ns on time on macOS	host timer precision on macOS, not part of the machine
+left	917e1bd107b19230c43c54f8be5ddf85ae1678ce	-	util/qemu-timer: wake qemu_poll_ns on time on macOS	host timer precision on macOS, not part of the machine; taken with the card-lock series (patches/card-lock/0003)
 left	9b5c5a8e18cf47c3c482574aabe2e036cdaba560	-	accel/tcg: bigger TB jump cache, retired by a generation counter	translation speed (TCG and inline host floating point and AltiVec), not part of the machine
 left	8cda671fef13df0df5e9fa1b6f5815e20d935195	-	tcg: probe the jump cache inline for PowerPC branches to computed addresses	translation speed (TCG and inline host floating point and AltiVec), not part of the machine
 left	848633b8f81f7fae871e0a8475c17d0806e26085	-	tcg: QEMU_TB_INLINE=0 turns the inline jump cache probe off	translation speed (TCG and inline host floating point and AltiVec), not part of the machine

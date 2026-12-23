@@ -1,0 +1,2956 @@
+From: 106power
+Subject: [PATCH] ppc-mac-gpu: the command thread works without the big lock
+
+Origin: 106power P36
+
+The command thread held QEMU's big lock (BQL) while it decoded the ring and
+while it waited for Metal. A processor that wrote a device register or
+delivered an interrupt waited as long, so the two worked in turns.
+
+Which lock guards what:
+
+ card lock   everything the card is made of: registers and 3D state, the
+             display mode, the replay state of the ring, the queue of fences,
+             the caches of translated pages and of programs, the statistics,
+             and the calls into the renderer. New; fair, first come first
+             served, and one thread may take it more than once. The command
+             thread holds it for a stretch of the ring and lets go between
+             two stretches when somebody waits.
+ BQL         the hardware cursor, the window's copy of the screen and the
+             console, the PCI interrupt line, changes of memory regions, and
+             a refresh of the screen between two of its steps.
+ g_rq_mtx,   the renderer's queue and its Metal state, as before.
+ g_render_lock
+ atomics     the ring's write pointer, the number of the last finished fence,
+             GEN_INT_CNTL, GEN_INT_STATUS, CRTC_STATUS and the dirty log of
+             the VRAM. The read pointer is written under the card lock and
+             read without it.
+
+Order: BQL, card lock, the renderer's locks. The command thread never takes
+the BQL; what needs it goes to a bottom half. Metal's completion handlers
+take neither lock. Reset, the end of the machine, and saving and loading the
+state stop the thread first. Without the thread (PPCGPU_CP_SYNC=1, or the
+Vulkan renderer) there is no card lock and the BQL guards all, as before.
+
+Bus-master accesses of the card carry the attribute "memory only": an address
+that is no RAM is refused, since the registers of another device would need
+the BQL.
+
+The screen: a refresh was put off up to four times while drawing was
+unfinished, so a program that draws without a pause left the window behind.
+A refresh now has three steps: the dirty log is read under the BQL; the mode
+and the rows are taken under the card lock, by the main loop when the ring is
+empty and by the command thread at the next fence when not; the pixels are
+copied to the window under the BQL. When drawing that touches these rows is
+unfinished, the GPU copies them behind it into a buffer of its own, and
+nobody waits. PPCGPU_ASYNC_PRESENT=0 waits for the GPU instead.
+
+A cheaper draw: the text of a shader program is made once and counted by
+reference, where every draw copied it twice. Vertices are read through a
+window on the guest's memory of a page at a time, where every element of
+every vertex was translated and read by itself.
+---
+--- a/hw/display/ppc_mac_gpu_metal.m
++++ b/hw/display/ppc_mac_gpu_metal.m
+@@ -33,6 +33,7 @@
+ 
+ #include "ppc_mac_gpu_renderer.h"
+ #include "r300/r300_draw.h"
++#include "r300/r300_sb.h"
+ #include "r300/r300_spirv.h"
+ #include "ppc_mac_gpu_3d_regs.h"
+ #include "ppc_mac_gpu_surface.h"
+@@ -1242,11 +1243,14 @@
+  * The render queue (implemented further down, with the R200 batch state
+  * it feeds): a lock-free ring of decoded draws, encoded by a thread that
+  * holds no QEMU lock.  g_render_lock serialises that thread against the
+- * renderer's other entry points, which the device calls under the BQL.
+- * Lock order is always BQL -> g_render_lock; the render thread takes
+- * only g_render_lock, so no cycle can form.
++ * renderer's other entry points, which the device calls with its card
++ * lock held.  Lock order is always BQL -> card lock -> g_render_lock or
++ * g_rq_mtx (these two never one inside the other); the render thread and
++ * Metal's completion threads take neither of the device's, so no cycle
++ * can form.
+  */
+ static pthread_mutex_t g_render_lock = PTHREAD_MUTEX_INITIALIZER;
++static id<MTLBuffer> g_snap_buf;     /* metal_snapshot_r200 */
+ static bool rqueue_wanted(void);
+ static bool rqueue_enabled(void);
+ static void rqueue_drain(void);
+@@ -1530,6 +1534,8 @@
+     if (!st) return;
+ 
+     rqueue_stop();
++    [g_snap_buf release];
++    g_snap_buf = nil;
+     bin_archive_serialize();
+ 
+     /* Free shadow RT buffers */
+@@ -6788,10 +6794,10 @@
+ 
+ /*
+  * --------------------------------------------------------------------
+- * Render queue: Metal encoding off the BQL.
++ * Render queue: Metal encoding off the device's lock.
+  *
+- * The CP thread parses the ring under the BQL because registers, GART
+- * translation and interrupts are QEMU state.  The Metal half of a draw
++ * The CP thread parses the ring under the device's card lock because the
++ * registers are shared with the vCPU.  The Metal half of a draw
+  * (view lookup, arena staging, the encoder, the commit) is not: it
+  * touches only this file's state and the GPU.  draw_r200/draw_r300
+  * therefore copy the decoded packet into a job and push it here, and
+@@ -6804,15 +6810,14 @@
+  * order must stay FIFO, so a draw can never be encoded on the
+  * producer's thread instead), the render thread when the ring is
+  * empty, and drain waiters until every pushed job has been encoded.
+- * A producer blocked on a full ring while holding the BQL cannot
+- * deadlock: whoever holds g_render_lock holds the BQL too, finishes
+- * without needing the queue, and the render thread drains.
++ * A producer blocked on a full ring while holding the card lock cannot
++ * deadlock: whoever holds g_render_lock finishes without needing the
++ * queue, and the render thread drains.
+  *
+- * PPCGPU_RENDER_QUEUE=0 encodes synchronously on the caller's thread,
+- * as before (the device then also keeps taking the BQL around draws).
++ * PPCGPU_RENDER_QUEUE=0 encodes synchronously on the caller's thread.
+  */
+ 
+-enum { RQ_R200 = 0, RQ_R300 = 1, RQ_COMMIT = 2 };
++enum { RQ_R200 = 0, RQ_R300 = 1, RQ_COMMIT = 2, RQ_SNAPSHOT = 3 };
+ 
+ /* Defined at the bottom of the file; rqueue_start flags it. */
+ static PPCMacGPURenderer metal_renderer;
+@@ -6837,9 +6842,11 @@
+ 
+ typedef struct RQJob {
+     int kind;
+-    void (*done)(void *, uint32_t);     /* RQ_COMMIT: the fence's completion */
++    /* RQ_COMMIT, RQ_SNAPSHOT: who is told of the batch's completion */
++    void (*done)(void *, uint32_t);
+     void *done_arg;
+     uint32_t seq;
++    uint64_t snap_lo, snap_len;         /* RQ_SNAPSHOT */
+     R200DrawPacket r200;    /* copies of verts/indices; host_data taken over */
+     R300DrawPacket r300;    /* the packet's owned buffers, taken over */
+     RQRanges ranges;
+@@ -7038,8 +7045,8 @@
+ {
+     R300DrawPacket *p = &job->r300;
+ 
+-    free(p->glsl);
+-    free(p->vs_glsl);
++    r300_text_unref(p->glsl);
++    r300_text_unref(p->vs_glsl);
+     free(p->verts);
+     free(p->vs_in);
+     free(p->vs_idx);
+@@ -7106,6 +7113,8 @@
+ static id<MTLCommandBuffer> r200_new_cb(PPCMacGPUMetalState *st);
+ static uint32_t r200_commit_as(void (*done)(void *, uint32_t), void *arg,
+                                uint32_t forced_seq);
++static void r200_snapshot_encode(PPCMacGPUMetalState *st, uint64_t lo,
++                                 uint64_t len);
+ 
+ /* Take the next job, or NULL when the ring is empty.  One consumer;
+  * g_rq_mtx held, so a range scan never sees a job in neither the cell
+@@ -7175,6 +7184,9 @@
+                 g_r200_cb = r200_new_cb(st);
+             }
+             r200_commit_as(job->done, job->done_arg, job->seq);
++        } else if (job->kind == RQ_SNAPSHOT) {
++            r200_snapshot_encode(st, job->snap_lo, job->snap_len);
++            r200_commit_as(job->done, job->done_arg, job->seq);
+         } else if (job->kind == RQ_R200) {
+             r200_draw_encode(st, st->vram_ptr, st->vram_size, &job->r200);
+         } else {
+@@ -7190,7 +7202,7 @@
+         pthread_cond_broadcast(&g_rq_idle);
+         pthread_cond_broadcast(&g_rq_space);
+         pthread_mutex_unlock(&g_rq_mtx);
+-        if (job->kind == RQ_COMMIT) {
++        if (job->kind == RQ_COMMIT || job->kind == RQ_SNAPSHOT) {
+             rq_job_release(job);
+         } else if (job->kind == RQ_R200) {
+             r200_job_free(job);
+@@ -7260,7 +7272,7 @@
+     g_rq_thread_started = true;
+     metal_renderer.draw_queue_async = true;
+     qemu_log("ppc-mac-gpu-metal: render queue on (%u draws deep, "
+-             "Metal encode off the BQL)\n", RQ_SIZE);
++             "Metal encode on its own thread)\n", RQ_SIZE);
+     return true;
+ }
+ 
+@@ -7428,6 +7440,8 @@
+ 
+ static bool metal_range_busy_r200_locked(uint64_t lo, uint64_t hi,
+                                          bool write_access);
++static bool r200_flush_locked(PPCMacGPUMetalState *st);
++static bool metal_flush_r200(void *opaque);
+ 
+ static bool metal_range_busy_r200(void *opaque, uint64_t lo, uint64_t hi,
+                                   bool write_access)
+@@ -7468,6 +7482,11 @@
+         }
+     }
+     pthread_mutex_lock(&g_render_lock);
++    if (!g_r200_cb && g_r200_inflight &&
++        g_r200_inflight.status == MTLCommandBufferStatusCompleted) {
++        /* All of it is done, though nobody has waited for it yet. */
++        r200_flush_locked(opaque);
++    }
+     bool busy = metal_range_busy_r200_locked(lo, hi, write_access);
+     pthread_mutex_unlock(&g_render_lock);
+     return busy;
+@@ -7763,13 +7782,10 @@
+         qatomic_read(&g_rq_done) != qatomic_read(&g_rq_enq)) {
+         /*
+          * Draws are still queued.  Waiting for the render thread to encode
+-         * them (rqueue_drain) while the CP thread holds the BQL starved the
+-         * vCPU: in Doom 3 the guest spent a third of its time waiting for
+-         * the lock.  Queue the commit behind them and hand back its
+-         * sequence number; the render thread commits in order and the fence
+-         * fires from the batch's completion.  (Releasing the BQL around the
+-         * wait instead is unsafe: the vCPU then changes register state
+-         * under a half-processed packet.)
++         * them (rqueue_drain) would stop the CP thread for nothing.  Queue
++         * the commit behind them and hand back its sequence number; the
++         * render thread commits in order and the fence fires from the
++         * batch's completion.
+          */
+         RQJob *job = rq_job_alloc();
+ 
+@@ -7788,6 +7804,80 @@
+     return seq;
+ }
+ 
++/*
++ * snapshot_r200: the GPU copies the rows behind everything drawn so far, so
++ * neither the caller nor the drawing waits.  One copy at a time (the
++ * caller's promise), so one buffer will do.
++ */
++
++/* g_render_lock held. */
++static void r200_snapshot_encode(PPCMacGPUMetalState *st, uint64_t lo,
++                                 uint64_t len)
++{
++    if (!g_r200_cb) {
++        g_r200_cb = r200_new_cb(st);
++    }
++    if (g_r200_enc) {
++        [g_r200_enc endEncoding];
++        [g_r200_enc release];
++        g_r200_enc = nil;
++        g_r200_enc_depth_off = ~0u;
++    }
++    id<MTLBlitCommandEncoder> blit = [g_r200_cb blitCommandEncoder];
++    [blit copyFromBuffer:st->vramBuffer sourceOffset:lo
++                toBuffer:g_snap_buf destinationOffset:0 size:len];
++    [blit endEncoding];
++}
++
++static bool metal_snapshot_r200(void *opaque, uint64_t lo, uint64_t hi,
++                                void (*done)(void *, uint32_t), void *arg,
++                                const uint8_t **data)
++{
++    PPCMacGPUMetalState *st = opaque;
++    bool queue = rqueue_enabled();
++    uint64_t len, pad;
++
++    /* With draws still queued the answer is yes without asking further: to
++     * ask would be to wait for the render thread's current draw. */
++    if ((!queue || qatomic_read(&g_rq_done) == qatomic_read(&g_rq_enq)) &&
++        !metal_range_busy_r200(opaque, lo, hi, false)) {
++        return false;
++    }
++    pad = lo & 3;                   /* the blit wants whole words */
++    lo -= pad;
++    len = ROUND_UP(hi - lo, 4);
++    if (!g_snap_buf || g_snap_buf.length < len) {
++        [g_snap_buf release];
++        g_snap_buf = [st->device newBufferWithLength:ROUND_UP(len, 1 << 20)
++                                 options:MTLResourceStorageModeShared];
++        if (!g_snap_buf) {
++            metal_flush_r200(opaque);
++            return false;
++        }
++    }
++    *data = (const uint8_t *)g_snap_buf.contents + pad;
++    if (queue) {
++        RQJob *job = rq_job_alloc();
++
++        /* It reads VRAM, but nobody has to wait for that: what is written
++         * there meanwhile is shown by the next refresh. */
++        memset(&job->ranges, 0, sizeof(job->ranges));
++        job->kind = RQ_SNAPSHOT;
++        job->done = done;
++        job->done_arg = arg;
++        job->seq = r200_next_seq();
++        job->snap_lo = lo;
++        job->snap_len = len;
++        rq_push(job);
++        return true;
++    }
++    pthread_mutex_lock(&g_render_lock);
++    r200_snapshot_encode(st, lo, len);
++    r200_commit(done, arg);
++    pthread_mutex_unlock(&g_render_lock);
++    return true;
++}
++
+ /* Commit and wait: the encode paths call this with g_render_lock held. */
+ static bool r200_flush_locked(PPCMacGPUMetalState *st)
+ {
+@@ -9652,6 +9742,7 @@
+     .submit_r200       = metal_submit_r200,
+     .fill_notify_r200  = metal_fill_notify_r200,
+     .range_busy_r200   = metal_range_busy_r200,
++    .snapshot_r200     = metal_snapshot_r200,
+     .get_caps          = metal_get_caps,
+     .get_drag_state    = metal_get_drag_state,
+     .get_drag_snap     = NULL,
+--- a/hw/display/ppc_mac_gpu_renderer.h
++++ b/hw/display/ppc_mac_gpu_renderer.h
+@@ -249,9 +249,10 @@
+ 
+     /*
+      * draw_r200/draw_r300 only enqueue the draw and encode it on a
+-     * backend thread, so they are safe to call without the BQL (the
+-     * Metal render queue).  The device skips its big-lock dance for
+-     * such a backend; flush_r200/submit_r200 still wait for everything.
++     * backend thread (the Metal render queue); flush_r200 still waits for
++     * everything.  Whether queue or not: the device calls the operations
++     * with its card lock held, on whichever thread has it, and not always
++     * with the BQL.  A backend must take neither of the two.
+      * Deterministic rejections (bad format, alignment) are still
+      * returned synchronously.
+      */
+@@ -348,8 +349,9 @@
+      * with draw_r200 work: flush_r200() finishes both.
+      *
+      * A queue-async backend that enqueues the draw takes the packet's owned
+-     * buffers over (glsl, vs_glsl, verts, vs_in, vs_idx, vs_u and
+-     * tex[].host_data, nulling them in pkt); after the call the packet's
++     * buffers over (verts, vs_in, vs_idx, vs_u and tex[].host_data, and
++     * the packet's references to the texts glsl and vs_glsl, nulling them
++     * in pkt); after the call the packet's
+      * scalar fields may still be read, and r300_draw_free() frees what is
+      * left.
+      */
+@@ -391,6 +393,19 @@
+     bool (*range_busy_r200)(void *opaque, uint64_t lo, uint64_t hi,
+                             bool write_access);
+ 
++    /*
++     * Copy VRAM [lo, hi) as it is when everything drawn so far is done.
++     * Returns false if nothing drawn is unfinished there: *data is left
++     * alone and the caller reads VRAM.  Else returns true at once, with
++     * *data set to where byte lo will be; done(arg, seq) is called -- from
++     * a backend thread, perhaps before this returns -- when the bytes are
++     * there.  They stay until the next call, which must not come before
++     * done.  NULL: the backend cannot, the caller flushes.
++     */
++    bool (*snapshot_r200)(void *opaque, uint64_t lo, uint64_t hi,
++                          void (*done)(void *arg, uint32_t seq), void *arg,
++                          const uint8_t **data);
++
+     void (*fill_notify_r200)(void *opaque, uint32_t offset, uint32_t pitch,
+                              uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                              uint32_t bpp, uint32_t value);
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -46,6 +46,7 @@
+ #include "ppc_mac_gpu_surface.h"
+ #include "ui/console.h"
+ #include "ui/qemu-pixman.h"
++#include "system/runstate.h"
+ #include "system/system.h"
+ #include "hw/display/ppc_mac_gpu_vp.h"
+ #include "trace.h"
+@@ -54,6 +55,13 @@
+ hwaddr uninorth_get_agp_gart_base(void);
+ uint32_t uninorth_get_agp_gart_gen(void);
+ 
++/*
++ * What the card reads and writes over the bus is memory, never another
++ * device.  Saying so lets its thread do it without the big lock: QEMU then
++ * refuses an address that is no RAM instead of taking that lock for it.
++ */
++#define CARD_DMA_ATTRS ((MemTxAttrs) { .memory = 1 })
++
+ /* ========================================================================
+  * Blit path instrumentation — tracks which engine fires and when
+  * ======================================================================== */
+@@ -247,9 +255,16 @@
+ static struct {
+     uint64_t presents, draws, ops2d, flushes, flush_us, flips;
+     uint64_t gpu_vs;         /* R300 draws whose vertex program ran on the GPU */
+-    uint64_t co_copies, co_partials, co_skips, co_defers;  /* scanout path */
+     int64_t since;
+ } r200_rate;
++
++/* The scanout path's share of the same report; counted with atomics, since
++ * the main loop counts what it copied without the card lock. */
++static struct {
++    uint32_t copies, partials, skips;
++    uint32_t late;           /* passes the card's thread was asked for */
++    uint32_t behind;         /* passes whose rows the GPU copied out */
++} scan_rate;
+ 
+ /*
+  * Scanout-path switches, all default-on, each settable to 0 to get the
+@@ -258,8 +273,8 @@
+  *                         only the rows that changed
+  *   PPCGPU_FLIP_KICK      refresh the UI on a page flip instead of waiting
+  *                         for the polling tick
+- *   PPCGPU_ASYNC_PRESENT  hand in-flight GPU work its completion callback
+- *                         instead of draining it on the UI thread
++ *   PPCGPU_ASYNC_PRESENT  let the GPU copy out a scanout it is still
++ *                         drawing, instead of draining its work first
+  *   PPCGPU_DIAG           per-frame diagnostic VRAM scans (default off)
+  */
+ static bool ppc_gpu_env_on(const char *name)
+@@ -356,27 +371,153 @@
+     bool stop;
+ } r200_async;
+ 
+-/* The command processor thread (see "The command processor on its own
+- * thread" below).  Metal encoding runs on the renderer's render queue
+- * thread, off the BQL, so a slice is pure ring parsing (register decode
+- * and vertex fetch); the yield only exists so a catch-up can take the
+- * ring over, and rarely fires. */
+-#define CP_SLICE_US 2000
++/*
++ * The card lock.
++ *
++ * With the command processor on its own thread, this lock and not QEMU's
++ * big lock (the BQL) serialises the card.  It guards everything the card
++ * is made of: the register block and the 3D state, s->disp and the pitch
++ * the screen is scanned out at, the replay state (cp, g_in_pm4), the queue
++ * of fences, the caches of translated pages, of vertex and of fragment
++ * programs, the statistics, and every call into the renderer but the ones
++ * the renderer documents as free of it.  The command thread holds it while
++ * it runs the ring and never takes the BQL, so other devices, the main loop
++ * and the guest's other processors go on while a frame is decoded or waits
++ * for Metal.
++ *
++ * What it does not guard:
++ *  - under the BQL alone: the hardware cursor, the shadow copy the window
++ *    is fed from and everything of the console, the PCI interrupt line,
++ *    memory region changes, and "present" between two passes;
++ *  - with atomic operations: the write pointer, r200_fence_done, the
++ *    interrupt registers GEN_INT_STATUS and GEN_INT_CNTL, CRTC_STATUS and
++ *    the VRAM dirty log.  The read pointer is written under the card lock
++ *    and may be read without it.
++ *
++ * Order: BQL, then the card lock, then the renderer's own locks.  A thread
++ * that holds the card lock without the BQL never asks for the BQL; what
++ * needs it is left to a bottom half (card_defer).  Completion handlers of
++ * the renderer take neither.
++ *
++ * The lock is fair, first come first served, and one thread may take it
++ * more than once.  Fairness matters: the command thread lets go between two
++ * packets when somebody waits, and wants the lock back at once; an unfair
++ * lock would hand it straight back and keep the guest's processor out.
++ *
++ * Without the thread (PPCGPU_CP_SYNC=1, Vulkan) card.on is false, nobody
++ * takes the lock, and the BQL serialises the card as it does any device.
++ */
++static struct {
++    bool on;
++    uint32_t next;              /* tickets handed out */
++    uint32_t serving;           /* the ticket that holds the lock */
++    QemuMutex lock;             /* only for those who sleep on turn */
++    QemuCond turn;
++} card;
++static __thread unsigned card_depth;
++
++/* Held by this thread, or by the BQL where that stands in for it. */
++static bool card_held(void)
++{
++    return card.on ? card_depth > 0 : bql_locked();
++}
++
++static void card_lock(void)
++{
++    uint32_t t;
++
++    if (!card.on || card_depth++) {
++        return;
++    }
++    t = qatomic_fetch_inc(&card.next);
++    smp_mb__after_rmw();        /* the ticket before the look at serving */
++    for (int i = 0; i < 1000; i++) {
++        if (qatomic_load_acquire(&card.serving) == t) {
++            return;
++        }
++        cpu_relax();
++    }
++    qemu_mutex_lock(&card.lock);
++    while (qatomic_load_acquire(&card.serving) != t) {
++        qemu_cond_wait(&card.turn, &card.lock);
++    }
++    qemu_mutex_unlock(&card.lock);
++}
+ 
++static bool card_trylock(void)
++{
++    uint32_t t;
++
++    if (!card.on || card_depth) {
++        card_depth += card.on;
++        return true;
++    }
++    t = qatomic_load_acquire(&card.serving);
++    if (qatomic_cmpxchg(&card.next, t, t + 1) != t) {
++        return false;
++    }
++    card_depth = 1;
++    return true;
++}
++
++static void card_unlock(void)
++{
++    uint32_t t;
++
++    if (!card.on) {
++        return;
++    }
++    assert(card_depth);
++    if (--card_depth) {
++        return;
++    }
++    t = card.serving + 1;
++    qatomic_store_release(&card.serving, t);
++    smp_mb();                   /* pairs with the one in card_lock */
++    if (qatomic_read(&card.next) != t) {
++        qemu_mutex_lock(&card.lock);
++        qemu_cond_broadcast(&card.turn);
++        qemu_mutex_unlock(&card.lock);
++    }
++}
++
++/* Does somebody wait for the lock this thread holds? */
++static bool card_wanted(void)
++{
++    return qatomic_read(&card.next) - card.serving > 1;
++}
++
++/* Work that needs the BQL, met by a thread that may not take it. */
++enum {
++    CARD_BH_IRQ = 1,            /* the interrupt line may have changed */
++    CARD_BH_REFRESH = 2,        /* ask the window for a refresh */
++    CARD_BH_SURFWATCH = 4,      /* the watched surface moved */
++};
++static QEMUBH *card_bh;
++static uint32_t card_bh_work;
++
++static void card_defer(uint32_t work)
++{
++    qatomic_or(&card_bh_work, work);
++    qemu_bh_schedule(card_bh);
++}
++
++/* The command processor thread (see "The command processor on its own
++ * thread" below); all of it under the card lock unless it says otherwise. */
+ static struct {
+     PPCMacGPUState *s;
+     QemuThread thread;
+-    QemuEvent kick;
++    QemuEvent kick;             /* any thread: there is something to look at */
++    VMChangeStateEntry *vmstate;
+     bool started;
+-    bool stop;
++    bool stop;                  /* atomic */
++    bool paused;                /* atomic; the machine is stopped */
+     unsigned epoch;             /* bumped whenever the ring changes hands */
+     bool aborted;               /* the replay was taken over mid-segment */
+     uint32_t seg_rptr;          /* where the segment being replayed began */
+     uint32_t ring_mask;
+-    unsigned pkts;
+-    int64_t yield_at;
+-    /* Statistics (BQL): catch-ups the guest forced, by register. */
+-    uint32_t syncs, kicks;
++    /* Statistics: catch-ups the guest forced, by register. */
++    uint32_t syncs, kicks;      /* kicks: atomic */
+     uint16_t sync_reg[0x10000 / 4];
+ } cp;
+ 
+@@ -399,27 +540,30 @@
+  * vertices and textures are copied into the job, and every flush, fence
+  * and CPU-side VRAM access drains the queue first.
+  *
+- * Every other caller of the renderer runs on the vCPU thread or the main
+- * loop, and those are already serialised against each other by the BQL --
+- * which is exactly why this device could call Metal freely before draws
+- * moved off-thread, and why Metal asserted the moment they did.  For a
+- * synchronous backend, taking the same lock here restores that guarantee
+- * without touching the thirty other call sites, and without serialising
+- * the part worth parallelising: by the time a draw reaches this point its
+- * vertices are already fetched and transformed, which is the expensive
+- * half.
++ * Every other caller of the renderer holds the card lock (or, where there
++ * is no command thread, the BQL), which is exactly why this device could
++ * call Metal freely before draws moved off-thread, and why Metal asserted
++ * the moment they did.  For a synchronous backend, taking the same lock
++ * here restores that guarantee without touching the thirty other call
++ * sites, and without serialising the part worth parallelising: by the time
++ * a draw reaches this point its vertices are already fetched and
++ * transformed, which is the expensive half.
+  */
+ static int r200_render_draw(PPCMacGPUState *s, uint8_t *vram,
+                             const R200DrawPacket *pkt)
+ {
+-    bool need_bql = !s->renderer->draw_queue_async && !bql_locked();
++    bool need = !s->renderer->draw_queue_async && !card_held();
+     int r;
+ 
+-    if (need_bql) {
++    if (need && card.on) {
++        card_lock();
++    } else if (need) {
+         bql_lock();
+     }
+     r = s->renderer->draw_r200(s->renderer_opaque, vram, s->vram_size, pkt);
+-    if (need_bql) {
++    if (need && card.on) {
++        card_unlock();
++    } else if (need) {
+         bql_unlock();
+     }
+     return r;
+@@ -489,6 +633,10 @@
+     if (!r200_async_enabled()) {
+         return false;
+     }
++    if (card.on && !(s->renderer && s->renderer->draw_queue_async)) {
++        /* The worker would ask for the card lock its waiter holds. */
++        return false;
++    }
+     if (!r200_async.started) {
+         qemu_mutex_init(&r200_async.lock);
+         qemu_cond_init(&r200_async.wake);
+@@ -531,6 +679,7 @@
+ 
+ static void r200_flush_at(PPCMacGPUState *s, uint32_t why)
+ {
++    assert(card_held() || r200_async_enabled());
+     /*
+      * Everything that must see finished drawing comes through here, so this
+      * is the only place that has to wait for the workers -- no new ordering
+@@ -1327,14 +1476,26 @@
+  * Interrupt handling
+  * ======================================================================== */
+ 
++/*
++ * The line follows the two registers.  Only a holder of the BQL may move
++ * it; the command thread leaves that to a bottom half, which looks at the
++ * registers again, so the last change always wins.
++ */
+ static void ppc_mac_gpu_update_irq(PPCMacGPUState *s)
+ {
+-    bool level = !!(s->regs.gen_int_status & s->regs.gen_int_cntl);
++    uint32_t status = qatomic_read(&s->regs.gen_int_status);
++    uint32_t cntl = qatomic_read(&s->regs.gen_int_cntl);
++    bool level = !!(status & cntl);
++
++    if (!bql_locked()) {
++        card_defer(CARD_BH_IRQ);
++        return;
++    }
+     pci_set_irq(&s->pci, level);
+-    trace_ppc_mac_gpu_irq(s->regs.gen_int_status, s->regs.gen_int_cntl,
+-                          level);
++    trace_ppc_mac_gpu_irq(status, cntl, level);
+ }
+ 
++/* Under the BQL only: a vertical blank waits for no drawing. */
+ static void ppc_mac_gpu_vblank(void *opaque)
+ {
+     PPCMacGPUState *s = opaque;
+@@ -1345,15 +1506,35 @@
+               NANOSECONDS_PER_SECOND / 60);
+ 
+     /* Set VBlank interrupt status */
+-    s->regs.gen_int_status |= R200_CRTC_VBLANK_INT;
++    qatomic_or(&s->regs.gen_int_status, R200_CRTC_VBLANK_INT);
+     s->regs.stall_irqs++;
+ 
+     /* Toggle VBLANK_SAVE in CRTC_STATUS */
+-    s->regs.crtc_status ^= R200_CRTC_VBLANK_SAVE;
++    qatomic_xor(&s->regs.crtc_status, R200_CRTC_VBLANK_SAVE);
+ 
+     ppc_mac_gpu_update_irq(s);
+ }
+ 
++static void r300_surfwatch_update(PPCMacGPUState *s);
++
++static void card_bh_cb(void *opaque)
++{
++    PPCMacGPUState *s = opaque;
++    uint32_t work = qatomic_xchg(&card_bh_work, 0);
++
++    if (work & CARD_BH_IRQ) {
++        ppc_mac_gpu_update_irq(s);
++    }
++    if (work & CARD_BH_REFRESH) {
++        dpy_refresh_soon(s->con);
++    }
++    if (work & CARD_BH_SURFWATCH) {
++        card_lock();
++        r300_surfwatch_update(s);
++        card_unlock();
++    }
++}
++
+ /* ========================================================================
+  * Display mode tracking
+  * ======================================================================== */
+@@ -1669,112 +1850,204 @@
+ static bool ppc_gpu_async_present = true;
+ 
+ /*
+- * Render-queue completion for a deferred present (see the head of
+- * ppc_mac_gpu_display_update): runs on a backend completion thread, so it
+- * touches nothing but the console, asking the main loop to run the refresh
+- * we skipped -- with the batch now finished, that pass copies for real.
+- */
+-static void ppc_mac_gpu_present_done(void *arg, uint32_t seq)
+-{
+-    PPCMacGPUState *s = arg;
++ * A refresh of the window, in three steps ("a pass"):
++ *
++ *  1. present_start, in the main loop under the BQL: take from the dirty log
++ *     what was written to the screen since the last pass.  First of all, so
++ *     that whatever is drawn from here on is seen by the next pass.
++ *  2. present_step, under the card lock: the mode, the rows to show, and the
++ *     pixels -- straight from VRAM if the renderer is not drawing there,
++ *     else a copy the GPU makes behind the drawing already handed to it.
++ *     If the lock is free and the ring empty the main loop does this at
++ *     once; else the command thread does it between two packets, and the
++ *     main loop waits for nothing.
++ *  3. present_finish, in the main loop under the BQL: swap the bytes into
++ *     the shadow copy and tell the console.
++ *
++ * There used to be no second party: a refresh that met unfinished drawing
++ * came back later, and under a program that draws without a pause most of
++ * them did not come back in time.
++ */
++static struct {
++    /* The BQL's */
++    QEMUBH *bh;                 /* runs present_finish */
++    bool busy;                  /* a pass is on its way */
++    bool again;                 /* a refresh was asked for meanwhile */
++    unsigned chained;           /* passes run for such, one after another */
++    unsigned gen;               /* bumped when what was shown is void */
++    PPCMacGPUDisplayMode shown; /* what the shadow copy mirrors */
++    bool shown_valid;
++    /* Written by step 1, read by step 2, handed over by req */
++    bool req;                   /* atomic: the command thread is to do step 2 */
++    int64_t asked;
++    unsigned pass_gen;
++    bool whole;                 /* show every row, the log does not help */
++    uint32_t dirty_y0, dirty_y1;    /* else those written since the last pass */
++    /* Written by step 2, read by step 3, handed over by bh */
++    PPCMacGPUDisplayMode mode;
++    bool changed;               /* the surface has to be made again */
++    bool nothing;               /* no row to show */
++    uint32_t y0, y1;
++    const uint8_t *pixels;      /* row y0, as it lies in VRAM */
++    /* The card lock's */
++    bool at_fence;              /* a fence was just written (card_service) */
++} present;
+ 
+-    (void)seq;
+-    dpy_refresh_soon(s->con);
++/* The GPU's copy of the rows is made (a backend completion thread). */
++static void present_copied(void *arg, uint32_t seq)
++{
++    qemu_bh_schedule(present.bh);
+ }
+ 
+-static void ppc_mac_gpu_display_update(void *opaque)
++static void present_rate_log(PPCMacGPUState *s)
+ {
+-    PPCMacGPUState *s = opaque;
+-
+-    /* A machine that has just been woken: give the window the pointer the
+-     * sleeping one had (see ppc_mac_gpu_post_load). */
+-    if (s->hwc_announce && s->con) {
+-        s->hwc_announce = false;
+-        if (s->hwc_w && s->hwc_h) {
+-            QEMUCursor *c = cursor_alloc(s->hwc_w, s->hwc_h);
+-            c->hot_x = 0;               /* X/Y are the image's top-left */
+-            c->hot_y = 0;
+-            memcpy(c->data, s->hwc_pix, s->hwc_w * s->hwc_h * 4);
+-            dpy_cursor_define(s->con, c);
+-            cursor_unref(c);
++    int64_t now = g_get_monotonic_time();
++    if (!r200_rate.since) {
++        r200_rate.since = now;
++    } else if (now - r200_rate.since >= 1000000) {
++        if (r200_rate.draws || r200_rate.ops2d) {
++            double sec = (now - r200_rate.since) / 1e6;
++            qemu_log("ppc-mac-gpu rate: %.1f flips/s, %.1f present-ops/s, "
++                     "%.0f draws/s (%.0f%% GPU vertex programs), "
++                     "%.0f 2D ops/s, %.0f flushes/s, GPU wait %.1f%%\n",
++                     r200_rate.flips / sec,
++                     r200_rate.presents / sec, r200_rate.draws / sec,
++                     100.0 * r200_rate.gpu_vs / r200_rate.draws,
++                     r200_rate.ops2d / sec, r200_rate.flushes / sec,
++                     r200_rate.flush_us / (sec * 1e4));
+         }
+-        dpy_mouse_set(s->con, s->hwc_x, s->hwc_y, s->hwc_visible);
+-    }
++        if (qatomic_read(&scan_rate.copies) || qatomic_read(&scan_rate.skips)) {
++            double sec = (now - r200_rate.since) / 1e6;
++            uint32_t copies = qatomic_xchg(&scan_rate.copies, 0);
++            uint32_t partials = qatomic_xchg(&scan_rate.partials, 0);
++            uint32_t skips = qatomic_xchg(&scan_rate.skips, 0);
++            uint32_t late = qatomic_xchg(&scan_rate.late, 0);
++            uint32_t behind = qatomic_xchg(&scan_rate.behind, 0);
+ 
+-    {
+-        int64_t now = g_get_monotonic_time();
+-        if (!r200_rate.since) {
+-            r200_rate.since = now;
+-        } else if (now - r200_rate.since >= 1000000) {
+             if (r200_rate.draws || r200_rate.ops2d) {
+-                double sec = (now - r200_rate.since) / 1e6;
+-                qemu_log("ppc-mac-gpu rate: %.1f flips/s, %.1f present-ops/s, "
+-                         "%.0f draws/s (%.0f%% GPU vertex programs), "
+-                         "%.0f 2D ops/s, %.0f flushes/s, GPU wait %.1f%%\n",
+-                         r200_rate.flips / sec,
+-                         r200_rate.presents / sec, r200_rate.draws / sec,
+-                         100.0 * r200_rate.gpu_vs / r200_rate.draws,
+-                         r200_rate.ops2d / sec, r200_rate.flushes / sec,
+-                         r200_rate.flush_us / (sec * 1e4));
+-                if (r200_rate.co_copies || r200_rate.co_skips ||
+-                    r200_rate.co_defers) {
+-                    qemu_log("ppc-mac-gpu scanout: %.0f copies/s "
+-                             "(%.0f partial, %.0f unchanged/s skipped), "
+-                             "%.0f presents deferred/s\n",
+-                             r200_rate.co_copies / sec,
+-                             r200_rate.co_partials / sec,
+-                             r200_rate.co_skips / sec,
+-                             r200_rate.co_defers / sec);
+-                }
++                qemu_log("ppc-mac-gpu scanout: %.0f copies/s "
++                         "(%.0f partial, %.0f unchanged/s skipped), "
++                         "%.0f through the card's thread/s, "
++                         "%.0f copied by the GPU/s\n",
++                         copies / sec, partials / sec, skips / sec,
++                         late / sec, behind / sec);
+             }
+-            ppc_mac_gpu_cp_rate_log((now - r200_rate.since) / 1e6);
+-            memset(&r200_rate, 0, sizeof(r200_rate));
+-            r200_rate.since = now;
+         }
++        ppc_mac_gpu_cp_rate_log((now - r200_rate.since) / 1e6);
++        memset(&r200_rate, 0, sizeof(r200_rate));
++        r200_rate.since = now;
+     }
+-    if (s->disp.stride && s->disp.height) {
+-        uint64_t lo = s->regs.crtc_offset;
+-        uint64_t hi = lo + (uint64_t)s->disp.stride * s->disp.height;
+-        if (s->renderer && s->renderer->range_busy_r200 &&
+-            s->renderer->range_busy_r200(s->renderer_opaque, lo, hi, false)) {
+-            /*
+-             * Unfinished 3D work may still write the scanout.  With an
+-             * asynchronous render queue there is a cheaper answer than
+-             * blocking this thread until it drains: commit the batch, take
+-             * the completion callback, and come back when it fires.  A
+-             * handful of deferrals is a frame of latency; after that fall
+-             * back to the synchronous flush, so a busy queue can never
+-             * starve the display.
+-             */
+-            if (s->renderer->draw_queue_async && s->scanout_log_owner &&
+-                ppc_gpu_async_present && s->renderer->submit_r200 &&
+-                s->scanout_defers < 4) {
+-                s->scanout_defers++;
+-                r200_rate.co_defers++;
+-                s->renderer->submit_r200(s->renderer_opaque,
+-                                         ppc_mac_gpu_present_done, s);
+-                return;
+-            }
+-            r200_flush_at(s, R200_WHY_TAG(R200_WHY_DISPLAY));
+-        }
+-    } else {
+-        r200_flush_at(s, R200_WHY_TAG(R200_WHY_DISPLAY));
+-    }
+-    bool mode_changed;
+-    uint8_t *vram_ptr;
++}
+ 
+-    mode_changed = ppc_mac_gpu_update_display_mode(s);
++/*
++ * Step 2; the card lock is held, the BQL need not be.  Returns true if the
++ * pixels are there, false if present_copied will say so.
++ */
++static bool present_step(PPCMacGPUState *s)
++{
++    PPCMacGPUDisplayMode *m = &present.mode;
++    uint64_t lo, hi;
++    bool deep;
+ 
++    assert(card_held());
++    present_rate_log(s);
++    present.changed = ppc_mac_gpu_update_display_mode(s);
++
+     /* Phase D: Reset Metal RT tracking for new frame */
+     s->metal_rt_count = 0;
+     s->metal_rt_frame_id++;
+ 
+-    if (s->disp.width == 0 || s->disp.height == 0) {
++    *m = s->disp;
++    present.nothing = true;
++    present.pixels = NULL;
++    present.y0 = present.y1 = 0;
++    if (m->width == 0 || m->height == 0) {
+         static int zero_count = 0;
+         if (zero_count < 3) {
+             fprintf(stderr, "GPU DIAG: display_update called but w=%u h=%u, skipping\n",
+-                    s->disp.width, s->disp.height);
++                    m->width, m->height);
+             zero_count++;
++        }
++        return true;
++    }
++    s->display_invalid = false;
++
++    /*
++     * Which rows.  A page flip invalidates the partial view -- writes to the
++     * buffer being flipped *to* may have been consumed by an earlier pass
++     * while it was still the back buffer -- so the frame after the offset
++     * moves is shown whole, as is the frame after any mode change.  Showing
++     * nothing when no row is dirty also skips the UI's full-frame refresh.
++     */
++    deep = m->bpp > 24;
++    if (deep && !present.whole && !present.changed &&
++        !memcmp(m, &present.shown, sizeof(*m))) {
++        if (present.dirty_y0 >= present.dirty_y1) {
++            return true;
++        }
++        present.y0 = present.dirty_y0;
++        present.y1 = MIN(present.dirty_y1, m->height);
++    } else {
++        present.y1 = m->height;
++    }
++    present.nothing = false;
++
++    lo = m->offset + (uint64_t)present.y0 * m->stride;
++    hi = m->offset + (uint64_t)present.y1 * m->stride;
++    present.pixels = (const uint8_t *)memory_region_get_ram_ptr(&s->vram) + lo;
++    if (hi > s->vram_size) {
++        /* No frame of this mode fits; there is nothing to read. */
++        present.nothing = true;
++        return true;
++    }
++
++    r200_async_drain();
++    if (!s->renderer || !s->renderer->range_busy_r200) {
++        r200_flush_at(s, R200_WHY_TAG(R200_WHY_DISPLAY));
++        return true;
++    }
++    if (ppc_gpu_async_present && s->renderer->snapshot_r200 &&
++        s->scanout_log_owner && (deep || m->bpp == 15 || m->bpp == 16)) {
++        /*
++         * Asked first: range_busy_r200 waits until the GPU has caught up
++         * with a command buffer it has already been given, this does not.
++         * Stores the address in present.pixels before the work is handed to
++         * the GPU, so present_copied's bottom half finds it.  False: no
++         * drawing touches the rows.
++         */
++        if (s->renderer->snapshot_r200(s->renderer_opaque, lo, hi,
++                                       present_copied, s, &present.pixels)) {
++            qatomic_inc(&scan_rate.behind);
++            return false;
++        }
++        return true;
++    }
++    if (!s->renderer->range_busy_r200(s->renderer_opaque, lo, hi, false)) {
++        return true;
++    }
++    r200_flush_at(s, R200_WHY_TAG(R200_WHY_DISPLAY));
++    return true;
++}
++
++/* The shadow copy mirrors this mode now, unless the card was reset or
++ * loaded while the pass was on its way. */
++static void present_shown(const PPCMacGPUDisplayMode *m)
++{
++    present.shown = *m;
++    present.shown_valid = present.gen == present.pass_gen;
++}
++
++/* Step 3, under the BQL.  Without the card lock: what it reads is the pass's
++ * own, and pixels drawn into VRAM meanwhile are in the next pass's log. */
++static void present_finish(PPCMacGPUState *s)
++{
++    const PPCMacGPUDisplayMode *m = &present.mode;
++    bool mode_changed = present.changed;
++    uint8_t *vram_ptr;
++
++    if (present.nothing) {
++        if (m->width && m->height) {
++            qatomic_inc(&scan_rate.skips);
+         }
+         return;
+     }
+@@ -1825,10 +2098,13 @@
+      * correctly.  Works for both CRTC extended mode and VGA/boot mode
+      * since PPC always writes BE to memory_region_init_ram.
+      */
+-    uint32_t width = s->disp.width;
+-    uint32_t height = s->disp.height;
+-    uint32_t stride = s->disp.stride;
+-    uint32_t bpp_bytes = (s->disp.bpp + 7) / 8;
++    uint32_t width = m->width;
++    uint32_t height = m->height;
++    uint32_t stride = m->stride;
++    uint32_t bpp_bytes = (m->bpp + 7) / 8;
++    /* The console still has the surface of this very mode. */
++    bool surface_there = present.shown_valid &&
++                         !memcmp(m, &present.shown, sizeof(*m));
+ 
+     /*
+      * 15/16bpp (games switch the display to "thousands of colours"): the
+@@ -1843,32 +2119,31 @@
+             s->shadow_buf_size = need;
+             mode_changed = true;
+         }
+-        if (mode_changed || s->display_invalid) {
+-            s->display_invalid = false;
++        if (mode_changed || !surface_there) {
++            s->surface_data = NULL;     /* not the 32bpp path's */
+             DisplaySurface *ds = qemu_create_displaysurface_from(
+                 width, height, PIXMAN_x8r8g8b8, width * 4, s->shadow_buf);
+             dpy_gfx_replace_surface(s->con, ds);
+         }
+-        bool is565 = s->disp.bpp == 16;
+-        if ((uint64_t)s->disp.offset + (uint64_t)stride * height <= s->vram_size) {
+-            for (uint32_t y = 0; y < height; y++) {
+-                const uint8_t *sp = vram_ptr + s->disp.offset + (uint64_t)y * stride;
+-                uint32_t *dp = (uint32_t *)s->shadow_buf + (uint64_t)y * width;
+-                for (uint32_t x = 0; x < width; x++) {
+-                    uint32_t v = (sp[2 * x] << 8) | sp[2 * x + 1];
+-                    uint32_t r, g, b;
+-                    if (is565) {
+-                        r = (v >> 11) & 31; g = (v >> 5) & 63; b = v & 31;
+-                        r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4);
+-                    } else {
+-                        r = (v >> 10) & 31; g = (v >> 5) & 31; b = v & 31;
+-                        r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2);
+-                    }
+-                    b = (b << 3) | (b >> 2);
+-                    dp[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
++        bool is565 = m->bpp == 16;
++        for (uint32_t y = 0; y < height; y++) {
++            const uint8_t *sp = present.pixels + (uint64_t)y * stride;
++            uint32_t *dp = (uint32_t *)s->shadow_buf + (uint64_t)y * width;
++            for (uint32_t x = 0; x < width; x++) {
++                uint32_t v = (sp[2 * x] << 8) | sp[2 * x + 1];
++                uint32_t r, g, b;
++                if (is565) {
++                    r = (v >> 11) & 31; g = (v >> 5) & 63; b = v & 31;
++                    r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4);
++                } else {
++                    r = (v >> 10) & 31; g = (v >> 5) & 31; b = v & 31;
++                    r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2);
+                 }
++                b = (b << 3) | (b >> 2);
++                dp[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+             }
+         }
++        present_shown(m);
+         dpy_gfx_update_full(s->con);
+         return;
+     }
+@@ -1878,17 +2153,18 @@
+         static int non32_count = 0;
+         if (non32_count < 3) {
+             fprintf(stderr, "GPU DIAG: non-32bpp path, bpp=%u w=%u h=%u\n",
+-                    s->disp.bpp, width, height);
++                    m->bpp, width, height);
+             non32_count++;
+         }
+         /* Non-32bpp: display directly (rare, only during early boot) */
+-        if (mode_changed || s->display_invalid) {
+-            s->display_invalid = false;
++        if (mode_changed || !surface_there) {
++            s->surface_data = NULL;
+             DisplaySurface *ds = qemu_create_displaysurface_from(
+-                width, height, s->disp.format, stride,
+-                vram_ptr + s->disp.offset);
++                width, height, m->format, stride,
++                vram_ptr + m->offset);
+             dpy_gfx_replace_surface(s->con, ds);
+         }
++        present_shown(m);
+         dpy_gfx_update_full(s->con);
+         return;
+     }
+@@ -1931,7 +2207,7 @@
+             {
+                 int xi;
+                 for (xi = 0; xi < 256; xi++) {
+-                    uint64_t addr = (uint64_t)s->disp.offset + 300 * stride + xi * 4;
++                    uint64_t addr = (uint64_t)m->offset + 300 * stride + xi * 4;
+                     if (addr + 4 <= s->vram_size) {
+                         fb_crc ^= *(uint32_t *)(vram_ptr + addr);
+                         fb_crc = (fb_crc << 7) | (fb_crc >> 25);
+@@ -2006,31 +2282,28 @@
+     /*
+      * Create/replace the surface only when it would actually differ.
+      *
+-     * display_invalid means "the contents changed", which a page flip or a
+-     * blit sets constantly -- but replacing the surface is not how contents
+-     * are published.  Each replacement allocates a DisplaySurface and a
+-     * pixman image, runs every listener's gfx_switch (which copies the whole
+-     * frame), and frees the old one.  At 1280x1024 that was several
++     * A page flip or a blit says "the contents changed" constantly, but
++     * replacing the surface is not how contents are published.  Each
++     * replacement allocates a DisplaySurface and a pixman image, runs every
++     * listener's gfx_switch (which copies the whole frame), and frees the
++     * old one.  At 1280x1024 that was several
+      * megabytes of pointless copying per flip.  Contents reach the UI
+      * through dpy_gfx_update below.
+      */
+     if (mode_changed || width != s->surface_width ||
+         height != s->surface_height || stride != s->surface_stride ||
+         s->shadow_buf != s->surface_data) {
+-        s->display_invalid = false;
+         s->surface_width = width;
+         s->surface_height = height;
+         s->surface_stride = stride;
+         s->surface_data = s->shadow_buf;
+-        trace_ppc_mac_gpu_mode_change(width, height, s->disp.bpp, stride);
++        trace_ppc_mac_gpu_mode_change(width, height, m->bpp, stride);
+         DisplaySurface *ds = qemu_create_displaysurface_from(
+             width, height,
+             PIXMAN_x8r8g8b8,   /* native LE — matches Cocoa's hardcoded LE */
+             stride,
+             s->shadow_buf);
+         dpy_gfx_replace_surface(s->con, ds);
+-    } else {
+-        s->display_invalid = false;
+     }
+ 
+     /*
+@@ -2050,9 +2323,14 @@
+         static bool prev_diag_valid = false;
+ 
+         uint32_t cur_ox, cur_oy, cur_w, cur_h, cur_gen;
+-        if (s->renderer->get_drag_state(s->renderer_opaque,
+-                                         &cur_ox, &cur_oy,
+-                                         &cur_w, &cur_h, &cur_gen)) {
++        bool dragging;
++
++        card_lock();
++        dragging = s->renderer->get_drag_state(s->renderer_opaque,
++                                               &cur_ox, &cur_oy,
++                                               &cur_w, &cur_h, &cur_gen);
++        card_unlock();
++        if (dragging) {
+             if (prev_diag_valid &&
+                 cur_gen != prev_diag_gen &&
+                 (cur_ox != prev_diag_ox || cur_oy != prev_diag_oy)) {
+@@ -2067,7 +2345,7 @@
+                 uint32_t new_nz = 0, new_bright = 0, new_zero = 0;
+                 if (new_y < height && new_x_start + sample_w <= width) {
+                     const uint32_t *row_new = (const uint32_t *)(vram_ptr +
+-                        s->disp.offset + new_y * stride);
++                        m->offset + new_y * stride);
+                     uint32_t x;
+                     for (x = new_x_start; x < new_x_start + sample_w; x++) {
+                         uint32_t px = __builtin_bswap32(row_new[x]);
+@@ -2086,7 +2364,7 @@
+                 uint32_t old_nz = 0, old_bright = 0, old_zero = 0;
+                 if (old_y < height && old_x_start + sample_w <= width) {
+                     const uint32_t *row_old = (const uint32_t *)(vram_ptr +
+-                        s->disp.offset + old_y * stride);
++                        m->offset + old_y * stride);
+                     uint32_t x;
+                     for (x = old_x_start; x < old_x_start + sample_w; x++) {
+                         uint32_t px = __builtin_bswap32(row_old[x]);
+@@ -2123,95 +2401,137 @@
+         }
+     }
+ 
+-    /* Flush any pending drag body paste — pastes saved body pixels
+-     * to the new position AFTER all compositor rendering is done. */
+-    if (s->renderer && s->renderer->flush_drag_paste) {
+-        s->renderer->flush_drag_paste(s->renderer_opaque, vram_ptr);
+-    }
+-
+-    /*
+-     * Which scanout rows to copy.
+-     *
+-     * The VRAM dirty log (kept on for renderers that do not consume it,
+-     * and fed by every guest CPU store and every device and render-queue
+-     * write) knows which rows of the framebuffer were written since the
+-     * last copy.  A page flip invalidates the partial view -- writes to
+-     * the buffer being flipped *to* may have been consumed by an earlier
+-     * snapshot while it was still the back buffer -- so the frame after
+-     * the offset moves is copied whole, as is the frame after any mode
+-     * change.  Skipping the copy entirely when no row is dirty also
+-     * skips the UI's full-frame CGImage refresh.
+-     */
+-    int y0 = 0, y1 = (int)height;
+-    DirtyBitmapSnapshot *snap = NULL;
+-
+-    if (s->scanout_log_owner && ppc_gpu_dirty_scanout) {
+-        snap = memory_region_snapshot_and_clear_dirty(
+-                   &s->vram, s->disp.offset, frame_size, DIRTY_MEMORY_VGA);
+-    }
+-    if (snap && s->scanout_dirty_valid && !mode_changed &&
+-        s->scanout_offset == s->disp.offset) {
+-        int lo = -1, hi = -1, y;
+-        for (y = 0; y < (int)height; y++) {
+-            if (memory_region_snapshot_get_dirty(&s->vram, snap,
+-                    s->disp.offset + (uint64_t)y * stride, width * 4)) {
+-                if (lo < 0) {
+-                    lo = y;
+-                }
+-                hi = y + 1;
+-            }
+-        }
+-        g_free(snap);
+-        snap = NULL;
+-        if (lo < 0) {
+-            r200_rate.co_skips++;
+-            return;                 /* nothing was written: nothing to show */
+-        }
+-        y0 = lo;
+-        y1 = hi;
+-    } else if (snap) {
+-        g_free(snap);
+-        snap = NULL;
+-    }
+-
+     /* Bswap copy: VRAM (BE) → shadow buffer (LE) */
+-    const uint32_t *src = (const uint32_t *)(vram_ptr + s->disp.offset);
++    const uint32_t *src = (const uint32_t *)present.pixels;
+     uint32_t *dst = (uint32_t *)s->shadow_buf;
+     uint32_t stride_u32 = stride / 4;
++    int y0 = present.y0, y1 = present.y1;
+     /* Vulkan owns the dirty log, so compare its completed scanout with the
+      * shadow buffer and only notify the UI about rows that changed. */
+     bool compare = !s->scanout_log_owner && ppc_gpu_dirty_scanout &&
+-                   s->scanout_dirty_valid && !mode_changed &&
+-                   s->scanout_offset == s->disp.offset;
++                   !mode_changed && surface_there;
+     int first = y1, last = y0;
+     for (int y = y0; y < y1; y++) {
+         if (ppc_mac_gpu_bswap_line32(dst + y * stride_u32,
+-                                    src + y * stride_u32, width, compare)) {
++                                    src + (y - y0) * stride_u32, width,
++                                    compare)) {
+             first = MIN(first, y);
+             last = y + 1;
+         }
+     }
+-    s->scanout_offset = s->disp.offset;
+-    s->scanout_dirty_valid = true;
+-    s->scanout_defers = 0;
++    present_shown(m);
+ 
+     if (first >= last) {
+-        r200_rate.co_skips++;
++        qatomic_inc(&scan_rate.skips);
+     } else if (first == 0 && last == (int)height) {
+-        r200_rate.co_copies++;
++        qatomic_inc(&scan_rate.copies);
+         dpy_gfx_update_full(s->con);
+     } else {
+-        r200_rate.co_copies++;
+-        r200_rate.co_partials++;
++        qatomic_inc(&scan_rate.copies);
++        qatomic_inc(&scan_rate.partials);
+         dpy_gfx_update(s->con, 0, first, width, last - first);
+     }
+ }
+ 
+-/* QEMU 11.1: gfx_update returns true when the update is done synchronously */
++static bool ppc_mac_gpu_cp_pending(PPCMacGPUState *s);
++
++/*
++ * Step 1.  Returns true if the pass is already finished.
++ */
++static bool present_start(PPCMacGPUState *s)
++{
++    const PPCMacGPUDisplayMode *m = &present.shown;
++
++    present.busy = true;
++    present.pass_gen = present.gen;
++    present.asked = g_get_monotonic_time();
++    present.whole = true;
++    /*
++     * Asking the log can let go of the BQL, so it is done before the card
++     * lock is taken, and over the rows of the last pass: if the mode turns
++     * out to be another one, the whole frame is shown anyway.
++     */
++    if (s->scanout_log_owner && ppc_gpu_dirty_scanout && present.shown_valid &&
++        m->bpp == 32) {
++        DirtyBitmapSnapshot *snap = memory_region_snapshot_and_clear_dirty(
++            &s->vram, m->offset, (uint64_t)m->stride * m->height,
++            DIRTY_MEMORY_VGA);
++
++        present.dirty_y0 = m->height;
++        present.dirty_y1 = 0;
++        for (uint32_t y = 0; y < m->height; y++) {
++            if (memory_region_snapshot_get_dirty(&s->vram, snap,
++                    m->offset + (uint64_t)y * m->stride, m->width * 4)) {
++                present.dirty_y0 = MIN(present.dirty_y0, y);
++                present.dirty_y1 = y + 1;
++            }
++        }
++        g_free(snap);
++        present.whole = false;
++    }
++
++    if (!card.on || (!ppc_mac_gpu_cp_pending(s) && card_trylock())) {
++        bool done = present_step(s);
++
++        card_unlock();
++        if (done) {
++            present_finish(s);
++            present.busy = false;
++        }
++        return done;
++    }
++    qatomic_inc(&scan_rate.late);
++    qatomic_store_release(&present.req, true);
++    qemu_event_set(&cp.kick);
++    return false;
++}
++
++/* The pixels are there: finish, and go round once more if somebody asked for
++ * a refresh after this pass had begun. */
++static void present_bh_cb(void *opaque)
++{
++    PPCMacGPUState *s = opaque;
++
++    present_finish(s);
++    present.busy = false;
++    while (present.again && present.chained < 8) {
++        present.again = false;
++        present.chained++;
++        if (!present_start(s)) {
++            return;
++        }
++    }
++    present.again = false;
++    present.chained = 0;
++    qemu_console_hw_update_done(s->con);
++}
++
++/* Returns false if the refresh is still on its way; present_bh_cb then tells
++ * the console when it is done. */
+ static bool ppc_mac_gpu_gfx_update(void *opaque)
+ {
+-    ppc_mac_gpu_display_update(opaque);
+-    return true;
++    PPCMacGPUState *s = opaque;
++
++    /* A machine that has just been woken: give the window the pointer the
++     * sleeping one had (see ppc_mac_gpu_post_load). */
++    if (s->hwc_announce && s->con) {
++        s->hwc_announce = false;
++        if (s->hwc_w && s->hwc_h) {
++            QEMUCursor *c = cursor_alloc(s->hwc_w, s->hwc_h);
++            c->hot_x = 0;               /* X/Y are the image's top-left */
++            c->hot_y = 0;
++            memcpy(c->data, s->hwc_pix, s->hwc_w * s->hwc_h * 4);
++            dpy_cursor_define(s->con, c);
++            cursor_unref(c);
++        }
++        dpy_mouse_set(s->con, s->hwc_x, s->hwc_y, s->hwc_visible);
++    }
++
++    if (present.busy) {
++        present.again = true;
++        return false;
++    }
++    return present_start(s);
+ }
+ 
+ static const GraphicHwOps ppc_mac_gpu_gfx_ops = {
+@@ -2305,10 +2625,14 @@
+     uint32_t wire_val = getenv("POWEREMU_WB_BE") ? cpu_to_be32(wb_val)
+                                                  : cpu_to_le32(wb_val);
+ 
++    /* Whoever sees the number sees what was drawn before it: the guest
++     * reads this copy on its own thread, under no lock of ours. */
++    smp_wmb();
++
+     if (ppc_mac_gpu_gart_translate(s, wb_addr, &phys) ||
+         ppc_mac_gpu_agp_translate(s, wb_addr, &phys)) {
+         address_space_write(pci_get_address_space(&s->pci), phys,
+-                            MEMTXATTRS_UNSPECIFIED, &wire_val, 4);
++                            CARD_DMA_ATTRS, &wire_val, 4);
+         gpu_debug_log("SCRATCH_WB reg%d=0x%x -> GART[0x%x] phys=0x%"PRIx64,
+                       reg_idx, wb_val, wb_addr, (uint64_t)phys);
+     } else if (wb_addr >= fb_base && wb_addr + 4 <= fb_base + s->vram_size) {
+@@ -2322,7 +2646,7 @@
+     } else {
+         /* Straight out to memory, as a card whose translation is off does. */
+         address_space_write(pci_get_address_space(&s->pci), wb_addr,
+-                            MEMTXATTRS_UNSPECIFIED, &wire_val, 4);
++                            CARD_DMA_ATTRS, &wire_val, 4);
+         gpu_debug_log("SCRATCH_WB reg%d=0x%x -> memory[0x%x]", reg_idx, wb_val,
+                       wb_addr);
+     }
+@@ -2351,6 +2675,8 @@
+     uint32_t wire_val = getenv("POWEREMU_WB_BE")
+         ? cpu_to_be32(s->regs.cp_rb_rptr) : cpu_to_le32(s->regs.cp_rb_rptr);
+ 
++    smp_wmb();                  /* as for the fences above */
++
+     if (!ppc_mac_gpu_gart_translate(s, addr, &phys) &&
+         !ppc_mac_gpu_agp_translate(s, addr, &phys)) {
+         if (addr >= fb_base && addr + 4 <= fb_base + s->vram_size) {
+@@ -2360,11 +2686,11 @@
+             memory_region_set_dirty(&s->vram, off, 4);
+         } else {
+             address_space_write(pci_get_address_space(&s->pci), addr,
+-                                MEMTXATTRS_UNSPECIFIED, &wire_val, 4);
++                                CARD_DMA_ATTRS, &wire_val, 4);
+         }
+         return;
+     }
+-    address_space_write(pci_get_address_space(&s->pci), phys, MEMTXATTRS_UNSPECIFIED,
++    address_space_write(pci_get_address_space(&s->pci), phys, CARD_DMA_ATTRS,
+                         &wire_val, 4);
+ }
+ 
+@@ -2417,12 +2743,20 @@
+     r200_fence_drain(s, qatomic_read(&s->regs.r200_fence_done));
+ }
+ 
+-/* Called from a Metal completion thread. */
++/*
++ * Called from a Metal completion thread, which must not write the fence
++ * back itself: that takes the card lock, whose holder may be waiting for
++ * this very handler to return.
++ */
+ static void r200_fence_done_cb(void *arg, uint32_t seq)
+ {
+     PPCMacGPUState *s = arg;
+-    qatomic_set(&s->regs.r200_fence_done, seq);
+-    qemu_bh_schedule(r200_fence_bh);
++    qatomic_store_release(&s->regs.r200_fence_done, seq);
++    if (card.on) {
++        qemu_event_set(&cp.kick);
++    } else {
++        qemu_bh_schedule(r200_fence_bh);
++    }
+ }
+ 
+ /*
+@@ -2464,6 +2798,56 @@
+  * GPU finishes it, as the hardware does, instead of stalling for it now.
+  */
+ static void r200_agp_tc_flush(void);
++
++/*
++ * Spin a little for a fence the renderer is about to pass.  Returns true if
++ * it did, or if the command thread (on_thread, no lock held) has other work.
++ *
++ * How long is tunable (PPCGPU_FENCE_WAIT_US) because the right value moves
++ * with emulator speed, and it moved: 1500 us was a small part of a 6-14 fps
++ * frame and is a large part of a 55 fps one, where this spin was 15% of the
++ * vCPU thread.
++ *
++ * Measured at the Warcraft menu: 1500 us gives 53.6 fps, 400 us 60.8, 150 us
++ * 62.0, and never waiting 61.5.  The knee is far below the old value, and
++ * for a reason worth stating -- a compositor batch is small and completes in
++ * tens of microseconds, so a short budget still catches it, while a game
++ * frame takes milliseconds and was never going to complete inside 1500 us.
++ * The long budget only ever caught what a short one catches, and only ever
++ * wasted time on what neither could.
++ *
++ * 250 us sits inside the flat region with margin for slower machines, where
++ * the GPU takes longer to finish the small batches this is here to catch.
++ */
++static bool cp_has_work(PPCMacGPUState *s);
++static bool r200_fence_wait(PPCMacGPUState *s, uint32_t seq, bool on_thread)
++{
++    static int wait_us = -1;
++    static int nowait;
++    int64_t deadline;
++
++    if (nowait > 0) {
++        nowait--;
++        return false;
++    }
++    if (wait_us < 0) {
++        const char *w = getenv("PPCGPU_FENCE_WAIT_US");
++        wait_us = w ? atoi(w) : 250;
++    }
++    deadline = g_get_monotonic_time() + wait_us;
++    while ((int32_t)(qatomic_load_acquire(&s->regs.r200_fence_done) - seq) < 0) {
++        if (on_thread && cp_has_work(s)) {
++            return true;
++        }
++        if (g_get_monotonic_time() >= deadline) {
++            nowait = 16;
++            return false;
++        }
++        sched_yield();
++    }
++    return true;
++}
++
+ static void r200_scratch_write(PPCMacGPUState *s, int idx, uint32_t val)
+ {
+     uint32_t seq = 0;
+@@ -2482,9 +2866,12 @@
+      * synchronous, 13-14 deferred).  Hybrid submits, waits up to ~1.5 ms for
+      * completion, and defers if the GPU is not done by then; after a timeout
+      * it stops waiting for the next 16 fences.
++     *
++     * With the command thread nobody waits here: the ring goes on, every
++     * packet looks whether a fence is done, and a thread that has run out of
++     * packets waits for the fence there, without a lock (r200_fence_wait).
+      */
+     static int fence_mode = -1;
+-    static int nowait;
+     if (fence_mode < 0) {
+         const char *e = getenv("PPCGPU_ASYNC_FENCE");
+         fence_mode = e ? (e[0] == '1' ? 1 : e[0] == '0' ? 0 : 2) : 2;
+@@ -2496,7 +2883,7 @@
+         return;
+     }
+     if (r200_direct_enabled() && s->renderer && s->renderer->submit_r200) {
+-        if (!r200_fence_bh) {
++        if (!card.on && !r200_fence_bh) {
+             r200_fence_bh = qemu_bh_new(r200_fence_bh_cb, s);
+         }
+         seq = s->renderer->submit_r200(s->renderer_opaque,
+@@ -2515,45 +2902,10 @@
+     s->regs.r200_fence_q[s->regs.r200_fence_n].val = val;
+     s->regs.r200_fence_n++;
+     s->regs.r200_fence_last_seq = seq;
+-    if (fence_mode == 2) {
+-        if (nowait > 0) {
+-            nowait--;
+-        } else {
+-            /*
+-             * How long the vCPU will spin for the renderer before deferring.
+-             * Tunable because the right value moves with emulator speed, and
+-             * it moved: 1500 us was a small part of a 6-14 fps frame and is a
+-             * large part of a 55 fps one, where this spin was 15% of the vCPU
+-             * thread.
+-             *
+-             * Measured at the Warcraft menu: 1500 us gives 53.6 fps, 400 us
+-             * 60.8, 150 us 62.0, and never waiting 61.5. The knee is far
+-             * below the old value, and for a reason worth stating -- a
+-             * compositor batch is small and completes in tens of
+-             * microseconds, so a short budget still catches it, while a game
+-             * frame takes milliseconds and was never going to complete inside
+-             * 1500 us. The long budget only ever caught what a short one
+-             * catches, and only ever wasted time on what neither could.
+-             *
+-             * 250 us sits inside the flat region with margin for slower
+-             * machines, where the GPU takes longer to finish the small
+-             * batches this is here to catch.
+-             */
+-            static int wait_us = -1;
+-            if (wait_us < 0) {
+-                const char *w = getenv("PPCGPU_FENCE_WAIT_US");
+-                wait_us = w ? atoi(w) : 250;
+-            }
+-            int64_t deadline = g_get_monotonic_time() + wait_us;
+-            while ((int32_t)(qatomic_read(&s->regs.r200_fence_done) - seq) < 0) {
+-                if (g_get_monotonic_time() >= deadline) {
+-                    nowait = 16;
+-                    break;
+-                }
+-                sched_yield();
+-            }
+-        }
++    if (fence_mode == 2 && !card.on) {
++        r200_fence_wait(s, seq, false);
+     }
++    present.at_fence = true;    /* a good moment to show the screen */
+     r200_fence_drain(s, qatomic_read(&s->regs.r200_fence_done));
+ }
+ 
+@@ -2608,6 +2960,28 @@
+     return true;
+ }
+ 
++/* The same memory in place: R300MapFn. */
++static const uint8_t *r300_map(void *opaque, uint32_t gpu_addr, uint32_t *len)
++{
++    PPCMacGPUState *s = opaque;
++    uint8_t *page;
++    uint32_t off;
++
++    if (ppc_mac_gpu_in_vram(s, gpu_addr, 4, &off)) {
++        *len = s->vram_size - off;
++        if (!ppc_mac_gpu_in_vram(s, gpu_addr, *len, &off)) {
++            *len = 0x1000 - (gpu_addr & 0xFFF);
++            if (!ppc_mac_gpu_in_vram(s, gpu_addr, *len, &off)) {
++                return NULL;
++            }
++        }
++        return (const uint8_t *)memory_region_get_ram_ptr(&s->vram) + off;
++    }
++    page = r200_agp_page(s, gpu_addr);
++    *len = 0x1000 - (gpu_addr & 0xFFF);
++    return page ? page + (gpu_addr & 0xFFF) : NULL;
++}
++
+ static bool ppc_mac_gpu_gart_translate(PPCMacGPUState *s, uint32_t gpu_addr,
+                                         hwaddr *phys_addr);
+ static bool ppc_mac_gpu_agp_translate(PPCMacGPUState *s, uint32_t gpu_addr,
+@@ -2632,7 +3006,7 @@
+     if (ppc_mac_gpu_agp_translate(s, gpu_addr, &phys) ||
+         ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
+         address_space_write(pci_get_address_space(&s->pci), phys,
+-                            MEMTXATTRS_UNSPECIFIED, bytes, 4);
++                            CARD_DMA_ATTRS, bytes, 4);
+         return true;
+     }
+     return false;
+@@ -3043,20 +3417,11 @@
+         r300_warn_once("multisampled colour buffer outside VRAM", NULL);
+         return;
+     }
+-    {
+-        bool need_bql = !bql_locked();
+-        if (need_bql) {
+-            bql_lock();
+-        }
+-        /* Wait only for batched work that races the read of the samples
+-         * or the write of the resolve buffer. */
+-        r200_vram_access(s, pkt->rt_gpu_addr,
+-                         pkt->rt_gpu_addr + srow * iy1, false, 9);
+-        r200_vram_access(s, dst, dst + (uint64_t)dpitch * iy1, true, 10);
+-        if (need_bql) {
+-            bql_unlock();
+-        }
+-    }
++    /* Wait only for batched work that races the read of the samples
++     * or the write of the resolve buffer. */
++    r200_vram_access(s, pkt->rt_gpu_addr,
++                     pkt->rt_gpu_addr + srow * iy1, false, 9);
++    r200_vram_access(s, dst, dst + (uint64_t)dpitch * iy1, true, 10);
+     /* 8 bits a channel averages; other formats keep sample 0. */
+     bool avg = ns > 1 && pkt->rt_bpp == 4 &&
+                pkt->rt_format == 6;                    /* ARGB8888 */
+@@ -3188,7 +3553,7 @@
+         if (ppc_mac_gpu_agp_translate(s, gpu_addr, &phys) ||
+             ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
+             address_space_write(pci_get_address_space(&s->pci), phys,
+-                                MEMTXATTRS_UNSPECIFIED, p, n);
++                                CARD_DMA_ATTRS, p, n);
+         }
+         gpu_addr += n;
+         p += n;
+@@ -3323,9 +3688,9 @@
+     }
+     bool build_ok = idx ?
+         r300_draw_build_indexed(s->r3, &s->r3_arrays, d[0], idx, r300_read_raw,
+-                                s, &pkt, &err) :
++                                r300_map, s, &pkt, &err) :
+         r300_draw_build(s->r3, &s->r3_arrays, opcode, d, body_dw,
+-                        r300_read_raw, s, &pkt, &err);
++                        r300_read_raw, r300_map, s, &pkt, &err);
+     if (s->r3_dump && g_r300_arm_rt &&
+         (r300_reg(s->r3, 0x4E28) & ~0x1Fu) == g_r300_arm_rt) {
+         fprintf(s->r3_dump, "TRY op %02x vf %08x ok %d err %s tex0 en %u off %06x "
+@@ -3533,15 +3898,6 @@
+         s->r3_cb_aa_ns = 1;
+     }
+     if (s->renderer && s->renderer->draw_r300) {
+-        /* A queue-async renderer enqueues the draw and encodes it on its
+-         * own thread, so it needs no big lock (the Metal render queue).
+-         * Everything else below this is QEMU state and still runs under
+-         * the BQL the caller (or this block) holds. */
+-        bool need_bql = !s->renderer->draw_queue_async && !bql_locked();
+-
+-        if (need_bql) {
+-            bql_lock();
+-        }
+         static int sync_each = -1;
+         if (sync_each < 0) {
+             sync_each = getenv("R300_SYNC") != NULL;   /* debug: no batching */
+@@ -3674,9 +4030,6 @@
+                 r200_set_present_pitch(s, pkt.rt_pitch * pkt.rt_bpp);
+             }
+         }
+-        if (need_bql) {
+-            bql_unlock();
+-        }
+     }
+     r300_draw_free(&pkt);
+     s->regs.stall_draws++;
+@@ -3881,7 +4234,7 @@
+     uint32_t pte_raw = 0;
+     MemTxResult r = address_space_read(
+         pci_get_address_space(&s->pci), pte_addr,
+-        MEMTXATTRS_UNSPECIFIED, &pte_raw, 4);
++        CARD_DMA_ATTRS, &pte_raw, 4);
+     if (r != MEMTX_OK) {
+         return false;
+     }
+@@ -3972,7 +4325,7 @@
+     hwaddr pte_addr = gart_table + page_idx * 4;
+     uint32_t pte_raw = 0;
+     MemTxResult r = address_space_read(table_as, pte_addr,
+-                                        MEMTXATTRS_UNSPECIFIED, &pte_raw, 4);
++                                        CARD_DMA_ATTRS, &pte_raw, 4);
+     if (r != MEMTX_OK) {
+         return false;
+     }
+@@ -4031,7 +4384,7 @@
+ 
+         uint32_t n = MAX((0x1000 - (phys & 0xFFF)) / 4, 1u);
+         n = MIN(n, ib_size_dw - i);
+-        MemTxResult r = address_space_read(as, phys, MEMTXATTRS_UNSPECIFIED,
++        MemTxResult r = address_space_read(as, phys, CARD_DMA_ATTRS,
+                                            &buf[i], n * 4);
+         if (r != MEMTX_OK) {
+             g_free(buf);
+@@ -4657,7 +5010,7 @@
+                            : ppc_mac_gpu_agp_translate(s, gpu + done, &phys);
+             size_t n = ok ? 0x1000 - (phys & 0xFFF) : 1;
+             n = MIN(n, row_bytes - done);
+-            if (!ok || address_space_read(as, phys, MEMTXATTRS_UNSPECIFIED,
++            if (!ok || address_space_read(as, phys, CARD_DMA_ATTRS,
+                                           out + done, n) != MEMTX_OK) {
+                 memset(out + done, 0, n);
+             }
+@@ -5111,7 +5464,7 @@
+ 
+                     if (ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
+                         address_space_read(pci_get_address_space(&s->pci), phys,
+-                                           MEMTXATTRS_UNSPECIFIED,
++                                           CARD_DMA_ATTRS,
+                                            &pixel, 4);
+                     }
+ 
+@@ -5562,7 +5915,7 @@
+                     }
+                     if (xlated) {
+                         address_space_read(as, phys,
+-                                           MEMTXATTRS_UNSPECIFIED,
++                                           CARD_DMA_ATTRS,
+                                            &pixel, 4);
+                         /*
+                          * VRAM holds what the CPU sees through its
+@@ -6086,7 +6439,7 @@
+     MemoryRegion *mr = address_space_translate(pci_get_address_space(&s->pci),
+                                                phys & ~(hwaddr)0xFFF, &xlat,
+                                                &plen, false,
+-                                               MEMTXATTRS_UNSPECIFIED);
++                                               CARD_DMA_ATTRS);
+     if (!memory_region_is_ram(mr) || plen < 0x1000) {
+         return NULL;
+     }
+@@ -6135,7 +6488,7 @@
+                 return false;
+             }
+             if (address_space_read(pci_get_address_space(&s->pci), phys,
+-                                   MEMTXATTRS_UNSPECIFIED, buf + done,
++                                   CARD_DMA_ATTRS, buf + done,
+                                    chunk) != MEMTX_OK) {
+                 return false;
+             }
+@@ -6317,7 +6670,7 @@
+             if ((!ppc_mac_gpu_agp_translate(s, a, &phys) &&
+                  !ppc_mac_gpu_gart_translate(s, a, &phys)) ||
+                 address_space_read(pci_get_address_space(&s->pci), phys,
+-                                   MEMTXATTRS_UNSPECIFIED, buf + done,
++                                   CARD_DMA_ATTRS, buf + done,
+                                    chunk) != MEMTX_OK) {
+                 r200_warn_once(&r200_warned, 2, "AGP texture at 0x%08x not "
+                                "readable", offset);
+@@ -7930,7 +8283,7 @@
+             }
+             MemTxResult r = address_space_read(
+                 pci_get_address_space(&s->pci), phys,
+-                MEMTXATTRS_UNSPECIFIED,
++                CARD_DMA_ATTRS,
+                 ((uint8_t *)gart_vb_data) + bytes_read, chunk);
+             if (r != MEMTX_OK) {
+                 gpu_debug_log("3D_DRAW: GART read failed at phys 0x%"PRIx64,
+@@ -8059,6 +8412,7 @@
+ 
+ static bool ppc_mac_gpu_cp_yield(PPCMacGPUState *s, uint32_t pos_dw);
+ static bool cp_in_ring;             /* the CP thread is replaying the ring */
++static void card_service(PPCMacGPUState *s, bool idle);
+ 
+ static void ppc_mac_gpu_process_pm4(PPCMacGPUState *s,
+                                      uint32_t *pm4_data,
+@@ -8072,6 +8426,9 @@
+             ppc_mac_gpu_cp_yield(s, i)) {
+             break;
+         }
++        if (card.on) {
++            card_service(s, false);
++        }
+         uint32_t hdr = pm4_data[i];
+         uint32_t type = (hdr >> 30) & 3;
+         FILE *rd = r300_ringdump();
+@@ -8571,7 +8928,7 @@
+                                         ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
+                                         address_space_read(
+                                             pci_get_address_space(&s->pci), phys,
+-                                            MEMTXATTRS_UNSPECIFIED,
++                                            CARD_DMA_ATTRS,
+                                             &pixel, 4);
+                                     }
+                                     uint64_t d_linear = (uint64_t)dst_offset +
+@@ -9446,11 +9803,12 @@
+  * packet was decoded, translated and handed to Metal.
+  *
+  * Now a WPTR write only records the pointer and wakes the "ppc-gpu-cp"
+- * thread.  That thread replays the ring holding the BQL, exactly as the
+- * vCPU used to, so every device path keeps the serialisation it was
+- * written for (registers, Metal, interrupts, the display refresh).  The
+- * gain is that TCG runs guest code without the BQL: the guest carries on
+- * building its next batch while this one is carried out.
++ * thread.  That thread replays the ring holding the card lock (see "The
++ * card lock"), so every device path keeps the serialisation it was written
++ * for (registers, Metal, fences).  The guest carries on building its next
++ * batch while this one is carried out, and since the thread never takes
++ * the BQL, neither do the guest's other devices, its interrupts and the
++ * main loop wait for the card.
+  *
+  * Ordering with everything the guest does by other routes is kept with
+  * one rule: any guest access to the card's registers or apertures first
+@@ -9460,22 +9818,26 @@
+  * blits through registers and CPU readbacks stay ordered as before.  The
+  * exceptions are the accesses that have no ordering to keep: the WPTR
+  * write itself, which goes through a small lock-free region so a submit
+- * never waits for the BQL, reads of the read pointer (the card's
+- * progress, which is what the driver wants), and the cursor.
++ * never waits for a lock, reads of the read pointer (the card's progress,
++ * which is what the driver wants), the two interrupt registers, which the
++ * ring does not write and every vertical blank asks for, and the cursor.
+  *
+- * So that a long batch does not hold the BQL -- and with it other devices
+- * and further submits -- for its whole length, the thread lets go between
+- * packets every CP_SLICE_US.  It publishes its progress as the read
+- * pointer first; whoever takes the lock can catch up from there, and the
+- * thread notices (cp.epoch) and drops the rest of its copy.
++ * So that a long batch does not keep the guest's processor from the card
++ * for its whole length, the thread lets go between two ring packets
++ * whenever somebody waits for the lock.  It publishes its progress as the
++ * read pointer first; whoever takes the lock can catch up from there, and
++ * the thread notices (cp.epoch) and drops the rest of its copy.
+  *
+- * The Metal half of each draw is not under the BQL at all: with the
+- * default renderer, the CP thread's draw calls enqueue the decoded packet
+- * on the Metal render queue (see ppc_mac_gpu_metal.m) and a backend
+- * thread encodes it, so a slice is parse work only and the yield almost
+- * never fires.  PPCGPU_RENDER_QUEUE=0 puts the encoding back on the
+- * caller's thread, as before.
++ * The Metal half of each draw is not done here: with the default renderer,
++ * draw calls enqueue the decoded packet on the Metal render queue (see
++ * ppc_mac_gpu_metal.m) and a backend thread encodes it.
++ * PPCGPU_RENDER_QUEUE=0 puts the encoding back on the caller's thread, as
++ * before.
+  *
++ * Between packets, and when the ring is empty, the thread also writes back
++ * the fences whose work is done and carries out the first half of a screen
++ * refresh the main loop asked for (card_service).
++ *
+  * PPCGPU_CP_SYNC=1 restores the synchronous ring.
+  */
+ static bool ppc_mac_gpu_cp_on_thread(void)
+@@ -9484,40 +9846,35 @@
+ }
+ 
+ /*
+- * Called by the CP thread between two ring packets, BQL held.  Returns
++ * Called by the CP thread between two ring packets, card lock held.  Returns
+  * true if the ring was taken over while the lock was released, in which
+  * case the rest of this segment has been (or will be) run by someone else.
+  */
+ static bool ppc_mac_gpu_cp_yield(PPCMacGPUState *s, uint32_t pos_dw)
+ {
+-    int64_t now;
+     unsigned epoch;
+     int nest;
+ 
+-    if (++cp.pkts & 15) {
++    if (likely(!card_wanted())) {
+         return false;
+     }
+-    now = g_get_monotonic_time();
+-    if (now < cp.yield_at) {
+-        return false;
+-    }
+     /* Publish progress: a catch-up starts here, and the guest may reuse
+      * the ring space behind it. */
+-    s->regs.cp_rb_rptr = (cp.seg_rptr + pos_dw) & cp.ring_mask;
++    qatomic_set(&s->regs.cp_rb_rptr, (cp.seg_rptr + pos_dw) & cp.ring_mask);
+     ppc_mac_gpu_rptr_writeback(s);
+     epoch = cp.epoch;
+     nest = g_in_pm4;
+     g_in_pm4 = 0;
+     cp_in_ring = false;
+-    bql_unlock();
+-    bql_lock();
++    assert(card_depth == 1);
++    card_unlock();
++    card_lock();                /* behind everybody who waited */
+     g_in_pm4 = nest;
+     if (cp.epoch != epoch) {
+         cp.aborted = true;
+         return true;
+     }
+     cp_in_ring = true;
+-    cp.yield_at = g_get_monotonic_time() + CP_SLICE_US;
+     return false;
+ }
+ 
+@@ -9575,7 +9932,7 @@
+                 g_free(rb_data);
+                 return true;
+             }
+-            if (address_space_read(as, phys, MEMTXATTRS_UNSPECIFIED,
++            if (address_space_read(as, phys, CARD_DMA_ATTRS,
+                                    rb_data + i, n * 4) != MEMTX_OK) {
+                 gpu_debug_log("RING: read failed at phys=0x%"PRIx64,
+                               (uint64_t)phys);
+@@ -9607,7 +9964,7 @@
+ }
+ 
+ /*
+- * Carry out the ring up to the newest write pointer, BQL held.  Runs on
++ * Carry out the ring up to the newest write pointer, card lock held.  Runs on
+  * the CP thread, or on whichever thread must see the ring caught up.
+  */
+ static void ppc_mac_gpu_cp_run(PPCMacGPUState *s)
+@@ -9615,7 +9972,7 @@
+     unsigned epoch = ++cp.epoch;    /* a yielded CP thread gives up its copy */
+ 
+     for (;;) {
+-        uint32_t wptr = qatomic_read(&s->regs.cp_rb_wptr);
++        uint32_t wptr = qatomic_load_acquire(&s->regs.cp_rb_wptr);
+         uint32_t rptr = s->regs.cp_rb_rptr;
+ 
+         if (wptr == rptr) {
+@@ -9640,7 +9997,7 @@
+         /* Everything up to wptr is carried out: the ring is empty again --
+          * in the card's own register and in the copy the driver may be
+          * reading from memory instead. */
+-        s->regs.cp_rb_rptr = wptr;
++        qatomic_set(&s->regs.cp_rb_rptr, wptr);
+         ppc_mac_gpu_rptr_writeback(s);
+         /* Bump CSQ stat counter so the kext's "wait for CSQ change" poll
+          * sees a different value after we process commands. */
+@@ -9650,10 +10007,11 @@
+ 
+ static bool ppc_mac_gpu_cp_pending(PPCMacGPUState *s)
+ {
+-    return qatomic_read(&s->regs.cp_rb_wptr) != s->regs.cp_rb_rptr;
++    return qatomic_read(&s->regs.cp_rb_wptr) !=
++           qatomic_read(&s->regs.cp_rb_rptr);
+ }
+ 
+-/* Bring the ring up to date before the guest sees the card (BQL held). */
++/* Bring the ring up to date before the guest sees the card (lock held). */
+ static void ppc_mac_gpu_cp_sync(PPCMacGPUState *s, hwaddr why)
+ {
+     if (!ppc_mac_gpu_cp_pending(s) || ppc_mac_gpu_cp_on_thread()) {
+@@ -9666,16 +10024,57 @@
+     ppc_mac_gpu_cp_run(s);
+ }
+ 
+-/* The guest wrote CP_RB_WPTR.  May be called without the BQL. */
++/* The guest wrote CP_RB_WPTR.  With the thread this needs no lock. */
+ static void ppc_mac_gpu_cp_kick(PPCMacGPUState *s, uint32_t wptr)
+ {
+-    qatomic_set(&s->regs.cp_rb_wptr, wptr);
++    /* What the guest put into the ring is seen before the pointer is. */
++    qatomic_store_release(&s->regs.cp_rb_wptr, wptr);
+     if (cp.started) {
+         qatomic_inc(&cp.kicks);
+         qemu_event_set(&cp.kick);
+     } else {
+         ppc_mac_gpu_cp_run(s);
++    }
++}
++
++/* Something for the thread to do other than a fence (no lock needed). */
++static bool cp_has_work(PPCMacGPUState *s)
++{
++    return qatomic_read(&cp.stop) || qatomic_read(&present.req) ||
++           (!qatomic_read(&cp.paused) && ppc_mac_gpu_cp_pending(s));
++}
++
++/*
++ * What any holder of the card lock does between two packets, and the
++ * command thread when it has none (idle): write back the fences whose work
++ * is done, and serve a refresh the main loop asked for.  The refresh takes
++ * the first good moment, which is an idle ring or a fence (the guest has
++ * finished something); it does not wait longer than PRESENT_LATE_US.
++ */
++#define PRESENT_LATE_US 10000
++
++static void card_service(PPCMacGPUState *s, bool idle)
++{
++    static unsigned tick;
++
++    if (s->regs.r200_fence_n) {
++        uint32_t done = qatomic_load_acquire(&s->regs.r200_fence_done);
++
++        if ((int32_t)(done - s->regs.r200_fence_q[0].seq) >= 0) {
++            r200_fence_drain(s, done);
++        }
+     }
++    if (unlikely(qatomic_load_acquire(&present.req))) {
++        if (idle || present.at_fence ||
++            (!(++tick & 15) &&
++             g_get_monotonic_time() - present.asked >= PRESENT_LATE_US)) {
++            qatomic_set(&present.req, false);
++            if (present_step(s)) {
++                qemu_bh_schedule(present.bh);
++            }
++        }
++    }
++    present.at_fence = false;
+ }
+ 
+ static void *ppc_mac_gpu_cp_thread(void *opaque)
+@@ -9684,16 +10083,23 @@
+ 
+     rcu_register_thread();
+     for (;;) {
++        bool ran = false, fence;
++        uint32_t seq;
++
+         qemu_event_reset(&cp.kick);
+         if (qatomic_read(&cp.stop)) {
+             break;
+         }
+-        if (qatomic_read(&s->regs.cp_rb_wptr) !=
+-            qatomic_read(&s->regs.cp_rb_rptr)) {
+-            bql_lock();
+-            cp.yield_at = g_get_monotonic_time() + CP_SLICE_US;
++        card_lock();
++        if (!qatomic_read(&cp.paused) && ppc_mac_gpu_cp_pending(s)) {
+             ppc_mac_gpu_cp_run(s);
+-            bql_unlock();
++            ran = true;
++        }
++        card_service(s, !ppc_mac_gpu_cp_pending(s) || qatomic_read(&cp.paused));
++        fence = s->regs.r200_fence_n > 0;
++        seq = s->regs.r200_fence_q[0].seq;
++        card_unlock();
++        if (ran || (fence && r200_fence_wait(s, seq, true))) {
+             continue;
+         }
+         qemu_event_wait(&cp.kick);
+@@ -9702,7 +10108,28 @@
+     return NULL;
+ }
+ 
+-/* Lock-free CP_RB_WPTR, so a submit never waits for the BQL. */
++/*
++ * The machine stops: what the guest had submitted is carried out and its
++ * fences are written, so that nothing of the card moves while the machine
++ * is saved or looked at.  The thread leaves the ring alone until it goes on.
++ */
++static void ppc_mac_gpu_vm_state(void *opaque, bool running, RunState state)
++{
++    PPCMacGPUState *s = opaque;
++
++    if (running) {
++        qatomic_set(&cp.paused, false);
++        qemu_event_set(&cp.kick);
++        return;
++    }
++    card_lock();
++    qatomic_set(&cp.paused, true);
++    ppc_mac_gpu_cp_sync(s, 0xFFFFFFFF);
++    r200_flush(s);
++    card_unlock();
++}
++
++/* Lock-free CP_RB_WPTR, so a submit never waits for a lock. */
+ static uint64_t ppc_mac_gpu_cp_wptr_read(void *opaque, hwaddr addr,
+                                          unsigned size)
+ {
+@@ -9735,6 +10162,10 @@
+     }
+     cp.s = s;
+     qemu_event_init(&cp.kick, false);
++    qemu_mutex_init(&card.lock);
++    qemu_cond_init(&card.turn);
++    card.on = true;
++    cp.paused = !runstate_is_running();
+     cp.started = true;
+     qemu_thread_create(&cp.thread, "ppc-gpu-cp", ppc_mac_gpu_cp_thread, s,
+                        QEMU_THREAD_JOINABLE);
+@@ -9743,19 +10174,27 @@
+     memory_region_enable_lockless_io(&s->cp_wptr_mr);
+     memory_region_add_subregion_overlap(&s->mmio, R200_CP_RB_WPTR,
+                                         &s->cp_wptr_mr, 1);
++    cp.vmstate = qemu_add_vm_change_state_handler(ppc_mac_gpu_vm_state, s);
+ }
+ 
+-static void ppc_mac_gpu_cp_stop(void)
++static void ppc_mac_gpu_cp_stop(PPCMacGPUState *s)
+ {
+     if (!cp.started) {
+         return;
+     }
++    qemu_del_vm_change_state_handler(cp.vmstate);
+     qatomic_set(&cp.stop, true);
+     qemu_event_set(&cp.kick);
+-    bql_unlock();
+-    qemu_thread_join(&cp.thread);
+-    bql_lock();
++    qemu_thread_join(&cp.thread);   /* it never asks for the BQL */
+     cp.started = false;
++    cp.stop = false;
++    card_lock();
++    r200_flush(s);                  /* no completion handler after this */
++    card_unlock();
++    card.on = false;
++    qemu_cond_destroy(&card.turn);
++    qemu_mutex_destroy(&card.lock);
++    qemu_event_destroy(&cp.kick);
+ }
+ 
+ /* The last command packets pushed in by hand, for the stall report. */
+@@ -10017,7 +10456,7 @@
+                     ppc_mac_gpu_agp_translate(s, s->regs.scratch_addr, &ph)) {
+                     uint32_t page[16];
+                     address_space_read(pci_get_address_space(&s->pci), ph,
+-                                       MEMTXATTRS_UNSPECIFIED, page, sizeof(page));
++                                       CARD_DMA_ATTRS, page, sizeof(page));
+                     fprintf(stderr, "  that page (guest address 0x%" PRIx64 "), "
+                             "as words, each shown both ways round:\n", (uint64_t)ph);
+                     for (int w = 0; w < 16; w += 4) {
+@@ -10149,10 +10588,10 @@
+ 
+     /* Interrupt */
+     case R200_GEN_INT_CNTL:
+-        val = s->regs.gen_int_cntl;
++        val = qatomic_read(&s->regs.gen_int_cntl);
+         break;
+     case R200_GEN_INT_STATUS:
+-        val = s->regs.gen_int_status;
++        val = qatomic_read(&s->regs.gen_int_status);
+         break;
+ 
+     /* Config / Memory controller */
+@@ -10272,7 +10711,7 @@
+         val = s->regs.crtc_ext_cntl;
+         break;
+     case R200_CRTC_STATUS:
+-        val = s->regs.crtc_status;
++        val = qatomic_read(&s->regs.crtc_status);
+         break;
+     case R200_CRTC_H_TOTAL_DISP:
+         val = s->regs.crtc_h_total_disp;
+@@ -10776,7 +11215,8 @@
+             uint32_t ext_reg = (addr - PPC_MAC_GPU_EXT_OFFSET) >> 2;
+             if (ext_reg == 2) {
+                 /* VBL interrupt status register */
+-                val = s->regs.gen_int_status & R200_CRTC_VBLANK_INT;
++                val = qatomic_read(&s->regs.gen_int_status) &
++                      R200_CRTC_VBLANK_INT;
+             }
+             break;
+         }
+@@ -11036,7 +11476,8 @@
+     PPCMacGPUState *s = opaque;
+ 
+     if (addr >= PPC_MAC_GPU_HWC_BASE && addr < PPC_MAC_GPU_HWC_END) {
+-        if (size == 4) {
++        /* The cursor is the processor's (BQL); no ring packet draws it. */
++        if (size == 4 && bql_locked()) {
+             ppc_mac_gpu_hwc_write(s, addr - PPC_MAC_GPU_HWC_BASE, val);
+         }
+         return;
+@@ -11078,7 +11519,11 @@
+         s->r300_surf[(addr - 0x0B00) / 4] = val;   /* SURFACEn bounds/info */
+         if (addr == 0x0B0C) {
+             r300_surface_changed(s);
+-            r300_surfwatch_update(s);
++            if (bql_locked()) {
++                r300_surfwatch_update(s);
++            } else {
++                card_defer(CARD_BH_SURFWATCH);
++            }
+         }
+     }
+     if (s->r300 && addr == 0x0AB0) {
+@@ -11110,7 +11555,7 @@
+ 
+     /* Interrupt */
+     case R200_GEN_INT_CNTL:
+-        s->regs.gen_int_cntl = val;
++        qatomic_set(&s->regs.gen_int_cntl, val);
+         if (val & R200_CRTC_VBLANK_INT) {
+             /* Enable VBlank timer */
+             timer_mod(&s->vblank_timer,
+@@ -11123,7 +11568,7 @@
+         break;
+     case R200_GEN_INT_STATUS:
+         /* Writing 1 to a bit acknowledges/clears it */
+-        s->regs.gen_int_status &= ~val;
++        qatomic_and(&s->regs.gen_int_status, ~(uint32_t)val);
+         ppc_mac_gpu_update_irq(s);
+         break;
+ 
+@@ -11258,7 +11703,11 @@
+                 int64_t now = g_get_monotonic_time();
+                 if (now - s->last_flip_kick >= 8000) {
+                     s->last_flip_kick = now;
+-                    dpy_refresh_soon(s->con);
++                    if (bql_locked()) {
++                        dpy_refresh_soon(s->con);
++                    } else {
++                        card_defer(CARD_BH_REFRESH);
++                    }
+                 }
+             }
+         }
+@@ -11505,7 +11954,7 @@
+         gpu_debug_log("CP_SETUP RB_CNTL=0x%08x (log2size=%u)", val, val & 0x3f);
+         break;
+     case R200_CP_RB_RPTR:
+-        s->regs.cp_rb_rptr = val;
++        qatomic_set(&s->regs.cp_rb_rptr, val);
+         ppc_mac_gpu_rptr_writeback(s);
+         gpu_debug_log("CP_RING RPTR <- %u", val);
+         break;
+@@ -11527,7 +11976,7 @@
+             uint32_t rb_bufsz = s->regs.cp_rb_cntl & 0x3F;
+             uint32_t mask = rb_bufsz && rb_bufsz <= 25 ?
+                             (2U << rb_bufsz) - 1 : UINT32_MAX;
+-            s->regs.cp_rb_rptr = val & mask;
++            qatomic_set(&s->regs.cp_rb_rptr, val & mask);
+             cp.epoch++;
+             ppc_mac_gpu_rptr_writeback(s);
+             gpu_debug_log("CP_RING RPTR_WR <- %u", val);
+@@ -11891,7 +12340,8 @@
+                 /* VBL interrupt acknowledge: writing bit 0 clears,
+                  * writing bit 1 enables */
+                 if (val & 1) {
+-                    s->regs.gen_int_status &= ~R200_CRTC_VBLANK_INT;
++                    qatomic_and(&s->regs.gen_int_status,
++                                ~R200_CRTC_VBLANK_INT);
+                 }
+             }
+             break;
+@@ -11943,16 +12393,46 @@
+  * that need no ordering against it.  Type-0 ring packets call the inner
+  * handlers directly.
+  */
++static bool ppc_mac_gpu_mmio_is_cursor(hwaddr addr)
++{
++    return addr >= PPC_MAC_GPU_HWC_BASE && addr < PPC_MAC_GPU_HWC_END;
++}
++
++/*
++ * Registers that need neither the card lock nor the ring caught up: atomic,
++ * and nothing in the ring gives them their meaning.  Only with the thread;
++ * without it every access takes the ordinary way.
++ */
++static bool ppc_mac_gpu_mmio_is_free(hwaddr addr, unsigned int size)
++{
++    return card.on && size == 4 &&
++           (addr == R200_GEN_INT_CNTL || addr == R200_GEN_INT_STATUS);
++}
++
+ static uint64_t ppc_mac_gpu_mmio_read_guest(void *opaque, hwaddr addr,
+                                             unsigned int size)
+ {
+     PPCMacGPUState *s = opaque;
++    uint64_t val;
+ 
+-    if (addr != R200_CP_RB_RPTR &&
+-        !(addr >= PPC_MAC_GPU_HWC_BASE && addr < PPC_MAC_GPU_HWC_END)) {
++    if (card.on && size == 4 && addr == R200_CP_RB_RPTR) {
++        return qatomic_load_acquire(&s->regs.cp_rb_rptr);
++    }
++    if (ppc_mac_gpu_mmio_is_cursor(addr)) {
++        return ppc_mac_gpu_mmio_read(opaque, addr, size);
++    }
++    if (ppc_mac_gpu_mmio_is_free(addr, size)) {
++        return addr == R200_GEN_INT_CNTL ?
++               qatomic_read(&s->regs.gen_int_cntl) :
++               qatomic_read(&s->regs.gen_int_status);
++    }
++    card_lock();
++    if (addr != R200_CP_RB_RPTR) {
+         ppc_mac_gpu_cp_sync(s, addr);
+     }
+-    return ppc_mac_gpu_mmio_read(opaque, addr, size);
++    val = ppc_mac_gpu_mmio_read(opaque, addr, size);
++    card_unlock();
++    return val;
+ }
+ 
+ static void ppc_mac_gpu_mmio_write_guest(void *opaque, hwaddr addr,
+@@ -11960,11 +12440,17 @@
+ {
+     PPCMacGPUState *s = opaque;
+ 
+-    if (addr != R200_CP_RB_WPTR &&
+-        !(addr >= PPC_MAC_GPU_HWC_BASE && addr < PPC_MAC_GPU_HWC_END)) {
++    if (ppc_mac_gpu_mmio_is_cursor(addr) ||
++        ppc_mac_gpu_mmio_is_free(addr, size)) {
++        ppc_mac_gpu_mmio_write(opaque, addr, val, size);
++        return;
++    }
++    card_lock();
++    if (addr != R200_CP_RB_WPTR) {
+         ppc_mac_gpu_cp_sync(s, addr);
+     }
+     ppc_mac_gpu_mmio_write(opaque, addr, val, size);
++    card_unlock();
+ }
+ 
+ static const MemoryRegionOps ppc_mac_gpu_mmio_ops = {
+@@ -12033,7 +12519,9 @@
+     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+     uint64_t val = 0;
+ 
++    card_lock();
+     ppc_mac_gpu_cp_sync(s, 0xFFFFFFFF);     /* a readback: ring done first */
++    card_unlock();
+ 
+     if (addr + size > s->vram_size) {
+         return 0;
+@@ -12135,13 +12623,13 @@
+     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+     hwaddr base = addr & ~3ull;
+     uint8_t b[4];
+-
+-    ppc_mac_gpu_cp_sync(s, 0xFFFFFFFF);     /* a readback: ring done first */
+     uint64_t v = 0;
+ 
+     if (base + 4 > s->vram_size) {
+         return 0;
+     }
++    card_lock();
++    ppc_mac_gpu_cp_sync(s, 0xFFFFFFFF);     /* a readback: ring done first */
+     r200_flush_at(s, R200_WHY_TAG(R200_WHY_DISPLAY));
+     unsigned m = r300_ap_swap(s, base, 1);
+     memcpy(b, vram + base, 4);
+@@ -12151,6 +12639,7 @@
+         v = (v << 8) | b[(addr & 3) + i];
+     }
+     r300_ap1_note(s, addr, false, m);
++    card_unlock();
+     return v;
+ }
+ 
+@@ -12165,6 +12654,7 @@
+     if (base + 4 > s->vram_size) {
+         return;
+     }
++    card_lock();
+     r200_flush_at(s, R200_WHY_TAG(R200_WHY_DISPLAY));
+     unsigned m = r300_ap_swap(s, base, 1);
+     memcpy(b, vram + base, 4);
+@@ -12178,6 +12668,7 @@
+     memcpy(vram + base, b, 4);
+     memory_region_set_dirty(&s->vram, base, 4);
+     r300_ap1_note(s, addr, true, m);
++    card_unlock();
+ }
+ 
+ /* $R300_SURFWATCH: while SURFACE0 covers a range, trap aperture 0 over it
+@@ -12186,6 +12677,7 @@
+ {
+     PPCMacGPUState *s = opaque;
+ 
++    card_lock();
+     ppc_mac_gpu_cp_sync(s, 0xFFFFFFFF);     /* a readback: ring done first */
+     uint8_t *p = (uint8_t *)memory_region_get_ram_ptr(&s->vram) +
+                  s->r300_watch_base + addr;
+@@ -12199,6 +12691,7 @@
+         qemu_log("r300 surfwatch: rd%u 0x%x = 0x%" PRIx64 "\n",
+                  size, (unsigned)(s->r300_watch_base + addr), v);
+     }
++    card_unlock();
+     return v;
+ }
+ 
+@@ -12393,15 +12886,23 @@
+ {
+     PPCMacGPUState *s = PPC_MAC_GPU(dev);
+ 
+-    cp.epoch++;                 /* a CP thread mid-ring drops what it has */
+-    memset(&s->regs, 0, sizeof(s->regs));
+     s->hwc_w = s->hwc_h = s->hwc_idx = 0;
+-    s->regs.regs_3d[R200_3D_IDX(0x3230)] = 0xFFFFFFFFu;  /* DEPTHCLEARVALUE */
+     s->hwc_visible = false;
+     if (s->con) {
+         dpy_mouse_set(s->con, 0, 0, false);
+     }
+ 
++    card_lock();
++    cp.epoch++;                 /* a CP thread mid-ring drops what it has */
++    if (card.on) {
++        /* The old system's fences are nobody's any more, and no completion
++         * handler may write into the registers of the new one. */
++        s->regs.r200_fence_n = 0;
++        r200_flush(s);
++    }
++    memset(&s->regs, 0, sizeof(s->regs));
++    s->regs.regs_3d[R200_3D_IDX(0x3230)] = 0xFFFFFFFFu;  /* DEPTHCLEARVALUE */
++
+     /* Initialize register defaults.
+      * Reserve 4MB at the top of VRAM for CP ring buffer, indirect buffers,
+      * and scratch writeback.  The kext places CP structures starting at
+@@ -12465,7 +12966,8 @@
+ 
+     s->mode = PPC_MAC_GPU_MODE_EXT;
+     s->display_invalid = true;
+-    s->scanout_dirty_valid = false;   /* next copy is a whole frame */
++    present.gen++;                    /* next copy is a whole frame */
++    present.shown_valid = false;
+ 
+     /*
+      * State kept outside the register file must come back to what realize
+@@ -12483,6 +12985,7 @@
+     memset(s->tiled_surfaces, 0, sizeof(s->tiled_surfaces));
+     s->metal_rt_count = 0;
+     s->vb_count = 0;
++    card_unlock();
+ 
+     timer_del(&s->vblank_timer);
+ }
+@@ -12664,6 +13167,8 @@
+      * snapshot waits for the vCPU and drops the BQL if called from another
+      * thread. Keep the ring on the vCPU so it cannot be re-entered there.
+      */
++    card_bh = qemu_bh_new(card_bh_cb, s);
++    present.bh = qemu_bh_new(present_bh_cb, s);
+     if (!want_vulkan) {
+         ppc_mac_gpu_cp_start(s);
+     }
+@@ -12950,9 +13455,9 @@
+     }
+ 
+     /*
+-     * Scanout-path switches (see ppc_mac_gpu_display_update).  The VRAM
++     * Scanout-path switches (see present_step).  The VRAM
+      * dirty log belongs to the renderer when one consumes it (Vulkan);
+-     * that combination keeps copying whole frames, deferring nothing.
++     * that combination compares whole frames, once the drawing is done.
+      */
+     ppc_gpu_dirty_scanout = ppc_gpu_env_on("PPCGPU_DIRTY_SCANOUT");
+     ppc_gpu_flip_kick = ppc_gpu_env_on("PPCGPU_FLIP_KICK");
+@@ -13040,8 +13545,15 @@
+ {
+     PPCMacGPUState *s = PPC_MAC_GPU(dev);
+ 
+-    ppc_mac_gpu_cp_stop();
++    ppc_mac_gpu_cp_stop(s);
+     timer_del(&s->vblank_timer);
++    r200_flush(s);              /* nothing asks for a bottom half any more */
++    qemu_bh_delete(present.bh);
++    qemu_bh_delete(card_bh);
++    if (r200_fence_bh) {
++        qemu_bh_delete(r200_fence_bh);
++        r200_fence_bh = NULL;
++    }
+     g_free(s->shadow_buf);
+     s->shadow_buf = NULL;
+     g_free(s->draw_verts);
+@@ -13094,6 +13606,7 @@
+         error_setg(errp, "trace names must begin with POWEREMU_ or PPCGPU_");
+         return;
+     }
++    card_lock();                /* the command thread asks getenv() */
+     if (off) {
+         g_unsetenv(name);
+     } else {
+@@ -13101,6 +13614,7 @@
+     }
+     /* Logs that remember whether they were switched on have to be told. */
+     g_seq_log_enabled = -1;
++    card_unlock();
+     fprintf(stderr, "ppc-mac-gpu: %s %s\n", name, off ? "off" : "on");
+ }
+ 
+@@ -13130,12 +13644,17 @@
+ static char *ppc_mac_gpu_get_perf(Object *obj, Error **errp)
+ {
+     PPCMacGPUState *s = PPC_MAC_GPU(obj);
+-    return g_strdup_printf("frames=%" PRIu64 " draws=%" PRIu64 " tex_vram=%" PRIu64
++    char *text;
++
++    card_lock();
++    text = g_strdup_printf("frames=%" PRIu64 " draws=%" PRIu64 " tex_vram=%" PRIu64
+                            " tex_agp=%" PRIu64 " agp_bytes=%" PRIu64
+                            " vram_high=%" PRIu64 " vram_usable=%u",
+                            r200_perf.frames, r200_perf.draws, r200_perf.tex_vram,
+                            r200_perf.tex_agp, r200_perf.agp_bytes, r200_perf.vram_high,
+                            s->regs.config_memsize);
++    card_unlock();
++    return text;
+ }
+ 
+ /* ========================================================================
+@@ -13159,7 +13678,9 @@
+ 
+ static int ppc_mac_gpu_pre_save(void *opaque)
+ {
++    card_lock();
+     ppc_mac_gpu_cp_sync(opaque, 0xFFFFFFFF);  /* save with the ring done */
++    card_unlock();
+     return 0;
+ }
+ 
+@@ -13167,9 +13688,12 @@
+ {
+     PPCMacGPUState *s = opaque;
+ 
++    card_lock();
++    cp.epoch++;
+     /* Ask for one full screen update; everything derived follows from it. */
+     s->display_invalid = true;
+-    s->scanout_dirty_valid = false;
++    present.gen++;
++    present.shown_valid = false;
+     /* Force the mode -- and the surface handed to the window -- to be
+      * built again from the restored registers. */
+     s->disp.width = 0;
+@@ -13177,6 +13701,7 @@
+     s->surface_width = 0;
+     s->surface_height = 0;
+     s->surface_stride = 0;
++    card_unlock();
+     memory_region_set_dirty(&s->vram, 0, s->vram_size);
+     /*
+      * The pointer has to be handed to the window again.  Its picture and
+--- a/hw/display/r300/r300_draw.c
++++ b/hw/display/r300/r300_draw.c
+@@ -150,11 +150,29 @@
+ 
+ /* ---- vertex fetch --------------------------------------------------- */
+ 
++/* One element of the programmable stream, decoded once for the draw. */
++typedef struct StreamElement {
++    uint8_t type, skip, dst;
++    uint8_t n;                  /* dwords */
++    bool sgn, norm, last;
++    uint16_t ext;               /* swizzle and write mask */
++} StreamElement;
++
++/* A piece of guest memory an array was last read from. */
++typedef struct FetchWindow {
++    const uint8_t *host;
++    uint32_t addr, len;
++} FetchWindow;
++
+ typedef struct Fetch {
+     const R300State *st;
+     const R300Arrays *arr;
+     R300ReadFn read;
++    R300MapFn map;
+     void *opaque;
++    StreamElement el[16];
++    unsigned nel;
++    FetchWindow win[16];        /* one per stream element */
+     const uint32_t *immd;       /* immediate vertex data, or NULL */
+     uint32_t immd_dw;
+     uint32_t vtx_size;          /* VAP_VTX_SIZE, dwords */
+@@ -188,12 +206,25 @@
+     }
+     /* More elements than arrays: the rest are interleaved in the last one
+      * (fetch_vertex keeps the cursor running for them). */
++    FetchWindow *w = &f->win[k];
+     if (k >= f->arr->count) {
+         k = f->arr->count - 1;
+     }
+     uint32_t addr = f->arr->a[k].addr +
+                     (vtx * f->arr->a[k].stride_dw + cursor) * 4;
+-    if (!f->read(f->opaque, addr, out, count * 4)) {
++    uint32_t in = addr - w->addr;
++    if (in >= w->len || w->len - in < count * 4) {
++        /* From the start of the page, for indices that go back a little. */
++        w->addr = addr & ~0xFFFu;
++        w->host = f->map(f->opaque, w->addr, &w->len);
++        if (!w->host) {
++            w->len = 0;
++        }
++        in = addr - w->addr;
++    }
++    if (in < w->len && w->len - in >= count * 4) {
++        memcpy(out, w->host + in, count * 4);
++    } else if (!f->read(f->opaque, addr, out, count * 4)) {
+         f->why = "vertex array outside VRAM and the GART";
+         return false;
+     }
+@@ -275,6 +306,30 @@
+         if ((x >> (12 + i)) & 1) {
+             unsigned s = (x >> (3 * i)) & 7;
+             dst[i] = s < 4 ? c[s] : s == 5 ? 1.0f : 0.0f;
++        }
++    }
++}
++
++/* The programmable stream control, once for all vertices of the draw. */
++static void fetch_plan(Fetch *f)
++{
++    f->nel = 0;
++    for (unsigned k = 0; k < 16; k++) {
++        uint32_t reg = r300_reg(f->st, VAP_PROG_STREAM_CNTL_0 + 4 * (k / 2));
++        uint32_t ext = r300_reg(f->st, VAP_PROG_STREAM_CNTL_EXT_0 + 4 * (k / 2));
++        unsigned e = (reg >> (16 * (k % 2))) & 0xFFFF;
++        StreamElement *el = &f->el[f->nel++];
++
++        el->ext = (ext >> (16 * (k % 2))) & 0xFFFF;
++        el->type = e & 0xF;
++        el->skip = (e >> 4) & 0xF;
++        el->dst = (e >> 8) & 0x1F;
++        el->n = psc_dwords(el->type);
++        el->last = (e >> 13) & 1;       /* LAST_VEC */
++        el->sgn = (e >> 14) & 1;
++        el->norm = (e >> 15) & 1;
++        if (el->last) {
++            break;
+         }
+     }
+ }
+@@ -285,20 +340,16 @@
+     unsigned cursor = 0;
+ 
+     memset(in, 0, sizeof(float) * 4 * R300_PVS_NUM_INPUTS);
+-    for (unsigned k = 0; k < 16; k++) {
+-        uint32_t reg = r300_reg(f->st, VAP_PROG_STREAM_CNTL_0 + 4 * (k / 2));
+-        uint32_t ext = r300_reg(f->st, VAP_PROG_STREAM_CNTL_EXT_0 + 4 * (k / 2));
+-        unsigned e = (reg >> (16 * (k % 2))) & 0xFFFF;
+-        unsigned x = (ext >> (16 * (k % 2))) & 0xFFFF;
+-        unsigned type = e & 0xF, skip = (e >> 4) & 0xF, dst = (e >> 8) & 0x1F;
+-        unsigned n = psc_dwords(type);
++    for (unsigned k = 0; k < f->nel; k++) {
++        const StreamElement *el = &f->el[k];
++        unsigned x = el->ext, type = el->type, dst = el->dst, n = el->n;
+         uint32_t w[8];
+         float c[4];
+ 
+         if (!f->immd && k < f->arr->count) {
+             cursor = 0;                 /* each array starts afresh */
+         }
+-        cursor += skip;
++        cursor += el->skip;
+         if (!n) {
+             f->warn |= R300_WARN_VTXFMT;
+         } else if (!fetch_dwords(f, k, vtx, cursor, n, w)) {
+@@ -310,13 +361,10 @@
+             decode_element(3, false, false, w + 4, c);
+             psc_store(x, c, in[(dst + 1) % R300_PVS_NUM_INPUTS]);
+         } else {
+-            decode_element(type, (e >> 14) & 1, (e >> 15) & 1, w, c);
++            decode_element(type, el->sgn, el->norm, w, c);
+             psc_store(x, c, in[dst]);
+         }
+         cursor += n;
+-        if (e & (1u << 13)) {           /* LAST_VEC */
+-            break;
+-        }
+     }
+     return true;
+ }
+@@ -1380,13 +1428,13 @@
+         r300_sb_printf(&sb, "%s", body.buf);
+         gpu_vs_emit_post(&sb, st, lay, route, persp, fog, fogsel, clip);
+         r300_sb_printf(&sb, "}\n");
+-        glsl = r300_sb_steal(&sb);
++        glsl = r300_text_new(&sb);
+     }
+     r300_sb_free(&body);
+ 
+     GpuVs *last = &gpu_vs_memo[GPU_VS_SLOTS - 1];
+     free(last->key);
+-    free(last->glsl);
++    r300_text_unref(last->glsl);
+     memmove(&gpu_vs_memo[1], &gpu_vs_memo[0], (GPU_VS_SLOTS - 1) * sizeof(GpuVs));
+     gpu_vs_memo[0] = (GpuVs){ .glsl = glsl, .id = glsl ? gpu_vs_next_id++ : 0,
+                               .in_used = in_used, .key = key, .klen = klen };
+@@ -1498,7 +1546,7 @@
+     u->fogp[1] = bits_to_float(r300_reg(st, GA_FOG_OFFSET));
+     u->info[0] = stride;
+ 
+-    pkt->vs_glsl = strdup(vs->glsl);
++    pkt->vs_glsl = r300_text_ref(vs->glsl);
+     pkt->vs_id = vs->id;
+     pkt->vs_in = in;
+     pkt->vs_in_vecs = nu * stride;
+@@ -1519,7 +1567,7 @@
+ static bool draw_core(const R300State *st, const R300Arrays *arr,
+                       uint32_t vf, uint32_t *order, uint32_t n,
+                       const uint32_t *immd, uint32_t immd_dw,
+-                      R300ReadFn read, void *opaque,
++                      R300ReadFn read, R300MapFn map, void *opaque,
+                       R300DrawPacket *pkt, const char **err)
+ {
+     uint32_t prim, nidx = 0;
+@@ -1598,11 +1646,13 @@
+     f.st = st;
+     f.arr = arr;
+     f.read = read;
++    f.map = map;
+     f.opaque = opaque;
+     f.swap = r300_reg(st, VAP_CNTL_STATUS) & 3;
+     f.vtx_size = r300_reg(st, VAP_VTX_SIZE) & 0x7F;
+     f.immd = immd;
+     f.immd_dw = immd_dw;
++    fetch_plan(&f);
+ 
+     /* Vertex program */
+     for (int i = 0; i < 256; i++) {
+@@ -1859,7 +1909,7 @@
+ 
+ bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+                      uint32_t opcode, const uint32_t *d, uint32_t ndw,
+-                     R300ReadFn read, void *opaque,
++                     R300ReadFn read, R300MapFn map, void *opaque,
+                      R300DrawPacket *pkt, const char **err)
+ {
+     const uint32_t *payload = d + 1;
+@@ -1890,7 +1940,7 @@
+         }
+     }
+     return draw_core(st, arr, vf, order, n, opcode == 0x35 ? payload : NULL,
+-                     opcode == 0x35 ? payload_dw : 0, read, opaque, pkt, err);
++                     opcode == 0x35 ? payload_dw : 0, read, map, opaque, pkt, err);
+ }
+ 
+ uint32_t r300_aa_samples(const R300State *st)
+@@ -1944,7 +1994,7 @@
+ 
+ bool r300_draw_build_indexed(const R300State *st, const R300Arrays *arr,
+                              uint32_t vf, const R300Indices *idx,
+-                             R300ReadFn read, void *opaque,
++                             R300ReadFn read, R300MapFn map, void *opaque,
+                              R300DrawPacket *pkt, const char **err)
+ {
+     uint32_t n = vf >> 16, *order, *sw;
+@@ -1970,14 +2020,14 @@
+         order[i] = r300_index_at(sw, idx->ndw, i32, i);
+     }
+     free(sw);
+-    return draw_core(st, arr, vf, order, n, NULL, 0, read, opaque, pkt, err);
++    return draw_core(st, arr, vf, order, n, NULL, 0, read, map, opaque, pkt, err);
+ }
+ 
+ void r300_draw_free(R300DrawPacket *pkt)
+ {
+-    free(pkt->glsl);
++    r300_text_unref(pkt->glsl);
+     free(pkt->verts);
+-    free(pkt->vs_glsl);
++    r300_text_unref(pkt->vs_glsl);
+     free(pkt->vs_in);
+     free(pkt->vs_idx);
+     free(pkt->vs_u);
+--- a/hw/display/r300/r300_draw.h
++++ b/hw/display/r300/r300_draw.h
+@@ -162,7 +162,7 @@
+     float aa_pos[6][2];
+ 
+     /* Fragment stage */
+-    char *glsl;                 /* r300_us_to_glsl() source; owned by the packet */
++    char *glsl;                 /* r300_us_to_glsl() source; the packet holds a reference */
+     uint32_t glsl_id;           /* r300_us_glsl_cached() id of glsl, 0 if none */
+ 
+     /*
+@@ -207,6 +207,15 @@
+ typedef bool (*R300ReadFn)(void *opaque, uint32_t gpu_addr, void *dst,
+                            uint32_t len);
+ 
++/*
++ * Where guest GPU memory at gpu_addr lies in the host, if it is ordinary
++ * memory: *len is set to the number of bytes in one piece from there on (to
++ * the end of VRAM, or of the GART page).  NULL: use R300ReadFn, which also
++ * says whether the address exists at all.  The pointer is good for the draw.
++ */
++typedef const uint8_t *(*R300MapFn)(void *opaque, uint32_t gpu_addr,
++                                    uint32_t *len);
++
+ /* Index buffer from memory (INDX_BUFFER after a DRAW_INDX_2 with no
+  * inline indices), already fetched; NULL for other draws. */
+ typedef struct R300Indices {
+@@ -225,7 +234,7 @@
+  */
+ bool r300_draw_build(const R300State *st, const R300Arrays *arr,
+                      uint32_t opcode, const uint32_t *d, uint32_t ndw,
+-                     R300ReadFn read, void *opaque,
++                     R300ReadFn read, R300MapFn map, void *opaque,
+                      R300DrawPacket *pkt, const char **err);
+ 
+ /*
+@@ -236,7 +245,7 @@
+  */
+ bool r300_draw_build_indexed(const R300State *st, const R300Arrays *arr,
+                              uint32_t vf, const R300Indices *idx,
+-                             R300ReadFn read, void *opaque,
++                             R300ReadFn read, R300MapFn map, void *opaque,
+                              R300DrawPacket *pkt, const char **err);
+ 
+ /* Index i (0-based) of a DRAW_INDX_2 index stream: 16-bit indices are
+--- a/hw/display/r300/r300_sb.h
++++ b/hw/display/r300/r300_sb.h
+@@ -9,6 +9,7 @@
+ 
+ #include <stdarg.h>
+ #include <stddef.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -71,4 +72,45 @@
+     return s;
+ }
+ 
++/*
++ * Program text that several hold at once: the cache of generated programs,
++ * the packet of a draw and the renderer's queue, on different threads.
++ * Never written after r300_text_new(); the last r300_text_unref() frees it.
++ */
++typedef struct R300Text {
++    unsigned refs;              /* atomic */
++    char s[];
++} R300Text;
++
++static inline R300Text *r300_text_of(const char *s)
++{
++    return (R300Text *)(uintptr_t)(s - offsetof(R300Text, s));
++}
++
++/* The builder's string as such a text with one reference; the builder is
++ * empty afterwards. */
++static inline char *r300_text_new(R300Sb *sb)
++{
++    R300Text *t = malloc(sizeof(*t) + sb->len + 1);
++
++    t->refs = 1;
++    memcpy(t->s, sb->buf, sb->len + 1);
++    r300_sb_free(sb);
++    return t->s;
++}
++
++static inline char *r300_text_ref(char *s)
++{
++    __atomic_fetch_add(&r300_text_of(s)->refs, 1, __ATOMIC_RELAXED);
++    return s;
++}
++
++static inline void r300_text_unref(char *s)
++{
++    if (s && __atomic_fetch_sub(&r300_text_of(s)->refs, 1,
++                                __ATOMIC_ACQ_REL) == 1) {
++        free(r300_text_of(s));
++    }
++}
++
+ #endif
+--- a/hw/display/r300/r300_us.c
++++ b/hw/display/r300/r300_us.c
+@@ -1533,7 +1533,7 @@
+     r300_sb_free(&fbout);
+     r300_sb_free(&zsel);
+     r300_sb_free(&body);
+-    return r300_sb_steal(&sb);
++    return r300_text_new(&sb);
+ }
+ 
+ char *r300_us_disasm(const R300State *st)
+@@ -1563,7 +1563,7 @@
+                            r300_reg(st, US_ALU_ALPHA_INST_0 + 4 * a));
+         }
+     }
+-    return r300_sb_steal(&sb);
++    return r300_text_new(&sb);
+ }
+ 
+ /*
+@@ -1611,7 +1611,7 @@
+             us_memo[0] = hit;
+             *id = hit.id;
+             *err = NULL;
+-            return strdup(hit.glsl);
++            return r300_text_ref(hit.glsl);
+         }
+     }
+ 
+@@ -1629,7 +1629,7 @@
+     USMemo *last = &us_memo[US_MEMO_SLOTS - 1];
+     free(last->idx);
+     free(last->val);
+-    free(last->glsl);
++    r300_text_unref(last->glsl);
+     memmove(&us_memo[1], &us_memo[0], (US_MEMO_SLOTS - 1) * sizeof(USMemo));
+     USMemo *m = &us_memo[0];
+     m->flags = flags;
+@@ -1641,7 +1641,7 @@
+         m->idx[i] = us_rec.idx[i];
+         m->val[i] = st->regs[us_rec.idx[i]];
+     }
+-    m->glsl = strdup(glsl);
++    m->glsl = r300_text_ref(glsl);
+     m->id = us_memo_next_id++;
+     *id = m->id;
+     return glsl;
+--- a/hw/display/r300/r300_us.h
++++ b/hw/display/r300/r300_us.h
+@@ -133,7 +133,8 @@
+  * current contents through the input attachments (framebuffer fetch).
+  * Returns a malloc'd string, or NULL with *err set for programs not yet
+  * translated.  Every register the source depends on is folded into the
+- * text, so the string is its own cache key.
++ * text, so the string is its own cache key.  The caller holds a reference
++ * to it (r300_sb.h) and gives it back with r300_text_unref().
+  */
+ char *r300_us_to_glsl(const R300State *st, const R300FSDesc *desc,
+                       uint32_t flags, const char **err);
+@@ -142,7 +143,8 @@
+  * r300_us_to_glsl(), remembered: returns the same text for the same
+  * inputs without regenerating it.  *id names the text (equal ids, equal
+  * text), so a renderer can cache per id without hashing the string; 0
+- * means none (not cacheable).  Not thread-safe.
++ * means none (not cacheable).  The text is shared, not copied; the caller
++ * gets a reference of its own.  Not thread-safe (the device's card lock).
+  */
+ char *r300_us_glsl_cached(const R300State *st, const R300FSDesc *desc,
+                           uint32_t flags, uint32_t *id, const char **err);
+--- a/include/hw/display/ppc_mac_gpu.h
++++ b/include/hw/display/ppc_mac_gpu.h
+@@ -750,24 +750,12 @@
+      * We bswap32 each pixel from VRAM into this buffer. */
+     uint8_t *shadow_buf;
+     /* What the UI's current surface describes, so it is replaced only when
+-     * it would actually differ (see ppc_mac_gpu_display_update). */
++     * it would actually differ (see present_finish). */
+     uint32_t surface_width, surface_height, surface_stride;
+     void *surface_data;
+     uint32_t shadow_buf_size;
+ 
+-    /* Dirty-region scanout (see ppc_mac_gpu_display_update): the VRAM dirty
+-     * log is consumed here, so the last scanout this copy served is remembered
+-     * to force a full copy across a page flip (the log was cleared while the
+-     * buffer we are flipping *to* was still the back buffer). */
+-    uint64_t scanout_offset;      /* crtc_offset the shadow buffer mirrors */
+-    bool scanout_dirty_valid;     /* shadow_buf/dirty log are in sync */
+     bool scanout_log_owner;       /* this device consumes the VGA dirty log */
+-    int scanout_defers;           /* deferrals of the frame we are after */
+-
+-    /* Deferred present (PPCGPU_ASYNC_PRESENT): display updates skipped while
+-     * in-flight GPU work still owned the scanout range. */
+-    uint32_t present_wait_seq;    /* submit_r200 seq we are waiting on, 0 = no */
+-    int64_t present_defer_us;     /* monotonic us the current wait started */
+     int64_t last_flip_kick;       /* monotonic us of the last refresh kick */
+ 
+     /* Compositor-direct display: instead of reading the framebuffer

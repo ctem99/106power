@@ -1,0 +1,58 @@
+From: 106power
+Subject: [PATCH] uni-north: readers of the GART without the big lock
+
+Origin: 106power P36
+
+The Radeon translates addresses through the bridge's GART. With the next
+patch it does so on its command thread, while a processor may write the
+registers that move the table. The table's base is now stored before the
+generation counter goes up, with release order, and both are read as atomics
+with acquire order: who sees the new generation sees the new base.
+
+No lock guards them. A table moved while a draw reads through it gives that
+draw the old or the new pages, as on the real bus.
+---
+--- a/hw/pci-host/uninorth.c
++++ b/hw/pci-host/uninorth.c
+@@ -169,12 +169,12 @@
+ 
+ uint32_t uninorth_get_agp_gart_gen(void)
+ {
+-    return qatomic_read(&unin_agp_gart_gen);
++    return qatomic_load_acquire(&unin_agp_gart_gen);
+ }
+ 
+ hwaddr uninorth_get_agp_gart_base(void)
+ {
+-    return unin_agp_gart_base;
++    return qatomic_read(&unin_agp_gart_base);
+ }
+ 
+ static int pci_unin_map_irq(PCIDevice *pci_dev, int irq_num)
+@@ -696,17 +696,21 @@
+ {
+     pci_default_write_config(d, addr, val, len);
+ 
+-    /* GART base / aperture / control (invalidate) - drop cached translations */
+-    if (ranges_overlap(addr, len, UNI_N_CFG_GART_BASE, 12)) {
+-        qatomic_inc(&unin_agp_gart_gen);
+-    }
+     if (ranges_overlap(addr, len, UNI_N_CFG_GART_BASE, 4)) {
+         uint32_t base = pci_get_long(d->config + UNI_N_CFG_GART_BASE);
+         /*
+          * The low bits carry control flags (bit 0 enables the GART); the
+          * table itself is page aligned.
+          */
+-        unin_agp_gart_base = (hwaddr)(base & ~0xFFFU);
++        qatomic_set(&unin_agp_gart_base, (hwaddr)(base & ~0xFFFU));
++    }
++    /*
++     * GART base / aperture / control (invalidate) - drop cached translations.
++     * After the base: a card that translates on a thread of its own sees the
++     * new base once it has seen the new generation.
++     */
++    if (ranges_overlap(addr, len, UNI_N_CFG_GART_BASE, 12)) {
++        qatomic_inc(&unin_agp_gart_gen);
+     }
+ }
+ 
