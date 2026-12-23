@@ -15,7 +15,12 @@
 #   -C OPTION   one more option of cc1 and cc1plus (repeatable)
 #   -r PATH     a file or folder for Contents/Resources (repeatable)
 #   -M START:STOP  start and stop functions of a kext that is no IOKit driver (either may be empty)
+#   -a ARCH     ppc (default) or ppc64
+#   -K HEADERS  for ppc64, the kernel it is for: the EXPORT_HDRS folder of a build of src/p20-xnu/build.sh. They come before those
+#               of -H, which is 10A190 where it is not given
 #   -j N        compile jobs at once (default 4)
+#   -S          nothing is compiled: OUT gets NAME.parts/ with Info.plist, kmod_info.c and, a line each, options and files: what
+#               Apple's compiler driver is given to build the same kext elsewhere. What the driver adds by itself is not among them
 #   FILE        .c, .cpp, .cc, .cxx, .s or .S; the objects are linked in the order given
 # Exits 0 with the path of the kext, 1 when a step fails (then OUT has no NAME.kext), 2 on usage.
 #
@@ -28,6 +33,11 @@
 # -mkernel is given here: -D__STATIC__ and `as -static` (darwin.h lines 162 and 300), for C++
 # -D__private_extern__=extern (darwin.h line 305). -force_cpusubtype_ALL is what xnu passes for ppc (xnu-1228.15.4
 # makedefs/MakeInc.def lines 307 and 333).
+# For ppc64 the options are given one by one in place of -mkernel, whose long calls reach only addresses of 31 bits: a kext lies at an
+# address of 64. The code is position-independent: what the kext has itself lies less than 2 GiB off, what it refers to elsewhere
+# it finds by pointers that the kernel's loader fills in, and for a call the loader makes a stub in the kext (libkern/kxld as
+# changed by src/p20-xnu/patches). No system has libraries for ppc64 kexts, so that OSBundleLibraries is checked in its form only.
+# The compiler's library is left out: 64-bit code calls nothing in it.
 # The kext is a relocatable object (MH_OBJECT), as Apple's ppc kexts of 10.5.8 and 10A190 are. Start and stop come from xnu's
 # libkern/kmod: the C++ ones when an object has constructors (it refers to .constructors_used, .destructors_used), else the C
 # ones. kmod_info is made of CFBundleIdentifier and CFBundleVersion.
@@ -43,21 +53,33 @@ tools=${KEXTBUILD_DIR:-$main/work/p2-kextbuild}
 usage() { echo "kext: $*" >&2; sed -n '4s/^# //p' "$0" >&2; exit 2; }
 fail() { echo "kext: $*" >&2; exit 1; }
 
-source='' plist='' headers='' out='' build='' start='' stop='' jobs=4
+source='' plist='' headers='' out='' build='' start='' stop='' jobs=4 arch=ppc of_kernel='' elsewhere=''
 beside=() includes=() options=() resources=()
-while getopts :s:p:H:o:b:k:I:D:C:r:M:j: o; do
+while getopts :s:p:H:o:b:k:I:D:C:r:M:j:a:K:S o; do
   case $o in
     s) source=$OPTARG ;; p) plist=$OPTARG ;; H) headers=$OPTARG ;; o) out=$OPTARG ;; b) build=$OPTARG ;;
     k) beside+=("$OPTARG") ;; I) includes+=(-I "$OPTARG") ;; D) options+=("-D$OPTARG") ;; C) options+=("$OPTARG") ;;
-    r) resources+=("$OPTARG") ;; j) jobs=$OPTARG ;;
+    r) resources+=("$OPTARG") ;; j) jobs=$OPTARG ;; a) arch=$OPTARG ;; K) of_kernel=$OPTARG ;;
+    S) elsewhere=yes ;;
     M) case $OPTARG in *:*) start=${OPTARG%%:*} stop=${OPTARG#*:} ;; *) usage "-M takes START:STOP" ;; esac ;;
     *) usage "option -$OPTARG" ;;
   esac
 done
 shift $((OPTIND - 1))
+if [ -n "$of_kernel" ]; then
+  [ "$arch" = ppc64 ] || usage "-K is for ppc64"
+  headers=${headers:-10A190}
+  for d in osfmk libkern iokit pexpert bsd security; do
+    [ -d "$of_kernel/$d" ] || usage "no folder $of_kernel/$d"
+    includes+=(-I "$(cd "$of_kernel/$d" && pwd)")
+  done
+fi
 [ -n "$source" ] && [ -n "$plist" ] && [ -n "$headers" ] && [ -n "$out" ] || usage "-s, -p, -H and -o are needed"
 [ $# -gt 0 ] || usage "no source file"
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || usage "-j $jobs"
+case $arch in ppc|ppc64) ;; *) usage "-a $arch" ;; esac
+[ -z "$elsewhere" ] || [ "$arch${resources[*]+r}" = ppc ] || usage "-S is for ppc and takes no -r"
+[ "$arch" = ppc ] || [ -z "$build" ] || usage "-b is for ppc: no system has libraries for ppc64 kexts"
 [ -d "$source" ] || usage "no folder $source"
 source=$(cd "$source" && pwd)
 for f in "$@"; do
@@ -70,14 +92,15 @@ for r in ${resources[@]+"${resources[@]}"}; do [ -e "$source/$r" ] || usage "no 
 gcc=$tools/gcc/usr/libexec/gcc
 cc1=$gcc/powerpc-apple-darwin10/4.2.1/cc1
 cc1plus=$gcc/powerpc-apple-darwin10/4.2.1/cc1plus
-as=$gcc/darwin/ppc/as
+as=$gcc/darwin/$arch/as
 ld64=$tools/ld64/ld64
 libcc_kext=$tools/gcc/usr/lib/gcc/powerpc-apple-darwin10/4.2.1/libcc_kext.a
 
 case $headers in
   10A96|10A190)
     [ -d "$tools/sdk/$headers" ] || fail "no SDK of $headers in $tools: run src/p2-kextbuild/toolchain.sh $headers"
-    build=${build:-$headers} headers=$tools/sdk/$headers ;;
+    [ "$arch" = ppc64 ] || build=${build:-$headers}
+    headers=$tools/sdk/$headers ;;
 esac
 case $build in ''|10A96|10A190|10.5.8) ;; *) usage "-b $build" ;; esac
 kernel=
@@ -135,7 +158,7 @@ if parts.version(fields[3]) is None:
 libraries = info.get("OSBundleLibraries")
 if not isinstance(libraries, dict) or not libraries:
     bad("no OSBundleLibraries")
-for name, value in list(libraries.items()) + list((info.get("OSBundleLibraries_ppc") or {}).items()):
+for name, value in list(libraries.items()) + [pair for arch in ("ppc", "ppc64") for pair in (info.get("OSBundleLibraries_" + arch) or {}).items()]:
     if parts.version(value) is None:
         bad("OSBundleLibraries: %s has no version (%r)" % (name, value))
 open(sys.argv[2], "wb").write(data)
@@ -143,8 +166,47 @@ print("\n".join(fields))
 PY
 { read -r name; read -r executable; read -r identifier; read -r version; } < "$tmp/fields"
 
+kmod_info() {
+  echo '#include <mach/mach_types.h>'
+  for f in _start _stop $start $stop; do echo "extern kern_return_t $f(kmod_info_t *ki, void *data);"; done
+  echo "__attribute__((visibility(\"default\"))) KMOD_EXPLICIT_DECL($identifier, \"$version\", _start, _stop)"
+  echo "__private_extern__ kmod_start_func_t *_realmain = ${start:-0};"
+  echo "__private_extern__ kmod_stop_func_t *_antimain = ${stop:-0};"
+  echo '__private_extern__ int _kext_apple_cc = __APPLE_CC__;'
+}
+
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+common=(-quiet -nostdinc ${includes[@]+"${includes[@]}"} -isystem "$kernel" "-I$kernel/IOKit"
+  -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -D__MACH__ -D__APPLE__ -D__STATIC__
+  -Os "-mmacosx-version-min=$minimum")
+for_cxx=(-D__private_extern__=extern)
+library=("$libcc_kext")
+as_static=(-static)
+if [ "$arch" = ppc ]; then
+  common+=(-mkernel)
+else
+  # the headers know PowerPC by __ppc__ alone
+  common+=(-D__ppc__ -m64 -mcpu=970 -mno-altivec -msoft-float -fPIC -fno-builtin -fno-common -fno-stack-protector)
+  for_cxx+=(-fapple-kext -fno-rtti -fno-exceptions -fcheck-new)
+  library=()
+  # position-independent code calls through stubs, a section -static refuses; of them `ld64 -r` leaves branches to the functions alone
+  as_static=()
+fi
+
+if [ -n "$elsewhere" ]; then
+  to=$out/$name.parts
+  mkdir "$to"
+  cp "$tmp/Info.plist" "$to/"
+  kmod_info > "$to/kmod_info.c"
+  for x in "${common[@]}" ${options[@]+"${options[@]}"}; do
+    case $x in -quiet|-D__MACH__|-D__APPLE__|-D__STATIC__) ;; *) printf '%s\n' "$x" ;; esac
+  done > "$to/options"
+  printf '%s\n' "$@" > "$to/files"
+  echo "$to"
+  exit 0
+fi
+
 work=$out/$name.build
 # only what an earlier build left is replaced
 for d in "$work" "$out/$name.kext"; do
@@ -154,11 +216,6 @@ rm -rf "${out:?}/${name:?}.build" "${out:?}/${name:?}.kext"
 mkdir "$work"
 : > "$work/commands.txt"
 : > "$work/messages.txt"
-
-common=(-quiet -nostdinc ${includes[@]+"${includes[@]}"} -isystem "$kernel" "-I$kernel/IOKit"
-  -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -D__MACH__ -D__APPLE__ -D__STATIC__
-  -mkernel -Os "-mmacosx-version-min=$minimum")
-for_cxx=(-D__private_extern__=extern)
 
 run() { printf '%q ' "$@" >> "$command"; echo >> "$command"; "$@"; }
 # compile FOLDER FILE OBJECT: run in the folder, so that __FILE__ does not depend on where it lies
@@ -170,7 +227,7 @@ compile() {
     *.c) run arch -x86_64 "$cc1" "${common[@]}" ${options[@]+"${options[@]}"} "$file" -o "$assembly" ;;
     *.s|*.S) run arch -x86_64 "$cc1" -E -lang-asm "${common[@]}" ${options[@]+"${options[@]}"} "$file" -o "$assembly" ;;
     *) run arch -x86_64 "$cc1plus" "${common[@]}" "${for_cxx[@]}" ${options[@]+"${options[@]}"} "$file" -o "$assembly" ;;
-  esac && run arch -x86_64 "$as" -arch ppc -static -force_cpusubtype_ALL -o "$object" "$assembly"
+  esac && run arch -x86_64 "$as" -arch "$arch" ${as_static[@]+"${as_static[@]}"} -force_cpusubtype_ALL -o "$object" "$assembly"
 }
 gather() {      # the commands and messages of the objects, in their order
   local o
@@ -205,14 +262,7 @@ nm -u "${objects[@]}" > "$tmp/undefined"
 begin=c_start end=c_stop
 if grep -qxF .constructors_used "$tmp/undefined"; then begin=cplus_start; fi
 if grep -qxF .destructors_used "$tmp/undefined"; then end=cplus_stop; fi
-{
-  echo '#include <mach/mach_types.h>'
-  for f in _start _stop $start $stop; do echo "extern kern_return_t $f(kmod_info_t *ki, void *data);"; done
-  echo "__attribute__((visibility(\"default\"))) KMOD_EXPLICIT_DECL($identifier, \"$version\", _start, _stop)"
-  echo "__private_extern__ kmod_start_func_t *_realmain = ${start:-0};"
-  echo "__private_extern__ kmod_stop_func_t *_antimain = ${stop:-0};"
-  echo '__private_extern__ int _kext_apple_cc = __APPLE_CC__;'
-} > "$work/kmod_info.c"
+kmod_info > "$work/kmod_info.c"
 options=()
 for f in "$tools/kmod/$begin.c" "$tools/kmod/$end.c" "$work/kmod_info.c"; do
   object=$work/$(basename "$f" .c).o
@@ -225,7 +275,7 @@ done
 bundle=$work/$name.kext/Contents
 mkdir -p "$bundle/MacOS"
 command=$work/commands.txt
-run arch -x86_64 "$ld64" -arch ppc -r -o "$bundle/MacOS/$executable" "${objects[@]}" "$libcc_kext" \
+run arch -x86_64 "$ld64" -arch "$arch" -r -o "$bundle/MacOS/$executable" "${objects[@]}" ${library[@]+"${library[@]}"} \
   >> "$work/messages.txt" 2>&1 || failed "ld64 does not link it"
 cp "$tmp/Info.plist" "$bundle/Info.plist"
 if [ "${#resources[@]}" -gt 0 ]; then

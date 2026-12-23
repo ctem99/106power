@@ -1,0 +1,34 @@
+The port process 1's exceptions go to is a pointer, copied in as eight bytes: with a variable of four, as only x86_64 did not have it,
+the first program's start took the upper half for the port.
+--- a/bsd/sys/ux_exception.h
++++ b/bsd/sys/ux_exception.h
+@@ -61,11 +61,11 @@
+ 
+ #include <mach/port.h>
+ 
+-#if defined(__x86_64__)
++#ifdef __LP64__
+ extern mach_port_t			ux_exception_port;
+ #else
+ extern mach_port_name_t			ux_exception_port;
+-#endif /* __x86_64__ */
++#endif /* __LP64__ */
+ 
+ boolean_t	machine_exception(int exception, mach_exception_code_t code, 
+ 			mach_exception_subcode_t subcode,
+--- a/bsd/uxkern/ux_exception.c
++++ b/bsd/uxkern/ux_exception.c
+@@ -90,11 +90,11 @@ static void	ux_exception(int exception, mach_exception_code_t code,
+ 				mach_exception_subcode_t subcode,
+ 				int *ux_signal, mach_exception_code_t *ux_code);
+ 
+-#if defined(__x86_64__)
++#ifdef __LP64__
+ mach_port_t			ux_exception_port;
+ #else
+ mach_port_name_t		ux_exception_port;
+-#endif /* __x86_64__ */
++#endif /* __LP64__ */
+ 
+ static task_t			ux_handler_self;
+ 

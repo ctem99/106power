@@ -1,11 +1,15 @@
 #!/bin/bash
 # P2: builds the PowerPC kernel extensions an Apple 10.6 build lacks, from Apple's source of 10.5.8 brought to that build.
 #
-# Usage: src/p2-snowleopard/build.sh BUILD SET [-o OUT] [-j N]
+# Usage: src/p2-snowleopard/build.sh BUILD SET [-o OUT] [-j N] [-S]
+#        src/p2-snowleopard/build.sh --host guest [--whole]
 #   BUILD    10A96 or 10A190
 #   SET      a file of sets/ here, which names the kexts, their sources and options
 #   -o OUT   gets for each kext NAME.kext and NAME.build (default: work/p2-snowleopard/BUILD of the main checkout)
 #   -j N     compile jobs at once (default 2)
+#   -S       nothing is compiled: OUT, a new folder, gets what the build of the same kexts elsewhere needs: source/TAG, include/NAME,
+#            and per kext NAME.parts/ as kext.sh -S makes it, with source, the TAG, and beside, the kexts of "beside" below
+#   --host guest   every set for both builds with Xcode 3.1.4 in a Leopard guest instead: src/p2-snowleopard/guest.sh
 # Each project is taken from its tag in Apple's repository at each build (git archive), and every patches/PROJECT/*.patch is
 # applied in name order; one that needs fuzz or an offset fails (macOS's patch tells of an offset only with --verbose). Then
 # src/p2-kextbuild/kext.sh builds each kext for ppc with the Kernel.framework headers of the 10.6 SDK on the build's own DVD,
@@ -29,25 +33,33 @@ root=$(cd "$here/../.." && pwd)
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
 sources=/Volumes/osport/resources/os/src/macosx
 
-usage() { echo "build: $*" >&2; sed -n '4s/^# //p' "$0" >&2; exit 2; }
+usage() { echo "build: $*" >&2; sed -n '4,5s/^# //p' "$0" >&2; exit 2; }
 fail() { echo "build: $*" >&2; exit 1; }
 
+if [ "${1:-}" = --host ]; then
+  [ "${2:-}" = guest ] || usage "--host takes guest"
+  shift 2
+  exec "$here/guest.sh" "$@"
+fi
 [ $# -ge 2 ] || usage "BUILD and SET are needed"
-build=$1 set=$2 out='' jobs=2
+build=$1 set=$2 out='' jobs=2 elsewhere=''
 shift 2
-while getopts :o:j: o; do
-  case $o in o) out=$OPTARG ;; j) jobs=$OPTARG ;; *) usage "option -$OPTARG" ;; esac
+while getopts :o:j:S o; do
+  case $o in o) out=$OPTARG ;; j) jobs=$OPTARG ;; S) elsewhere=yes ;; *) usage "option -$OPTARG" ;; esac
 done
 shift $((OPTIND - 1))
 [ $# -eq 0 ] || usage "$1"
 case $build in 10A96|10A190) ;; *) usage "no build $build" ;; esac
 [[ $set =~ ^[a-z0-9]+$ ]] && [ -f "$here/sets/$set" ] || usage "no set $set in $here/sets"
+[ -z "$elsewhere" ] || [ -n "$out" ] || usage "-S needs -o"
 out=${out:-$main/work/p2-snowleopard/$build}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/p2-sl-build.XXXXXX")
 trap 'rm -rf "${tmp:?}"' EXIT
+top=$tmp
+[ -z "$elsewhere" ] || top=$out
 
 # export PROJECT TAG FOLDER [PATH]
 export_tag() {
@@ -59,7 +71,7 @@ export_tag() {
 # patched PROJECT TAG: the project's folder with its patches, made once; its path in $source, their names in $patches
 patched() {
   local p
-  source=$tmp/source/$2 patches=
+  source=$top/source/$2 patches=
   if [ ! -d "$source" ]; then
     export_tag "$1" "$2" "$source"
     for p in "$here/patches/$1"/*.patch; do
@@ -74,11 +86,18 @@ patched() {
 }
 
 name=
-begin() { name=$1 project='' tag='' plist='' options=() files=(); include=$tmp/include/$1; mkdir -p "$include"; }
+begin() { name=$1 project='' tag='' plist='' options=() files=() beside=(); include=$top/include/$1; mkdir -p "$include"; }
 finish() {
   [ -n "$name" ] || return 0
   [ -n "$tag" ] && [ -n "$plist" ] && [ "${#files[@]}" -gt 0 ] || fail "$set: $name needs tag, plist and file"
   patched "$project" "$tag"
+  if [ -n "$elsewhere" ]; then
+    "$root/src/p2-kextbuild/kext.sh" -S -s "$source" -p "$source/$plist" -H "$build" -o "$out" \
+      ${options[@]+"${options[@]}"} -I "$include" "${files[@]}" > /dev/null || fail "$name: its parts are not made"
+    echo "$tag" > "$out/$name.parts/source"
+    printf '%s\n' ${beside[@]+"${beside[@]}"} > "$out/$name.parts/beside"
+    return
+  fi
   echo "build: $name for $build" >&2
   "$root/src/p2-kextbuild/kext.sh" -s "$source" -p "$source/$plist" -H "$build" -o "$out" -j "$jobs" \
     ${options[@]+"${options[@]}"} -I "$include" "${files[@]}" > "$tmp/kext.txt" || fail "$name is not built"
@@ -107,6 +126,8 @@ while IFS= read -r line <&3 || [ -n "$line" ]; do
       mkdir -p "$(dirname "$include/$to")"
       mv "$tmp/also/$from" "$include/$to" ;;
     beside)
+      beside+=("$value")
+      [ -z "$elsewhere" ] || continue
       [ -d "$out/$value.kext" ] || fail "$name links against $value, which is not in $out"
       options+=(-k "$out/$value.kext") ;;
     -[IDCrM]) options+=("$key" "$value") ;;

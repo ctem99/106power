@@ -1,0 +1,11 @@
+The first line the kernel prints goes to bsd's message buffer, which has to be there before it.
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -152,6 +152,7 @@ ppc_init_report(void)
+ 	__asm__ volatile("mfmsr %0" : "=r" (msr));
+ 	__asm__ volatile("mfspr %0,1023" : "=r" (pir));
+ 
++	printf_init();										/* printf writes to bsd's message buffer too */
+ 	printf("Processor version %08X, thread 0x%llX, MSR %016llX, stack at %p\n",
+ 		mfpvr(), pir, msr, __builtin_frame_address(0));
+ 

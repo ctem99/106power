@@ -1,0 +1,920 @@
+mappings.c in 64 bits, and its callers.
+A page's bank is found by halving the sorted list, as the assembler routines do; a mapping holds its page number, so the index of the
+bank that mapping_phys_lookup gave with the entry is gone. An address and a mapping's return code are taken from a pointer of
+64 bits. The counts of mappings have 64 bits. A block of up to 256 MiB counts pages and a longer one units of 32 MiB.
+A page in no bank is a device's: it is mapped cache inhibited and guarded, unless the caller says otherwise. No address says so by
+itself; the test for the 2 GiB below 4 GiB is gone, and memory there is memory.
+A space's number and an address together make the segment number, and an address of the kernel or of a program has at most 51 bits.
+Faults of the original that came to light and are mended here:
+  mapping_protect  a permanent mapping was a panic, where its head says that the request is refused
+mapping_verify compared the flags of a block of mappings with the block's address, for which they have no room now; it looks at the
+flags alone.
+mapping_fake_zone_info has room for 31 bits and says no more than that.
+In vmachmon.c only widths of pointers are changed; the guests of a virtual machine compile and nothing has run them.
+--- a/bsd/dev/ppc/dtrace_isa.c
++++ b/bsd/dev/ppc/dtrace_isa.c
+@@ -585,5 +585,5 @@ dtrace_toxic_ranges(void (*func)(uintptr_t base, uintptr_t limit))
+ 			func(VM_MAX_KERNEL_ADDRESS + 1, ~(uintptr_t)0);
+ }
+ 
+-extern void *mapping_phys_lookup(ppnum_t, unsigned int *);
++extern void *mapping_phys_lookup(ppnum_t);
+ 
+--- a/osfmk/kdp/ml/ppc/kdp_vm.c
++++ b/osfmk/kdp/ml/ppc/kdp_vm.c
+@@ -116,7 +116,6 @@ kdp_machine_vm_read( mach_vm_address_t src, caddr_t dst, mach_vm_size_t len)
+ 	addr64_t cur_virt_src, cur_virt_dst;
+ 	addr64_t cur_phys_src, cur_phys_dst;
+ 	mach_vm_size_t resid, cnt;
+-	unsigned int dummy;
+ 	pmap_t pmap;
+ 
+ #ifdef KDP_VM_READ_DEBUG
+@@ -135,7 +134,7 @@ kdp_machine_vm_read( mach_vm_address_t src, caddr_t dst, mach_vm_size_t len)
+ 				goto exit;
+ 
+ 			if(kdp_read_io == 0)
+-				if(!mapping_phys_lookup((ppnum_t)(cur_virt_src >> 12), &dummy)) return 0;	/* Can't read where there's not any memory */
++				if(!mapping_phys_lookup((ppnum_t)(cur_virt_src >> 12))) return 0;	/* Can't read where there's not any memory */
+ 		
+ 			cnt = 4096 - (cur_virt_src & 0xFFF);	/* Get length left on page */
+ 			if (cnt > (4096 - (cur_virt_dst & 0xFFF)))
+@@ -166,7 +165,7 @@ kdp_machine_vm_read( mach_vm_address_t src, caddr_t dst, mach_vm_size_t len)
+ 				goto exit;
+ 
+ 			if(kdp_read_io == 0)
+-				if(!mapping_phys_lookup((ppnum_t)(cur_phys_src >> 12), &dummy)) goto exit;	/* Can't read where there's not any memory */
++				if(!mapping_phys_lookup((ppnum_t)(cur_phys_src >> 12))) goto exit;	/* Can't read where there's not any memory */
+ 
+ 			cnt = 4096 - (cur_virt_src & 0xFFF);	/* Get length left on page */
+ 			if (cnt > (4096 - (cur_virt_dst & 0xFFF)))
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -1160,8 +1160,6 @@ int main(int argc, char *argv[])
+ 	DECLARE("mrPhysTab",	offsetof(struct mem_region *, mrPhysTab));
+ 	DECLARE("mrStart",		offsetof(struct mem_region *, mrStart));
+ 	DECLARE("mrEnd",		offsetof(struct mem_region *, mrEnd));
+-	DECLARE("mrAStart",		offsetof(struct mem_region *, mrAStart));
+-	DECLARE("mrAEnd",		offsetof(struct mem_region *, mrAEnd));
+ 	DECLARE("mrSize",		sizeof(struct mem_region));
+ 
+ 	DECLARE("mapRemChunk",	mapRemChunk);
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -262,15 +262,15 @@ vm_size_t ml_nofault_copy(
+ 	vm_offset_t virtsrc, vm_offset_t virtdst, vm_size_t size)
+ {
+ 	addr64_t cur_phys_dst, cur_phys_src;
+-	uint32_t count, pindex, nbytes = 0;
++	uint32_t count, nbytes = 0;
+ 
+ 	while (size > 0) {
+ 		if (!(cur_phys_src = kvtophys(virtsrc)))
+ 			break;
+ 		if (!(cur_phys_dst = kvtophys(virtdst)))
+ 			break;
+-		if (!mapping_phys_lookup((cur_phys_src>>12), &pindex) ||
+-		    !mapping_phys_lookup((cur_phys_dst>>12), &pindex))
++		if (!mapping_phys_lookup(cur_phys_src>>12) ||
++		    !mapping_phys_lookup(cur_phys_dst>>12))
+ 			break;
+ 		count = PAGE_SIZE - (cur_phys_src & PAGE_MASK);
+ 		if (count > (PAGE_SIZE - (cur_phys_dst & PAGE_MASK)))
+--- a/osfmk/ppc/mappings.c
++++ b/osfmk/ppc/mappings.c
+@@ -174,26 +174,17 @@ vm_prot_t getProtPPC(int key, boolean_t disable_NX) {
+ 
+ void mapping_init(void) {
+ 
+-	unsigned int tmp, maxeff, rwidth;
++	unsigned int tmp, rwidth;
+ 	
+ 	ppc_max_adrsp = maxAdrSp;									/* Set maximum address spaces */			
+ 	
+-	maxeff = 32;												/* Assume 32-bit */
+-	if(PerProcTable[0].ppe_vaddr->pf.Available & pf64Bit) maxeff = 64;	/* Is this a 64-bit machine? */
+-	
+ 	rwidth = PerProcTable[0].ppe_vaddr->pf.pfMaxVAddr - maxAdrSpb;		/* Reduce address width by width of address space ID */
+-	if(rwidth > maxeff) rwidth = maxeff;						/* If we still have more virtual than effective, clamp at effective */
++	if(rwidth > VM_MAX_ADDRESS_BITS) rwidth = VM_MAX_ADDRESS_BITS;	/* No more than have a segment number of their own */
+ 	
+ 	vm_max_address = 0xFFFFFFFFFFFFFFFFULL >> (64 - rwidth);		/* Get maximum effective address supported */
+ 	vm_max_physical = 0xFFFFFFFFFFFFFFFFULL >> (64 - PerProcTable[0].ppe_vaddr->pf.pfMaxPAddr);	/* Get maximum physical address supported */
+ 	
+-	if(PerProcTable[0].ppe_vaddr->pf.Available & pf64Bit) {				/* Are we 64 bit? */
+-		tmp = 12;												/* Size of hash space */
+-	}
+-	else {
+-		__asm__ volatile("cntlzw %0, %1" : "=r" (tmp) : "r" (hash_table_size));	/* Get number of leading 0s */
+-		tmp = 32 - tmp;											/* Size of hash space */
+-	}
++	tmp = 12;													/* Size of hash space */
+ 
+ 	incrVSID = 1 << ((tmp + 1) >> 1);							/* Get ceiling of sqrt of table size */
+ 	incrVSID |= 1 << ((tmp + 1) >> 2);							/* Get ceiling of quadroot of table size */
+@@ -229,9 +220,9 @@ addr64_t mapping_remove(pmap_t pmap, addr64_t va) {		/* Remove a single mapping
+ 	
+ 	do {												/* Keep trying until we truely fail */
+ 		mp = hw_rem_map(pmap, va, &nextva);				/* Remove a mapping from this pmap */
+-	} while (mapRtRemove == ((unsigned int)mp & mapRetCode));
++	} while (mapRtRemove == ((uintptr_t)mp & mapRetCode));
+ 	
+-	switch ((unsigned int)mp & mapRetCode) {
++	switch ((uintptr_t)mp & mapRetCode) {
+ 		case mapRtOK:
+ 			break;										/* Mapping removed */
+ 		case mapRtNotFnd:
+@@ -248,8 +239,7 @@ addr64_t mapping_remove(pmap_t pmap, addr64_t va) {		/* Remove a single mapping
+ 	
+ 	if ((pmap->pmapFlags & pmapVMhost) && pmap->pmapVmmExt) {
+ 														/* If this is an assisted host, scrub any guest mappings */
+-		unsigned int  idx;
+-		phys_entry_t *physent = mapping_phys_lookup(pgaddr, &idx);
++		phys_entry_t *physent = mapping_phys_lookup(pgaddr);
+ 														/* Get physent for our physical page */
+ 		if (!physent) {									/* No physent, could be in I/O area, so exit */
+ 			return (nextva);
+@@ -257,7 +247,7 @@ addr64_t mapping_remove(pmap_t pmap, addr64_t va) {		/* Remove a single mapping
+ 		
+ 		do {											/* Iterate 'till all guest mappings are gone */
+ 			mp = hw_scrub_guest(physent, pmap);			/* Attempt to scrub a guest mapping */
+-			switch ((unsigned int)mp & mapRetCode) {
++			switch ((uintptr_t)mp & mapRetCode) {
+ 				case mapRtGuest:						/* Found a guest mapping */
+ 				case mapRtNotFnd:						/* Mapping was there, but disappeared, must retry */
+ 				case mapRtEmpty:						/* No guest mappings left to scrub */
+@@ -268,7 +258,7 @@ addr64_t mapping_remove(pmap_t pmap, addr64_t va) {		/* Remove a single mapping
+ 															at least we die with harness on our backs */
+ 					break;
+ 			}
+-		} while (mapRtEmpty != ((unsigned int)mp & mapRetCode));
++		} while (mapRtEmpty != ((uintptr_t)mp & mapRetCode));
+ 	}
+ 
+ 	return nextva;										/* Tell them we did it */
+@@ -283,7 +273,7 @@ addr64_t mapping_remove(pmap_t pmap, addr64_t va) {		/* Remove a single mapping
+  *		pmap (virtual address)		is the pmap to map into
+  *		va   (virtual address)		is the 64-bit virtual address that is being mapped
+  *		pa	(physical page number)	is the physical page number (i.e., physcial address >> 12). This is
+- *									a 32-bit quantity.
++ *									as wide as ppnum_t.
+  *		Flags:
+  *			block					if 1, mapping is a block, size parameter is used. Note: we do not keep 
+  *									reference and change information or allow protection changes of blocks.
+@@ -299,8 +289,8 @@ addr64_t mapping_remove(pmap_t pmap, addr64_t va) {		/* Remove a single mapping
+  *		Returns 0 if mapping was successful.  Returns vaddr that overlaps/collides.
+  *		Returns 1 for any other failure.
+  *
+- *		Note that we make an assumption that all memory in the range 0f 0x0000000080000000 to 0x00000000FFFFFFFF is reserved
+- *		for I/O and default the cache attrubutes appropriately.  The caller is free to set whatever they want however.
++ *		A page that lies in no bank of memory is taken for a device's and is cache inhibited and guarded unless the caller
++ *		says otherwise.  No address says by itself what is there.
+  *
+  *		If there is any physical page that is not found in the physent table, the mapping is forced to be a
+  *		block mapping of length 1.  This keeps us from trying to update a physent during later mapping use,
+@@ -313,13 +303,11 @@ addr64_t mapping_make(pmap_t pmap, addr64_t va, ppnum_t pa, unsigned int flags,
+ 
+ 	register mapping_t *mp;
+ 	addr64_t colladdr, psmask;
+-	unsigned int pindex, mflags, pattr, wimg, rc;
++	unsigned int mflags, pattr, wimg, rc;
+ 	phys_entry_t *physent;
+ 	int nlists, pcf;
+ 	boolean_t disable_NX = FALSE;
+ 
+-	pindex = 0;
+-	
+ 	mflags = 0x01000000;										/* Start building mpFlags field (busy count = 1) */
+ 
+ 	pcf = (flags & mmFlgPcfg) >> 24;							/* Get the physical page config index */
+@@ -334,8 +322,8 @@ addr64_t mapping_make(pmap_t pmap, addr64_t va, ppnum_t pa, unsigned int flags,
+ 			pmap, va, pcf);
+ 	}
+ 	if(((addr64_t)pa << 12) & psmask) {							/* Make sure we are page aligned on physical */
+-		panic("mapping_make: attempt to map unaligned paddr - pmap = %p, pa = %08X, cfg = %d\n",
+-			pmap, pa, pcf);
++		panic("mapping_make: attempt to map unaligned paddr - pmap = %p, pa = %016llX, cfg = %d\n",
++			pmap, (addr64_t)pa, pcf);
+ 	}
+ 	
+ 	mflags |= (pcf << (31-mpPcfgb));							/* Insert physical page configuration index */
+@@ -344,11 +332,10 @@ addr64_t mapping_make(pmap_t pmap, addr64_t va, ppnum_t pa, unsigned int flags,
+ 
+ 		size = 1;												/* Set size to 1 page if not block */
+ 	 
+-		physent = mapping_phys_lookup(pa, &pindex);				/* Get physical entry */
++		physent = mapping_phys_lookup(pa);				/* Get physical entry */
+ 		if(!physent) {											/* Did we find the physical page? */
+ 			mflags |= mpBlock;									/* Force this to a block if no physent */
+-			pattr = 0;											/* Assume normal, non-I/O memory */
+-			if((pa & 0xFFF80000) == 0x00080000) pattr = mmFlgCInhib | mmFlgGuarded;	/* If this page is in I/O range, set I/O attributes */
++			pattr = mmFlgCInhib | mmFlgGuarded;					/* What is in no bank of memory is a device */
+ 		}
+ 		else pattr = ((physent->ppLink & (ppI | ppG)) >> 60);	/* Get the default attributes from physent */
+ 		
+@@ -360,7 +347,7 @@ addr64_t mapping_make(pmap_t pmap, addr64_t va, ppnum_t pa, unsigned int flags,
+ 		mflags |= mpBlock;										/* Show that this is a block */
+ 	
+ 		if(size > pmapSmallBlock) {								/* Is it one? */
+-			if(size & 0x00001FFF) return mapRtBadSz;			/* Fail if bigger than 256MB and not a 32MB multiple */
++			if(size & (pmapBlockUnit - 1)) return mapRtBadSz;	/* Fail if bigger than 256MB and not a 32MB multiple */
+ 			size = size >> 13;									/* Convert to 32MB chunks */
+ 			mflags = mflags | mpBSu;							/* Show 32MB basic size unit */
+ 		}
+@@ -370,8 +357,6 @@ addr64_t mapping_make(pmap_t pmap, addr64_t va, ppnum_t pa, unsigned int flags,
+ 	if(pattr & mmFlgCInhib) wimg |= 0x4;						/* Add cache inhibited if we need to */
+ 	if(pattr & mmFlgGuarded) wimg |= 0x1;						/* Add guarded if we need to */
+ 	
+-	mflags = mflags | (pindex << 16);							/* Stick in the physical entry table index */
+-	
+ 	if(flags & mmFlgPerm) mflags |= mpPerm;						/* Set permanent mapping */
+ 	
+ 	size = size - 1;											/* Change size to offset */
+@@ -456,7 +441,7 @@ mapping_t *mapping_find(pmap_t pmap, addr64_t va, addr64_t *nextva, int full) {
+ 	while(1) {
+ 
+ 		mp = hw_find_map(curpmap, curva, nextva);				/* Find the mapping for this address */
+-		if((unsigned int)mp == mapRtBadLk) {					/* Did we lock up ok? */
++		if((uintptr_t)mp == mapRtBadLk) {					/* Did we lock up ok? */
+ 			panic("mapping_find: pmap lock failure - rc = %p, pmap = %p\n", mp, curpmap);	/* Die... */
+ 		}
+ 		
+@@ -512,6 +497,7 @@ mapping_protect(pmap_t pmap, addr64_t va, vm_prot_t prot, addr64_t *nextva) {	/*
+ 		case mapRtNotFnd:						/* Didn't find it */
+ 		case mapRtBlock:						/* Block map, just ignore request */
+ 		case mapRtNest:							/* Nested pmap, just ignore request */
++		case mapRtPerm:							/* Permanent, nested or linkage: just ignore request */
+ 			break;
+ 			
+ 		default:
+@@ -536,12 +522,11 @@ mapping_protect(pmap_t pmap, addr64_t va, vm_prot_t prot, addr64_t *nextva) {	/*
+ 
+ void mapping_protect_phys(ppnum_t pa, vm_prot_t prot) {	/* Change protection of all mappings to page */
+ 	
+-	unsigned int pindex;
+ 	phys_entry_t *physent;
+ 
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if(!physent) {												/* Did we find the physical page? */
+-		panic("mapping_protect_phys: invalid physical page %08X\n", pa);
++		panic("mapping_protect_phys: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	hw_walk_phys(physent, hwpNoop, hwpSPrtMap, hwpNoop,
+@@ -560,12 +545,11 @@ void mapping_protect_phys(ppnum_t pa, vm_prot_t prot) {	/* Change protection of
+ 
+ void mapping_clr_mod(ppnum_t pa) {								/* Clears the change bit of a physical page */
+ 
+-	unsigned int pindex;
+ 	phys_entry_t *physent;
+ 	
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if(!physent) {												/* Did we find the physical page? */
+-		panic("mapping_clr_mod: invalid physical page %08X\n", pa);
++		panic("mapping_clr_mod: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	hw_walk_phys(physent, hwpNoop, hwpCCngMap, hwpCCngPhy,
+@@ -583,12 +567,11 @@ void mapping_clr_mod(ppnum_t pa) {								/* Clears the change bit of a physical
+ 
+ void mapping_set_mod(ppnum_t pa) {								/* Sets the change bit of a physical page */
+ 
+-	unsigned int pindex;
+ 	phys_entry_t *physent;
+ 	
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if(!physent) {												/* Did we find the physical page? */
+-		panic("mapping_set_mod: invalid physical page %08X\n", pa);
++		panic("mapping_set_mod: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	hw_walk_phys(physent, hwpNoop, hwpSCngMap, hwpSCngPhy,
+@@ -606,12 +589,11 @@ void mapping_set_mod(ppnum_t pa) {								/* Sets the change bit of a physical p
+ 
+ void mapping_clr_ref(ppnum_t pa) {								/* Clears the reference bit of a physical page */
+ 
+-	unsigned int pindex;
+ 	phys_entry_t *physent;
+ 	
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if(!physent) {												/* Did we find the physical page? */
+-		panic("mapping_clr_ref: invalid physical page %08X\n", pa);
++		panic("mapping_clr_ref: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	hw_walk_phys(physent, hwpNoop, hwpCRefMap, hwpCRefPhy,
+@@ -629,12 +611,11 @@ void mapping_clr_ref(ppnum_t pa) {								/* Clears the reference bit of a physi
+ 
+ void mapping_set_ref(ppnum_t pa) {								/* Sets the reference bit of a physical page */
+ 
+-	unsigned int pindex;
+ 	phys_entry_t *physent;
+ 	
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if(!physent) {												/* Did we find the physical page? */
+-		panic("mapping_set_ref: invalid physical page %08X\n", pa);
++		panic("mapping_set_ref: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	hw_walk_phys(physent, hwpNoop, hwpSRefMap, hwpSRefPhy,
+@@ -652,12 +633,12 @@ void mapping_set_ref(ppnum_t pa) {								/* Sets the reference bit of a physica
+ 
+ boolean_t mapping_tst_mod(ppnum_t pa) {							/* Tests the change bit of a physical page */
+ 
+-	unsigned int pindex, rc;
++	unsigned int rc;
+ 	phys_entry_t *physent;
+ 	
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if(!physent) {												/* Did we find the physical page? */
+-		panic("mapping_tst_mod: invalid physical page %08X\n", pa);
++		panic("mapping_tst_mod: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	rc = hw_walk_phys(physent, hwpTCngPhy, hwpTCngMap, hwpNoop,
+@@ -675,12 +656,12 @@ boolean_t mapping_tst_mod(ppnum_t pa) {							/* Tests the change bit of a physi
+ 
+ boolean_t mapping_tst_ref(ppnum_t pa) {							/* Tests the reference bit of a physical page */
+ 
+-	unsigned int pindex, rc;
++	unsigned int rc;
+ 	phys_entry_t *physent;
+ 	
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if(!physent) {												/* Did we find the physical page? */
+-		panic("mapping_tst_ref: invalid physical page %08X\n", pa);
++		panic("mapping_tst_ref: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	rc = hw_walk_phys(physent, hwpTRefPhy, hwpTRefMap, hwpNoop,
+@@ -698,12 +679,12 @@ boolean_t mapping_tst_ref(ppnum_t pa) {							/* Tests the reference bit of a ph
+ 
+ unsigned int mapping_tst_refmod(ppnum_t pa) {					/* Tests the reference and change bits of a physical page */
+ 	
+-	unsigned int  pindex, rc;
++	unsigned int rc;
+ 	phys_entry_t *physent;
+ 	
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if (!physent) {												/* Did we find the physical page? */
+-		panic("mapping_tst_refmod: invalid physical page %08X\n", pa);
++		panic("mapping_tst_refmod: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	rc = hw_walk_phys(physent, hwpTRefCngPhy, hwpTRefCngMap, hwpNoop,
+@@ -724,13 +705,12 @@ unsigned int mapping_tst_refmod(ppnum_t pa) {					/* Tests the reference and cha
+ 
+ void mapping_clr_refmod(ppnum_t pa, unsigned int mask) {		/* Clears the reference and change bits of a physical page */
+ 
+-	unsigned int  pindex;
+ 	phys_entry_t *physent;
+ 	unsigned int  ppcMask;
+ 	
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if(!physent) {												/* Did we find the physical page? */
+-		panic("mapping_clr_refmod: invalid physical page %08X\n", pa);
++		panic("mapping_clr_refmod: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	ppcMask = (((mask & VM_MEM_MODIFIED)? ppC : 0) | ((mask & VM_MEM_REFERENCED)? ppR : 0));
+@@ -743,36 +723,45 @@ void mapping_clr_refmod(ppnum_t pa, unsigned int mask) {		/* Clears the referenc
+ 
+ 
+ /*
+- *		phys_ent  *mapping_phys_lookup(ppnum_t pp, unsigned int *pindex) - tests the reference bit of a physical page
++ *		mem_region_t *mapping_region(ppnum_t pp) - finds the bank of memory a page lies in, 0 if none
+  *
+- *		This routine takes a physical page number and returns the phys_entry associated with it.  It also
+- *		calculates the bank address associated with the entry
+- *		the reference bit. 
++ *		The banks are in order of their page numbers and do not overlap, so the list is halved until one is left.
+  */
+ 
+-phys_entry_t *
+-mapping_phys_lookup(ppnum_t pp, unsigned int *pindex)
+-{	/* Finds the physical entry for the page */
+-	unsigned int i;
+-	
+-	for(i = 0; i < pmap_mem_regions_count; i++) {				/* Walk through the list */
+-		if(!(unsigned int)pmap_mem_regions[i].mrPhysTab) continue;	/* Skip any empty lists */
+-		if((pp < pmap_mem_regions[i].mrStart) || (pp > pmap_mem_regions[i].mrEnd)) continue;	/* This isn't ours */
+-		
+-		*pindex = (i * sizeof(mem_region_t)) / 4;				/* Make the word index to this list */
+-		
+-		return &pmap_mem_regions[i].mrPhysTab[pp - pmap_mem_regions[i].mrStart];	/* Return the physent pointer */
++mem_region_t *
++mapping_region(ppnum_t pp)
++{
++	mem_region_t *mr;
++	unsigned int low = 0, high = pmap_mem_regions_count, mid;
++
++	while(low < high) {											/* The bank is in [low, high) if there is one */
++		mid = low + (high - low) / 2;
++		mr = &pmap_mem_regions[mid];
++		if(pp < mr->mrStart) high = mid;						/* It is before this one */
++		else if(pp > mr->mrEnd) low = mid + 1;					/* It is behind this one */
++		else return mr;											/* This is ours */
+ 	}
+ 	
+-	return (phys_entry_t *)0;										/* Shucks, can't find it... */
++	return NULL;												/* Shucks, can't find it... */
++}
++
++/*
++ *		phys_entry_t *mapping_phys_lookup(ppnum_t pp) - returns the physical entry of a page, 0 if it is in no bank
++ */
++
++phys_entry_t *
++mapping_phys_lookup(ppnum_t pp)
++{	/* Finds the physical entry for the page */
++	mem_region_t *mr = mapping_region(pp);
+ 	
++	if(!mr || !mr->mrPhysTab) return NULL;
++	return &mr->mrPhysTab[pp - mr->mrStart];					/* Return the physent pointer */
+ }
+ 
+ boolean_t
+ pmap_valid_page(ppnum_t pn) {
+-	unsigned int tmp;
+ 
+-	return (mapping_phys_lookup(pn, &tmp) != 0);
++	return (mapping_phys_lookup(pn) != 0);
+ }
+ 
+ 
+@@ -796,14 +785,14 @@ void mapping_adjust(void) {										/* Adjust free mappings */
+ 	kern_return_t	retr = KERN_SUCCESS;
+ 	mappingblok_t	*mb, *mbn;
+ 	spl_t			s;
+-	int				allocsize;
++	int64_t			allocsize;
+ 
+ 	if(mapCtl.mapcmin <= MAPPERBLOK) {
+ 		mapCtl.mapcmin = (sane_size / PAGE_SIZE) / 16;
+ 
+ #if DEBUG
+-		kprintf("mapping_adjust: minimum entries rqrd = %08X\n", mapCtl.mapcmin);
+-		kprintf("mapping_adjust: free = %08X; in use = %08X; release = %08X\n",
++		kprintf("mapping_adjust: minimum entries rqrd = %lld\n", mapCtl.mapcmin);
++		kprintf("mapping_adjust: free = %lld; in use = %lld; release = %lld\n",
+ 		  mapCtl.mapcfree, mapCtl.mapcinuse, mapCtl.mapcreln);
+ #endif
+ 	}
+@@ -825,7 +814,7 @@ void mapping_adjust(void) {										/* Adjust free mappings */
+ 		allocsize = mapCtl.mapcmin - mapCtl.mapcfree;			/* Figure out how much we need */
+ 		if(allocsize < 1) break;								/* Leave if we have all we need */
+ 		
+-		if((unsigned int)(mbn = mapCtl.mapcrel)) {				/* Can we rescue a free one? */
++		if((mbn = mapCtl.mapcrel) != NULL) {				/* Can we rescue a free one? */
+ 			mapCtl.mapcrel = mbn->nextblok;						/* Dequeue it */
+ 			mapCtl.mapcreln--;									/* Back off the count */
+ 			allocsize = MAPPERBLOK;								/* Show we allocated one block */			
+@@ -856,7 +845,7 @@ void mapping_adjust(void) {										/* Adjust free mappings */
+ 			break;												/* Fail to alocate, bail out... */
+ 		for(; allocsize > 0; allocsize -= MAPPERBLOK) {			/* Release one block at a time */
+ 			mapping_free_init((vm_offset_t)mbn, 0, 1);			/* Initialize a non-permanent block */
+-			mbn = (mappingblok_t *)((unsigned int)mbn + PAGE_SIZE);	/* Point to the next slot */
++			mbn = (mappingblok_t *)((uintptr_t)mbn + PAGE_SIZE);	/* Point to the next slot */
+ 		}
+ 
+ 		if ((mapCtl.mapcinuse + mapCtl.mapcfree + (mapCtl.mapcreln * (MAPPERBLOK + 1))) > mapCtl.mapcmaxalloc)
+@@ -877,7 +866,7 @@ void mapping_adjust(void) {										/* Adjust free mappings */
+ 	hw_lock_unlock((hw_lock_t)&mapCtl.mapclock);				/* Unlock our stuff */
+ 	splx(s);													/* Restore 'rupts */
+ 
+-	while((unsigned int)mbn) {									/* Toss 'em all */
++	while(mbn) {									/* Toss 'em all */
+ 		mb = mbn->nextblok;										/* Get the next */
+ 		
+ 		kmem_free(mapping_map, (vm_offset_t) mbn, PAGE_SIZE);	/* Release this mapping block */
+@@ -906,8 +895,8 @@ void mapping_free(struct mapping *mp) {							/* Release a mapping */
+ 	spl_t			s;
+ 	unsigned int	full, mindx, lists;
+ 
+-	mindx = ((unsigned int)mp & (PAGE_SIZE - 1)) >> 6;			/* Get index to mapping */
+-	mb = (mappingblok_t *)((unsigned int)mp & -PAGE_SIZE);		/* Point to the mapping block */
++	mindx = ((uintptr_t)mp & (PAGE_SIZE - 1)) >> 6;			/* Get index to mapping */
++	mb = (mappingblok_t *)((uintptr_t)mp & ~(uintptr_t)(PAGE_SIZE - 1));		/* Point to the mapping block */
+     lists = (mp->mpFlags & mpLists);							/* get #lists */
+     if ((lists == 0) || (lists > kSkipListMaxLists)) 			/* panic if out of range */
+         panic("mapping_free: mpLists invalid\n");
+@@ -955,7 +944,7 @@ void mapping_free(struct mapping *mp) {							/* Release a mapping */
+ 	if(full) {													/* If it was full before this: */
+ 		mb->nextblok = mapCtl.mapcnext;							/* Move head of list to us */
+ 		mapCtl.mapcnext = mb;									/* Chain us to the head of the list */
+-		if(!((unsigned int)mapCtl.mapclast))
++		if(!mapCtl.mapclast)
+ 			mapCtl.mapclast = mb;
+ 	}
+ 
+@@ -969,7 +958,7 @@ void mapping_free(struct mapping *mp) {							/* Release a mapping */
+ 
+ 			if(mapCtl.mapcnext == mb) {							/* Are we first on the list? */
+ 				mapCtl.mapcnext = mb->nextblok;					/* Unchain us */
+-				if(!((unsigned int)mapCtl.mapcnext)) mapCtl.mapclast = NULL;	/* If last, remove last */
++				if(!mapCtl.mapcnext) mapCtl.mapclast = NULL;	/* If last, remove last */
+ 			}
+ 			else {												/* We're not first */
+ 				for(mbn = mapCtl.mapcnext; mbn != 0; mbn = mbn->nextblok) {	/* Search for our block */
+@@ -983,7 +972,7 @@ void mapping_free(struct mapping *mp) {							/* Release a mapping */
+ 			if(mb->mapblokflags & mbPerm) {						/* Is this permanently assigned? */
+ 				mb->nextblok = mapCtl.mapcnext;					/* Move chain head to us */
+ 				mapCtl.mapcnext = mb;							/* Chain us to the head */
+-				if(!((unsigned int)mb->nextblok)) mapCtl.mapclast = mb;	/* If last, make us so */
++				if(!mb->nextblok) mapCtl.mapclast = mb;	/* If last, make us so */
+ 			}
+ 			else {
+ 				mapCtl.mapcfree -= MAPPERBLOK;					/* Remove the block from the free count */
+@@ -1034,7 +1023,7 @@ mapping_alloc(int lists) {								/* Obtain a mapping */
+     int				big = (lists > mpBasicLists);				/* set flag if big block req'd */
+ 	pmap_t			refpmap, ckpmap;
+ 	unsigned int	space, i;
+-	addr64_t		va, nextva;
++	addr64_t		va, nextva = 0;
+ 	boolean_t		found_mapping;
+ 	boolean_t		do_rescan;
+     
+@@ -1043,7 +1032,7 @@ mapping_alloc(int lists) {								/* Obtain a mapping */
+ 		panic("mapping_alloc - timeout getting control lock\n");	/* Tell all and die */
+ 	}
+ 
+-	if(!((unsigned int)mapCtl.mapcnext)) {						/* Are there any free mappings? */
++	if(!mapCtl.mapcnext) {						/* Are there any free mappings? */
+ 	
+ /*
+  *		No free mappings.  First, there may be some mapping blocks on the "to be released"
+@@ -1065,7 +1054,7 @@ mapping_alloc(int lists) {								/* Obtain a mapping */
+ 			panic("mapping_alloc - timeout getting control lock\n");	/* Tell all and die */
+ 		}
+ 
+-		if (!((unsigned int)mapCtl.mapcnext)) {
++		if (!mapCtl.mapcnext) {
+ 
+ 			refpmap = (pmap_t)cursor_pmap->pmap_link.next;
+ 			space = mapCtl.mapcflush.spacenum;
+@@ -1093,7 +1082,7 @@ mapping_alloc(int lists) {								/* Obtain a mapping */
+ 					for (i=0;i<8;i++) {
+ 						mp = hw_purge_map(ckpmap, va, &nextva);
+ 
+-						switch ((unsigned int)mp & mapRetCode) {
++						switch ((uintptr_t)mp & mapRetCode) {
+ 							case mapRtOK:
+ 								mapping_free(mp);
+ 								found_mapping = TRUE;
+@@ -1105,7 +1094,7 @@ mapping_alloc(int lists) {								/* Obtain a mapping */
+ 								break;
+ 						}
+ 
+-						if (mapRtNotFnd == ((unsigned int)mp & mapRetCode)) {
++						if (mapRtNotFnd == ((uintptr_t)mp & mapRetCode)) {
+ 							if (do_rescan)
+ 								do_rescan = FALSE;
+ 							else
+@@ -1180,7 +1169,7 @@ rescued:
+ 	if(mindx < 0) {												/* Did we just take the last one */
+ 		mindx = -mindx;											/* Make positive */
+ 		mapCtl.mapcnext = mb->nextblok;							/* Remove us from the list */
+-		if(!((unsigned int)mapCtl.mapcnext)) mapCtl.mapclast = NULL;	/* Removed the last one */
++		if(!mapCtl.mapcnext) mapCtl.mapclast = NULL;	/* Removed the last one */
+ 	}
+ 	
+ 	mapCtl.mapcfree--;											/* Decrement free count */
+@@ -1295,7 +1284,7 @@ void mapping_free_init(vm_offset_t mbl, int perm, boolean_t locked) {
+ 	
+ 	if(perm >= 0) {											/* See if we need to initialize the block */
+ 		if(perm) {
+-			raddr = (addr64_t)((unsigned int)mbl);			/* Perm means V=R */
++			raddr = (addr64_t)mbl;					/* Perm means V=R */
+ 			mb->mapblokflags = mbPerm;						/* Set perm */
+ //			mb->mapblokflags |= (unsigned int)mb;			/* (BRINGUP) */
+ 		}
+@@ -1310,7 +1299,7 @@ void mapping_free_init(vm_offset_t mbl, int perm, boolean_t locked) {
+ //			mb->mapblokflags |= (unsigned int)mb;			/* (BRINGUP) */
+ 		}
+ 		
+-		mb->mapblokvrswap = raddr ^ (addr64_t)((unsigned int)mbl);		/* Form translation mask */
++		mb->mapblokvrswap = raddr ^ (addr64_t)mbl;		/* Form translation mask */
+ 		
+ 		mb->mapblokfree[0] = 0x7FFFFFFF;					/* Set first 32 (minus 1) free */
+ 		mb->mapblokfree[1] = 0xFFFFFFFF;					/* Set next 32 free */
+@@ -1333,7 +1322,7 @@ void mapping_free_init(vm_offset_t mbl, int perm, boolean_t locked) {
+ 		mb->nextblok = NULL;									/* We always add to the end */
+ 		mapCtl.mapcfree += MAPPERBLOK;						/* Bump count */
+ 		
+-		if(!((unsigned int)mapCtl.mapcnext)) {				/* First entry on list? */
++		if(!mapCtl.mapcnext) {				/* First entry on list? */
+ 			mapCtl.mapcnext = mapCtl.mapclast = mb;			/* Chain to us */
+ 		}
+ 		else {												/* We are not the first */
+@@ -1442,7 +1431,7 @@ void mapping_relpre(void) {									/* Releases release hold off */
+ 
+ void mapping_free_prime(void) {									/* Primes the mapping block release list */
+ 
+-	int	nmapb, i;
++	int64_t	nmapb, i;
+ 	kern_return_t	retr;
+ 	mappingblok_t	*mbn;
+ 	vm_offset_t     mapping_min;
+@@ -1458,7 +1447,7 @@ void mapping_free_prime(void) {									/* Primes the mapping block release list
+ 	nmapb = nmapb * 4;											/* Get 4 times our initial allocation */
+ 
+ #if DEBUG
+-	kprintf("mapping_free_prime: free = %08X; in use = %08X; priming = %08X\n", 
++	kprintf("mapping_free_prime: free = %lld; in use = %lld; priming = %lld\n", 
+ 	  mapCtl.mapcfree, mapCtl.mapcinuse, nmapb);
+ #endif
+ 	
+@@ -1478,7 +1467,7 @@ void
+ mapping_fake_zone_info(int *count, vm_size_t *cur_size, vm_size_t *max_size, vm_size_t *elem_size,
+   		       vm_size_t *alloc_size, int *collectable, int *exhaustable)
+ {
+-        *count      = mapCtl.mapcinuse;
++        *count      = (mapCtl.mapcinuse > 0x7FFFFFFF) ? 0x7FFFFFFF : (int)mapCtl.mapcinuse;	/* All the caller has room for */
+ 	*cur_size   = ((PAGE_SIZE / (MAPPERBLOK + 1)) * (mapCtl.mapcinuse + mapCtl.mapcfree)) + (PAGE_SIZE * mapCtl.mapcreln);
+ 	*max_size   = (PAGE_SIZE / (MAPPERBLOK + 1)) * mapCtl.mapcmaxalloc;
+ 	*elem_size  = (PAGE_SIZE / (MAPPERBLOK + 1));
+@@ -1502,13 +1491,12 @@ addr64_t	mapping_p2v(pmap_t pmap, ppnum_t pa) {				/* Finds first virtual mappin
+ 
+ 	spl_t s;
+ 	mapping_t *mp;
+-	unsigned int pindex;
+ 	phys_entry_t *physent;
+ 	addr64_t va;
+ 
+-	physent = mapping_phys_lookup(pa, &pindex);					/* Get physical entry */
++	physent = mapping_phys_lookup(pa);					/* Get physical entry */
+ 	if(!physent) {												/* Did we find the physical page? */
+-		panic("mapping_p2v: invalid physical page %08X\n", pa);
++		panic("mapping_p2v: invalid physical page %016llX\n", (addr64_t)pa);
+ 	}
+ 
+ 	s = splhigh();											/* Make sure interruptions are disabled */
+@@ -1535,7 +1523,7 @@ addr64_t	mapping_p2v(pmap_t pmap, ppnum_t pa) {				/* Finds first virtual mappin
+  */
+ addr64_t kvtophys(vm_offset_t va) {
+ 
+-	return pmap_extract(kernel_pmap, va);					/* Find mapping and lock the physical entry for this mapping */
++	return kvtophys64(va);									/* A kernel address and a real one have the same width */
+ 
+ }
+ 
+@@ -1606,7 +1594,6 @@ hw_copypv_32(addr64_t source, addr64_t sink, unsigned int size, int which)
+ 	spl_t s;
+ 	unsigned int lop, csize;
+ 	int needtran, bothphys;
+-	unsigned int pindex;
+ 	phys_entry_t *physent;
+ 	vm_prot_t prot = 0;
+ 	int orig_which;
+@@ -1705,11 +1692,11 @@ hw_copypv_32(addr64_t source, addr64_t sink, unsigned int size, int which)
+  */
+ 
+ 		if( !(which & cppvNoModSnk)) {
+-		        physent = mapping_phys_lookup(sink >> 12, &pindex);	/* Get physical entry for sink */
++		        physent = mapping_phys_lookup(sink >> 12);	/* Get physical entry for sink */
+ 			if(physent) mapping_set_mod((ppnum_t)(sink >> 12));		/* Make sure we know that it is modified */
+ 		}
+ 		if( !(which & cppvNoRefSrc)) {
+-		        physent = mapping_phys_lookup(source >> 12, &pindex);	/* Get physical entry for source */
++		        physent = mapping_phys_lookup(source >> 12);	/* Get physical entry for source */
+ 			if(physent) mapping_set_ref((ppnum_t)(source >> 12));		/* Make sure we know that it is modified */
+ 		}
+ 		size = size - csize;						/* Calculate what is left */
+@@ -1733,7 +1720,7 @@ void mapping_verify(void) {
+ 
+ 	spl_t		s;
+ 	mappingblok_t	*mb, *mbn;
+-	unsigned int	relncnt;
++	int64_t			relncnt;
+ 	unsigned int	dumbodude;
+ 
+ 	dumbodude = 0;
+@@ -1742,8 +1729,8 @@ void mapping_verify(void) {
+ 
+ 	mbn = NULL;												/* Start with none */
+ 	for(mb = mapCtl.mapcnext; mb; mb = mb->nextblok) {		/* Walk the free chain */
+-		if((mappingblok_t *)(mb->mapblokflags & 0x7FFFFFFF) != mb) {	/* Is tag ok? */
+-			panic("mapping_verify: flags tag bad, free chain; mb = %p, tag = %08X\n", mb, mb->mapblokflags);
++		if(mb->mapblokflags & ~mbPerm) {					/* Are the flags ok? */
++			panic("mapping_verify: flags bad, free chain; mb = %p, flags = %08X\n", mb, mb->mapblokflags);
+ 		}
+ 		mbn = mb;											/* Remember the last one */
+ 	}
+@@ -1759,7 +1746,7 @@ void mapping_verify(void) {
+ 	}
+ 	
+ 	if(mapCtl.mapcreln != relncnt) {							/* Is the count on release queue ok? */
+-		panic("mapping_verify: bad release queue count; mapcreln = %d, cnt = %d, ignore this = %08X\n", mapCtl.mapcreln, relncnt, dumbodude);
++		panic("mapping_verify: bad release queue count; mapcreln = %lld, cnt = %lld, ignore this = %08X\n", mapCtl.mapcreln, relncnt, dumbodude);
+ 	}
+ 
+ 	splx(s);												/* Restore 'rupts */
+@@ -1769,22 +1756,22 @@ void mapping_verify(void) {
+ 
+ void mapping_phys_unused(ppnum_t pa) {
+ 
+-	unsigned int pindex;
+ 	phys_entry_t *physent;
+ 
+-	physent = mapping_phys_lookup(pa, &pindex);				/* Get physical entry */
++	physent = mapping_phys_lookup(pa);				/* Get physical entry */
+ 	if(!physent) return;									/* Did we find the physical page? */
+ 
+ 	if(!(physent->ppLink & ~(ppLock | ppFlags))) return;	/* No one else is here */
+ 	
+-	panic("mapping_phys_unused: physical page (%08X) in use, physent = %p\n", pa, physent);
++	panic("mapping_phys_unused: physical page (%016llX) in use, physent = %p\n", (addr64_t)pa, physent);
+ 	
+ }
+ 	
+ void
+ mapping_hibernate_flush(void)
+ {
+-    unsigned int page, bank;
++    ppnum_t page;
++    unsigned int bank;
+     struct phys_entry * entry;
+ 
+     for (bank = 0; bank < pmap_mem_regions_count; bank++)
+--- a/osfmk/ppc/mappings.h
++++ b/osfmk/ppc/mappings.h
+@@ -87,7 +87,7 @@ typedef struct phys_entry {
+ /* Memory may be non-contiguous. This data structure contains info
+  * for mapping this non-contiguous space into the contiguous
+  * physical->virtual mapping tables. An array of this type is
+- * provided to the pmap system at bootstrap by ppc_vm_init.
++ * provided to the pmap system at bootstrap by memory_free_setup.
+  *
+  * The array has as many entries as the machine has banks, sorted by mrStart and without
+  * overlap: hw_vm.s and the C code find a page's bank by halving.  The array and the
+@@ -100,8 +100,6 @@ typedef struct mem_region {
+ 	phys_entry_t	   *mrPhysTab;	/* Base of region table */
+ 	ppnum_t				mrStart;	/* Start of region */
+ 	ppnum_t				mrEnd;		/* Last page in region */
+-	ppnum_t				mrAStart;	/* Next page in region to allocate */
+-	ppnum_t				mrAEnd;		/* Last page in region to allocate */
+ } mem_region_t;
+ #pragma pack()
+ 
+@@ -306,16 +304,16 @@ typedef struct mappingctl {
+ 	struct mappingblok	*mapcnext;		/* First mapping block with free entries */
+ 	struct mappingblok	*mapclast;		/* Last mapping block with free entries */
+ 	struct mappingblok	*mapcrel;		/* List of deferred block releases */
+-	unsigned int		mapcfree;		/* Total free entries on list */
+-	unsigned int		mapcinuse;		/* Total entries in use */
+-	unsigned int		mapcreln;		/* Total blocks on pending release list */
++	int64_t				mapcfree;		/* Total free entries on list */
++	int64_t				mapcinuse;		/* Total entries in use */
++	int64_t				mapcreln;		/* Total blocks on pending release list */
++	int64_t				mapcmin;		/* Minimum free mappings to keep */
++	int64_t				mapcmaxalloc;	/* Maximum number of mappings allocated at one time */
++	uint64_t			mapcfreec;		/* Total calls to mapping free */
++	uint64_t			mapcallocc;		/* Total calls to mapping alloc */
++	uint64_t			mapcbig;		/* Count times a big mapping was requested of mapping_alloc */
++	uint64_t			mapcbigfails;	/* Times caller asked for a big one but we gave 'em a small one */
+ 	int					mapcholdoff;	/* Hold off clearing release list */
+-	unsigned int		mapcfreec;		/* Total calls to mapping free */
+-	unsigned int		mapcallocc;		/* Total calls to mapping alloc */
+-    unsigned int		mapcbig;		/* Count times a big mapping was requested of mapping_alloc */
+-    unsigned int		mapcbigfails;	/* Times caller asked for a big one but we gave 'em a small one */
+-	unsigned int		mapcmin;		/* Minimum free mappings to keep */
+-	unsigned int		mapcmaxalloc;	/* Maximum number of mappings allocated at one time */
+ 	unsigned int		mapcgas[1];		/* Pad to a multiple of 8 */
+ 	struct mappingflush	mapcflush;
+ } mappingctl_t;
+@@ -407,7 +405,8 @@ extern addr64_t		mapping_make(pmap_t pmap, addr64_t va, ppnum_t pa, unsigned int
+ extern void 		mapping_purge(ppnum_t pa);		/* Remove all mappings for this physent */
+ extern addr64_t		mapping_p2v(pmap_t pmap, ppnum_t pa);	/* Finds first virtual mapping of a physical page in a space */
+ extern void			mapping_drop_busy(struct mapping *mapping);	/* Drops busy count on mapping */
+-extern phys_entry_t  *mapping_phys_lookup(ppnum_t pp, unsigned int *pindex);	/* Finds the physical entry for the page */
++extern mem_region_t  *mapping_region(ppnum_t pp);			/* Finds the bank of memory the page is in */
++extern phys_entry_t  *mapping_phys_lookup(ppnum_t pp);		/* Finds the physical entry for the page */
+ extern int			mapalc1(struct mappingblok *mb);			/* Finds and allcates a 1-bit mapping entry */
+ extern int			mapalc2(struct mappingblok *mb);			/* Finds and allcates a 2-bit mapping entry */
+ extern void			ignore_zero_fault(boolean_t type);			/* Sets up to ignore or honor any fault on page 0 access for the current thread */
+@@ -471,7 +470,6 @@ extern void 		hw_start_trans(void);						/* Start translation for the first time
+ extern void 		hw_map_seg(pmap_t pmap, addr64_t seg, addr64_t va);		/* Validate a segment */
+ extern void 		hw_blow_seg(addr64_t seg);					/* Invalidate a segment */
+ extern void 		invalidateSegs(pmap_t pmap);				/* Invalidate the segment cache */
+-extern struct phys_entry *pmap_find_physentry(ppnum_t pa);
+ extern void			mapLog(unsigned int laddr, unsigned int type, addr64_t va);
+ extern unsigned int	mapSkipListVerifyC(pmap_t pmap, unsigned long long *dumpa);
+ extern kern_return_t hw_copypv_32(addr64_t source, addr64_t sink, unsigned int size, int which);
+--- a/osfmk/ppc/vmachmon.c
++++ b/osfmk/ppc/vmachmon.c
+@@ -160,7 +160,7 @@ static pmap_vmm_ext *vmm_build_shadow_hash(pmap_t pmap)
+ 															/* Allocate physical index */
+ 	ext->vmxHashPgList	 = (vm_offset_t *)((vm_offset_t)ext + VMX_HPLIST_OFFSET);
+ 															/* Allocate page list */
+-	ext->vmxActiveBitmap = (vm_offset_t *)((vm_offset_t)ext + VMX_ACTMAP_OFFSET);
++	ext->vmxActiveBitmap = (unsigned int *)((vm_offset_t)ext + VMX_ACTMAP_OFFSET);
+ 															/* Allocate active mapping bitmap */
+ 	
+ 	/* The hash table is typically larger than a single page, but we don't require it to be in a
+@@ -176,7 +176,7 @@ static pmap_vmm_ext *vmm_build_shadow_hash(pmap_t pmap)
+ 		ext->vmxHashPgIdx[idx] = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)ext->vmxHashPgList[idx]));
+ 															/* Put page's physical address into index */
+ 		if (!ext->vmxHashPgIdx[idx]) {						/* Hash-table page's LRA failed */
+-			panic("vmm_build_shadow_hash: could not translate hash-table vaddr %08X\n", ext->vmxHashPgList[idx]);
++			panic("vmm_build_shadow_hash: could not translate hash-table vaddr %016llX\n", (addr64_t)ext->vmxHashPgList[idx]);
+ 		}
+ 		map = (mapping_t *)ext->vmxHashPgList[idx];
+ 		for (mapIdx = 0; mapIdx < GV_SLTS_PPG; mapIdx++) {	/* Iterate over mappings in this page */
+@@ -497,7 +497,7 @@ int vmm_init_context(struct savearea *save)
+ 	pmap_t gpmap;
+ 
+ 	vmm_user_state = CAST_DOWN(vmm_state_page_t *, save->save_r4);  /* Get the user address of the comm area */
+-	if ((unsigned int)vmm_user_state & (PAGE_SIZE - 1)) {	/* Make sure the comm area is page aligned */
++	if ((uintptr_t)vmm_user_state & (PAGE_SIZE - 1)) {	/* Make sure the comm area is page aligned */
+ 		save->save_r3 = KERN_FAILURE;			/* Return failure */
+ 		return 1;
+ 	}
+@@ -555,7 +555,7 @@ int vmm_init_context(struct savearea *save)
+ 	task_unlock(task);							/* Safe to release now (because we've marked ourselves) */
+ 
+ 	CTable = act->machine.vmmControl;				/* Get the control table address */
+-	if ((unsigned int)CTable == 1) {			/* If we are marked, try to allocate a new table, otherwise we have one */
++	if ((uintptr_t)CTable == 1) {			/* If we are marked, try to allocate a new table, otherwise we have one */
+ 		if(!(CTable = (vmmCntrlTable *)kalloc(sizeof(vmmCntrlTable)))) {	/* Get a fresh emulation control table */
+ 			act->machine.vmmControl = NULL;			/* Unmark us as vmm 'cause we failed */
+ 			ml_set_interrupts_enabled(FALSE);	/* Set back interruptions */
+@@ -992,7 +992,6 @@ kern_return_t vmm_map_page(
+ 		ret = hw_res_map_gv(map->pmap, pmap, cva, ava, getProtPPC(prot, TRUE));
+ 												/* Attempt to resume an existing gv->phys mapping */
+ 		if (mapRtOK != ret) {					/* Nothing to resume, construct a new mapping */
+-			unsigned int  pindex;
+ 			phys_entry_t *physent;
+ 			unsigned int pattr;
+ 			unsigned int wimg;
+@@ -1026,7 +1025,7 @@ kern_return_t vmm_map_page(
+ 			}
+ 	
+ 												/* Partially construct gv->phys mapping */
+-			physent = mapping_phys_lookup(mp->mpPAddr, &pindex);
++			physent = mapping_phys_lookup(mp->mpPAddr);
+ 			if (!physent) {
+ 				mapping_drop_busy(mp);
+ 				return KERN_FAILURE;
+@@ -1035,7 +1034,7 @@ kern_return_t vmm_map_page(
+ 			wimg = 0x2;
+ 			if (pattr & mmFlgCInhib)  wimg |= 0x4;
+ 			if (pattr & mmFlgGuarded) wimg |= 0x1;
+-			mflags = (pindex << 16) | mpGuest;
++			mflags = mpGuest;
+ 			gva = ((ava & ~mpHWFlags) | (wimg << 3) | getProtPPC(prot, TRUE));
+ 			
+ 			hw_add_map_gv(map->pmap, pmap, gva, mflags, mp->mpPAddr);
+@@ -1805,7 +1804,7 @@ void vmm_timer_pop(
+ 	uint64_t			now, soonest;
+ 	struct savearea			*sv;
+ 		
+-	if(!((unsigned int)act->machine.vmmControl & 0xFFFFFFFE)) {	/* Are there any virtual machines? */
++	if(!((uintptr_t)act->machine.vmmControl & -2)) {	/* Are there any virtual machines? */
+ 		panic("vmm_timer_pop: No virtual machines defined; act = %p\n", act);
+ 	}
+ 
+@@ -1829,7 +1828,7 @@ void vmm_timer_pop(
+ 		if (CTable->vmmc[cvi].vmmTimer <= now) {
+ 			CTable->vmmc[cvi].vmmFlags |= vmmTimerPop;	/* Set timer popped here */
+ 			CTable->vmmc[cvi].vmmContextKern->vmmStat |= vmmTimerPop;	/* Set timer popped here */
+-			if((unsigned int)&CTable->vmmc[cvi] == (unsigned int)act->machine.vmmCEntry) {	/* Is this the running VM? */
++			if((uintptr_t)&CTable->vmmc[cvi] == (uintptr_t)act->machine.vmmCEntry) {	/* Is this the running VM? */
+ 				sv = find_user_regs(act);			/* Get the user state registers */
+ 				if(!sv) {							/* Did we find something? */
+ 					panic("vmm_timer_pop: no user context; act = %p\n", act);
+@@ -1908,7 +1907,7 @@ int vmm_stop_vm(struct savearea *save)
+ 		fact = (thread_t)fact->task_threads.next;	/* Go to the next one */
+ 	}
+ 
+-	if(!((unsigned int)act)) {					/* See if we have VMMs yet */
++	if(!((uintptr_t)act)) {					/* See if we have VMMs yet */
+ 		task_unlock(task);						/* No, unlock the task */
+ 		ml_set_interrupts_enabled(FALSE);		/* Set back interruptions */
+ 		return 0;								/* Go generate a syscall exception */
+@@ -1922,7 +1921,7 @@ int vmm_stop_vm(struct savearea *save)
+ 
+ 	CTable = act->machine.vmmControl;				/* Get the pointer to the table */
+ 	
+-	if(!((unsigned int)CTable & -2)) {			/* Are there any all the way up yet? */
++	if(!((uintptr_t)CTable & -2)) {			/* Are there any all the way up yet? */
+ 		thread_mtx_unlock(act);					/* Unlock the activation */
+ 		thread_deallocate(act);
+ 		ml_set_interrupts_enabled(FALSE);		/* Set back interruptions */
+@@ -2010,7 +2009,7 @@ void vmm_interrupt(ReturnHandler *rh, thread_t act) {
+ 	act->machine.emPendRupts = 0;					/* Say that there are no more interrupts pending */
+ 	CTable = act->machine.vmmControl;				/* Get the pointer to the table */
+ 	
+-	if(!((unsigned int)CTable & -2)) return;	/* Leave if we aren't doing VMs any more... */
++	if(!((uintptr_t)CTable & -2)) return;	/* Leave if we aren't doing VMs any more... */
+ 
+ 	if(act->machine.vmmCEntry && (act->machine.vmmCEntry->vmmFlags & vmmXStop)) {	/* Do we need to stop the running guy? */
+ 		sv = find_user_regs(act);				/* Get the user state registers */

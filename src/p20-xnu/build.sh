@@ -1,5 +1,5 @@
 #!/bin/bash
-# P20: compiles osfmk, libkern and pexpert of tag xnu-1504.15.3 for 64-bit PowerPC on this Mac: RELEASE PPC with -arch ppc64,
+# P20: compiles osfmk, libkern, pexpert, iokit and libsa of tag xnu-1504.15.3 for 64-bit PowerPC on this Mac: RELEASE PPC with -arch ppc64,
 # by the tag's own makefiles, headers, MIG and config, with the tools of src/p6-xnu/tools.sh and src/p20-xnu/patches/*.patch
 # (patch -p1 -F0, in name order). No kernel is linked: osfmk/ppc and osfmk/chud/ppc, the machine's own part, are left out of
 # the list of files (osfmk/conf/files.ppc) in the work copy, and with them assym.s, which is made from osfmk/ppc.
@@ -10,6 +10,7 @@
 #   XNU_BUILD_PATCHES=<dir>  another folder than src/p20-xnu/patches
 #   XNU_BUILD_DIR=<dir>      another folder than work/p20-xnu/common of the main checkout (common-<name> for a worktree)
 #   XNU_BUILD_MACHINE=1      with the 64-bit files of osfmk/ppc; give it an XNU_BUILD_DIR of its own
+#   XNU_BUILD_BSD=1          bsd and security too
 #   XNU_BUILD_FRESH=1        compile everything anew: the objects of earlier runs in the folder are removed first
 #   XNU_BUILD_KEEP=1         go on after a file that fails, to see all of them (still exits 1)
 # In the folder: xnu-1504.15.3/ the patched source, .obj/ and .sym/ beside it (objects under .obj/RELEASE_PPC/<part>/RELEASE),
@@ -29,7 +30,8 @@ machine='start.s aligned_data.s ppc_init.c model_dep.c cpu.c opal.c opal_asm.s m
   lowmem_vectors.s hw_exception.s Emulate.s Emulate64.s AltiAssist.s Firmware.s FirmwareC.c savearea.c savearea_asm.s
   cswtch.s pcb.c status.c trap.c interrupt.c machine_routines.c machine_routines_asm.s machine_task.c movc.s misc_asm.s
   cache.s bits.s bcopy.s bzero.s _setjmp.s hw_lock.s locks_ppc.c atomic_switch.s rtclock.c etimer.c pms.c pmsCPU.c
-  PseudoKernel.c PPCcalls.c conf.c hw_vm.s skiplists.s'
+  PseudoKernel.c PPCcalls.c conf.c hw_vm.s skiplists.s
+  pmap.c mappings.c ppc_vm_init.c io_map.c memory_free.c vmachmon.c'
 fail() { echo "build: $*" >&2; exit 1; }
 if [ $# -ne 0 ] || ! [[ $jobs =~ ^[1-9][0-9]*$ ]]; then echo "usage: $0" >&2; exit 2; fi
 export LC_ALL=C
@@ -76,7 +78,7 @@ for target in exporthdrs all; do
   (cd "$src" && env -i HOME="$HOME" TMPDIR="$tmp/t" LC_ALL=C TZ=UTC MACOSX_DEPLOYMENT_TARGET=10.6 \
     PATH="$tools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin" SRCROOT="$src" OBJROOT="$obj" SYMROOT="$sym" DSTROOT="$dir/dst" \
     /usr/bin/make ${XNU_BUILD_KEEP:+-k} "${args[@]}" WERROR= MAKEJOBS="--jobs=$jobs" TARGET_CONFIGS="RELEASE PPC DEFAULT" \
-    $([ $target = exporthdrs ] || echo CONFIG_SUBDIRS= CONFIG_SUBDIRS_PPC=) ALL_SUBDIRS="$([ $target = exporthdrs ] && echo iokit osfmk bsd pexpert libkern libsa security || echo osfmk libkern pexpert)" \
+    $([ $target = exporthdrs ] || echo CONFIG_SUBDIRS= CONFIG_SUBDIRS_PPC=) ALL_SUBDIRS="$([ $target = exporthdrs ] && echo iokit osfmk bsd pexpert libkern libsa security || echo osfmk libkern pexpert iokit libsa ${XNU_BUILD_BSD:+bsd security})" \
     $target) > "$dir/$target.log" 2>&1 || { rc=1; [ -n "${XNU_BUILD_KEEP:-}" ] || break; }
 done
 cat "$dir/exporthdrs.log" "$dir/all.log" > "$dir/build.log" 2> /dev/null || true

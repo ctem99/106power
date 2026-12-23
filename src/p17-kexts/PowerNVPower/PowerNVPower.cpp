@@ -42,7 +42,7 @@ static bool opal(UInt32 token, SInt64 *result)
 {
     UInt64 arguments[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
-    return ((IOService *)thePlatform)->callPlatformFunction(theCall, false, (void *)token, arguments, result, 0) == kIOReturnSuccess;
+    return ((IOService *)thePlatform)->callPlatformFunction(theCall, false, (void *)(uintptr_t)token, arguments, result, 0) == kIOReturnSuccess;
 }
 
 bool org_106power_PowerNVPower::start(IOService *provider)

@@ -1,0 +1,1393 @@
+pmap.c, ppc_vm_init.c and io_map.c in 64 bits, for memory of any size.
+The kernel's addresses: below 2^51 every address has a segment number of its own. The upper half, from 2^50, is the window that shows
+all of physical memory; it began at 4 GiB, in the middle of what is memory's own address now. The window for a piece of a program's
+space, 512 MiB, ends where the other begins, and the VM system has what lies between the end of the last bank and that window.
+Memory's size is that of the banks handed over; boot_args, with its fixed number of banks and 32-bit sizes, is not asked. mem_size
+is no longer held at 2 GiB; machine_info.memory_size, a field of 32 bits that programs read, is. The free and the wired pages of the first message are together all pages of the banks, less those held.
+The hash table has one group for four pages, rounded up to a power of 2, whatever that comes to; where no free piece holds it, half of
+that. The entries of a bank's pages lie in the bank itself where there is room, near the processors that own it. All tables are used
+where they lie, at their real address. The page records lie in the window on physical memory, which costs no mapping of their own.
+A range longer than one block can be (256 MiB, or 2 TiB in step with 32 MiB) is mapped by several, in pmap_map, pmap_map_block and
+io_map; when one of them meets a mapping, those before it are taken back. Only memory is mapped in the window: what lies in no bank
+is mapped by io_map for whoever wants it.
+A permanent mapping met by pmap_remove_some_phys, pmap_page_protect or pmap_disconnect stays, and the routine ends there. It must be
+the first made of its page: an ordinary one made before it would stay as well.
+The save areas are made before the hash table and translation, since from then on an exception needs one.
+Faults of the original that came to light and are mended here:
+  ppc_vm_init   the size of __HIB was reckoned from the start of __KLD
+                the end of the image was that of its last segment, also where that is linked above the loader's data
+  pmap_extract  gave 32 bits of an address
+  io_map        did not look whether it got addresses, nor whether the mapping was made
+Not here: a program's 32-byte dcbz as the 32-bit kernel's patches do it (pages looked through when they are first executed), and a memory
+disk above the kernel's data, which the loader must hand over as a range in use.
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -172,7 +172,8 @@ kernel_bootstrap(void)
+ 	kernel_bootstrap_kprintf("calling vm_mem_init\n");
+ 	vm_mem_init();
+ 
+-	machine_info.memory_size = (uint32_t)mem_size;
++	/* a field of 32 bits, which programs know to say 2 GB for 2 GB and more; max_mem has it all */
++	machine_info.memory_size = (mem_size > 0x80000000ULL) ? 0x80000000U : (uint32_t)mem_size;
+ 	machine_info.max_mem = max_mem;
+ 	machine_info.major_version = version_major;
+ 	machine_info.minor_version = version_minor;
+--- a/osfmk/ppc/io_map.c
++++ b/osfmk/ppc/io_map.c
+@@ -58,6 +58,7 @@ io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags)
+ 	vm_size_t	i;
+ 	unsigned int    mflags;
+ 	vm_page_t 	m;
++	kern_return_t	kr;
+ 
+ 	mflags = mmFlgBlock | mmFlgUseAttr | (flags & VM_MEM_GUARDED) | ((flags & VM_MEM_NOT_CACHEABLE) >> 1);	/* Convert to our mapping_make flags */
+ 
+@@ -69,17 +70,18 @@ io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags)
+ 
+ 		size = round_page(size + (phys_addr & PAGE_MASK));	/* Make sure we map all of it */
+ 
+-		(void) kmem_alloc_pageable(kernel_map, &start, size);	/* Get some virtual addresses to use */
++		kr = kmem_alloc_pageable(kernel_map, &start, size);	/* Get some virtual addresses to use */
++		if (kr != KERN_SUCCESS) panic("io_map: no addresses for %016llX bytes - rc = %08X\n", (addr64_t)size, kr);
+ 		
+-		(void)mapping_make(kernel_pmap, (addr64_t)start, (ppnum_t)(phys_addr >> 12), 
+-			mflags,					/* Map with requested cache mode */
+-			(size >> 12), VM_PROT_READ|VM_PROT_WRITE);
++		pmap_map_block(kernel_pmap, (addr64_t)start, (ppnum_t)(phys_addr >> 12), (ppnum_t)(size >> 12),
++			VM_PROT_READ|VM_PROT_WRITE, flags, 0);	/* Map with requested cache mode, whatever the length */
+ 
+ 		return (start + (phys_addr & PAGE_MASK));	/* Pass back the virtual address */
+ 	
+ 	} else {
+ 	
+-		(void) kmem_alloc_pageable(kernel_map, &start, size);	/* Get some virtual addresses */
++		kr = kmem_alloc_pageable(kernel_map, &start, size);	/* Get some virtual addresses */
++		if (kr != KERN_SUCCESS) panic("io_map: no addresses for %016llX bytes - rc = %08X\n", (addr64_t)size, kr);
+ 
+ 		mapping_prealloc(size);					/* Make sure there are enough free mappings */
+ 
+@@ -110,7 +112,6 @@ io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags)
+ vm_offset_t io_map_spec(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags)
+ {
+ 	vm_offset_t	start;
+-	unsigned int    mflags;
+ 
+ 	if(kernel_map != VM_MAP_NULL) {				/* If VM system is up, redirect to normal routine */
+ 		
+@@ -118,14 +119,11 @@ vm_offset_t io_map_spec(vm_map_offset_t phys_addr, vm_size_t size, unsigned int
+ 	
+ 	}
+ 
+-	mflags = mmFlgBlock | mmFlgUseAttr | (flags & VM_MEM_GUARDED) | ((flags & VM_MEM_NOT_CACHEABLE) >> 1);	/* Convert to our mapping_make flags */
+-	
+ 	size = round_page(size + (phys_addr - (phys_addr & -PAGE_SIZE)));	/* Extend the length to include it all */
+ 	start = pmap_boot_map(size);				/* Get me some virtual address */
+ 
+-	(void)mapping_make(kernel_pmap, (addr64_t)start, (ppnum_t)(phys_addr >> 12), 
+-		mflags,					/* Map with requested cache mode */
+-		(size >> 12), VM_PROT_READ|VM_PROT_WRITE);
++	pmap_map_block(kernel_pmap, (addr64_t)start, (ppnum_t)(phys_addr >> 12), (ppnum_t)(size >> 12),
++		VM_PROT_READ|VM_PROT_WRITE, flags, 0);	/* Map with requested cache mode, whatever the length */
+ 
+ 	return (start + (phys_addr & PAGE_MASK));
+ }
+--- a/osfmk/ppc/model_dep.c
++++ b/osfmk/ppc/model_dep.c
+@@ -309,7 +309,8 @@ machine_boot_info(__unused char *buf, __unused vm_size_t size)
+ void
+ machine_conf(void)
+ {
+-	machine_info.memory_size = (uint32_t)mem_size;	/* Note that this will be 2 GB for >= 2 GB machines */
++	/* a field of 32 bits, which programs know to say 2 GB for 2 GB and more; max_mem has it all */
++	machine_info.memory_size = (mem_size > 0x80000000ULL) ? 0x80000000U : (uint32_t)mem_size;
+ }
+ 
+ void
+@@ -485,7 +486,6 @@ void dump_backtrace(struct savearea *sv, vm_offset_t stackptr, vm_offset_t fence
+ 	vm_offset_t bframes[DUMPFRAMES];
+ 	vm_offset_t sframe[32 / sizeof(vm_offset_t)];			/* ReadReal gives 32 bytes */
+ 	ppnum_t raddr;
+-	unsigned int dumbo;
+ 	int i, index=0;
+ //	char syminfo[80];
+ 	
+@@ -510,7 +510,7 @@ void dump_backtrace(struct savearea *sv, vm_offset_t stackptr, vm_offset_t fence
+ 			break;
+ 		}
+ 	
+-		if(!mapping_phys_lookup(raddr, &dumbo)) {	/* Is it within physical RAM? */
++		if(!mapping_phys_lookup(raddr)) {	/* Is it within physical RAM? */
+ 			kdb_printf("\n         backtrace terminated - frame outside of RAM: v=%p, p=%08llX\n", (void *)stackptr, (uint64_t)raddr);	/* No, tell 'em */
+ 			break;
+ 		}
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -115,6 +115,7 @@
+ #include <ppc/pmap.h>
+ #include <ppc/mem.h>
+ #include <ppc/mappings.h>
++#include <ppc/memory_free.h>
+ 
+ #include <ppc/new_screen.h>
+ #include <ppc/Firmware.h>
+@@ -130,18 +131,13 @@
+ #include <vm/vm_protos.h> /* must be last */
+ 
+ 
+-extern ppnum_t	avail_remaining;
+-unsigned int 	debugbackpocket;							/* (TEST/DEBUG) */
+-
+ vm_offset_t		first_free_virt;
+-unsigned int current_free_region;						/* Used in pmap_next_page */
+ 
+ pmapTransTab *pmapTrans;									/* Point to the hash to pmap translations */
+-struct phys_entry *phys_table;
+ 
+ /* forward */
+ static void pmap_map_physical(void);
+-static void pmap_map_iohole(addr64_t paddr, addr64_t size);
++static addr64_t pmap_map_range(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, unsigned int mflags, vm_prot_t prot);
+ void pmap_activate(pmap_t pmap, thread_t th, int which_cpu);
+ void pmap_deactivate(pmap_t pmap, thread_t th, int which_cpu);
+ 
+@@ -177,26 +173,6 @@ int		free_pmap_count;
+ pmap_t	free_pmap_list;
+ decl_simple_lock_data(,free_pmap_lock)
+ 
+-/*
+- * Function to get index into phys_table for a given physical address
+- */
+-
+-struct phys_entry *pmap_find_physentry(ppnum_t pa)
+-{
+-	int i;
+-	unsigned int entry;
+-
+-	for (i = pmap_mem_regions_count - 1; i >= 0; i--) {
+-		if (pa < pmap_mem_regions[i].mrStart) continue;	/* See if we fit in this region */
+-		if (pa > pmap_mem_regions[i].mrEnd) continue;	/* Check the end too */
+-		
+-		entry = (unsigned int)pmap_mem_regions[i].mrPhysTab + ((pa - pmap_mem_regions[i].mrStart) * sizeof(phys_entry_t));
+-		return (struct phys_entry *)entry;
+-	}
+-//	kprintf("DEBUG - pmap_find_physentry: page 0x%08X not found\n", pa);
+-	return NULL;
+-}
+-
+ /*
+  * kern_return_t
+  * pmap_add_physical_memory(vm_offset_t spa, vm_offset_t epa,
+@@ -229,8 +205,6 @@ pmap_add_physical_memory(
+  *	Pages with a contiguous virtual address range, the same protection, and attributes.
+  *	therefore, we map it with a single block.
+  *
+- *	Note that this call will only map into 32-bit space
+- *
+  */
+ 
+ vm_offset_t
+@@ -252,111 +226,127 @@ pmap_map(
+ 
+ 	assert(epa > spa);
+ 
+-	colladr = mapping_make(kernel_pmap, (addr64_t)va, (ppnum_t)(spa >> 12),
+-			       (mmFlgBlock | mmFlgPerm), (epa - spa) >> 12, (prot & VM_PROT_ALL) );
++	colladr = pmap_map_range(kernel_pmap, (addr64_t)va, atop_64(spa), atop_64(epa - spa), mflags | mmFlgPerm, (prot & VM_PROT_ALL));
+ 
+ 	if(colladr) {											/* Was something already mapped in the range? */
+-		panic("pmap_map: attempt to map previously mapped range - va = %08X, pa = %08X, epa = %08X, collision = %016llX\n",
+-			va, spa, epa, colladr);
++		panic("pmap_map: attempt to map previously mapped range - va = %016llX, pa = %016llX, epa = %016llX, collision = %016llX\n",
++			(addr64_t)va, (addr64_t)spa, (addr64_t)epa, colladr);
+ 	}				
+ 	return(va);
+ }
+ 
+ /*
+- * pmap_map_physical()
+- *	Maps physical memory into the kernel's address map beginning at lgPMWvaddr, the
+- *  physical memory window.
++ * pmap_map_range()
++ *	Maps a range of pages of any length with blocks.  The size of a block counts pages up to 256MB and units
++ *	of 32MB up to 2TB, so a long range is made of several.  A range up to 256MB is one block, and one
++ *	mapping_remove takes it away.
+  *
++ *	Returns 0, or what mapping_make said when an address is mapped already; then nothing of the range is left.
+  */
+-void
+-pmap_map_physical(void)
++static addr64_t
++pmap_map_range(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, unsigned int mflags, vm_prot_t prot)
+ {
+-	unsigned region;
+-	uint64_t msize, size;
+-	addr64_t paddr, vaddr, colladdr;
+-
+-	/* Iterate over physical memory regions, block mapping each into the kernel's address map */	
+-	for (region = 0; region < (unsigned)pmap_mem_regions_count; region++) {
+-		paddr = ((addr64_t)pmap_mem_regions[region].mrStart << 12);	/* Get starting physical address */
+-		size  = (((addr64_t)pmap_mem_regions[region].mrEnd + 1) << 12) - paddr;
+-
+-		vaddr = paddr + lowGlo.lgPMWvaddr;					/* Get starting virtual address */
++	addr64_t	start = va, colladdr;
++	ppnum_t		left, now;
++	boolean_t	units;
++
++	units = ((atop_64(va) ^ pa) & (pmapBlockUnit - 1)) == 0;	/* Do the borders of 32MB fall together? */
++
++	for (left = size; left != 0; left -= now) {
++		if (left <= pmapSmallBlock) now = left;
++		else if (!units) now = pmapSmallBlock;
++		else if (pa & (pmapBlockUnit - 1)) now = pmapBlockUnit - (pa & (pmapBlockUnit - 1));	/* Up to the first border */
++		else {
++			now = left & -(ppnum_t)pmapBlockUnit;
++			if (now > (ppnum_t)pmapSmallBlock * pmapBlockUnit) now = (ppnum_t)pmapSmallBlock * pmapBlockUnit;
++		}
+ 
+-		while (size > 0) {
+-			
+-			msize = ((size > 0x0000020000000000ULL) ? 0x0000020000000000ULL : size);	/* Get size, but no more than 2TBs */
+-			
+-			colladdr = mapping_make(kernel_pmap, vaddr, (paddr >> 12),
+-				(mmFlgBlock | mmFlgPerm), (msize >> 12),
+-				(VM_PROT_READ | VM_PROT_WRITE));
+-			if (colladdr) {
+-				panic ("pmap_map_physical: mapping failure - va = %016llX, pa = %016llX, size = %016llX, collision = %016llX\n",
+-					   vaddr, (paddr >> 12), (msize >> 12), colladdr);
++		colladdr = mapping_make(pmap, va, pa, mflags | mmFlgBlock, (unsigned int)now, prot);
++		if (colladdr) {
++			if (va != start) {
++				if (mflags & mmFlgPerm) {					/* What is permanent can not be taken back */
++					panic("pmap_map_range: collision in a permanent range - pmap = %p, va = %016llX, collision = %016llX\n",
++						pmap, va, colladdr);
++				}
++				pmap_remove(pmap, start, va);
+ 			}
+-
+-			vaddr = vaddr + (uint64_t)msize;				/* Point to the next virtual addr */
+-			paddr = paddr + (uint64_t)msize;				/* Point to the next physical addr */
+-			size  -= msize;
++			return colladdr;
+ 		}
++		va += ptoa_64(now);
++		pa += now;
+ 	}
++	return 0;
+ }
+ 
+ /*
+- * pmap_map_iohole(addr64_t paddr, addr64_t size)
+- *	Maps an I/O hole into the kernel's address map at its proper offset in
+- *	the physical memory window.
++ * pmap_map_physical()
++ *	Maps physical memory into the kernel's address map beginning at lgPMWvaddr, the
++ *  physical memory window.
+  *
++ *	What lies in no bank is not mapped here.  It is a device's, or nothing's, and whoever wants it asks io_map for it.
+  */
+-void
+-pmap_map_iohole(addr64_t paddr, addr64_t size)
++static void
++pmap_map_physical(void)
+ {
++	unsigned int region;
++	ppnum_t start, size;
++	addr64_t colladdr;
+ 
+-	addr64_t vaddr, colladdr, msize;
+-
+-	vaddr = paddr + lowGlo.lgPMWvaddr;						/* Get starting virtual address */		
+-
+-	while (size > 0) {
++	/* Iterate over physical memory regions, block mapping each into the kernel's address map */	
++	for (region = 0; region < pmap_mem_regions_count; region++) {
++		start = pmap_mem_regions[region].mrStart;
++		size  = pmap_mem_regions[region].mrEnd + 1 - start;
+ 
+-		msize = ((size > 0x0000020000000000ULL) ? 0x0000020000000000ULL : size);	/* Get size, but no more than 2TBs */
+-		
+-		colladdr = mapping_make(kernel_pmap, vaddr, (paddr >> 12),
+-			(mmFlgBlock | mmFlgPerm | mmFlgGuarded | mmFlgCInhib), (msize >> 12),
+-			(VM_PROT_READ | VM_PROT_WRITE));
++		colladdr = pmap_map_range(kernel_pmap, lowGlo.lgPMWvaddr + ptoa_64(start), start, size,
++			mmFlgPerm, (VM_PROT_READ | VM_PROT_WRITE));
+ 		if (colladdr) {
+-			panic ("pmap_map_iohole: mapping failed - va = %016llX, pa = %016llX, size = %016llX, collision = %016llX\n",
+-				   vaddr, (paddr >> 12), (msize >> 12), colladdr);
++			panic ("pmap_map_physical: mapping failure - page = %016llX, pages = %016llX, collision = %016llX\n",
++				   (addr64_t)start, (addr64_t)size, colladdr);
+ 		}
++	}
++}
+ 
+-		vaddr = vaddr + (uint64_t)msize;					/* Point to the next virtual addr */
+-		paddr = paddr + (uint64_t)msize;					/* Point to the next physical addr */
+-		size  -= msize;
+-	}	
++/* Pages for the kernel's own tables, cleared.  They are used where they lie, so the address is the real one. */
++static vm_offset_t
++pmap_table_pages(ppnum_t pages, ppnum_t low, ppnum_t high)
++{
++	ppnum_t first;
++
++	first = memory_free_take(pages, 1, 0, low, high);
++	if (first != 0) bzero((char *)(uintptr_t)ptoa_64(first), (vm_size_t)ptoa_64(pages));
++	return (vm_offset_t)ptoa_64(first);
++}
++
++/* Map tables where they lie */
++static void
++pmap_map_tables(vm_offset_t addr, vm_size_t size)
++{
++	pmap_map(addr, addr, round_page(addr + size), VM_PROT_READ | VM_PROT_WRITE, VM_WIMG_USE_DEFAULT);
+ }
+ 
+ /*
+  *	Bootstrap the system enough to run with virtual memory.
+- *	Map the kernel's code and data, and allocate the system page table.
+- *	Called with mapping done by BATs. Page_size must already be set.
++ *	Allocate the system page table and the tables that go with memory, and map them.
++ *	Called with translation off, after memory_free_setup: pmap_mem_regions holds the banks.
+  *
+  *	Parameters:
+- *	msize:	Total memory present
+- *	first_avail:	First virtual address available
++ *	msize:	Total memory the kernel has, in bytes
+  *	kmapsize:	Size of kernel text and data
++ *
++ *	Every table is used where it lies, at a virtual address that is its real one, and may lie in any bank.
++ *	first_free_virt is therefore above the last bank: what the VM system maps later never meets one of them.
+  */
+ void
+-pmap_bootstrap(uint64_t msize, vm_offset_t *first_avail, unsigned int kmapsize)
++pmap_bootstrap(uint64_t msize, vm_size_t kmapsize)
+ {
+-	vm_offset_t 	addr;
+-	vm_size_t 		size;
+-	unsigned int 	i, num, mapsize, vmpagesz, vmmapsz, nbits;
+-	signed			bank;
++	vm_offset_t 	addr, first_used_addr;
++	vm_size_t 		size, mapsize, vmpagesz, vmmapsz;
++	unsigned int 	bank, pteg;
++	ppnum_t			num, pages, pcapages, hashpages, first;
+ 	uint64_t		tmemsize;
+-	uint_t			htslop;
+-	vm_offset_t		first_used_addr, PCAsize;
+-	struct phys_entry *phys_entry;
++	mem_region_t	*region;
+ 
+-	*first_avail = round_page(*first_avail);				/* Make sure we start out on a page boundary */
+-	vm_last_addr = VM_MAX_KERNEL_ADDRESS;					/* Set the highest address know to VM */
++	vm_last_addr = USER_MEM_WINDOW_VADDR - 1;				/* The highest address the VM system may give out */
+ 
+ 	/*
+ 	 * Initialize kernel pmap
+@@ -381,102 +371,67 @@ pmap_bootstrap(uint64_t msize, vm_offset_t *first_avail, unsigned int kmapsize)
+  *  one half IBM's recommended size, ie one PTEG per 4 pages.  The "ht_shift" boot-arg
+  *  can be used to override the default hash table size.
+  *	We will allocate the hash table in physical RAM, outside of kernel virtual memory,
+- *	at the top of the highest bank that will contain it.
+- *	Note that "bank" doesn't refer to a physical memory slot here, it is a range of
+- *	physically contiguous memory.
++ *	in the highest free piece that will contain it.
+  *
+  *	The PCA will go there as well, immediately before the hash table.
+  */
+- 
+-	nbits = cntlzw(((msize << 1) - 1) >> 32);				/* Get first bit in upper half */
+-	if (nbits == 32)                                        /* If upper half was empty, find bit in bottom half */
+-        nbits = nbits + cntlzw((uint_t)((msize << 1) - 1));
+- 	tmemsize = 0x8000000000000000ULL >> nbits;              /* Get memory size rounded up to power of 2 */
+- 	
+-    /* Calculate hash table size:  First, make sure we don't overflow 32-bit arithmetic. */
+- 	if (tmemsize > 0x0000002000000000ULL)
+-        tmemsize = 0x0000002000000000ULL;
+-
+-    /* Second, calculate IBM recommended hash table size, ie one PTEG per 2 physical pages */
+- 	hash_table_size = (uint_t)(tmemsize >> 13) * PerProcTable[0].ppe_vaddr->pf.pfPTEG;
+-    
+-    /* Third, cut this in half to produce the OSX default, ie one PTEG per 4 physical pages */
+-    hash_table_size >>= 1;
++
++	pteg = PerProcTable[0].ppe_vaddr->pf.pfPTEG;
++	num = atop_64(msize);									/* Get number of pages in all of memory */
++
++	for (tmemsize = 1; tmemsize < num; tmemsize <<= 1) ;	/* Get number of pages rounded up to power of 2 */
++	hash_table_size = (tmemsize >> 2) * pteg;				/* One PTEG per 4 physical pages */
+     
+-    /* Fourth, adjust default size per "ht_shift" boot arg */
+-    if (hash_table_shift >= 0)                              /* if positive, make size bigger */
+-        hash_table_size <<= hash_table_shift;
+-    else                                                    /* if "ht_shift" is negative, make smaller */
+-        hash_table_size >>= (-hash_table_shift);
++    /* Adjust default size per "ht_shift" boot arg */
++	if (hash_table_shift >= 0)								/* if positive, make size bigger */
++		hash_table_size <<= hash_table_shift;
++	else													/* if "ht_shift" is negative, make smaller */
++		hash_table_size >>= (-hash_table_shift);
+     
+-    /* Fifth, make sure we are at least minimum size */
++    /* Make sure we are at least minimum size */
+  	if (hash_table_size < (256 * 1024))
+         hash_table_size = (256 * 1024);
+ 
+-	while(1) {												/* Try to fit hash table in PCA into contiguous memory */
++	while(1) {												/* Try to fit hash table and PCA into contiguous memory */
+ 
+ 		if(hash_table_size < (256 * 1024)) {				/* Have we dropped too short? This should never, ever happen */
+ 			panic("pmap_bootstrap: Can't find space for hash table\n");	/* This will never print, system isn't up far enough... */
+ 		}
+ 
+-		PCAsize = (hash_table_size / PerProcTable[0].ppe_vaddr->pf.pfPTEG) * sizeof(PCA_t);	/* Get total size of PCA table */
+-		PCAsize = round_page(PCAsize);					/* Make sure it is at least a page long */
+-	
+-		for(bank = pmap_mem_regions_count - 1; bank >= 0; bank--) {	/* Search backwards through banks */
+-			
+-			hash_table_base = ((addr64_t)pmap_mem_regions[bank].mrEnd << 12) - hash_table_size + PAGE_SIZE;	/* Get tenative address */
+-			
+-			htslop = hash_table_base & (hash_table_size - 1);	/* Get the extra that we will round down when we align */
+-			hash_table_base = hash_table_base & -(addr64_t)hash_table_size;	/* Round down to correct boundary */
+-			
+-			if((hash_table_base - round_page(PCAsize)) >= ((addr64_t)pmap_mem_regions[bank].mrStart << 12)) break;	/* Leave if we fit */
+-		}
+-		
+-		if(bank >= 0) break;								/* We are done if we found a suitable bank */
++		hashpages = atop_64(hash_table_size);
++		pcapages = atop_64(round_page((hash_table_size / pteg) * sizeof(PCA_t)));	/* Get total size of PCA table */
++
++		first = memory_free_take(hashpages, hashpages, pcapages, 0, ~(ppnum_t)0);
++		if(first != 0) break;								/* We are done if we found a suitable piece */
+ 		
+ 		hash_table_size = hash_table_size >> 1;				/* Try the next size down */
+ 	}
+-
+-	if(htslop) {											/* If there was slop (i.e., wasted pages for alignment) add a new region */
+-		for(i = pmap_mem_regions_count - 1; i >= (unsigned)bank; i--) {	/* Copy from end to our bank, including our bank */
+-			pmap_mem_regions[i + 1].mrStart  = pmap_mem_regions[i].mrStart;	/* Set the start of the bank */
+-			pmap_mem_regions[i + 1].mrAStart = pmap_mem_regions[i].mrAStart;	/* Set the start of allocatable area */
+-			pmap_mem_regions[i + 1].mrEnd    = pmap_mem_regions[i].mrEnd;	/* Set the end address of bank */
+-			pmap_mem_regions[i + 1].mrAEnd   = pmap_mem_regions[i].mrAEnd;	/* Set the end address of allocatable area */
+-		}
+-		
+-		pmap_mem_regions[i + 1].mrStart  = (hash_table_base + hash_table_size) >> 12;	/* Set the start of the next bank to the start of the slop area */
+-		pmap_mem_regions[i + 1].mrAStart = (hash_table_base + hash_table_size) >> 12;	/* Set the start of allocatable area to the start of the slop area */
+-		pmap_mem_regions[i].mrEnd        = (hash_table_base + hash_table_size - 4096) >> 12;	/* Set the end of our bank to the end of the hash table */
+-		
+-	}		
+-	
+-	pmap_mem_regions[bank].mrAEnd = (hash_table_base - PCAsize - 4096) >> 12;	/* Set the maximum allocatable in this bank */
+-	
+-	hw_hash_init();											/* Initiaize the hash table and PCA */
+-	hw_setup_trans();										/* Set up hardware registers needed for translation */
++	hash_table_base = ptoa_64(first);
+ 	
+ /*
+- *	The hash table is now all initialized and so is the PCA.  Go on to do the rest of it.
+- *	This allocation is from the bottom up.
+- */	
+-	
+-	num = atop_64(msize);										/* Get number of pages in all of memory */
++ *	The physical entries of a bank go into the bank itself, near the processors that own its pages.
++ */
+ 
+-/* Figure out how much we need to allocate */
++	for (bank = 0; bank < pmap_mem_regions_count; bank++) {
++		region = &pmap_mem_regions[bank];
++		pages = atop_64(round_page((region->mrEnd - region->mrStart + 1) * sizeof(phys_entry_t)));
+ 
+-	size = (vm_size_t) (
+-		(InitialSaveBloks * PAGE_SIZE) +					/* Allow space for the initial context saveareas */
++		addr = pmap_table_pages(pages, region->mrStart, region->mrEnd + 1);
++		if (addr == 0) addr = pmap_table_pages(pages, 0, ~(ppnum_t)0);	/* A small or a full bank: any other */
++		if (addr == 0) panic("pmap_bootstrap: Can't find space for physical entries\n");
++		region->mrPhysTab = (phys_entry_t *)addr;
++	}
++
++/* Figure out how much we need to allocate for the rest */
++
++	size = (InitialSaveBloks * PAGE_SIZE) +					/* Allow space for the initial context saveareas */
+ 		(BackPocketSaveBloks * PAGE_SIZE) +					/* For backpocket saveareas */
+-		trcWork.traceSize +								/* Size of trace table */
+-		((((1 << maxAdrSpb) * sizeof(pmapTransTab)) + 4095) & -4096) +	/* Size of pmap translate table */
+-		(((num * sizeof(struct phys_entry)) + 4095) & -4096) 	/* For the physical entries */
+-	);
++		round_page(trcWork.traceSize) +						/* Size of trace table */
++		round_page((1 << maxAdrSpb) * sizeof(pmapTransTab));	/* Size of pmap translate table */
+ 
+-	mapsize = size = round_page(size);						/* Get size of area to map that we just calculated */
+-	mapsize = mapsize + kmapsize;							/* Account for the kernel text size */
++	mapsize = size + kmapsize;								/* Account for the kernel text size */
+ 
+-	vmpagesz = round_page(num * sizeof(struct vm_page));	/* Allow for all vm_pages needed to map physical mem */
++	vmpagesz = round_page(num * sizeof(struct vm_page));	/* Allow for all vm_pages, if they find no piece without a break */
+ 	vmmapsz = round_page((num / 8) * sizeof(struct vm_map_entry));	/* Allow for vm_maps */
+ 	
+ 	mapsize = mapsize + vmpagesz + vmmapsz;					/* Add the VM system estimates into the grand total */
+@@ -487,43 +442,29 @@ pmap_bootstrap(uint64_t msize, vm_offset_t *first_avail, unsigned int kmapsize)
+ 
+ 	size = size + (mapsize * PAGE_SIZE);					/* Get the true size we need */
+ 
+-	/* hash table must be aligned to its size */
+-
+-	addr = *first_avail;									/* Set the address to start allocations */
+-	first_used_addr = addr;									/* Remember where we started */
++	first_used_addr = addr = pmap_table_pages(atop_64(size), 0, ~(ppnum_t)0);
++	if (addr == 0) panic("pmap_bootstrap: Can't find space for the kernel's tables, %lx bytes\n", (unsigned long)size);
+ 
+-	bzero((char *)addr, size);								/* Clear everything that we are allocating */
++ 	savearea_init(addr);									/* Initialize the savearea chains and data: from here on an exception finds one */
+ 
+- 	savearea_init(addr);									/* Initialize the savearea chains and data */
++	addr += (InitialSaveBloks + BackPocketSaveBloks) * PAGE_SIZE;	/* Point past saveareas */
+ 
+-	addr = (vm_offset_t)((unsigned int)addr + ((InitialSaveBloks + BackPocketSaveBloks) * PAGE_SIZE));	/* Point past saveareas */
++	hw_hash_init();											/* Initiaize the hash table and PCA */
++	hw_setup_trans();										/* Set up hardware registers needed for translation */
+ 
+-	trcWork.traceCurr = (unsigned int)addr;					/* Set first trace slot to use */
+-	trcWork.traceStart = (unsigned int)addr;				/* Set start of trace table */
+-	trcWork.traceEnd = (unsigned int)addr + trcWork.traceSize;		/* Set end of trace table */
++	trcWork.traceCurr = addr;								/* Set first trace slot to use */
++	trcWork.traceStart = addr;								/* Set start of trace table */
++	trcWork.traceEnd = addr + trcWork.traceSize;			/* Set end of trace table */
+ 
+-	addr = (vm_offset_t)trcWork.traceEnd;					/* Set next allocatable location */
++	addr += round_page(trcWork.traceSize);					/* Set next allocatable location */
+ 		
+ 	pmapTrans = (pmapTransTab *)addr;						/* Point to the pmap to hash translation table */
+ 		
+ 	pmapTrans[PPC_SID_KERNEL].pmapPAddr = (addr64_t)((uintptr_t)kernel_pmap);	/* Initialize the kernel pmap in the translate table */
+-	pmapTrans[PPC_SID_KERNEL].pmapVAddr = CAST_DOWN(unsigned int, kernel_pmap);  /* Initialize the kernel pmap in the translate table */
+-		
+-	addr += ((((1 << maxAdrSpb) * sizeof(pmapTransTab)) + 4095) & -4096);	/* Point past pmap translate table */
+-
+-/*	NOTE: the phys_table must be within the first 2GB of physical RAM. This makes sure we only need to do 32-bit arithmetic */
+-
+-	phys_entry = (struct phys_entry *) addr;				/* Get pointer to physical table */
+-
+-	for (bank = 0; (unsigned)bank < pmap_mem_regions_count; bank++) {	/* Set pointer and initialize all banks of ram */
+-		
+-		pmap_mem_regions[bank].mrPhysTab = phys_entry;		/* Set pointer to the physical table for this bank */
++	pmapTrans[PPC_SID_KERNEL].pmapVAddr = (vm_offset_t)kernel_pmap;	/* Initialize the kernel pmap in the translate table */
+ 		
+-		phys_entry = phys_entry + (pmap_mem_regions[bank].mrEnd - pmap_mem_regions[bank].mrStart + 1);	/* Point to the next */
+-	}
++	addr += round_page((1 << maxAdrSpb) * sizeof(pmapTransTab));	/* Point past pmap translate table */
+ 
+-	addr += (((num * sizeof(struct phys_entry)) + 4095) & -4096);	/* Step on past the physical entries */
+-	
+ /*
+  * 		Remaining space is for mapping entries.  Tell the initializer routine that
+  * 		the mapping system can't release this block because it's permanently assigned
+@@ -531,41 +472,39 @@ pmap_bootstrap(uint64_t msize, vm_offset_t *first_avail, unsigned int kmapsize)
+ 
+ 	mapping_init();											/* Initialize the mapping tables */
+ 
+-	for(i = addr; i < first_used_addr + size; i += PAGE_SIZE) {	/* Add initial mapping blocks */
+-		mapping_free_init(i, 1, 0);							/* Pass block address and say that this one is not releasable */
++	for(; addr < first_used_addr + size; addr += PAGE_SIZE) {	/* Add initial mapping blocks */
++		mapping_free_init(addr, 1, 0);						/* Pass block address and say that this one is not releasable */
+ 	}
+ 	mapCtl.mapcmin = MAPPERBLOK;							/* Make sure we only adjust one at a time */
+ 
+-	/* Map V=R the page tables */
+-	pmap_map(first_used_addr, first_used_addr,
+-		 round_page(first_used_addr + size), VM_PROT_READ | VM_PROT_WRITE, VM_WIMG_USE_DEFAULT);
+-
+-	*first_avail = round_page(first_used_addr + size);		/* Set next available page */
+-	first_free_virt = *first_avail;							/* Ditto */
+-	
+-	/* For 64-bit machines, block map physical memory and the I/O hole into kernel space */
+-	if(BootProcInfo.pf.Available & pf64Bit) {				/* Are we on a 64-bit machine? */
+-		lowGlo.lgPMWvaddr = PHYS_MEM_WINDOW_VADDR;			/* Initialize the physical memory window's virtual address */
+-
+-		pmap_map_physical();								/* Block map physical memory into the window */
+-		
+-		pmap_map_iohole(IO_MEM_WINDOW_VADDR, IO_MEM_WINDOW_SIZE);
+-															/* Block map the I/O hole */
++	/* Map V=R the tables */
++	pmap_map_tables(first_used_addr, size);
++	memory_free_lists(&first, &pages);
++	pmap_map_tables((vm_offset_t)ptoa_64(first), (vm_size_t)ptoa_64(pages));
++	for (bank = 0; bank < pmap_mem_regions_count; bank++) {
++		region = &pmap_mem_regions[bank];
++		pmap_map_tables((vm_offset_t)region->mrPhysTab, (region->mrEnd - region->mrStart + 1) * sizeof(phys_entry_t));
+ 	}
+ 
+-	/* All the rest of memory is free - add it to the free
+-	 * regions so that it can be allocated by pmap_steal
+-	 */
+-
+-	pmap_mem_regions[0].mrAStart = (*first_avail >> 12);	/* Set up the free area to start allocations (always in the first bank) */
++	lowGlo.lgPMWvaddr = PHYS_MEM_WINDOW_VADDR;				/* Initialize the physical memory window's virtual address */
++	pmap_map_physical();									/* Block map physical memory into the window */
+ 
+-	current_free_region = 0;								/* Set that we will start allocating in bank 0 */
+-	avail_remaining = 0;									/* Clear free page count */
+-	for(bank = 0; (unsigned)bank < pmap_mem_regions_count; bank++) {	/* Total up all of the pages in the system that are available */
+-		avail_remaining += (pmap_mem_regions[bank].mrAEnd - pmap_mem_regions[bank].mrAStart) + 1;	/* Add in allocatable pages in this bank */
+-	}
++	first_free_virt = (vm_offset_t)ptoa_64(pmap_mem_regions[pmap_mem_regions_count - 1].mrEnd + 1);	/* The VM system starts above all of memory */
++}
+ 
++/*
++ * pmap_steal_window(size)
++ *	A piece of free memory without a break, at its address in the window on physical memory, or 0.  The
++ *	window maps it already, with blocks, so tables as large as the page records cost no mapping of their own.
++ */
++void *
++pmap_steal_window(vm_size_t size)
++{
++	ppnum_t first;
+ 
++	first = memory_free_take(atop_64(round_page(size)), 1, 0, 0, ~(ppnum_t)0);
++	if (first == 0) return NULL;
++	return (void *)(uintptr_t)(lowGlo.lgPMWvaddr + ptoa_64(first));
+ }
+ 
+ /*
+@@ -602,7 +541,7 @@ pmap_init(void)
+ 
+ ppnum_t pmap_free_pages(void)
+ {
+-	return avail_remaining;
++	return memory_free_pages();
+ }
+ 
+ /*
+@@ -612,7 +551,8 @@ ppnum_t pmap_free_pages(void)
+ boolean_t
+ pmap_next_page_hi(ppnum_t * pnum)
+ {
+-	return pmap_next_page(pnum);
++	*pnum = memory_free_take(1, 1, 0, 0, ~(ppnum_t)0);				/* The highest free page: the low ones are for devices */
++	return *pnum != 0;
+ }
+ 
+ 
+@@ -624,22 +564,7 @@ pmap_next_page_hi(ppnum_t * pnum)
+ boolean_t
+ pmap_next_page(ppnum_t *addrp)
+ {
+-	unsigned int i;
+-
+-	if(current_free_region >= pmap_mem_regions_count) return FALSE;	/* Return failure if we have used everything... */
+-
+-	for(i = current_free_region; i < pmap_mem_regions_count; i++) {	/* Find the next bank with free pages */
+-		if(pmap_mem_regions[i].mrAStart <= pmap_mem_regions[i].mrAEnd) break;	/* Found one */
+-	}
+-
+-	current_free_region = i;										/* Set our current bank */
+-	if(i >= pmap_mem_regions_count) return FALSE;					/* Couldn't find a free page */
+-
+-	*addrp = pmap_mem_regions[i].mrAStart;					/* Allocate the page */
+-	pmap_mem_regions[i].mrAStart = pmap_mem_regions[i].mrAStart + 1;	/* Set the next one to go */
+-	avail_remaining--;												/* Drop free count */
+-
+-	return TRUE;
++	return memory_free_next(addrp);
+ }
+ 
+ void pmap_virtual_space(
+@@ -735,12 +660,12 @@ pmap_create(vm_map_size_t size, __unused boolean_t is_64bit)
+ 		pmap->pmap_link.prev = (queue_t)fore;		/* My prev points to what the current pointed to */
+ 		ckpmap->pmap_link.prev = (queue_t)pmap;		/* Current's prev points to me */
+ 		
+-		physpmap = ((addr64_t)pmap_find_phys(kernel_pmap, (addr64_t)((uintptr_t)pmap)) << 12) | (addr64_t)((unsigned int)pmap & 0xFFF);	/* Get the physical address of the pmap */
++		physpmap = ((addr64_t)pmap_find_phys(kernel_pmap, (addr64_t)((uintptr_t)pmap)) << 12) | ((addr64_t)((uintptr_t)pmap) & 0xFFF);	/* Get the physical address of the pmap */
+ 		
+ 		pmap->pmapvr = (addr64_t)((uintptr_t)pmap) ^ physpmap;	/* Make V to R translation mask */
+ 		
+ 		pmapTrans[pmap->space].pmapPAddr = physpmap;	/* Set translate table physical to point to us */
+-		pmapTrans[pmap->space].pmapVAddr = CAST_DOWN(unsigned int, pmap);	/* Set translate table virtual to point to us */
++		pmapTrans[pmap->space].pmapVAddr = (vm_offset_t)pmap;	/* Set translate table virtual to point to us */
+ 	}
+ 
+ 	pmap->pmapVmmExt = NULL;						/* Clear VMM extension block vaddr */
+@@ -844,28 +769,29 @@ pmap_reference(pmap_t pmap)
+  */
+ void pmap_remove_some_phys(
+ 	     pmap_t pmap,
+-	     vm_offset_t pa)
++	     ppnum_t pa)
+ {
+ 	register struct phys_entry 	*pp;
+ 	register struct mapping 	*mp;
+-	unsigned int pindex;
+ 
+ 	if (pmap == PMAP_NULL) {					/* This should never be called with a null pmap */
+ 		panic("pmap_remove_some_phys: null pmap\n");
+ 	}
+ 
+-	pp = mapping_phys_lookup(pa, &pindex);		/* Get physical entry */
++	pp = mapping_phys_lookup(pa);		/* Get physical entry */
+ 	if (pp == 0) return;						/* Leave if not in physical RAM */
+ 
+ 	do {										/* Keep going until we toss all pages from this pmap */
+ 		if (pmap->pmapFlags & pmapVMhost) {
+ 			mp = hw_purge_phys(pp);				/* Toss a map */
+-			switch ((unsigned int)mp & mapRetCode) {
++			switch ((uintptr_t)mp & mapRetCode) {
+ 				case mapRtOK:
+ 					mapping_free(mp);			/* Return mapping to free inventory */
+ 					break;
+ 				case mapRtGuest:
+ 					break;						/* Don't try to return a guest mapping */
++				case mapRtPerm:
++					return;						/* A permanent mapping stays.  It was made first, so none is behind it */
+ 				case mapRtEmpty:
+ 					break;						/* Physent chain empty, we're done */
+ 				case mapRtNotFnd:				
+@@ -876,10 +802,12 @@ void pmap_remove_some_phys(
+ 			}
+ 		} else { 
+ 			mp = hw_purge_space(pp, pmap);		/* Toss a map */
+-			switch ((unsigned int)mp & mapRetCode) {
++			switch ((uintptr_t)mp & mapRetCode) {
+ 				case mapRtOK:
+ 					mapping_free(mp);			/* Return mapping to free inventory */
+ 					break;
++				case mapRtPerm:
++					return;						/* A permanent mapping stays.  It was made first, so none is behind it */
+ 				case mapRtEmpty:
+ 					break;						/* Physent chain empty, we're done */
+ 				case mapRtNotFnd:				
+@@ -889,11 +817,11 @@ void pmap_remove_some_phys(
+ 							pp, pmap, mp);		/* Handle failure with our usual lack of tact */
+ 			}
+ 		}
+-	} while (mapRtEmpty != ((unsigned int)mp & mapRetCode));
++	} while (mapRtEmpty != ((uintptr_t)mp & mapRetCode));
+ 
+ #if DEBUG	
+ 	if ((pmap->pmapFlags & pmapVMhost) && !pmap_verify_free(pa)) 
+-		panic("pmap_remove_some_phys: cruft left behind - pa = %08X, pmap = %p\n", pa, pmap);
++		panic("pmap_remove_some_phys: cruft left behind - pa = %016llX, pmap = %p\n", (addr64_t)pa, pmap);
+ #endif
+ 
+ 	return;										/* Leave... */
+@@ -954,10 +882,8 @@ pmap_page_protect(
+ {
+ 	register struct phys_entry 	*pp;
+ 	boolean_t 			remove;
+-	unsigned int		pindex;
+ 	mapping_t			*mp;
+ 
+-
+ 	switch (prot & VM_PROT_ALL) {
+ 		case VM_PROT_READ:
+ 		case VM_PROT_READ|VM_PROT_EXECUTE:
+@@ -971,14 +897,14 @@ pmap_page_protect(
+ 	}
+ 
+ 
+-	pp = mapping_phys_lookup(pa, &pindex);		/* Get physical entry */
++	pp = mapping_phys_lookup(pa);		/* Get physical entry */
+ 	if (pp == 0) return;						/* Leave if not in physical RAM */
+ 
+ 	if (remove) {								/* If the protection was set to none, we'll remove all mappings */
+ 		
+ 		do {									/* Keep going until we toss all pages from this physical page */
+ 			mp = hw_purge_phys(pp);				/* Toss a map */
+-			switch ((unsigned int)mp & mapRetCode) {
++			switch ((uintptr_t)mp & mapRetCode) {
+ 				case mapRtOK:
+ 							mapping_free(mp);	/* Return mapping to free inventory */
+ 							break;
+@@ -986,16 +912,18 @@ pmap_page_protect(
+ 							break;				/* Don't try to return a guest mapping */
+ 				case mapRtNotFnd:
+ 							break;				/* Mapping disappeared on us, retry */
++				case mapRtPerm:
++							return;				/* A permanent mapping stays.  It was made first, so none is behind it */
+ 				case mapRtEmpty:
+ 							break;				/* Physent chain empty, we're done */
+ 				default:	panic("pmap_page_protect: hw_purge_phys failed - pp = %p, code = %p\n",
+ 								  pp, mp);		/* Handle failure with our usual lack of tact */
+ 			}
+-		} while (mapRtEmpty != ((unsigned int)mp & mapRetCode));
++		} while (mapRtEmpty != ((uintptr_t)mp & mapRetCode));
+ 
+ #if DEBUG
+ 		if (!pmap_verify_free(pa)) 
+-			panic("pmap_page_protect: cruft left behind - pa = %08X\n", pa);
++			panic("pmap_page_protect: cruft left behind - pa = %016llX\n", (addr64_t)pa);
+ #endif
+ 
+ 		return;									/* Leave... */
+@@ -1022,15 +950,14 @@ unsigned int pmap_disconnect(
+ 	ppnum_t pa)
+ {
+ 	register struct phys_entry *pp;
+-	unsigned int				pindex;
+ 	mapping_t				   *mp;
+ 	
+-	pp = mapping_phys_lookup(pa, &pindex);		/* Get physical entry */
++	pp = mapping_phys_lookup(pa);		/* Get physical entry */
+ 	if (pp == 0) return (0);					/* Return null ref and chg if not in physical RAM */
+ 	do {										/* Iterate until all mappings are dead and gone */
+ 		mp = hw_purge_phys(pp);					/* Disconnect a mapping */
+ 		if (!mp) break;							/* All mappings are gone, leave the loop */
+-		switch ((unsigned int)mp & mapRetCode) {
++		switch ((uintptr_t)mp & mapRetCode) {
+ 			case mapRtOK:
+ 						mapping_free(mp);		/* Return mapping to free inventory */
+ 						break;
+@@ -1038,16 +965,18 @@ unsigned int pmap_disconnect(
+ 						break;					/* Don't try to return a guest mapping */
+ 			case mapRtNotFnd:
+ 						break;					/* Mapping disappeared on us, retry */
++			case mapRtPerm:
++						return (mapping_tst_refmod(pa));	/* A permanent mapping stays.  It was made first, so none is behind it */
+ 			case mapRtEmpty:
+ 						break;					/* Physent chain empty, we're done */
+ 			default:	panic("hw_purge_phys: hw_purge_phys failed - pp = %p, code = %p\n",
+ 							  pp, mp);			/* Handle failure with our usual lack of tact */
+ 		}
+-	} while (mapRtEmpty != ((unsigned int)mp & mapRetCode));
++	} while (mapRtEmpty != ((uintptr_t)mp & mapRetCode));
+ 
+ #if DEBUG
+ 	if (!pmap_verify_free(pa)) 
+-		panic("pmap_disconnect: cruft left behind - pa = %08X\n", pa);
++		panic("pmap_disconnect: cruft left behind - pa = %016llX\n", (addr64_t)pa);
+ #endif
+ 
+ 	return (mapping_tst_refmod(pa));			/* Return page ref and chg in generic format */
+@@ -1164,7 +1093,7 @@ pmap_enter(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm_prot_t prot,
+  *		not be changed.  The block must be unmapped and then remapped with the new stuff.
+  *		We also do not keep track of reference or change flags.
+  *
+- *		Any block that is larger than 256MB must be a multiple of 32MB.  We panic if it is not.
++ *		A range that is larger than 256MB is made of several blocks.
+  *
+  *		Note that pmap_map_block_rc is the same but doesn't panic if collision.
+  *
+@@ -1186,7 +1115,7 @@ void pmap_map_block(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, vm_prot_
+ 	mflags = mmFlgBlock | mmFlgUseAttr | (attr & VM_MEM_GUARDED) | ((attr & VM_MEM_NOT_CACHEABLE) >> 1);	/* Convert to our mapping_make flags */
+ 	if(flags) mflags |= mmFlgPerm;					/* Mark permanent if requested */
+ 	
+-	colva = mapping_make(pmap, va, pa, mflags, size, prot);	/* Enter the mapping into the pmap */
++	colva = pmap_map_range(pmap, va, pa, size, mflags, prot);	/* Enter the mapping into the pmap */
+ 	
+ 	if(colva) {										/* If there was a collision, panic */
+ 		panic("pmap_map_block: mapping error %d, pmap = %p, va = %016llX\n", (uint32_t)(colva & mapRetCode), pmap, va);
+@@ -1208,7 +1137,7 @@ int pmap_map_block_rc(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, vm_pro
+ 	mflags = mmFlgBlock | mmFlgUseAttr | (attr & VM_MEM_GUARDED) | ((attr & VM_MEM_NOT_CACHEABLE) >> 1);	/* Convert to our mapping_make flags */
+ 	if(flags) mflags |= mmFlgPerm;					/* Mark permanent if requested */
+ 
+-	colva = mapping_make(pmap, va, pa, mflags, size, prot);	/* Enter the mapping into the pmap */
++	colva = pmap_map_range(pmap, va, pa, size, mflags, prot);	/* Enter the mapping into the pmap */
+ 	
+ 	if(colva) return 0;								/* If there was a collision, fail */
+ 	
+@@ -1221,47 +1150,15 @@ int pmap_map_block_rc(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, vm_pro
+  *	virtual address specified by pmap and va if the
+  *	virtual address is mapped and 0 if it is not.
+  *	Note: we assume nothing is ever mapped to phys 0.
+- *
+- *	NOTE: This call always will fail for physical addresses greater than 0xFFFFF000.
+  */
+ vm_offset_t pmap_extract(pmap_t pmap, vm_map_offset_t va) {
+ 
+-	spl_t					spl;
+-	register struct mapping	*mp;
+-	register vm_offset_t	pa;
+-	addr64_t				nextva;
+-	ppnum_t					ppoffset;
+-	unsigned int			gva;
+-
+-#ifdef BOGUSCOMPAT
+-	panic("pmap_extract: THIS CALL IS BOGUS. NEVER USE IT EVER. So there...\n");	/* Don't use this */
+-#else
+-
+-	gva = (unsigned int)va;							/* Make sure we don't have a sign */
+-
+-	spl = splhigh();								/* We can't allow any loss of control here */
+-	
+-	mp = mapping_find(pmap, (addr64_t)gva, &nextva,1);	/* Find the mapping for this address */
+-	
+-	if(!mp) {										/* Is the page mapped? */
+-		splx(spl);									/* Enable interrupts */
+-		return 0;									/* Pass back 0 if not found */
+-	}
++	ppnum_t	pa;
+ 
+-	ppoffset = (ppnum_t)(((gva & -4096LL) - (mp->mpVAddr & -4096LL)) >> 12);	/* Get offset from va to base va */
+-	
+-	
+-	pa = mp->mpPAddr + ppoffset;					/* Remember ppage because mapping may vanish after drop call */
+-			
+-	mapping_drop_busy(mp);							/* We have everything we need from the mapping */
+-	splx(spl);										/* Restore 'rupts */
++	pa = pmap_find_phys(pmap, (addr64_t)va);		/* Find the page for this address */
++	if(!pa) return 0;								/* Pass back 0 if not found */
+ 
+-	if(pa > maxPPage32) return 0;					/* Force large addresses to fail */
+-	
+-	pa = (pa << 12) | (va & 0xFFF);					/* Convert physical page number to address */
+-	
+-#endif
+-	return pa;										/* Return physical address or 0 */
++	return (vm_offset_t)(ptoa_64(pa) | (va & 0xFFF));	/* Convert physical page number to address */
+ }
+ 
+ /*
+@@ -1335,7 +1232,7 @@ unsigned int pmap_cache_attributes(ppnum_t pgn) {
+ 	struct phys_entry * pp;
+ 
+ 	// Find physical address
+-	if ((pp = pmap_find_physentry(pgn))) {
++	if ((pp = mapping_phys_lookup(pgn))) {
+ 	        // Use physical attributes as default
+ 	        // NOTE: DEVICE_PAGER_FLAGS are made to line up
+ 	        flags = VM_MEM_COHERENT;				/* We only support coherent memory */
+@@ -1362,7 +1259,7 @@ kern_return_t pmap_attribute_cache_sync(ppnum_t pp, vm_size_t size,
+ 				__unused vm_machine_attribute_val_t* value) {
+ 	
+ 	spl_t s;
+-	unsigned int i, npages;
++	vm_size_t i, npages;
+ 	
+ 	npages = round_page(size) >> 12;			/* Get the number of pages to do */
+ 	
+@@ -1561,9 +1458,8 @@ boolean_t
+ pmap_eligible_for_execute(ppnum_t pa)
+ {
+ 	phys_entry_t *physent;
+-	unsigned int  pindex;
+ 
+-	physent = mapping_phys_lookup(pa, &pindex);				/* Get physical entry */
++	physent = mapping_phys_lookup(pa);				/* Get physical entry */
+ 
+ 	if((!physent) || (physent->ppLink & ppG))
+ 		return 0;											/* If there is no physical entry or marked guarded,
+@@ -1589,9 +1485,9 @@ pmap_list_resident_pages(
+  */
+ void
+ pmap_copy_part_page(
+-	vm_offset_t	src,
++	ppnum_t		src,
+ 	vm_offset_t	src_offset,
+-	vm_offset_t	dst,
++	ppnum_t		dst,
+ 	vm_offset_t	dst_offset,
+ 	vm_size_t	len)
+ {
+@@ -1608,7 +1504,7 @@ pmap_copy_part_page(
+ 
+ void
+ pmap_zero_part_page(
+-	__unused vm_offset_t		p,
++	__unused ppnum_t		p,
+ 	__unused vm_offset_t    offset,
+ 	__unused vm_size_t      len)
+ {
+@@ -1618,9 +1514,8 @@ pmap_zero_part_page(
+ boolean_t pmap_verify_free(ppnum_t pa) {
+ 
+ 	struct phys_entry	*pp;
+-	unsigned int pindex;
+ 
+-	pp = mapping_phys_lookup(pa, &pindex);	/* Get physical entry */
++	pp = mapping_phys_lookup(pa);	/* Get physical entry */
+ 	if (pp == 0) return FALSE;					/* If there isn't one, show no mapping... */
+ 
+ 	if(pp->ppLink & ~(ppLock | ppFlags)) return FALSE;	/* We have at least one mapping */
+@@ -1746,7 +1641,7 @@ kern_return_t pmap_unnest(pmap_t grand, addr64_t vaddr, uint64_t size) {
+ 
+ 	mp = mapping_find(grand, vaddr, &nextva, 0);		/* Find the nested map */
+ 
+-	if(((unsigned int)mp & mapRetCode) != mapRtOK) {	/* See if it was even nested */
++	if(((uintptr_t)mp & mapRetCode) != mapRtOK) {	/* See if it was even nested */
+ 		panic("pmap_unnest: Attempt to unnest an unnested segment - va = %016llX\n", vaddr);
+ 	}
+ 
+@@ -1786,7 +1681,7 @@ kern_return_t pmap_unnest(pmap_t grand, addr64_t vaddr, uint64_t size) {
+ 	for(i=0; i < real_ncpus; i++) {						/* Cycle through processors */
+ 		disable_preemption();
+ 		mycpu = cpu_number();								/* Who am I? Am I just a dream? */
+-		if((unsigned int)grand == PerProcTable[i].ppe_vaddr->ppUserPmapVirt) {	/* Is this guy using the changed pmap? */
++		if((uintptr_t)grand == PerProcTable[i].ppe_vaddr->ppUserPmapVirt) {	/* Is this guy using the changed pmap? */
+ 			
+ 			PerProcTable[i].ppe_vaddr->ppInvSeg = 1;	/* Show that we need to invalidate the segments */
+ 			
+@@ -2075,7 +1970,7 @@ void pmap_unmap_sharedpage(pmap_t pmap){
+ 		
+ 		inter  = ml_set_interrupts_enabled(FALSE);	/* Disable interruptions for now */
+ 		mp = hw_find_map(pmap, 0xFFFFFFFFF0000000ULL, &nextva);	/* Find the mapping for this address */
+-		if((unsigned int)mp == mapRtBadLk) {		/* Did we lock up ok? */
++		if(((uintptr_t)mp & mapRetCode) == mapRtBadLk) {		/* Did we lock up ok? */
+ 			panic("pmap_unmap_sharedpage: mapping lock failure - rc = %p, pmap = %p\n", mp, pmap);	/* Die... */
+ 		}
+ 		
+--- a/osfmk/ppc/pmap.h
++++ b/osfmk/ppc/pmap.h
+@@ -248,17 +248,25 @@ extern pmapTransTab *pmapTrans;			/* Space to pmap translate table */
+ #define PMAP_CONTEXT(pmap,th)
+ 
+ #define pmap_kernel_va(VA)	\
+-	(((VA) >= VM_MIN_KERNEL_ADDRESS) && ((VA) <= vm_last_addr))
++	((((VA) >= VM_MIN_KERNEL_ADDRESS) && ((VA) <= vm_last_addr)) || \
++	 (((VA) >= PHYS_MEM_WINDOW_VADDR) && ((VA) - PHYS_MEM_WINDOW_VADDR < PHYS_MEM_WINDOW_SIZE)))
+ 
+ #define	PPC_SID_KERNEL  0       /* Must change KERNEL_SEG_REG0_VALUE if !0 */
+ 
+ #define maxAdrSp 16384
+ #define maxAdrSpb 14
+-#define USER_MEM_WINDOW_VADDR	0x00000000E0000000ULL
+-#define PHYS_MEM_WINDOW_VADDR	0x0000000100000000ULL
+-#define IO_MEM_WINDOW_VADDR		0x0000000080000000ULL
+-#define IO_MEM_WINDOW_SIZE		0x0000000080000000ULL
+-#define pmapSmallBlock 65536
++
++/*
++ * The kernel's addresses.  A segment number of its own has every address below 2^VM_MAX_ADDRESS_BITS.  The upper half
++ * is the window that shows all of physical memory, the lower half holds everything else, with the window for a piece
++ * of a user's space at its end.
++ */
++#define VM_MAX_ADDRESS_BITS		51
++#define PHYS_MEM_WINDOW_VADDR	0x0004000000000000ULL
++#define PHYS_MEM_WINDOW_SIZE	0x0004000000000000ULL
++#define USER_MEM_WINDOW_VADDR	0x0003FFFFE0000000ULL
++#define pmapSmallBlock 65536			/* Largest block, in pages, whose size counts pages */
++#define pmapBlockUnit 8192				/* Pages in the unit that counts the size of a larger one: 32MB */
+ 
+ #define pmap_kernel()			(kernel_pmap)
+ #define	pmap_resident_count(pmap)	((pmap)->stats.resident_count)
+@@ -300,8 +308,10 @@ extern kern_return_t    pmap_add_physical_memory(vm_offset_t spa,
+ 						 boolean_t available,
+ 						 unsigned int attr);
+ extern void		pmap_bootstrap(uint64_t msize,
+-				       vm_offset_t *first_avail,
+-				       unsigned int kmapsize);
++				       vm_size_t kmapsize);
++
++/* While the kernel starts: a piece of memory without a break, at its address in the window on physical memory */
++extern void		*pmap_steal_window(vm_size_t size);
+ 
+ extern vm_offset_t pmap_boot_map(vm_size_t size);
+ 
+--- a/osfmk/ppc/ppc_vm_init.c
++++ b/osfmk/ppc/ppc_vm_init.c
+@@ -55,6 +55,8 @@
+ #include <ppc/mappings.h>
+ #include <ppc/exception.h>
+ #include <ppc/lowglobals.h>
++#include <ppc/memory_handover.h>
++#include <ppc/memory_free.h>
+ #include <ppc/serial_io.h>
+ 
+ #include <libkern/kernel_mach_header.h>
+@@ -63,7 +65,7 @@ extern const char version[];
+ extern const char version_variant[];
+ 
+ addr64_t hash_table_base;				/* Hash table base */
+-unsigned int hash_table_size;			/* Hash table size */
++vm_size_t hash_table_size;				/* Hash table size */
+ int         hash_table_shift;           /* "ht_shift" boot arg, used to scale hash_table_size */
+ vm_offset_t taproot_addr;				/* (BRINGUP) */
+ unsigned int taproot_size;				/* (BRINGUP) */
+@@ -74,23 +76,21 @@ struct shadowBAT shadow_BAT;
+ 
+ 
+ /*
+- *	NOTE: mem_size is bogus on large memory machines.  We will pin it to 0x80000000 if there is more than 2 GB
+- *	This is left only for compatibility and max_mem should be used.
++ *	NOTE: mem_size is left only for compatibility and max_mem should be used.
+  */
+ vm_offset_t mem_size;					/* Size of actual physical memory present
+ 										   minus any performance buffer and possibly limited
+ 										   by mem_limit in bytes */
+-uint64_t	mem_actual;					/* The "One True" physical memory size 
+-						  				   actually, it's the highest physical address + 1 */
+-uint64_t	max_mem;					/* Size of physical memory (bytes), adjusted by maxmem */
++uint64_t	mem_actual;					/* The "One True" physical memory size:
++						  				   the bytes of all banks */
++uint64_t	max_mem;					/* Bytes the kernel has: the banks less what the firmware and
++										   devices hold, adjusted by maxmem */
+ uint64_t	sane_size;					/* Memory size to use for defaults calculations */
+ 						  
+ 
+-mem_region_t pmap_mem_regions[PMAP_MEM_REGION_MAX + 1];
+-unsigned int  pmap_mem_regions_count;		/* Assume no non-contiguous memory regions */
++mem_region_t *pmap_mem_regions;				/* The banks, one entry each, sorted */
++unsigned int  pmap_mem_regions_count;
+ 
+-unsigned int avail_remaining = 0;
+-vm_offset_t first_avail;
+ vm_offset_t static_memory_end;
+ addr64_t vm_last_addr = VM_MAX_KERNEL_ADDRESS;	/* Highest kernel virtual address known to the VM system */
+ 
+@@ -112,13 +112,25 @@ vm_offset_t end, etext, edata;
+ extern unsigned long exception_entry;
+ extern unsigned long exception_end;
+ 
++/* The higher of two ends that are not above the loader's data */
++static vm_offset_t
++image_end(vm_offset_t end_so_far, vm_offset_t segment_end)
++{
++	segment_end = round_page(segment_end);
++	if (segment_end > round_page(static_memory_end) || segment_end < end_so_far)
++		return end_so_far;
++	return segment_end;
++}
++
+ 
+ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ {
+-	unsigned int i, kmapsize, pvr;
++	unsigned int pvr;
++	vm_size_t	kmapsize;
+ 	vm_offset_t  addr;
+-	unsigned int *xtaproot, bank_shift;
+-	uint64_t	cbsize, xhid0;
++	unsigned int *xtaproot;
++	uint64_t	xhid0;
++	struct memory_list banks, in_use;
+ 
+ 
+ /*
+@@ -147,98 +159,60 @@ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ 
+ 
+ 	/*
+-	 * Go through the list of memory regions passed in via the boot_args
+-	 * and copy valid entries into the pmap_mem_regions table, adding
+-	 * further calculated entries.
+-	 *
+-	 * boot_args version 1 has address instead of page numbers
+-	 * in the PhysicalDRAM banks, set bank_shift accordingly.
++	 * The loader hands over the banks and what in them is in use, as lists of any length with numbers of 64 bits.
++	 * boot_args has room for kMaxDRAMBanks banks and for sizes and addresses of 32 bits: it is not asked.
+ 	 */
+-	
+-	bank_shift = 0;
+-	if (args->Version == kBootArgsVersion1) bank_shift = 12;
+-	
+-	pmap_mem_regions_count = 0;
+-	max_mem = 0;   															/* Will use to total memory found so far */
+-	mem_actual = 0;															/* Actual size of memory */
+-	
+-	if (mem_limit == 0) mem_limit = 0xFFFFFFFFFFFFFFFFULL;					/* If there is no set limit, use all */
+-	
+-	for (i = 0; i < kMaxDRAMBanks; i++) {									/* Look at all of the banks */
+-		
+-		cbsize = (uint64_t)args->PhysicalDRAM[i].size << (12 - bank_shift);	/* Remember current size */
+-		
+-		if (!cbsize) continue;												/* Skip if the bank is empty */
+-		
+-		mem_actual = mem_actual + cbsize;									/* Get true memory size */
+ 
+-		if(mem_limit == 0) continue;										/* If we hit restriction, just keep counting */
++	if (!memory_handover(&banks, &in_use))
++		panic("ppc_vm_init: the loader handed over no memory\n");			/* This will never print, system isn't up far enough... */
+ 
+-		if (cbsize > mem_limit) cbsize = mem_limit;							/* Trim to max allowed */
+-		max_mem += cbsize;													/* Total up what we have so far */
+-		mem_limit = mem_limit - cbsize;										/* Calculate amount left to do */
+-		
+-		pmap_mem_regions[pmap_mem_regions_count].mrStart  = args->PhysicalDRAM[i].base >> bank_shift;	/* Set the start of the bank */
+-		pmap_mem_regions[pmap_mem_regions_count].mrAStart = pmap_mem_regions[pmap_mem_regions_count].mrStart;		/* Set the start of allocatable area */
+-		pmap_mem_regions[pmap_mem_regions_count].mrEnd    = ((uint64_t)args->PhysicalDRAM[i].base >> bank_shift) + (cbsize >> 12) - 1;	/* Set the end address of bank */
+-		pmap_mem_regions[pmap_mem_regions_count].mrAEnd   = pmap_mem_regions[pmap_mem_regions_count].mrEnd;	/* Set the end address of allocatable area */
++	mem_actual = memory_handover_size(&banks);								/* Actual size of memory */
++	max_mem = memory_free_setup(&banks, &in_use, mem_limit);				/* Make the lists of the banks and of the free pieces */
++	if (max_mem == 0)
++		panic("ppc_vm_init: no memory is free\n");
+ 
+-		/* Regions must be provided in ascending order */
+-		assert ((pmap_mem_regions_count == 0) ||
+-			pmap_mem_regions[pmap_mem_regions_count].mrStart >
+-			pmap_mem_regions[pmap_mem_regions_count-1].mrStart);
+-
+-		pmap_mem_regions_count++;											/* Count this region */
+-	}
+-
+-	mem_size = (unsigned int)max_mem;										/* Get size of memory */
+-	if(max_mem > 0x0000000080000000ULL) mem_size = 0x80000000;				/* Pin at 2 GB */
+-
+-	sane_size = max_mem;													/* Calculate a sane value to use for init */
+-	if(sane_size > (addr64_t)(VM_MAX_KERNEL_ADDRESS + 1)) 
+-		sane_size = (addr64_t)(VM_MAX_KERNEL_ADDRESS + 1);					/* If flush with ram, use addressible portion */
+-
+-
+-/* 
+- * Initialize the pmap system, using space above `first_avail'
+- * for the necessary data structures.
+- * NOTE : assume that we'll have enough space mapped in already
+- */
+-
+-	first_avail = static_memory_end;
++	mem_size = max_mem;														/* Get size of memory */
++	sane_size = max_mem;													/* All of it is addressable */
+ 
+ 	/*
+ 	 * Now retrieve addresses for end, edata, and etext 
+-	 * from MACH-O headers for the currently running 32 bit kernel.
++	 * from MACH-O headers for the currently running kernel.
+ 	 */
+-	/* XXX fix double casts for 64 bit kernel */
+-	sectTEXTB = (vm_offset_t)(uint32_t *)getsegdatafromheader(
++	sectTEXTB = (vm_offset_t)getsegdatafromheader(
+ 		&_mh_execute_header, "__TEXT", &sectSizeTEXT);
+-	sectDATAB = (vm_offset_t)(uint32_t *)getsegdatafromheader(
++	sectDATAB = (vm_offset_t)getsegdatafromheader(
+ 		&_mh_execute_header, "__DATA", &sectSizeDATA);
+-	sectLINKB = (vm_offset_t)(uint32_t *)getsegdatafromheader(
++	sectLINKB = (vm_offset_t)getsegdatafromheader(
+ 		&_mh_execute_header, "__LINKEDIT", &sectSizeLINK);
+-	sectKLDB = (vm_offset_t)(uint32_t *)getsegdatafromheader(
++	sectKLDB = (vm_offset_t)getsegdatafromheader(
+ 		&_mh_execute_header, "__KLD", &sectSizeKLD);
+-	sectHIBB = (vm_offset_t)(uint32_t *)getsegdatafromheader(
++	sectHIBB = (vm_offset_t)getsegdatafromheader(
+ 		&_mh_execute_header, "__HIB", &sectSizeHIB);
+-	sectPRELINKB = (vm_offset_t)(uint32_t *)getsegdatafromheader(
++	sectPRELINKB = (vm_offset_t)getsegdatafromheader(
+ 		&_mh_execute_header, "__PRELINK_TEXT", &sectSizePRELINK);
+ 
+ 	etext = (vm_offset_t) sectTEXTB + sectSizeTEXT;
+ 	edata = (vm_offset_t) sectDATAB + sectSizeDATA;
+-	end = round_page(getlastaddr());					/* Force end to next page */
++	/*
++	 * The loader's own data, up to static_memory_end, follow the image.  A segment may be linked above them: it is
++	 * mapped by itself, and end is that of the last one below.
++	 */
++	end = round_page(edata);
++	if (sectSizeLINK) end = image_end(end, sectLINKB + sectSizeLINK);
++	if (sectSizeKLD) end = image_end(end, sectKLDB + sectSizeKLD);
++	if (sectSizeHIB) end = image_end(end, sectHIBB + sectSizeHIB);
++	if (sectSizePRELINK) end = image_end(end, sectPRELINKB + sectSizePRELINK);
+ 	
+ 	kmapsize = (round_page(exception_end) - trunc_page(exception_entry)) +	/* Get size we will map later */
+ 		(round_page(sectTEXTB+sectSizeTEXT) - trunc_page(sectTEXTB)) +
+ 		(round_page(sectDATAB+sectSizeDATA) - trunc_page(sectDATAB)) +
+ 		(round_page(sectLINKB+sectSizeLINK) - trunc_page(sectLINKB)) +
+ 		(round_page(sectKLDB+sectSizeKLD) - trunc_page(sectKLDB)) +
+-		(round_page_32(sectKLDB+sectSizeHIB) - trunc_page_32(sectHIBB)) +
++		(round_page(sectHIBB+sectSizeHIB) - trunc_page(sectHIBB)) +
+ 		(round_page(sectPRELINKB+sectSizePRELINK) - trunc_page(sectPRELINKB)) +
+ 		(round_page(static_memory_end) - trunc_page(end));
+ 
+-	pmap_bootstrap(max_mem, &first_avail, kmapsize);
++	pmap_bootstrap(max_mem, kmapsize);
+ 
+ 	pmap_map(trunc_page(exception_entry), trunc_page(exception_entry), 
+ 		round_page(exception_end), VM_PROT_READ|VM_PROT_EXECUTE, VM_WIMG_USE_DEFAULT);
+@@ -285,8 +259,8 @@ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ 
+ 	}
+ 
+-	for (addr = trunc_page_32(sectHIBB);
+-             addr < round_page_32(sectHIBB+sectSizeHIB);
++	for (addr = trunc_page(sectHIBB);
++             addr < round_page(sectHIBB+sectSizeHIB);
+              addr += PAGE_SIZE) {
+ 
+             pmap_enter(kernel_pmap, (vm_map_offset_t)addr, (ppnum_t)(addr>>12), 
+@@ -296,12 +270,12 @@ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ 	}
+ 
+ 	pmap_enter(kernel_pmap, (vm_map_offset_t)(uintptr_t)&sharedPage,
+-		(ppnum_t)&sharedPage >> 12, /* Make sure the sharedPage is mapped */
++		atop_64((uintptr_t)&sharedPage), /* Make sure the sharedPage is mapped */
+ 		VM_PROT_READ|VM_PROT_WRITE, 
+ 		VM_WIMG_USE_DEFAULT, TRUE);
+ 
+ 	pmap_enter(kernel_pmap, (vm_map_offset_t)(uintptr_t)&lowGlo.lgVerCode,
+-		(ppnum_t)&lowGlo.lgVerCode >> 12,	/* Make sure the low memory globals are mapped */
++		atop_64((uintptr_t)&lowGlo.lgVerCode),	/* Make sure the low memory globals are mapped */
+ 		VM_PROT_READ|VM_PROT_WRITE, 
+ 		VM_WIMG_USE_DEFAULT, TRUE);
+ 		
+@@ -312,7 +286,7 @@ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ 
+ 	for(addr = trunc_page(end); addr < round_page(static_memory_end); addr += PAGE_SIZE) {
+ 
+-		pmap_enter(kernel_pmap, (vm_map_address_t)addr, (ppnum_t)addr>>12, 
++		pmap_enter(kernel_pmap, (vm_map_address_t)addr, (ppnum_t)(addr>>12), 
+ 			VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE, 
+ 			VM_WIMG_USE_DEFAULT, TRUE);
+ 
+@@ -361,7 +335,7 @@ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ 		disableConsoleOutput = FALSE;	/* Allow printfs to happen */
+ 	}
+ 	
+-	kprintf("max_mem: %ld M\n", (unsigned long)(max_mem >> 20));
++	kprintf("max_mem: %lld M of %lld M\n", max_mem >> 20, mem_actual >> 20);
+ 	kprintf("version_variant = %s\n", version_variant);
+ 	kprintf("version         = %s\n\n", version);
+ 	__asm__ ("mfpvr %0" : "=r" (pvr));
+@@ -375,7 +349,7 @@ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ 
+ 	taproot_size = PE_init_taproot(&taproot_addr);	/* (BRINGUP) See if there is a taproot */
+ 	if(taproot_size) {					/* (BRINGUP) */
+-		kprintf("TapRoot card configured to use vaddr = %08X, size = %08X\n", taproot_addr, taproot_size);
++		kprintf("TapRoot card configured to use vaddr = %016llX, size = %08X\n", (addr64_t)taproot_addr, taproot_size);
+ 		bcopy_nc(version, (void *)(taproot_addr + 16), strlen(version));	/* (BRINGUP) Pass it our kernel version */
+ 		__asm__ volatile("eieio");		/* (BRINGUP) */
+ 		xtaproot = (unsigned int *)taproot_addr;	/* (BRINGUP) */
+@@ -398,10 +372,10 @@ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ 	printf("processor version register : %08X\n", pvr);
+ 
+ 	kprintf("Args at %p\n", args);
+-	for (i = 0; i < pmap_mem_regions_count; i++) {
+-			printf("DRAM at %08lX size %08lX\n",
+-			       args->PhysicalDRAM[i].base,
+-			       args->PhysicalDRAM[i].size);
++	for (addr = 0; addr < pmap_mem_regions_count; addr++) {
++			printf("DRAM at %016llX size %016llX\n",
++			       ptoa_64(pmap_mem_regions[addr].mrStart),
++			       ptoa_64(pmap_mem_regions[addr].mrEnd + 1 - pmap_mem_regions[addr].mrStart));
+ 	}
+ #endif /* DEBUG */
+ 
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -493,7 +493,7 @@ extern pmap_t	kernel_pmap;			/* The kernel's map */
+ 						 * KERN_RESOURCE_SHORTAGE 
+ 						 * instead */
+ 
+-#if	!defined(__LP64__)
++#if	!defined(__LP64__) || defined(__ppc64__)
+ extern vm_offset_t	pmap_extract(pmap_t pmap,
+ 				vm_map_offset_t va);
+ #endif
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -736,6 +736,22 @@ pmap_steal_memory(
+ 		virtual_space_end = trunc_page(virtual_space_end);
+ 	}
+ 
++#if defined(__ppc64__)
++	/*
++	 *	The window on physical memory maps every page already.  A piece
++	 *	without a break is used there: no page of it needs a mapping of
++	 *	its own.
++	 */
++	{
++		void	*piece = pmap_steal_window(size);
++
++		if (piece != NULL) {
++			vm_page_wire_count += atop_64(round_page(size));
++			return piece;
++		}
++	}
++#endif
++
+ 	/*
+ 	 *	Allocate virtual memory for this request.
+ 	 */
+@@ -1953,10 +1969,9 @@ vm_page_release(
+ 	int	need_wakeup = 0;
+ 	int	need_priv_wakeup = 0;
+ #if 0
+-	unsigned int pindex;
+ 	phys_entry *physent;
+ 
+-	physent = mapping_phys_lookup(mem->phys_page, &pindex);		/* (BRINGUP) */
++	physent = mapping_phys_lookup(mem->phys_page);		/* (BRINGUP) */
+ 	if(physent->ppLink & ppN) {											/* (BRINGUP) */
+ 		panic("vm_page_release: already released - %08X %08X\n", mem, mem->phys_page);
+ 	}

@@ -1,0 +1,287 @@
+Values handed over by their address at another width.
+A long whose first four bytes were copied to or from a program (suword, fuword, suiword, fuiword) gave its upper half. An int whose
+address was given as that of a size_t (names copied in by namei, NFS exports, union mounts; HFS names the other way round) was written
+at eight bytes, of which the four of the int are the upper half; the RPC record mark of a network boot was read into a size_t the same
+way. Each now has a variable of the width that is written.
+hfs_catalog.c also makes a file's count of bytes read in 64 bits, as 1005 does for the rest of HFS.
+--- a/bsd/hfs/hfs_catalog.c
++++ b/bsd/hfs/hfs_catalog.c
+@@ -201,7 +201,7 @@ cat_convertattr(
+ 		if ((hfsmp->hfc_stage == HFC_RECORDING) &&
+ 		    (attrp->ca_atime >= hfsmp->hfc_timebase)) {
+ 			datafp->cf_bytesread =
+-				recp->hfsPlusFile.dataFork.clumpSize *
++				(u_int64_t)recp->hfsPlusFile.dataFork.clumpSize *
+ 				HFSTOVCB(hfsmp)->blockSize;
+ 		} else {
+ 			datafp->cf_bytesread = 0;
+@@ -217,7 +217,7 @@ cat_convertattr(
+ 		if ((hfsmp->hfc_stage == HFC_RECORDING) &&
+ 		    (attrp->ca_atime >= hfsmp->hfc_timebase)) {
+ 			datafp->cf_bytesread =
+-				recp->hfsPlusFile.resourceFork.clumpSize *
++				(u_int64_t)recp->hfsPlusFile.resourceFork.clumpSize *
+ 				HFSTOVCB(hfsmp)->blockSize;
+ 		} else {
+ 			datafp->cf_bytesread = 0;
+@@ -718,7 +718,7 @@ cat_lookupbykey(struct hfsmount *hfsmp, CatalogKey *keyp, int allow_system_files
+ 			if ((hfsmp->hfc_stage == HFC_RECORDING) &&
+ 			    (to_bsd_time(recp->hfsPlusFile.accessDate) >= hfsmp->hfc_timebase)) {
+ 				forkp->cf_bytesread =
+-					recp->hfsPlusFile.resourceFork.clumpSize *
++					(u_int64_t)recp->hfsPlusFile.resourceFork.clumpSize *
+ 					HFSTOVCB(hfsmp)->blockSize;
+ 			} else {
+ 				forkp->cf_bytesread = 0;
+@@ -737,7 +737,7 @@ cat_lookupbykey(struct hfsmount *hfsmp, CatalogKey *keyp, int allow_system_files
+ 			if ((hfsmp->hfc_stage == HFC_RECORDING) &&
+ 			    (to_bsd_time(recp->hfsPlusFile.accessDate) >= hfsmp->hfc_timebase)) {
+ 				forkp->cf_bytesread =
+-					recp->hfsPlusFile.dataFork.clumpSize *
++					(u_int64_t)recp->hfsPlusFile.dataFork.clumpSize *
+ 					HFSTOVCB(hfsmp)->blockSize;
+ 			} else {
+ 				forkp->cf_bytesread = 0;
+@@ -2817,13 +2817,15 @@ encodestr:
+ 			 * with is_link.
+ 			 */
+ 			cnid_t linkid = cnid;
++			ByteCount mangledlen = 0;
+ 			if (is_link) {
+ 				linkid =  crp->hfsPlusFile.fileID;
+ 			}
+ 
+ 			result = ConvertUnicodeToUTF8Mangled(cnp->ustr.length * sizeof(UniChar),
+ 							     cnp->ustr.unicode, maxnamelen + 1,
+-							     (ByteCount*)&namelen, nameptr, linkid);		
++							     &mangledlen, nameptr, linkid);		
++			namelen = mangledlen;
+ 			is_mangled = 1;
+ 		}
+ 	}
+@@ -2968,6 +2970,7 @@ getdirentries_std_callback(const CatalogKey *ckp, const CatalogRecord *crp,
+ 	u_int8_t type = DT_UNKNOWN;
+ 	u_int8_t *nameptr;
+ 	size_t namelen = 0;
++	ByteCount utf8len = 0;
+ 	size_t maxnamelen;
+ 	size_t uiosize = 0;
+ 	caddr_t uioaddr;
+@@ -2999,14 +3002,15 @@ getdirentries_std_callback(const CatalogKey *ckp, const CatalogRecord *crp,
+ 	};
+ 
+ 	cnp = (const CatalogName*) ckp->hfs.nodeName;
+-	result = hfs_to_utf8(hfsmp, cnp->pstr, maxnamelen + 1, (ByteCount *)&namelen, nameptr);
++	result = hfs_to_utf8(hfsmp, cnp->pstr, maxnamelen + 1, &utf8len, nameptr);
+ 	/*
+ 	 * When an HFS name cannot be encoded with the current
+ 	 * volume encoding we use MacRoman as a fallback.
+ 	 */
+ 	if (result) {
+-		result = mac_roman_to_utf8(cnp->pstr, maxnamelen + 1, (ByteCount *)&namelen, nameptr);
++		result = mac_roman_to_utf8(cnp->pstr, maxnamelen + 1, &utf8len, nameptr);
+ 	}
++	namelen = utf8len;
+ 	catent.d_type = type;
+ 	catent.d_namlen = namelen;
+ 	catent.d_reclen = uiosize = STD_DIRENT_LEN(namelen);
+--- a/bsd/miscfs/specfs/spec_vnops.c
++++ b/bsd/miscfs/specfs/spec_vnops.c
+@@ -321,6 +321,7 @@ spec_read(struct vnop_read_args *ap)
+ 	struct uio *uio = ap->a_uio;
+ 	struct buf *bp;
+ 	daddr64_t bn, nextbn;
++	int nextsize;
+ 	long bsize, bscale;
+ 	int devBlockSize=0;
+ 	int n, on;
+@@ -364,8 +365,9 @@ spec_read(struct vnop_read_args *ap)
+ 			
+ 			if (vp->v_speclastr + bscale == bn) {
+ 			        nextbn = bn + bscale;
++				nextsize = (int)bsize;
+ 				error = buf_breadn(vp, bn, (int)bsize, &nextbn,
+-					       (int *)&bsize, 1, NOCRED, &bp);
++					       &nextsize, 1, NOCRED, &bp);
+ 			} else
+ 			        error = buf_bread(vp, bn, (int)bsize, NOCRED, &bp);
+ 
+--- a/bsd/miscfs/union/union_vfsops.c
++++ b/bsd/miscfs/union/union_vfsops.c
+@@ -102,7 +102,7 @@ union_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, vfs_context_t
+ 	const char *cp = NULL;
+ 	char *vcp;
+ 	int len;
+-	u_int size;
++	size_t size;
+ 	struct nameidata nd;
+ 	
+ #ifdef UNION_DIAGNOSTIC
+@@ -277,7 +277,7 @@ union_mount(mount_t mp, __unused vnode_t devvp, user_addr_t data, vfs_context_t
+ 	vcp = mp->mnt_vfsstat.f_mntfromname + len;
+ 	len = MNAMELEN - len;
+ 
+-	(void) copyinstr(args.target, vcp, len - 1, (size_t *)&size);
++	(void) copyinstr(args.target, vcp, len - 1, &size);
+ 	bzero(vcp + size, len - size);
+ 
+ #ifdef UNION_DIAGNOSTIC
+--- a/bsd/nfs/krpc_subr.c
++++ b/bsd/nfs/krpc_subr.c
+@@ -401,7 +401,8 @@ krpc_call(sa, sotype, prog, vers, func, data, from_p)
+ 			if (sotype == SOCK_STREAM) {
+ 				int maxretries = 60;
+ 				struct iovec aio;
+-				aio.iov_base = &len;
++				u_int32_t record;	/* the record mark: 32 bits */
++				aio.iov_base = &record;
+ 				aio.iov_len = sizeof(u_int32_t);
+ 				bzero(&msg, sizeof(msg));
+ 				msg.msg_iov = &aio;
+@@ -420,7 +421,7 @@ krpc_call(sa, sotype, prog, vers, func, data, from_p)
+ 				}
+ 				if (error)
+ 					goto out;
+-				len = ntohl(len) & ~0x80000000;
++				len = ntohl(record) & ~0x80000000;
+ 				/*
+ 				 * This is SERIOUS! We are out of sync with the sender
+ 				 * and forcing a disconnect/reconnect is all I can do.
+--- a/bsd/nfs/nfs_subs.c
++++ b/bsd/nfs/nfs_subs.c
+@@ -2167,7 +2167,8 @@ void enablequotas(struct mount *mp, vfs_context_t ctx); // XXX
+ int
+ nfsrv_export(struct user_nfs_export_args *unxa, vfs_context_t ctx)
+ {
+-	int error = 0, pathlen;
++	int error = 0;
++	size_t pathlen;
+ 	struct nfs_exportfs *nxfs, *nxfs2, *nxfs3;
+ 	struct nfs_export *nx, *nx2, *nx3;
+ 	struct nfs_filehandle nfh;
+@@ -2179,7 +2180,7 @@ nfsrv_export(struct user_nfs_export_args *unxa, vfs_context_t ctx)
+ 
+ 	if (unxa->nxa_flags == NXA_CHECK) {
+ 		/* just check if the path is an NFS-exportable file system */
+-		error = copyinstr(unxa->nxa_fspath, path, MAXPATHLEN, (size_t *)&pathlen);
++		error = copyinstr(unxa->nxa_fspath, path, MAXPATHLEN, &pathlen);
+ 		if (error)
+ 			return (error);
+ 		NDINIT(&mnd, LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
+@@ -2245,7 +2246,7 @@ nfsrv_export(struct user_nfs_export_args *unxa, vfs_context_t ctx)
+ 		return (0);
+ 	}
+ 
+-	error = copyinstr(unxa->nxa_fspath, path, MAXPATHLEN, (size_t *)&pathlen);
++	error = copyinstr(unxa->nxa_fspath, path, MAXPATHLEN, &pathlen);
+ 	if (error)
+ 		return (error);
+ 
+@@ -2366,7 +2367,7 @@ nfsrv_export(struct user_nfs_export_args *unxa, vfs_context_t ctx)
+ 	}
+ 
+ 	if (unxa->nxa_exppath) {
+-		error = copyinstr(unxa->nxa_exppath, path, MAXPATHLEN, (size_t *)&pathlen);
++		error = copyinstr(unxa->nxa_exppath, path, MAXPATHLEN, &pathlen);
+ 		if (error)
+ 			goto out;
+ 		LIST_FOREACH(nx, &nxfs->nxfs_exports, nx_next) {
+@@ -2484,7 +2485,7 @@ nfsrv_export(struct user_nfs_export_args *unxa, vfs_context_t ctx)
+ 				} else {
+ 					xnd.ni_cnd.cn_nameiop = LOOKUP;
+ 					xnd.ni_cnd.cn_flags = LOCKLEAF;
+-					xnd.ni_pathlen = pathlen - 1;
++					xnd.ni_pathlen = (uint32_t)pathlen - 1;
+ 					xnd.ni_cnd.cn_nameptr = xnd.ni_cnd.cn_pnbuf = path;
+ 					xnd.ni_startdir = mvp;
+ 					xnd.ni_usedvp   = mvp;
+--- a/bsd/nfs/nfs_syscalls.c
++++ b/bsd/nfs/nfs_syscalls.c
+@@ -392,7 +392,7 @@ getfh(proc_t p, struct getfh_args *uap, __unused int *retval)
+ 	int error;
+ 	struct nameidata nd;
+ 	char path[MAXPATHLEN], *ptr;
+-	u_int pathlen;
++	size_t pathlen;
+ 	struct nfs_exportfs *nxfs;
+ 	struct nfs_export *nx;
+ 
+@@ -403,7 +403,7 @@ getfh(proc_t p, struct getfh_args *uap, __unused int *retval)
+ 	if (error)
+ 		return (error);
+ 
+-	error = copyinstr(uap->fname, path, MAXPATHLEN, (size_t *)&pathlen);
++	error = copyinstr(uap->fname, path, MAXPATHLEN, &pathlen);
+ 	if (error)
+ 		return (error);
+ 
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -165,6 +165,7 @@ namei(struct nameidata *ndp)
+ 	uthread_t ut = (struct uthread *)get_bsdthread_info(current_thread());
+ #endif
+ 	char *tmppn;
++	size_t pathlen;
+ 	char uio_buf[ UIO_SIZEOF(1) ];
+ 
+ #if DIAGNOSTIC
+@@ -196,13 +197,15 @@ vnode_recycled:
+ #endif /* LP64_DEBUG */
+ 
+ retry_copy:
++	pathlen = 0;
+ 	if (UIO_SEG_IS_USER_SPACE(ndp->ni_segflg)) {
+ 		error = copyinstr(ndp->ni_dirp, cnp->cn_pnbuf,
+-			    cnp->cn_pnlen, (size_t *)&ndp->ni_pathlen);
++			    cnp->cn_pnlen, &pathlen);
+ 	} else {
+ 		error = copystr(CAST_DOWN(void *, ndp->ni_dirp), cnp->cn_pnbuf,
+-			    cnp->cn_pnlen, (size_t *)&ndp->ni_pathlen);
++			    cnp->cn_pnlen, &pathlen);
+ 	}
++	ndp->ni_pathlen = (u_int)pathlen;
+ 	if (error == ENAMETOOLONG && !(cnp->cn_flags & HASBUF)) {
+ 		MALLOC_ZONE(cnp->cn_pnbuf, caddr_t, MAXPATHLEN, M_NAMEI, M_WAITOK);
+ 		if (cnp->cn_pnbuf == NULL) {
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -281,14 +281,16 @@ suword(
+ 	user_addr_t addr,
+ 	long word)
+ {
+-	return (copyout((void *) &word, addr, sizeof(int)) == 0 ? 0 : -1);
++	int iword = (int)word;		/* A long's own first four bytes are its upper half here */
++
++	return (copyout((void *) &iword, addr, sizeof(iword)) == 0 ? 0 : -1);
+ }
+ 
+ long fuword(user_addr_t addr)
+ {
+-	long word = 0;
++	unsigned int word = 0;
+ 
+-	if (copyin(addr, (void *) &word, sizeof(int)))
++	if (copyin(addr, (void *) &word, sizeof(word)))
+ 		return(-1);
+ 	return(word);
+ }
+@@ -300,14 +302,16 @@ suiword(
+ 	user_addr_t addr,
+ 	long word)
+ {
+-	return (copyout((void *) &word, addr, sizeof(int)) == 0 ? 0 : -1);
++	int iword = (int)word;		/* A long's own first four bytes are its upper half here */
++
++	return (copyout((void *) &iword, addr, sizeof(iword)) == 0 ? 0 : -1);
+ }
+ 
+ long fuiword(user_addr_t addr)
+ {
+-	long word = 0;
++	unsigned int word = 0;
+ 
+-	if (copyin(addr, (void *) &word, sizeof(int)))
++	if (copyin(addr, (void *) &word, sizeof(word)))
+ 		return(-1);
+ 	return(word);
+ }

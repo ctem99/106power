@@ -1,5 +1,5 @@
 #!/bin/bash
-# Boots a kernel on qemu powernv8 as tests/fast/boot.sh does and says which functions it ran last and which it reached at all.
+# Boots a kernel, 32-bit or 64-bit, on qemu powernv8 as tests/fast/boot.sh does and says which functions it ran last and which it reached at all.
 #
 #   trace.sh [--until <function>|<0x address>] [--last <n>] [--cost] [--record <folder>] [<option of tests/fast/boot.sh> ...]
 #            <kernel> [<option of tests/fast/boot.py> ...]

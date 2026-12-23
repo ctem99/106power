@@ -1,0 +1,410 @@
+What iokit reads from the device tree and from the loader, in 64 bits.
+The last two cells of an address or a size are one number of 64 bits: a "reg" above 4 GiB, and "ranges" that reach there, are resolved
+in full, and the function that compares two addresses returns 64 bits, since the difference of two may need them.
+The clock rates are unsigned long in the kernel and four bytes in the tree: the four bytes were taken from the front of the field,
+which in 64 bits is its upper half, 0.
+The words of /chosen/memory-map are as wide as the kernel's own. The loader puts the driver package at the top of memory:
+ml_static_ptovirt gives its address in the window on physical memory, and ml_static_mfree gives the pages back without taking the
+window's mapping away.
+The platform's memory ranges reach to 2^60 - 1, the real addresses of Power ISA 2.07.
+
+diff --git a/iokit/IOKit/IODeviceTreeSupport.h b/iokit/IOKit/IODeviceTreeSupport.h
+index 15b5aa4..3b3cd25 100644
+--- a/iokit/IOKit/IODeviceTreeSupport.h
++++ b/iokit/IOKit/IODeviceTreeSupport.h
+@@ -70,7 +70,13 @@ enum {
+ OSCollectionIterator * IODTFindMatchingEntries( IORegistryEntry * from,
+ 			IOOptionBits options, const char * keys );
+ 
+-typedef SInt32 (*IODTCompareAddressCellFunc)
++#ifdef __LP64__
++typedef SInt64 IODTCompareResult;	// a device may lie, and a range reach, above 4 GiB
++#else
++typedef SInt32 IODTCompareResult;
++#endif
++
++typedef IODTCompareResult (*IODTCompareAddressCellFunc)
+ 	(UInt32 cellCount, UInt32 left[], UInt32 right[]);
+ typedef void (*IODTNVLocationFunc)
+ 	(IORegistryEntry * entry,
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 7646d2a..446eaad 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -281,6 +281,15 @@ void PE_cpu_machine_quiesce(cpu_id_t target)
+ 
+ #define super IOService
+ 
++// A rate as the four bytes of the device tree's property.  The field is an unsigned
++// long: in 64 bits its first four bytes are the upper half.
++static OSData * copyClockRate( unsigned long rate )
++{
++  UInt32 value = (UInt32) rate;
++
++  return OSData::withBytes(&value, sizeof(value));
++}
++
+ OSDefineMetaClassAndAbstractStructors(IOCPU, IOService);
+ OSMetaClassDefineReservedUnused(IOCPU, 0);
+ OSMetaClassDefineReservedUnused(IOCPU, 1);
+@@ -338,7 +347,7 @@ void IOCPUSleepKernel(void)
+     cnt = numCPUs;
+     while (cnt--) 
+     {
+-        target = OSDynamicCast(IOCPU, gIOCPUs->getObject(cnt));
++        target = OSDynamicCast(IOCPU, gIOCPUs->getObject((unsigned int) cnt));
+         
+         // We make certain that the bootCPU is the last to sleep
+         // We'll skip it for now, and halt it after finishing the
+@@ -375,7 +384,7 @@ void IOCPUSleepKernel(void)
+     // Wake the other CPUs.
+     for (cnt = 0; cnt < numCPUs; cnt++) 
+     {
+-        target = OSDynamicCast(IOCPU, gIOCPUs->getObject(cnt));
++        target = OSDynamicCast(IOCPU, gIOCPUs->getObject((unsigned int) cnt));
+         
+         // Skip the already-woken boot CPU.
+         if ((target->getCPUNumber() != kBootCPUNumber)
+@@ -419,7 +428,7 @@ bool IOCPU::start(IOService *provider)
+   
+   // Correct the bus, cpu and timebase frequencies in the device tree.
+   if (gPEClockFrequencyInfo.bus_frequency_hz < 0x100000000ULL) {
+-    busFrequency = OSData::withBytesNoCopy((void *)&gPEClockFrequencyInfo.bus_clock_rate_hz, 4);
++    busFrequency = copyClockRate(gPEClockFrequencyInfo.bus_clock_rate_hz);
+   } else {
+     busFrequency = OSData::withBytesNoCopy((void *)&gPEClockFrequencyInfo.bus_frequency_hz, 8);
+   }
+@@ -427,14 +436,14 @@ bool IOCPU::start(IOService *provider)
+   busFrequency->release();
+     
+   if (gPEClockFrequencyInfo.cpu_frequency_hz < 0x100000000ULL) {
+-    cpuFrequency = OSData::withBytesNoCopy((void *)&gPEClockFrequencyInfo.cpu_clock_rate_hz, 4);
++    cpuFrequency = copyClockRate(gPEClockFrequencyInfo.cpu_clock_rate_hz);
+   } else {
+     cpuFrequency = OSData::withBytesNoCopy((void *)&gPEClockFrequencyInfo.cpu_frequency_hz, 8);
+   }
+   provider->setProperty("clock-frequency", cpuFrequency);
+   cpuFrequency->release();
+   
+-  timebaseFrequency = OSData::withBytesNoCopy((void *)&gPEClockFrequencyInfo.timebase_frequency_hz, 4);
++  timebaseFrequency = copyClockRate(gPEClockFrequencyInfo.timebase_frequency_hz);
+   provider->setProperty("timebase-frequency", timebaseFrequency);
+   timebaseFrequency->release();
+   
+@@ -627,7 +636,7 @@ void IOCPUInterruptController::setCPUInterruptProperties(IOService *service)
+   OSArray      *controller;
+   OSArray      *specifier;
+   OSData       *tmpData;
+-  long         tmpLong;
++  UInt32       tmpLong;
+   
+   if ((service->getProperty(gIOInterruptControllersKey) != 0) &&
+       (service->getProperty(gIOInterruptSpecifiersKey) != 0))
+diff --git a/iokit/Kernel/IODeviceTreeSupport.cpp b/iokit/Kernel/IODeviceTreeSupport.cpp
+index afb221c..f271f98 100644
+--- a/iokit/Kernel/IODeviceTreeSupport.cpp
++++ b/iokit/Kernel/IODeviceTreeSupport.cpp
+@@ -143,7 +143,7 @@ IODeviceTreeAlloc( void * dtTop )
+     freeDT = (kSuccess == DTLookupEntry( 0, "/chosen/memory-map", &mapEntry ))
+ 	  && (kSuccess == DTGetProperty( mapEntry,
+                 "DeviceTree", (void **) &dtMap, &propSize ))
+-	  && ((2 * sizeof(uint32_t)) == propSize);
++	  && ((2 * sizeof(*dtMap)) == propSize);
+ 
+     parent = MakeReferenceTable( (DTEntry)dtTop, freeDT );
+ 
+@@ -269,7 +269,7 @@ int IODTGetLoaderInfo( char *key, void **infoAddr, int *infoSize )
+ {
+     IORegistryEntry		*chosen;
+     OSData				*propObj;
+-    unsigned int		*propPtr;
++    uintptr_t			*propPtr;	/* address and length, as wide as the kernel's own */
+     unsigned int		propSize;
+ 
+     chosen = IORegistryEntry::fromPath( "/chosen/memory-map", gIODTPlane );
+@@ -279,9 +279,9 @@ int IODTGetLoaderInfo( char *key, void **infoAddr, int *infoSize )
+     if ( propObj == 0 ) return -1;
+ 
+     propSize = propObj->getLength();
+-    if ( propSize != (2 * sizeof(UInt32)) ) return -1;
++    if ( propSize != (2 * sizeof(*propPtr)) ) return -1;
+  
+-    propPtr = (unsigned int *)propObj->getBytesNoCopy();
++    propPtr = (uintptr_t *)propObj->getBytesNoCopy();
+     if ( propPtr == 0 ) return -1;
+ 
+     *infoAddr = (void *)propPtr[0] ;
+@@ -525,7 +525,7 @@ static UInt32 IODTMapOneInterrupt( IORegistryEntry * regEntry, UInt32 * intSpec,
+             // found a controller - don't want to follow cascaded controllers
+             parent = 0;
+             *spec = OSData::withBytesNoCopy( (void *) intSpec,
+-                                            icells * sizeof(UInt32));
++                                            (unsigned int) (icells * sizeof(UInt32)));
+             *controller = IODTInterruptControllerName( regEntry );
+             ok = (*spec && *controller);
+         } else if( parent && (data = OSDynamicCast( OSData,
+@@ -687,7 +687,7 @@ static bool IODTMapInterruptsSharing( IORegistryEntry * regEntry, OSDictionary *
+                 break;
+             }
+         } else {
+-            map = OSData::withData( local, mapped->getCount() * sizeof(UInt32),
++            map = OSData::withData( local, (unsigned int) (mapped->getCount() * sizeof(UInt32)),
+ 				sizeof(UInt32));
+             controller = gIODTDefaultInterruptController;
+             controller->retain();
+@@ -924,12 +924,43 @@ void IODTSetResolving( IORegistryEntry * 	regEntry,
+     return;
+ }
+ 
+-static SInt32 DefaultCompare( UInt32 cellCount, UInt32 left[], UInt32 right[] )
++#ifdef __LP64__
++
++// The last two cells of an address or of a size are one number of 64 bits
++static UInt64 CellsToNumber( UInt32 cellCount, UInt32 cells[] )
++{
++    if( 0 == cellCount)
++	return( 0 );
++    return( IOPhysical32( (cellCount > 1) ? cells[ cellCount - 2 ] : 0, cells[ cellCount - 1 ] ));
++}
++
++static void AddToCells( UInt32 cellCount, UInt32 cells[], UInt64 add )
++{
++    UInt64 number = CellsToNumber( cellCount, cells ) + add;
++
++    cells[ cellCount - 1 ] = (UInt32) number;
++    if( cellCount > 1)
++	cells[ cellCount - 2 ] = (UInt32) (number >> 32);
++}
++
++static IODTCompareResult DefaultCompare( UInt32 cellCount, UInt32 left[], UInt32 right[] )
++{
++    return( CellsToNumber( cellCount, left ) - CellsToNumber( cellCount, right ));
++}
++
++#else /* !__LP64__ */
++
++#define CellsToNumber( cellCount, cells )	((cells)[ (cellCount) - 1 ])
++#define AddToCells( cellCount, cells, add )	((cells)[ (cellCount) - 1 ] += (add))
++
++static IODTCompareResult DefaultCompare( UInt32 cellCount, UInt32 left[], UInt32 right[] )
+ {
+     cellCount--;
+     return( left[ cellCount ] - right[ cellCount ] );
+ }
+ 
++#endif /* !__LP64__ */
++
+ void IODTGetCellCounts( IORegistryEntry * regEntry,
+ 			    UInt32 * sizeCount, UInt32 * addressCount)
+ {
+@@ -957,14 +988,15 @@ bool IODTResolveAddressCell( IORegistryEntry * regEntry,
+     // cells in addresses below regEntry
+     UInt32		childSizeCells, childAddressCells;
+     UInt32		childCells;
+-    UInt32		cell[ 5 ], offset = 0, length;
++    UInt32		cell[ 5 ], length;
++    IOPhysicalAddress	offset = 0;
+     UInt32		endCell[ 5 ];
+     UInt32		*range;
+     UInt32		*lookRange;
+     UInt32		*startRange;
+     UInt32		*endRanges;
+     bool		ok = true;
+-    SInt32		diff, diff2, endDiff;
++    IODTCompareResult	diff, diff2, endDiff;
+ 
+     IODTPersistent	*persist;
+     IODTCompareAddressCellFunc	compare;
+@@ -984,7 +1016,7 @@ bool IODTResolveAddressCell( IORegistryEntry * regEntry,
+ 	prop = OSDynamicCast( OSData, regEntry->getProperty( gIODTRangeKey ));
+ 	if( 0 == prop) {
+ 	    /* end of the road */
+-	    *phys = IOPhysical32( 0,  cell[ childAddressCells - 1 ] + offset);
++	    *phys = CellsToNumber( childAddressCells, cell ) + offset;
+ 	    break;
+ 	}
+ 
+@@ -1012,18 +1044,20 @@ bool IODTResolveAddressCell( IORegistryEntry * regEntry,
+ 		diff = (*compare)( childAddressCells, cell, range );
+ 
+ 		bcopy(range, endCell, childAddressCells * sizeof(UInt32));
+-		endCell[childAddressCells - 1] += range[childCells + addressCells - 1];
++		AddToCells( childAddressCells, endCell,
++			    CellsToNumber( childSizeCells, range + childAddressCells + addressCells ));
+ 		diff2 = (*compare)( childAddressCells, cell, endCell );
+ 
+ 		if ((diff < 0) || (diff2 >= 0))
+ 		    continue;
+ 
+-		ok = (0 == cell[childCells - 1]);
++		ok = (0 == CellsToNumber( childSizeCells, cell + childAddressCells ));
+ 		if (!ok)
+ 		{
+ 		    // search for cell end
+ 		    bcopy(cell, endCell, childAddressCells * sizeof(UInt32));
+-		    endCell[childAddressCells - 1] += cell[childCells - 1] - 1;
++		    AddToCells( childAddressCells, endCell,
++				CellsToNumber( childSizeCells, cell + childAddressCells ) - 1 );
+ 		    lookRange = startRange;
+ 		    for( ;
+ 			 lookRange < endRanges;
+@@ -1033,8 +1067,9 @@ bool IODTResolveAddressCell( IORegistryEntry * regEntry,
+ 			endDiff = (*compare)( childAddressCells, endCell, lookRange );
+ 			if( endDiff < 0)
+ 			    continue;
+-			if ((endDiff - cell[childCells - 1] + 1 + lookRange[childAddressCells + addressCells - 1])
+-			    == (diff + range[childAddressCells + addressCells - 1]))
++			if ((endDiff - CellsToNumber( childSizeCells, cell + childAddressCells ) + 1
++				+ CellsToNumber( addressCells, lookRange + childAddressCells ))
++			    == (diff + CellsToNumber( addressCells, range + childAddressCells )))
+ 			{
+ 			    ok = true;
+ 			    break;
+@@ -1216,7 +1251,7 @@ OSData * IODTFindSlotName( IORegistryEntry * regEntry, UInt32 deviceNumber )
+ 
+         if( mask & (1 << i)) {
+             if( i == deviceNumber) {
+-                data = OSData::withBytesNoCopy( names, 1 + strlen( names));
++                data = OSData::withBytesNoCopy( names, (unsigned int) (1 + strlen( names)));
+                 if( data) {
+                     regEntry->setProperty("AAPL,slot-name", data);
+                     ret = data;
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 32327aa..41bb153 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -115,13 +115,22 @@ bool IOPlatformExpert::start( IOService * provider )
+     gIOInterruptControllersLock = IOLockAlloc();
+     
+     // Correct the bus frequency in the device tree.
+-    busFrequency = OSData::withBytesNoCopy((void *)&gPEClockFrequencyInfo.bus_clock_rate_hz, 4);
++    // (the property has four bytes, the field is an unsigned long)
++    uint32_t		busClockRate = (uint32_t) gPEClockFrequencyInfo.bus_clock_rate_hz;
++    busFrequency = OSData::withBytes(&busClockRate, sizeof (busClockRate));
+     provider->setProperty("clock-frequency", busFrequency);
+     busFrequency->release();
+     
+     gPlatformInterruptControllerName = (OSSymbol *)OSSymbol::withCStringNoCopy("IOPlatformInterruptController");
+     
+-    physicalRanges = IORangeAllocator::withRange(0xffffffff, 1, 16,
++    physicalRanges = 
++#ifdef __LP64__
++						 // the real address space of Power ISA 2.07
++						 IORangeAllocator::withRange((1ULL << 60) - 1, 1, 16,
++#else
++						 IORangeAllocator::withRange(0xffffffff, 1, 16,
++#endif
++
+ 						 IORangeAllocator::kLocking);
+     assert(physicalRanges);
+     setProperty("Platform Memory Ranges", physicalRanges);
+@@ -372,15 +381,15 @@ void IOPlatformExpert::
+ PMLog(const char *who, unsigned long event,
+       unsigned long param1, unsigned long param2)
+ {
+-    UInt32 debugFlags = gIOKitDebug;
+-    UInt32 traceFlags = gIOKitTrace;
++    UInt32 debugFlags = (UInt32) gIOKitDebug;
++    UInt32 traceFlags = (UInt32) gIOKitTrace;
+ 
+     if (debugFlags & kIOLogPower) {
+ 
+ 	clock_sec_t nows;
+ 	clock_usec_t nowus;
+ 	clock_get_system_microtime(&nows, &nowus);
+-	nowus += (nows % 1000) * 1000000;
++	nowus += (clock_usec_t) ((nows % 1000) * 1000000);
+ 
+         kprintf("pm%u %p %.30s %d %lx %lx\n",
+ 		nowus, current_thread(), who,	// Identity
+@@ -392,8 +401,8 @@ PMLog(const char *who, unsigned long event,
+ 
+ 	    // Arcane formula from Hacker's Delight by Warren
+ 	    // abs(x)  = ((int) x >> 31) ^ (x + ((int) x >> 31))
+-	    UInt32 sgnevent = ((long) event >> 31);
+-	    UInt32 absevent = sgnevent ^ (event + sgnevent);
++	    UInt32 sgnevent = (UInt32) ((long) event >> 31);
++	    UInt32 absevent = sgnevent ^ ((UInt32) event + sgnevent);
+ 	    UInt32 code = IODBG_POWER(absevent);
+ 
+ 	    UInt32 bit = 1 << (absevent & 0x1f);
+@@ -775,7 +784,7 @@ boolean_t PEGetModelName( char * name, int maxLength )
+ int PEGetPlatformEpoch(void)
+ {
+     if( gIOPlatform)
+-	return( gIOPlatform->getBootROMType());
++	return( (int) gIOPlatform->getBootROMType());
+     else
+ 	return( -1 );
+ }
+@@ -819,7 +828,7 @@ int PEHaltRestart(unsigned int type)
+ 
+ UInt32 PESavePanicInfo(UInt8 *buffer, UInt32 length)
+ {
+-  if (gIOPlatform != 0) return gIOPlatform->savePanicInfo(buffer, length);
++  if (gIOPlatform != 0) return (UInt32) gIOPlatform->savePanicInfo(buffer, length);
+   else return 0;
+ }
+ 
+@@ -898,6 +907,10 @@ void IOPlatformExpert::registerNVRAMController(IONVRAMController * caller)
+     publishResource("IONVRAM");
+ }
+ 
++#ifdef __ppc__
++extern unsigned long long opal_entry;
++#endif
++
+ IOReturn IOPlatformExpert::callPlatformFunction(const OSSymbol *functionName,
+ 						bool waitForFunction,
+ 						void *param1, void *param2,
+@@ -909,7 +922,18 @@ IOReturn IOPlatformExpert::callPlatformFunction(const OSSymbol *functionName,
+   // An extension's way to OPAL, the firmware of a POWER8: osfmk/ppc/opal.h
+   if (functionName->isEqualTo("ml_opal_call")) {
+     static const unsigned long long none[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+-    SInt64 result = ml_opal_call((unsigned int)param1, param2 ? (const unsigned long long *)param2 : none);
++    SInt64 result = ml_opal_call((unsigned int)(uintptr_t)param1, param2 ? (const unsigned long long *)param2 : none);
++
++    if (param3) *(SInt64 *)param3 = result;
++    return opal_entry ? kIOReturnSuccess : kIOReturnUnsupported;
++  }
++#endif
++  
++#ifdef __ppc__
++  // An extension's way to OPAL, the firmware of a POWER8: osfmk/ppc/opal.h
++  if (functionName->isEqualTo("ml_opal_call")) {
++    static const unsigned long long none[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++    SInt64 result = ml_opal_call((unsigned int)(uintptr_t)param1, param2 ? (const unsigned long long *)param2 : none);
+ 
+     if (param3) *(SInt64 *)param3 = result;
+     return opal_entry ? kIOReturnSuccess : kIOReturnUnsupported;
+diff --git a/osfmk/ppc/machine_routines.c b/osfmk/ppc/machine_routines.c
+index f524a80..62ae80f 100644
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -182,8 +182,14 @@ ml_static_ptovirt(
+ 	vaddr = paddr;
+ 	if ( (vaddr < static_memory_end) && (kvtophys64(vaddr)==paddr) )
+ 		return(vaddr);
+-	else
+-		return((vm_offset_t)NULL);
++
++	/* What the loader has put elsewhere, the driver package for one, is seen through the window on physical memory */
++	if (paddr < PHYS_MEM_WINDOW_SIZE) {
++		vaddr = paddr + PHYS_MEM_WINDOW_VADDR;
++		if (kvtophys64(vaddr) == paddr)
++			return(vaddr);
++	}
++	return((vm_offset_t)NULL);
+ }
+ 
+ /*
+@@ -203,7 +209,8 @@ ml_static_mfree(
+ 		paddr_cur = kvtophys64(vaddr_cur);
+ 		if (paddr_cur != (vm_offset_t)NULL) {
+ 			vm_page_wire_count--;
+-			pmap_remove(kernel_pmap, (addr64_t)vaddr_cur, (addr64_t)(vaddr_cur+PAGE_SIZE));
++			if (vaddr_cur < PHYS_MEM_WINDOW_VADDR)			/* the window's mapping stays */
++				pmap_remove(kernel_pmap, (addr64_t)vaddr_cur, (addr64_t)(vaddr_cur+PAGE_SIZE));
+ 			vm_page_create(paddr_cur>>12,(paddr_cur+PAGE_SIZE)>>12);
+ 		}
+ 	}
