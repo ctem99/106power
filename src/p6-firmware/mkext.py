@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Puts kernel extensions into a driver package (Extensions.mkext, version 1), which BootX or the firmware layer hands to xnu.
-usage: mkext.py -o OUT [--from PACKAGE] [--without ID ...] [KEXT.kext ...]     the package's extensions, each KEXT added or put in
+usage: mkext.py -o OUT [--arch ppc|ppc64] [--from PACKAGE] [--without ID ...] [KEXT.kext ...]     the package's extensions, each KEXT added or put in
                                                             the place of the one with its CFBundleIdentifier; without those
-                                                            of the CFBundleIdentifiers ID, which PACKAGE must have
+                                                            of the CFBundleIdentifiers ID, which PACKAGE must have.
+                                                            ppc64: for a 64-bit kernel, which takes no other package
        mkext.py --list PACKAGE                              identifier, version and size of the binary of each
 The format is xnu-1228.15.4 libsa/libsa/mkext.h: "MKXT", "MOSX", length, adler32 of everything from the version field on,
 version 0x01008000, number of extensions, cputype, cpusubtype, then for each extension the Info.plist and the binary as
 offset, compressed size, real size, time of change; a compressed size of 0 is an uncompressed file (libsa/catalogue.cpp). It
-may stand in a fat file (0xCAFEBABE) with a slice per processor, of which the PowerPC one is read. What
-comes from PACKAGE keeps its compressed bytes; what is added is stored uncompressed. Only the binary, its PowerPC part, and
+may stand in a fat file (0xCAFEBABE) with a slice per processor, of which the one of the --arch is read. What
+comes from PACKAGE keeps its compressed bytes; what is added is stored uncompressed. Only the binary, its part for that --arch, and
 the Info.plist of a kext go in, as in Apple's packages.
 """
 import os, plistlib, struct, sys, zlib
@@ -16,6 +17,8 @@ import os, plistlib, struct, sys, zlib
 HEADER = struct.Struct(">4s4sIIIIii")
 FILES = struct.Struct(">IIII")
 VERSION = 0x01008000
+CPUS = {"ppc": 18, "ppc64": 0x01000012}    # mach/machine.h: CPU_TYPE_POWERPC, CPU_ARCH_ABI64 with it
+cpu_type = CPUS["ppc"]
 
 
 def expand(data, size):
@@ -50,12 +53,12 @@ def expand(data, size):
     return bytes(out[:size])
 
 
-def powerpc_slice(data):
-    """the PowerPC file of a fat one (mach-o/fat.h: magic, count, then cputype, subtype, offset, size, align), or data"""
+def slice_of(data):
+    """the file for cpu_type of a fat one (mach-o/fat.h: magic, count, then cputype, subtype, offset, size, align), or data"""
     if data[:4] == b"\xca\xfe\xba\xbe":
         for n in range(struct.unpack_from(">I", data, 4)[0]):
             cpu, _, offset, size = struct.unpack_from(">IIII", data, 8 + 20 * n)
-            if cpu == 18:
+            if cpu == cpu_type:
                 return data[offset:offset + size]
     return data
 
@@ -64,7 +67,7 @@ def read_package(path):
     """[[identifier, plist dict, (plist bytes, compressed size, real size, time), the same of the binary or None]]"""
     with open(path, "rb") as f:
         data = f.read()
-    data = powerpc_slice(data)
+    data = slice_of(data)
     if len(data) < HEADER.size:
         sys.exit(f"mkext: {path}: too short")
     magic, signature, length, adler, version, count, cpu, sub = HEADER.unpack_from(data)
@@ -100,7 +103,7 @@ def read_kext(path):
         for folder in (os.path.join(contents, "MacOS"), contents):
             if os.path.isfile(os.path.join(folder, name)):
                 with open(os.path.join(folder, name), "rb") as f:
-                    code = powerpc_slice(f.read())
+                    code = slice_of(f.read())
                 binary = (code, 0, len(code), int(os.path.getmtime(os.path.join(folder, name))))
                 break
         else:
@@ -126,6 +129,7 @@ def write_package(path, entries, cpu, sub):
 
 
 def main(args):
+    global cpu_type
     if len(args) == 2 and args[0] == "--list":
         for identifier, info, _, binary in read_package(args[1])[0]:
             print(identifier, info.get("CFBundleVersion", "-"), binary[2] if binary else 0)
@@ -139,6 +143,8 @@ def main(args):
                 out = args.pop(0)
             else:
                 package = args.pop(0)
+        elif a == "--arch" and args and args[0] in CPUS:
+            cpu_type = CPUS[args.pop(0)]
         elif a == "--without" and args:
             without.append(args.pop(0))
         elif a.startswith("-"):
@@ -147,8 +153,10 @@ def main(args):
             kexts.append(a)
     if not out or not (package or kexts):
         sys.exit(__doc__)
-    # CPU_TYPE_POWERPC 18, CPU_SUBTYPE_POWERPC_ALL 0
-    entries, cpu, sub = read_package(package) if package else ([], 18, 0)
+    # CPU_SUBTYPE_POWERPC_ALL 0
+    entries, cpu, sub = read_package(package) if package else ([], cpu_type, 0)
+    if cpu != cpu_type:
+        sys.exit(f"mkext: {package}: made for processor {cpu:#x}, not {cpu_type:#x}")
     for identifier in without:
         if not any(e[0] == identifier for e in entries):
             sys.exit(f"mkext: {package}: no {identifier} to leave out")

@@ -4,6 +4,8 @@ variable takes. mincore() counts pages in 64 bits.
 readv, writev, sendmsg and recvmsg hold the sum of the lengths to INT_MAX, as read, write and the rest hold their one length: what is
 below them keeps a residual count in an int.
 getattrlist() compares the size of the program's buffer in 64 bits.
+HFS makes a size or a place on the disk out of a count of blocks and the block's size in 64 bits: the size of a fork with blocks not yet
+on the disk, the journal's place, the copy of a file that is moved for a smaller volume, the zone for metadata.
 A UPL's size in the vnode pager is at most MAX_UPL_SIZE pages and is an int by an explicit cast.
 --- a/bsd/dev/dtrace/fasttrap.c
 +++ b/bsd/dev/dtrace/fasttrap.c
@@ -16,6 +18,141 @@ A UPL's size in the vnode pager is at most MAX_UPL_SIZE pages and is an int by a
  	if (fasttrap_max == 0)
  		fasttrap_max = 50000;
  #endif
+--- a/bsd/hfs/hfs_readwrite.c
++++ b/bsd/hfs/hfs_readwrite.c
+@@ -3949,8 +3949,8 @@ hfs_clonefile(struct vnode *vp, int blkstart, int blkcnt, int blksize)
+ 	uio_t auio;
+ 	int  error = 0;
+ 
+-	writebase = blkstart * blksize;
+-	copysize = blkcnt * blksize;
++	writebase = (off_t)blkstart * blksize;
++	copysize = (size_t)blkcnt * blksize;
+ 	iosize = bufsize = MIN(copysize, 128 * 1024);
+ 	offset = 0;
+ 
+--- a/bsd/hfs/hfs_vfsops.c
++++ b/bsd/hfs/hfs_vfsops.c
+@@ -317,7 +317,7 @@ hfs_mount(struct mount *mp, vnode_t devvp, user_addr_t data, vfs_context_t conte
+ 			    hfs_global_exclusive_lock_acquire(hfsmp);
+ 
+ 			    hfsmp->jnl = journal_open(hfsmp->jvp,
+-						      (hfsmp->jnl_start * HFSTOVCB(hfsmp)->blockSize) + (off_t)HFSTOVCB(hfsmp)->hfsPlusIOPosOffset,
++						      ((off_t)hfsmp->jnl_start * HFSTOVCB(hfsmp)->blockSize) + (off_t)HFSTOVCB(hfsmp)->hfsPlusIOPosOffset,
+ 						      hfsmp->jnl_size,
+ 						      hfsmp->hfs_devvp,
+ 						      hfsmp->hfs_logical_block_size,
+@@ -2622,7 +2622,7 @@ encodinghint_exit:
+ 			jnl_start = 0;
+ 			jnl_size  = 0;
+ 	    } else {
+-			jnl_start = (off_t)(hfsmp->jnl_start * HFSTOVCB(hfsmp)->blockSize) + (off_t)HFSTOVCB(hfsmp)->hfsPlusIOPosOffset;
++			jnl_start = (off_t)((off_t)hfsmp->jnl_start * HFSTOVCB(hfsmp)->blockSize) + (off_t)HFSTOVCB(hfsmp)->hfsPlusIOPosOffset;
+ 			jnl_size  = (off_t)hfsmp->jnl_size;
+ 	    }
+ 
+@@ -3622,7 +3622,7 @@ hfs_extendfs(struct hfsmount *hfsmp, u_int64_t newsize, vfs_context_t context)
+ 		 * able to grow the bitmap contiguously, or at least in the metadata
+ 		 * zone.
+ 		 */
+-		error = ExtendFileC(vcb, fp, bitmapblks * vcb->blockSize, 0,
++		error = ExtendFileC(vcb, fp, (int64_t)bitmapblks * vcb->blockSize, 0,
+ 				kEFAllMask | kEFNoClumpMask | kEFReserveMask | kEFMetadataMask,
+ 				&bytesAdded);
+ 
+@@ -4600,7 +4600,7 @@ hfs_journal_relocate_callback(void *_args)
+ 	JournalInfoBlock *jibp;
+ 
+ 	error = buf_meta_bread(hfsmp->hfs_devvp,
+-		hfsmp->vcbJinfoBlock * (hfsmp->blockSize/hfsmp->hfs_logical_block_size),
++		(daddr64_t)hfsmp->vcbJinfoBlock * (hfsmp->blockSize/hfsmp->hfs_logical_block_size),
+ 		hfsmp->blockSize, vfs_context_ucred(args->context), &bp);
+ 	if (error) {
+ 		printf("hfs_reclaim_journal_file: failed to read JIB (%d)\n", error);
+@@ -4677,7 +4677,7 @@ hfs_reclaim_journal_file(struct hfsmount *hfsmp, vfs_context_t context)
+ 		goto free_fail;
+ 	}
+ 	oldStartBlock = journal_fork.cf_extents[0].startBlock;
+-	journal_fork.cf_size = newBlockCount * hfsmp->blockSize;
++	journal_fork.cf_size = (off_t)newBlockCount * hfsmp->blockSize;
+ 	journal_fork.cf_extents[0].startBlock = newStartBlock;
+ 	journal_fork.cf_extents[0].blockCount = newBlockCount;
+ 	journal_fork.cf_blocks = newBlockCount;
+@@ -4769,14 +4769,14 @@ hfs_reclaim_journal_info_block(struct hfsmount *hfsmp, vfs_context_t context)
+ 	
+ 	/* Copy the old journal info block content to the new location */
+ 	error = buf_meta_bread(hfsmp->hfs_devvp,
+-		hfsmp->vcbJinfoBlock * (hfsmp->blockSize/hfsmp->hfs_logical_block_size),
++		(daddr64_t)hfsmp->vcbJinfoBlock * (hfsmp->blockSize/hfsmp->hfs_logical_block_size),
+ 		hfsmp->blockSize, vfs_context_ucred(context), &old_bp);
+ 	if (error) {
+ 		printf("hfs_reclaim_journal_info_block: failed to read JIB (%d)\n", error);
+ 		goto free_fail;
+ 	}
+ 	new_bp = buf_getblk(hfsmp->hfs_devvp,
+-		newBlock * (hfsmp->blockSize/hfsmp->hfs_logical_block_size),
++		(daddr64_t)newBlock * (hfsmp->blockSize/hfsmp->hfs_logical_block_size),
+ 		hfsmp->blockSize, 0, 0, BLK_META);
+ 	bcopy((char*)buf_dataptr(old_bp), (char*)buf_dataptr(new_bp), hfsmp->blockSize);
+ 	buf_brelse(old_bp);
+--- a/bsd/hfs/hfs_vfsutils.c
++++ b/bsd/hfs/hfs_vfsutils.c
+@@ -2448,7 +2448,7 @@ hfs_metadatazone_init(struct hfsmount *hfsmp)
+ 	/*
+ 	 * Add the on-disk size of allocation bitmap.
+ 	 */
+-	zonesize += hfsmp->hfs_allocation_cp->c_datafork->ff_blocks * hfsmp->blockSize;
++	zonesize += (u_int64_t)hfsmp->hfs_allocation_cp->c_datafork->ff_blocks * hfsmp->blockSize;
+ 	
+ 	/* 
+ 	 * Add space for the Journal Info Block and Journal (if they're in
+@@ -2462,7 +2462,7 @@ hfs_metadatazone_init(struct hfsmount *hfsmp)
+ 	 * Add the existing size of the Extents Overflow B-tree.
+ 	 * (It rarely grows, so don't bother reserving additional room for it.)
+ 	 */
+-	zonesize += hfsmp->hfs_extents_cp->c_datafork->ff_blocks * hfsmp->blockSize;
++	zonesize += (u_int64_t)hfsmp->hfs_extents_cp->c_datafork->ff_blocks * hfsmp->blockSize;
+ 	
+ 	/*
+ 	 * If there is an Attributes B-tree, leave room for 11 clumps worth.
+@@ -2472,7 +2472,7 @@ hfs_metadatazone_init(struct hfsmount *hfsmp)
+ 	 * us with another 3 or 4 clumps worth before we need another extent.
+ 	 */
+ 	if (hfsmp->hfs_attribute_cp) {
+-		zonesize += 11 * hfsmp->hfs_attribute_cp->c_datafork->ff_clumpsize;
++		zonesize += (u_int64_t)11 * hfsmp->hfs_attribute_cp->c_datafork->ff_clumpsize;
+ 	}
+ 	
+ 	/*
+@@ -2482,7 +2482,7 @@ hfs_metadatazone_init(struct hfsmount *hfsmp)
+ 	 * 7 to 8 clumps worth of space (depending on packages), so that leaves
+ 	 * us with another 3 or 4 clumps worth before we need another extent.
+ 	 */
+-	zonesize += 11 * hfsmp->hfs_catalog_cp->c_datafork->ff_clumpsize;
++	zonesize += (u_int64_t)11 * hfsmp->hfs_catalog_cp->c_datafork->ff_clumpsize;
+ 	
+ 	/*
+ 	 * Add space for hot file region.
+--- a/bsd/hfs/hfs_vnops.c
++++ b/bsd/hfs/hfs_vnops.c
+@@ -4060,7 +4060,7 @@ hfs_update(struct vnode *vp, __unused int waitfor)
+ 			  cp->c_datafork->ff_blocks, cp->c_datafork->ff_unallocblocks);
+ 		}
+ 		datafork.cf_blocks = (cp->c_datafork->ff_blocks - cp->c_datafork->ff_unallocblocks);
+-		datafork.cf_size   = datafork.cf_blocks * HFSTOVCB(hfsmp)->blockSize;
++		datafork.cf_size   = (off_t)datafork.cf_blocks * HFSTOVCB(hfsmp)->blockSize;
+ 		dataforkp = &datafork;
+ 	}
+ 
+@@ -4072,7 +4072,7 @@ hfs_update(struct vnode *vp, __unused int waitfor)
+ 	if (rsrcforkp && (cp->c_rsrcfork->ff_unallocblocks != 0)) {
+ 		bcopy(rsrcforkp, &rsrcfork, sizeof(rsrcfork));
+ 		rsrcfork.cf_blocks = (cp->c_rsrcfork->ff_blocks - cp->c_rsrcfork->ff_unallocblocks);
+-		rsrcfork.cf_size   = rsrcfork.cf_blocks * HFSTOVCB(hfsmp)->blockSize;
++		rsrcfork.cf_size   = (off_t)rsrcfork.cf_blocks * HFSTOVCB(hfsmp)->blockSize;
+ 		rsrcforkp = &rsrcfork;
+ 	}
+ 
 --- a/bsd/kern/kdebug.c
 +++ b/bsd/kern/kdebug.c
 @@ -1229,12 +1229,12 @@ kdbg_set_nkdbufs(unsigned int value)

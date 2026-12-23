@@ -1,9 +1,47 @@
 Values handed over by their address at another width.
 A long whose first four bytes were copied to or from a program (suword, fuword, suiword, fuiword) gave its upper half. An int whose
 address was given as that of a size_t (names copied in by namei, NFS exports, union mounts; HFS names the other way round) was written
-at eight bytes, of which the four of the int are the upper half. Each now has a variable of the width that is written.
+at eight bytes, of which the four of the int are the upper half; the RPC record mark of a network boot was read into a size_t the same
+way. Each now has a variable of the width that is written.
+hfs_catalog.c also makes a file's count of bytes read in 64 bits, as 1005 does for the rest of HFS.
 --- a/bsd/hfs/hfs_catalog.c
 +++ b/bsd/hfs/hfs_catalog.c
+@@ -201,7 +201,7 @@ cat_convertattr(
+ 		if ((hfsmp->hfc_stage == HFC_RECORDING) &&
+ 		    (attrp->ca_atime >= hfsmp->hfc_timebase)) {
+ 			datafp->cf_bytesread =
+-				recp->hfsPlusFile.dataFork.clumpSize *
++				(u_int64_t)recp->hfsPlusFile.dataFork.clumpSize *
+ 				HFSTOVCB(hfsmp)->blockSize;
+ 		} else {
+ 			datafp->cf_bytesread = 0;
+@@ -217,7 +217,7 @@ cat_convertattr(
+ 		if ((hfsmp->hfc_stage == HFC_RECORDING) &&
+ 		    (attrp->ca_atime >= hfsmp->hfc_timebase)) {
+ 			datafp->cf_bytesread =
+-				recp->hfsPlusFile.resourceFork.clumpSize *
++				(u_int64_t)recp->hfsPlusFile.resourceFork.clumpSize *
+ 				HFSTOVCB(hfsmp)->blockSize;
+ 		} else {
+ 			datafp->cf_bytesread = 0;
+@@ -718,7 +718,7 @@ cat_lookupbykey(struct hfsmount *hfsmp, CatalogKey *keyp, int allow_system_files
+ 			if ((hfsmp->hfc_stage == HFC_RECORDING) &&
+ 			    (to_bsd_time(recp->hfsPlusFile.accessDate) >= hfsmp->hfc_timebase)) {
+ 				forkp->cf_bytesread =
+-					recp->hfsPlusFile.resourceFork.clumpSize *
++					(u_int64_t)recp->hfsPlusFile.resourceFork.clumpSize *
+ 					HFSTOVCB(hfsmp)->blockSize;
+ 			} else {
+ 				forkp->cf_bytesread = 0;
+@@ -737,7 +737,7 @@ cat_lookupbykey(struct hfsmount *hfsmp, CatalogKey *keyp, int allow_system_files
+ 			if ((hfsmp->hfc_stage == HFC_RECORDING) &&
+ 			    (to_bsd_time(recp->hfsPlusFile.accessDate) >= hfsmp->hfc_timebase)) {
+ 				forkp->cf_bytesread =
+-					recp->hfsPlusFile.dataFork.clumpSize *
++					(u_int64_t)recp->hfsPlusFile.dataFork.clumpSize *
+ 					HFSTOVCB(hfsmp)->blockSize;
+ 			} else {
+ 				forkp->cf_bytesread = 0;
 @@ -2817,13 +2817,15 @@ encodestr:
  			 * with is_link.
  			 */
@@ -88,6 +126,27 @@ at eight bytes, of which the four of the int are the upper half. Each now has a 
  	bzero(vcp + size, len - size);
  
  #ifdef UNION_DIAGNOSTIC
+--- a/bsd/nfs/krpc_subr.c
++++ b/bsd/nfs/krpc_subr.c
+@@ -401,7 +401,8 @@ krpc_call(sa, sotype, prog, vers, func, data, from_p)
+ 			if (sotype == SOCK_STREAM) {
+ 				int maxretries = 60;
+ 				struct iovec aio;
+-				aio.iov_base = &len;
++				u_int32_t record;	/* the record mark: 32 bits */
++				aio.iov_base = &record;
+ 				aio.iov_len = sizeof(u_int32_t);
+ 				bzero(&msg, sizeof(msg));
+ 				msg.msg_iov = &aio;
+@@ -420,7 +421,7 @@ krpc_call(sa, sotype, prog, vers, func, data, from_p)
+ 				}
+ 				if (error)
+ 					goto out;
+-				len = ntohl(len) & ~0x80000000;
++				len = ntohl(record) & ~0x80000000;
+ 				/*
+ 				 * This is SERIOUS! We are out of sync with the sender
+ 				 * and forcing a disconnect/reconnect is all I can do.
 --- a/bsd/nfs/nfs_subs.c
 +++ b/bsd/nfs/nfs_subs.c
 @@ -2167,7 +2167,8 @@ void enablequotas(struct mount *mp, vfs_context_t ctx); // XXX

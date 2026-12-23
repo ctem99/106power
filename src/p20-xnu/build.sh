@@ -1,5 +1,5 @@
 #!/bin/bash
-# P20: compiles osfmk, libkern and pexpert of tag xnu-1504.15.3 for 64-bit PowerPC on this Mac: RELEASE PPC with -arch ppc64,
+# P20: compiles osfmk, libkern, pexpert, iokit and libsa of tag xnu-1504.15.3 for 64-bit PowerPC on this Mac: RELEASE PPC with -arch ppc64,
 # by the tag's own makefiles, headers, MIG and config, with the tools of src/p6-xnu/tools.sh and src/p20-xnu/patches/*.patch
 # (patch -p1 -F0, in name order). No kernel is linked: osfmk/ppc and osfmk/chud/ppc, the machine's own part, are left out of
 # the list of files (osfmk/conf/files.ppc) in the work copy, and with them assym.s, which is made from osfmk/ppc.
@@ -78,7 +78,7 @@ for target in exporthdrs all; do
   (cd "$src" && env -i HOME="$HOME" TMPDIR="$tmp/t" LC_ALL=C TZ=UTC MACOSX_DEPLOYMENT_TARGET=10.6 \
     PATH="$tools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin" SRCROOT="$src" OBJROOT="$obj" SYMROOT="$sym" DSTROOT="$dir/dst" \
     /usr/bin/make ${XNU_BUILD_KEEP:+-k} "${args[@]}" WERROR= MAKEJOBS="--jobs=$jobs" TARGET_CONFIGS="RELEASE PPC DEFAULT" \
-    $([ $target = exporthdrs ] || echo CONFIG_SUBDIRS= CONFIG_SUBDIRS_PPC=) ALL_SUBDIRS="$([ $target = exporthdrs ] && echo iokit osfmk bsd pexpert libkern libsa security || echo osfmk libkern pexpert ${XNU_BUILD_BSD:+bsd security})" \
+    $([ $target = exporthdrs ] || echo CONFIG_SUBDIRS= CONFIG_SUBDIRS_PPC=) ALL_SUBDIRS="$([ $target = exporthdrs ] && echo iokit osfmk bsd pexpert libkern libsa security || echo osfmk libkern pexpert iokit libsa ${XNU_BUILD_BSD:+bsd security})" \
     $target) > "$dir/$target.log" 2>&1 || { rc=1; [ -n "${XNU_BUILD_KEEP:-}" ] || break; }
 done
 cat "$dir/exporthdrs.log" "$dir/all.log" > "$dir/build.log" 2> /dev/null || true

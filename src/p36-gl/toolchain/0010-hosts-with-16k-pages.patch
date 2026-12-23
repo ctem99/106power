@@ -1,0 +1,46 @@
+cctools and ld64 on a host with 16 KB pages (Apple Silicon): libtool and ranlib gave back pages that still held words to be
+written, and ld64 mapped a part of a fat file at a place that is a multiple of 4 KB only.
+
+diff -ru a/cctools/ld64/src/ld/InputFiles.cpp b/cctools/ld64/src/ld/InputFiles.cpp
+--- a/cctools/ld64/src/ld/InputFiles.cpp	2026-12-23 12:51:48
++++ b/cctools/ld64/src/ld/InputFiles.cpp	2026-12-23 12:51:48
+@@ -283,7 +283,7 @@
+ 			// if requested architecture is page aligned within fat file, then remap just that portion of file
+ 			// ld64-port: remapping the file on Cygwin fails for an unknown reason, so always go the alternative way there
+ #ifndef __CYGWIN__
+-			if ( (fileOffset & 0x00000FFF) == 0 ) {
++			if ( (fileOffset & (::getpagesize()-1)) == 0 ) {
+ 				// unmap whole file
+ 				munmap((caddr_t)p, info.fileLen);
+ 				// re-map just part we need
+diff -ru a/cctools/misc/libtool.c b/cctools/misc/libtool.c
+--- a/cctools/misc/libtool.c	2026-12-23 12:51:48
++++ b/cctools/misc/libtool.c	2026-12-23 12:51:48
+@@ -3110,9 +3110,10 @@
+ 	    if(write(fd, library + write_offset, write_size) !=
+ 	       (int)write_size)
+ 		system_fatal("can't write to output file");
+-	    if((r = vm_deallocate(mach_task_self(), (vm_address_t)(library +
+-				  write_offset), write_size)) != KERN_SUCCESS)
+-		mach_fatal(r, "can't vm_deallocate() buffer for output file");
++	    /*
++	     * The pages stay until the program ends: the host's can be larger
++	     * than host_pagesize, and hold words not yet written.
++	     */
+ 	}
+ #ifdef DEBUG
+ 	else{
+@@ -3174,9 +3175,10 @@
+ 	    if(write(fd, library + write_offset, write_size) !=
+ 	       (int)write_size)
+ 		system_fatal("can't write to output file");
+-	    if((r = vm_deallocate(mach_task_self(), (vm_address_t)(library +
+-				  write_offset), write_size)) != KERN_SUCCESS)
+-		mach_fatal(r, "can't vm_deallocate() buffer for output file");
++	    /*
++	     * The pages stay until the program ends: the host's can be larger
++	     * than host_pagesize, and hold words not yet written.
++	     */
+ 	}
+ 	output_blocks = NULL;
+ }

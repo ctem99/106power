@@ -1,0 +1,651 @@
+The memory descriptors, the cursors, IODMACommand and the pages it copies through, in 64 bits.
+A length is IOByteCount, 64 bits, throughout. What a routine below takes in 32 bits (copypv, the cache operations, an upl) is done
+in pieces of at most 1 GiB; what cannot be cut (a descriptor of more than 2^32 pages, an OSData above 4 GiB) is refused and not
+shortened. A cursor writes a segment as wide as IOPhysicalAddress is.
+A device with addresses of 32 bits gets copies below 4 GiB from IODMACommand, which asks vm_page_alloc_list for them with KMA_LOMEM.
+On ppc nothing had told vm_page_grablo that memory reaches above 4 GiB, so it gave any page, the command refused it, and such a
+device could do no transfer: ppc_vm_init now keeps low pages as i386_vm_init does, where a bank ends above 4 GiB.
+Not here: the 512 MiB that one descriptor may wire (kIOMaximumMappedIOByteCount), and an upl's size of 32 bits.
+
+diff --git a/iokit/Kernel/IODMACommand.cpp b/iokit/Kernel/IODMACommand.cpp
+index 444abf7..2e2b951 100644
+--- a/iokit/Kernel/IODMACommand.cpp
++++ b/iokit/Kernel/IODMACommand.cpp
+@@ -308,10 +308,10 @@ IODMACommand::segmentOp(
+ 			void         *segments,
+ 			UInt32        segmentIndex)
+ {
+-    IOOptionBits op = (uintptr_t) reference;
++    IOOptionBits op = (IOOptionBits) (uintptr_t) reference;
+     addr64_t     maxPhys, address;
+     uint64_t     length;
+-    uint32_t     numPages;
++    ppnum_t      numPages;
+ 
+     IODMACommandInternal * state = target->reserved;
+ 
+@@ -367,7 +367,7 @@ IODMACommand::segmentOp(
+ 	if (kWalkPrepare & op)
+ 	{
+ 	    lastPage = state->fCopyNext;
+-	    for (IOItemCount idx = 0; idx < numPages; idx++)
++	    for (ppnum_t idx = 0; idx < numPages; idx++)
+ 	    {
+ 		vm_page_set_offset(lastPage, atop_64(address) + idx);
+ 		lastPage = vm_page_get_next(lastPage);
+@@ -377,7 +377,7 @@ IODMACommand::segmentOp(
+ 	if (!lastPage || SHOULD_COPY_DIR(op, target->fMDSummary.fDirection))
+ 	{
+ 	    lastPage = state->fCopyNext;
+-	    for (IOItemCount idx = 0; idx < numPages; idx++)
++	    for (ppnum_t idx = 0; idx < numPages; idx++)
+ 	    {
+ 		if (SHOULD_COPY_DIR(op, target->fMDSummary.fDirection))
+ 		{
+@@ -399,12 +399,12 @@ IODMACommand::segmentOp(
+ 
+ 		    if (kWalkSyncIn & op)
+ 		    { // cppvNoModSnk
+-			copypv(remapAddr, address, chunk,
++			copypv(remapAddr, address, (unsigned int) chunk,
+ 					cppvPsnk | cppvFsnk | cppvPsrc | cppvNoRefSrc );
+ 		    }
+ 		    else
+ 		    {
+-			copypv(address, remapAddr, chunk,
++			copypv(address, remapAddr, (unsigned int) chunk,
+ 					cppvPsnk | cppvFsnk | cppvPsrc | cppvNoRefSrc );
+ 		    }
+ 		    address += chunk;
+@@ -463,7 +463,8 @@ IODMACommand::walkAll(UInt8 op)
+ 	    if (!state->fDoubleBuffer)
+ 	    {
+ 		kern_return_t kr;
+-		kr = vm_page_alloc_list(state->fCopyPageCount, 
++		kr = (state->fCopyPageCount > 0x7fffffff) ? KERN_RESOURCE_SHORTAGE
++			: vm_page_alloc_list((int) state->fCopyPageCount, 
+ 					KMA_LOMEM | KMA_NOPAGEWAIT, &mapBase);
+ 		if (KERN_SUCCESS != kr)
+ 		{
+@@ -506,7 +507,7 @@ IODMACommand::walkAll(UInt8 op)
+ 	{
+ 	    state->fLocalMapperPageCount = atop_64(round_page(
+ 	    	    state->fPreparedLength + ((state->fPreparedOffset + fMDSummary.fPageAlign) & page_mask)));
+-	    state->fLocalMapperPageAlloc = fMapper->iovmAllocDMACommand(this, state->fLocalMapperPageCount);
++	    state->fLocalMapperPageAlloc = fMapper->iovmAllocDMACommand(this, (IOItemCount) state->fLocalMapperPageCount);
+ 	    state->fMapContig = true;
+ 	}
+     }
+@@ -555,7 +556,7 @@ IODMACommand::walkAll(UInt8 op)
+     {
+     	if (state->fLocalMapperPageAlloc)
+     	{
+-	    fMapper->iovmFreeDMACommand(this, state->fLocalMapperPageAlloc, state->fLocalMapperPageCount);
++	    fMapper->iovmFreeDMACommand(this, state->fLocalMapperPageAlloc, (IOItemCount) state->fLocalMapperPageCount);
+ 	    state->fLocalMapperPageAlloc = 0;
+ 	    state->fLocalMapperPageCount = 0;
+ 	}
+@@ -711,7 +712,7 @@ IODMACommand::prepare(UInt64 offset, UInt64 length, bool flushCache, bool synchr
+ 
+ 	state->fSourceAlignMask = fAlignMask;
+ 	if (state->fLocalMapper)
+-	    state->fSourceAlignMask &= page_mask;
++	    state->fSourceAlignMask &= (UInt32) page_mask;
+ 	
+ 	state->fCursor = state->fIterateOnly
+ 			|| (!state->fCheckAddressing
+@@ -854,14 +855,18 @@ IODMACommand::transferSegment(void   *reference,
+ 	    ioAddr += copyLen;
+ 	}
+ 
++	// copypv() takes its size in 32 bits; the loop comes back for the rest
++	if (copyLen > (1024*1024*1024))
++	    copyLen = (1024*1024*1024);
++
+ 	switch (context->op)
+ 	{
+ 	    case kIODMACommandTransferOpReadBytes:
+-		copypv(cpuAddr, context->bufferOffset + (addr64_t) context->buffer, copyLen,
++		copypv(cpuAddr, context->bufferOffset + (addr64_t) context->buffer, (unsigned int) copyLen,
+ 				    cppvPsrc | cppvNoRefSrc | cppvFsnk | cppvKmap);
+ 		break;
+ 	    case kIODMACommandTransferOpWriteBytes:
+-		copypv(context->bufferOffset + (addr64_t) context->buffer, cpuAddr, copyLen,
++		copypv(context->bufferOffset + (addr64_t) context->buffer, cpuAddr, (unsigned int) copyLen,
+ 				cppvPsnk | cppvFsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap);
+ 		break;
+ 	}
+@@ -1178,8 +1183,8 @@ bool
+ IODMACommand::OutputBig32(IODMACommand *,
+ 	Segment64 segment, void *vSegList, UInt32 outSegIndex)
+ {
+-    const UInt offAddr = outSegIndex * sizeof(Segment32);
+-    const UInt offLen  = offAddr + sizeof(UInt32);
++    const UInt offAddr = (UInt) (outSegIndex * sizeof(Segment32));
++    const UInt offLen  = (UInt) (offAddr + sizeof(UInt32));
+     OSWriteBigInt32(vSegList, offAddr, (UInt32) segment.fIOVMAddr);
+     OSWriteBigInt32(vSegList, offLen,  (UInt32) segment.fLength);
+     return true;
+@@ -1189,8 +1194,8 @@ bool
+ IODMACommand::OutputLittle32(IODMACommand *,
+ 	Segment64 segment, void *vSegList, UInt32 outSegIndex)
+ {
+-    const UInt offAddr = outSegIndex * sizeof(Segment32);
+-    const UInt offLen  = offAddr + sizeof(UInt32);
++    const UInt offAddr = (UInt) (outSegIndex * sizeof(Segment32));
++    const UInt offLen  = (UInt) (offAddr + sizeof(UInt32));
+     OSWriteLittleInt32(vSegList, offAddr, (UInt32) segment.fIOVMAddr);
+     OSWriteLittleInt32(vSegList, offLen,  (UInt32) segment.fLength);
+     return true;
+@@ -1209,8 +1214,8 @@ bool
+ IODMACommand::OutputBig64(IODMACommand *,
+ 	Segment64 segment, void *vSegList, UInt32 outSegIndex)
+ {
+-    const UInt offAddr = outSegIndex * sizeof(Segment64);
+-    const UInt offLen  = offAddr + sizeof(UInt64);
++    const UInt offAddr = (UInt) (outSegIndex * sizeof(Segment64));
++    const UInt offLen  = (UInt) (offAddr + sizeof(UInt64));
+     OSWriteBigInt64(vSegList, offAddr, (UInt64) segment.fIOVMAddr);
+     OSWriteBigInt64(vSegList, offLen,  (UInt64) segment.fLength);
+     return true;
+@@ -1220,8 +1225,8 @@ bool
+ IODMACommand::OutputLittle64(IODMACommand *,
+ 	Segment64 segment, void *vSegList, UInt32 outSegIndex)
+ {
+-    const UInt offAddr = outSegIndex * sizeof(Segment64);
+-    const UInt offLen  = offAddr + sizeof(UInt64);
++    const UInt offAddr = (UInt) (outSegIndex * sizeof(Segment64));
++    const UInt offLen  = (UInt) (offAddr + sizeof(UInt64));
+     OSWriteLittleInt64(vSegList, offAddr, (UInt64) segment.fIOVMAddr);
+     OSWriteLittleInt64(vSegList, offLen,  (UInt64) segment.fLength);
+     return true;
+diff --git a/iokit/Kernel/IOMapper.cpp b/iokit/Kernel/IOMapper.cpp
+index 23b0db1..59b9e9b 100644
+--- a/iokit/Kernel/IOMapper.cpp
++++ b/iokit/Kernel/IOMapper.cpp
+@@ -101,7 +101,7 @@ bool IOMapper::allocTable(IOByteCount size)
+ {
+     assert(!fTable);
+ 
+-    fTableSize = size;
++    fTableSize = (UInt32) size;
+     fTableHandle = NewARTTable(size, &fTable, &fTablePhys);
+     return fTableHandle != 0;
+ }
+diff --git a/iokit/Kernel/IOMemoryCursor.cpp b/iokit/Kernel/IOMemoryCursor.cpp
+index 36a1500..d64afce 100644
+--- a/iokit/Kernel/IOMemoryCursor.cpp
++++ b/iokit/Kernel/IOMemoryCursor.cpp
+@@ -113,8 +113,9 @@ IOMemoryCursor::genPhysicalSegments(IOMemoryDescriptor *inDescriptor,
+     if (!inMaxSegments)
+         return 0;
+ 
+-    if (!inMaxTransferSize)
+-        inMaxTransferSize = maxTransferSize;
++    IOPhysicalLength maxTransfer = inMaxTransferSize;
++    if (!maxTransfer)
++        maxTransfer = maxTransferSize;
+ 
+     /*
+      * Iterate over the packet, translating segments where allowed
+@@ -124,7 +125,7 @@ IOMemoryCursor::genPhysicalSegments(IOMemoryDescriptor *inDescriptor,
+      */
+     PhysicalSegment curSeg = { 0, 0 };
+     UInt curSegIndex = 0;
+-    UInt curTransferSize = 0;
++    IOPhysicalLength curTransferSize = 0;
+     IOByteCount inDescriptorLength = inDescriptor->getLength();
+     PhysicalSegment seg = { 0, 0 };
+ 
+@@ -162,10 +163,10 @@ IOMemoryCursor::genPhysicalSegments(IOMemoryDescriptor *inDescriptor,
+                 curSeg.length -= seg.length;
+             }
+ 
+-            if ((curTransferSize >= inMaxTransferSize))
++            if ((curTransferSize >= maxTransfer))
+             {
+-                curSeg.length -= curTransferSize - inMaxTransferSize;
+-                curTransferSize = inMaxTransferSize;
++                curSeg.length -= curTransferSize - maxTransfer;
++                curTransferSize = maxTransfer;
+                 break;
+             }
+         }
+@@ -244,8 +245,13 @@ IOBigMemoryCursor::outputSegment(PhysicalSegment inSegment,
+     IOPhysicalAddress * segment;
+ 
+     segment = &((PhysicalSegment *) inSegments)[inSegmentIndex].location;
++#if IOPhysSize == 64
++    OSWriteBigInt64(segment, 0, inSegment.location);
++    OSWriteBigInt64(segment, sizeof(IOPhysicalAddress), inSegment.length);
++#else
+     OSWriteBigInt(segment, 0, inSegment.location);
+     OSWriteBigInt(segment, sizeof(IOPhysicalAddress), inSegment.length);
++#endif
+ }
+ 
+ IOBigMemoryCursor *
+@@ -291,8 +297,13 @@ IOLittleMemoryCursor::outputSegment(PhysicalSegment inSegment,
+     IOPhysicalAddress * segment;
+ 
+     segment = &((PhysicalSegment *) inSegments)[inSegmentIndex].location;
++#if IOPhysSize == 64
++    OSWriteLittleInt64(segment, 0, inSegment.location);
++    OSWriteLittleInt64(segment, sizeof(IOPhysicalAddress), inSegment.length);
++#else
+     OSWriteLittleInt(segment, 0, inSegment.location);
+     OSWriteLittleInt(segment, sizeof(IOPhysicalAddress), inSegment.length);
++#endif
+ }
+ 
+ IOLittleMemoryCursor *
+@@ -345,8 +356,9 @@ IODBDMAMemoryCursor::outputSegment(PhysicalSegment inSegment,
+ 
+     segment = &((IODBDMADescriptor *) inSegments)[inSegmentIndex];
+ 
+-    // Write location into address field
+-    OSWriteSwapInt32((UInt32 *) segment, 4, inSegment.location);
++    // Write location into address field; the controller has 32 bits for it
++    assert((inSegment.location + inSegment.length - 1) <= 0xffffffffULL);
++    OSWriteSwapInt32((UInt32 *) segment, 4, (UInt32) inSegment.location);
+ 
+     // Write count into 1st two bytes of operation field.
+     // DO NOT touch rest of operation field as it should contain a STOP command.
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+index a46021e..bcee0b6 100644
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -95,7 +95,7 @@ kern_return_t
+ memory_object_iopl_request(
+ 	ipc_port_t		port,
+ 	memory_object_offset_t	offset,
+-	vm_size_t		*upl_size,
++	upl_size_t		*upl_size,
+ 	upl_t			*upl_ptr,
+ 	upl_page_info_array_t	user_page_list,
+ 	unsigned int		*page_list_count,
+@@ -158,7 +158,7 @@ struct typePersMDData
+ struct ioPLBlock {
+     upl_t fIOPL;
+     vm_address_t fPageInfo;   // Pointer to page list or index into it
+-    uint32_t fIOMDOffset;	    // The offset of this iopl in descriptor
++    IOByteCount fIOMDOffset;	    // The offset of this iopl in descriptor
+     ppnum_t fMappedBase;	    // Page number of first page in this iopl
+     unsigned int fPageOffset;	    // Offset within first page of iopl
+     unsigned int fFlags;	    // Flags
+@@ -179,10 +179,14 @@ struct ioGMDData {
+ #define getDataP(osd)	((ioGMDData *) (osd)->getBytesNoCopy())
+ #define getIOPLList(d)	((ioPLBlock *) &(d->fPageList[d->fPageCnt]))
+ #define getNumIOPL(osd, d)	\
+-    (((osd)->getLength() - ((char *) getIOPLList(d) - (char *) d)) / sizeof(ioPLBlock))
++    ((UInt) (((osd)->getLength() - ((char *) getIOPLList(d) - (char *) d)) / sizeof(ioPLBlock)))
+ #define getPageList(d)	(&(d->fPageList[0]))
+ #define computeDataSize(p, u) \
+-    (sizeof(ioGMDData) + p * sizeof(upl_page_info_t) + u * sizeof(ioPLBlock))
++    (sizeof(ioGMDData) + (vm_size_t)(p) * sizeof(upl_page_info_t) + (vm_size_t)(u) * sizeof(ioPLBlock))
++
++// copypv() and the cache operations take their size in 32 bits; a segment may be
++// longer, and the loops around them come back for the rest
++#define kIOMaximumCopyByteCount	(1024*1024*1024)
+ 
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+@@ -490,7 +494,7 @@ void *IOGeneralMemoryDescriptor::createNamedEntry()
+     getAddrLenForInd(range0Addr, range0Len, type, _ranges, 0);
+     range0Addr = trunc_page_64(range0Addr);
+ 
+-    vm_size_t size = ptoa_32(_pages);
++    vm_size_t size = ptoa_64(_pages);
+     vm_address_t kernelPage = (vm_address_t) range0Addr;
+ 
+     vm_map_t theMap = ((_task == kernel_task)
+@@ -790,7 +794,7 @@ IOGeneralMemoryDescriptor::initWithOptions(void *	buffers,
+  //       _wireCount++;	// UPLs start out life wired
+ 
+         _length    = count;
+-        _pages    += atop_32(offset + count + PAGE_MASK) - atop_32(offset);
++        _pages    += (unsigned int) (atop_64((UInt64) offset + count + PAGE_MASK) - atop_64(offset));
+ 
+         ioPLBlock iopl;
+         iopl.fIOPL = (upl_t) buffers;
+@@ -807,7 +811,7 @@ IOGeneralMemoryDescriptor::initWithOptions(void *	buffers,
+ 
+         if (!pageList->device) {
+             // Pre-compute the offset into the UPL's page list
+-            pageList = &pageList[atop_32(offset)];
++            pageList = &pageList[atop_64(offset)];
+             offset &= PAGE_MASK;
+             if (mapper) {
+                 iopl.fMappedBase = mapper->iovmAlloc(_pages);
+@@ -891,8 +895,8 @@ IOGeneralMemoryDescriptor::initWithOptions(void *	buffers,
+ 
+ 	// Find starting address within the vector of ranges
+ 	Ranges vec = _ranges;
+-	UInt32 length = 0;
+-	UInt32 pages = 0;
++	IOByteCount length = 0;
++	UInt64 pages = 0;
+ 	for (unsigned ind = 0; ind < count;  ind++) {
+ 	    user_addr_t addr;
+ 	    IOPhysicalLength len;
+@@ -901,7 +905,7 @@ IOGeneralMemoryDescriptor::initWithOptions(void *	buffers,
+ 	    getAddrLenForInd(addr, len, type, vec, ind);
+ 	    pages += (atop_64(addr + len + PAGE_MASK) - atop_64(addr));
+ 	    len += length;
+-	    assert(len >= length);	// Check for 32 bit wrap around
++	    assert(len >= length);	// Check for wrap around
+ 	    length = len;
+ 
+ 	    if ((kIOMemoryTypePhysical == type) || (kIOMemoryTypePhysical64 == type))
+@@ -911,8 +915,10 @@ IOGeneralMemoryDescriptor::initWithOptions(void *	buffers,
+ 		    _highestPage = highPage;
+ 	    }
+ 	} 
++	if (pages > 0xffffffffU)
++	    return false;
+ 	_length      = length;
+-	_pages       = pages;
++	_pages       = (unsigned int) pages;
+ 	_rangesCount = count;
+ 
+         // Auto-prepare memory at creation time.
+@@ -921,14 +927,18 @@ IOGeneralMemoryDescriptor::initWithOptions(void *	buffers,
+             _wireCount++;	// Physical MDs are, by definition, wired
+         else { /* kIOMemoryTypeVirtual | kIOMemoryTypeVirtual64 | kIOMemoryTypeUIO */
+             ioGMDData *dataP;
+-            unsigned dataSize = computeDataSize(_pages, /* upls */ count * 2);
++            vm_size_t dataSize = computeDataSize(_pages, /* upls */ count * 2);
++
++            // an OSData holds what 32 bits count
++            if (dataSize > 0xffffffffU)
++                return false;
+ 
+             if (!_memoryEntries) {
+-                _memoryEntries = OSData::withCapacity(dataSize);
++                _memoryEntries = OSData::withCapacity((unsigned int) dataSize);
+                 if (!_memoryEntries)
+ 		    return false;
+             }
+-            else if (!_memoryEntries->initWithCapacity(dataSize))
++            else if (!_memoryEntries->initWithCapacity((unsigned int) dataSize))
+                 return false;
+     
+             _memoryEntries->appendBytes(0, sizeof(ioGMDData));
+@@ -1091,7 +1101,10 @@ IOByteCount IOMemoryDescriptor::readBytes
+         if (srcLen > remaining)
+             srcLen = remaining;
+ 
+-        copypv(srcAddr64, dstAddr, srcLen,
++        if (srcLen > kIOMaximumCopyByteCount)
++            srcLen = kIOMaximumCopyByteCount;
++
++        copypv(srcAddr64, dstAddr, (unsigned int) srcLen,
+                             cppvPsrc | cppvNoRefSrc | cppvFsnk | cppvKmap);
+ 
+         dstAddr   += srcLen;
+@@ -1139,7 +1152,10 @@ IOByteCount IOMemoryDescriptor::writeBytes
+         if (dstLen > remaining)
+             dstLen = remaining;
+ 
+-        copypv(srcAddr, (addr64_t) dstAddr64, dstLen,
++        if (dstLen > kIOMaximumCopyByteCount)
++            dstLen = kIOMaximumCopyByteCount;
++
++        copypv(srcAddr, (addr64_t) dstAddr64, (unsigned int) dstLen,
+                             cppvPsnk | cppvFsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap);
+ 
+         srcAddr   += dstLen;
+@@ -1183,7 +1199,7 @@ IOGeneralMemoryDescriptor::getPreparationID( void )
+ 
+     if (kIOPreparationIDUnprepared == dataP->fPreparationID)
+     {
+-#if defined(__ppc__ )
++#if defined(__ppc__ ) && !defined(__LP64__)
+     	dataP->fPreparationID = gIOMDPreparationID++;
+ #else
+ 	dataP->fPreparationID = OSIncrementAtomic64(&gIOMDPreparationID);
+@@ -1249,9 +1265,9 @@ IOReturn IOGeneralMemoryDescriptor::dmaCommandOperation(DMACommandOps op, void *
+     // Get the next segment
+     struct InternalState {
+ 	IOMDDMAWalkSegmentArgs fIO;
+-	UInt fOffset2Index;
++	IOByteCount fOffset2Index;
+ 	UInt fIndex;
+-	UInt fNextOffset;
++	IOByteCount fNextOffset;
+     } *isP;
+ 
+     // Find the next segment
+@@ -1259,22 +1275,23 @@ IOReturn IOGeneralMemoryDescriptor::dmaCommandOperation(DMACommandOps op, void *
+ 	return kIOReturnUnderrun;
+ 
+     isP = (InternalState *) vData;
+-    UInt offset = isP->fIO.fOffset;
++    IOByteCount offset = isP->fIO.fOffset;
+     bool mapped = isP->fIO.fMapped;
+ 
+     if (offset >= _length)
+ 	return (offset == _length)? kIOReturnOverrun : kIOReturnInternalError;
+ 
+     // Validate the previous offset
+-    UInt ind, off2Ind = isP->fOffset2Index;
++    UInt ind;
++    IOByteCount off2Ind = isP->fOffset2Index;
+     if ((kIOMDFirstSegment != op) 
+ 	&& offset 
+ 	&& (offset == isP->fNextOffset || off2Ind <= offset))
+ 	ind = isP->fIndex;
+     else
+-	ind = off2Ind = 0;	// Start from beginning
++	off2Ind = ind = 0;	// Start from beginning
+ 
+-    UInt length;
++    IOByteCount length;
+     UInt64 address;
+     if ( (_flags & kIOMemoryTypeMask) == kIOMemoryTypePhysical) {
+ 
+@@ -1390,7 +1407,7 @@ IOReturn IOGeneralMemoryDescriptor::dmaCommandOperation(DMACommandOps op, void *
+ 	}
+ 
+ 	// Now we need compute the index into the pageList
+-	UInt pageInd = atop_32(offset);
++	UInt pageInd = (UInt) atop_64(offset);
+ 	offset &= PAGE_MASK;
+ 
+ 	// Compute the starting address of this segment
+@@ -1899,7 +1916,10 @@ IOReturn IOMemoryDescriptor::performOperation( IOOptionBits options,
+         if (dstLen > remaining)
+             dstLen = remaining;
+ 
+-	(*func)(dstAddr64, dstLen);
++        if (dstLen > kIOMaximumCopyByteCount)
++            dstLen = kIOMaximumCopyByteCount;
++
++	(*func)(dstAddr64, (unsigned int) dstLen);
+ 
+         offset    += dstLen;
+         remaining -= dstLen;
+@@ -1933,7 +1953,7 @@ io_get_kernel_static_upl(
+     ppnum_t phys;
+     ppnum_t highestPage = 0;
+ 
+-    pageCount = atop_32(*upl_size);
++    pageCount = (unsigned int) atop_64(*upl_size);
+     if (pageCount > *count)
+ 	pageCount = *count;
+ 
+@@ -1981,7 +2001,7 @@ IOReturn IOGeneralMemoryDescriptor::wireVirtual(IODirection forDirection)
+ 
+     // Note that appendBytes(NULL) zeros the data up to the
+     // desired length.
+-    _memoryEntries->appendBytes(0, dataP->fPageCnt * sizeof(upl_page_info_t));
++    _memoryEntries->appendBytes(0, (unsigned int) (dataP->fPageCnt * sizeof(upl_page_info_t)));
+     dataP = 0;	// May no longer be valid so lets not get tempted.
+ 
+     if (forDirection == kIODirectionNone)
+@@ -2028,7 +2048,7 @@ IOReturn IOGeneralMemoryDescriptor::wireVirtual(IODirection forDirection)
+ 
+ 	// Get the startPage address and length of vec[range]
+ 	getAddrLenForInd(startPage, numBytes, type, vec, range);
+-	iopl.fPageOffset = startPage & PAGE_MASK;
++	iopl.fPageOffset = (unsigned int) (startPage & PAGE_MASK);
+ 	numBytes += iopl.fPageOffset;
+ 	startPage = trunc_page_64(startPage);
+ 
+@@ -2056,7 +2076,12 @@ IOReturn IOGeneralMemoryDescriptor::wireVirtual(IODirection forDirection)
+             upl_page_list_ptr_t baseInfo = &pageInfo[pageIndex];
+ 
+             vm_size_t ioplSize = round_page(numBytes);
+-            unsigned int numPageInfo = atop_32(ioplSize);
++	    // the size of a upl has 32 bits: a longer range takes several, with the
++	    // loop below
++	    if (ioplSize > trunc_page_32(0xffffffffU))
++		ioplSize = trunc_page_32(0xffffffffU);
++	    upl_size_t uplSize = (upl_size_t) ioplSize;
++            unsigned int numPageInfo = atop_32(uplSize);
+ 
+ 	    if (theMap == kernel_map && kernelStart < io_kernel_static_end) {
+ 		error = io_get_kernel_static_upl(theMap, 
+@@ -2069,8 +2094,8 @@ IOReturn IOGeneralMemoryDescriptor::wireVirtual(IODirection forDirection)
+ 	    }
+ 	    else if (sharedMem) {
+ 		error = memory_object_iopl_request(sharedMem, 
+-						ptoa_32(pageIndex),
+-						&ioplSize,
++						ptoa_64(pageIndex),
++						&uplSize,
+ 						&iopl.fIOPL,
+ 						baseInfo,
+ 						&numPageInfo,
+@@ -2080,12 +2105,14 @@ IOReturn IOGeneralMemoryDescriptor::wireVirtual(IODirection forDirection)
+ 		assert(theMap);
+ 		error = vm_map_create_upl(theMap,
+ 						startPage,
+-						(upl_size_t*)&ioplSize,
++						&uplSize,
+ 						&iopl.fIOPL,
+ 						baseInfo,
+ 						&numPageInfo,
+ 						&ioplFlags);
+ 	    }
++	    if (!(theMap == kernel_map && kernelStart < io_kernel_static_end))
++		ioplSize = uplSize;
+ 
+             assert(ioplSize);
+             if (error != KERN_SUCCESS)
+@@ -2331,7 +2358,7 @@ IOReturn IOGeneralMemoryDescriptor::doMap(
+ 
+     if( 0 == sharedMem) {
+ 
+-        vm_size_t size = ptoa_32(_pages);
++        vm_size_t size = ptoa_64(_pages);
+ 
+         if( _task) {
+ 
+@@ -2817,7 +2844,7 @@ IOReturn IOMemoryDescriptor::doMap(
+ 	if ((kIOMapReference|kIOMapUnique) == ((kIOMapReference|kIOMapUnique) & options))
+ 	{
+ 	    upl_t	   redirUPL2;
+-	    vm_size_t      size;
++	    upl_size_t     size;
+ 	    int		   flags;
+ 
+ 	    if (!_memEntry)
+@@ -2826,7 +2853,14 @@ IOReturn IOMemoryDescriptor::doMap(
+ 		continue;
+ 	    }
+ 
+-	    size = round_page(mapping->fLength + pageOffset);
++	    // one upl takes the whole mapping's place, and its size has 32 bits
++	    if (round_page(mapping->fLength + pageOffset) > 0xffffffffU)
++	    {
++		err = kIOReturnUnsupported;
++		continue;
++	    }
++
++	    size = (upl_size_t) round_page(mapping->fLength + pageOffset);
+ 	    flags = UPL_COPYOUT_FROM | UPL_SET_INTERNAL 
+ 			| UPL_SET_LITE | UPL_SET_IO_WIRE | UPL_BLOCK_ACCESS;
+ 
+@@ -3488,10 +3522,12 @@ IOReturn IOMemoryMap::redirect(IOMemoryDescriptor * newBackingMemory,
+ 
+ 	if (!fRedirUPL)
+ 	{
+-	    vm_size_t size = round_page(fLength);
++	    upl_size_t size = (upl_size_t) round_page(fLength);
+ 	    int flags = UPL_COPYOUT_FROM | UPL_SET_INTERNAL 
+ 			| UPL_SET_LITE | UPL_SET_IO_WIRE | UPL_BLOCK_ACCESS;
+-	    if (KERN_SUCCESS != memory_object_iopl_request((ipc_port_t) fMemory->_memEntry, 0, &size, &fRedirUPL,
++	    // (what is longer than one upl can be is not redirected: doMap refuses it)
++	    if ((round_page(fLength) > 0xffffffffU)
++		|| KERN_SUCCESS != memory_object_iopl_request((ipc_port_t) fMemory->_memEntry, 0, &size, &fRedirUPL,
+ 					    NULL, NULL,
+ 					    &flags))
+ 		fRedirUPL = 0;
+diff --git a/osfmk/ppc/ppc_vm_init.c b/osfmk/ppc/ppc_vm_init.c
+index f79ae65..09f7154 100644
+--- a/osfmk/ppc/ppc_vm_init.c
++++ b/osfmk/ppc/ppc_vm_init.c
+@@ -44,6 +44,8 @@
+ #include <kern/assert.h>
+ #include <kern/cpu_number.h>
+ #include <kern/thread.h>
++#include <vm/vm_page.h>
++#include <pexpert/pexpert.h>
+ #include <console/serial_protos.h>
+ 
+ #include <ppc/proc_reg.h>
+@@ -122,6 +124,45 @@ image_end(vm_offset_t end_so_far, vm_offset_t segment_end)
+ 	return segment_end;
+ }
+ 
++/*
++ * Memory above 4 GiB is out of reach of a device whose DMA addresses have 32 bits: IODMACommand copies for it into pages that
++ * it asks for with KMA_LOMEM, and vm_page_grablo() gives any page at all until it is told that pages below matter.  Some are
++ * kept for it.  They are no limit: when they are used up it looks for others below 4 GiB.
++ */
++#define FOUR_GIB	(4ULL * 1024 * 1024 * 1024)
++#define LOW_RESERVE	(32 * 1024 * 1024)			/* Bytes kept, as i386_vm_init() has it: four times this from 15 GiB on, */
++											/* twice from 7 GiB on */
++static void
++keep_low_pages(const struct memory_list *banks)
++{
++	struct memory_piece bank;
++	uint64_t top = 0;
++	uint32_t reserve;
++	unsigned int i;
++
++	for (i = 0; i < banks->count; i++) {
++		bank = memory_handover_piece(banks, i);
++		if (bank.base + bank.size > top)
++			top = bank.base + bank.size;
++	}
++	max_valid_dma_address = FOUR_GIB;
++	max_valid_low_ppnum = (ppnum_t)(FOUR_GIB / PAGE_SIZE);
++	if (top <= FOUR_GIB)
++		return;
++	if (PE_parse_boot_argn("maxloreserve", &reserve, sizeof (reserve)))
++		vm_lopage_free_limit = (uint64_t)reserve * (1024 * 1024) / PAGE_SIZE;
++	else {
++		vm_lopage_free_limit = LOW_RESERVE / PAGE_SIZE;
++		if (max_mem >= 15ULL * 1024 * 1024 * 1024)
++			vm_lopage_free_limit *= 4;
++		else if (max_mem >= 7ULL * 1024 * 1024 * 1024)
++			vm_lopage_free_limit *= 2;
++	}
++	vm_lopage_lowater = vm_lopage_free_limit / 16;
++	vm_lopage_refill = vm_lopage_free_limit != 0;
++	vm_lopage_needed = TRUE;
++}
++
+ 
+ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ {
+@@ -173,6 +214,7 @@ void ppc_vm_init(uint64_t mem_limit, boot_args *args)
+ 
+ 	mem_size = max_mem;														/* Get size of memory */
+ 	sane_size = max_mem;													/* All of it is addressable */
++	keep_low_pages(&banks);
+ 
+ 	/*
+ 	 * Now retrieve addresses for end, edata, and etext 

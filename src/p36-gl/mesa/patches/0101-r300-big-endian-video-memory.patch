@@ -1,0 +1,36 @@
+From: 106power
+Subject: [PATCH] r300: on a big-endian processor reach textures in video memory by a copy
+
+Origin: 106power P36
+Applies to: Mesa 26.2.4 (https://archive.mesa3d.org/mesa-26.2.4.tar.xz), MIT licence, after Firebrand's patches
+
+The processor's window on the card's memory exchanges the bytes of 32-bit words
+(SURFACE_CNTL), for the picture on the screen. A texel of 16 or 8 bits written
+there lands in another place of its word. Memory of the system has no such
+exchange, and the card turns what it reads and writes there by the size of a
+texel (TXO_ENDIAN, COLOR_ENDIAN), so a texture in video memory is filled and
+read through one in system memory, as a tiled one is on every processor.
+---
+--- a/src/gallium/drivers/r300/r300_transfer.c
++++ b/src/gallium/drivers/r300/r300_transfer.c
+@@ -179,6 +179,8 @@
+          * for this transfer.
+          * Also make write transfers pipelined. */
+         if (tex->tex.microtile || tex->tex.macrotile[level] ||
++            (UTIL_ARCH_BIG_ENDIAN && (tex->domain & RADEON_DOMAIN_VRAM) &&
++             r300_is_blit_supported(texture->format)) ||
+             (referenced_hw && !(usage & PIPE_MAP_READ) &&
+              r300_is_blit_supported(texture->format))) {
+             struct pipe_resource base;
+--- a/src/gallium/drivers/r300/r300_texture.c
++++ b/src/gallium/drivers/r300/r300_texture.c
+@@ -1125,6 +1125,9 @@
+                    base->usage == PIPE_USAGE_STAGING) ? RADEON_DOMAIN_GTT :
+                   base->nr_samples > 1 ? RADEON_DOMAIN_VRAM :
+                                          RADEON_DOMAIN_VRAM | RADEON_DOMAIN_GTT;
++    /* See r300_texture_transfer_map: what the card cannot copy stays in system memory. */
++    if (UTIL_ARCH_BIG_ENDIAN && !buffer && !r300_is_blit_supported(base->format))
++        tex->domain = RADEON_DOMAIN_GTT;
+     tex->buf = buffer;
+ 
+     r300_texture_desc_init(rscreen, tex, base);

@@ -2,7 +2,8 @@ sysctl: a variable of 64 bits that programs know as an int.
 The handler for an int reads four bytes at the variable's address: of a 64-bit variable on a big-endian machine that is the upper half,
 and hw.pagesize, hw.busfrequency, hw.cpufrequency, hw.tbfrequency by their numbers, kern.num_vnodes, kern.hostid and the two of the
 kernel's stacks would all have read 0. SYSCTL_COMPAT_LONG reads the whole variable and shows no more than its limit.
-hw.physmem is held to 2 GiB, as host_info's memory_size is; hw.memsize has the whole number.
+hw.physmem is held to 2 GiB, as host_info's memory_size is; hw.memsize has the whole number, on ppc64 of the
+memory that is built in (mem_actual), what the firmware and the loader hold included.
 The length of a program's buffer is held to INT_MAX where it is kept as an int.
 --- a/bsd/kern/kern_mib.c
 +++ b/bsd/kern/kern_mib.c
