@@ -261,7 +261,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 |---|---|
 | `src/p6-xnu` | `trialpatch.py`: the 6 changes; `p8scan.py`: the list of instructions; `tools.sh`: the tools that Apple's makefiles require; `build.sh`: the kernel built from Apple's source, with or without the project's patches |
 | `src/p6-root` | Memory disk with a shell and test programs |
-| `src/p6-gdb` | gdb commands for xnu: function names, back trace, panic, registers |
+| `src/p6-gdb` | gdb commands for xnu: function names, back trace, panic, registers. `trace.sh`: the last functions that a kernel ran, and the functions that it reached |
 | `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller. `PowerNVPower` restarts the machine and switches it off. `AppleMacRISC4PE` is Apple's platform driver with patches for POWER8 |
 | `src/p2-kextbuild` | Toolchain and build script for PowerPC kernel extensions |
 | `src/sl-powernv8` | Loader for the trial of the Snow Leopard kernel |
