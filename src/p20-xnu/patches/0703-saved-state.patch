@@ -1,0 +1,489 @@
+Saveareas in 64 bits: their lists, the anchors in lowGlo and in the per_proc, a new thread's first context, and what thread_getstatus
+and thread_setstatus copy. The savearea keeps its size and every offset, as closed code counts on them; genassym.c refuses to compile
+when one moves. A kernel thread's first MSR has SF on.
+Carries the 32-bit kernel's 0901: places for PPR, AMR, PURR and the second halves of VSR 0 to 31, at the same offsets. The last are
+not filled (save_vsrvalid is 0): VSX is off for programs and for the kernel.
+SVadjust, a count that can be negative, is loaded with its sign.
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -105,13 +105,18 @@ HOLDS(per_proc_entry,	sizeof(struct per_proc_entry) == 16);
+ HOLDS(reset_handler,	RESET_HANDLER_REAL + sizeof(struct resethandler) == 0x100);
+ HOLDS(savearea_size,	sizeof(struct savearea) == 0x280);
+ HOLDS(savearea_flags,	offsetof(struct savearea *, save_hdr.save_flags) == 0x38);
++HOLDS(savearea_level,	offsetof(struct savearea_comm *, save_level) == 0x18 && offsetof(struct savearea_comm *, save_time) == 0x20);
+ HOLDS(savearea_regs,	offsetof(struct savearea *, save_r0) == 0x80);
++HOLDS(savearea_power8,	offsetof(struct savearea *, save_ppr) == 0x1E0 && offsetof(struct savearea *, save_amr) == 0x1E8 &&
++	offsetof(struct savearea *, save_purr) == 0x1F0);
++HOLDS(savearea_vsr,		offsetof(struct savearea_fpu *, save_vsrvalid) == 0x7C && offsetof(struct savearea_fpu *, save_vsrlow) == 0x180);
+ HOLDS(lowglo_trace,		offsetof(struct lowglo *, lgTrcWork) == 0x5080);
+ HOLDS(lowglo_anchor,	offsetof(struct lowglo *, lgSaveanchor) == 0x5100);
+ HOLDS(lowglo_tlbie,		offsetof(struct lowglo *, lgTlbieLck) == 0x5180);
+ HOLDS(lowglo_diag,		offsetof(struct lowglo *, lgdgWork) == 0x5200);
+ HOLDS(lowglo_size,		sizeof(struct lowglo) == 0x6000);
+ HOLDS(mutex_size,		sizeof(lck_mtx_t) == 16 && sizeof(lck_mtx_ext_t) == 120);
++HOLDS(mutex_word,		sizeof(((lck_mtx_t *)0)->lck_mtx_data) == 8 && sizeof(((lck_mtx_t *)0)->lck_mtx_tag) == 8);
+ HOLDS(rwlock_size,		sizeof(lck_rw_t) == 16);
+ 
+ int main(int argc, char *argv[])
+@@ -402,6 +407,13 @@ int main(int argc, char *argv[])
+ 	DECLARE("ppeSize",				sizeof(struct per_proc_entry));
+ 	DECLARE("MAX_CPUS",				MAX_CPUS);
+ 	DECLARE("patcharea", 			offsetof(struct per_proc_info *, patcharea));
++	DECLARE("hvR11",				offsetof(struct per_proc_info *, hvR11));
++	DECLARE("exitPurr",	offsetof(struct per_proc_info *, exitPurr));
++	DECLARE("hvR12",				offsetof(struct per_proc_info *, hvR12));
++	DECLARE("hvCR",				offsetof(struct per_proc_info *, hvCR));
++	DECLARE("hvHmer",			offsetof(struct per_proc_info *, hvHmer));
++	DECLARE("hvHmerOff",			offsetof(struct per_proc_info *, hvHmerOff));
++	DECLARE("hvMaintPC",			offsetof(struct per_proc_info *, hvMaintPC));
+ 
+ 	DECLARE("hwCounts",				offsetof(struct per_proc_info *, hwCtr));
+ 	DECLARE("hwInVains",			offsetof(struct per_proc_info *, hwCtr.hwInVains));
+@@ -451,6 +463,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("hwRedrives",			offsetof(struct per_proc_info *, hwCtr.hwRedrives));
+ 	DECLARE("hwIgnored",			offsetof(struct per_proc_info *, hwCtr.hwIgnored));
+ 	DECLARE("hwhdec",				offsetof(struct per_proc_info *, hwCtr.hwhdec));
++	DECLARE("hwhdbell",				offsetof(struct per_proc_info *, hwCtr.hwhdbell));
+ 	DECLARE("hwSteals",				offsetof(struct per_proc_info *, hwCtr.hwSteals));
+ 	
+ 	DECLARE("hwWalkPhys",			offsetof(struct per_proc_info *, hwCtr.hwWalkPhys));
+@@ -918,6 +931,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("MACH_TRAP_FUNCTION",
+ 		offsetof(mach_trap_t *, mach_trap_function));
+ 
++	DECLARE("MACH_TRAP_SIZE",	sizeof(mach_trap_t));
+ 	DECLARE("MACH_TRAP_TABLE_COUNT", MACH_TRAP_TABLE_COUNT);
+ 
+ 	DECLARE("PPCcallmax", sizeof(PPCcalls));
+@@ -932,6 +946,7 @@ int main(int argc, char *argv[])
+ 
+ 	/* Mutex structure */
+ 	DECLARE("MUTEX_DATA",	offsetof(lck_mtx_t *, lck_mtx_data));
++	DECLARE("MUTEX_ILK",	offsetof(lck_mtx_t *, lck_mtx_data) + 4);	/* the word with the flags */
+ 	DECLARE("MUTEX_WAITERS",offsetof(lck_mtx_t *, lck_mtx_waiters));
+ 	DECLARE("MUTEX_PROMOTED_PRI",offsetof(lck_mtx_t *, lck_mtx_pri));
+ 	DECLARE("MUTEX_TYPE",	offsetof(lck_mtx_ext_t *, lck_mtx_deb.type));
+@@ -1261,6 +1276,9 @@ int main(int argc, char *argv[])
+ 	DECLARE("savepmc",		offsetof(struct savearea *, save_pmc));
+ 	
+ 	DECLARE("saveinstr",	offsetof(struct savearea *, save_instr));
++	DECLARE("saveppr",	offsetof(struct savearea *, save_ppr));
++	DECLARE("saveamr",	offsetof(struct savearea *, save_amr));
++	DECLARE("savepurr",	offsetof(struct savearea *, save_purr));
+ 
+ 	DECLARE("savexdat0",	offsetof(struct savearea *, save_xdat0));
+ 	DECLARE("savexdat1",	offsetof(struct savearea *, save_xdat1));
+@@ -1300,6 +1318,8 @@ int main(int argc, char *argv[])
+ 	DECLARE("saver30",		offsetof(struct savearea *, save_r30));
+ 	DECLARE("saver31",		offsetof(struct savearea *, save_r31));
+ 
++	DECLARE("savevsrvalid",	offsetof(struct savearea_fpu *, save_vsrvalid));
++	DECLARE("savevsrlow",	offsetof(struct savearea_fpu *, save_vsrlow));
+ 	DECLARE("savefp0",		offsetof(struct savearea_fpu *, save_fp0));
+ 	DECLARE("savefp1",		offsetof(struct savearea_fpu *, save_fp1));
+ 	DECLARE("savefp2",		offsetof(struct savearea_fpu *, save_fp2));
+--- a/osfmk/ppc/pcb.c
++++ b/osfmk/ppc/pcb.c
+@@ -140,7 +140,7 @@ machine_switch_context(
+ 
+ 	ppinfo = getPerProc();								/* Get our processor block */
+ 
+-	ppinfo->old_thread = (unsigned int)old;
++	ppinfo->old_thread = (vm_offset_t)old;
+ 	       
+ 	/* Our context might wake up on another processor, so we must
+ 	 * not keep hot state in our FPU, it must go back to the pcb
+@@ -224,7 +224,7 @@ machine_thread_create(
+ 	
+ 	sv = save_alloc();										/* Go get us a savearea */
+ 		
+-	bzero((char *)((unsigned int)sv + sizeof(savearea_comm)), (sizeof(struct savearea) - sizeof(savearea_comm)));	/* Clear it */
++	bzero((char *)((char *)sv + sizeof(savearea_comm)), (sizeof(struct savearea) - sizeof(savearea_comm)));	/* Clear it */
+ 		
+ 	sv->save_hdr.save_prev = 0;								/* Clear the back pointer */
+ 	sv->save_hdr.save_flags = (sv->save_hdr.save_flags & ~SAVtype) | (SAVgeneral << SAVtypeshft);	/* Mark as in use */
+@@ -251,6 +251,9 @@ machine_thread_create(
+ 	sv->save_vscr[1] = 0x00000000;					
+ 	sv->save_vscr[2] = 0x00000000;					
+ 	sv->save_vscr[3] = 0x00010000;							/* Disable java mode and clear saturated */
++	sv->save_ppr = PPR_MEDIUM;							/* Medium priority */
++	sv->save_amr = 0;									/* No storage key closed */
++	sv->save_purr = 0;									/* Not entered yet */
+ 	
+     return(KERN_SUCCESS);
+ }
+@@ -545,14 +548,20 @@ machine_stack_attach(
+   sv->save_hdr.save_prev = (addr64_t)((uintptr_t)thread->machine.pcb);
+   thread->machine.pcb = sv;
+ 
+-  sv->save_srr0 = (unsigned int)thread_continue;
++  sv->save_srr0 = (uintptr_t)thread_continue;
+   /* sv->save_r3 = ARG ? */
+-  sv->save_r1 = (vm_offset_t)((int)kss - KF_SIZE);
++  sv->save_r1 = (vm_offset_t)kss - KF_SIZE;
+   sv->save_srr1 = MSR_SUPERVISOR_INT_OFF;
++#ifdef __ppc64__
++  sv->save_srr1 |= (uint64_t)MASK32(MSR_SF) << 32;		/* The kernel runs in 64-bit mode */
++#endif
+   sv->save_fpscr = 0;									/* Clear all floating point exceptions */
+   sv->save_vrsave = 0;								/* Set the vector save state */
+   sv->save_vscr[3] = 0x00010000;						/* Supress java mode */
+-  *(CAST_DOWN(int *, sv->save_r1)) = 0;
++	sv->save_ppr = PPR_MEDIUM;							/* Medium priority */
++	sv->save_amr = 0;									/* No storage key closed */
++	sv->save_purr = 0;									/* Not entered yet */
++  *(CAST_DOWN(long *, sv->save_r1)) = 0;
+ 
+   thread->machine.ksp = 0;			      
+ }
+@@ -638,7 +647,7 @@ machine_stack_handoff(
+ 	mp = (mapping_t *)&ppinfo->ppUMWmp;
+ 	mp->mpSpace = invalSpace;						/* Since we can't handoff in the middle of copy in/out, just invalidate */
+ 
+-	if(trcWork.traceMask) dbgTrace(0x9903, (unsigned int)old, (unsigned int)new, 0, 0);	/* Cut trace entry if tracing */    
++	if(trcWork.traceMask) dbgTrace(0x9903, (uintptr_t)old, (uintptr_t)new, 0, 0);	/* Cut trace entry if tracing */    
+     
+   return;
+ }
+@@ -664,9 +673,9 @@ call_continuation(
+ 	kss = (unsigned int *)STACK_IKS(self->kernel_stack);
+ 	assert(continuation);
+ 
+-	tsp = (vm_offset_t)((int)kss - KF_SIZE);
++	tsp = (vm_offset_t)kss - KF_SIZE;
+ 	assert(tsp);
+-	*((int *)tsp) = 0;
++	*((long *)tsp) = 0;
+ 
+ 	Call_continuation(continuation, parameter, wresult, tsp);
+ }
+--- a/osfmk/ppc/savearea.c
++++ b/osfmk/ppc/savearea.c
+@@ -162,7 +162,7 @@ void savearea_init(vm_offset_t addr) {
+ 		savec->sac_vrswap = 0;							/* V=R, so the translation factor is 0 */
+ 		savec->sac_flags = sac_perm;					/* Mark it permanent */
+ 		savec->sac_flags |= 0x0000EE00;					/* Debug eyecatcher */
+-		save_queue((uint32_t)savec >> 12);				/* Add page to savearea lists */
++		save_queue((ppnum_t)((uintptr_t)savec >> 12));				/* Add page to savearea lists */
+ 		save += PAGE_SIZE;								/* Jump up to the next one now */
+ 	
+ 	}
+@@ -190,7 +190,7 @@ void savearea_init(vm_offset_t addr) {
+ 		savec->sac_vrswap = 0;							/* V=R, so the translation factor is 0 */
+ 		savec->sac_flags = sac_perm;					/* Mark it permanent */
+ 		savec->sac_flags |= 0x0000EE00;					/* Debug eyecatcher */
+-		save_queue((uint32_t)savec >> 12);				/* Add page to savearea lists */
++		save_queue((ppnum_t)((uintptr_t)savec >> 12));				/* Add page to savearea lists */
+ 		save += PAGE_SIZE;								/* Jump up to the next one now */
+ 	
+ 	}
+--- a/osfmk/ppc/savearea.h
++++ b/osfmk/ppc/savearea.h
+@@ -60,8 +60,7 @@ typedef struct savearea_comm {
+ 	addr64_t		save_prev;					/* The address of the previous (or next) savearea */
+ 	addr64_t		sac_next;					/* Points to next savearea page that has a free slot  - real */
+ 	addr64_t		sac_prev;					/* Points to previous savearea page that has a free slot  - real */
+-	unsigned int	save_level;					/* Context ID */
+-	unsigned int	save_01C;
++	uint64_t		save_level;					/* Context ID, the address of a savearea or 0 */
+ 
+ 												/*	 0x20 */
+ 	unsigned int	save_time[2];				/* Context save time - for debugging or performance */
+@@ -153,7 +152,10 @@ typedef struct savearea {
+ 	unsigned int	save_fpscr;
+     unsigned int	save_1d8[2];
+                                                 /* offset 0x1E0 */
+-	unsigned int	save_1E0[8];
++	uint64_t        save_ppr;                   /* 1E0 POWER8: PPR, the program's priority */
++	uint64_t        save_amr;                   /* 1E8 POWER8: AMR, the storage keys it has closed */
++	uint64_t        save_purr;                  /* 1F0 POWER8: PURR when the kernel was entered */
++	unsigned int    save_1F8[2];
+                                                 /* offset 0x200 - keep on 128 byte bndry */
+     uint32_t        save_pmc[8]; 
+     uint64_t        save_mmcr0;					/* offset 0x220 */
+@@ -177,7 +179,8 @@ typedef struct savearea_fpu {
+ 
+ 	savearea_comm	save_hdr;					/* Stuff common to all saveareas */
+ 
+-	unsigned int	save_060[8];				/* Fill 32 bytes */
++	unsigned int    save_060[7];                /* Fill 28 bytes */
++	unsigned int    save_vsrvalid;              /* 07C POWER8: not 0 when save_vsrlow holds the thread's; no one sets it yet */
+ 												/* offset 0x0080 */
+ 	double			save_fp0;
+ 	double			save_fp1;
+@@ -219,14 +222,7 @@ typedef struct savearea_fpu {
+ 	double			save_fp30;
+ 	double			save_fp31;
+ 												/* offset 0x180 */
+-	unsigned int	save_180[8];
+-	unsigned int	save_1A0[8];
+-	unsigned int	save_1C0[8];
+-	unsigned int	save_1E0[8];
+-	unsigned int	save_200[8];
+-	unsigned int	save_220[8];
+-	unsigned int	save_240[8];
+-	unsigned int	save_260[8];
++	uint64_t        save_vsrlow[32];            /* POWER8: doubleword 1 of VSR 0 to 31, whose doubleword 0 is the FPR above */
+ 
+ 												/* offset 0x280 */
+ } savearea_fpu;
+@@ -283,6 +279,8 @@ typedef struct savearea_vec {
+ 												/* offset 0x280 */
+ } savearea_vec;
+ #pragma pack()
++
++#define PPR_MEDIUM  0x0010000000000000ULL     /* PPR with the priority a program starts with */
+ #endif /* MACH_KERNEL_PRIVATE || BSD_KERNEL_PRIVATE */
+ 
+ #ifdef	MACH_KERNEL_PRIVATE
+--- a/osfmk/ppc/savearea_asm.s
++++ b/osfmk/ppc/savearea_asm.s
+@@ -332,11 +332,13 @@ LEXT(save_get_init)
+             
+             ; unpack the physaddr in r3 into a long long in (r3,r4)
+             
++#ifndef __ppc64__									/* There r3 holds it whole */
+             mr		r4,r3						; copy low word of phys address to r4
+             li		r3,0						; assume upper word was 0
+             bflr--	pf64Bitb					; if 32-bit processor, return
+             srdi	r3,r4,32					; unpack reg64_t to addr64_t on 64-bit machine
+             rlwinm	r4,r4,0,0,31
++#endif
+             blr
+             
+ 
+@@ -378,10 +380,9 @@ svgt1:											; handle 32-bit processor
+             lwz		r12,tempr4+4(r10)
+             
+ svgt2:
+-			lwz		r5,SACvrswap+4(r5)			; Get the virtual to real translation (only need low word)
++			ld		r5,SACvrswap(r5)			; Get the virtual to real translation
+             mtlr	r9							; restore return address
+             xor		r3,r3,r5					; convert physaddr to virtual
+-            rlwinm	r3,r3,0,0,31				; 0 upper word if a 64-bit machine
+ 
+ #if FPVECDBG
+             mr		r6,r0						; (TEST/DEBUG)
+@@ -481,7 +482,7 @@ saveGet64GetLocal:
+ 			stw		r2,SAVlevel(r3)				; bug context ID
+             li		r6,0
+ 			std		r4,lclfree(r10)				; Unchain first savearea
+-			stw		r2,SAVact(r3)				; bug activation ptr
++			std		r2,SAVact(r3)				; bug activation ptr
+ 			rldicr	r5,r3,0,51					; r5 <-- page ptr, where SAC is kept
+ 			stw		r8,lclfreecnt(r10)			; Set new count
+ 			stw		r6,SAVflags(r3)				; clear the flags
+@@ -740,10 +741,9 @@ LEXT(save_ret)
+             crclr	31							; clear flag for save_ret_wMSR
+ svrt1:											; join from save_ret_wMSR
+             mflr	r9							; get return address
+-            rlwinm	r7,r3,0,0,19				; get virtual address of SAC area at start of page
++            rldicr	r7,r3,0,51				; get virtual address of SAC area at start of page
+             mr		r8,r3						; save virtual address
+-            lwz		r5,SACvrswap+0(r7)			; get 64-bit converter from V to R
+-            lwz		r6,SACvrswap+4(r7)			; both halves, though only bottom used on 32-bit machine
++            ld		r6,SACvrswap(r7)			; get 64-bit converter from V to R
+ #if FPVECDBG
+ 			lis		r0,HIGH_ADDR(CutTrace)		; (TEST/DEBUG)
+ 			li		r2,0x2204					; (TEST/DEBUG)
+@@ -758,7 +758,6 @@ svrt3:
+             
+             ; Handle 64-bit processor.
+             
+-            rldimi	r6,r5,32,0					; merge upper and lower halves of SACvrswap together
+             xor		r3,r8,r6					; get r3 <- 64-bit physical address of this savearea
+             bl		saveRet64					; return it
+             mtlr	r9							; restore return address
+@@ -972,17 +971,17 @@ saveRet32b:										; r3 <- last one to trim
+ 
+ LEXT(save_trim_free)
+ 
+-			subi	r1,r1,(FM_ALIGN(16)+FM_SIZE)	; Make space for 4 registers on stack
++			stdu	r1,-(FM_ALIGN(32)+FM_SIZE)(r1)		; Make space for 4 registers on stack
+             mflr	r9							; save our return address
+-			stw		r28,FM_SIZE+0(r1)			; Save R28
+-			stw		r29,FM_SIZE+4(r1)			; Save R29
+-			stw		r30,FM_SIZE+8(r1)			; Save R30
+-			stw		r31,FM_SIZE+12(r1)			; Save R31
++			std		r28,FM_SIZE+0(r1)			; Save R28
++			std		r29,FM_SIZE+8(r1)			; Save R29
++			std		r30,FM_SIZE+16(r1)			; Save R30
++			std		r31,FM_SIZE+24(r1)			; Save R31
+ 
+             bl		saveSetup					; turn off translation and interrupts, load many regs
+             bl		savelock					; Go lock up the anchor
+ 
+-			lwz		r8,SVadjust(0)				; How many do we need to clear out?
++			lwa		r8,SVadjust(0)				; How many do we need to clear out?
+ 			li		r3,0						; Get a 0
+ 			neg.	r8,r8						; Get the actual we need to toss (adjust is neg if too many)
+             ble-	save_trim_free1				; skip if no trimming needed anymore
+@@ -999,7 +998,7 @@ save_trim_free1:								; by the time we were called, no need to trim anymore
+ 			oris	r0,r0,LOW_ADDR(CutTrace)	; (TEST/DEBUG) 
+ 			sc									; (TEST/DEBUG) 
+ #endif
+-			addi	r1,r1,(FM_ALIGN(16)+FM_SIZE); Pop stack - have not trashed register so no need to reload
++			addi	r1,r1,(FM_ALIGN(32)+FM_SIZE); Pop stack - have not trashed register so no need to reload
+ 			b		saveRestore					; restore translation and EE, turn SF off, return to our caller
+ 
+ 
+@@ -1228,19 +1227,18 @@ stdone:		bl		saveunlock					; Unlock the saveanchor and set adjust field
+ 			mr.		r3,r31						; Move release chain and see if there are any
+ 			li		r5,0						; Assume either V=R or no release chain
+ 			beq-	stnorel						; Nothing to release...
+-			lwz		r5,SACvrswap+4(r31)			; Get the vr conversion (only need low half if 64-bit)
++			ld		r5,SACvrswap(r31)			; Get the vr conversion
+ 
+ stnorel:	
+             bl		saveRestore					; restore translation and exceptions, turn off SF
+ 			mtlr	r9							; Restore the return
+ 			
+-			lwz		r28,FM_SIZE+0(r1)			; Restore R28
+-			lwz		r29,FM_SIZE+4(r1)			; Restore R29
+-			lwz		r30,FM_SIZE+8(r1)			; Restore R30
+-			lwz		r31,FM_SIZE+12(r1)			; Restore R31
+-			addi	r1,r1,(FM_ALIGN(16)+FM_SIZE)	; Pop the stack
++			ld		r28,FM_SIZE+0(r1)			; Restore R28
++			ld		r29,FM_SIZE+8(r1)			; Restore R29
++			ld		r30,FM_SIZE+16(r1)			; Restore R30
++			ld		r31,FM_SIZE+24(r1)			; Restore R31
++			addi	r1,r1,(FM_ALIGN(32)+FM_SIZE)	; Pop the stack
+ 			xor		r3,r3,r5					; Convert release chain address to virtual
+-            rlwinm	r3,r3,0,0,31				; if 64-bit, clear upper half of virtual address
+ 							
+ #if FPVECDBG
+ 			lis		r0,HIGH_ADDR(CutTrace)		; (TEST/DEBUG)
+@@ -1270,7 +1268,7 @@ LEXT(save_recover)
+             bl		saveSetup					; turn translation and interrupts off, SF on, load many regs
+             bl		savelock					; lock the savearea anchor
+ 
+-			lwz		r8,SVadjust(0)				; How many do we need to clear get?
++			lwa		r8,SVadjust(0)				; How many do we need to clear get?
+ 			li		r3,0						; Get a 0
+ 			mr.		r8,r8						; Do we need any?
+             ble--	save_recover1				; not any more
+@@ -1535,16 +1533,12 @@ saveunlock1:
+ 
+ LEXT(save_cpv)
+             mflr	r9							; save return address
+-            mr		r8,r3						; save upper half of phys address here
++            mr		r4,r3						; save phys address here
+             bl		saveSetup					; turn off translation and interrupts, turn SF on
+-			rlwinm	r5,r4,0,0,19				; Round back to the start of the physical savearea block
+-            bf--	pf64Bitb,save_cpv1			; skip if 32-bit processor
+-            rldimi	r5,r8,32,0					; r5 <- 64-bit phys address of block
+-save_cpv1:
+-			lwz		r6,SACvrswap+4(r5)			; Get the conversion to virtual (only need low half if 64-bit)
++			rldicr	r5,r4,0,51				; Round back to the start of the physical savearea block
++			ld		r6,SACvrswap(r5)			; Get the conversion to virtual
+             mtlr	r9							; restore return address
+             xor		r3,r4,r6					; convert phys to virtual
+-            rlwinm	r3,r3,0,0,31				; if 64-bit, zero upper half of virtual address
+             b		saveRestore					; turn translation etc back on, SF off, and return r3
+ 				
+ 			
+--- a/osfmk/ppc/status.c
++++ b/osfmk/ppc/status.c
+@@ -49,7 +49,7 @@ typedef	unsigned int fixpt_t;	/* XXX <sys/resource.h> not self contained */
+ 
+ extern unsigned int killprint;
+ extern double FloatInit;
+-extern unsigned long QNaNbarbarian[4];
++extern unsigned int QNaNbarbarian[4];
+ 
+ kern_return_t
+ thread_userstack(
+@@ -888,6 +888,7 @@ machine_thread_set_state(
+ 				fsv->save_hdr.save_act = thread;
+ 				fsv->save_hdr.save_prev = 0;				/* Mark no more */
+ 				fsv->save_hdr.save_level = 0;				/* Mark user state */
++				fsv->save_vsrvalid = 0;									/* Only the FPRs come */
+ 				
+ 				if(!thread->machine.curctx->FPUsave) thread->machine.curctx->FPUsave = fsv;	/* If no floating point, chain us first */
+ 				else {
+@@ -1012,6 +1013,9 @@ machine_thread_state_initialize(
+ 	sv->save_vscr[1] = 0x00000000;					
+ 	sv->save_vscr[2] = 0x00000000;					
+ 	sv->save_vscr[3] = 0x00010000;					/* Disable java mode and clear saturated */
++	sv->save_ppr = PPR_MEDIUM;							/* Medium priority */
++	sv->save_amr = 0;									/* No storage key closed */
++	sv->save_purr = 0;									/* Not entered yet */
+ 
+     return  KERN_SUCCESS;
+ }
+@@ -1044,8 +1048,8 @@ machine_thread_dup(
+ 	if(!osv)
+ 		return (KERN_FAILURE);
+ 	
+-	bcopy((char *)((unsigned int)osv + sizeof(savearea_comm)),	/* Copy everything but the headers */
+-		(char *)((unsigned int)sv + sizeof(savearea_comm)), 
++	bcopy((char *)((char *)osv + sizeof(savearea_comm)),	/* Copy everything but the headers */
++		(char *)((char *)sv + sizeof(savearea_comm)), 
+ 		sizeof(struct savearea) - sizeof(savearea_comm));
+ 	
+ 	sv->save_srr1 &= (uint64_t)(~(MASK(MSR_FP) | MASK(MSR_VEC)));	/* Make certain that floating point and vector are turned off */
+@@ -1063,8 +1067,8 @@ machine_thread_dup(
+ 
+ 		target->machine.curctx->FPUsave = fsvn;			/* Chain in the floating point */
+ 
+-		bcopy((char *)((unsigned int)fsv + sizeof(savearea_comm)),	/* Copy everything but the headers */
+-			(char *)((unsigned int)fsvn + sizeof(savearea_comm)), 
++		bcopy((char *)((char *)fsv + sizeof(savearea_comm)),	/* Copy everything but the headers */
++			(char *)((char *)fsvn + sizeof(savearea_comm)), 
+ 			sizeof(struct savearea) - sizeof(savearea_comm));
+ 	}
+ 
+@@ -1081,8 +1085,8 @@ machine_thread_dup(
+ 
+ 		target->machine.curctx->VMXsave = vsvn;			/* Chain in the floating point */
+ 
+-		bcopy((char *)((unsigned int)vsv + sizeof(savearea_comm)),	/* Copy everything but the headers */
+-			(char *)((unsigned int)vsvn + sizeof(savearea_comm)), 
++		bcopy((char *)((char *)vsv + sizeof(savearea_comm)),	/* Copy everything but the headers */
++			(char *)((char *)vsvn + sizeof(savearea_comm)), 
+ 			sizeof(struct savearea) - sizeof(savearea_comm));
+ 	}
+ 
+@@ -1148,6 +1152,9 @@ get_user_regs(
+ 	sv->save_vscr[1] = 0x00000000;					
+ 	sv->save_vscr[2] = 0x00000000;					
+ 	sv->save_vscr[3] = 0x00010000;					/* Disable java mode and clear saturated */
++	sv->save_ppr = PPR_MEDIUM;							/* Medium priority */
++	sv->save_amr = 0;									/* No storage key closed */
++	sv->save_purr = 0;									/* Not entered yet */
+ 	
+ 	return sv;										/* Bye bye... */
+ }
+@@ -1567,8 +1574,8 @@ void *act_thread_csave(void) {
+ 	sv->save_hdr.save_level = 0;					/* Mark user state */
+ 	
+ 	
+-	bcopy((char *)((unsigned int)osv + sizeof(savearea_comm)),	/* Copy everything but the headers */
+-		(char *)((unsigned int)sv + sizeof(savearea_comm)), 
++	bcopy((char *)((char *)osv + sizeof(savearea_comm)),	/* Copy everything but the headers */
++		(char *)((char *)sv + sizeof(savearea_comm)), 
+ 		sizeof(struct savearea) - sizeof(savearea_comm));
+ 	
+ 	sv->save_srr1 &= (uint64_t)(~(MASK(MSR_FP) | MASK(MSR_VEC)));	/* Make certain that floating point and vector are turned off */	
+@@ -1592,8 +1599,8 @@ void *act_thread_csave(void) {
+ 
+ 		sv->save_hdr.save_misc0 = (uint64_t)((uintptr_t)fsv);	/* Remember this one */
+ 
+-		bcopy((char *)((unsigned int)ofsv + sizeof(savearea_comm)),	/* Copy everything but the headers */
+-			(char *)((unsigned int)fsv + sizeof(savearea_comm)), 
++		bcopy((char *)((char *)ofsv + sizeof(savearea_comm)),	/* Copy everything but the headers */
++			(char *)((char *)fsv + sizeof(savearea_comm)), 
+ 			sizeof(struct savearea) - sizeof(savearea_comm));
+ 	}
+ 
+@@ -1612,8 +1619,8 @@ void *act_thread_csave(void) {
+ 
+ 		sv->save_hdr.save_misc1 = (uint64_t)((uintptr_t)vsv);	/* Chain in the floating point */
+ 
+-		bcopy((char *)((unsigned int)ovsv + sizeof(savearea_comm)),	/* Copy everything but the headers */
+-			(char *)((unsigned int)vsv + sizeof(savearea_comm)), 
++		bcopy((char *)((char *)ovsv + sizeof(savearea_comm)),	/* Copy everything but the headers */
++			(char *)((char *)vsv + sizeof(savearea_comm)), 
+ 			sizeof(struct savearea) - sizeof(savearea_comm));
+ 	}
+ 

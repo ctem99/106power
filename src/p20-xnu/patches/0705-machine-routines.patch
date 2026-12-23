@@ -1,0 +1,1289 @@
+machine_routines, the caches and the small assembler functions in 64 bits. An argument of 64 bits (addr64_t, uint64_t) comes in one
+register, not in two; setPop, among others, took a deadline apart. jmp_buf has doublewords. ml_static_ptovirt,
+ml_static_mfree and ml_vtophys ask kvtophys64: pmap_extract is not declared for a 64-bit kernel, so that its address came back as an
+int, and cuts the virtual address to 32 bits.
+Carries the 32-bit kernel's 1201 in cacheInit (a POWER8's HID registers are not written, its caches not turned off and on) and 1202
+(machine_idle naps by the nap instruction; its frame is that of the 64-bit ABI, and all of R13 to R31 are kept).
+dcbi, which is gone from the architecture and an illegal instruction to a POWER8, is dcbf in cache.s: a line that is only thrown away
+may as well be written back first. The 970's hole for devices between 2 and 4 GiB, where physical memory is not cached, is none on
+a POWER8.
+--- a/osfmk/ppc/_setjmp.s
++++ b/osfmk/ppc/_setjmp.s
+@@ -57,61 +57,61 @@
+ 
+ ENTRY(_setjmp,TAG_NO_FRAME_USED)
+ 				 /* first entry is used for r1 - stack ptr */
+-	stw	r13,	4(ARG0)  /* GPR context. We avoid multiple-word */
+-	stw	r14,	8(ARG0)  /* instructions as they're slower (?) */
+-	stw	r15,   12(ARG0)	
+-	stw	r16,   16(ARG0)	
+-	stw	r17,   20(ARG0)	
+-	stw	r18,   24(ARG0)	
+-	stw	r19,   28(ARG0)	
+-	stw	r20,   32(ARG0)	
+-	stw	r21,   36(ARG0)	
+-	stw	r22,   40(ARG0)	
+-	stw	r23,   44(ARG0)	
+-	stw	r24,   48(ARG0)	
+-	stw	r25,   52(ARG0)	
+-	stw	r26,   56(ARG0)	
+-	stw	r27,   60(ARG0)	
+-	stw	r28,   64(ARG0)	
+-	stw	r29,   68(ARG0)	
+-	stw	r30,   72(ARG0)	
+-	stw	r31,   76(ARG0)	
++	std	r13,     8(ARG0)  /* GPR context. We avoid multiple-word */
++	std	r14,    16(ARG0)  /* instructions as they're slower (?) */
++	std	r15,    24(ARG0)	
++	std	r16,    32(ARG0)	
++	std	r17,    40(ARG0)	
++	std	r18,    48(ARG0)	
++	std	r19,    56(ARG0)	
++	std	r20,    64(ARG0)	
++	std	r21,    72(ARG0)	
++	std	r22,    80(ARG0)	
++	std	r23,    88(ARG0)	
++	std	r24,    96(ARG0)	
++	std	r25,   104(ARG0)	
++	std	r26,   112(ARG0)	
++	std	r27,   120(ARG0)	
++	std	r28,   128(ARG0)	
++	std	r29,   136(ARG0)	
++	std	r30,   144(ARG0)	
++	std	r31,   152(ARG0)	
+ 
+ 	mfcr	r0
+-	stw	r0,    80(ARG0)  /* Condition register */
++	stw	r0,   160(ARG0)  /* Condition register */
+ 
+ 	mflr	r0
+-	stw	r0,    84(ARG0)  /* Link register */
++	std	r0,   168(ARG0)  /* Link register */
+ 
+ 	mfxer	r0
+-	stw	r0,    88(ARG0)  /* Fixed point exception register */
++	std	r0,   176(ARG0)  /* Fixed point exception register */
+ 
+ #if FLOATING_POINT_SUPPORT	/* TODO NMGS probably not needed for kern */ 
+ 	mffs	f0				/* get FPSCR in low 32 bits of f0 */
+-	stfiwx	f0,    92(ARG0)  /* Floating point status register */
+-
+-	stfd	f14,   96(ARG0)  /* Floating point context - 8 byte aligned */
+-	stfd	f15,  104(ARG0)
+-	stfd	f16,  112(ARG0)
+-	stfd	f17,  120(ARG0)
+-	stfd	f18,  138(ARG0)
+-	stfd	f19,  146(ARG0)
+-	stfd	f20,  144(ARG0)
+-	stfd	f21,  152(ARG0)
+-	stfd	f22,  160(ARG0)
+-	stfd	f23,  178(ARG0)
+-	stfd	f24,  186(ARG0)
+-	stfd	f25,  184(ARG0)
+-	stfd	f26,  192(ARG0)
+-	stfd	f27,  200(ARG0)
+-	stfd	f28,  218(ARG0)
+-	stfd	f29,  226(ARG0)
+-	stfd	f30,  224(ARG0)
+-	stfd	f31,  232(ARG0)
++	stfiwx	f0,   184(ARG0)  /* Floating point status register */
++
++	stfd	f14,   192(ARG0)  /* Floating point context - 8 byte aligned */
++	stfd	f15,   200(ARG0)
++	stfd	f16,   208(ARG0)
++	stfd	f17,   216(ARG0)
++	stfd	f18,   224(ARG0)
++	stfd	f19,   232(ARG0)
++	stfd	f20,   240(ARG0)
++	stfd	f21,   248(ARG0)
++	stfd	f22,   256(ARG0)
++	stfd	f23,   264(ARG0)
++	stfd	f24,   272(ARG0)
++	stfd	f25,   280(ARG0)
++	stfd	f26,   288(ARG0)
++	stfd	f27,   296(ARG0)
++	stfd	f28,   304(ARG0)
++	stfd	f29,   312(ARG0)
++	stfd	f30,   320(ARG0)
++	stfd	f31,   328(ARG0)
+ 
+ #endif
+ 
+-	stw	r1,	0(ARG0)  /* finally, save the stack pointer */
++	std	r1,     0(ARG0)  /* finally, save the stack pointer */
+ 	li	ARG0,   0	 /* setjmp must return zero */
+ 	blr
+ 
+@@ -129,62 +129,62 @@ ENTRY(_setjmp,TAG_NO_FRAME_USED)
+  */	
+ 
+ ENTRY(_longjmp, TAG_NO_FRAME_USED)  /* TODO NMGS - need correct tag */ 
+-	lwz	r13,	4(ARG0)  /* GPR context. We avoid multiple-word */
+-	lwz	r14,	8(ARG0)  /* instructions as they're slower (?) */
+-	lwz	r15,   12(ARG0)	
+-	lwz	r16,   16(ARG0)	
+-	lwz	r17,   20(ARG0)	
+-	lwz	r18,   24(ARG0)	
+-	lwz	r19,   28(ARG0)	
+-	lwz	r20,   32(ARG0)	
+-	lwz	r21,   36(ARG0)	
+-	lwz	r22,   40(ARG0)	
+-	lwz	r23,   44(ARG0)	
+-	lwz	r24,   48(ARG0)	
+-	lwz	r25,   52(ARG0)	
+-	lwz	r26,   56(ARG0)	
+-	lwz	r27,   60(ARG0)	
+-	lwz	r28,   64(ARG0)	
+-	lwz	r29,   68(ARG0)	
+-	lwz	r30,   72(ARG0)	
+-	lwz	r31,   76(ARG0)	
+-
+-	lwz	r0,    80(ARG0)  /* Condition register */
++	ld	r13,     8(ARG0)  /* GPR context. We avoid multiple-word */
++	ld	r14,    16(ARG0)  /* instructions as they're slower (?) */
++	ld	r15,    24(ARG0)	
++	ld	r16,    32(ARG0)	
++	ld	r17,    40(ARG0)	
++	ld	r18,    48(ARG0)	
++	ld	r19,    56(ARG0)	
++	ld	r20,    64(ARG0)	
++	ld	r21,    72(ARG0)	
++	ld	r22,    80(ARG0)	
++	ld	r23,    88(ARG0)	
++	ld	r24,    96(ARG0)	
++	ld	r25,   104(ARG0)	
++	ld	r26,   112(ARG0)	
++	ld	r27,   120(ARG0)	
++	ld	r28,   128(ARG0)	
++	ld	r29,   136(ARG0)	
++	ld	r30,   144(ARG0)	
++	ld	r31,   152(ARG0)	
++
++	lwz	r0,   160(ARG0)  /* Condition register */
+ 	mtcr	r0		 /* Use r5 as scratch register */
+ 
+-	lwz	r0,    84(ARG0)  /* Link register */
++	ld	r0,   168(ARG0)  /* Link register */
+ 	mtlr	r0
+ 
+-	lwz	r0,    88(ARG0)  /* Fixed point exception register */
++	ld	r0,   176(ARG0)  /* Fixed point exception register */
+ 	mtxer	r0
+ 
+ #ifdef FLOATING_POINT_SUPPORT
+-	lfd	f0,  92-4(ARG0)  /* get Floating point status register in low 32 bits of f0 */
++	lfd	f0,   180(ARG0)  /* get Floating point status register in low 32 bits of f0 */
+ 	mtfsf	 0xFF,f0	 /* restore FPSCR */
+ 
+-	lfd	f14,   96(ARG0)  /* Floating point context - 8 byte aligned */
+-	lfd	f15,  104(ARG0)
+-	lfd	f16,  112(ARG0)
+-	lfd	f17,  120(ARG0)
+-	lfd	f18,  128(ARG0)
+-	lfd	f19,  136(ARG0)
+-	lfd	f20,  144(ARG0)
+-	lfd	f21,  152(ARG0)
+-	lfd	f22,  160(ARG0)
+-	lfd	f23,  168(ARG0)
+-	lfd	f24,  176(ARG0)
+-	lfd	f25,  184(ARG0)
+-	lfd	f26,  192(ARG0)
+-	lfd	f27,  200(ARG0)
+-	lfd	f28,  208(ARG0)
+-	lfd	f29,  216(ARG0)
+-	lfd	f30,  224(ARG0)
+-	lfd	f31,  232(ARG0)
++	lfd	f14,   192(ARG0)  /* Floating point context - 8 byte aligned */
++	lfd	f15,   200(ARG0)
++	lfd	f16,   208(ARG0)
++	lfd	f17,   216(ARG0)
++	lfd	f18,   224(ARG0)
++	lfd	f19,   232(ARG0)
++	lfd	f20,   240(ARG0)
++	lfd	f21,   248(ARG0)
++	lfd	f22,   256(ARG0)
++	lfd	f23,   264(ARG0)
++	lfd	f24,   272(ARG0)
++	lfd	f25,   280(ARG0)
++	lfd	f26,   288(ARG0)
++	lfd	f27,   296(ARG0)
++	lfd	f28,   304(ARG0)
++	lfd	f29,   312(ARG0)
++	lfd	f30,   320(ARG0)
++	lfd	f31,   328(ARG0)
+ 
+ #endif /* FLOATING_POINT_SUPPORT */
+ 	
+ 
+-	lwz	r1,	0(ARG0)  /* finally, restore the stack pointer */
++	ld	r1,     0(ARG0)  /* finally, restore the stack pointer */
+ 
+ 	mr.	ARG0,   ARG1     /* set the return value */
+ 	bnelr			 /* return if non-zero */
+--- a/osfmk/ppc/cache.s
++++ b/osfmk/ppc/cache.s
+@@ -67,17 +67,12 @@
+         .globl	_flush_dcache
+ _flush_dcache:
+         li		r0,kDcbf					// use DCBF instruction
+-        rlwinm	r3,r3,0,0,31				// truncate address in case this is a 64-bit machine
+         b		cache_op_join				// join common code
+ 
+         .align	5
+         .globl	_flush_dcache64
+ _flush_dcache64:
+-		rlwinm	r3,r3,0,1,0					; Duplicate high half of long long paddr into top of reg
+ 		li		r0,kDcbf					// use DCBF instruction
+-		rlwimi	r3,r4,0,0,31				; Combine bottom of long long to full 64-bits
+-		mr		r4,r5						; Move count
+-		mr		r5,r6						; Move physical flag
+         b		cache_op_join				// join common code
+ 
+ 
+@@ -94,18 +89,13 @@ _flush_dcache64:
+         .globl	_invalidate_dcache
+ _invalidate_dcache:
+         li		r0,kDcbi					// use DCBI instruction
+-        rlwinm	r3,r3,0,0,31				// truncate address in case this is a 64-bit machine
+         b		cache_op_join				// join common code
+ 
+ 
+         .align	5
+         .globl	_invalidate_dcache64
+ _invalidate_dcache64:
+-		rlwinm	r3,r3,0,1,0					; Duplicate high half of long long paddr into top of reg
+         li		r0,kDcbi					// use DCBI instruction
+-		rlwimi	r3,r4,0,0,31				; Combine bottom of long long to full 64-bits
+-		mr		r4,r5						; Move count
+-		mr		r5,r6						; Move physical flag
+         b		cache_op_join				// join common code
+ 
+ /*
+@@ -121,18 +111,13 @@ _invalidate_dcache64:
+         .globl	_invalidate_icache
+ _invalidate_icache:
+         li		r0,kIcbi					// use ICBI instruction
+-        rlwinm	r3,r3,0,0,31				// truncate address in case this is a 64-bit machine
+         b		cache_op_join				// join common code
+         
+ 
+         .align	5
+         .globl	_invalidate_icache64
+ _invalidate_icache64:
+-		rlwinm	r3,r3,0,1,0					; Duplicate high half of long long paddr into top of reg
+         li		r0,kIcbi					// use ICBI instruction
+-		rlwimi	r3,r4,0,0,31				; Combine bottom of long long to full 64-bits
+-		mr		r4,r5						; Move count
+-		mr		r5,r6						; Move physical flag
+         b		cache_op_join				// join common code
+                         
+ /*
+@@ -192,16 +177,12 @@ _sync_cache_virtual:
+ _sync_cache:
+         li		r0,kDcbf+kIcbi				// we need to dcbf and then icbi
+         li		r5,1						// set flag for physical addresses
+-        rlwinm	r3,r3,0,0,31				// truncate address in case this is a 64-bit machine
+         b		cache_op_join				// join common code
+ 
+         .globl	_sync_cache64
+         .align	5
+ _sync_cache64: 
+-		rlwinm	r3,r3,0,1,0					; Duplicate high half of long long paddr into top of reg
+         li		r0,kDcbf+kIcbi				// we need to dcbf and then icbi
+-		rlwimi	r3,r4,0,0,31				; Combine bottom of long long to full 64-bits
+-       	mr		r4,r5						; Copy over the length
+         li		r5,1						// set flag for physical addresses
+ 
+         
+@@ -220,6 +201,7 @@ cache_op_join:								// here with r3=addr, r4=count, r5=phys flag, r0=bits
+        
+         srdi	r12,r3,31					// Slide bit 32 to bit 63
+         cmpldi	r12,1						// Are we in the I/O mapped area?
++        crandc	cr0_eq,cr0_eq,pfPower8b		// Not on a POWER8, that has memory there
+         beqlr--								// No cache ops allowed here...
+         
+ cache_op_not64:
+@@ -262,13 +244,13 @@ cache_op_7:
+         sync
+         
+         
+-        // DCBI loop
++        // DCBI loop. No processor of 64 bits has a dcbi, dcbf drops the line as well
+         
+ cache_op_8:
+         bf++	kDcbib,cache_op_exit		// no need to dcbi
+ cache_op_9:
+         sub.	r6,r6,r9					// more to go?
+-        dcbi	r6,r3						// invalidate next line
++        dcbf	r6,r3						// store and drop next line
+         bne		cache_op_9
+         sync
+         
+@@ -285,9 +267,6 @@ cache_op_exit:
+         .align	5
+         .globl	_dcache_incoherent_io_store64
+ _dcache_incoherent_io_store64:
+-		rlwinm	r3,r3,0,1,0					; Duplicate high half of long long paddr into top of reg
+-		rlwimi	r3,r4,0,0,31				; Combine bottom of long long to full 64-bits
+-		mr		r4,r5						; Move count
+ 
+ 											// here with r3=addr, r4=count
+         mfsprg	r10,2						// r10 <- processor feature flags
+@@ -299,6 +278,7 @@ _dcache_incoherent_io_store64:
+        
+         srdi	r12,r3,31					// Slide bit 32 to bit 63
+         cmpldi	r12,1						// Are we in the I/O mapped area?
++        crandc	cr0_eq,cr0_eq,pfPower8b		// Not on a POWER8, that has memory there
+         beqlr--								// No cache ops allowed here...
+         
+ cache_ios_not64:
+@@ -343,9 +323,6 @@ cache_ios_exit:
+         .align	5
+         .globl	_dcache_incoherent_io_flush64
+ _dcache_incoherent_io_flush64:
+-		rlwinm	r3,r3,0,1,0					; Duplicate high half of long long paddr into top of reg
+-		rlwimi	r3,r4,0,0,31				; Combine bottom of long long to full 64-bits
+-		mr		r4,r5						; Move count
+ 
+ 											// here with r3=addr, r4=count
+         mfsprg	r10,2						// r10 <- processor feature flags
+@@ -357,6 +334,7 @@ _dcache_incoherent_io_flush64:
+        
+         srdi	r12,r3,31					// Slide bit 32 to bit 63
+         cmpldi	r12,1						// Are we in the I/O mapped area?
++        crandc	cr0_eq,cr0_eq,pfPower8b		// Not on a POWER8, that has memory there
+         beqlr--								// No cache ops allowed here...
+         
+ cache_iof_not64:
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -180,7 +180,7 @@ ml_static_ptovirt(
+ 
+ 	/* Static memory is map V=R */
+ 	vaddr = paddr;
+-	if ( (vaddr < static_memory_end) && (pmap_extract(kernel_pmap, vaddr)==paddr) )
++	if ( (vaddr < static_memory_end) && (kvtophys64(vaddr)==paddr) )
+ 		return(vaddr);
+ 	else
+ 		return((vm_offset_t)NULL);
+@@ -197,10 +197,10 @@ ml_static_mfree(
+ {
+ 	vm_offset_t paddr_cur, vaddr_cur;
+ 
+-	for (vaddr_cur = round_page_32(vaddr);
+-	     vaddr_cur < trunc_page_32(vaddr+size);
++	for (vaddr_cur = round_page(vaddr);
++	     vaddr_cur < trunc_page(vaddr+size);
+ 	     vaddr_cur += PAGE_SIZE) {
+-		paddr_cur = pmap_extract(kernel_pmap, vaddr_cur);
++		paddr_cur = kvtophys64(vaddr_cur);
+ 		if (paddr_cur != (vm_offset_t)NULL) {
+ 			vm_page_wire_count--;
+ 			pmap_remove(kernel_pmap, (addr64_t)vaddr_cur, (addr64_t)(vaddr_cur+PAGE_SIZE));
+@@ -216,7 +216,7 @@ ml_static_mfree(
+ vm_offset_t ml_vtophys(
+ 	vm_offset_t vaddr)
+ {
+-	return(pmap_extract(kernel_pmap, vaddr));
++	return(kvtophys64(vaddr));
+ }
+ 
+ /*
+@@ -510,7 +510,7 @@ ml_init_max_cpus(unsigned int max_cpus)
+ 			machine_info.logical_cpu_max = max_cpus;
+ 		}
+ 		if (max_cpus_initialized == MAX_CPUS_WAIT)
+-			wakeup((event_t)&max_cpus_initialized);
++			thread_wakeup((event_t)&max_cpus_initialized);
+ 		max_cpus_initialized = MAX_CPUS_SET;
+ 	}
+ 	
+@@ -521,9 +521,9 @@ ml_init_max_cpus(unsigned int max_cpus)
+ 			/*
+ 			 * Patch for V=R kernel text section
+ 			 */
+-			bcopy_phys((addr64_t)((unsigned int)(&patch_up_ptr->data)), 
+-				   (addr64_t)((unsigned int)(patch_up_ptr->addr)), 4);
+-			sync_cache64((addr64_t)((unsigned int)(patch_up_ptr->addr)),4);
++			bcopy_phys((addr64_t)((uintptr_t)(&patch_up_ptr->data)), 
++				   (addr64_t)((uintptr_t)(patch_up_ptr->addr)), 4);
++			sync_cache64((addr64_t)((uintptr_t)(patch_up_ptr->addr)),4);
+ 			patch_up_ptr++;
+ 		}
+ 	}
+@@ -781,7 +781,7 @@ cause_ast_check(
+ 
+ 	if (proc_info != getPerProc()
+ 	    && proc_info->interrupts_enabled == TRUE)
+-		cpu_signal(proc_info->cpu_number, SIGPast, (unsigned int)NULL, (unsigned int)NULL);
++		cpu_signal(proc_info->cpu_number, SIGPast, 0, 0);
+ }
+               
+ /*
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -151,7 +151,6 @@ LEXT(ml_probe_read)
+ 			mfsprg	r9,2							; Get feature flags
+ 			
+ 			rlwinm.	r0,r9,0,pf64Bitb,pf64Bitb		; Are we on a 64-bit machine?
+-			rlwinm	r3,r3,0,0,31					; Clean up for 64-bit machines
+ 			bne++	mpr64bit						; Go do this the 64-bit way...
+ 
+ mpr32bit:	lis		r8,hi16(MASK(MSR_VEC))			; Get the vector flag
+@@ -288,11 +287,8 @@ LEXT(ml_probe_read_mck)
+ LEXT(ml_probe_read_64)
+ 
+ 			mfsprg	r9,2							; Get feature flags
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+ 			rlwinm.	r0,r9,0,pf64Bitb,pf64Bitb		; Are we on a 64-bit machine?
+-			rlwimi	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits			
+ 			
+-			mr		r4,r5							; Move result to common register
+ 			beq--	mpr32bit						; Go do this the 32-bit way...
+ 
+ mpr64bit:	andi.	r0,r3,3							; Check if we are on a word boundary
+@@ -315,6 +311,8 @@ mpr64bit:	andi.	r0,r3,3							; Check if we are on a word boundary
+ 			
+ 			sldi	r0,r0,32+8						; Get the right bit to inhibit caching
+ 
++			rlwinm.	r9,r9,0,pfPower8b,pfPower8b	; A POWER8 has no HID4 to set for this
++			bne--	mprP8							; Take the plain load...
+ 			mfspr	r8,hid4							; Get HID4
+ 			or		r2,r8,r0						; Set bit to make real accesses cache-inhibited
+ 			sync									; Sync up
+@@ -351,6 +349,17 @@ mpr64bit:	andi.	r0,r3,3							; Check if we are on a word boundary
+ 			li		r3,1							; Indicate success
+ 			blr										; Leave...
+ 
++mprP8:		eieio							; Make sure of all previous accesses
++			sync
++			lwz		r11,0(r3)						; Get it
++			sync
++			isync
++			mtmsrd	r12								; Restore entry MSR
++			isync
++			stw		r11,0(r4)						; Pass back the result
++			li		r3,1							; Indicate success
++			blr										; Leave...
++
+ mprFail:	li		r3,0							; Set failure
+ 			blr										; Leave...
+ 
+@@ -375,14 +384,11 @@ LEXT(ml_probe_read_mck_64)
+ 
+ LEXT(ml_phys_read_byte_64)
+ 
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+-			rlwimi	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits
+             b		ml_phys_read_byte_join			
+ 
+ 			.globl	EXT(ml_phys_read_byte)
+ 
+ LEXT(ml_phys_read_byte)
+-            rlwinm   r3,r3,0,0,31    				; truncate address to 32-bits
+ ml_phys_read_byte_join:								; r3 = address to read (reg64_t)
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+@@ -406,14 +412,11 @@ ml_phys_read_byte_join:								; r3 = address to read (reg64_t)
+ 
+ LEXT(ml_phys_read_half_64)
+ 
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+-			rlwimi	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits
+             b		ml_phys_read_half_join		
+ 
+ 			.globl	EXT(ml_phys_read_half)
+ 
+ LEXT(ml_phys_read_half)
+-            rlwinm   r3,r3,0,0,31    				; truncate address to 32-bits
+ ml_phys_read_half_join:								; r3 = address to read (reg64_t)
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+@@ -441,8 +444,6 @@ ml_phys_read_half_join:								; r3 = address to read (reg64_t)
+ LEXT(ml_phys_read_64)
+ LEXT(ml_phys_read_word_64)
+ 
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+-			rlwimi	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits
+             b		ml_phys_read_word_join		
+ 
+ 			.globl	EXT(ml_phys_read)
+@@ -450,7 +451,6 @@ LEXT(ml_phys_read_word_64)
+ 
+ LEXT(ml_phys_read)
+ LEXT(ml_phys_read_word)
+-            rlwinm   r3,r3,0,0,31    				; truncate address to 32-bits
+ ml_phys_read_word_join:								; r3 = address to read (reg64_t)
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+@@ -474,20 +474,16 @@ ml_phys_read_word_join:								; r3 = address to read (reg64_t)
+ 
+ LEXT(ml_phys_read_double_64)
+ 
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+-			rlwimi	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits			
+             b		ml_phys_read_double_join		
+ 
+ 			.globl	EXT(ml_phys_read_double)
+ 
+ LEXT(ml_phys_read_double)
+-            rlwinm   r3,r3,0,0,31    				; truncate address to 32-bits
+ ml_phys_read_double_join:							; r3 = address to read (reg64_t)
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
+-			lwz		r4,4(r3)						; Get the low word
+-			lwz		r3,0(r3)						; Get the high word
++			ld		r3,0(r3)						; Get the low word
+ 			b		rdwrpost						; Clean up and leave...
+ 
+ 
+@@ -504,15 +500,11 @@ ml_phys_read_double_join:							; r3 = address to read (reg64_t)
+ 
+ LEXT(ml_phys_write_byte_64)
+ 
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+-			rlwimi	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits			
+-			mr		r4,r5							; Copy over the data
+             b		ml_phys_write_byte_join
+ 
+ 			.globl	EXT(ml_phys_write_byte)
+ 
+ LEXT(ml_phys_write_byte)
+-            rlwinm   r3,r3,0,0,31    				; truncate address to 32-bits
+ ml_phys_write_byte_join:							; r3 = address to write (reg64_t), r4 = data
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+@@ -534,15 +526,11 @@ ml_phys_write_byte_join:							; r3 = address to write (reg64_t), r4 = data
+ 
+ LEXT(ml_phys_write_half_64)
+ 
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+-			rlwimi	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits			
+-			mr		r4,r5							; Copy over the data
+             b		ml_phys_write_half_join
+ 
+ 			.globl	EXT(ml_phys_write_half)
+ 
+ LEXT(ml_phys_write_half)
+-            rlwinm   r3,r3,0,0,31    				; truncate address to 32-bits
+ ml_phys_write_half_join:							; r3 = address to write (reg64_t), r4 = data
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+@@ -568,9 +556,6 @@ ml_phys_write_half_join:							; r3 = address to write (reg64_t), r4 = data
+ LEXT(ml_phys_write_64)
+ LEXT(ml_phys_write_word_64)
+ 
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+-			rlwimi	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits			
+-			mr		r4,r5							; Copy over the data
+             b		ml_phys_write_word_join
+ 
+ 			.globl	EXT(ml_phys_write)
+@@ -578,7 +563,6 @@ LEXT(ml_phys_write_word_64)
+ 
+ LEXT(ml_phys_write)
+ LEXT(ml_phys_write_word)
+-            rlwinm   r3,r3,0,0,31    				; truncate address to 32-bits
+ ml_phys_write_word_join:							; r3 = address to write (reg64_t), r4 = data
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+@@ -600,22 +584,16 @@ ml_phys_write_word_join:							; r3 = address to write (reg64_t), r4 = data
+ 
+ LEXT(ml_phys_write_double_64)
+ 
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+-			rlwimi	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits			
+-			mr		r4,r5							; Copy over the high data
+-			mr		r5,r6							; Copy over the low data
+             b		ml_phys_write_double_join
+ 
+ 			.globl	EXT(ml_phys_write_double)
+ 
+ LEXT(ml_phys_write_double)
+-            rlwinm   r3,r3,0,0,31    				; truncate address to 32-bits
+ ml_phys_write_double_join:							; r3 = address to write (reg64_t), r4,r5 = data (long long)
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
+-			stw		r4,0(r3)						; Set the high word
+-			stw		r5,4(r3)						; Set the low word
++			std		r4,0(r3)						; Set the high word
+ 			b		rdwrpost						; Clean up and leave...
+ 
+ 
+@@ -634,7 +612,8 @@ rdwrpre:	mfsprg	r12,2							; Get feature flags
+ 			
+ 			srdi	r7,r3,31						; Get a 1 if address is in I/O memory
+ 			rldimi	r9,r2,63,MSR_SF_BIT				; set SF bit (bit 0)
+-			cmpldi	cr7,r7,1						; Is source in I/O memory?
++			cmpldi	cr7,r7,1						; Is source in I/O memory? 
++			crandc	cr7_eq,cr7_eq,pfPower8b			; Not on a POWER8, that has memory there
+ 			mtmsrd	r9								; set 64-bit mode, turn off EE, DR, and IR
+ 			isync									; synchronize
+ 
+@@ -716,7 +695,7 @@ LEXT(ml_set_interrupts_enabled)
+ 
+ CheckPreemption:
+ 			mfsprg	r9,1							; Get current activation
+-			lwz		r7,ACT_PER_PROC(r9)				; Get the per_proc block
++			ld		r7,ACT_PER_PROC(r9)				; Get the per_proc block
+ 			ori		r5,r5,lo16(MASK(MSR_EE))		; Turn on the enable
+ 			lwz		r8,PP_PENDING_AST(r7)			; Get pending AST mask
+ 			li		r6,AST_URGENT					; Get the type we will preempt for 
+@@ -735,101 +714,48 @@ CheckPreemption:
+ 			blr
+ 
+ ;			Force a line boundry here
+-			.align  5
+-			.globl  EXT(timer_update)
+- 
+-LEXT(timer_update)
+-			stw		r4,TIMER_HIGHCHK(r3)
+-			eieio
+-			stw		r5,TIMER_LOW(r3)
+-			eieio
+-	 		stw		r4,TIMER_HIGH(r3)
+-			blr
+-
+-;			Force a line boundry here
+-			.align  5
+-			.globl  EXT(timer_grab)
+- 
+-LEXT(timer_grab)
+-0:			lwz		r11,TIMER_HIGH(r3)
+-			lwz		r4,TIMER_LOW(r3)
+-			isync
+-			lwz		r9,TIMER_HIGHCHK(r3)
+-			cmpw	r11,r9
+-			bne--	0b
+-			mr		r3,r11
+-			blr
++			.align	5
++			.globl	EXT(thread_timer_event)
+ 
+-;			Force a line boundry here
+-			.align  5
+-			.globl  EXT(thread_timer_event)
+- 
+ LEXT(thread_timer_event)
+ 			mfsprg	r10,1							; Get the current activation
+-			lwz		r10,ACT_PER_PROC(r10)			; Get the per_proc block
++			ld		r10,ACT_PER_PROC(r10)			; Get the per_proc block
+ 			addi	r10,r10,PP_PROCESSOR
+-			lwz		r11,THREAD_TIMER(r10)
+-
+-			lwz		r9,TIMER_LOW(r11)
+-			lwz		r7,TIMER_TSTAMP(r11)
+-			lwz		r8,TIMER_TSTAMP+4(r11)
+-			subfc	r8,r8,r4
+-			subfe	r7,r7,r3
+-			addc	r8,r8,r9
+-			addze.	r7,r7
+-			beq++	0f
+-
+-			lwz		r6,TIMER_HIGH(r11)
+-			add		r7,r7,r6
+-			stw		r7,TIMER_HIGHCHK(r11)
+-			eieio
+-			stw		r8,TIMER_LOW(r11)
+-			eieio
+-	 		stw		r7,TIMER_HIGH(r11)
+-			b		1f
+-
+-0:			stw		r8,TIMER_LOW(r11)
+-
+-1:			stw		r5,THREAD_TIMER(r10)
+-			stw		r3,TIMER_TSTAMP(r5)
+-			stw		r4,TIMER_TSTAMP+4(r5)
++			ld		r11,THREAD_TIMER(r10)			; Pointer: the timer that runs
++
++			ld		r9,TIMER_ALL(r11)				; What it has counted
++			ld		r8,TIMER_TSTAMP(r11)			; When it was started
++			sub		r8,r3,r8						; Get the time since
++			add		r9,r9,r8						; Add it, one store shows it whole
++			std		r9,TIMER_ALL(r11)
++
++			std		r4,THREAD_TIMER(r10)			; Pointer: the new one runs
++			std		r3,TIMER_TSTAMP(r4)				; from now
+ 			blr
+ 
+-;			Force a line boundry here
+-			.align  5
+-			.globl  EXT(state_event)
+- 
++/*	Set the current state timer to a new one
++ *	R3 and the registers from R12 are not changed
++ */
++			.align	5
++			.globl	EXT(state_event)
++
+ LEXT(state_event)
+ 			mfsprg	r10,1							; Get the current activation
+-			lwz		r10,ACT_PER_PROC(r10)			; Get the per_proc block
++			ld		r10,ACT_PER_PROC(r10)			; Get the per_proc block
+ 			addi	r10,r10,PP_PROCESSOR
+-			lwz		r11,CURRENT_STATE(r10)
+-
+-			lwz		r9,TIMER_LOW(r11)
+-			lwz		r7,TIMER_TSTAMP(r11)
+-			lwz		r8,TIMER_TSTAMP+4(r11)
+-			subfc	r8,r8,r4
+-			subfe	r7,r7,r3
+-			addc	r8,r8,r9
+-			addze.	r7,r7
+-			beq++	0f
+-
+-			lwz		r6,TIMER_HIGH(r11)
+-			add		r7,r7,r6
+-			stw		r7,TIMER_HIGHCHK(r11)
+-			eieio
+-			stw		r8,TIMER_LOW(r11)
+-			eieio
+-	 		stw		r7,TIMER_HIGH(r11)
+-			b		1f
+-
+-0:			stw		r8,TIMER_LOW(r11)
+-
+-1:			stw		r5,CURRENT_STATE(r10)
+-			stw		r3,TIMER_TSTAMP(r5)
+-			stw		r4,TIMER_TSTAMP+4(r5)
++			ld		r11,CURRENT_STATE(r10)			; Pointer: the timer that runs
++
++			ld		r9,TIMER_ALL(r11)				; What it has counted
++			ld		r8,TIMER_TSTAMP(r11)			; When it was started
++			sub		r8,r3,r8						; Get the time since
++			add		r9,r9,r8						; Add it, one store shows it whole
++			std		r9,TIMER_ALL(r11)
++
++			std		r4,CURRENT_STATE(r10)			; Pointer: the new one runs
++			std		r3,TIMER_TSTAMP(r4)				; from now
+ 			blr
+ 
++
+ /*  Set machine into idle power-saving mode. 
+  *
+  *	void machine_idle(void)
+@@ -847,7 +773,7 @@ LEXT(state_event)
+ LEXT(machine_idle)
+ 
+ 			mfsprg	r12,1							; Get the current activation
+-			lwz		r12,ACT_PER_PROC(r12)			; Get the per_proc block
++			ld		r12,ACT_PER_PROC(r12)			; Get the per_proc block
+ 			lhz		r10,PP_CPU_FLAGS(r12)			; Get the flags
+ 			lwz		r11,PP_INTS_ENABLED(r12)		; Get interrupt enabled state
+ 			andi.	r10,r10,SignalReady				; Are Signal ready?
+@@ -897,7 +823,8 @@ clearpipe:
+ 			bne-	clearpipe
+ 			isync
+ 
+-minovec:	rlwinm.	r7,r11,0,pfNoL2PFNapb,pfNoL2PFNapb	; Turn off L2 Prefetch before nap?
++minovec:	bt--	pfPower8b,miPower8				; POWER8 has an instruction for it...
++			rlwinm.	r7,r11,0,pfNoL2PFNapb,pfNoL2PFNapb	; Turn off L2 Prefetch before nap?
+ 			beq++	miL2PFok
+ 
+ 			mfspr	r7,msscr0						; Get currect MSSCR0 value
+@@ -1015,6 +942,128 @@ LEXT(machine_idle_ret)
+ 			mtdec	r0								; Set decrementer to 1
+ 			blr										; Return...
+ 
++;
++;			The nap of a POWER8.
++;
++;			The nap instruction wants SF, HV and ME on and the rest of the MSR off, and before it a store, ptesync, a load of the
++;			same and a branch that depends on it, just as below.  What LPCR[PECE] allows ends it, although EE is off, and comes
++;			in at the reset vector, not at its own.  It stays pending: we turn EE on in machine_idle_ret and take it there.
++;
++;			A thread can lose its registers in a nap, when the core changes its SMT mode.  Kept are the SLB, the hypervisor's
++;			registers, SPRG0 to 3 and the decrementer.  So the live floating point and vectors go to their owners, and what our
++;			caller expects back goes to the stack.
++;
++;			Here R12 has the per_proc, R5 the MSR without EE, FP and VEC.  Interruptions are off.
++;
++
++miP8Size	=	FM_SIZE+176									; Our frame: linkage and parameters, then
++miP8Regs	=	FM_SIZE									; R13 to R31,
++miP8MSR		=	FM_SIZE+152									; the MSR to leave with,
++miP8VRS		=	FM_SIZE+160									; and the VRSave
++
++miPower8:	mflr	r0								; Get the return address
++			mfcr	r4								; Get the CR
++			std		r0,FM_LR_SAVE(r1)						; Save the return address
++			stw		r4,FM_CR_SAVE(r1)						; Save the CR
++			stdu	r1,-miP8Size(r1)				; Get a frame
++			std		r13,miP8Regs+0x00(r1)
++			std		r14,miP8Regs+0x08(r1)
++			std		r15,miP8Regs+0x10(r1)
++			std		r16,miP8Regs+0x18(r1)
++			std		r17,miP8Regs+0x20(r1)
++			std		r18,miP8Regs+0x28(r1)
++			std		r19,miP8Regs+0x30(r1)
++			std		r20,miP8Regs+0x38(r1)
++			std		r21,miP8Regs+0x40(r1)
++			std		r22,miP8Regs+0x48(r1)
++			std		r23,miP8Regs+0x50(r1)
++			std		r24,miP8Regs+0x58(r1)
++			std		r25,miP8Regs+0x60(r1)
++			std		r26,miP8Regs+0x68(r1)
++			std		r27,miP8Regs+0x70(r1)
++			std		r28,miP8Regs+0x78(r1)
++			std		r29,miP8Regs+0x80(r1)
++			std		r30,miP8Regs+0x88(r1)
++			std		r31,miP8Regs+0x90(r1)				; Save what our caller needs
++			ori		r7,r5,lo16(MASK(MSR_EE))		; Flip on EE to make exit msr
++			mfspr	r8,vrsave						; Get the VRSave
++			std		r7,miP8MSR(r1)					; Save the MSR to leave with
++			stw		r8,miP8VRS(r1)					; Save the VRSave
++			mr		r31,r12							; Keep the per_proc
++			li		r30,0							; Get a 0
++
++			ld		r3,FPUowner(r31)				; Has anyone live floating point?
++			mr.		r3,r3							; Well?
++			beq++	miP8NoFP						; No...
++			bl		EXT(fpu_save)					; Save it
++			std		r30,FPUowner(r31)				; Nobody has it now
++
++miP8NoFP:	ld		r3,VMXowner(r31)				; Has anyone live vectors?
++			mr.		r3,r3							; Well?
++			beq++	miP8NoVMX						; No...
++			bl		EXT(vec_save)					; Save them
++			std		r30,VMXowner(r31)				; Nobody has them now
++
++miP8NoVMX:	mfmsr	r4								; Get the MSR to come back with
++			mtspr	hsprg0,r4						; Remember it
++			mtspr	hsprg1,r1						; Remember the stack
++			mfsprg	r3,0							; Get the real address of the per_proc
++			lis		r5,hi16(MASK(MSR_HV)|MASK(MSR_SF))	; Hypervisor and 64-bit mode
++			sldi	r5,r5,32						; Slide into position
++			ori		r5,r5,lo16(MASK(MSR_ME))		; Machine checks, and nothing else
++			lis		r6,hi16(miP8Real)				; Get high part of what follows
++			ori		r6,r6,lo16(miP8Real)			; Get low part of what follows
++			mtsrr0	r6								; Set it
++			mtsrr1	r5								; Set the MSR to nap with
++			rfid									; Translation off
++
++			.align	5
++
++miP8Real:	ld		r4,napStamp(r3)					; Any doubleword that is ours will do
++			std		r4,napStamp(r3)					; Store it
++			ptesync									; All before is done
++			ld		r4,napStamp(r3)					; Load it again
++miP8Wait:	cmpd	r4,r4							; Depend on it
++			bne--	miP8Wait						; Never taken
++			.long	0x4C000364						; nap
++miP8Hang:	b		miP8Hang						; Never here, the reset vector is next
++
++;
++;			The reset vector sends us here, with the MSR and R1 of miP8NoVMX, SPRG2 and 3 set and the nap time counted.
++;
++
++			.align	5
++			.globl	EXT(machine_idle_p8ret)
++LEXT(machine_idle_p8ret)
++			lwz		r8,miP8VRS(r1)					; Get the VRSave
++			ld		r7,miP8MSR(r1)					; Get the MSR to leave with, EE is on in it
++			mtspr	vrsave,r8						; Restore it
++			ld		r13,miP8Regs+0x00(r1)
++			ld		r14,miP8Regs+0x08(r1)
++			ld		r15,miP8Regs+0x10(r1)
++			ld		r16,miP8Regs+0x18(r1)
++			ld		r17,miP8Regs+0x20(r1)
++			ld		r18,miP8Regs+0x28(r1)
++			ld		r19,miP8Regs+0x30(r1)
++			ld		r20,miP8Regs+0x38(r1)
++			ld		r21,miP8Regs+0x40(r1)
++			ld		r22,miP8Regs+0x48(r1)
++			ld		r23,miP8Regs+0x50(r1)
++			ld		r24,miP8Regs+0x58(r1)
++			ld		r25,miP8Regs+0x60(r1)
++			ld		r26,miP8Regs+0x68(r1)
++			ld		r27,miP8Regs+0x70(r1)
++			ld		r28,miP8Regs+0x78(r1)
++			ld		r29,miP8Regs+0x80(r1)
++			ld		r30,miP8Regs+0x88(r1)
++			ld		r31,miP8Regs+0x90(r1)				; Restore what our caller needs
++			addi	r1,r1,miP8Size					; Drop the frame
++			lwz		r4,FM_CR_SAVE(r1)						; Get the CR
++			ld		r0,FM_LR_SAVE(r1)						; Get the return address
++			mtcrf	0x38,r4							; Restore the fields that are our caller's
++			mtlr	r0								; Set the return address
++			b		EXT(machine_idle_ret)			; Take what woke us, and return...
++
+ /*  Put machine to sleep. 
+  *	This call never returns. We always exit sleep via a soft reset.
+  *	All external interruptions must be drained at this point and disabled.
+@@ -1051,7 +1100,7 @@ deadsleep:	addi	r3,r3,1							; Make analyzer happy
+ #endif	
+ 			
+ 			mfsprg	r12,1							; Get the current activation
+-			lwz		r12,ACT_PER_PROC(r12)			; Get the per_proc block
++			ld		r12,ACT_PER_PROC(r12)			; Get the per_proc block
+ 			mfsprg	r11,2							; Get CPU specific features
+ 			eqv		r10,r10,r10						; Get all foxes
+ 			mtcrf	0x04,r11						; move pfNoMSRirb to cr5
+@@ -1116,6 +1165,7 @@ mpsNoMSRx:
+ 
+ 			ori		r3,r5,lo16(MASK(MSR_EE))		; Flip on EE
+ 			sync
++			bt		pfPower8b,mpsNoHID				; POWER8 has no sleep in HID0, it waits below for its reset
+ 			mtspr	hid0,r4							; Set up the HID to sleep
+ 			mfspr	r4,hid0							; Yes, this is silly, keep it here
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+@@ -1124,7 +1174,7 @@ mpsNoMSRx:
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+ 
+-			mtmsr	r3								; Enable for interrupts to drain decrimenter
++mpsNoHID:	mtmsr	r3								; Enable for interrupts to drain decrimenter
+ 				
+ 			add		r6,r4,r5						; Just waste time
+ 			add		r6,r6,r4						; A bit more
+@@ -1208,7 +1258,8 @@ LEXT(cacheInit)
+ 			
+ 			sldi	r10,r10,32						; Position the masks
+ 
+-cIniNSF1:	andc	r4,r9,r10						; Clean up the old power bits		
++cIniNSF1:	bt--	pfPower8b,ciNoHID				; No power bits in the HID0 of a POWER8...
++			andc	r4,r9,r10						; Clean up the old power bits		
+ 			mtspr	hid0,r4							; Set up the HID
+ 			mfspr	r4,hid0							; Yes, this is silly, keep it here
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+@@ -1217,7 +1268,7 @@ cIniNSF1:	andc	r4,r9,r10						; Clean up the old power bits
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+ 
+-			bt		pfNoMSRirb,ciNoMSR				; No MSR...
++ciNoHID:	bt		pfNoMSRirb,ciNoMSR				; No MSR...
+ 
+ 			mtmsr	r5								; Translation and all off
+ 			isync									; Toss prefetch
+@@ -1643,7 +1694,24 @@ cinoexit:	mtspr	hid0,r9							; Turn off the invalidate (needed for some older m
+ 			.align	5
+ 			
+ cin64:		
+-			mfspr	r10,hid1						; Save hid1
++			bf++	pfPower8b,cin970				; Not a POWER8, go do it by hand...
++
++;
++;			POWER8: the L1 D-cache is store-through, the L2 holds all of both L1s and keeps them coherent, itself being coherent
++;			in the system.  So there is nothing to flush or invalidate, and no HID or SCOM bit to do it with.  What was
++;			stored as code is seen after one sync, icbi of any address, and isync.
++;
++
++			sync									; All stores are done
++			icbi	0,r5							; Any address will do
++			isync									; Refetch
++			mtmsr	r7								; Restore MSR to entry
++			isync
++			blr										; Return...
++
++			.align	5
++
++cin970:		mfspr	r10,hid1						; Save hid1
+ 			mfspr	r4,hid4							; Save hid4
+ 			mr		r12,r10							; Really save hid1
+ 			mr		r11,r4							; Get a working copy of hid4
+@@ -1943,7 +2011,7 @@ loop:
+ 
+ LEXT(cpu_number)
+ 			mfsprg	r4,1							; Get the current activation
+-			lwz		r4,ACT_PER_PROC(r4)				; Get the per_proc block
++			ld		r4,ACT_PER_PROC(r4)				; Get the per_proc block
+ 			lhz		r3,PP_CPU_NUMBER(r4)			; Get CPU number 
+ 			blr										; Return...
+ 
+@@ -1958,7 +2026,7 @@ LEXT(cpu_number)
+ 
+ LEXT(current_processor)
+ 			mfsprg	r3,1							; Get the current activation
+-			lwz		r3,ACT_PER_PROC(r3)				; Get the per_proc block
++			ld		r3,ACT_PER_PROC(r3)				; Get the per_proc block
+ 			addi	r3,r3,PP_PROCESSOR
+ 			blr
+ 
+@@ -1977,7 +2045,7 @@ LEXT(current_processor)
+ 
+ LEXT(ast_pending)
+ 			mfsprg	r3,1							; Get the current activation
+-			lwz		r3,ACT_PER_PROC(r3)				; Get the per_proc block
++			ld		r3,ACT_PER_PROC(r3)				; Get the per_proc block
+ 			addi	r3,r3,PP_PENDING_AST
+ 			blr										; Return...
+ 
+@@ -1992,8 +2060,8 @@ LEXT(ast_pending)
+ LEXT(machine_set_current_thread)
+ 
+ 			mfsprg	r4,1							; Get spr1
+-			lwz		r5,ACT_PER_PROC(r4)				; Get the PerProc from the previous active thread
+-			stw		r5,ACT_PER_PROC(r3)				; Set the PerProc in the active thread
++			ld		r5,ACT_PER_PROC(r4)				; Get the PerProc from the previous active thread
++			std		r5,ACT_PER_PROC(r3)				; Set the PerProc in the active thread
+ 			mtsprg	1,r3							; Set spr1 with the active thread
+ 			blr										; Return...
+ 
+@@ -2017,11 +2085,7 @@ LEXT(current_act)
+ 			.align	5
+ 			.globl	EXT(mach_absolute_time)
+ LEXT(mach_absolute_time)
+-1:			mftbu	r3
+-			mftb	r4
+-			mftbu	r0
+-			cmpw	r0,r3
+-			bne--	1b  
++			mftb	r3								; Get the whole time base
+ 			blr
+ 
+ /*
+@@ -2046,15 +2110,15 @@ LEXT(ml_sense_nmi)
+ 
+ LEXT(ml_set_processor_speed_powertune)
+ 			mflr	r0										; Save the link register
+-			stwu    r1, -(FM_ALIGN(4*4)+FM_SIZE)(r1)		; Make some space on the stack
+-			stw		r28, FM_ARG0+0x00(r1)					; Save a register
+-			stw		r29, FM_ARG0+0x04(r1)					; Save a register
+-			stw		r30, FM_ARG0+0x08(r1)					; Save a register
+-			stw		r31, FM_ARG0+0x0C(r1)					; Save a register
+-			stw		r0, (FM_ALIGN(4*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			stdu	r1, -(FM_ALIGN(4*8)+FM_SIZE)(r1)		; Make some space on the stack
++			std		r28, FM_ARG0+0x00(r1)					; Save a register
++			std		r29, FM_ARG0+0x08(r1)					; Save a register
++			std		r30, FM_ARG0+0x10(r1)					; Save a register
++			std		r31, FM_ARG0+0x18(r1)					; Save a register
++			std		r0, (FM_ALIGN(4*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ 			mfsprg	r31,1									; Get the current activation
+-			lwz		r31,ACT_PER_PROC(r31)					; Get the per_proc block
++			ld		r31,ACT_PER_PROC(r31)					; Get the per_proc block
+ 
+ 			rlwinm	r28, r3, 31-dnap, dnap, dnap			; Shift the 1 bit to the dnap+32 bit
+ 			rlwinm	r3, r3, 2, 29, 29						; Shift the 1 to a 4 and mask
+@@ -2082,13 +2146,11 @@ LEXT(ml_set_processor_speed_powertune)
+ 			lis		r3, hi16(PowerTuneControlReg)			; Write zero to the PCR
+ 			ori		r3, r3, lo16(PowerTuneControlReg)
+ 			li		r4, 0
+-			li		r5, 0
+ 			bl		_ml_scom_write
+ 
+ 			lis		r3, hi16(PowerTuneControlReg)			; Write the PowerTune value to the PCR
+ 			ori		r3, r3, lo16(PowerTuneControlReg)
+-			li		r4, 0
+-			mr		r5, r29
++			mr		r4, r29
+ 			bl		_ml_scom_write
+ 
+ 			rlwinm	r29, r29, 13-6, 6, 7					; Move to PSR speed location and isolate the requested speed
+@@ -2116,12 +2178,12 @@ spsPowerTuneDone:
+ 			mfspr	r28, hid0								; Yes, this is a duplicate, keep it here
+ 			isync											; Make sure it is set
+ 
+-			lwz		r0, (FM_ALIGN(4*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Get the return
+-			lwz		r28, FM_ARG0+0x00(r1)					; Restore a register
+-			lwz		r29, FM_ARG0+0x04(r1)					; Restore a register
+-			lwz		r30, FM_ARG0+0x08(r1)					; Restore a register
+-			lwz		r31, FM_ARG0+0x0C(r1)					; Restore a register
+-			lwz		r1, FM_BACKPTR(r1)						; Pop the stack
++			ld		r0, (FM_ALIGN(4*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Get the return
++			ld		r28, FM_ARG0+0x00(r1)					; Restore a register
++			ld		r29, FM_ARG0+0x08(r1)					; Restore a register
++			ld		r30, FM_ARG0+0x10(r1)					; Restore a register
++			ld		r31, FM_ARG0+0x18(r1)					; Restore a register
++			ld		r1, FM_BACKPTR(r1)						; Pop the stack
+ 			mtlr	r0
+ 			blr
+ 
+@@ -2135,7 +2197,7 @@ spsPowerTuneDone:
+ 
+ LEXT(ml_set_processor_speed_dpll)
+ 			mfsprg	r5,1									; Get the current activation
+-			lwz		r5,ACT_PER_PROC(r5)						; Get the per_proc block
++			ld		r5,ACT_PER_PROC(r5)						; Get the per_proc block
+ 			
+ 			cmplwi	r3, 0									; Turn off BTIC before low speed
+ 			beq		spsDPLL1
+@@ -2198,7 +2260,7 @@ LEXT(ml_set_processor_speed_dfs)
+ 
+ LEXT(ml_set_processor_voltage)
+ 			mfsprg	r5,1									; Get the current activation
+-			lwz		r5,ACT_PER_PROC(r5)						; Get the per_proc block
++			ld		r5,ACT_PER_PROC(r5)						; Get the per_proc block
+ 
+ 			lwz		r6, pfPowerModes(r5)					; Get the supported power modes
+ 
+@@ -2226,10 +2288,9 @@ spvDone:
+ LEXT(ml_scom_write)
+ 
+ 			rldicr	r3,r3,8,47							; Align register it correctly
+-			rldimi	r5,r4,32,0							; Merge the high part of data
+ 			sync										; Clean up everything
+ 			
+-			mtspr	scomd,r5							; Stick in the data
++			mtspr	scomd,r4							; Stick in the data
+ 			mtspr	scomc,r3							; Set write to register
+ 			sync
+ 			isync					
+@@ -2264,7 +2325,7 @@ LEXT(ml_scom_read)
+ 
+ 			sld		r5,r5,r0							; Fix up if needed
+ 
+-			cmplwi	r4, 0								; If data pointer is null, just return
++			cmpldi	r4, 0								; If data pointer is null, just return
+ 			beqlr										; the received data in r5
+ 			std		r5,0(r4)							; Pass back the received data			
+ 			blr											; Leave...
+@@ -2316,30 +2377,19 @@ mhrcalc:	mftb	r8									; Get time now
+ 
+ LEXT(setPop)
+ 
+-spOver:		mftbu	r8									; Get upper time
+-			addic	r2,r4,-kMin							; Subtract minimum from target
+-			mftb	r9									; Get lower
+-			addme	r11,r3								; Do you have any bits I could borrow?
+-			mftbu	r10									; Get upper again
+-			subfe	r0,r0,r0							; Get -1 if we went negative 0 otherwise
+-			subc	r7,r2,r9							; Subtract bottom and get carry
+-			cmplw	r8,r10								; Did timebase upper tick?
+-			subfe	r6,r8,r11							; Get the upper difference accounting for borrow
+ 			lwz		r12,maxDec(0)						; Get the maximum decrementer size 
+-			addme	r0,r0								; Get -1 or -2 if anything negative, 0 otherwise
+-			addic	r2,r6,-1							; Set carry if diff < 2**32
+-			srawi	r0,r0,1								; Make all foxes
+-			subi	r10,r12,kMin						; Adjust maximum for minimum adjust
+-			andc	r7,r7,r0							; Pin time at 0 if under minimum
+-			subfe	r2,r2,r2							; 0 if diff > 2**32, -1 otherwise		
+-			sub		r7,r7,r10							; Negative if duration is less than (max - min)
+-			or		r2,r2,r0							; If the duration is negative, it is not too big
+-			srawi	r0,r7,31							; -1 if duration is too small
+-			and		r7,r7,r2							; Clear duration if high part too big
+-			and		r7,r7,r0							; Clear duration if low part too big
+-			bne--	spOver								; Timer ticked...
+-			add		r3,r7,r12							; Add back the max for total				
+-			mtdec	r3									; Set the decrementer
++			mftb	r9									; Get the time now
++			sub		r7,r3,r9							; How long is it?
++			cmpld	r3,r9								; Is the time over already? (Both without sign: never is all ones)
++			cmpldi	cr1,r7,kMin							; Shorter than the minimum?
++			cmpld	cr5,r7,r12							; Longer than the maximum?
++			cror	cr0_lt,cr0_lt,cr1_lt				; Over or too short?
++			ble++	cr5,spNotMax						; No, not too long...
++			mr		r7,r12								; Use the maximum
++spNotMax:	bge++	spNotMin							; It is neither over nor too short...
++			li		r7,kMin								; Use the minimum
++spNotMin:	mtdec	r7									; Set the decrementer
++			mr		r3,r7								; Say what it is
+ 			blr											; Leave...
+ 
+ 
+--- a/osfmk/ppc/misc_asm.s
++++ b/osfmk/ppc/misc_asm.s
+@@ -46,8 +46,8 @@
+  * location, which we can pick up and return. See PowerPC ELF specs.
+  */
+ ENTRY(getrpc, TAG_NO_FRAME_USED)
+-	lwz	ARG0,	FM_BACKPTR(r1)		/* Load our backchain ptr */
+-	lwz	ARG0,	FM_LR_SAVE(ARG0)	/* Load previously saved LR */
++	ld	ARG0,	FM_BACKPTR(r1)		/* Load our backchain ptr */
++	ld	ARG0,	FM_LR_SAVE(ARG0)	/* Load previously saved LR */
+ 	blr					/* And return */
+ 
+ 
+@@ -67,23 +67,23 @@ ENTRY(Call_Debugger, TAG_NO_FRAME_USED)
+ 			mtmsr	r7				; Do it 
+ 			isync
+ 			mfsprg	r8,1					; Get the current activation
+-			lwz		r8,ACT_PER_PROC(r8)		; Get the per_proc block
+-			stw		r0,FM_LR_SAVE(r1)	; Save return on current stack
++			ld			r8,ACT_PER_PROC(r8)		; Get the per_proc block
++			std		r0,FM_LR_SAVE(r1)	; Save return on current stack
+ 			
+-			lwz		r9,PP_DEBSTACKPTR(r8)	; Get the debug stack
+-			cmpwi	r9,0			; Are we already on it?
++			ld			r9,PP_DEBSTACKPTR(r8)	; Get the debug stack
++			cmpdi	r9,0			; Are we already on it?
+ 			bne		cdNewDeb		; No...
+ 		
+ 			mr		r9,r1 			; We are already on the stack, so use the current value
+ 			subi	r9,r9,FM_REDZONE+FM_SIZE	; Carve some extra space here
+ 		
+ cdNewDeb:	li		r0,0			; Clear this out
+-			stw		r1,FM_ARG0(r9)	; Save the old stack pointer as if it were the first arg
++			std		r1,FM_SIZE-8(r9)	; Save the old stack pointer in the room of the eighth argument, that nobody uses
+ 
+-			stw		r0,PP_DEBSTACKPTR(r8)	; Mark debug stack as busy
++			std		r0,PP_DEBSTACKPTR(r8)	; Mark debug stack as busy
+ 			
+ 			subi	r1,r9,FM_SIZE	; Carve a new frame
+-			stw		r0,FM_BACKPTR(r1)	; Chain back
++			std		r0,FM_BACKPTR(r1)	; Chain back
+ 			
+ 			bl		EXT(Call_DebuggerC)	; Call the "C" phase of this
+ 		
+@@ -95,16 +95,16 @@ cdNewDeb:	li		r0,0			; Clear this out
+ 			mtmsr	r0
+ 		
+ 			mfsprg	r8,1					; Get the current activation
+-			lwz		r8,ACT_PER_PROC(r8)		; Get the per_proc block
++			ld			r8,ACT_PER_PROC(r8)		; Get the per_proc block
+ 			
+-			lwz		r9,PP_DEBSTACK_TOP_SS(r8)	; Get the top of the stack
+-			cmplw	r1,r9			; Have we hit the bottom of the debug stack?
+-			lwz		r1,FM_ARG0(r1)	; Get previous stack frame
+-			lwz		r0,FM_LR_SAVE(r1)	; Get return address
++			ld			r9,PP_DEBSTACK_TOP_SS(r8)	; Get the top of the stack
++			cmpld	r1,r9			; Have we hit the bottom of the debug stack?
++			ld			r1,FM_SIZE-8(r1)	; Get previous stack frame
++			ld			r0,FM_LR_SAVE(r1)	; Get return address
+ 			mtlr	r0				; Set the return point
+ 			bnelr					; Return if still on debug stack
+ 
+-			stw		r9,PP_DEBSTACKPTR(r8)	; Mark debug stack as free		
++			std		r9,PP_DEBSTACKPTR(r8)	; Mark debug stack as free		
+ 			blr
+  
+ 
+@@ -272,16 +272,12 @@ LEXT(hid1get)
+ 	.globl	EXT(hid0get64)
+ LEXT(hid0get64)
+ 
+-	mfspr	r4,hid0					; Get the HID0
+-	srdi	r3,r4,32				; Move top down
+-	rlwinm	r4,r4,0,0,31			; Clean top
++	mfspr	r3,hid0					; Get the HID0
+ 	blr
+ 
+ 	.globl	EXT(hid5set64)
+ LEXT(hid5set64)
+ 
+-	rlwinm	r3,r3,0,1,0				; Copy low 32 int high 32
+-	rlwimi	r3,r4,0,0,31			; Inser the low part behind top
+ 	mtspr	hid5,r3					; Set it
+ 	isync							; Wait for it
+ 	blr
+--- a/osfmk/ppc/misc_protos.h
++++ b/osfmk/ppc/misc_protos.h
+@@ -59,13 +59,13 @@ void bcopy_nc(const char *, char *, int);
+ extern void		bcopy_phys(
+ 					addr64_t			from,
+ 					addr64_t			to,
+-					int					size);
++					vm_size_t			size);
+ 
+ /* Physical to physical copy virtually (ints must be disabled) */
+ extern void		bcopy_physvir_32(
+ 					addr64_t			from,
+ 					addr64_t			to,
+-					int					size);
++					vm_size_t			size);
+ 
+ extern void		phys_copy(
+ 					addr64_t			from,
+--- a/osfmk/ppc/setjmp.h
++++ b/osfmk/ppc/setjmp.h
+@@ -51,7 +51,7 @@
+  */
+ 
+ typedef	struct jmp_buf {
+-	int	jmp_buf[64];
++	long	jmp_buf[64];
+ } jmp_buf_t;
+ 
+ #endif	/* _PPC_SETJMP_H_ */

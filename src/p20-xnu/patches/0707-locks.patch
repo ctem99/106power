@@ -1,0 +1,884 @@
+Locks in 64 bits. A mutex is 16 bytes as before: the owner is a pointer, so its word is a doubleword with the two flags, interlock and
+waiting, in the lowest bits; the waiters' count and the priority follow it. An indirect mutex has its tag, as wide, in the same
+place, and the pointer behind it. Spin locks, and the word of a read-write lock, stay 32 bits. The backtraces of the locks'
+statistics walk frames of 64 bits.
+--- a/osfmk/ppc/hw_lock.s
++++ b/osfmk/ppc/hw_lock.s
+@@ -39,7 +39,7 @@
+ 	.data		__ASMNL__	\
+ 	.globl	lab	__ASMNL__	\
+ 	lab:		__ASMNL__	\
+-	.long 9f	__ASMNL__	\
++	.quad  9f	__ASMNL__	\
+ 	.text		__ASMNL__	\
+ 	9:		__ASMNL__	\
+ 
+@@ -79,18 +79,21 @@
+ 
+ #define	RW_DATA		0
+ 
++/* The frame of PROLOG: the space asked for, and two registers at FM_ARG0 */
++#define LCK_FRAME(space)	(FM_ALIGN((space)+16)+FM_SIZE)
++
+ #define PROLOG(space)														\
+-			stwu	r1,-(FM_ALIGN(space)+FM_SIZE)(r1)			__ASMNL__	\
++			stdu	r1,-(LCK_FRAME(space))(r1)			__ASMNL__	\
+ 			mfcr	r2											__ASMNL__	\
+ 			mflr	r0											__ASMNL__	\
+-			stw		r3,FM_ARG0(r1)								__ASMNL__	\
+-			stw		r11,FM_ARG0+0x04(r1)						__ASMNL__	\
+-			stw		r2,(FM_ALIGN(space)+FM_SIZE+FM_CR_SAVE)(r1)	__ASMNL__	\
+-			stw		r0,(FM_ALIGN(space)+FM_SIZE+FM_LR_SAVE)(r1)	__ASMNL__
++			std		r3,FM_ARG0(r1)								__ASMNL__	\
++			std		r11,FM_ARG0+8(r1)						__ASMNL__	\
++			stw		r2,(LCK_FRAME(space)+FM_CR_SAVE)(r1)	__ASMNL__	\
++			std		r0,(LCK_FRAME(space)+FM_LR_SAVE)(r1)	__ASMNL__
+ 	
+ #define EPILOG																 	\
+-			lwz		r1,0(r1)										__ASMNL__	\
+-			lwz		r0,FM_LR_SAVE(r1)								__ASMNL__	\
++			ld		r1,0(r1)										__ASMNL__	\
++			ld		r0,FM_LR_SAVE(r1)								__ASMNL__	\
+ 			mtlr	r0												__ASMNL__
+ 
+ /*
+@@ -141,6 +144,7 @@ LEXT(hw_lock_lock)
+ 			b		lckcomm							; Join on up...
+ 
+ lockDisa:
++			addi	r3,r3,MUTEX_ILK					; The interlock is in the low half of the mutex's word
+ 			crset	hwtimeout						; timeout option
+ 			li		r4,0							; request default timeout value
+ 			li		r12,ILK_LOCKED					; Load bit mask
+@@ -249,7 +253,7 @@ lckpanic:
+ 			BREAKPOINT_TRAP							; We die here anyway
+ 			.data
+ lckpanic_str:
+-			STRINGD	"timeout on attempt to acquire lock (0x%08X), value = 0x%08X\n\000"
++			STRINGD	"timeout on attempt to acquire lock (%p), value = 0x%08X\n\000"
+ 			.text
+ 
+ /*
+@@ -544,11 +548,9 @@ LEXT(hw_lock_held)
+ 			.align	5
+ 			.globl	EXT(hw_compare_and_store)
+ 			.globl	EXT(OSCompareAndSwap)
+-			.globl	EXT(OSCompareAndSwapPtr)
+ 
+ LEXT(hw_compare_and_store)
+ LEXT(OSCompareAndSwap)
+-LEXT(OSCompareAndSwapPtr)
+ 
+ 			mr		r6,r3							; Save the old value
+ 
+@@ -569,6 +571,30 @@ csfail:		li		r3,lgKillResv					; Killing field
+ 			li		r3,0							; Set failure
+ 			blr										; Better luck next time...
+ 
++/*
++ *		Boolean OSCompareAndSwapPtr(void *oldval, void *newval, void **dest)
++ *		Boolean OSCompareAndSwap64(UInt64 oldval, UInt64 newval, UInt64 *dest)
++ *
++ *			The same with 64 bits
++ */
++			.align	5
++			.globl	EXT(OSCompareAndSwapPtr)
++			.globl	EXT(OSCompareAndSwap64)
++
++LEXT(OSCompareAndSwapPtr)
++LEXT(OSCompareAndSwap64)
++
++			mr		r6,r3							; Save the old value
++
++cs8try:		ldarx	r9,0,r5							; Grab the area value
++			li		r3,1							; Assume it works
++			cmpld	r9,r6							; Does it match the old value?
++			bne--	csfail							; No, it must have changed...
++			stdcx.	r4,0,r5							; Try to save the new value
++			bne--	cs8try							; Did not get it, try again...
++			isync									; Just hold up prefetch
++			blr										; Return...
++
+ 
+ /*
+  *		uint32_t hw_atomic_add(uint32_t *dest, uint32_t delt)
+@@ -588,6 +614,7 @@ addtry:		lwarx	r3,0,r6							; Grab the area value
+ 			add		r3,r3,r4						; Add the value
+ 			stwcx.	r3,0,r6							; Try to save the new value
+ 			bne--	addtry							; Didn't get it, try again...
++			clrldi	r3,r3,32						; The result has 32 bits
+ 			blr										; Return...
+ 
+ 
+@@ -609,6 +636,7 @@ subtry:		lwarx	r3,0,r6							; Grab the area value
+ 			sub		r3,r3,r4						; Subtract the value
+ 			stwcx.	r3,0,r6							; Try to save the new value
+ 			bne--	subtry							; Didn't get it, try again...
++			clrldi	r3,r3,32						; The result has 32 bits
+ 			blr										; Return...
+ 
+ 
+@@ -690,10 +718,10 @@ LEXT(hw_queue_atomic_list)
+ 			mr		r8,r6							; Copy the displacement also
+ 
+ hw_queue_comm:
+-			lwarx	r9,0,r3							; Pick up the anchor
+-			stwx	r9,r8,r7						; Chain that to the end of the new stuff
++			ldarx	r9,0,r3							; Pick up the anchor
++			stdx	r9,r8,r7						; Chain that to the end of the new stuff
+ 			eieio									; Make sure this store makes it before the anchor update
+-			stwcx.	r4,0,r3							; Try to chain into the front
++			stdcx.	r4,0,r3							; Try to chain into the front
+ 			bne--	hw_queue_comm					; Didn't make it, try again...
+ 
+ 			blr										; Return...
+@@ -716,11 +744,11 @@ LEXT(OSDequeueAtomic)
+ 			mr		r5,r3							; Save the anchor
+ 
+ hw_dequeue_comm:
+-			lwarx	r3,0,r5							; Pick up the anchor
++			ldarx	r3,0,r5							; Pick up the anchor
+ 			mr.		r3,r3							; Is the list empty?
+ 			beq--	hdcFail							; Leave it list empty...
+-			lwzx	r9,r4,r3						; Get the next in line
+-			stwcx.	r9,0,r5							; Try to chain into the front
++			ldx		r9,r4,r3						; Get the next in line
++			stdcx.	r9,0,r5							; Try to chain into the front
+ 			beqlr++									; Got the thing, go away with it...
+ 			b		hw_dequeue_comm					; Did not make it, try again...
+ 
+@@ -761,7 +789,7 @@ hdcFail:	li		r4,lgKillResv					; Killing field
+ 
+ 	.data
+ not_a_mutex:
+-			STRINGD	"mutex (0x%08X) not a mutex type (0x%08X)\n\000"
++			STRINGD	"mutex (%p) not a mutex type (0x%08X)\n\000"
+ 			.text
+ 
+ /* 
+@@ -771,14 +799,14 @@ not_a_mutex:
+ 			bf		MUTEX_ATTR_DEBUGb,3f			__ASMNL__	\
+ 			bt		24+disLkThreadb,3f				__ASMNL__ 	\
+ 			mfsprg	r10,1							__ASMNL__	\
+-			lwz		r5,MUTEX_DATA(r3)				__ASMNL__	\
+-			rlwinm.	r9,r5,0,0,29					__ASMNL__	\
++			ld		r5,MUTEX_DATA(r3)				__ASMNL__	\
++			clrrdi.	r9,r5,2					__ASMNL__	\
+ 			bne++	1f								__ASMNL__	\
+ 			lis		r3,hi16(not_held) 				__ASMNL__	\
+ 			ori		r3,r3,lo16(not_held)			__ASMNL__ 	\
+ 			b		2f								__ASMNL__	\
+ 1:													__ASMNL__	\
+-			cmpw	r9,r10	 						__ASMNL__ 	\
++			cmpd	r9,r10	 						__ASMNL__ 	\
+ 			beq++	3f 								__ASMNL__ 	\
+ 			mr		r5,r10							__ASMNL__	\
+ 			mr		r6,r9							__ASMNL__	\
+@@ -793,18 +821,18 @@ not_a_mutex:
+ 
+ 	.data
+ not_held:
+-	STRINGD	"mutex (0x%08X) not held\n\000"
++	STRINGD	"mutex (%p) not held\n\000"
+ wrong_thread:
+-	STRINGD	"mutex (0x%08X) unlocked by non-owner(0x%08X), current owner(0x%08X)\n\000"
++	STRINGD	"mutex (%p) unlocked by non-owner(%p), current owner(%p)\n\000"
+ 	.text
+ 
+ #define CHECK_MYLOCK()											\
+ 			bf		MUTEX_ATTR_DEBUGb,1f			__ASMNL__	\
+ 			bt		24+disLkMyLckb,1f				__ASMNL__ 	\
+ 			mfsprg	r10,1							__ASMNL__	\
+-			lwz		r9,MUTEX_DATA(r3)				__ASMNL__	\
+-			rlwinm	r9,r9,0,0,29					__ASMNL__	\
+-			cmpw	r9,r10	 						__ASMNL__	\
++			ld		r9,MUTEX_DATA(r3)				__ASMNL__	\
++			clrrdi	r9,r9,2					__ASMNL__	\
++			cmpd	r9,r10	 						__ASMNL__	\
+ 			bne++	1f 								__ASMNL__	\
+ 			mr		r4,r11							__ASMNL__	\
+ 			lis		r3,	hi16(mylock_attempt)		__ASMNL__	\
+@@ -815,7 +843,7 @@ wrong_thread:
+ 	
+ 	.data
+ mylock_attempt:
+-	STRINGD	"mutex (0x%08X) recursive lock attempt\n\000"
++	STRINGD	"mutex (%p) recursive lock attempt\n\000"
+ 	.text
+ 
+ #define	LCK_STACK(lck, stack, lck_stack, frame_cnt, lr_save, tmp)		\
+@@ -824,19 +852,19 @@ mylock_attempt:
+ 			li		frame_cnt,MUTEX_FRAMES-1		__ASMNL__	\
+ 1:													__ASMNL__	\
+ 			mr		tmp,stack						__ASMNL__	\
+-			lwz		stack,0(stack)					__ASMNL__	\
++			ld		stack,0(stack)					__ASMNL__	\
+ 			xor		tmp,stack,tmp					__ASMNL__	\
+-			cmplwi	tmp,8192						__ASMNL__	\
++			cmpldi	tmp,8192						__ASMNL__	\
+ 			bge--	2f								__ASMNL__	\
+-			lwz		lr_save,FM_LR_SAVE(stack)		__ASMNL__	\
+-			stwu	lr_save,4(lck_stack)			__ASMNL__	\
++			ld		lr_save,FM_LR_SAVE(stack)		__ASMNL__	\
++			stdu	lr_save,8(lck_stack)			__ASMNL__	\
+ 			subi	frame_cnt,frame_cnt,1			__ASMNL__	\
+ 			cmpi	cr0,frame_cnt,0					__ASMNL__	\
+ 			bne		1b								__ASMNL__	\
+ 			b		3f								__ASMNL__	\
+ 2:													__ASMNL__	\
+ 			li		tmp,0							__ASMNL__	\
+-			stwu	tmp,4(lck_stack)				__ASMNL__	\
++			stdu	tmp,8(lck_stack)				__ASMNL__	\
+ 			subi	frame_cnt,frame_cnt,1			__ASMNL__	\
+ 			cmpi	cr0,frame_cnt,0					__ASMNL__	\
+ 			bne		2b								__ASMNL__	\
+@@ -866,16 +894,16 @@ L_mtx_lock_assert_wait_panic_str:
+ 			.text
+ 
+ L_mtx_lock_assert_wait_1:
+-			lwz		r3,FM_ARG0(r1)
+-			lwz		r11,FM_ARG0+0x04(r1)
+-			lwz		r2,(FM_ALIGN(0)+FM_SIZE+FM_CR_SAVE)(r1)
++			ld		r3,FM_ARG0(r1)
++			ld		r11,FM_ARG0+8(r1)
++			lwz		r2,(LCK_FRAME(0)+FM_CR_SAVE)(r1)
+ 			mtcr	r2
+ 			EPILOG
+ L_mtx_lock_assert_wait_2:
+ 
+ 			mfsprg	r6,1							; load the current thread
+ 			bf		MUTEX_ATTR_STATb,mlckestatskip	; Branch if no stat
+-			lwz		r5,MUTEX_GRP(r3)				; Load lock group
++			ld		r5,MUTEX_GRP(r3)				; Load lock group
+ 			li		r7,GRP_MTX_STAT_UTIL+4			; Set stat util offset
+ mlckestatloop:
+ 			lwarx	r8,r7,r5						; Load stat util cnt
+@@ -888,7 +916,7 @@ mlckestatloop:
+ 			addi	r8,r8,1							; Increment upper stat util cnt
+ 			stw		r8,GRP_MTX_STAT_UTIL(r5)		; Store upper stat util cnt
+ mlckestatskip:
+-			lwz		r5,MUTEX_DATA(r3)				; Get the lock quickly
++			ld		r5,MUTEX_DATA(r3)				; Get the lock quickly
+ 			li		r4,0
+ 			li		r8,0
+ 			lis		r0,hi16(MASK(MSR_VEC))			; Get vector enable
+@@ -903,10 +931,10 @@ mlckestatskip:
+ 			bne--	mlckespin01						; Can not get it right now...
+ 
+ mlcketry:
+-			lwarx	r5,MUTEX_DATA,r3				; load the mutex lock
++			ldarx	r5,MUTEX_DATA,r3				; load the mutex lock
+ 			mr.		r5,r5
+ 			bne--	mlckespin0						; Can not get it right now...
+-			stwcx.	r6,MUTEX_DATA,r3				; grab the lock
++			stdcx.	r6,MUTEX_DATA,r3				; grab the lock
+ 			bne--	mlcketry						; loop back if failed
+ 			.globl	EXT(mlckePatch_isync)
+ LEXT(mlckePatch_isync)
+@@ -914,8 +942,8 @@ LEXT(mlckePatch_isync)
+ 			mflr	r12
+ 			bf		MUTEX_ATTR_DEBUGb,mlckedebskip
+ 			mr		r8,r6							; Get the active thread
+-			stw		r12,MUTEX_STACK(r3)				; Save our caller
+-			stw		r8,MUTEX_THREAD(r3)				; Set the mutex's holding thread
++			std		r12,MUTEX_STACK(r3)				; Save our caller
++			std		r8,MUTEX_THREAD(r3)				; Set the mutex's holding thread
+ 			mr		r5,r1
+ 			LCK_STACK(r3,r5,r6,r7,r8,r10)
+ mlckedebskip:
+@@ -942,7 +970,7 @@ mlckespin01:
+ LEXT(lck_mtx_lock)
+ 
+ 			mfsprg	r6,1							; load the current thread
+-			lwz		r5,MUTEX_DATA(r3)				; Get the lock quickly
++			ld		r5,MUTEX_DATA(r3)				; Get the lock quickly
+ 			mr		r11,r3							; Save lock addr
+ 			li		r4,0
+ 			li		r8,0
+@@ -951,10 +979,10 @@ LEXT(lck_mtx_lock)
+ 			bne--	mlckspin00						; Indirect or Can not get it right now...
+ 
+ mlcktry:
+-			lwarx	r5,MUTEX_DATA,r3				; load the mutex lock
++			ldarx	r5,MUTEX_DATA,r3				; load the mutex lock
+ 			mr.		r5,r5
+ 			bne--	mlckspin01						; Can not get it right now...
+-			stwcx.	r6,MUTEX_DATA,r3				; grab the lock
++			stdcx.	r6,MUTEX_DATA,r3				; grab the lock
+ 			bne--	mlcktry							; loop back if failed
+ 			.globl	EXT(mlckPatch_isync)
+ LEXT(mlckPatch_isync)
+@@ -964,9 +992,9 @@ LEXT(mlckPatch_isync)
+ ;			LOCKSTAT_RECORD(LS_LCK_MTX_LOCK_ACQUIRE)
+ 
+ mlckspin00:
+-			cmpli	cr0,r5,MUTEX_IND				; Is it a mutex indirect 
++			cmpldi	r5,MUTEX_IND				; Is it a mutex indirect 
+ 			bne--	mlckspin02						; No, go handle contention 
+-			lwz		r3,MUTEX_PTR(r3)				; load mutex ext pointer
++			ld		r3,MUTEX_PTR(r3)				; load mutex ext pointer
+ 			b		mlckeEnter
+ mlckspin01:
+ 			li		r5,lgKillResv					; Killing field
+@@ -1010,17 +1038,17 @@ mlckspin2:	mr.		r8,r8							; Is r8 set to zero
+ mlckspin3:	mtmsr	r7								; Turn off interruptions 
+ 			mftb	r8								; Get timestamp on entry
+ 
+-mlcksniff:	lwz		r5,MUTEX_DATA(r3)				; Get that lock in here
++mlcksniff:	ld		r5,MUTEX_DATA(r3)				; Get that lock in here
+ 			mr.		r5,r5							; Is the lock held
+ 			beq++	mlckretry						; No, try for it again...
+-			rlwinm.	r10,r5,0,0,29					; Extract the lock owner
++			clrrdi.	r10,r5,2					; Extract the lock owner
+ 			beq++	mlckslow0						; InterLock is held
+ 			bf		MUTEX_ATTR_STATb,mlStatSkip		; Branch if no stat
+ 			andi.	r5,r5,ILK_LOCKED				; extract interlocked?
+ 			bne		mlStatSkip						; yes, skip
+ 			bt		mlckmiss,mlStatSkip				; miss already counted
+ 			crset	mlckmiss						; Remember miss recorded
+-			lwz		r5,MUTEX_GRP(r3)				; Load lock group
++			ld		r5,MUTEX_GRP(r3)				; Load lock group
+ 			addi	r5,r5,GRP_MTX_STAT_MISS+4			; Add stat miss offset
+ mlStatLoop:
+ 			lwarx	r6,0,r5							; Load stat miss cnt
+@@ -1071,7 +1099,7 @@ mlckslow1:
+ .L_ml_retry:
+ 			bl		lockDisa						; Go get a lock on the mutex's interlock lock
+ 			mr.		r4,r3							; Did we get it?
+-			lwz		r3,FM_ARG0(r1)					; Restore the lock address
++			ld		r3,FM_ARG0(r1)					; Restore the lock address
+ 			bne++	mlGotInt						; We got it just fine...
+ 			mr		r4,r11							; Saved lock addr
+ 			lis		r3,hi16(mutex_failed1)			; Get the failed mutex message
+@@ -1081,7 +1109,7 @@ mlckslow1:
+ 	
+ 			.data
+ mutex_failed1:
+-			STRINGD	"attempt to interlock mutex (0x%08X) failed on mutex lock\n\000"
++			STRINGD	"attempt to interlock mutex (%p) failed on mutex lock\n\000"
+ 			.text
+ 			
+ mlGotInt:
+@@ -1090,33 +1118,33 @@ mlGotInt:
+ ;			hold the interlock lock and no one can touch this field unless they 
+ ;			have that, so, we're free to play
+ 
+-			lwz		r4,MUTEX_DATA(r3)				; Get the mutex's lock field
+-			rlwinm.	r9,r4,30,2,31					; So, can we have it?
++			ld		r4,MUTEX_DATA(r3)				; Get the mutex's lock field
++			srdi.	r9,r4,2					; So, can we have it?
+ 			bne-	mlInUse							; Nope, sombody's playing already...
+ 
+ 			bf++		MUTEX_ATTR_DEBUGb,mlDebSkip
+ 			CHECK_SETUP(r5)
+ 			mfsprg	r9,1							; Get the current activation
+-			lwz		r5,0(r1)						; Get previous save frame
+-			lwz		r6,FM_LR_SAVE(r5)				; Get our caller's address
++			ld		r5,0(r1)						; Get previous save frame
++			ld		r6,FM_LR_SAVE(r5)				; Get our caller's address
+ 			mr		r8,r9							; Get the active thread
+-			stw		r6,MUTEX_STACK(r3)				; Save our caller
+-			stw		r8,MUTEX_THREAD(r3)				; Set the mutex's holding thread
++			std		r6,MUTEX_STACK(r3)				; Save our caller
++			std		r8,MUTEX_THREAD(r3)				; Set the mutex's holding thread
+ 			LCK_STACK(r3,r5,r6,r7,r8,r10)
+ mlDebSkip:
+ 			mr		r3,r11							; Get the based lock address
+ 			bl	EXT(lck_mtx_lock_acquire)
+-			lwz		r2,(FM_ALIGN(0)+FM_SIZE+FM_CR_SAVE)(r1)
++			lwz		r2,(LCK_FRAME(0)+FM_CR_SAVE)(r1)
+ 			mfsprg	r5,1
+ 			mtcr	r2
+ 			mr.		r4,r3
+-			lwz		r3,FM_ARG0(r1)					; restore r3 (saved in prolog)
+-			lwz		r11,FM_ARG0+0x04(r1)			; restore r11 (saved in prolog)
++			ld		r3,FM_ARG0(r1)					; restore r3 (saved in prolog)
++			ld		r11,FM_ARG0+8(r1)			; restore r11 (saved in prolog)
+ 			beq		mlUnlock
+ 			ori		r5,r5,WAIT_FLAG
+ 
+ mlUnlock:	eieio	
+-			stw	r5,MUTEX_DATA(r3)					; grab the mutexlock and free the interlock
++			std	r5,MUTEX_DATA(r3)					; grab the mutexlock and free the interlock
+ 
+ 			EPILOG									; Restore all saved registers
+ 			b		epStart							; Go enable preemption...
+@@ -1133,7 +1161,7 @@ mlInUse:
+ ;			will unlock it before waiting.
+ 
+ 			bf		MUTEX_ATTR_STATb,mlStatSkip2	; Branch if no stat
+-			lwz		r5,MUTEX_GRP(r3)				; Load lck group
++			ld		r5,MUTEX_GRP(r3)				; Load lck group
+ 			bt		mlckmiss,mlStatSkip1			; Skip miss already counted
+ 			crset	mlckmiss						; Remember miss recorded
+ 			li		r9,GRP_MTX_STAT_MISS+4			; Get stat miss offset
+@@ -1148,16 +1176,16 @@ mlStatSkip1:
+ 			stw		r9,GRP_MTX_STAT_WAIT+4(r5)		; Update miss cnt
+ mlStatSkip2:
+ 			ori		r4,r4,WAIT_FLAG					; Set the wait flag
+-			stw		r4,MUTEX_DATA(r3)
+-			rlwinm	r4,r4,0,0,29					; Extract the lock owner
++			std		r4,MUTEX_DATA(r3)
++			clrrdi	r4,r4,2					; Extract the lock owner
+ 			mfcr	r2
+-			stw		r2,(FM_ALIGN(0)+FM_SIZE+FM_CR_SAVE)(r1)
++			stw		r2,(LCK_FRAME(0)+FM_CR_SAVE)(r1)
+ 			mr		r3,r11							; Get the based lock address
+ 			bl		EXT(lck_mtx_lock_wait)			; Wait for our turn at the lock
+ 			
+-			lwz		r3,FM_ARG0(r1)					; restore r3 (saved in prolog)
+-			lwz		r11,FM_ARG0+0x04(r1)			; restore r11 (saved in prolog)
+-			lwz		r2,(FM_ALIGN(0)+FM_SIZE+FM_CR_SAVE)(r1)
++			ld		r3,FM_ARG0(r1)					; restore r3 (saved in prolog)
++			ld		r11,FM_ARG0+8(r1)			; restore r11 (saved in prolog)
++			lwz		r2,(LCK_FRAME(0)+FM_CR_SAVE)(r1)
+ 			mtcr	r2
+ 			b		.L_ml_retry						; and try again...
+ 
+@@ -1177,7 +1205,7 @@ mlteEnter:
+ 			CHECK_MUTEX_TYPE()
+ 			
+ 			bf		MUTEX_ATTR_STATb,mlteStatSkip	; Branch if no stat
+-			lwz		r5,MUTEX_GRP(r3)				; Load lock group
++			ld		r5,MUTEX_GRP(r3)				; Load lock group
+ 			li		r7,GRP_MTX_STAT_UTIL+4			; Set stat util offset
+ mlteStatLoop:
+ 			lwarx	r8,r7,r5						; Load stat util cnt
+@@ -1191,7 +1219,7 @@ mlteStatLoop:
+ 			stw		r8,GRP_MTX_STAT_UTIL(r5)		; Store upper stat util cnt
+ mlteStatSkip:
+ 			mfsprg	r6,1							; load the current thread
+-			lwz		r5,MUTEX_DATA(r3)				; Get the lock value
++			ld		r5,MUTEX_DATA(r3)				; Get the lock value
+ 			mr.		r5,r5							; Quick check
+ 			bne--	L_mtx_try_slow					; Can not get it now...
+ 			mfmsr	r9								; Get the MSR value
+@@ -1204,10 +1232,10 @@ mlteStatSkip:
+ 			isync									; May have turned off vec and fp here 
+ 
+ mlteLoopTry:
+-			lwarx	r5,MUTEX_DATA,r3				; load the lock value
++			ldarx	r5,MUTEX_DATA,r3				; load the lock value
+ 			mr.		r5,r5
+ 			bne--	mlteSlowX						; branch to the slow path
+-			stwcx.	r6,MUTEX_DATA,r3				; grab the lock
++			stdcx.	r6,MUTEX_DATA,r3				; grab the lock
+ 			bne--	mlteLoopTry						; retry if failed
+ 			.globl	EXT(mltelckPatch_isync)
+ LEXT(mltelckPatch_isync)
+@@ -1215,8 +1243,8 @@ LEXT(mltelckPatch_isync)
+ 			mflr	r12
+ 			bf		MUTEX_ATTR_DEBUGb,mlteDebSkip
+ 			mr		r8,r6							; Get the active thread
+-			stw		r12,MUTEX_STACK(r3)				; Save our caller
+-			stw		r8,MUTEX_THREAD(r3)				; Set the mutex's holding thread
++			std		r12,MUTEX_STACK(r3)				; Save our caller
++			std		r8,MUTEX_THREAD(r3)				; Set the mutex's holding thread
+ 			mr		r5,r1
+ 			LCK_STACK(r3,r5,r6,r7,r8,r10)
+ mlteDebSkip:
+@@ -1239,16 +1267,16 @@ mlteSlowX:
+ LEXT(lck_mtx_try_lock)
+ 
+ 			mfsprg	r6,1							; load the current thread
+-			lwz		r5,MUTEX_DATA(r3)				; Get the lock value
++			ld		r5,MUTEX_DATA(r3)				; Get the lock value
+ 			mr		r11,r3							; Save lock addr
+ 			mr.		r5,r5							; Quick check
+ 			bne--	mltSlow00						; Indirect or Can not get it now...
+ 
+ mltLoopTry:
+-			lwarx	r5,MUTEX_DATA,r3				; load the lock value
++			ldarx	r5,MUTEX_DATA,r3				; load the lock value
+ 			mr.		r5,r5
+ 			bne--	mltSlow01						; branch to the slow path
+-			stwcx.	r6,MUTEX_DATA,r3				; grab the lock
++			stdcx.	r6,MUTEX_DATA,r3				; grab the lock
+ 			bne--	mltLoopTry						; retry if failed
+ 			.globl	EXT(mltlckPatch_isync)
+ LEXT(mltlckPatch_isync)
+@@ -1257,9 +1285,9 @@ LEXT(mltlckPatch_isync)
+ 			blr
+ 
+ mltSlow00:
+-			cmpli	cr0,r5,MUTEX_IND				; Is it a mutex indirect 
++			cmpldi	r5,MUTEX_IND				; Is it a mutex indirect 
+ 			bne--	mltSlow02						; No, go handle contention 
+-			lwz		r3,MUTEX_PTR(r3)				; load mutex ext pointer
++			ld		r3,MUTEX_PTR(r3)				; load mutex ext pointer
+ 			b		mlteEnter
+ mltSlow01:
+ 			li		r5,lgKillResv					; Killing field
+@@ -1272,13 +1300,13 @@ mltSlow02:
+ L_mtx_try_slow:
+ 			PROLOG(0)
+ 	
+-			lwz		r6,MUTEX_DATA(r3)				; Quick check
+-			rlwinm.	r6,r6,30,2,31					; to see if someone has this lock already
++			ld		r6,MUTEX_DATA(r3)				; Quick check
++			srdi.	r6,r6,2					; to see if someone has this lock already
+ 			bne-	mtFail							; Someone's got it already...
+ 
+ 			bl		lockDisa						; Go get a lock on the mutex's interlock lock
+ 			mr.		r4,r3							; Did we get it?
+-			lwz		r3,FM_ARG0(r1)					; Restore the lock address
++			ld		r3,FM_ARG0(r1)					; Restore the lock address
+ 			bne++	mtGotInt						; We got it just fine...
+ 			mr		r4,r11							; Saved lock addr
+ 			lis		r3,hi16(mutex_failed2)			; Get the failed mutex message
+@@ -1288,7 +1316,7 @@ L_mtx_try_slow:
+ 	
+ 			.data
+ mutex_failed2:
+-			STRINGD	"attempt to interlock mutex (0x%08X) failed on mutex lock try\n\000"
++			STRINGD	"attempt to interlock mutex (%p) failed on mutex lock try\n\000"
+ 			.text
+ 			
+ mtGotInt:
+@@ -1297,31 +1325,31 @@ mtGotInt:
+ ;			hold the interlock and no one can touch at this field unless they 
+ ;			have that, so, we're free to play 
+ 			
+-			lwz		r4,MUTEX_DATA(r3)				; Get the mutex's lock field
+-			rlwinm.	r9,r4,30,2,31					; So, can we have it?
++			ld		r4,MUTEX_DATA(r3)				; Get the mutex's lock field
++			srdi.	r9,r4,2					; So, can we have it?
+ 			bne-	mtInUse							; Nope, sombody's playing already...
+ 			
+ 			bf++	MUTEX_ATTR_DEBUGb,mtDebSkip
+ 			CHECK_SETUP(r5)
+ 			mfsprg	r9,1							; Get the current activation
+-			lwz		r5,0(r1)						; Get previous save frame
+-			lwz		r6,FM_LR_SAVE(r5)				; Get our caller's address
++			ld		r5,0(r1)						; Get previous save frame
++			ld		r6,FM_LR_SAVE(r5)				; Get our caller's address
+ 			mr		r8,r9							; Get the active thread
+-			stw		r6,MUTEX_STACK(r3)				; Save our caller
+-			stw		r8,MUTEX_THREAD(r3)				; Set the mutex's holding thread
++			std		r6,MUTEX_STACK(r3)				; Save our caller
++			std		r8,MUTEX_THREAD(r3)				; Set the mutex's holding thread
+ 			LCK_STACK(r3,r5,r6,r7,r8,r10)
+ mtDebSkip:
+ 			mr		r3,r11							; Get the based lock address
+ 			bl	EXT(lck_mtx_lock_acquire)
+ 			mfsprg	r5,1
+ 			mr.		r4,r3
+-			lwz		r3,FM_ARG0(r1)					; restore r3 (saved in prolog)
+-			lwz		r11,FM_ARG0+0x04(r1)			; restore r11 (saved in prolog)
++			ld		r3,FM_ARG0(r1)					; restore r3 (saved in prolog)
++			ld		r11,FM_ARG0+8(r1)			; restore r11 (saved in prolog)
+ 			beq		mtUnlock
+ 			ori		r5,r5,WAIT_FLAG
+ 
+ mtUnlock:	eieio
+-			stw	r5,MUTEX_DATA(r3)					; grab the mutexlock and free the interlock
++			std	r5,MUTEX_DATA(r3)					; grab the mutexlock and free the interlock
+ 
+ 			bl		epStart							; Go enable preemption...
+ 
+@@ -1334,7 +1362,7 @@ mtUnlock:	eieio
+ 
+ mtInUse:	
+ 			bf++	MUTEX_ATTR_STATb,mtStatSkip		; Branch if no stat
+-			lwz		r5,MUTEX_GRP(r3)				; Load lock group
++			ld		r5,MUTEX_GRP(r3)				; Load lock group
+ 			li		r9,GRP_MTX_STAT_MISS+4			; Get stat miss offset
+ mtStatLoop:
+ 			lwarx	r8,r9,r5						; Load stat miss cnt
+@@ -1342,8 +1370,8 @@ mtStatLoop:
+ 			stwcx.	r8,r9,r5						; Store stat miss cnt
+ 			bne--	mtStatLoop						; Retry if failed
+ mtStatSkip:
+-			rlwinm	r4,r4,0,0,30					; Get the unlock value
+-			stw		r4,MUTEX_DATA(r3)				; free the interlock
++			clrrdi	r4,r4,1					; Get the unlock value
++			std		r4,MUTEX_DATA(r3)				; free the interlock
+ 			bl		epStart							; Go enable preemption...
+ 
+ mtFail:		li		r3,0							; Set failure code
+@@ -1374,7 +1402,7 @@ mlueEnter1:
+ 			CHECK_MUTEX_TYPE()
+ 			CHECK_THREAD(MUTEX_THREAD)
+ 
+-			lwz		r5,MUTEX_DATA(r3)				; Get the lock
++			ld		r5,MUTEX_DATA(r3)				; Get the lock
+ 			rlwinm.	r4,r5,0,30,31					; Quick check
+ 			bne--	L_mtx_unlock_slow				; Can not get it now...
+ 			mfmsr	r9								; Get the MSR value
+@@ -1387,11 +1415,11 @@ mlueEnter1:
+ 			isync									; May have turned off vec and fp here 
+ 
+ mlueLoop:
+-			lwarx	r5,MUTEX_DATA,r3
++			ldarx	r5,MUTEX_DATA,r3
+ 			rlwinm.	r4,r5,0,30,31					; Bail if pending waiter or interlock set
+ 			li		r5,0							; Clear the mutexlock
+ 			bne--	mlueSlowX
+-			stwcx.	r5,MUTEX_DATA,r3
++			stdcx.	r5,MUTEX_DATA,r3
+ 			bne--	mlueLoop
+ 			mtmsr	r9								; Say, any interrupts pending?
+ 			blr
+@@ -1418,16 +1446,16 @@ LEXT(mulckPatch_eieio)
+ 			eieio
+ 			mr		r11,r3							; Save lock addr
+ mluEnter1:
+-			lwz		r5,MUTEX_DATA(r3)				; Get the lock
++			ld		r5,MUTEX_DATA(r3)				; Get the lock
+ 			rlwinm.	r4,r5,0,30,31					; Quick check
+ 			bne--	mluSlow0						; Indirect or Can not get it now...
+ 
+ mluLoop:
+-			lwarx	r5,MUTEX_DATA,r3
++			ldarx	r5,MUTEX_DATA,r3
+ 			rlwinm.	r4,r5,0,30,31					; Bail if pending waiter or interlock set
+ 			li		r5,0							; Clear the mutexlock
+ 			bne--	mluSlowX
+-			stwcx.	r5,MUTEX_DATA,r3
++			stdcx.	r5,MUTEX_DATA,r3
+ 			bne--	mluLoop
+ #if	CONFIG_DTRACE
+ /* lock released - LS_LCK_MTX_UNLOCK_RELEASE */
+@@ -1440,9 +1468,9 @@ mluLoop:
+ 
+ 
+ mluSlow0:
+-			cmpli	cr0,r5,MUTEX_IND				; Is it a mutex indirect 
++			cmpldi	r5,MUTEX_IND				; Is it a mutex indirect 
+ 			bne--	L_mtx_unlock_slow				; No, go handle contention 
+-			lwz		r3,MUTEX_PTR(r3)				; load mutex ext pointer
++			ld		r3,MUTEX_PTR(r3)				; load mutex ext pointer
+ 			b		mlueEnter1
+ mluSlowX:
+ 			li		r5,lgKillResv					; Killing field
+@@ -1454,7 +1482,7 @@ L_mtx_unlock_slow:
+ 	
+ 			bl		lockDisa						; Go get a lock on the mutex's interlock lock
+ 			mr.		r4,r3							; Did we get it?
+-			lwz		r3,FM_ARG0(r1)					; Restore the lock address
++			ld		r3,FM_ARG0(r1)					; Restore the lock address
+ 			bne++	muGotInt						; We got it just fine...
+ 			mr		r4,r11							; Saved lock addr
+ 			lis		r3,hi16(mutex_failed3)			; Get the failed mutex message
+@@ -1464,26 +1492,26 @@ L_mtx_unlock_slow:
+ 	
+ 			.data
+ mutex_failed3:
+-			STRINGD	"attempt to interlock mutex (0x%08X) failed on mutex unlock\n\000"
++			STRINGD	"attempt to interlock mutex (%p) failed on mutex unlock\n\000"
+ 			.text
+ 			
+ 			
+ muGotInt:
+-			lwz		r4,MUTEX_DATA(r3)
++			ld		r4,MUTEX_DATA(r3)
+ 			andi.	r5,r4,WAIT_FLAG					; are there any waiters ?
+-			rlwinm	r4,r4,0,0,29
++			clrrdi	r4,r4,2
+ 			beq+	muUnlock						; Nope, we're done...
+ 
+ 			mr		r3,r11							; Get the based lock address
+ 			bl		EXT(lck_mtx_unlock_wakeup)		; yes, wake a thread
+-			lwz		r3,FM_ARG0(r1)					; restore r3 (saved in prolog)
+-			lwz		r11,FM_ARG0+0x04(r1)			; restore r11 (saved in prolog)
+-			lwz		r5,MUTEX_DATA(r3)				; load the lock
++			ld		r3,FM_ARG0(r1)					; restore r3 (saved in prolog)
++			ld		r11,FM_ARG0+8(r1)			; restore r11 (saved in prolog)
++			ld		r5,MUTEX_DATA(r3)				; load the lock
+ 
+ muUnlock:
+ 			andi.	r5,r5,WAIT_FLAG					; Get the unlock value
+ 			eieio
+-			stw		r5,MUTEX_DATA(r3)				; unlock the interlock and lock
++			std		r5,MUTEX_DATA(r3)				; unlock the interlock and lock
+ 
+ 			EPILOG									; Deal with the stack now, enable_preemption doesn't always want one
+ 			b		epStart							; Go enable preemption...
+@@ -1497,16 +1525,16 @@ muUnlock:
+ LEXT(lck_mtx_assert)
+ 			mr		r11,r3
+ maEnter:
+-			lwz		r5,MUTEX_DATA(r3)
+-			cmpli	cr0,r5,MUTEX_IND				; Is it a mutex indirect 
++			ld		r5,MUTEX_DATA(r3)
++			cmpldi	r5,MUTEX_IND				; Is it a mutex indirect 
+ 			bne--	maCheck							; No, go check the assertion
+-			lwz		r3,MUTEX_PTR(r3)				; load mutex ext pointer
++			ld		r3,MUTEX_PTR(r3)				; load mutex ext pointer
+ 			b		maEnter
+ maCheck:
+ 			mfsprg	r6,1							; load the current thread
+-			rlwinm	r5,r5,0,0,29					; Extract the lock owner
++			clrrdi	r5,r5,2					; Extract the lock owner
+ 			cmpwi	r4,MUTEX_ASSERT_OWNED
+-			cmplw	cr1,r6,r5						; Is the lock held by current act
++			cmpld	cr1,r6,r5						; Is the lock held by current act
+ 			crandc	cr0_eq,cr0_eq,cr1_eq			; Check owned assertion
+ 			bne--	maNext
+ 			mr		r4,r11
+@@ -1527,9 +1555,9 @@ maPanic:
+ 
+ 			.data
+ mutex_assert1:
+-			STRINGD	"mutex (0x%08X) not owned\n\000"
++			STRINGD	"mutex (%p) not owned\n\000"
+ mutex_assert2:
+-			STRINGD	"mutex (0x%08X) owned\n\000"
++			STRINGD	"mutex (%p) owned\n\000"
+ 			.text
+ 			
+ 			
+@@ -1539,10 +1567,10 @@ mutex_assert2:
+ 			.globl	EXT(lck_mtx_ilk_unlock)
+ LEXT(lck_mtx_ilk_unlock)
+ 
+-			lwz		r10,MUTEX_DATA(r3)
+-			rlwinm	r10,r10,0,0,30
++			ld		r10,MUTEX_DATA(r3)
++			clrrdi	r10,r10,1
+ 			eieio
+-			stw		r10,MUTEX_DATA(r3)
++			std		r10,MUTEX_DATA(r3)
+ 
+ 			b		epStart							; Go enable preemption...
+ 
+@@ -1572,7 +1600,7 @@ LEXT(_enable_preemption)
+ ;		Here is where we enable preemption.
+ 
+ epStart:
+-			cmplwi	cr1,r1,0						; Force non-zero cr so we know to check if preempted
++			cmpldi	cr1,r1,0						; Force non-zero cr so we know to check if preempted
+ 
+ epCommn:
+ 			mfsprg	r3,1							; Get current activation
+@@ -1609,7 +1637,7 @@ epCheckPreempt:
+ 			andc	r7,r9,r7						; Clear EE as well
+ 			mtmsr	r7								; Turn off interruptions 
+ 			isync									; May have turned off vec and fp here 
+-			lwz		r3,ACT_PER_PROC(r3)				; Get the per_proc block
++			ld		r3,ACT_PER_PROC(r3)				; Get the per_proc block
+ 			lwz		r7,PP_PENDING_AST(r3)			; Get pending AST mask
+ 			li		r5,AST_URGENT					; Get the requests we do honor
+ 			lis		r0,hi16(DoPreemptCall)			; Just in case, get the top of firmware call
+@@ -1758,7 +1786,7 @@ slckfail:											; We couldn't get the lock
+ 
+ 		.data
+ slckpanic_str:
+-		STRINGD "simple lock (0x%08X) deadlock detection, pc=0x%08X\n\000"
++		STRINGD "simple lock (%p) deadlock detection, pc=0x%p\n\000"
+ 		.text
+ 
+ /*
+@@ -1883,7 +1911,7 @@ rwlespin:
+ 			cmpli	cr0,r5,RW_IND					; Is it a lock indirect 
+ 			bne--	rwlespin1						; No, go handle contention 
+ 			mr		r4,r3							; pass lock pointer
+-			lwz		r3,RW_PTR(r3)					; load lock ext pointer
++			ld		r3,RW_PTR(r3)					; load lock ext pointer
+ 			b		EXT(lck_rw_lock_exclusive_ext)
+ rwlespin1:
+ 			b		EXT(lck_rw_lock_exclusive_gen)
+@@ -1922,7 +1950,7 @@ rwlsspin:
+ 			cmpli	cr0,r5,RW_IND					; Is it a lock indirect 
+ 			bne--	rwlsspin1						; No, go handle contention 
+ 			mr		r4,r3							; pass lock pointer
+-			lwz		r3,RW_PTR(r3)					; load lock ext pointer
++			ld		r3,RW_PTR(r3)					; load lock ext pointer
+ 			b		EXT(lck_rw_lock_shared_ext)
+ rwlsspin1:
+ 			b		EXT(lck_rw_lock_shared_gen)
+@@ -1958,7 +1986,7 @@ rwlsespin:
+ 			cmpli	cr0,r5,RW_IND					; Is it a lock indirect 
+ 			bne--	rwlsespin1						; No, go handle contention 
+ 			mr		r4,r3							; pass lock pointer
+-			lwz		r3,RW_PTR(r3)					; load lock ext pointer
++			ld		r3,RW_PTR(r3)					; load lock ext pointer
+ 			b		EXT(lck_rw_lock_shared_to_exclusive_ext)
+ rwlsespin1:
+ 			b		EXT(lck_rw_lock_shared_to_exclusive_gen)
+@@ -2005,7 +2033,7 @@ rwlesspin:
+ 			cmpli	cr0,r5,RW_IND					; Is it a lock indirect 
+ 			bne--	rwlesspin1						; No, go handle contention 
+ 			mr		r4,r3							; pass lock pointer
+-			lwz		r3,RW_PTR(r3)					; load lock ext pointer
++			ld		r3,RW_PTR(r3)					; load lock ext pointer
+ 			b		EXT(lck_rw_lock_exclusive_to_shared_ext)
+ rwlesspin1:
+ 			b		EXT(lck_rw_lock_exclusive_to_shared_gen)
+@@ -2045,7 +2073,7 @@ rwtlespin:
+ 			cmpli	cr0,r5,RW_IND					; Is it a lock indirect 
+ 			bne--	rwtlespin1						; No, go handle contention 
+ 			mr		r4,r3							; pass lock pointer
+-			lwz		r3,RW_PTR(r3)					; load lock ext pointer
++			ld		r3,RW_PTR(r3)					; load lock ext pointer
+ 			b		EXT(lck_rw_try_lock_exclusive_ext)
+ rwtlespin1:
+ 			b		EXT(lck_rw_try_lock_exclusive_gen)
+@@ -2087,7 +2115,7 @@ rwtlsspin:
+ 			cmpli	cr0,r5,RW_IND					; Is it a lock indirect 
+ 			bne--	rwtlsspin1						; No, go handle contention 
+ 			mr		r4,r3							; pass lock pointer
+-			lwz		r3,RW_PTR(r3)					; load lock ext pointer
++			ld		r3,RW_PTR(r3)					; load lock ext pointer
+ 			b		EXT(lck_rw_try_lock_shared_ext)
+ rwtlsspin1:
+ 			b		EXT(lck_rw_try_lock_shared_gen)
+@@ -2149,7 +2177,7 @@ rwldstore:
+ 			PROLOG(0)
+ 			addi	r3,r3,RW_EVENT					; Get lock event address
+ 			bl		EXT(thread_wakeup)				; wakeup threads
+-			lwz		r2,(FM_ALIGN(0)+FM_SIZE+FM_CR_SAVE)(r1)
++			lwz		r2,(LCK_FRAME(0)+FM_CR_SAVE)(r1)
+ 			mtcr	r2
+ 			EPILOG
+ 			li		r3,RW_SHARED					; Assume lock type shared
+@@ -2163,7 +2191,7 @@ rwldspin:
+ 			cmpli	cr0,r5,RW_IND					; Is it a lock indirect 
+ 			bne--	rwldspin1						; No, go handle contention 
+ 			mr		r4,r3							; pass lock pointer
+-			lwz		r3,RW_PTR(r3)					; load lock ext pointer
++			ld		r3,RW_PTR(r3)					; load lock ext pointer
+ 			b		EXT(lck_rw_done_ext)
+ rwldspin1:
+ 			b		EXT(lck_rw_done_gen)
+--- a/osfmk/ppc/locks.h
++++ b/osfmk/ppc/locks.h
+@@ -75,14 +75,13 @@ typedef struct __lck_spin_t__	lck_spin_t;
+ typedef struct _lck_mtx_ {
+ 	union {
+ 		struct {
+-			unsigned int			lck_mtxd_data;
++			unsigned long			lck_mtxd_data;	/* The thread that owns it, and the two flags */
+ 			unsigned short			lck_mtxd_waiters;
+ 			unsigned short			lck_mtxd_pri;
+-			unsigned int			lck_mtxd_pad8[2];
++			unsigned int			lck_mtxd_pad12;
+ 		} lck_mtxd;
+ 		struct {
+-			unsigned int			lck_mtxi_tag;
+-			unsigned int			lck_mtxi_pad4;
++			unsigned long			lck_mtxi_tag;	/* In the place of the owner, as wide as it */
+ 			struct _lck_mtx_ext_	*lck_mtxi_ptr;
+ 		} lck_mtxi;
+ 	} lck_mtx_sw; 
+--- a/osfmk/ppc/locks_ppc.c
++++ b/osfmk/ppc/locks_ppc.c
+@@ -1441,15 +1441,15 @@ void
+ lck_rw_ext_backtrace(
+ 	lck_rw_ext_t	*lck)
+ {
+-	unsigned int *stackptr, *stackptr_prev;
++	vm_offset_t *stackptr, *stackptr_prev;
+ 	unsigned int frame;
+ 
+ 	__asm__ volatile("mr %0,r1" : "=r" (stackptr)); 
+ 	frame = 0;
+ 	while (frame < LCK_FRAMES_MAX) {
+ 		stackptr_prev = stackptr;
+-		stackptr = ( unsigned int *)*stackptr;
+-		if ( (((unsigned int)stackptr_prev) - ((unsigned int)stackptr)) > 8192)
++		stackptr = (vm_offset_t *)*stackptr;
++		if ( (((vm_offset_t)stackptr_prev) - ((vm_offset_t)stackptr)) > 8192)
+ 			break;
+ 		lck->lck_rw_deb.stack[frame] = *(stackptr+2); 
+ 		frame++;

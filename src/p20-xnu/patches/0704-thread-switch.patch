@@ -1,0 +1,1164 @@
+The switch of threads in 64 bits: Switch_context, Call_continuation, the saving and loading of floating point and vectors, and
+their owners in the per_proc, which are pointers of 64 bits.
+Carries the 32-bit kernel's 0103 (cswtch.s, MSR[HV] kept across rfid) and 0104 (the same in vmachmon_asm.s, of which nothing else
+is changed here), and 0901's line that a saved floating-point context has no second halves.
+A fault of the original mended: vec_switch stored the level where the pointer to the savearea belongs, in VMXsave.
+--- a/osfmk/ppc/atomic_switch.s
++++ b/osfmk/ppc/atomic_switch.s
+@@ -111,8 +111,8 @@ ENTRY(atomic_switch_trap, TAG_NO_FRAME_USED)
+ .L_CallPseudoKernel:
+ 
+ 			mfsprg	r2,1								; Get the current activation
+-			lwz		r2,ACT_PER_PROC(r2)					; Get the per_proc block
+-			rlwinm	r6,r26,0,0,19						; Start of page is bttd
++			ld			r2,ACT_PER_PROC(r2)					; Get the per_proc block
++			clrrdi	r6,r26,12							; Start of page is bttd
+ 			lwz		r7,ACT_MACT_SPF(r13)				; Get special flags 
+ 			lwz		r1,BTTD_INTERRUPT_VECTOR(r6)		; Get interrupt vector
+ 			rlwinm	r7,r7,0,bbNoMachSCbit+1,bbNoMachSCbit-1	
+@@ -182,7 +182,7 @@ ENTRY(atomic_switch_trap, TAG_NO_FRAME_USED)
+ 
+ .L_ExitPseudoKernel:
+ 
+-			rlwinm	r6,r26,0,0,19						; Start of page is bttd
++			clrrdi	r6,r26,12							; Start of page is bttd
+ 			lwz		r7,ACT_MACT_SPF(r13)				; Get special flags
+ 			lwz		r2,BTTD_INTERRUPT_VECTOR(r6)		; Get the interrupt vector
+ 			lwz		r1,BEDA_SPRG1(r26)					; Get saved CTR
+@@ -221,7 +221,7 @@ ENTRY(atomic_switch_trap, TAG_NO_FRAME_USED)
+ 
+ .L_ExitFromPreemptiveThread:
+ 			mfsprg	r3,1								; Get the current activation
+-			lwz		r3,ACT_PER_PROC(r3)					; Get the per_proc block
++			ld			r3,ACT_PER_PROC(r3)					; Get the per_proc block
+ 			lwz		r2,savesrr1+4(r4)					; Get current MSR	
+ 			lwz		r1,BEDA_SRR1(r26)					; Get new MSR
+ 			stw		r7,ACT_MACT_SPF(r13)				; Update special flags
+--- a/osfmk/ppc/cswtch.s
++++ b/osfmk/ppc/cswtch.s
+@@ -53,21 +53,21 @@
+ 
+ LEXT(machine_load_context)
+ 			mfsprg	r6,1							; Get the current activation
+-			lwz		r6,ACT_PER_PROC(r6)				; Get the per_proc block
+-			lwz		r0,PP_INTSTACK_TOP_SS(r6)
+-			stw		r0,PP_ISTACKPTR(r6)
++			ld		r6,ACT_PER_PROC(r6)				; Get the per_proc block
++			ld		r0,PP_INTSTACK_TOP_SS(r6)
++			std		r0,PP_ISTACKPTR(r6)
+ 			mr		r9,r3							/* Set up the current thread */
+ 			mtsprg	1,r9
+ 			li		r0,0							/* Clear a register */
+-			lwz		r3,ACT_MACT_PCB(r9)				/* Get the savearea used */
++			ld		r3,ACT_MACT_PCB(r9)				/* Get the savearea used */
+ 			mfmsr	r5								/* Since we are passing control, get our MSR values */
+-			lwz		r11,SAVprev+4(r3)				/* Get the previous savearea */
+-			lwz		r1,saver1+4(r3)					/* Load new stack pointer */
++			ld		r11,SAVprev(r3)				/* Get the previous savearea */
++			ld		r1,saver1(r3)					/* Load new stack pointer */
+ 			lwz		r10,ACT_MACT_SPF(r9)			/* Get the special flags */
+-			stw		r0,saver3+4(r3)					/* Make sure we pass in a 0 for the continuation */
+-			stw		r0,FM_BACKPTR(r1)				/* zero backptr */
+-			stw		r5,savesrr1+4(r3)				/* Pass our MSR to the new guy */
+-			stw		r11,ACT_MACT_PCB(r9)			/* Unstack our savearea */
++			std		r0,saver3(r3)					/* Make sure we pass in a 0 for the continuation */
++			std		r0,FM_BACKPTR(r1)				/* zero backptr */
++			std		r5,savesrr1(r3)				/* Pass our MSR to the new guy */
++			std		r11,ACT_MACT_PCB(r9)			/* Unstack our savearea */
+ 			oris	r10,r10,hi16(OnProc)			/* Set OnProc bit */
+ 			stw		r0,ACT_PREEMPT_CNT(r9)			/* Enable preemption */
+ 			stw		r10,ACT_MACT_SPF(r9)			/* Update the special flags */
+@@ -111,11 +111,10 @@ LEXT(Call_continuation)
+  * 			Context switches are double jumps.  We pass the following to the
+  *			context switch firmware call:
+  *
+- *			R3  = switchee's savearea, virtual if continuation, low order physical for full switch
++ *			R3  = switchee's savearea, virtual if continuation, physical for full switch
+  *			R4  = old thread
+  *			R5  = new SRR0
+  *			R6  = new SRR1
+- *			R7  = high order physical address of savearea for full switch
+  *
+  *			savesrr0 is set to go to switch_in
+  *			savesrr1 is set to uninterruptible with translation on
+@@ -127,39 +126,35 @@ LEXT(Call_continuation)
+ 
+ LEXT(Switch_context)
+ 
+-			lwz		r12,ACT_PER_PROC(r3)			; Get the per_proc block
++			ld		r12,ACT_PER_PROC(r3)			; Get the per_proc block
+ #if DEBUG
+-			lwz		r0,PP_ISTACKPTR(r12)			; (DEBUG/TRACE) make sure we are not
++			ld		r0,PP_ISTACKPTR(r12)			; (DEBUG/TRACE) make sure we are not
+ 			mr.		r0,r0							; (DEBUG/TRACE) on the interrupt
+ 			bne++	notonintstack					; (DEBUG/TRACE) stack
+ 			BREAKPOINT_TRAP
+ notonintstack:
+ #endif	
+-			lwz		r8,ACT_MACT_PCB(r5)				; Get the PCB for the new guy
++			ld		r8,ACT_MACT_PCB(r5)				; Get the PCB for the new guy
+ 			lwz		r9,umwSpace(r5)					; Get user memory window address space
+-			cmpwi	cr1,r4,0						; Remeber if there is a continuation - used waaaay down below 
+-            lwz     r0,CTHREAD_SELF+0(r5)           ; Pick up the user assist "word" (actually a double)
+-			lwz		r7,CTHREAD_SELF+4(r5)           ; both halves
++			cmpdi	cr1,r4,0						; Remeber if there is a continuation - used waaaay down below 
++            ld     r0,CTHREAD_SELF+0(r5)           ; Pick up the user assist "word" (actually a double)
+ 			lwz		r11,ACT_MACT_BTE(r5)			; Get BlueBox Task Environment
+-			lwz		r6,umwRelo(r5)					; Get user memory window relocation top
+-			stw		r12,ACT_PER_PROC(r5)			; Set per_proc in new activation
++			ld		r6,umwRelo(r5)					; Get user memory window relocation top
++			std		r12,ACT_PER_PROC(r5)			; Set per_proc in new activation
+ 			mtsprg	1,r5
+-			lwz		r2,umwRelo+4(r5)				; Get user memory window relocation bottom
+ 			
+-            stw     r0,UAW+0(r12)                   ; Save the assist word for the "ultra fast path"
+-			stw		r7,UAW+4(r12)
++            std     r0,UAW(r12)                   ; Save the assist word for the "ultra fast path"
+ 
+ 			lwz		r7,ACT_MACT_SPF(r5)				; Get the special flags
+ 			
+ 			sth		r9,ppUMWmp+mpSpace(r12)			; Save the space
+-			stw		r6,ppUMWmp+mpNestReloc(r12)		; Save top part of physical address
+-			stw		r2,ppUMWmp+mpNestReloc+4(r12)	; Save bottom part of physical address
++			std		r6,ppUMWmp+mpNestReloc(r12)		; Save top part of physical address
+ 			stw		r11,ppbbTaskEnv(r12)			; Save the bb task env
+ 			lwz		r2,traceMask(0)					; Get the enabled traces
+ 			stw		r7,spcFlags(r12)				; Set per_proc copy of the special flags
+ 			lis		r0,hi16(CutTrace)				; Trace FW call
+ 			mr.		r2,r2							; Any tracing going on?
+-			lwz		r11,SAVprev+4(r8)				; Get the previous of the switchee savearea
++			ld		r11,SAVprev(r8)				; Get the previous of the switchee savearea
+ 			ori		r0,r0,lo16(CutTrace)			; Trace FW call
+ 			beq++	cswNoTrc						; No trace today, dude...
+ 
+@@ -167,29 +162,30 @@ notonintstack:
+ 			mr		r6,r11							; Trace prev savearea
+ 			sc										; Cut trace entry of context switch
+ 			
+-cswNoTrc:	lwz		r2,curctx(r5)					; Grab our current context pointer
+-			lwz		r10,FPUowner(r12)				; Grab the owner of the FPU			
+-			lwz		r9,VMXowner(r12)				; Grab the owner of the vector
++cswNoTrc:	ld		r2,curctx(r5)					; Grab our current context pointer
++			ld		r10,FPUowner(r12)				; Grab the owner of the FPU			
++			ld		r9,VMXowner(r12)				; Grab the owner of the vector
+ 			mfmsr	r6								; Get the MSR because the switched to thread should inherit it 
+-			stw		r11,ACT_MACT_PCB(r5)			; Dequeue the savearea we are switching to
++			std		r11,ACT_MACT_PCB(r5)			; Dequeue the savearea we are switching to
+ 			li		r0,1							; Get set to hold off quickfret
+ 
+-			rlwinm	r6,r6,0,MSR_FP_BIT+1,MSR_FP_BIT-1	; Turn off the FP
+-			cmplw	r10,r2							; Do we have the live float context?
+-			lwz		r10,FPUlevel(r2)				; Get the live level
++			cmpld	r10,r2							; Do we have the live float context?
++			ld		r10,FPUlevel(r2)				; Get the live level
+ 			mr		r4,r3							; Save our old thread to pass back 
+-			cmplw	cr5,r9,r2						; Do we have the live vector context?		
+-			rlwinm	r6,r6,0,MSR_VEC_BIT+1,MSR_VEC_BIT-1	; Turn off the vector
++			cmpld	cr5,r9,r2						; Do we have the live vector context?		
+ 			stw		r0,holdQFret(r12)				; Make sure we hold off releasing quickfret
++			li		r0,MASK(MSR_FP)					; Turn off the FP...
++			oris	r0,r0,hi16(MASK(MSR_VEC))		; ...and the vector, leaving the upper half of the MSR alone
++			andc	r6,r6,r0
+ 			bne++	cswnofloat						; Float is not ours...
+ 			
+-			cmplw	r10,r11							; Is the level the same?
++			cmpld	r10,r11							; Is the level the same?
+ 			lhz		r0,PP_CPU_NUMBER(r12)			; Get our CPU number
+ 			lwz		r5,FPUcpu(r2)					; Get the owning cpu
+ 			bne++	cswnofloat						; Level not the same, this is not live...
+ 			
+ 			cmplw	r5,r0							; Still owned by this cpu?
+-			lwz		r10,FPUsave(r2)					; Get the pointer to next saved context
++			ld		r10,FPUsave(r2)					; Get the pointer to next saved context
+ 			bne++	cswnofloat						; CPU claimed by someone else...
+ 			
+ 			mr.		r10,r10							; Is there a savearea here?
+@@ -197,25 +193,21 @@ cswNoTrc:	lwz		r2,curctx(r5)					; Grab our current context pointer
+ 			
+ 			beq--	cswnofloat						; No savearea to check...
+ 			
+-			lwz		r3,SAVlevel(r10)				; Get the level
+-			lwz		r5,SAVprev+4(r10)				; Get the previous of this savearea
+-			cmplw	r3,r11							; Is it for the current level?
++			ld		r3,SAVlevel(r10)				; Get the level
++			ld		r5,SAVprev(r10)				; Get the previous of this savearea
++			cmpld	r3,r11							; Is it for the current level?
+ 			
+ 			bne++	cswnofloat						; Nope...
+ 			
+-			stw		r5,FPUsave(r2)					; Pop off this savearea
++			std		r5,FPUsave(r2)					; Pop off this savearea
+ 
+-			rlwinm	r3,r10,0,0,19					; Move back to start of page
++			rldicr	r3,r10,0,51					; Move back to start of page
+ 
+-			lwz		r5,quickfret(r12)				; Get the first in quickfret list (top)					
+-			lwz		r9,quickfret+4(r12)				; Get the first in quickfret list (bottom)					
+-			lwz		r7,SACvrswap(r3)				; Get the virtual to real conversion (top)
+-			lwz		r3,SACvrswap+4(r3)				; Get the virtual to real conversion (bottom)
+-			stw		r5,SAVprev(r10)					; Link the old in (top)					
+-			stw		r9,SAVprev+4(r10)				; Link the old in (bottom)					
++			ld		r5,quickfret(r12)				; Get the first in quickfret list (top)					
++			ld		r3,SACvrswap(r3)				; Get the virtual to real conversion (bottom)
++			std		r5,SAVprev(r10)					; Link the old in (top)					
+ 			xor		r3,r10,r3						; Convert to physical
+-			stw		r7,quickfret(r12)				; Set the first in quickfret list (top)					
+-			stw		r3,quickfret+4(r12)				; Set the first in quickfret list (bottom)					
++			std		r3,quickfret(r12)				; Set the first in quickfret list (bottom)					
+ 
+ #if FPVECDBG
+ 			lis		r0,hi16(CutTrace)				; (TEST/DEBUG)
+@@ -229,15 +221,15 @@ cswNoTrc:	lwz		r2,curctx(r5)					; Grab our current context pointer
+ 
+ cswnofloat:	bne++	cr5,cswnovect					; Vector is not ours...
+ 
+-			lwz		r10,VMXlevel(r2)				; Get the live level
++			ld		r10,VMXlevel(r2)				; Get the live level
+ 			
+-			cmplw	r10,r11							; Is the level the same?
++			cmpld	r10,r11							; Is the level the same?
+ 			lhz		r0,PP_CPU_NUMBER(r12)			; Get our CPU number
+ 			lwz		r5,VMXcpu(r2)					; Get the owning cpu
+ 			bne++	cswnovect						; Level not the same, this is not live...
+ 			
+ 			cmplw	r5,r0							; Still owned by this cpu?
+-			lwz		r10,VMXsave(r2)					; Get the level
++			ld		r10,VMXsave(r2)					; Get the level
+ 			bne++	cswnovect						; CPU claimed by someone else...
+ 			
+ 			mr.		r10,r10							; Is there a savearea here?
+@@ -245,24 +237,20 @@ cswnofloat:	bne++	cr5,cswnovect					; Vector is not ours...
+ 			
+ 			beq--	cswnovect						; No savearea to check...
+ 			
+-			lwz		r3,SAVlevel(r10)				; Get the level
+-			lwz		r5,SAVprev+4(r10)				; Get the previous of this savearea
+-			cmplw	r3,r11							; Is it for the current level?
++			ld		r3,SAVlevel(r10)				; Get the level
++			ld		r5,SAVprev(r10)				; Get the previous of this savearea
++			cmpld	r3,r11							; Is it for the current level?
+ 			
+ 			bne++	cswnovect						; Nope...
+ 			
+-			stw		r5,VMXsave(r2)					; Pop off this savearea
+-			rlwinm	r3,r10,0,0,19					; Move back to start of page
++			std		r5,VMXsave(r2)					; Pop off this savearea
++			rldicr	r3,r10,0,51					; Move back to start of page
+ 
+-			lwz		r5,quickfret(r12)				; Get the first in quickfret list (top)					
+-			lwz		r9,quickfret+4(r12)				; Get the first in quickfret list (bottom)					
+-			lwz		r2,SACvrswap(r3)				; Get the virtual to real conversion (top)
+-			lwz		r3,SACvrswap+4(r3)				; Get the virtual to real conversion (bottom)
+-			stw		r5,SAVprev(r10)					; Link the old in (top)					
+-			stw		r9,SAVprev+4(r10)				; Link the old in (bottom)					
++			ld		r5,quickfret(r12)				; Get the first in quickfret list (top)					
++			ld		r3,SACvrswap(r3)				; Get the virtual to real conversion (bottom)
++			std		r5,SAVprev(r10)					; Link the old in (top)					
+ 			xor		r3,r10,r3						; Convert to physical
+-			stw		r2,quickfret(r12)				; Set the first in quickfret list (top)					
+-			stw		r3,quickfret+4(r12)				; Set the first in quickfret list (bottom)					
++			std		r3,quickfret(r12)				; Set the first in quickfret list (bottom)					
+ 
+ #if FPVECDBG
+ 			lis		r0,hi16(CutTrace)				; (TEST/DEBUG)
+@@ -272,24 +260,24 @@ cswnofloat:	bne++	cr5,cswnovect					; Vector is not ours...
+ #endif	
+ 
+ cswnovect:	li		r0,0							; Get set to release quickfret holdoff	
+-			rlwinm	r11,r8,0,0,19					; Switch to savearea base
++			rldicr	r11,r8,0,51					; Switch to savearea base
+ 			lis		r9,hi16(EXT(switch_in))			; Get top of switch in routine 
+-			lwz		r5,savesrr0+4(r8)				; Set up the new SRR0
++			ld		r5,savesrr0(r8)				; Set up the new SRR0
+ ;
+-;			Note that the low-level code requires the R7 contain the high order half of the savearea's
+-;			physical address.  This is hack city, but it is the way it is.
++;			The low-level code takes the savearea's whole physical address in R3.
+ ;
+-			lwz		r7,SACvrswap(r11)				; Get the high order V to R translation
+-			lwz		r11,SACvrswap+4(r11)			; Get the low order V to R translation
++			ld		r11,SACvrswap(r11)			; Get the low order V to R translation
+ 			ori		r9,r9,lo16(EXT(switch_in))		; Bottom half of switch in 
+ 			stw		r0,holdQFret(r12)				; Make sure we release quickfret holdoff
+-			stw		r9,savesrr0+4(r8)				; Make us jump to the switch in routine 
++			std		r9,savesrr0(r8)				; Make us jump to the switch in routine 
+ 
+ 			lwz		r9,SAVflags(r8)					/* Get the flags */
+ 			lis		r0,hi16(SwitchContextCall)		/* Top part of switch context */
+-			li		r10,(MASK(MSR_ME)|MASK(MSR_DR)) /* Get the switcher's MSR */
++			li		r10,1							/* The switcher runs in 64-bit mode */
++			rldicr	r10,r10,63,MSR_SF_BIT
++			ori		r10,r10,(MASK(MSR_ME)|MASK(MSR_DR)) /* Get the switcher's MSR */
+ 			ori		r0,r0,lo16(SwitchContextCall)	/* Bottom part of switch context */
+-			stw		r10,savesrr1+4(r8)				/* Set up for switch in */
++			std		r10,savesrr1(r8)				/* Set up for switch in */
+ 			rlwinm	r9,r9,0,15,13					/* Reset the syscall flag */
+ 			xor		r3,r11,r8						/* Get the physical address of the new context save area */
+ 			stw		r9,SAVflags(r8)					/* Set the flags */
+@@ -314,9 +302,9 @@ cswnovect:	li		r0,0							; Get set to release quickfret holdoff
+ 		
+ swtchtocont:
+ 
+-			stw		r5,savesrr0+4(r8)				; Set the pc
+-			stw		r6,savesrr1+4(r8)				; Set the next MSR to use
+-			stw		r4,saver3+4(r8)					; Make sure we pass back the old thread
++			std		r5,savesrr0(r8)				; Set the pc
++			std		r6,savesrr1(r8)				; Set the next MSR to use
++			std		r4,saver3(r8)					; Make sure we pass back the old thread
+ 			mr		r3,r8							; Pass in the virtual address of savearea
+ 			
+ 			b		EXT(exception_exit)				; Blocking on continuation, toss old context...
+@@ -332,7 +320,7 @@ swtchtocont:
+  *
+  *			switch_in() runs with DR on and IR off
+  *
+- *			R3  = switcher's savearea (32-bit virtual)
++ *			R3  = switcher's savearea (virtual)
+  *			saver4  = old thread in switcher's save
+  *			saver5  = new SRR0 in switcher's save
+  *			saver6  = new SRR1 in switcher's save
+@@ -346,17 +334,17 @@ swtchtocont:
+ 
+ LEXT(switch_in)
+ 
+-			lwz		r4,saver4+4(r3)					; Get the old thread 
+-			lwz		r5,saver5+4(r3)					; Get the srr0 value 
++			ld		r4,saver4(r3)					; Get the old thread 
++			ld		r5,saver5(r3)					; Get the srr0 value 
+ 			
+ 	 		mfsprg	r0,2							; Get feature flags 
+ 			mr		r9,r4							; Get the switched from ACT
+-			lwz		r6,saver6+4(r3)					; Get the srr1 value 
++			ld		r6,saver6(r3)					; Get the srr1 value 
+ 			rlwinm.	r0,r0,0,pf64Bitb,pf64Bitb		; Check for 64-bit
+-			lwz		r10,ACT_MACT_PCB(r9)			; Get the top PCB on the old thread 
++			ld		r10,ACT_MACT_PCB(r9)			; Get the top PCB on the old thread 
+ 
+-			stw		r3,ACT_MACT_PCB(r9)				; Put the new one on top
+-			stw		r10,SAVprev+4(r3)				; Chain on the old one
++			std		r3,ACT_MACT_PCB(r9)				; Put the new one on top
++			std		r10,SAVprev(r3)				; Chain on the old one
+ 
+ 			mr		r3,r4							; Pass back the old thread 
+ 
+@@ -368,6 +356,10 @@ LEXT(switch_in)
+ 			rfi										; Jam...
+ 			
+ siSixtyFour:
++			mfmsr	r5								; Get the MSR we run with
++			rldicl	r5,r5,MSR_HV_BIT+1,63			; Isolate hypervisor state
++			rldimi	r6,r5,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
++			mtsrr1	r6								; Set return MSR
+ 			rfid									; Jam...
+ 			
+ /*
+@@ -396,8 +388,8 @@ LEXT(fpu_save)
+ 			isync
+ 
+ 			mfsprg	r6,1							; Get the current activation
+-			lwz		r6,ACT_PER_PROC(r6)				; Get the per_proc block
+-			lwz		r12,FPUowner(r6)				; Get the context ID for owner
++			ld		r6,ACT_PER_PROC(r6)				; Get the per_proc block
++			ld		r12,FPUowner(r6)				; Get the context ID for owner
+ 
+ #if FPVECDBG
+ 			mr		r7,r0							; (TEST/DEBUG)
+@@ -408,8 +400,8 @@ LEXT(fpu_save)
+ 			li		r2,0x6F00						; (TEST/DEBUG)
+ 			li		r5,0							; (TEST/DEBUG)
+ 			beq--	noowneryet						; (TEST/DEBUG)
+-			lwz		r4,FPUlevel(r12)				; (TEST/DEBUG)
+-			lwz		r5,FPUsave(r12)					; (TEST/DEBUG)
++			ld		r4,FPUlevel(r12)				; (TEST/DEBUG)
++			ld		r5,FPUsave(r12)					; (TEST/DEBUG)
+ 
+ noowneryet:	oris	r0,r0,lo16(CutTrace)			; (TEST/DEBUG)
+ 			sc										; (TEST/DEBUG)
+@@ -418,7 +410,7 @@ noowneryet:	oris	r0,r0,lo16(CutTrace)			; (TEST/DEBUG)
+ #endif	
+ 			mflr	r2								; Save the return address
+ 
+-			cmplw	r3,r12							; Is the specified context live?
++			cmpld	r3,r12							; Is the specified context live?
+ 			lhz		r11,PP_CPU_NUMBER(r6)			; Get our CPU number
+ 			lwz		r9,FPUcpu(r3)					; Get the cpu that context was last on		
+ 			bne--	fsret							; Nobody owns the FPU, no save required...
+@@ -461,38 +453,38 @@ fssync1:	lwarx	r7,0,r5							; Get the sync word
+ 
+ 			isync									; Toss speculation
+ 
+-			lwz		r12,FPUowner(r6)				; Get the context ID for owner
+-			cmplw	r3,r12							; Check again if we own the FPU?
++			ld		r12,FPUowner(r6)				; Get the context ID for owner
++			cmpld	r3,r12							; Check again if we own the FPU?
+ 			bne--	fsretlk							; Go unlock and return since we no longer own context
+ 			
+ 			lwz		r5,FPUcpu(r12)					; Get the cpu that context was last on		
+-			lwz		r7,FPUsave(r12)					; Get the current FPU savearea for the thread
++			ld		r7,FPUsave(r12)					; Get the current FPU savearea for the thread
+ 			cmplw	r5,r11							; Is this for the same processor?
+-			lwz		r9,FPUlevel(r12)				; Get our current level indicator
++			ld		r9,FPUlevel(r12)				; Get our current level indicator
+ 			bne--	fsretlk							; Not the same processor, skip any save...
+ 			
+-			cmplwi	r7,0							; Have we ever saved this facility context?
++			cmpldi	r7,0							; Have we ever saved this facility context?
+ 			beq--	fsneedone						; Never saved it, so go do it...
+ 			
+-			lwz		r8,SAVlevel(r7)					; Get the level of this savearea
+-			cmplw	r9,r8							; Correct level?
++			ld		r8,SAVlevel(r7)					; Get the level of this savearea
++			cmpld	r9,r8							; Correct level?
+ 			beq--	fsretlk							; The current level is already saved, bail out...
+ 
+ fsneedone:	bl		EXT(save_get)					; Get a savearea for the context
+ 
+ 			mfsprg	r6,1							; Get the current activation
+-			lwz		r6,ACT_PER_PROC(r6)				; Get the per_proc block
++			ld		r6,ACT_PER_PROC(r6)				; Get the per_proc block
+ 			li		r4,SAVfloat						; Get floating point tag			
+-			lwz		r12,FPUowner(r6)				; Get back our thread
++			ld		r12,FPUowner(r6)				; Get back our thread
+ 			stb		r4,SAVflags+2(r3)				; Mark this savearea as a float
+-			lwz		r4,facAct(r12)					; Get the activation associated with live context
+-			lwz		r8,FPUsave(r12)					; Get the current top floating point savearea
+-			stw		r4,SAVact(r3)					; Indicate the right activation for this context
+-			lwz		r9,FPUlevel(r12)				; Get our current level indicator again		
+-			stw		r3,FPUsave(r12)					; Set this as the most current floating point context
+-			stw		r8,SAVprev+4(r3)				; And then chain this in front
++			ld		r4,facAct(r12)					; Get the activation associated with live context
++			ld		r8,FPUsave(r12)					; Get the current top floating point savearea
++			std		r4,SAVact(r3)					; Indicate the right activation for this context
++			ld		r9,FPUlevel(r12)				; Get our current level indicator again		
++			std		r3,FPUsave(r12)					; Set this as the most current floating point context
++			std		r8,SAVprev(r3)				; And then chain this in front
+ 
+-			stw		r9,SAVlevel(r3)					; Show level in savearea
++			std		r9,SAVlevel(r3)					; Show level in savearea
+ 
+             bl		fp_store						; save all 32 FPRs in the save area at r3
+ 			mtlr	r2								; Restore return
+@@ -551,18 +543,18 @@ LEXT(fpu_switch)
+ #endif /* DEBUG */
+ 
+ 			mfsprg	r17,1							; Get the current activation
+-			lwz		r26,ACT_PER_PROC(r17)			; Get the per_proc block
++			ld		r26,ACT_PER_PROC(r17)			; Get the per_proc block
+ 			mfmsr	r19								; Get the current MSR
+ 			
+ 			mr		r25,r4							; Save the entry savearea
+-			lwz		r22,FPUowner(r26)				; Get the thread that owns the FPU
++			ld		r22,FPUowner(r26)				; Get the thread that owns the FPU
+ 			ori		r19,r19,lo16(MASK(MSR_FP))		; Enable the floating point feature
+ 			
+ 			mtmsr	r19								; Enable floating point instructions
+ 			isync
+ 
+-			lwz		r27,ACT_MACT_PCB(r17)			; Get the current level
+-			lwz		r29,curctx(r17)					; Grab the current context anchor of the current thread
++			ld		r27,ACT_MACT_PCB(r17)			; Get the current level
++			ld		r29,curctx(r17)					; Grab the current context anchor of the current thread
+ 
+ ;			R22 has the "old" context anchor
+ ;			R29 has the "new" context anchor
+@@ -584,11 +576,11 @@ LEXT(fpu_switch)
+ 			beq--	fsnosave						; No live context, so nothing to save...
+ 
+ 			lwz		r18,FPUcpu(r22)					; Get the last CPU we ran on
+-			cmplw	cr2,r22,r29						; Are both old and new the same context?
+-			lwz		r30,FPUsave(r22)				; Get the top savearea
++			cmpld	cr2,r22,r29						; Are both old and new the same context?
++			ld		r30,FPUsave(r22)				; Get the top savearea
+ 			cmplw	r18,r16							; Make sure we are on the right processor
+-			lwz		r31,FPUlevel(r22)				; Get the context level
+-			cmplwi	cr1,r30,0						; Anything saved yet?
++			ld		r31,FPUlevel(r22)				; Get the context level
++			cmpldi	cr1,r30,0						; Anything saved yet?
+ 
+ 			bne--	fsnosave						; No, not on the same processor...
+ 						
+@@ -598,7 +590,7 @@ LEXT(fpu_switch)
+ ;			and handle specially if so.
+ ;
+ 
+-			cmplw	r31,r27							; See if the current and active levels are the same
++			cmpld	r31,r27							; See if the current and active levels are the same
+ 			crand	cr0_eq,cr2_eq,cr0_eq			; Remember if both the levels and contexts are the same
+ 			
+ 			beq--	fsthesame						; New and old are the same, just go enable...
+@@ -612,7 +604,7 @@ LEXT(fpu_switch)
+ ;
+ 
+ 			beq--	cr1,fswsync						; Nothing saved, skip the probe attempt...
+-			lwz		r11,SAVlevel(r30)				; Touch the context in order to fault in the segment
++			ld		r11,SAVlevel(r30)				; Touch the context in order to fault in the segment
+ 			
+ ;
+ ;			Make sure that the live context block is not mucked with while
+@@ -657,13 +649,13 @@ fswsync1:	lwarx	r19,0,r15						; Get the sync word
+ ;			It should be very rare that any of the context stuff changes across the lock.
+ ;
+ 
+-			lwz		r0,FPUowner(r26)				; Get the thread that owns the FPU again
+-			lwz		r11,FPUsave(r22)				; Get the top savearea again
++			ld		r0,FPUowner(r26)				; Get the thread that owns the FPU again
++			ld		r11,FPUsave(r22)				; Get the top savearea again
+ 			lwz		r18,FPUcpu(r22)					; Get the last CPU we ran on again
+ 			sub		r0,r0,r22						; Non-zero if we lost ownership, 0 if not
+ 			xor		r11,r11,r30						; Non-zero if saved context changed, 0 if not
+ 			xor		r18,r18,r16						; Non-zero if cpu changed,  0 if not
+-			cmplwi	cr1,r30,0						; Is anything saved?
++			cmpldi	cr1,r30,0						; Is anything saved?
+ 			or		r0,r0,r11						; Zero only if both owner and context are unchanged
+ 			or.		r0,r0,r18						; Zero only if nothing has changed
+ 			li		r3,0							; Clear this
+@@ -671,9 +663,9 @@ fswsync1:	lwarx	r19,0,r15						; Get the sync word
+ 			bne--	fsnosavelk						; Something has changed, so this is not ours to save...
+ 			beq--	cr1,fsmstsave					; There is no context saved yet...
+ 
+-			lwz		r11,SAVlevel(r30)				; Get the level of top saved context
++			ld		r11,SAVlevel(r30)				; Get the level of top saved context
+ 			
+-			cmplw	r31,r11							; Are live and saved the same?
++			cmpld	r31,r11							; Are live and saved the same?
+ 
+ #if FPVECDBG
+ 			lis		r0,hi16(CutTrace)				; (TEST/DEBUG)
+@@ -687,17 +679,17 @@ fswsync1:	lwarx	r19,0,r15						; Get the sync word
+ 
+ 			beq++	fsnosavelk						; Same level, so already saved...			
+ 			
+-fsmstsave:	stw		r3,FPUowner(r26)				; Kill the context now
++fsmstsave:	std		r3,FPUowner(r26)				; Kill the context now
+ 			eieio									; Make sure everyone sees it
+ 			bl		EXT(save_get)					; Go get a savearea
+ 			
+-			lwz		r12,facAct(r22)					; Get the activation associated with the context
+-			stw		r30,SAVprev+4(r3)				; Point us to the old context
+-			stw		r31,SAVlevel(r3)				; Tag our level
++			ld		r12,facAct(r22)					; Get the activation associated with the context
++			std		r30,SAVprev(r3)				; Point us to the old context
++			std		r31,SAVlevel(r3)				; Tag our level
+ 			li		r7,SAVfloat						; Get the floating point ID
+-			stw		r12,SAVact(r3)					; Make sure we point to the right guy
++			std		r12,SAVact(r3)					; Make sure we point to the right guy
+ 			stb		r7,SAVflags+2(r3)				; Set that we have a floating point save area
+-			stw		r3,FPUsave(r22)					; Set this as the latest context savearea for the thread
++			std		r3,FPUsave(r22)					; Set this as the latest context savearea for the thread
+ 			
+ #if FPVECDBG
+ 			lis		r0,hi16(CutTrace)				; (TEST/DEBUG)
+@@ -752,15 +744,15 @@ fsnsync1:	lwarx	r19,0,r15						; Get the sync word
+ 
+ 			isync									; Toss speculation
+ 
+-			lwz		r15,ACT_MACT_PCB(r17)			; Get the current level of the "new" one
++			ld		r15,ACT_MACT_PCB(r17)			; Get the current level of the "new" one
+ 			lwz		r19,FPUcpu(r29)					; Get the last CPU we ran on
+-			lwz		r14,FPUsave(r29)				; Point to the top of the "new" context stack
++			ld		r14,FPUsave(r29)				; Point to the top of the "new" context stack
+ 
+ 			stw		r16,FPUcpu(r29)					; Claim context for us
+ 			eieio
+ 
+ #if FPVECDBG
+-			lwz		r13,FPUlevel(r29)				; (TEST/DEBUG)
++			ld		r13,FPUlevel(r29)				; (TEST/DEBUG)
+ 			lis		r0,hi16(CutTrace)				; (TEST/DEBUG)
+ 			li		r2,0x7F04						; (TEST/DEBUG)
+ 			mr		r1,r15							; (TEST/DEBUG)
+@@ -775,34 +767,34 @@ fsnsync1:	lwarx	r19,0,r15						; Get the sync word
+ 			ori		r18,r18,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r16,FPUowner					; Displacement to float owner
+ 			add		r19,r18,r19						; Point to the owner per_proc_entry	
+-			lwz		r19,ppe_vaddr(r19)				; Point to the owner per_proc	
++			ld		r19,ppe_vaddr(r19)				; Point to the owner per_proc	
+ 			
+-fsinvothr:	lwarx	r18,r16,r19						; Get the owner
++fsinvothr:	ldarx	r18,r16,r19						; Get the owner
+ 			sub		r0,r18,r29						; Subtract one from the other
+ 			sub		r11,r29,r18						; Subtract the other from the one
+ 			or		r11,r11,r0						; Combine them
+-			srawi	r11,r11,31						; Get a 0 if equal or -1 of not
++			sradi	r11,r11,63						; Get a 0 if equal or -1 of not
+ 			and		r18,r18,r11						; Make 0 if same, unchanged if not
+-			stwcx.	r18,r16,r19						; Try to invalidate it
++			stdcx.	r18,r16,r19						; Try to invalidate it
+ 			bne--	fsinvothr						; Try again if there was a collision...
+ 		
+-			cmplwi	cr1,r14,0						; Do we possibly have some context to load?
++			cmpldi	cr1,r14,0						; Do we possibly have some context to load?
+ 			la		r11,savefp0(r14)				; Point to first line to bring in
+-			stw		r15,FPUlevel(r29)				; Set the "new" active level
++			std		r15,FPUlevel(r29)				; Set the "new" active level
+ 			eieio
+-			stw		r29,FPUowner(r26)				; Mark us as having the live context
++			std		r29,FPUowner(r26)				; Mark us as having the live context
+ 			
+ 			beq++	cr1,MakeSureThatNoTerroristsCanHurtUsByGod	; No "new" context to load...
+ 			
+ 			dcbt	0,r11							; Touch line in
+ 
+-			lwz		r0,SAVlevel(r14)				; Get the level of first facility savearea
+-			lwz		r3,SAVprev+4(r14)				; Get the previous context
+-			cmplw	r0,r15							; Top level correct to load?
++			ld		r0,SAVlevel(r14)				; Get the level of first facility savearea
++			ld		r3,SAVprev(r14)				; Get the previous context
++			cmpld	r0,r15							; Top level correct to load?
+ 			li		r7,0							; Get the unlock value
+ 			bne--	MakeSureThatNoTerroristsCanHurtUsByGod	; No, go initialize...
+ 
+-			stw		r3,FPUsave(r29)					; Pop the context (we will toss the savearea later)
++			std		r3,FPUsave(r29)					; Pop the context (we will toss the savearea later)
+ 			
+ #if FPVECDBG
+ 			lis		r0,hi16(CutTrace)				; (TEST/DEBUG)
+@@ -967,15 +959,15 @@ fsthesame:
+ #endif	
+ 			beq-	cr1,fsenable					; Not saved yet, nothing to pop, go enable and exit...
+ 			
+-			lwz		r11,SAVlevel(r30)				; Get the level of top saved context
+-			lwz		r14,SAVprev+4(r30)				; Get the previous savearea
++			ld		r11,SAVlevel(r30)				; Get the level of top saved context
++			ld		r14,SAVprev(r30)				; Get the previous savearea
+ 			
+-			cmplw	r11,r31							; Are live and saved the same?
++			cmpld	r11,r31							; Are live and saved the same?
+ 
+ 			bne++	fsenable						; Level not the same, nothing to pop, go enable and exit...
+ 			
+ 			mr		r3,r30							; Get the old savearea (we popped it before)
+-			stw		r14,FPUsave(r22)				; Pop the savearea from the stack
++			std		r14,FPUsave(r22)				; Pop the savearea from the stack
+ 			bl		EXT(save_ret)					; Toss it
+ 			b		fsenable						; Go enable and exit...
+ 
+@@ -1028,16 +1020,16 @@ LEXT(toss_live_fpu)
+ 			beq+	tlfnotours						; Floats off, can not be live here...
+ 
+ 			mfsprg	r8,1							; Get the current activation
+-			lwz		r8,ACT_PER_PROC(r8)				; Get the per_proc block
++			ld		r8,ACT_PER_PROC(r8)				; Get the per_proc block
+ 
+ ;
+ ;			Note that at this point, since floats are on, we are the owner
+ ;			of live state on this processor
+ ;
+ 
+-			lwz		r6,FPUowner(r8)					; Get the thread that owns the floats
++			ld		r6,FPUowner(r8)					; Get the thread that owns the floats
+ 			li		r0,0							; Clear this just in case we need it
+-			cmplw	r6,r3							; Are we tossing our own context?
++			cmpld	r6,r3							; Are we tossing our own context?
+ 			bne--	tlfnotours						; Nope...
+ 			
+ 			lfd		f1,Zero(0)						; Make a 0			
+@@ -1049,16 +1041,16 @@ tlfnotours:	lwz		r11,FPUcpu(r3)					; Get the cpu on which we last loaded contex
+ 			ori		r12,r12,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r10,FPUowner					; Displacement to float owner
+ 			add		r11,r12,r11						; Point to the owner per_proc_entry	
+-			lwz		r11,ppe_vaddr(r11)				; Point to the owner per_proc	
++			ld		r11,ppe_vaddr(r11)				; Point to the owner per_proc	
+ 			
+-tlfinvothr:	lwarx	r12,r10,r11						; Get the owner
++tlfinvothr:	ldarx	r12,r10,r11						; Get the owner
+ 
+ 			sub		r0,r12,r3						; Subtract one from the other
+ 			sub		r8,r3,r12						; Subtract the other from the one
+ 			or		r8,r8,r0						; Combine them
+-			srawi	r8,r8,31						; Get a 0 if equal or -1 of not
++			sradi	r8,r8,63						; Get a 0 if equal or -1 of not
+ 			and		r12,r12,r8						; Make 0 if same, unchanged if not
+-			stwcx.	r12,r10,r11						; Try to invalidate it
++			stdcx.	r12,r10,r11						; Try to invalidate it
+ 			bne--	tlfinvothr						; Try again if there was a collision...
+ 
+ 			mtmsr	r9								; Restore interruptions
+@@ -1106,8 +1098,8 @@ LEXT(vec_save)
+ 			isync
+ 		
+ 			mfsprg	r6,1							; Get the current activation
+-			lwz		r6,ACT_PER_PROC(r6)				; Get the per_proc block
+-			lwz		r12,VMXowner(r6)				; Get the context ID for owner
++			ld		r6,ACT_PER_PROC(r6)				; Get the per_proc block
++			ld		r12,VMXowner(r6)				; Get the context ID for owner
+ 
+ #if FPVECDBG
+ 			mr		r11,r6							; (TEST/DEBUG)
+@@ -1120,8 +1112,8 @@ LEXT(vec_save)
+ 			li		r5,0							; (TEST/DEBUG)
+ 			lwz		r6,liveVRS(r6)					; (TEST/DEBUG)
+ 			beq--	noowneryeu						; (TEST/DEBUG)
+-			lwz		r4,VMXlevel(r12)				; (TEST/DEBUG)
+-			lwz		r5,VMXsave(r12)					; (TEST/DEBUG)
++			ld		r4,VMXlevel(r12)				; (TEST/DEBUG)
++			ld		r5,VMXsave(r12)					; (TEST/DEBUG)
+ 
+ noowneryeu:	oris	r0,r0,lo16(CutTrace)			; (TEST/DEBUG)
+ 			sc										; (TEST/DEBUG)
+@@ -1131,7 +1123,7 @@ noowneryeu:	oris	r0,r0,lo16(CutTrace)			; (TEST/DEBUG)
+ #endif	
+ 			mflr	r2								; Save the return address
+ 
+-			cmplw	r3,r12							; Is the specified context live?
++			cmpld	r3,r12							; Is the specified context live?
+ 			lhz		r11,PP_CPU_NUMBER(r6)			; Get our CPU number
+ 			bne--	vsret							; We do not own the vector, no save required...
+ 			lwz		r9,VMXcpu(r12)					; Get the cpu that context was last on		
+@@ -1175,38 +1167,38 @@ vssync1:	lwarx	r7,0,r5							; Get the sync word
+ 
+ 			isync									; Toss speculation
+ 
+-			lwz		r12,VMXowner(r6)				; Get the context ID for owner
+-			cmplw	r3,r12							; Check again if we own VMX?
++			ld		r12,VMXowner(r6)				; Get the context ID for owner
++			cmpld	r3,r12							; Check again if we own VMX?
+ 			lwz		r10,liveVRS(r6)					; Get the right VRSave register
+ 			bne--	vsretlk							; Go unlock and return since we no longer own context
+ 			
+ 			lwz		r5,VMXcpu(r12)					; Get the cpu that context was last on		
+-			lwz		r7,VMXsave(r12)					; Get the current vector savearea for the thread
++			ld		r7,VMXsave(r12)					; Get the current vector savearea for the thread
+ 			cmplwi	cr1,r10,0						; Is VRsave set to 0?
+ 			cmplw	r5,r11							; Is this for the same processor?
+-			lwz		r9,VMXlevel(r12)				; Get our current level indicator
++			ld		r9,VMXlevel(r12)				; Get our current level indicator
+ 			bne--	vsretlk							; Not the same processor, skip any save...
+ 			
+-			cmplwi	r7,0							; Have we ever saved this facility context?
++			cmpldi	r7,0							; Have we ever saved this facility context?
+ 			beq--	vsneedone						; Never saved it, so we need an area...
+ 			
+-			lwz		r8,SAVlevel(r7)					; Get the level this savearea is for
+-			cmplw	r9,r8							; Correct level?
++			ld		r8,SAVlevel(r7)					; Get the level this savearea is for
++			cmpld	r9,r8							; Correct level?
+ 			bne--	vsneedone						; Different level, so we need to save...
+ 			
+ 			bne++	cr1,vsretlk						; VRsave is non-zero so we need to keep what is saved...
+ 						
+-			lwz		r4,SAVprev+4(r7)				; Pick up the previous area
++			ld		r4,SAVprev(r7)				; Pick up the previous area
+ 			li		r5,0							; Assume we just dumped the last
+ 			mr.		r4,r4							; Is there one?
+-			stw		r4,VMXsave(r12)					; Dequeue this savearea
++			std		r4,VMXsave(r12)					; Dequeue this savearea
+ 			beq--	vsnomore						; We do not have another...
+ 			
+-			lwz		r5,SAVlevel(r4)					; Get the level associated with save
++			ld		r5,SAVlevel(r4)					; Get the level associated with save
+ 
+-vsnomore:	stw		r5,VMXlevel(r12)				; Save the level
++vsnomore:	std		r5,VMXlevel(r12)				; Save the level
+ 			li		r7,0							; Clear
+-			stw		r7,VMXowner(r6)					; Show no live context here
++			std		r7,VMXowner(r6)					; Show no live context here
+ 
+ vsbackout:	mr		r4,r0							; restore the saved MSR			
+ 			eieio
+@@ -1221,21 +1213,21 @@ vsneedone:	beq--	cr1,vsclrlive					; VRSave is zero, go blow away the context...
+ 			bl		EXT(save_get)					; Get a savearea for the context
+ 			
+ 			mfsprg	r6,1							; Get the current activation
+-			lwz		r6,ACT_PER_PROC(r6)				; Get the per_proc block
++			ld		r6,ACT_PER_PROC(r6)				; Get the per_proc block
+ 			li		r4,SAVvector					; Get vector tag			
+-			lwz		r12,VMXowner(r6)				; Get back our context ID
++			ld		r12,VMXowner(r6)				; Get back our context ID
+ 			stb		r4,SAVflags+2(r3)				; Mark this savearea as a vector
+ 			mr.		r12,r12							; See if we were disowned while away. Very, very small chance of it...
+ 			li		r7,0							; Clear
+ 			beq--	vsbackout						; If disowned, just toss savearea...
+-			lwz		r4,facAct(r12)					; Get the activation associated with live context
+-			lwz		r8,VMXsave(r12)					; Get the current top vector savearea
+-			stw		r4,SAVact(r3)					; Indicate the right activation for this context
+-			lwz		r9,VMXlevel(r12)				; Get our current level indicator again		
+-			stw		r3,VMXsave(r12)					; Set this as the most current floating point context
+-			stw		r8,SAVprev+4(r3)				; And then chain this in front
+-
+-			stw		r9,SAVlevel(r3)					; Set level in savearea
++			ld		r4,facAct(r12)					; Get the activation associated with live context
++			ld		r8,VMXsave(r12)					; Get the current top vector savearea
++			std		r4,SAVact(r3)					; Indicate the right activation for this context
++			ld		r9,VMXlevel(r12)				; Get our current level indicator again		
++			std		r3,VMXsave(r12)					; Set this as the most current floating point context
++			std		r8,SAVprev(r3)				; And then chain this in front
++
++			std		r9,SAVlevel(r3)					; Set level in savearea
+             mfcr	r12								; save CRs across call to vr_store
+ 			lwz		r10,liveVRS(r6)					; Get the right VRSave register
+             
+@@ -1243,9 +1235,9 @@ vsneedone:	beq--	cr1,vsclrlive					; VRSave is zero, go blow away the context...
+ 
+ 			mfsprg	r6,1							; Get the current activation
+ 			mtcrf	255,r12							; Restore the non-volatile CRs
+- 			lwz		r6,ACT_PER_PROC(r6)				; Get the per_proc block
++ 			ld		r6,ACT_PER_PROC(r6)				; Get the per_proc block
+           	mtlr	r2								; Restore return address
+-			lwz		r12,VMXowner(r6)				; Get back our context ID
++			ld		r12,VMXowner(r6)				; Get back our context ID
+ 
+ vsretlk:	li		r7,0							; Get the unlock value
+ 			eieio									; Make sure that these updates make it out
+@@ -1257,7 +1249,7 @@ vsret:		mtmsr	r0								; Put interrupts on if they were and vector off
+ 			blr
+ 
+ vsclrlive:	li		r7,0							; Clear
+-			stw		r7,VMXowner(r6)					; Show no live context here
++			std		r7,VMXowner(r6)					; Show no live context here
+ 			b		vsretlk							; Go unlock and leave...
+ 
+ /*
+@@ -1292,18 +1284,18 @@ LEXT(vec_switch)
+ #endif /* DEBUG */
+ 
+ 			mfsprg	r17,1							; Get the current activation
+-			lwz		r26,ACT_PER_PROC(r17)			; Get the per_proc block
++			ld		r26,ACT_PER_PROC(r17)			; Get the per_proc block
+ 			mfmsr	r19								; Get the current MSR
+ 			
+ 			mr		r25,r4							; Save the entry savearea
+ 			oris	r19,r19,hi16(MASK(MSR_VEC))		; Enable the vector feature
+-			lwz		r22,VMXowner(r26)				; Get the thread that owns the vector
++			ld		r22,VMXowner(r26)				; Get the thread that owns the vector
+ 				
+ 			mtmsr	r19								; Enable vector instructions
+ 			isync
+ 			
+-			lwz		r27,ACT_MACT_PCB(r17)			; Get the current level
+-			lwz		r29,curctx(r17)					; Grab the current context anchor of the current thread
++			ld		r27,ACT_MACT_PCB(r17)			; Get the current level
++			ld		r29,curctx(r17)					; Grab the current context anchor of the current thread
+ 
+ ;			R22 has the "old" context anchor
+ ;			R29 has the "new" context anchor
+@@ -1326,10 +1318,10 @@ LEXT(vec_switch)
+ 			beq--	vswnosave						; No live context, so nothing to save...
+ 
+ 			lwz		r18,VMXcpu(r22)					; Get the last CPU we ran on
+-			cmplw	cr2,r22,r29						; Are both old and new the same context?
+-			lwz		r30,VMXsave(r22)				; Get the top savearea
+-			cmplwi	cr1,r30,0						; Anything saved yet?
+-			lwz		r31,VMXlevel(r22)				; Get the context level
++			cmpld	cr2,r22,r29						; Are both old and new the same context?
++			ld		r30,VMXsave(r22)				; Get the top savearea
++			cmpldi	cr1,r30,0						; Anything saved yet?
++			ld		r31,VMXlevel(r22)				; Get the context level
+ 			cmplw	r18,r16							; Make sure we are on the right processor
+ 			
+ 			lwz		r10,liveVRS(r26)				; Get the right VRSave register
+@@ -1342,7 +1334,7 @@ LEXT(vec_switch)
+ ;			and handle specially if so.
+ ;
+ 
+-			cmplw	r31,r27							; See if the current and active levels are the same
++			cmpld	r31,r27							; See if the current and active levels are the same
+ 			crand	cr0_eq,cr2_eq,cr0_eq			; Remember if both the levels and contexts are the same			
+ 
+ 			beq--	vswthesame						; New and old are the same, just go enable...
+@@ -1390,13 +1382,13 @@ vswsync1:	lwarx	r19,0,r15						; Get the sync word
+ ;			It should be very rare that any of the context stuff changes across the lock.
+ ;
+ 
+-			lwz		r0,VMXowner(r26)				; Get the thread that owns the vectors again
+-			lwz		r11,VMXsave(r22)				; Get the top savearea again
++			ld		r0,VMXowner(r26)				; Get the thread that owns the vectors again
++			ld		r11,VMXsave(r22)				; Get the top savearea again
+ 			lwz		r18,VMXcpu(r22)					; Get the last CPU we ran on again
+ 			sub		r0,r0,r22						; Non-zero if we lost ownership, 0 if not
+ 			xor		r11,r11,r30						; Non-zero if saved context changed, 0 if not
+ 			xor		r18,r18,r16						; Non-zero if cpu changed,  0 if not
+-			cmplwi	cr1,r30,0						; Is anything saved?
++			cmpldi	cr1,r30,0						; Is anything saved?
+ 			or		r0,r0,r11						; Zero only if both owner and context are unchanged
+ 			or.		r0,r0,r18						; Zero only if nothing has changed
+ 			cmplwi	cr2,r10,0						; Check VRSave to see if we really need to save anything...
+@@ -1405,9 +1397,9 @@ vswsync1:	lwarx	r19,0,r15						; Get the sync word
+ 			bne--	vswnosavelk						; Something has changed, so this is not ours to save...
+ 			beq--	cr1,vswmstsave					; There is no context saved yet...
+ 			
+-			lwz		r11,SAVlevel(r30)				; Get the level of top saved context
++			ld		r11,SAVlevel(r30)				; Get the level of top saved context
+ 			
+-			cmplw	r31,r11							; Are live and saved the same?
++			cmpld	r31,r11							; Are live and saved the same?
+ 
+ #if FPVECDBG
+ 			lis		r0,hi16(CutTrace)				; (TEST/DEBUG)
+@@ -1421,15 +1413,15 @@ vswsync1:	lwarx	r19,0,r15						; Get the sync word
+ 			beq++	vswnosavelk						; Same level, already saved...
+ 			bne--	cr2,vswnosavelk					; Live context saved and VRSave not 0, no save and keep context...
+ 			
+-			lwz		r4,SAVprev+4(r30)				; Pick up the previous area
++			ld		r4,SAVprev(r30)				; Pick up the previous area
+ 			li		r5,0							; Assume this is the only one (which should be the ususal case)
+ 			mr.		r4,r4							; Was this the only one?
+-			stw		r4,VMXsave(r22)					; Dequeue this savearea
++			std		r4,VMXsave(r22)					; Dequeue this savearea
+ 			beq++	vswonlyone						; This was the only one...
+-			lwz		r5,SAVlevel(r4)					; Get the level associated with previous save
++			ld		r5,SAVlevel(r4)					; Get the level associated with previous save
+ 
+-vswonlyone:	stw		r5,VMXlevel(r22)				; Save the level
+-			stw		r8,VMXowner(r26)				; Clear owner
++vswonlyone:	std		r5,VMXlevel(r22)				; Save the level
++			std		r8,VMXowner(r26)				; Clear owner
+ 
+ 			mr		r3,r30							; Copy the savearea we are tossing
+ 			bl		EXT(save_ret)					; Toss the savearea
+@@ -1437,17 +1429,17 @@ vswonlyone:	stw		r5,VMXlevel(r22)				; Save the level
+ 
+ 			.align	5
+ 
+-vswmstsave:	stw		r8,VMXowner(r26)				; Clear owner
++vswmstsave:	std		r8,VMXowner(r26)				; Clear owner
+ 			beq--	cr2,vswnosavelk					; The VRSave was 0, so there is nothing to save...
+ 
+ 			bl		EXT(save_get)					; Go get a savearea
+ 
+-			lwz		r12,facAct(r22)					; Get the activation associated with the context
+-			stw		r3,VMXsave(r22)					; Set this as the latest context savearea for the thread
+-			stw		r30,SAVprev+4(r3)				; Point us to the old context
+-			stw		r31,SAVlevel(r3)				; Tag our level
++			ld		r12,facAct(r22)					; Get the activation associated with the context
++			std		r3,VMXsave(r22)					; Set this as the latest context savearea for the thread
++			std		r30,SAVprev(r3)				; Point us to the old context
++			std		r31,SAVlevel(r3)				; Tag our level
+ 			li		r7,SAVvector					; Get the vector ID
+-			stw		r12,SAVact(r3)					; Make sure we point to the right guy
++			std		r12,SAVact(r3)					; Make sure we point to the right guy
+ 			stb		r7,SAVflags+2(r3)				; Set that we have a vector save area
+ 
+ #if FPVECDBG
+@@ -1509,18 +1501,18 @@ vswnsync1:	lwarx	r19,0,r15						; Get the sync word
+ 			isync									; Toss speculation
+ 
+ 			vspltisb v31,-10						; Get 0xF6F6F6F6	
+-			lwz		r15,ACT_MACT_PCB(r17)			; Get the current level of the "new" one
++			ld		r15,ACT_MACT_PCB(r17)			; Get the current level of the "new" one
+ 			vspltisb v30,5							; Get 0x05050505	
+ 			lwz		r19,VMXcpu(r29)					; Get the last CPU we ran on
+ 			vspltish v29,4							; Get 0x00040004
+-			lwz		r14,VMXsave(r29)				; Point to the top of the "new" context stack
++			ld		r14,VMXsave(r29)				; Point to the top of the "new" context stack
+ 			vrlb	v31,v31,v30						; Get 0xDEDEDEDE
+ 
+ 			stw		r16,VMXcpu(r29)					; Claim context for us
+ 			eieio
+ 
+ #if FPVECDBG
+-			lwz		r13,VMXlevel(r29)				; (TEST/DEBUG)
++			ld		r13,VMXlevel(r29)				; (TEST/DEBUG)
+ 			lis		r0,hi16(CutTrace)				; (TEST/DEBUG)
+ 			li		r2,0x5F04						; (TEST/DEBUG)
+ 			mr		r1,r15							; (TEST/DEBUG)
+@@ -1538,33 +1530,33 @@ vswnsync1:	lwarx	r19,0,r15						; Get the sync word
+ 			vpkpx	v30,v28,v3						; Get 0x7FFF7FFF
+ 			li		r16,VMXowner					; Displacement to vector owner
+ 			add		r19,r18,r19						; Point to the owner per_proc_entry	
+-			lwz		r19,ppe_vaddr(r19)				; Point to the owner per_proc	
++			ld		r19,ppe_vaddr(r19)				; Point to the owner per_proc	
+ 			vrlb	v31,v31,v29						; Get 0xDEADDEAD	
+ 			
+-vswinvothr:	lwarx	r18,r16,r19						; Get the owner
++vswinvothr:	ldarx	r18,r16,r19						; Get the owner
+ 
+ 			sub		r0,r18,r29						; Subtract one from the other
+ 			sub		r11,r29,r18						; Subtract the other from the one
+ 			or		r11,r11,r0						; Combine them
+-			srawi	r11,r11,31						; Get a 0 if equal or -1 of not
++			sradi	r11,r11,63						; Get a 0 if equal or -1 of not
+ 			and		r18,r18,r11						; Make 0 if same, unchanged if not
+-			stwcx.	r18,r16,r19						; Try to invalidate it
++			stdcx.	r18,r16,r19						; Try to invalidate it
+ 			bne--	vswinvothr						; Try again if there was a collision...		
+ 	
+-			cmplwi	cr1,r14,0						; Do we possibly have some context to load?
++			cmpldi	cr1,r14,0						; Do we possibly have some context to load?
+ 			vmrghh	v31,v30,v31						; Get 0x7FFFDEAD.  V31 keeps this value until the bitter end
+-			stw		r15,VMXlevel(r29)				; Set the "new" active level
++			std		r15,VMXlevel(r29)				; Set the "new" active level
+ 			eieio
+-			stw		r29,VMXowner(r26)				; Mark us as having the live context
++			std		r29,VMXowner(r26)				; Mark us as having the live context
+ 
+ 			beq--	cr1,ProtectTheAmericanWay		; Nothing to restore, first time use...
+ 		
+-			lwz		r3,SAVprev+4(r14)				; Get the previous context
+-			lwz		r0,SAVlevel(r14)				; Get the level of first facility savearea
+-			cmplw	r0,r15							; Top level correct to load?
++			ld		r3,SAVprev(r14)				; Get the previous context
++			ld		r0,SAVlevel(r14)				; Get the level of first facility savearea
++			cmpld	r0,r15							; Top level correct to load?
+ 			bne--	ProtectTheAmericanWay			; No, go initialize...
+ 			
+-			stw		r3,VMXsave(r29)					; Pop the context (we will toss the savearea later)
++			std		r3,VMXsave(r29)					; Pop the context (we will toss the savearea later)
+ 
+ #if FPVECDBG
+ 			lis		r0,hi16(CutTrace)				; (TEST/DEBUG)
+@@ -1674,15 +1666,15 @@ vswthesame:
+ #endif	
+ 			beq-	cr1,vrenable					; Not saved yet, nothing to pop, go enable and exit...
+ 			
+-			lwz		r11,SAVlevel(r30)				; Get the level of top saved context
+-			lwz		r14,SAVprev+4(r30)				; Get the previous savearea
++			ld		r11,SAVlevel(r30)				; Get the level of top saved context
++			ld		r14,SAVprev(r30)				; Get the previous savearea
+ 			
+-			cmplw	r11,r31							; Are live and saved the same?
++			cmpld	r11,r31							; Are live and saved the same?
+ 
+ 			bne+	vrenable						; Level not the same, nothing to pop, go enable and exit...
+ 			
+ 			mr		r3,r30							; Get the old savearea (we popped it before)
+-			stw		r11,VMXsave(r22)				; Pop the vector stack
++			std		r14,VMXsave(r22)				; Pop the vector stack
+ 			bl		EXT(save_ret)					; Toss it
+ 			b		vrenable						; Go enable and exit...
+ 
+@@ -1709,16 +1701,16 @@ LEXT(toss_live_vec)
+ 			beq+	tlvnotours						; Vector off, can not be live here...
+ 
+ 			mfsprg	r8,1							; Get the current activation
+-			lwz		r8,ACT_PER_PROC(r8)				; Get the per_proc block
++			ld		r8,ACT_PER_PROC(r8)				; Get the per_proc block
+ 
+ ;
+ ;			Note that at this point, since vecs are on, we are the owner
+ ;			of live state on this processor
+ ;
+ 
+-			lwz		r6,VMXowner(r8)					; Get the thread that owns the vector
++			ld		r6,VMXowner(r8)					; Get the thread that owns the vector
+ 			li		r0,0							; Clear this just in case we need it
+-			cmplw	r6,r3							; Are we tossing our own context?
++			cmpld	r6,r3							; Are we tossing our own context?
+ 			bne-	tlvnotours						; Nope...
+ 			
+ 			vspltish v1,1							; Turn on the non-Java bit and saturate
+@@ -1733,17 +1725,17 @@ tlvnotours:	lwz		r11,VMXcpu(r3)					; Get the cpu on which we last loaded contex
+ 			ori		r12,r12,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r10,VMXowner					; Displacement to vector owner
+ 			add		r11,r12,r11						; Point to the owner per_proc_entry	
+-			lwz		r11,ppe_vaddr(r11)				; Point to the owner per_proc	
++			ld		r11,ppe_vaddr(r11)				; Point to the owner per_proc	
+ 			li		r0,0							; Set a 0 to invalidate context
+ 			
+-tlvinvothr:	lwarx	r12,r10,r11						; Get the owner
++tlvinvothr:	ldarx	r12,r10,r11						; Get the owner
+ 
+ 			sub		r0,r12,r3						; Subtract one from the other
+ 			sub		r8,r3,r12						; Subtract the other from the one
+ 			or		r8,r8,r0						; Combine them
+-			srawi	r8,r8,31						; Get a 0 if equal or -1 of not
++			sradi	r8,r8,63						; Get a 0 if equal or -1 of not
+ 			and		r12,r12,r8						; Make 0 if same, unchanged if not
+-			stwcx.	r12,r10,r11						; Try to invalidate it
++			stdcx.	r12,r10,r11						; Try to invalidate it
+ 			bne--	tlvinvothr						; Try again if there was a collision...		
+ 
+ 			mtmsr	r9								; Restore interruptions
+@@ -1762,12 +1754,12 @@ tlvinvothr:	lwarx	r12,r10,r11						; Get the owner
+ 
+ LEXT(vec_trash)
+ 			
+-			lwz		r12,facAct(r3)					; Get the activation
+-			lwz		r11,VMXlevel(r3)				; Get the context level
+-			lwz		r10,ACT_MACT_PCB(r12)			; Grab the current level for the thread
+-			lwz		r9,VMXsave(r3)					; Get the savearea, if any
+-			cmplw	r10,r11							; Are we at the right level?
+-			cmplwi	cr1,r9,0						; Remember if there is a savearea
++			ld		r12,facAct(r3)					; Get the activation
++			ld		r11,VMXlevel(r3)				; Get the context level
++			ld		r10,ACT_MACT_PCB(r12)			; Grab the current level for the thread
++			ld		r9,VMXsave(r3)					; Get the savearea, if any
++			cmpld	r10,r11							; Are we at the right level?
++			cmpldi	cr1,r9,0						; Remember if there is a savearea
+ 			bnelr+									; No, we do nothing...			
+ 			
+ 			lwz		r11,VMXcpu(r3)					; Get the cpu on which we last loaded context
+@@ -1776,31 +1768,31 @@ LEXT(vec_trash)
+ 			ori		r12,r12,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r10,VMXowner					; Displacement to vector owner
+ 			add		r11,r12,r11						; Point to the owner per_proc_entry	
+-			lwz		r11,ppe_vaddr(r11)				; Point to the owner per_proc	
++			ld		r11,ppe_vaddr(r11)				; Point to the owner per_proc	
+ 			
+-vtinvothr:	lwarx	r12,r10,r11						; Get the owner
++vtinvothr:	ldarx	r12,r10,r11						; Get the owner
+ 
+ 			sub		r0,r12,r3						; Subtract one from the other
+ 			sub		r8,r3,r12						; Subtract the other from the one
+ 			or		r8,r8,r0						; Combine them
+-			srawi	r8,r8,31						; Get a 0 if equal or -1 of not
++			sradi	r8,r8,63						; Get a 0 if equal or -1 of not
+ 			and		r12,r12,r8						; Make 0 if same, unchanged if not
+-			stwcx.	r12,r10,r11						; Try to invalidate it
++			stdcx.	r12,r10,r11						; Try to invalidate it
+ 			bne--	vtinvothr						; Try again if there was a collision...		
+ 
+ 
+ 			beqlr++	cr1								; Leave if there is no savearea
+-			lwz		r8,SAVlevel(r9)					; Get the level of the savearea
+-			cmplw	r8,r11							; Savearea for the current level?
++			ld		r8,SAVlevel(r9)					; Get the level of the savearea
++			cmpld	r8,r11							; Savearea for the current level?
+ 			bnelr++									; No, nothing to release...
+ 			
+-			lwz		r8,SAVprev+4(r9)				; Pick up the previous area
++			ld		r8,SAVprev(r9)				; Pick up the previous area
+ 			mr.		r8,r8							; Is there a previous?
+ 			beq--	vtnoprev						; Nope...
+-			lwz		r7,SAVlevel(r8)					; Get the level associated with save
++			ld		r7,SAVlevel(r8)					; Get the level associated with save
+ 
+-vtnoprev:	stw		r8,VMXsave(r3)					; Dequeue this savearea
+-			stw		r7,VMXlevel(r3)					; Pop the level
++vtnoprev:	std		r8,VMXsave(r3)					; Dequeue this savearea
++			std		r7,VMXlevel(r3)					; Pop the level
+ 			
+ 			mr		r3,r9							; Get the savearea to release
+ 			b		EXT(save_ret)					; Go and toss the save area (note, we will return from there)...
+@@ -1843,6 +1835,8 @@ LEXT(fctx_test)
+ //		r11.
+ 
+ fp_store:
++        li      r11,0
++        stw     r11,savevsrvalid(r3)    ; only the FPRs are saved, not the rest of VSR 0 to 31
+             mfsprg	r11,2					; get feature flags
+             mtcrf	0x02,r11				; put cache line size bits in cr6
+             la		r11,savefp0(r3)			; point to 1st line
+--- a/osfmk/ppc/vmachmon_asm.s
++++ b/osfmk/ppc/vmachmon_asm.s
+@@ -579,6 +579,7 @@ swvminvfpu:	lwarx	r18,r16,r19					; Get the owner
+ 			stw		r26,SAVact(r3)				; Save our activation
+ 			li		r0,0						; Get a zero
+ 			stb		r7,SAVflags+2(r3)			; Set that this is floating point
++			stw		r0,savevsrvalid(r3)					; There are only the FPRs
+ 			stw		r0,SAVprev+4(r3)			; Clear the back chain
+ 			stw		r0,SAVlevel(r3)				; We are always at level 0 (user state)
+ 			
+@@ -2225,7 +2226,11 @@ ufprestore64:
+ 			ld		r31,saver31(r3)					; Load r31
+ ufpnokey:
+ 			mfsprg	r3,0							; Get the per_proc area
+-			mtsrr1	r4								; Set srr1
++			bf--	pf64Bitb,ufpnohv				; A 32-bit machine has no hypervisor state...
++			mfmsr	r5								; Get the MSR we run with
++			rldicl	r5,r5,MSR_HV_BIT+1,63			; Isolate hypervisor state
++			rldimi	r4,r5,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
++ufpnohv:	mtsrr1	r4								; Set srr1
+ 			lwz		r0,famguestr0(r13)				; Load r0 
+ 			lwz		r1,famguestr1(r13)				; Load r1
+ 			lwz		r2,famguestr2(r13)				; Load r2
+@@ -2351,6 +2356,9 @@ ufpXResumeGuest:
+ 			ld		r30,saver30(r3)					; Load r30
+ 			ld		r31,saver31(r3)					; Load r31
+ ufpXnokey:
++			mfmsr	r5								; Get the MSR we run with
++			rldicl	r5,r5,MSR_HV_BIT+1,63			; Isolate hypervisor state
++			rldimi	r4,r5,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
+ 			mtsrr1	r4								; Set srr1
+ 			ld		r0,famguestXr0(r13)				; Load r0 
+ 			ld		r1,famguestXr1(r13)				; Load r1

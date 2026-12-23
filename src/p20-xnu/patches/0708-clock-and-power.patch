@@ -1,0 +1,330 @@
+The clock, power management steps and the serial console's buffers in 64 bits. rtclock.c: the types of seconds and parts of them are
+those of the common code, and what is cut to 32 bits says so. pms.c: the platform's functions and the table of steps are pointers,
+and kern/pms.h declares pmsCtlp as wide as lowmem_vectors.s has it.
+serial_console.c: the mask of processors with a buffer to write was one word of 32 bits, and so of 32 processors; it is an array now.
+--- a/osfmk/console/ppc/serial_console.c
++++ b/osfmk/console/ppc/serial_console.c
+@@ -78,7 +78,8 @@ struct ppcbfr {													/* Controls multiple processor output */
+ typedef struct ppcbfr ppcbfr_t;
+ 
+ ppcbfr_t cbfr_boot_cpu;											/* Get one for boot cpu */
+-volatile unsigned int cbfpend;									/* A buffer is pending output */
++#define CBFWORDS	((MAX_CPUS + 31) / 32)
++volatile unsigned int cbfpend[CBFWORDS];						/* A buffer is pending output, one bit a processor */
+ volatile unsigned int sconowner=-1;								/* Mark who's actually writing */
+ #endif /* MP_SAFE_CONSOLE */
+ 
+@@ -171,7 +172,8 @@ void cnputcusr(char c) {										/* Echo input character directly */
+ void
+ cnputc(char c)
+ {
+-	unsigned int				oldpend, cpu, ourbit, sccpu;
++	unsigned int				oldpend, cpu, ourbit, sccpu, i;
++	volatile unsigned int		*ourpend;
+ 	struct per_proc_info		*procinfo;
+ 	ppcbfr_t					*cbfr, *cbfr_cpu;
+ 	spl_t 						s;
+@@ -195,7 +197,8 @@ cnputc(char c)
+ 
+ 	(void)hw_atomic_add(&(procinfo->debugger_holdoff), 1); /* Don't allow debugger entry just now (this is a HACK) */
+ 
+-	ourbit = 1 << cpu;											/* Make a mask for just us */
++	ourbit = 1U << (cpu & 31);									/* Make a mask for just us */
++	ourpend = &cbfpend[cpu >> 5];								/* And the word it is in */
+ 	if(debugger_cpu != -1) {									/* Are we in the debugger with empty buffers? */
+ 	
+ 		while(sconowner != cpu) {								/* Anyone but us? */
+@@ -214,7 +217,7 @@ cnputc(char c)
+ 	}
+ 
+ 	
+-	while(ourbit&cbfpend);										/* We aren't "double buffered," so we'll just wait until the buffers are written */
++	while(ourbit & *ourpend);										/* We aren't "double buffered," so we'll just wait until the buffers are written */
+ 	isync();													/* Just in case we had to wait */
+ 	
+ 	if(c) {														/* If the character is not null */
+@@ -249,8 +252,8 @@ cnputc(char c)
+ 	if((c == 0x00) || (c == '\r') || (cbfr->echo == 2)) {		/* Try to push out all buffers if we see CR or null */
+ 				
+ 		while(1) {												/* Loop until we see who's doing this */
+-			oldpend=cbfpend;									/* Get the currentest pending buffer flags */
+-			if(hw_compare_and_store(oldpend, oldpend|ourbit, &cbfpend))	/* Swap ours on if no change */
++			oldpend = *ourpend;									/* Get the currentest pending buffer flags */
++			if(hw_compare_and_store(oldpend, oldpend|ourbit, ourpend))	/* Swap ours on if no change */
+ 				break;											/* Bail the loop if it worked */
+ 		}
+ 		
+@@ -261,7 +264,6 @@ cnputc(char c)
+ 		}
+ 				
+ 		while(1) {												/* Loop to dump out all of the finished buffers */
+-			oldpend=cbfpend;									/* Get the most current finished buffers */
+ 			for(sccpu=0; sccpu<real_ncpus; sccpu++) {				/* Cycle through all CPUs buffers */
+ 				if ((PerProcTable[sccpu].ppe_vaddr == 0)
+ 				    || (PerProcTable[sccpu].ppe_vaddr->pp_cbfr == 0))
+@@ -269,7 +271,7 @@ cnputc(char c)
+ 
+ 				cbfr_cpu = PerProcTable[sccpu].ppe_vaddr->pp_cbfr;
+ 				
+-				if(oldpend&(1<<sccpu)) {						/* Does this guy have a buffer to do? */
++				if(cbfpend[sccpu >> 5] & (1U << (sccpu & 31))) {	/* Does this guy have a buffer to do? */
+ 
+ #if 0
+ 					if(!cbfr_cpu->noprompt) {					/* Don't prompt if there was not CR before */
+@@ -294,12 +296,15 @@ cnputc(char c)
+ 						
+ 					cbfr_cpu->pos=0;								/* Reset the buffer pointer */
+ 		
+-					while(!hw_compare_and_store(cbfpend, cbfpend&~(1<<sccpu), &cbfpend));	/* Swap it off */
++					do {											/* Swap it off */
++						oldpend = cbfpend[sccpu >> 5];
++					} while(!hw_compare_and_store(oldpend, oldpend & ~(1U << (sccpu & 31)), &cbfpend[sccpu >> 5]));
+ 				}
+ 			}
+ 			sconowner=-1;										/* Set the writer to idle */
+ 			sync();												/* Insure that everything's done */
+-			if(hw_compare_and_store(0, 0, &cbfpend)) break;	/* If there are no new buffers, we are done... */
++			for(i = 0; (i < CBFWORDS) && hw_compare_and_store(0, 0, &cbfpend[i]); i++);	/* Look at every word */
++			if(i == CBFWORDS) break;							/* If there are no new buffers, we are done... */
+ 			if(!hw_compare_and_store(-1, cpu, &sconowner)) break;	/* If this isn't idle anymore, we're done */
+ 	
+ 		}
+--- a/osfmk/kern/pms.h
++++ b/osfmk/kern/pms.h
+@@ -146,7 +146,7 @@ typedef struct {
+ 
+ extern pmsCtl pmsCtls;				/* Power Management Stepper control */
+ #ifdef __ppc__
+-extern uint32_t pmsCtlp;
++extern uintptr_t pmsCtlp;
+ #endif
+ extern uint32_t pmsBroadcastWait;	/* Number of outstanding broadcasts */
+ extern int pmsInstalled;
+--- a/osfmk/ppc/pms.c
++++ b/osfmk/ppc/pms.c
+@@ -294,7 +294,7 @@ pmsSetStep(uint32_t nstep, int dir)
+ 
+ 		if(pnstate->pmsSetCmd != pmsDelay) {		/* If this is not a delayed state, change the actual hardware now */
+ 			if(pnstate->pmsSetCmd & pmsCngCPU) pmsCPUSet(pnstate->pmsSetCmd);	/* We have some CPU work to do... */
+-			if((uint32_t)pnstate->sf.pmsSetFunc) pnstate->sf.pmsSetFunc(pnstate->pmsSetCmd, cpu, pmsPlatformData);	/* Tell the platform to set power mode */
++			if(pnstate->sf.pmsSetFunc) pnstate->sf.pmsSetFunc(pnstate->pmsSetCmd, cpu, pmsPlatformData);	/* Tell the platform to set power mode */
+ 	
+ 			mCSetCmd = pnstate->pmsSetCmd & (pmsCngXClk | pmsCngCPU | pmsCngVolt);	/* Isolate just the change flags */
+ 			mCSetCmd = (mCSetCmd - (mCSetCmd >> 7)) | pmsSync | pmsMustCmp | pmsPowerID;	/* Form mask of bits that come from new command */
+@@ -410,7 +410,7 @@ pmsControl(uint32_t request, user_addr_t reqaddr, uint32_t reqsize)
+ 	if(request == pmsCQuery) {						/* Are we just checking? */
+ 		result = pmsCPUQuery() & pmsCPU;			/* Get the processor data and make sure there is no slop */
+ 		presult = 0;								/* Assume nothing */
+-		if((uint32_t)pmsQueryFunc)
++		if(pmsQueryFunc)
+ 			presult = pmsQueryFunc(cpu, pmsPlatformData);	/* Go get the platform state */
+ 		kret = result | (presult & (pmsXClk | pmsVoltage | pmsPowerID));	/* Merge the platform state with no slop */
+ 		goto out;
+@@ -587,7 +587,7 @@ kern_return_t pmsBuild(pmsDef *pd, uint32_t pdsize, pmsSetFunc_t *functab, uint3
+ 	if((steps >= pmsMaxStates) || (steps < pmsFree))	/* Complain if too big or too small */
+ 		return KERN_INVALID_ARGUMENT;			/* Squeak loudly!!! */
+ 			
+-	if((uint32_t)functab && (uint32_t)functab[0])	/* Verify that if they supplied a new function table, entry 0 is 0 */
++	if(functab && functab[0])	/* Verify that if they supplied a new function table, entry 0 is 0 */
+ 		return KERN_INVALID_ARGUMENT;				/* Fail because they didn't reserve entry 0 */
+ 			
+ 	if(xdsply) kprintf("\n  StepID   Down   Next    HWSel  HWfun                Limit\n");
+@@ -664,7 +664,7 @@ kern_return_t pmsBuild(pmsDef *pd, uint32_t pdsize, pmsSetFunc_t *functab, uint3
+  		}
+ 	}
+ 	
+-	if((pmsExperimental & 4) && (pmsInstalled) && ((uint32_t)functab != 0)) {	/* If we are already initted and experimental is locked in, and we are doing first */
++	if((pmsExperimental & 4) && (pmsInstalled) && (functab != 0)) {	/* If we are already initted and experimental is locked in, and we are doing first */
+ 		if(xdsply) kprintf("Experimental locked, ignoring driver pmsBuild\n");
+ 		return KERN_RESOURCE_SHORTAGE;				/* Just ignore the request. */
+ 	}
+@@ -696,7 +696,7 @@ kern_return_t pmsBuild(pmsDef *pd, uint32_t pdsize, pmsSetFunc_t *functab, uint3
+ 	simple_lock(&pmsBuildLock);						/* Lock out everyone... */
+ 	
+ 	if(platformData) pmsPlatformData = platformData;	/* Remember the platform data word passed in if any was... */
+-	if((uint32_t)queryFunc) pmsQueryFunc = queryFunc;	/* Remember the query function passed in, if it was... */
++	if(queryFunc) pmsQueryFunc = queryFunc;	/* Remember the query function passed in, if it was... */
+ 	
+ 	oldAlt = altDpmsTab;							/* Remember any old alternate we had */
+ 	oldAltSize = altDpmsTabSize;					/* Remember its size */
+@@ -704,7 +704,7 @@ kern_return_t pmsBuild(pmsDef *pd, uint32_t pdsize, pmsSetFunc_t *functab, uint3
+ 	altDpmsTab = newpd;								/* Point to the new table */
+ 	altDpmsTabSize = newsize;						/* Set the size */
+ 	
+-	if((uint32_t)functab) {							/* Did we get a new function table? */
++	if(functab) {							/* Did we get a new function table? */
+ 		for(i = 0; i < pmsSetFuncMax; i++) pmsFuncTab[i] = functab[i];	/* Copy in the new table */
+ 	}
+ 
+@@ -727,14 +727,14 @@ kern_return_t pmsBuild(pmsDef *pd, uint32_t pdsize, pmsSetFunc_t *functab, uint3
+ 		pmsCtls.pmsDefs[i]  = &newpd[i];			/* Copy it in */
+ 	}
+ #ifdef __ppc__	
+-	pmsCtlp = (uint32_t)&pmsCtls;					/* Point to the new pms table */
++	pmsCtlp = (uintptr_t)&pmsCtls;					/* Point to the new pms table */
+ #endif
+  	pmsInstalled = 1;								/* The stepper has been born or born again... */
+ 
+ 	simple_unlock(&pmsBuildLock);					/* Free play! */
+ 	(void)ml_set_interrupts_enabled(intr);			/* Interrupts back the way there were */
+ 
+-	if((uint32_t)oldAlt) /* If we already had an alternate, free it */
++	if(oldAlt) /* If we already had an alternate, free it */
+ 		kfree(oldAlt, oldAltSize);
+ 
+ 	if(xdsply) kprintf("Stepper table installed\n");
+--- a/osfmk/ppc/pmsCPU.c
++++ b/osfmk/ppc/pmsCPU.c
+@@ -39,7 +39,7 @@
+ #include <kern/processor.h>
+ 
+ 
+-static void pmsCPURemote(uint32_t nstep);
++static void pmsCPURemote(uintptr_t nstep);
+ 
+ 
+ pmsDef pmsDefault[] = {
+@@ -289,7 +289,7 @@ void pmsCPURun(uint32_t nstep) {
+  *
+  */
+ 	
+-static void pmsCPURemote(uint32_t nstep) {
++static void pmsCPURemote(uintptr_t nstep) {
+ 
+ 	pmsRunLocal(nstep);								/* Go set the step */
+ 	if(!hw_atomic_sub(&pmsBroadcastWait, 1)) {		/* Drop the wait count */
+--- a/osfmk/ppc/rtclock.c
++++ b/osfmk/ppc/rtclock.c
+@@ -95,8 +95,8 @@ timebase_callback(
+ 		panic("rtclock timebase_callback: invalid constant %lu / %lu",
+ 					freq->timebase_num, freq->timebase_den);
+ 
+-	denom = freq->timebase_num;
+-	numer = freq->timebase_den * NSEC_PER_SEC;
++	denom = (uint32_t)freq->timebase_num;
++	numer = (uint32_t)(freq->timebase_den * NSEC_PER_SEC);
+ 
+ 	LOCK_RTC(s);
+ 	if (!rtclock_timebase_initialized) {
+@@ -104,7 +104,7 @@ timebase_callback(
+ 
+ 		rtclock_timebase_const.numer = numer;
+ 		rtclock_timebase_const.denom = denom;
+-		rtclock_sec_divisor = freq->timebase_num / freq->timebase_den;
++		rtclock_sec_divisor = (uint32_t)(freq->timebase_num / freq->timebase_den);
+ 
+ 		ml_init_lock_timeout();
+ 	}
+@@ -146,32 +146,32 @@ rtclock_init(void)
+ 
+ void
+ clock_get_system_microtime(
+-	uint32_t			*secs,
+-	uint32_t			*microsecs)
++	clock_sec_t			*secs,
++	clock_usec_t			*microsecs)
+ {
+ 	uint64_t	now, t64;
+ 	uint32_t	divisor;
+ 
+ 	now = mach_absolute_time();
+ 
+-	*secs = t64 = now / (divisor = rtclock_sec_divisor);
++	*secs = (clock_sec_t)(t64 = now / (divisor = rtclock_sec_divisor));
+ 	now -= (t64 * divisor);
+-	*microsecs = (now * USEC_PER_SEC) / divisor;
++	*microsecs = (clock_usec_t)((now * USEC_PER_SEC) / divisor);
+ }
+ 
+ void
+ clock_get_system_nanotime(
+-	uint32_t			*secs,
+-	uint32_t			*nanosecs)
++	clock_sec_t			*secs,
++	clock_nsec_t			*nanosecs)
+ {
+ 	uint64_t	now, t64;
+ 	uint32_t	divisor;
+ 
+ 	now = mach_absolute_time();
+ 
+-	*secs = t64 = now / (divisor = rtclock_sec_divisor);
++	*secs = (clock_sec_t)(t64 = now / (divisor = rtclock_sec_divisor));
+ 	now -= (t64 * divisor);
+-	*nanosecs = (now * NSEC_PER_SEC) / divisor;
++	*nanosecs = (clock_nsec_t)((now * NSEC_PER_SEC) / divisor);
+ }
+ 
+ void
+@@ -179,8 +179,8 @@ clock_gettimeofday_set_commpage(
+ 	uint64_t				abstime,
+ 	uint64_t				epoch,
+ 	uint64_t				offset,
+-	uint32_t				*secs,
+-	uint32_t				*microsecs)
++	clock_sec_t				*secs,
++	clock_usec_t				*microsecs)
+ {
+ 	uint64_t				t64, now = abstime;
+ 
+@@ -188,11 +188,11 @@ clock_gettimeofday_set_commpage(
+ 
+ 	now += offset;
+ 
+-	*secs = t64 = now / rtclock_sec_divisor;
++	*secs = (clock_sec_t)(t64 = now / rtclock_sec_divisor);
+ 	now -= (t64 * rtclock_sec_divisor);
+-	*microsecs = (now * USEC_PER_SEC) / rtclock_sec_divisor;
++	*microsecs = (clock_usec_t)((now * USEC_PER_SEC) / rtclock_sec_divisor);
+ 
+-	*secs += epoch;
++	*secs += (clock_sec_t)epoch;
+ 
+ 	commpage_set_timestamp(abstime - now, *secs, rtclock_sec_divisor);
+ 
+@@ -230,35 +230,35 @@ clock_interval_to_absolutetime_interval(
+ void
+ absolutetime_to_microtime(
+ 	uint64_t			abstime,
+-	uint32_t			*secs,
+-	uint32_t			*microsecs)
++	clock_sec_t			*secs,
++	clock_usec_t			*microsecs)
+ {
+ 	uint64_t	t64;
+ 	uint32_t	divisor;
+ 
+-	*secs = t64 = abstime / (divisor = rtclock_sec_divisor);
++	*secs = (clock_sec_t)(t64 = abstime / (divisor = rtclock_sec_divisor));
+ 	abstime -= (t64 * divisor);
+-	*microsecs = (abstime * USEC_PER_SEC) / divisor;
++	*microsecs = (clock_usec_t)((abstime * USEC_PER_SEC) / divisor);
+ }
+ 
+ void
+ absolutetime_to_nanotime(
+ 	uint64_t			abstime,
+-	uint32_t			*secs,
+-	uint32_t			*nanosecs)
++	clock_sec_t			*secs,
++	clock_nsec_t			*nanosecs)
+ {
+ 	uint64_t	t64;
+ 	uint32_t	divisor;
+ 
+-	*secs = t64 = abstime / (divisor = rtclock_sec_divisor);
++	*secs = (clock_sec_t)(t64 = abstime / (divisor = rtclock_sec_divisor));
+ 	abstime -= (t64 * divisor);
+-	*nanosecs = (abstime * NSEC_PER_SEC) / divisor;
++	*nanosecs = (clock_nsec_t)((abstime * NSEC_PER_SEC) / divisor);
+ }
+ 
+ void
+ nanotime_to_absolutetime(
+-	uint32_t			secs,
+-	uint32_t			nanosecs,
++	clock_sec_t			secs,
++	clock_nsec_t			nanosecs,
+ 	uint64_t			*result)
+ {
+ 	uint32_t	divisor = rtclock_sec_divisor;

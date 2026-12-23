@@ -1,0 +1,1599 @@
+Exceptions, the second level: hw_exception.s calls trap(), interrupt(), the system calls and ast_taken() with frames of the 64-bit
+ABI and pointers in 64 bits; ARG_SIZE is the room for the arguments past the eighth, 8 bytes each. DAR goes to the hooks and to
+interrupt() whole. The firmware calls' table holds addresses of 64 bits (as in 0701). trap() asks lowGlo for the place of the user
+memory window, which is no 32-bit constant any more.
+hw_vm.s has only what 0106, 0107 and 0108 of the 32-bit kernel's patches do there: handleDSeg clears the saved DSISR, the ESID given
+to slbmte is clean, a POWER8's SLB has 32 entries. The rest of the file is the memory's and still that of a 32-bit kernel.
+PseudoKernel.c's CAST_DOWN to a type of 32 bits divides by zero in a 64-bit kernel, as it is made to:
+CAST_DOWN_EXPLICIT says that the cut is meant.
+--- a/osfmk/ppc/Firmware.s
++++ b/osfmk/ppc/Firmware.s
+@@ -64,12 +64,12 @@
+ EXT(FWtable):
+ 
+ 			.globl	CutTrace						/* Let everyone know 'bout it */
+-			.set	CutTrace,(.-EXT(FWtable))/4|0x80000000	/* Call number for CutTrace */
+-			.long	callUnimp						/* This was already handled in lowmem_vectors */
++			.set	CutTrace,(.-EXT(FWtable))/8|0x80000000	/* Call number for CutTrace */
++			.quad	callUnimp						/* This was already handled in lowmem_vectors */
+ 
+ #include	<ppc/FirmwareCalls.h>
+  
+-			.set	EXT(FirmwareCnt), (.-EXT(FWtable))/4	/* Get the top number */
++			.set	EXT(FirmwareCnt), (.-EXT(FWtable))/8	/* Get the top number */
+ 
+ 			.text
+ 			
+@@ -90,9 +90,9 @@ EXT(FWtable):
+ 
+ LEXT(FirmwareCall)
+ 		
+-			rlwinm	r1,r0,2,1,29					/* Clear out bit 0 and multiply by 4 */
++			rlwinm	r1,r0,3,0,28					/* Clear out bit 0 and multiply by 8 */
+ 			lis		r12,HIGH_ADDR(EXT(FWtable))		/* Get the high part of the firmware call table */
+-			cmplwi	r1,EXT(FirmwareCnt)*4			/* Is it a valid firmware call number */
++			cmplwi	r1,EXT(FirmwareCnt)*8			/* Is it a valid firmware call number */
+ 			ori		r12,r12,LOW_ADDR(EXT(FWtable))	/* Now the low part */
+ 			ble+	goodCall						/* Yeah, it is... */
+ 			
+@@ -100,17 +100,17 @@ LEXT(FirmwareCall)
+ 			b		EXT(FCReturn)					; Bye dudes...
+ 			
+ goodCall:	mfsprg	r10,0							/* Make sure about the per_proc block */
+-			lwzx	r1,r1,r12						/* Pick up the address of the routine */
+-			lwz		r4,saver4+4(r13)				/* Pass in caller's R4 */
+-			lwz		r5,saver5+4(r13)				/* Pass in caller's R5 */
+-			rlwinm.	r1,r1,0,0,29					/* Make sure the flag bits are clear */
++			ldx		r1,r1,r12						/* Pick up the address of the routine */
++			ld		r4,saver4(r13)				/* Pass in caller's R4 */
++			ld		r5,saver5(r13)				/* Pass in caller's R5 */
++			rldicr.	r1,r1,0,61						/* Make sure the flag bits are clear */
+ 
+ 			mtlr	r1								/* Put it in the LR */
+ 			beq-	callUnimp						/* This one was unimplimented... */
+ 
+ 			blrl									/* Call the routine... */
+ 
+-			stw		r3,saver3+4(r13)				/* Pass back the return code to caller */
++			std		r3,saver3(r13)				/* Pass back the return code to caller */
+ 			li		r3,T_IN_VAIN					/* Tell the vector handler that we took care of it */
+ 			b		EXT(FCReturn)					; Bye dudes...
+ 	
+@@ -170,10 +170,10 @@ LEXT(ClearRealLL)
+ 			neg		r5,r3							/* Negate the address */ 
+ 			addi	r4,r4,4095						/* Round length up */
+ 			rlwinm	r5,r5,0,20,31					/* Save extra length */
+-			rlwinm	r3,r3,0,0,19					/* Round the page on down */
++			rldicr	r3,r3,0,51					/* Round the page on down */
+ 			add		r4,r4,r5						/* Add up all extra lengths */
+ 			li		r6,32							/* Get a displacement */
+-			rlwinm	r4,r4,0,0,19					/* Round the length back down */
++			rldicr	r4,r4,0,51					/* Round the length back down */
+ 			
+ clrloop:	subi	r4,r4,32						/* Back off a cache line */
+ 			dcbz	0,r3							/* Do the even line */
+@@ -202,11 +202,8 @@ LEXT(ReadReal)
+ 			bt--	cr0_eq,rr32a					; Yes, we are...
+ 			
+ 			rldimi	r8,r7,63,MSR_SF_BIT				; Set SF bit (bit 0)
+-			sldi	r3,r3,32						; Slide on over for true 64-bit address
+ 			mtmsrd	r8
+ 			isync
+-			or		r3,r3,r4						; Join top and bottom of address
+-			mr		r4,r5							; Set destination address
+ 			b		rrJoina							; Join on up...
+ 			
+ rr32a:		mr		r3,r4							; Position bottom of long long
+@@ -2350,7 +2347,7 @@ stsslbm:	slbmfee	r6,r5
+ 			std		r6,0(r4)
+ 			std		r7,8(r4)
+ 			addi	r5,r5,1
+-			cmplwi	r5,64
++			cmplwi	r5,32
+ 			addi	r4,r4,16
+ 			blt		stsslbm
+ 			
+--- a/osfmk/ppc/FirmwareC.c
++++ b/osfmk/ppc/FirmwareC.c
+@@ -264,19 +264,19 @@ GratefulDebInit(bootBumbleC *boot_video_info)
+ 
+ 	startword = (newwidth + 3) / 4;	/* Where does it start? */
+ 
+-	byteleft = (unsigned int *)(boot_video_info->v_baseAddr + windowleft);	/* Starting place */
++	byteleft = (unsigned int *)(uintptr_t)(boot_video_info->v_baseAddr + windowleft);	/* Starting place */
+ 	for (i = 0; i < nwords; i++)
+ 		byteleft[i] = 0;	/* Set the row to all black */
+ 
+-	byteleft = (unsigned int *)(boot_video_info->v_baseAddr + windowleft + (boot_video_info->v_rowBytes * 1));	/* Starting place */
++	byteleft = (unsigned int *)(uintptr_t)(boot_video_info->v_baseAddr + windowleft + (boot_video_info->v_rowBytes * 1));	/* Starting place */
+ 	for (i = 0; i < nwords; i++)
+ 		byteleft[i] = 0;	/* Set the row to all black */
+ 
+-	byteleft = (unsigned int *)(boot_video_info->v_baseAddr + windowleft + (boot_video_info->v_rowBytes * (boot_video_info->v_height - 2)));	/* Starting place */
++	byteleft = (unsigned int *)(uintptr_t)(boot_video_info->v_baseAddr + windowleft + (boot_video_info->v_rowBytes * (boot_video_info->v_height - 2)));	/* Starting place */
+ 	for (i = 0; i < nwords; i++)
+ 		byteleft[i] = 0;	/* Set the row to all black */
+ 
+-	byteleft = (unsigned int *)(boot_video_info->v_baseAddr + windowleft + (boot_video_info->v_rowBytes * (boot_video_info->v_height - 1)));	/* Starting place */
++	byteleft = (unsigned int *)(uintptr_t)(boot_video_info->v_baseAddr + windowleft + (boot_video_info->v_rowBytes * (boot_video_info->v_height - 1)));	/* Starting place */
+ 	for (i = 0; i < nwords; i++)
+ 		byteleft[i] = 0;	/* Set the row to all black */
+ 
+@@ -296,12 +296,12 @@ GratefulDebInit(bootBumbleC *boot_video_info)
+ 		fillframe[nwords - 2] = 0x00000000;	/* Make right border */
+ 	}
+ 
+-	byteleft = (unsigned int *)(boot_video_info->v_baseAddr + windowleft + (boot_video_info->v_rowBytes * 2));	/* Place to start filling */
++	byteleft = (unsigned int *)(uintptr_t)(boot_video_info->v_baseAddr + windowleft + (boot_video_info->v_rowBytes * 2));	/* Place to start filling */
+ 
+ 	for (i = 2; i < (boot_video_info->v_height - 2); i++) {	/* Fill the rest */
+ 		for (j = 0; j < nwords; j++)
+ 			byteleft[j] = fillframe[j];	/* Fill the row */
+-		byteleft = (unsigned int *)((unsigned int)byteleft + boot_video_info->v_rowBytes);	/* Next row */
++		byteleft = (unsigned int *)((uintptr_t)byteleft + boot_video_info->v_rowBytes);	/* Next row */
+ 	}
+ 
+ 	for (i = 0; i < 2; i++) {	/* Initialize both (for now) processor areas */
+--- a/osfmk/ppc/FirmwareCalls.h
++++ b/osfmk/ppc/FirmwareCalls.h
+@@ -46,8 +46,8 @@
+ 
+ #define	fwCallEnt(name, entrypt) 									\
+ 			.globl	name								__ASMNL__	\
+- 			.set	name,(.-EXT(FWtable))/4|0x80000000	__ASMNL__	\
+-			.long	EXT(entrypt)						__ASMNL__
++ 			.set	name,(.-EXT(FWtable))/8|0x80000000	__ASMNL__	\
++			.quad	EXT(entrypt)						__ASMNL__
+ 			
+ /*
+  *
+--- a/osfmk/ppc/PseudoKernel.c
++++ b/osfmk/ppc/PseudoKernel.c
+@@ -240,9 +240,9 @@ enable_bluebox(host_t host, unsigned _taskID, unsigned _TWI_TableStart,
+ 	       unsigned _Desc_TableStart)
+ {
+ 	/* XXX mig funness */
+-	void *taskID = (void *)_taskID;
+-	void *TWI_TableStart = (void *)_TWI_TableStart;
+-	char *Desc_TableStart = (char *)_Desc_TableStart;
++	void *taskID = (void *)(uintptr_t)_taskID;
++	void *TWI_TableStart = (void *)(uintptr_t)_TWI_TableStart;
++	char *Desc_TableStart = (char *)(uintptr_t)_Desc_TableStart;
+ 	
+ 	thread_t 		th;
+ 	vm_offset_t		kerndescaddr, origdescoffset;
+@@ -255,7 +255,7 @@ enable_bluebox(host_t host, unsigned _taskID, unsigned _TWI_TableStart,
+ 	if ( host == HOST_NULL ) return KERN_INVALID_HOST;
+ 	if ( ! is_suser() ) return KERN_FAILURE;						/* We will only do this for the superuser */
+ 	if ( th->machine.bbDescAddr ) return KERN_FAILURE;		/* Bail if already authorized... */
+-	if ( ! (unsigned int) Desc_TableStart ) return KERN_FAILURE;	/* There has to be a descriptor page */ 
++	if ( ! Desc_TableStart ) return KERN_FAILURE;	/* There has to be a descriptor page */ 
+ 	if ( ! TWI_TableStart ) return KERN_FAILURE;					/* There has to be a TWI table */ 
+ 
+ 	/* Get the page offset of the descriptor */
+@@ -292,10 +292,10 @@ enable_bluebox(host_t host, unsigned _taskID, unsigned _TWI_TableStart,
+ 	
+ 	bttd = (BTTD_t *)kerndescaddr;							/* Get the address in a convienient spot */ 
+ 	
+-	th->machine.bbDescAddr = (unsigned int)kerndescaddr+origdescoffset;	/* Set kernel address of the table */
+-	th->machine.bbUserDA = (unsigned int)Desc_TableStart;	/* Set user address of the table */
+-	th->machine.bbTableStart = (unsigned int)TWI_TableStart;	/* Set address of the trap table */
+-	th->machine.bbTaskID = (unsigned int)taskID;		/* Assign opaque task ID */
++	th->machine.bbDescAddr = kerndescaddr+origdescoffset;	/* Set kernel address of the table */
++	th->machine.bbUserDA = (unsigned int)(uintptr_t)Desc_TableStart;	/* Set user address of the table */
++	th->machine.bbTableStart = (unsigned int)(uintptr_t)TWI_TableStart;	/* Set address of the trap table */
++	th->machine.bbTaskID = (unsigned int)(uintptr_t)taskID;		/* Assign opaque task ID */
+ 	th->machine.bbTaskEnv = 0;						/* Clean task environment data */
+ 	th->machine.emPendRupts = 0;						/* Clean pending 'rupt count */
+ 	th->machine.bbTrap = bttd->TrapVector;			/* Remember trap vector */
+@@ -372,9 +372,9 @@ int bb_enable_bluebox( struct savearea *save )
+ 	kern_return_t rc;
+ 
+ 	rc = enable_bluebox((host_t)0xFFFFFFFF,
+-			    CAST_DOWN(unsigned, save->save_r3),
+-			    CAST_DOWN(unsigned, save->save_r4),
+-			    CAST_DOWN(unsigned, save->save_r5));
++			    CAST_DOWN_EXPLICIT(unsigned, save->save_r3),
++			    CAST_DOWN_EXPLICIT(unsigned, save->save_r4),
++			    CAST_DOWN_EXPLICIT(unsigned, save->save_r5));
+ 	save->save_r3 = rc;
+ 	return 1;										/* Return with normal AST checking */
+ }
+--- a/osfmk/ppc/hw_exception.s
++++ b/osfmk/ppc/hw_exception.s
+@@ -99,29 +99,29 @@
+ LEXT(thandler)										; Trap handler
+ 
+ 			mfsprg	r13,1							; Get the current activation
+-			lwz		r25,ACT_PER_PROC(r13)			; Get the per_proc block 
++			ld		r25,ACT_PER_PROC(r13)			; Get the per_proc block 
+ 		
+-			lwz		r1,PP_ISTACKPTR(r25)			; Get interrupt stack pointer
++			ld		r1,PP_ISTACKPTR(r25)			; Get interrupt stack pointer
+ 	
+-			cmpwi	cr0,r1,0						; Are we on interrupt stack?					
++			cmpdi	cr0,r1,0						; Are we on interrupt stack?					
+ 			mr		r6,r13
+ 			beq-	cr0,EXT(ihandler)				; If on interrupt stack, treat this as interrupt...
+ 			lwz		r26,ACT_MACT_SPF(r13)			; Get special flags
+-			lwz		r8,ACT_MACT_PCB(r13)			; Get the last savearea used
++			ld		r8,ACT_MACT_PCB(r13)			; Get the last savearea used
+ 			rlwinm.	r26,r26,0,bbThreadbit,bbThreadbit	; Do we have Blue Box Assist active? 
+-			lwz		r1,ACT_MACT_KSP(r13)			; Get the top of kernel stack
++			ld		r1,ACT_MACT_KSP(r13)			; Get the top of kernel stack
+ 			bnel-	checkassist						; See if we should assist this
+-			stw		r4,ACT_MACT_PCB(r13)			; Point to our savearea
+-			stw		r8,SAVprev+4(r4)				; Queue the new save area in the front 
++			std		r4,ACT_MACT_PCB(r13)			; Point to our savearea
++			std		r8,SAVprev(r4)				; Queue the new save area in the front 
+ 			
+ #if VERIFYSAVE
+ 			bl		versave							; (TEST/DEBUG)
+ #endif
+ 			
+-			lwz		r9,THREAD_KERNEL_STACK(r6)		; Get our kernel stack start
+-			cmpwi	cr1,r1,0						; Are we already on kernel stack?
+-			stw		r13,SAVact(r4)					; Mark the savearea as belonging to this activation
+-			lwz		r26,saver1+4(r4)				; Get the stack at interrupt time
++			ld		r9,THREAD_KERNEL_STACK(r6)		; Get our kernel stack start
++			cmpdi	cr1,r1,0						; Are we already on kernel stack?
++			std		r13,SAVact(r4)					; Mark the savearea as belonging to this activation
++			ld		r26,saver1(r4)				; Get the stack at interrupt time
+ 
+ 			bne+	cr1,.L_kstackfree				; We are not on kernel stack yet...		
+ 
+@@ -132,10 +132,10 @@ LEXT(thandler)										; Trap handler
+ 			sub		r9,r1,r9						; Get displacment into the kernel stack
+ 			li		r0,0							; Make this 0
+ 			rlwinm.	r0,r9,0,28,31					; Verify that we have a 16-byte aligned stack (and get a 0)
+-			cmplwi	cr2,r9,KERNEL_STACK_SIZE		; Do we still have room on the stack?
++			cmpldi	cr2,r9,KERNEL_STACK_SIZE		; Do we still have room on the stack?
+ 			beq		cr1,.L_state_on_kstack			; using above test for pcb/stack
+ 
+-			stw		r0,ACT_MACT_KSP(r13)			; Show that we have taken the stack
++			std		r0,ACT_MACT_KSP(r13)			; Show that we have taken the stack
+ 
+ .L_state_on_kstack:	
+ 			lwz		r9,savevrsave(r4)				; Get the VRSAVE register
+@@ -148,32 +148,31 @@ kernelStackNotBad:									; Vector was off
+ 			beq++	tvecoff							; Vector off, do not save vrsave...
+ 			stw		r9,liveVRS(r25)					; Set the live value
+ 
+-tvecoff:	stw		r26,FM_BACKPTR(r1)				; Link back to the previous frame
++tvecoff:	std		r26,FM_BACKPTR(r1)				; Link back to the previous frame
+ 
+ #if	DEBUG
+ /* If debugging, we need two frames, the first being a dummy
+  * which links back to the trapped routine. The second is
+  * that which the C routine below will need
+  */
+-			lwz		r3,savesrr0+4(r4)				; Get the point of interruption
+-			stw		r3,FM_LR_SAVE(r1)				; save old instr ptr as LR value 
+-			stwu	r1,	-FM_SIZE(r1)				; and make new frame 
++			ld		r3,savesrr0(r4)				; Get the point of interruption
++			std		r3,FM_LR_SAVE(r1)				; save old instr ptr as LR value 
++			stdu	r1,	-FM_SIZE(r1)				; and make new frame 
+ #endif /* DEBUG */
+ 
+ 			mr		r30,r4
+-			lwz		r3,SAVtime(r4)
+-			lwz		r4,SAVtime+4(r4)
+-			addi	r5,r13,SYSTEM_TIMER
++			ld		r3,SAVtime(r4)
++			addi	r4,r13,SYSTEM_TIMER
+ 			bl		EXT(thread_timer_event)
+-			addi	r5,r25,SYSTEM_STATE
++			addi	r4,r25,SYSTEM_STATE
+ 			bl		EXT(state_event)
+ 
+-			lwz		r7,ACT_TASK(r13)
++			ld		r7,ACT_TASK(r13)
+ 			lwz		r8,TASK_VTIMERS(r7)
+ 			cmpwi	r8,0
+ 			beq++	0f
+ 
+-			lwz		r7,ACT_PER_PROC(r13)
++			ld		r7,ACT_PER_PROC(r13)
+ 			li		r4,AST_BSD
+ 			lwz		r8,PP_PENDING_AST(r7)
+ 			or		r8,r8,r4
+@@ -205,13 +204,12 @@ tvecoff:	stw		r26,FM_BACKPTR(r1)				; Link back to the previous frame
+ 			cmpi	cr2,r3,T_PREEMPT				; Is this a preemption?
+ 
+ 			beq--	.L_check_VM
+-			stw		r4,ACT_MACT_UPCB(r13)			; Store user savearea
++			std		r4,ACT_MACT_UPCB(r13)			; Store user savearea
+ .L_check_VM:
+ 			
+ 			crandc	cr0_eq,cr7_eq,cr0_eq			; Do not intercept if we are in the kernel (cr0_eq == 1 if yes)
+ 			
+-			lwz		r6,savedar(r4)					; Get the DAR (top)
+-			lwz		r7,savedar+4(r4)				; Get the DAR (bottom)
++			ld		r6,savedar(r4)					; Get the DAR (top)
+ 	
+ 			beq-	cr2,.L_call_trap				; Do not turn on interrupts for T_PREEMPT
+ 			beq-	exitFromVM						; Any true trap but T_MACHINE_CHECK exits us from the VM...
+@@ -234,7 +232,7 @@ tvecoff:	stw		r26,FM_BACKPTR(r1)				; Link back to the previous frame
+ 			andc	r7,r7,r10						; Turn off VEC, FP, and EE
+ 			mtmsr	r7								; Disable for interrupts
+ 			mfsprg	r8,1							; Get the current activation
+-			lwz		r10,ACT_PER_PROC(r8)			; Get the per_proc block 
++			ld		r10,ACT_PER_PROC(r8)			; Get the per_proc block 
+ /*
+  * This is also the point where new threads come when they are created.
+  * The new thread is setup to look like a thread that took an 
+@@ -244,20 +242,20 @@ tvecoff:	stw		r26,FM_BACKPTR(r1)				; Link back to the previous frame
+ thread_return:
+ 			lwz		r11,SAVflags(r3)				; Get the flags of the current savearea
+ 			lwz		r0,savesrr1+4(r3)				; Get the MSR we are going to
+-			lwz		r4,SAVprev+4(r3)				; Pick up the previous savearea 
++			ld		r4,SAVprev(r3)				; Pick up the previous savearea 
+ 			mfsprg	r8,1							; Get the current thread
+ 			rlwinm	r11,r11,0,15,13					; Clear the syscall flag
+ 			rlwinm.	r0,r0,0,MSR_PR_BIT,MSR_PR_BIT	; Are we going to the user?
+ 			mr		r1,r8
+ 			stw		r11,SAVflags(r3)				; Save back the flags (with reset stack cleared) 
+ 			
+-			lwz		r5,THREAD_KERNEL_STACK(r1)		; Get the base pointer to the stack 
+-			stw		r4,ACT_MACT_PCB(r8)				; Point to the previous savearea (or 0 if none)
++			ld		r5,THREAD_KERNEL_STACK(r1)		; Get the base pointer to the stack 
++			std		r4,ACT_MACT_PCB(r8)				; Point to the previous savearea (or 0 if none)
+ 			addi	r5,r5,KERNEL_STACK_SIZE-FM_SIZE	; Reset to empty 
+ 
+ 			beq--	chkfac							; We are not leaving the kernel yet...
+ 
+-			stw		r5,ACT_MACT_KSP(r8)				; Save the empty stack pointer 
++			std		r5,ACT_MACT_KSP(r8)				; Save the empty stack pointer 
+ 			b		chkfac							; Go end it all...
+ 
+ 
+@@ -268,10 +266,10 @@ thread_return:
+ 
+ kernelStackBad:
+ 
+-			lwz		r3,PP_DEBSTACK_TOP_SS(r25)		; Pick up debug stack top
++			ld		r3,PP_DEBSTACK_TOP_SS(r25)		; Pick up debug stack top
+ 			subi	r3,r3,KERNEL_STACK_SIZE-FM_SIZE	; Adjust to start of stack
+ 			sub		r3,r1,r3						; Get displacement into debug stack
+-			cmplwi	cr2,r3,KERNEL_STACK_SIZE-FM_SIZE	; Check if we are on debug stack
++			cmpldi	cr2,r3,KERNEL_STACK_SIZE-FM_SIZE	; Check if we are on debug stack
+ 			blt+	cr2,kernelStackNotBad			; Yeah, that is ok too...
+ 
+ 			lis		r0,hi16(Choke)					; Choke code
+@@ -322,9 +320,9 @@ LEXT(shandler)										; System call handler
+ 
+ 			lwz		r7,savesrr1+4(r4)				; Get the SRR1 value
+ 			mfsprg	r13,1							; Get the current activation
+-			lwz		r25,ACT_PER_PROC(r13)			; Get the per_proc block 
+-			lwz		r0,saver0+4(r4)					; Get the original syscall number
+-			lwz		r17,PP_ISTACKPTR(r25)			; Get interrupt stack pointer
++			ld		r25,ACT_PER_PROC(r13)			; Get the per_proc block 
++			lwa		r0,saver0+4(r4)					; Get the original syscall number
++			ld		r17,PP_ISTACKPTR(r25)			; Get interrupt stack pointer
+ 			rlwinm	r15,r0,0,0,19					; Clear the bottom of call number for fast check
+ 			mr.		r17,r17							; Are we on interrupt stack?
+ 			lwz		r9,savevrsave(r4)				; Get the VRsave register
+@@ -348,52 +346,51 @@ svecoff:	lwz		r6,ACT_MACT_SPF(r13)			; Pick up activation special flags
+ 			beq		sVMchecked						; Not in FAM
+ 			cmpwi	r0,0x6004						; Is it vmm_dispatch syscall:
+ 			bne		sVMchecked
+-			lwz		r26,saver3+4(r4)				; Get the original syscall number
++			ld		r26,saver3(r4)				; Get the original syscall number
+ 			cmpwi	cr6,r26,kvmmExitToHost			; vmm_exit_to_host request
+ sVMchecked:
+ 			bf++	bbNoMachSCbit,noassist			; Take branch if SCs are not redirected
+-			lwz		r26,ACT_MACT_BEDA(r13)			; Pick up the pointer to the blue box exception area
++			ld		r26,ACT_MACT_BEDA(r13)			; Pick up the pointer to the blue box exception area
+ 			b		EXT(atomic_switch_syscall)		; Go to the assist...
+ 
+ noassist:	cmplwi	r15,0x7000						; Do we have a fast path trap? 
+-			lwz		r14,ACT_MACT_PCB(r13)			; Now point to the PCB 
++			ld		r14,ACT_MACT_PCB(r13)			; Now point to the PCB 
+ 			beql	fastpath						; We think it is a fastpath... 
+ 
+-			lwz		r1,ACT_MACT_KSP(r13)			; Get the kernel stack pointer 
++			ld		r1,ACT_MACT_KSP(r13)			; Get the kernel stack pointer 
+ #if DEBUG
+ 			mr.		r1,r1							; Are we already on the kernel stack? 
+ 			li		r3,T_SYSTEM_CALL				; Yup, pretend we had an interrupt... 
+ 			beq-	EXT(ihandler)					; Bad boy, bad boy... What cha gonna do when they come for you?
+ #endif /* DEBUG */
+ 
+-			stw		r4,ACT_MACT_PCB(r13)			; Point to our savearea
+-			stw		r4,ACT_MACT_UPCB(r13)			; Store user savearea
++			std		r4,ACT_MACT_PCB(r13)			; Point to our savearea
++			std		r4,ACT_MACT_UPCB(r13)			; Store user savearea
+ 			li		r0,0							; Clear this out 
+-			stw		r14,SAVprev+4(r4)				; Queue the new save area in the front 
+-			stw		r13,SAVact(r4)					; Point the savearea at its activation
++			std		r14,SAVprev(r4)				; Queue the new save area in the front 
++			std		r13,SAVact(r4)					; Point the savearea at its activation
+ 			
+ #if VERIFYSAVE
+ 			bl		versave							; (TEST/DEBUG)
+ #endif			
+ 			
+-			lwz		r15,saver1+4(r4)				; Grab interrupt time stack 
++			ld		r15,saver1(r4)				; Grab interrupt time stack 
+ 			mr		r30,r4							; Save pointer to the new context savearea
+-			stw		r0,ACT_MACT_KSP(r13)			; Mark stack as busy with 0 val 
+-			stw		r15,FM_BACKPTR(r1)				; Link stack frame backwards
++			std		r0,ACT_MACT_KSP(r13)			; Mark stack as busy with 0 val 
++			std		r15,FM_BACKPTR(r1)				; Link stack frame backwards
+ 
+-			lwz		r3,SAVtime(r30)
+-			lwz		r4,SAVtime+4(r30)
+-			addi	r5,r13,SYSTEM_TIMER
++			ld		r3,SAVtime(r30)
++			addi	r4,r13,SYSTEM_TIMER
+ 			bl		EXT(thread_timer_event)
+-			addi	r5,r25,SYSTEM_STATE
++			addi	r4,r25,SYSTEM_STATE
+ 			bl		EXT(state_event)
+ 		
+-			lwz		r7,ACT_TASK(r13)
++			ld		r7,ACT_TASK(r13)
+ 			lwz		r8,TASK_VTIMERS(r7)
+ 			cmpwi	r8,0
+ 			beq++	0f
+ 
+-			lwz		r7,ACT_PER_PROC(r13)
++			ld		r7,ACT_PER_PROC(r13)
+ 			li		r4,AST_BSD
+ 			lwz		r8,PP_PENDING_AST(r7)
+ 			or		r8,r8,r4
+@@ -407,17 +404,17 @@ noassist:	cmplwi	r15,0x7000						; Do we have a fast path trap?
+  * which links back to the trapped routine. The second is
+  * that which the C routine below will need
+  */
+-			lwz		r8,savesrr0+4(r30)				; Get the point of interruption
+-			stw		r8,FM_LR_SAVE(r1)				; Save old instr ptr as LR value
+-			stwu	r1,	-FM_SIZE(r1)				; and make new frame
++			ld		r8,savesrr0(r30)				; Get the point of interruption
++			std		r8,FM_LR_SAVE(r1)				; Save old instr ptr as LR value
++			stdu	r1,	-FM_SIZE(r1)				; and make new frame
+ #endif /* DEBUG */
+ 
+ 			mr		r4,r30
+ 
+ 			lwz		r15,SAVflags(r30)				; Get the savearea flags
+-			lwz		r0,saver0+4(r30)				; Get R0 back
++			lwa		r0,saver0+4(r30)				; Get R0 back
+ 			mfmsr	r11								; Get the MSR
+-			stwu	r1,-(FM_SIZE+ARG_SIZE+MUNGE_ARGS_SIZE)(r1)		; Make a stack frame
++			stdu	r1,-(FM_SIZE+ARG_SIZE+MUNGE_ARGS_SIZE)(r1)		; Make a stack frame
+ 			ori		r11,r11,lo16(MASK(MSR_EE))		; Turn on interruption enabled bit
+ 			rlwinm	r10,r0,0,0,19					; Keep only the top part 
+ 			oris	r15,r15,SAVsyscall >> 16 		; Mark that it this is a syscall
+@@ -432,7 +429,7 @@ noassist:	cmplwi	r15,0x7000						; Do we have a fast path trap?
+ 
+ 			blt--	.L_kernel_syscall				; System call number if negative, this is a mach call...
+ 											
+-			lwz     r8,ACT_TASK(r13)				; Get our task
++			ld     r8,ACT_TASK(r13)				; Get our task
+ 			cmpwi	cr0,r0,0x7FFA					; Special blue box call?
+ 			beq--	.L_notify_interrupt_syscall		; Yeah, call it...
+ 			
+@@ -457,7 +454,7 @@ noassist:	cmplwi	r15,0x7000						; Do we have a fast path trap?
+ 			b		EXT(doexception)				; Go away, never to return...
+ 
+ .L_notify_interrupt_syscall:
+-			lwz		r3,saver3+4(r30)				; Get the new PC address to pass in
++			ld		r3,saver3(r30)				; Get the new PC address to pass in
+ 			bl		EXT(syscall_notify_interrupt)
+ /*
+  * Ok, return from C function, R3 = return value
+@@ -465,7 +462,7 @@ noassist:	cmplwi	r15,0x7000						; Do we have a fast path trap?
+  * saved state is still in R30 and the active thread is in R16	.	
+  */
+ 			mr		r31,r16							; Move the current thread pointer
+-			stw		r3,saver3+4(r30)				; Stash the return code
++			std		r3,saver3(r30)				; Stash the return code
+ 			b		.L_thread_syscall_ret_check_ast
+ 	
+ ;
+@@ -494,12 +491,12 @@ noassist:	cmplwi	r15,0x7000						; Do we have a fast path trap?
+ 
+ 			.align	5
+ 
+-ppcscall:	rlwinm	r11,r0,2,18,29					; Make an index into the table
++ppcscall:	rlwinm	r11,r0,3,17,28					; Make an index into the table
+ 			lis		r10,hi16(EXT(PPCcalls))			; Get PPC-only system call table
+ 			cmplwi	r11,PPCcallmax					; See if we are too big
+ 			ori		r10,r10,lo16(EXT(PPCcalls))		; Merge in low half
+ 			bgt-	.L_call_server_syscall_exception	; Bogus call...
+-			lwzx	r11,r10,r11						; Get function address
++			ldx	r11,r10,r11						; Get function address
+ 			
+ ;
+ ;			Note: make sure we do not change the savearea in R30 to
+@@ -531,9 +528,9 @@ LEXT(ppcscret)
+ 			mr		r31,r16							; Restore the current thread pointer
+ 			bgt+	.L_thread_syscall_ret_check_ast	; Take normal AST checking return....
+ 			mfsprg	r10,1							; Get the current activation
+-			lwz		r10,ACT_PER_PROC(r10)			; Get the per_proc block 
++			ld		r10,ACT_PER_PROC(r10)			; Get the per_proc block 
+ 			blt+	.L_thread_syscall_return		; Return, but no ASTs....
+-			lwz		r0,saver0+4(r30)				; Restore the system call number
++			lwa		r0,saver0+4(r30)				; Restore the system call number
+ 			b		.L_call_server_syscall_exception	; Go to common exit...
+ 
+ 
+@@ -547,19 +544,19 @@ ksystrace:
+ 			mr		r4,r30							; Pass in saved state
+ 			bl      EXT(syscall_trace)
+ 			
+-			cmplw	r31,r29							; Is this syscall in the table?	
++			cmplwi	r31,MACH_TRAP_TABLE_COUNT							; Is this syscall in the table?	
+ 			add		r31,r27,r28						; Point right to the syscall table entry
+ 
+ 			bge-	.L_call_server_syscall_exception	; The syscall number is invalid
+ 	
+ 			lwz     r0,savesrr1(r30)				; Get the saved srr1
+ 			rlwinm.	r0,r0,0,MSR_SF_BIT,MSR_SF_BIT	; Test for 64 bit caller
+-			lwz		r0,MACH_TRAP_ARG_MUNGE32(r31)	; Pick up the 32 bit munge function address
++			ld		r0,MACH_TRAP_ARG_MUNGE32(r31)	; Pick up the 32 bit munge function address
+ 			beq--	.L_ksystrace_munge
+-			lwz		r0,MACH_TRAP_ARG_MUNGE64(r31)	; Pick up the 64 bit munge function address
++			ld		r0,MACH_TRAP_ARG_MUNGE64(r31)	; Pick up the 64 bit munge function address
+ 
+ .L_ksystrace_munge:
+-			cmplwi  r0,0							; do we have a munger to call?
++			cmpldi  r0,0							; do we have a munger to call?
+ 			mtctr	r0								; Set the function call address
+ 			addi	r3,r30,saver3					; Pointer to args from save area
+ 			addi	r4,r1,FM_ARG0+ARG_SIZE			; Pointer for munged args
+@@ -567,7 +564,7 @@ ksystrace:
+ 			bctrl									; Call the munge function
+ 
+ .L_ksystrace_trapcall:		
+-			lwz		r0,MACH_TRAP_FUNCTION(r31)		; Pick up the function address
++			ld		r0,MACH_TRAP_FUNCTION(r31)		; Pick up the function address
+ 			mtctr	r0								; Set the function call address
+ 			addi	r3,r1,FM_ARG0+ARG_SIZE			; Pointer to munged args
+ 			bctrl
+@@ -593,8 +590,8 @@ ksystrace:
+ ; Call a function that can print out our syscall info 
+ ; Note that we don t care about any volatiles yet
+ ;
+-			lwz		r10,ACT_TASK(r13)				; Get our task 
+-			lwz		r0,saver0+4(r30)
++			ld		r10,ACT_TASK(r13)				; Get our task 
++			lwa		r0,saver0+4(r30)
+ 			lis		r8,hi16(EXT(kdebug_enable))		; Get top of kdebug_enable 
+ 			lis		r28,hi16(EXT(mach_trap_table))	; Get address of table
+ 			ori		r8,r8,lo16(EXT(kdebug_enable))	; Get bottom of kdebug_enable 
+@@ -603,10 +600,8 @@ ksystrace:
+ 			lwz		r7,TASK_SYSCALLS_MACH(r10)	; Get the current count
+ 			neg		r31,r0						; Make this positive
+ 			mr 		r3,r31						; save it
+-			slwi	r27,r3,4					; multiply by 16
+-			slwi	r3,r3,2						; and the original by 4
++			mulli	r27,r31,MACH_TRAP_SIZE					; multiply by 16
+ 			ori		r28,r28,lo16(EXT(mach_trap_table))	; Get address of table
+-			add		r27,r27,r3						; for a total of 20x (5 words/entry)
+ 			addi	r7,r7,1							; Bump TASK_SYSCALLS_MACH count
+ 			cmplwi	r8,0							; Is kdebug_enable non-zero
+ 			stw		r7,TASK_SYSCALLS_MACH(r10)		; Save count
+@@ -619,12 +614,12 @@ ksystrace:
+ 
+ 			lwz     r0,savesrr1(r30)				; Get the saved srr1
+ 			rlwinm.	r0,r0,0,MSR_SF_BIT,MSR_SF_BIT	; Test for 64 bit caller
+-			lwz		r0,MACH_TRAP_ARG_MUNGE32(r31)	; Pick up the 32 bit munge function address
++			ld		r0,MACH_TRAP_ARG_MUNGE32(r31)	; Pick up the 32 bit munge function address
+ 			beq--	.L_kernel_syscall_munge
+-			lwz		r0,MACH_TRAP_ARG_MUNGE64(r31)	; Pick up the 64 bit munge function address
++			ld		r0,MACH_TRAP_ARG_MUNGE64(r31)	; Pick up the 64 bit munge function address
+ 
+ .L_kernel_syscall_munge:
+-			cmplwi	r0,0							; test for null munger
++			cmpldi	r0,0							; test for null munger
+ 			mtctr	r0								; Set the function call address
+ 			addi	r3,r30,saver3						; Pointer to args from save area
+ 			addi	r4,r1,FM_ARG0+ARG_SIZE				; Pointer for munged args
+@@ -632,7 +627,7 @@ ksystrace:
+ 			bctrl								; Call the munge function
+ 
+ .L_kernel_syscall_trapcall:		
+-			lwz		r0,MACH_TRAP_FUNCTION(r31)		; Pick up the function address
++			ld		r0,MACH_TRAP_FUNCTION(r31)		; Pick up the function address
+ 			mtctr	r0								; Set the function call address
+ 			addi	r3,r1,FM_ARG0+ARG_SIZE			; Pointer to munged args
+ 
+@@ -651,11 +646,10 @@ ksystrace:
+  */
+ 
+ .L_mach_return:
+-			srawi  r0,r3,31							; properly extend the return code
++			extsw	r3,r3							; properly extend the return code
+ 			cmpi	cr0,r3,KERN_INVALID_ARGUMENT	; deal with invalid system calls
+ 			mr		r31,r16							; Move the current thread pointer
+-			stw		r0, saver3(r30)					; stash the high part of the return code
+-			stw		r3,saver3+4(r30)				; Stash the low part of the return code
++			std		r3,saver3(r30)				; Stash the low part of the return code
+ 			beq--	cr0,.L_mach_invalid_ret			; otherwise fall through into the normal return path
+ .L_mach_invalid_arg:		
+ 
+@@ -680,7 +674,7 @@ ksystrace:
+ 			mtmsr	r12								; Turn interruptions off
+ 			
+ 			mfsprg	r10,1							; Get the current activation
+-			lwz		r10,ACT_PER_PROC(r10)			; Get the per_proc block 
++			ld		r10,ACT_PER_PROC(r10)			; Get the per_proc block 
+ 
+ /* Check to see if there's an outstanding AST */
+ 		
+@@ -710,6 +704,7 @@ scrnotkern:
+ 			lis		r3,hi16(AST_ALL)				; Set ast flags
+ 			li		r4,1							; Set interrupt allowed
+ 			ori		r3,r3,lo16(AST_ALL)
++			clrldi	r3,r3,32						; An unsigned argument has no upper half
+ 			bl		EXT(ast_taken)					; Process the pending ast
+ 			b		.L_thread_syscall_ret_check_ast	; Go see if there was another...
+ 
+@@ -720,19 +715,16 @@ scrnotkern:
+  * then we want to throw an exception... otherwise
+  * we want to pass the error code back to the caller
+  */
+-			lwz		r0,saver0+4(r30)				; reload the original syscall number
++			lwa		r0,saver0+4(r30)				; reload the original syscall number
+ 			neg		r28,r0							; Make this positive
+-			mr		r4,r28							; save a copy
+-			slwi	r27,r4,4						; multiply by 16
+-			slwi	r4,r4,2							; and another 4
++			mulli	r27,r28,MACH_TRAP_SIZE						; multiply by 16
+ 			lis		r28,hi16(EXT(mach_trap_table))	; Get address of table
+-			add		r27,r27,r4						; for a total of 20x (5 words/entry)
+ 			ori		r28,r28,lo16(EXT(mach_trap_table))	; Get address of table
+ 			add		r28,r27,r28						; Point right to the syscall table entry
+-			lwz		r27,MACH_TRAP_FUNCTION(r28)		; Pick up the function address
++			ld		r27,MACH_TRAP_FUNCTION(r28)		; Pick up the function address
+ 			lis		r28,hi16(EXT(kern_invalid))		; Get high half of invalid syscall function
+ 			ori		r28,r28,lo16(EXT(kern_invalid))	; Get low half of invalid syscall function
+-			cmpw	cr0,r27,r28						; Check if this is an invalid system call
++			cmpd	cr0,r27,r28						; Check if this is an invalid system call
+ 			beq--	.L_call_server_syscall_exception	; We have a bad system call
+ 			b		.L_mach_invalid_arg             ; a system call returned KERN_INVALID_ARG
+ 		
+@@ -754,14 +746,14 @@ scrnotkern:
+ 			mr		r3,r30							; Get savearea to the correct register for common exit
+ 
+ 			lwz		r11,SAVflags(r30)				; Get the flags 
+-			lwz		r5,THREAD_KERNEL_STACK(r31)		; Get the base pointer to the stack 
+-			lwz		r4,SAVprev+4(r30)				; Get the previous save area
++			ld		r5,THREAD_KERNEL_STACK(r31)		; Get the base pointer to the stack 
++			ld		r4,SAVprev(r30)				; Get the previous save area
+ 			rlwinm	r11,r11,0,15,13					; Clear the syscall flag
+ 			mfsprg	r8,1				 			; Now find the current activation 
+ 			addi	r5,r5,KERNEL_STACK_SIZE-FM_SIZE	; Reset to empty
+ 			stw		r11,SAVflags(r30)				; Stick back the flags
+-			stw		r5,ACT_MACT_KSP(r8)				; Save the empty stack pointer
+-			stw		r4,ACT_MACT_PCB(r8)				; Save previous save area
++			std		r5,ACT_MACT_KSP(r8)				; Save the empty stack pointer
++			std		r4,ACT_MACT_PCB(r8)				; Save previous save area
+ 			b		chkfac							; Go end it all...
+ 
+ /*
+@@ -791,7 +783,7 @@ LEXT(thread_exception_return)						; Directly return to user mode
+ */
+ 		
+ 			mfsprg	r10,1							; Get the current activation
+-			lwz		r10,ACT_PER_PROC(r10)			; Get the per_proc block 
++			ld		r10,ACT_PER_PROC(r10)			; Get the per_proc block 
+ 			lwz		r4,PP_PENDING_AST(r10)
+ 			cmpi	cr0,r4,	0
+ 			beq+		cr0,.L_exc_ret_no_ast
+@@ -805,6 +797,7 @@ LEXT(thread_exception_return)						; Directly return to user mode
+ 			li		r4,1
+ 			ori		r3,r3,lo16(AST_ALL)
+ 			
++			clrldi	r3,r3,32						; An unsigned argument has no upper half
+ 			bl		EXT(ast_taken)
+ 			b		.L_thread_exc_ret_check_ast		; check for a second AST (rare)
+ 	
+@@ -816,7 +809,7 @@ LEXT(thread_exception_return)						; Directly return to user mode
+ 			mfsprg  r30,1							; Get the currrent activation
+ 			mr		r31,r30
+ 
+-			lwz		r30,ACT_MACT_PCB(r30)
++			ld		r30,ACT_MACT_PCB(r30)
+ 			mr.		r30,r30							; Is there any context yet?
+ 			beq-	makeDummyCtx					; No, hack one up...
+ #if	DEBUG
+@@ -865,7 +858,7 @@ makeDummyCtx:
+ 			
+ cleardummy:	stw		r0,0(r4)						; Clear stuff
+ 			addi	r4,r4,4							; Next word
+-			cmplw	r4,r2							; Still some more?
++			cmpld	r4,r2							; Still some more?
+ 			blt+	cleardummy						; Yeah...
+ 			
+ 			lis		r2,hi16(MSR_EXPORT_MASK_SET)	; Set the high part of the user MSR
+@@ -897,10 +890,10 @@ LEXT(ihandler)										; Interrupt handler */
+ 			lwz		r10,savesrr1+4(r4)				; Get SRR1 
+ 			lwz		r7,savevrsave(r4)				; Get the VRSAVE register
+ 			mfsprg	r13,1							; Get the current activation
+-			lwz		r25,ACT_PER_PROC(r13)			; Get the per_proc block 
++			ld		r25,ACT_PER_PROC(r13)			; Get the per_proc block 
+ 			li		r14,0							; Zero this for now
+ 			rlwinm.	r16,r10,0,MSR_VEC_BIT,MSR_VEC_BIT	; Was vector on?
+-			lwz		r1,PP_ISTACKPTR(r25)			; Get the interrupt stack
++			ld		r1,PP_ISTACKPTR(r25)			; Get the interrupt stack
+ 			li		r16,0							; Zero this for now
+ 
+ 			beq+	ivecoff							; Vector off, do not save vrsave...
+@@ -911,13 +904,13 @@ ivecoff:	li		r0,0							; Get a constant 0
+ 			mr.		r1,r1							; Is it active?
+ 			cmplwi	cr2,r5,0						; cr2_eq == 1 if yes
+ 			mr		r16,r13
+-			lwz		r14,ACT_MACT_PCB(r13)			; Now point to the PCB 
+-			lwz		r9,saver1+4(r4)					; Pick up the rupt time stack
+-			stw		r14,SAVprev+4(r4)				; Queue the new save area in the front
+-			stw		r13,SAVact(r4)					; Point the savearea at its activation
+-			stw		r4,ACT_MACT_PCB(r13)			; Point to our savearea 
++			ld		r14,ACT_MACT_PCB(r13)			; Now point to the PCB 
++			ld		r9,saver1(r4)					; Pick up the rupt time stack
++			std		r14,SAVprev(r4)				; Queue the new save area in the front
++			std		r13,SAVact(r4)					; Point the savearea at its activation
++			std		r4,ACT_MACT_PCB(r13)			; Point to our savearea 
+ 			beq		cr2,ifromk
+-			stw		r4,ACT_MACT_UPCB(r13)			; Store user savearea
++			std		r4,ACT_MACT_UPCB(r13)			; Store user savearea
+ 
+ ifromk:		bne		.L_istackfree					; Nope... 
+ 
+@@ -925,17 +918,17 @@ ifromk:		bne		.L_istackfree					; Nope...
+  * stack pointer and make room for a frame
+  */
+ 
+-			lwz		r10,PP_INTSTACK_TOP_SS(r25)		; Get the top of the interrupt stack
++			ld		r10,PP_INTSTACK_TOP_SS(r25)		; Get the top of the interrupt stack
+ 			addi	r5,r9,INTSTACK_SIZE-FM_SIZE		; Shift stack for bounds check
+ 			subi	r1,r9,FM_REDZONE				; Back up beyond the red zone
+ 			sub		r5,r5,r10						; Get displacement into stack
+-			cmplwi	r5,INTSTACK_SIZE-FM_SIZE		; Is the stack actually invalid?
++			cmpldi	r5,INTSTACK_SIZE-FM_SIZE		; Is the stack actually invalid?
+ 			blt+	ihsetback						; The stack is ok...
+ 
+-			lwz		r5,PP_DEBSTACK_TOP_SS(r25)		; Pick up debug stack top
++			ld		r5,PP_DEBSTACK_TOP_SS(r25)		; Pick up debug stack top
+ 			subi	r5,r5,KERNEL_STACK_SIZE-FM_SIZE	; Adjust to start of stack
+ 			sub		r5,r1,r5						; Get displacement into debug stack
+-			cmplwi	cr2,r5,KERNEL_STACK_SIZE-FM_SIZE	; Check if we are on debug stack
++			cmpldi	cr2,r5,KERNEL_STACK_SIZE-FM_SIZE	; Check if we are on debug stack
+ 			blt+	cr2,ihsetback					; Yeah, that is ok too...
+ 
+ 			lis		r0,hi16(Choke)					; Choke code
+@@ -955,7 +948,7 @@ intUnalignedStk:
+ 			rlwinm.	r0,r1,0,28,31					; Check if stack is aligned (and get 0)
+ 			lwz		r10,SAVflags(r4)				; Get savearea flags
+ 			bne--	intUnalignedStk					; Stack is unaligned...
+-			stw		r0,PP_ISTACKPTR(r25)			; Mark the stack in use 
++			std		r0,PP_ISTACKPTR(r25)			; Mark the stack in use 
+ 			oris	r10,r10,hi16(SAVrststk)			; Indicate we reset stack when we return from this one 
+ 			stw		r10,SAVflags(r4)				; Stick it back		
+ 	
+@@ -968,7 +961,7 @@ intUnalignedStk:
+  */
+ 	
+ ihsetback:	subi	r1,r1,FM_SIZE					; Make a new frame 
+-			stw		r9,FM_BACKPTR(r1)				; Point back to previous stackptr
++			std		r9,FM_BACKPTR(r1)				; Point back to previous stackptr
+ 		
+ #if VERIFYSAVE
+ 			beq-	cr1,ihbootnover					; (TEST/DEBUG)
+@@ -981,34 +974,33 @@ ihbootnover:										; (TEST/DEBUG)
+  * which links back to the trapped routine. The second is
+  * that which the C routine below will need
+  */
+-			lwz		r5,savesrr0+4(r4)				; Get interrupt address 
+-			stw		r5,FM_LR_SAVE(r1)				; save old instr ptr as LR value 
+-			stwu	r1,-FM_SIZE(r1)					; Make another new frame for C routine
++			ld		r5,savesrr0(r4)				; Get interrupt address 
++			std		r5,FM_LR_SAVE(r1)				; save old instr ptr as LR value 
++			stdu	r1,-FM_SIZE(r1)					; Make another new frame for C routine
+ #endif /* DEBUG */
+ 
+ 			mr		r31,r3
+ 			mr		r30,r4
+ 
+-			lwz		r3,SAVtime(r4)
+-			lwz		r4,SAVtime+4(r4)
+-			addi	r5,r25,PP_PROCESSOR
+-			lwz		r5,KERNEL_TIMER(r5)
++			ld		r3,SAVtime(r4)
++			addi	r4,r25,PP_PROCESSOR
++			ld		r4,KERNEL_TIMER(r4)
+ 			bl		EXT(thread_timer_event)
+ 			addi	r6,r25,PP_PROCESSOR
+-			lwz		r5,CURRENT_STATE(r6)
++			ld		r5,CURRENT_STATE(r6)
+ 			addi	r7,r6,USER_STATE
+-			cmplw	r5,r7
++			cmpld	r5,r7
+ 			bne		0f
+-			addi	r5,r6,SYSTEM_STATE
++			addi	r4,r6,SYSTEM_STATE
+ 			bl		EXT(state_event)
+ 0:
+ 
+-			lwz		r7,ACT_TASK(r13)
++			ld		r7,ACT_TASK(r13)
+ 			lwz		r8,TASK_VTIMERS(r7)
+ 			cmpwi	r8,0
+ 			beq++	0f
+ 
+-			lwz		r7,ACT_PER_PROC(r13)
++			ld		r7,ACT_PER_PROC(r13)
+ 			li		r4,AST_BSD
+ 			lwz		r8,PP_PENDING_AST(r7)
+ 			or		r8,r8,r4
+@@ -1020,7 +1012,7 @@ ihbootnover:										; (TEST/DEBUG)
+ 			mr		r3,r31
+ 			mr		r4,r30
+ 			lwz		r5,savedsisr(r30)				; Get the DSISR
+-			lwz		r6,savedar+4(r30)				; Get the DAR 
++			ld		r6,savedar(r30)				; Get the DAR 
+ 
+ #if FPFLOOD
+ 			stfd	f31,emfp31(r25)					; (TEST/DEBUG)
+@@ -1036,14 +1028,14 @@ ihbootnover:										; (TEST/DEBUG)
+ 			andc	r0,r0,r10						; Turn off VEC, FP, and EE
+ 			mtmsr	r0								; Make sure interrupts are disabled
+ 			mfsprg	r8,1							; Get the current activation
+-			lwz		r10,ACT_PER_PROC(r8)			; Get the per_proc block 
++			ld		r10,ACT_PER_PROC(r8)			; Get the per_proc block 
+ 		
+ 			lwz		r7,SAVflags(r3)					; Pick up the flags
+-			lwz		r9,SAVprev+4(r3)				; Get previous save area
+-			cmplwi	cr1,r8,0						; Are we still initializing?
++			ld		r9,SAVprev(r3)				; Get previous save area
++			cmpldi	cr1,r8,0						; Are we still initializing?
+ 			lwz		r12,savesrr1+4(r3)				; Get the MSR we will load on return 
+ 			andis.	r11,r7,hi16(SAVrststk)			; Is this the first on the stack?
+-			stw		r9,ACT_MACT_PCB(r8)				; Point to previous context savearea 
++			std		r9,ACT_MACT_PCB(r8)				; Point to previous context savearea 
+ 			mr		r4,r3							; Move the savearea pointer
+ 			beq		.L_no_int_ast2					; Get going if not the top-o-stack...
+ 
+@@ -1054,9 +1046,9 @@ ihbootnover:										; (TEST/DEBUG)
+  *    returning to user mode
+  *    returning to a kloaded server
+  */
+-			lwz		r9,PP_INTSTACK_TOP_SS(r10)		; Get the empty stack value 
++			ld		r9,PP_INTSTACK_TOP_SS(r10)		; Get the empty stack value 
+ 			andc	r7,r7,r11						; Remove the stack reset bit in case we pass this one
+-			stw		r9,PP_ISTACKPTR(r10)			; Save that saved state ptr 
++			std		r9,PP_ISTACKPTR(r10)			; Save that saved state ptr 
+ 			lwz		r3,ACT_PREEMPT_CNT(r8)			; Get preemption level 
+ 			stw		r7,SAVflags(r4)					; Save the flags
+ 			cmplwi	r3, 0							; Check for preemption
+@@ -1095,7 +1087,7 @@ ihbootnover:										; (TEST/DEBUG)
+ 			stw		r7,SAVflags(r3)					; Set the flags with cleared syscall flag
+ 			beq--	cr1,chkfac						; Jump away if we are in init...
+ 
+-			lwz		r4,ACT_MACT_PCB(r8)				; Get the new level marker
++			ld		r4,ACT_MACT_PCB(r8)				; Get the new level marker
+ 
+ 
+ ;
+@@ -1128,16 +1120,16 @@ chkfac:		lwz		r29,savesrr1+4(r3)				; Get the current MSR
+ 			
+ 			rlwinm.	r0,r29,0,MSR_PR_BIT,MSR_PR_BIT	; Are we going into user state?
+ 
+-			lwz		r20,curctx(r28)					; Get our current context
+-			lwz		r26,deferctx(r28)				; Get any deferred context switch
++			ld		r20,curctx(r28)					; Get our current context
++			ld		r26,deferctx(r28)				; Get any deferred context switch
+ 			li		r0,1							; Get set to hold off quickfret
+ 			rlwinm	r29,r29,0,MSR_FP_BIT+1,MSR_FP_BIT-1	; Turn off floating point for now
+-			lwz		r21,FPUlevel(r20)				; Get the facility level
+-			cmplwi	cr2,r26,0						; Are we going into a deferred context later?
++			ld		r21,FPUlevel(r20)				; Get the facility level
++			cmpldi	cr2,r26,0						; Are we going into a deferred context later?
+ 			rlwinm	r29,r29,0,MSR_VEC_BIT+1,MSR_VEC_BIT-1	; Turn off vector for now
+ 			crnor	cr2_eq,cr0_eq,cr2_eq			; Set cr2_eq if going to user state and there is deferred
+ 			lhz		r19,PP_CPU_NUMBER(r31)			; Get our CPU number
+-			cmplw	r27,r21							; Are we returning from the active level?
++			cmpld	r27,r21							; Are we returning from the active level?
+ 			stw		r0,holdQFret(r31)				; Make sure we hold off releasing quickfret
+ 			bne++	fpuchkena						; Nope...
+ 
+@@ -1160,16 +1152,16 @@ chkfac:		lwz		r29,savesrr1+4(r3)				; Get the current MSR
+ 			ori		r23,r23,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r24,FPUowner					; Displacement to float owner
+ 			add		r22,r23,r22						; Point to the owner per_proc_entry
+-			lwz		r22,ppe_vaddr(r22)				; Point to the owner per_proc
++			ld		r22,ppe_vaddr(r22)				; Point to the owner per_proc
+ 			
+-fpuinvothr:	lwarx	r23,r24,r22						; Get the owner
++fpuinvothr:	ldarx	r23,r24,r22						; Get the owner
+ 
+ 			sub		r0,r23,r20						; Subtract one from the other
+ 			sub		r21,r20,r23						; Subtract the other from the one
+ 			or		r21,r21,r0						; Combine them
+-			srawi	r21,r21,31						; Get a 0 if equal or -1 of not
++			sradi	r21,r21,63						; Get a 0 if equal or -1 of not
+ 			and		r23,r23,r21						; Make 0 if same, unchanged if not
+-			stwcx.	r23,r24,r22						; Try to invalidate it
++			stdcx.	r23,r24,r22						; Try to invalidate it
+ 			bne--	fpuinvothr						; Try again if there was a collision...
+ 
+ 			isync
+@@ -1179,34 +1171,30 @@ fpuinvothr:	lwarx	r23,r24,r22						; Get the owner
+ ;			Either way, pop the level to the top stacked context.
+ ;
+ 
+-			lwz		r22,FPUsave(r20)				; Get pointer to the first savearea
++			ld		r22,FPUsave(r20)				; Get pointer to the first savearea
+ 			li		r21,0							; Assume we popped all the way out
+ 			mr.		r22,r22							; Is there anything there?
+ 			beq++	fpusetlvl						; No, see if we need to enable...
+ 			
+-			lwz		r21,SAVlevel(r22)				; Get the level of that savearea
+-			cmplw	r21,r27							; Is this the saved copy of the live stuff?
++			ld		r21,SAVlevel(r22)				; Get the level of that savearea
++			cmpld	r21,r27							; Is this the saved copy of the live stuff?
+ 			bne		fpusetlvl						; No, leave as is...
+ 			
+-			lwz		r24,SAVprev+4(r22)				; Pick up the previous area
++			ld		r24,SAVprev(r22)				; Pick up the previous area
+ 			li		r21,0							; Assume we popped all the way out
+ 			mr.		r24,r24							; Any more context stacked?
+ 			beq--	fpuonlyone						; Nope...
+-			lwz		r21,SAVlevel(r24)				; Get the level associated with save
++			ld		r21,SAVlevel(r24)				; Get the level associated with save
+ 
+-fpuonlyone:	stw		r24,FPUsave(r20)				; Dequeue this savearea
++fpuonlyone:	std		r24,FPUsave(r20)				; Dequeue this savearea
+ 
+-			rlwinm	r3,r22,0,0,19					; Find main savearea header
++			rldicr	r3,r22,0,51					; Find main savearea header
+ 
+-			lwz		r8,quickfret(r31)				; Get the first in quickfret list (top)					
+-			lwz		r9,quickfret+4(r31)				; Get the first in quickfret list (bottom)					
+-			lwz		r2,SACvrswap(r3)				; Get the virtual to real conversion (top)
+-			lwz		r3,SACvrswap+4(r3)				; Get the virtual to real conversion (bottom)
+-			stw		r8,SAVprev(r22)					; Link the old in (top)					
+-			stw		r9,SAVprev+4(r22)				; Link the old in (bottom)					
++			ld		r8,quickfret(r31)				; Get the first in quickfret list (top)					
++			ld		r3,SACvrswap(r3)				; Get the virtual to real conversion (bottom)
++			std		r8,SAVprev(r22)					; Link the old in (top)					
+ 			xor		r3,r22,r3						; Convert to physical
+-			stw		r2,quickfret(r31)				; Set the first in quickfret list (top)					
+-			stw		r3,quickfret+4(r31)				; Set the first in quickfret list (bottom)					
++			std		r3,quickfret(r31)				; Set the first in quickfret list (bottom)					
+ 			
+ #if FPVECDBG
+ 			lis		r0,HIGH_ADDR(CutTrace)			; (TEST/DEBUG)
+@@ -1215,7 +1203,7 @@ fpuonlyone:	stw		r24,FPUsave(r20)				; Dequeue this savearea
+ 			sc										; (TEST/DEBUG)
+ #endif				
+ 
+-fpusetlvl:	stw		r21,FPUlevel(r20)				; Save the level
++fpusetlvl:	std		r21,FPUlevel(r20)				; Save the level
+ 		
+ ;
+ ;			Here we check if we are at the right level
+@@ -1231,8 +1219,8 @@ fpuhasdfrd:
+ #if 0
+ 			rlwinm.	r0,r29,0,MSR_PR_BIT,MSR_PR_BIT	; (TEST/DEBUG) Going into user state?
+ 			beq		fpunusrstt						; (TEST/DEBUG) Nope...	
+-			lwz		r23,FPUlevel(r26)				; (TEST/DEBUG) Get the level ID
+-			lwz		r24,FPUsave(r26)				; (TEST/DEBUG) Get the first savearea
++			ld		r23,FPUlevel(r26)				; (TEST/DEBUG) Get the level ID
++			ld		r24,FPUsave(r26)				; (TEST/DEBUG) Get the first savearea
+ 			mr.		r23,r23							; (TEST/DEBUG) Should be level 0
+ 			beq++	fpulvl0							; (TEST/DEBUG) Yes...
+ 
+@@ -1242,8 +1230,8 @@ fpuhasdfrd:
+ 			
+ fpulvl0:	mr.		r24,r24							; (TEST/DEBUG) Any context?
+ 			beq		fpunusrstt						; (TEST/DEBUG) No...
+-			lwz		r23,SAVlevel(r24)				; (TEST/DEBUG) Get level of context
+-			lwz		r21,SAVprev+4(r24)				; (TEST/DEBUG) Get previous pointer
++			ld		r23,SAVlevel(r24)				; (TEST/DEBUG) Get level of context
++			ld		r21,SAVprev(r24)				; (TEST/DEBUG) Get previous pointer
+ 			mr.		r23,r23							; (TEST/DEBUG) Is this our user context?
+ 			beq++	fpulvl0b						; (TEST/DEBUG) Yes...
+ 
+@@ -1261,38 +1249,34 @@ fpulvl0b:	mr.		r21,r21							; (TEST/DEBUG) Is there a forward chain?
+ fpunusrstt:											; (TEST/DEBUG)
+ #endif				
+ 			
+-			lwz		r21,FPUowner(r31)				; Get the ID of the live context
+-			lwz		r23,FPUlevel(r26)				; Get the level ID
++			ld		r21,FPUowner(r31)				; Get the ID of the live context
++			ld		r23,FPUlevel(r26)				; Get the level ID
+ 			lwz		r24,FPUcpu(r26)					; Get the CPU that the context was last dispatched on
+-			cmplw	cr3,r26,r21						; Do we have the live context?
+-			cmplw	r30,r23							; Are we about to launch the live level?
++			cmpld	cr3,r26,r21						; Do we have the live context?
++			cmpld	r30,r23							; Are we about to launch the live level?
+ 			bne--	cr3,chkvec						; No, can not possibly enable...
+ 			cmplw	cr1,r19,r24						; Was facility used on this processor last?
+ 			bne--	chkvec							; No, not live...
+ 			bne--	cr1,chkvec						; No, wrong cpu, have to enable later....
+ 			
+-			lwz		r24,FPUsave(r26)				; Get the first savearea
++			ld		r24,FPUsave(r26)				; Get the first savearea
+ 			mr.		r24,r24							; Any savearea?
+ 			beq++	fpuena							; Nope...
+-			lwz		r25,SAVlevel(r24)				; Get the level of savearea
+-			lwz		r0,SAVprev+4(r24)				; Get the previous
++			ld		r25,SAVlevel(r24)				; Get the level of savearea
++			ld		r0,SAVprev(r24)				; Get the previous
+ 
+-			cmplw	r30,r25							; Is savearea for the level we are launching?
++			cmpld	r30,r25							; Is savearea for the level we are launching?
+ 			bne++	fpuena							; No, just go enable...
+ 			
+-			stw		r0,FPUsave(r26)					; Pop the chain
++			std		r0,FPUsave(r26)					; Pop the chain
+ 
+-			rlwinm	r3,r24,0,0,19					; Find main savearea header
++			rldicr	r3,r24,0,51					; Find main savearea header
+ 
+-			lwz		r8,quickfret(r31)				; Get the first in quickfret list (top)					
+-			lwz		r9,quickfret+4(r31)				; Get the first in quickfret list (bottom)					
+-			lwz		r2,SACvrswap(r3)				; Get the virtual to real conversion (top)
+-			lwz		r3,SACvrswap+4(r3)				; Get the virtual to real conversion (bottom)
+-			stw		r8,SAVprev(r24)					; Link the old in (top)					
+-			stw		r9,SAVprev+4(r24)				; Link the old in (bottom)					
++			ld		r8,quickfret(r31)				; Get the first in quickfret list (top)					
++			ld		r3,SACvrswap(r3)				; Get the virtual to real conversion (bottom)
++			std		r8,SAVprev(r24)					; Link the old in (top)					
+ 			xor		r3,r24,r3						; Convert to physical
+-			stw		r2,quickfret(r31)				; Set the first in quickfret list (top)					
+-			stw		r3,quickfret+4(r31)				; Set the first in quickfret list (bottom)					
++			std		r3,quickfret(r31)				; Set the first in quickfret list (bottom)					
+ 
+ #if FPVECDBG
+ 			lis		r0,HIGH_ADDR(CutTrace)			; (TEST/DEBUG)
+@@ -1305,9 +1289,9 @@ fpuena:		ori		r29,r29,lo16(MASK(MSR_FP))		; Enable facility
+ 			
+ chkvec:		
+ 
+-			lwz		r21,VMXlevel(r20)				; Get the facility level
++			ld		r21,VMXlevel(r20)				; Get the facility level
+ 		
+-			cmplw	r27,r21							; Are we returning from the active level?
++			cmpld	r27,r21							; Are we returning from the active level?
+ 			bne+	vmxchkena						; Nope...
+ 			
+ 
+@@ -1326,16 +1310,16 @@ chkvec:
+ 			ori		r23,r23,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r24,VMXowner					; Displacement to float owner
+ 			add		r22,r23,r22						; Point to the owner per_proc_entry
+-			lwz		r22,ppe_vaddr(r22)				; Point to the owner per_proc
++			ld		r22,ppe_vaddr(r22)				; Point to the owner per_proc
+ 			
+-vmxinvothr:	lwarx	r23,r24,r22						; Get the owner
++vmxinvothr:	ldarx	r23,r24,r22						; Get the owner
+ 
+ 			sub		r0,r23,r20						; Subtract one from the other
+ 			sub		r21,r20,r23						; Subtract the other from the one
+ 			or		r21,r21,r0						; Combine them
+-			srawi	r21,r21,31						; Get a 0 if equal or -1 of not
++			sradi	r21,r21,63						; Get a 0 if equal or -1 of not
+ 			and		r23,r23,r21						; Make 0 if same, unchanged if not
+-			stwcx.	r23,r24,r22						; Try to invalidate it
++			stdcx.	r23,r24,r22						; Try to invalidate it
+ 			bne--	vmxinvothr						; Try again if there was a collision...
+ 
+ 			isync
+@@ -1345,34 +1329,30 @@ vmxinvothr:	lwarx	r23,r24,r22						; Get the owner
+ ;			Either way, pop the level to the top stacked context.
+ ;
+ 
+-			lwz		r22,VMXsave(r20)				; Get pointer to the first savearea
++			ld		r22,VMXsave(r20)				; Get pointer to the first savearea
+ 			li		r21,0							; Assume we popped all the way out
+ 			mr.		r22,r22							; Is there anything there?
+ 			beq++	vmxsetlvl						; No, see if we need to enable...
+ 			
+-			lwz		r21,SAVlevel(r22)				; Get the level of that savearea
+-			cmplw	r21,r27							; Is this the saved copy of the live stuff?
++			ld		r21,SAVlevel(r22)				; Get the level of that savearea
++			cmpld	r21,r27							; Is this the saved copy of the live stuff?
+ 			bne		vmxsetlvl						; No, leave as is...
+ 			
+-			lwz		r24,SAVprev+4(r22)				; Pick up the previous area
++			ld		r24,SAVprev(r22)				; Pick up the previous area
+ 			li		r21,0							; Assume we popped all the way out
+ 			mr.		r24,r24							; Any more context?
+ 			beq--	vmxonlyone						; Nope...
+-			lwz		r21,SAVlevel(r24)				; Get the level associated with save
++			ld		r21,SAVlevel(r24)				; Get the level associated with save
+ 
+-vmxonlyone:	stw		r24,VMXsave(r20)				; Dequeue this savearea
++vmxonlyone:	std		r24,VMXsave(r20)				; Dequeue this savearea
+ 			
+-			rlwinm	r3,r22,0,0,19					; Find main savearea header
++			rldicr	r3,r22,0,51					; Find main savearea header
+ 
+-			lwz		r8,quickfret(r31)				; Get the first in quickfret list (top)					
+-			lwz		r9,quickfret+4(r31)				; Get the first in quickfret list (bottom)					
+-			lwz		r2,SACvrswap(r3)				; Get the virtual to real conversion (top)
+-			lwz		r3,SACvrswap+4(r3)				; Get the virtual to real conversion (bottom)
+-			stw		r8,SAVprev(r22)					; Link the old in (top)					
+-			stw		r9,SAVprev+4(r22)				; Link the old in (bottom)					
++			ld		r8,quickfret(r31)				; Get the first in quickfret list (top)					
++			ld		r3,SACvrswap(r3)				; Get the virtual to real conversion (bottom)
++			std		r8,SAVprev(r22)					; Link the old in (top)					
+ 			xor		r3,r22,r3						; Convert to physical
+-			stw		r2,quickfret(r31)				; Set the first in quickfret list (top)					
+-			stw		r3,quickfret+4(r31)				; Set the first in quickfret list (bottom)					
++			std		r3,quickfret(r31)				; Set the first in quickfret list (bottom)					
+ 
+ #if FPVECDBG
+ 			lis		r0,HIGH_ADDR(CutTrace)			; (TEST/DEBUG)
+@@ -1381,43 +1361,39 @@ vmxonlyone:	stw		r24,VMXsave(r20)				; Dequeue this savearea
+ 			sc										; (TEST/DEBUG)
+ #endif				
+ 
+-vmxsetlvl:	stw		r21,VMXlevel(r20)				; Save the level
++vmxsetlvl:	std		r21,VMXlevel(r20)				; Save the level
+ 		
+ ;
+ ;			Here we check if we are at the right level
+ ;
+ 			
+-vmxchkena:	lwz		r21,VMXowner(r31)				; Get the ID of the live context
+-			lwz		r23,VMXlevel(r26)				; Get the level ID
+-			cmplw	r26,r21							; Do we have the live context?
++vmxchkena:	ld		r21,VMXowner(r31)				; Get the ID of the live context
++			ld		r23,VMXlevel(r26)				; Get the level ID
++			cmpld	r26,r21							; Do we have the live context?
+ 			lwz		r24,VMXcpu(r26)					; Get the CPU that the context was last dispatched on
+ 			bne--	setena							; No, can not possibly enable...
+-			cmplw	r30,r23							; Are we about to launch the live level?
++			cmpld	r30,r23							; Are we about to launch the live level?
+ 			cmplw	cr1,r19,r24						; Was facility used on this processor last?
+ 			bne--	setena							; No, not live...
+ 			bne--	cr1,setena						; No, wrong cpu, have to enable later....
+ 			
+-			lwz		r24,VMXsave(r26)				; Get the first savearea
++			ld		r24,VMXsave(r26)				; Get the first savearea
+ 			mr.		r24,r24							; Any savearea?
+ 			beq++	vmxena							; Nope...
+-			lwz		r25,SAVlevel(r24)				; Get the level of savearea
+-			lwz		r0,SAVprev+4(r24)				; Get the previous
+-			cmplw	r30,r25							; Is savearea for the level we are launching?
++			ld		r25,SAVlevel(r24)				; Get the level of savearea
++			ld		r0,SAVprev(r24)				; Get the previous
++			cmpld	r30,r25							; Is savearea for the level we are launching?
+ 			bne++	vmxena							; No, just go enable...
+ 
+-			stw		r0,VMXsave(r26)					; Pop the chain
++			std		r0,VMXsave(r26)					; Pop the chain
+ 			
+-			rlwinm	r3,r24,0,0,19					; Find main savearea header
++			rldicr	r3,r24,0,51					; Find main savearea header
+ 
+-			lwz		r8,quickfret(r31)				; Get the first in quickfret list (top)					
+-			lwz		r9,quickfret+4(r31)				; Get the first in quickfret list (bottom)					
+-			lwz		r2,SACvrswap(r3)				; Get the virtual to real conversion (top)
+-			lwz		r3,SACvrswap+4(r3)				; Get the virtual to real conversion (bottom)
+-			stw		r8,SAVprev(r24)					; Link the old in (top)					
+-			stw		r9,SAVprev+4(r24)				; Link the old in (bottom)					
++			ld		r8,quickfret(r31)				; Get the first in quickfret list (top)					
++			ld		r3,SACvrswap(r3)				; Get the virtual to real conversion (bottom)
++			std		r8,SAVprev(r24)					; Link the old in (top)					
+ 			xor		r3,r24,r3						; Convert to physical
+-			stw		r2,quickfret(r31)				; Set the first in quickfret list (top)					
+-			stw		r3,quickfret+4(r31)				; Set the first in quickfret list (bottom)					
++			std		r3,quickfret(r31)				; Set the first in quickfret list (bottom)					
+ 
+ #if FPVECDBG
+ 			lis		r0,HIGH_ADDR(CutTrace)			; (TEST/DEBUG)
+@@ -1433,7 +1409,7 @@ setena:		lwz		r18,umwSpace(r28)				; Get the space ID in case we are launching u
+ 			li		r0,0							; Get set to release quickfret holdoff
+ 			crmove	cr7_eq,cr0_eq					; Remember if we are going to user state
+ 			rlwimi.	r20,r29,(((31-floatCngbit)+(MSR_FP_BIT+1))&31),floatCngbit,floatCngbit	; Set flag if we enabled floats
+-			lwz		r19,deferctx(r28)				; Get any deferred facility context switch
++			ld		r19,deferctx(r28)				; Get any deferred facility context switch
+ 			rlwinm	r20,r29,(((31-vectorCngbit)+(MSR_VEC_BIT+1))&31),vectorCngbit,vectorCngbit	; Set flag if we enabled vector
+ 			stw		r29,savesrr1+4(r27)				; Turn facility on or off
+ 			stw		r0,holdQFret(r31)				; Release quickfret
+@@ -1452,56 +1428,47 @@ setenaa:	mfdec	r24								; Get decrementer
+ 			bf+		cr2_eq,nodefer					; No deferred to switch to...
+ 						
+ 			li		r20,0							; Clear this
+-			stw		r26,curctx(r28)					; Make the facility context current
+-			stw		r20,deferctx(r28)				; Clear deferred context
++			std		r26,curctx(r28)					; Make the facility context current
++			std		r20,deferctx(r28)				; Clear deferred context
+ 
+-nodefer:	lwz		r22,qactTimer(r28)				; Get high order quick activation timer
+-			mr.		r24,r24							; See if it has popped already...
+-			lwz		r23,qactTimer+4(r28)			; Get low order qact timer
++nodefer:	ld		r22,qactTimer(r28)				; Get high order quick activation timer
++			extsw.	r24,r24							; See if it has popped already...
+ 			ble-	chkifuser						; We have popped or are just about to...
+ 			
+-segtb:		mftbu	r20								; Get the upper time base
+-			mftb	r21								; Get the low
+-			mftbu	r19								; Get upper again
+-			or.		r0,r22,r23						; Any time set?
+-			cmplw	cr1,r20,r19						; Did they change?
++			mftb	r21								; Get the upper time base
++			mr.		r22,r22						; Any time set?
+ 			beq++	chkifuser						; No time set....
+-			bne--	cr1,segtb						; Timebase ticked, get them again...
+-			
+-			subfc	r6,r21,r23						; Subtract current from qact time
+-			li		r0,0							; Make a 0
+-			subfe	r5,r20,r22						; Finish subtract
+-			subfze	r0,r0							; Get a 0 if qact was bigger than current, -1 otherwise
+-			andc.	r12,r5,r0						; Set 0 if qact has passed
+-			andc	r13,r6,r0						; Set 0 if qact has passed
+-			bne		chkifuser						; If high order is non-zero, this is too big for a decrementer
+-			cmplw	r13,r24							; Is this earlier than the decrementer? (logical compare takes care of high bit on)
++			
++			sub		r13,r22,r21						; Subtract current from qact time
++			sradi	r0,r13,63							; Get a 0 if qact was bigger than current, -1 otherwise
++			andc	r13,r13,r0						; Set 0 if qact has passed
++			cmpld	r13,r24							; Is this earlier than the decrementer? (logical compare takes care of high bit on)
+ 			bge++	chkifuser						; No, do not reset decrementer...
+ 			
+ 			mtdec	r13								; Set our value
+ 
+ chkifuser:	bl		EXT(mach_absolute_time)
+-			lwz		r5,ACT_PER_PROC(r28)
++			ld		r5,ACT_PER_PROC(r28)
+ 			addi	r6,r5,PP_PROCESSOR
+-			lwz		r5,KERNEL_TIMER(r6)
+-			lwz		r29,CURRENT_STATE(r6)
++			ld		r4,KERNEL_TIMER(r6)
++			ld		r29,CURRENT_STATE(r6)
+ 			beq--	cr7,chkifuser1					; Skip this if we are going to kernel...
+ 			stw		r18,umwSpace(r28)				; Half-invalidate to force MapUserAddressWindow to reload SRs
+-			addi	r5,r28,USER_TIMER
++			addi	r4,r28,USER_TIMER
+ 			addi	r29,r6,USER_STATE
+ 
+ chkifuser1:	bl		EXT(thread_timer_event)
+-			mr		r5,r29
++			mr		r4,r29
+ 			bl		EXT(state_event)
+ 
+ chkenax:	
+ 
+ #if DEBUG
+-			lwz		r20,SAVact(r27)					; (TEST/DEBUG) Make sure our restore
++			ld		r20,SAVact(r27)					; (TEST/DEBUG) Make sure our restore
+ 			mfsprg	r21, 1							; (TEST/DEBUG) with the current act.
+-			cmpwi	r21,0							; (TEST/DEBUG)
++			cmpdi	r21,0							; (TEST/DEBUG)
+ 			beq--	yeswereok						; (TEST/DEBUG)
+-			cmplw	r21,r20							; (TEST/DEBUG)
++			cmpld	r21,r20							; (TEST/DEBUG)
+ 			beq++	yeswereok						; (TEST/DEBUG)
+ 
+ 			lis		r0,hi16(Choke)					; (TEST/DEBUG) Choke code
+@@ -1585,12 +1552,9 @@ fastpath:	cmplwi	cr3,r0,0x7FF5				; Is this a null fastpath?
+  */
+ 
+ CthreadSetSelfNumber:
+-            lwz     r3,saver3+0(r4)             /* get the TLDP passed in r3 */
+-			lwz		r5,saver3+4(r4)				/* (all 64 bits, in case this is a 64-bit task) */
+-			stw		r3,CTHREAD_SELF+0(r13)		/* Remember it in the activation... */
+-			stw		r5,CTHREAD_SELF+4(r13)
+-			stw		r3,UAW+0(r25)               /* ...and in the per-proc */
+-			stw		r5,UAW+4(r25)
++            ld		r3,saver3(r4)             /* get the TLDP passed in r3 */
++			std		r3,CTHREAD_SELF(r13)		/* Remember it in the activation... */
++			std		r3,UAW(r25)               /* ...and in the per-proc */
+ 
+ 
+ 			.globl	EXT(fastexit)
+@@ -1611,11 +1575,11 @@ fastexutl:	mr		r3,r4						; Pass back savearea
+ checkassist:
+ 			lwz		r0,saveexception(r4)		; Get the exception code
+ 			lwz		r23,savesrr1+4(r4)			; Get the interrupted MSR 
+-			lwz		r26,ACT_MACT_BEDA(r13)		; Get Blue Box Descriptor Area
++			ld		r26,ACT_MACT_BEDA(r13)		; Get Blue Box Descriptor Area
+ 			mtcrf	0x18,r23					; Check what SRR1 says
+ 			lwz		r24,ACT_MACT_BTS(r13)		; Get the table start 
+ 			cmplwi	r0,T_AST					; Check for T_AST trap 
+-			lwz		r27,savesrr0+4(r4)			; Get trapped address 
++			ld		r27,savesrr0(r4)			; Get trapped address 
+ 			crnand	cr1_eq,SRR1_PRG_TRAP_BIT,MSR_PR_BIT	; We need both trap and user state
+ 			sub		r24,r27,r24					; See how far into it we are 
+ 			cror	cr0_eq,cr0_eq,cr1_eq		; Need to bail if AST or not trap or not user state
+@@ -1644,20 +1608,20 @@ exitFromVM:	mr		r30,r4						; Get the savearea
+ 
+ LEXT(retFromVM)
+ 			mfsprg	r10,1						; Get the current activation
+-			lwz		r10,ACT_PER_PROC(r10)		; Get the per_proc block 
++			ld		r10,ACT_PER_PROC(r10)		; Get the per_proc block 
+ 			mr		r8,r3						; Get the activation
+-			lwz		r4,SAVprev+4(r30)			; Pick up the previous savearea
++			ld		r4,SAVprev(r30)			; Pick up the previous savearea
+ 			mr		r3,r30						; Put savearea in proper register for common code
+ 			lwz		r11,SAVflags(r30)			; Get the flags of the current savearea
+ 			rlwinm	r11,r11,0,15,13				; Clear the syscall flag 
+ 			mr		r1,r8
+ 			stw		r11,SAVflags(r3)			; Save back the flags (with reset stack cleared)
+ 
+-			stw		r4,ACT_MACT_PCB(r8)			; Point to the previous savearea (or 0 if none)
++			std		r4,ACT_MACT_PCB(r8)			; Point to the previous savearea (or 0 if none)
+ 
+-			lwz		r5,THREAD_KERNEL_STACK(r1)	; Get the base pointer to the stack
++			ld		r5,THREAD_KERNEL_STACK(r1)	; Get the base pointer to the stack
+ 			addi	r5,r5,KERNEL_STACK_SIZE-FM_SIZE	; Reset to empty 
+-			stw		r5,ACT_MACT_KSP(r8)			; Save the empty stack pointer
++			std		r5,ACT_MACT_KSP(r8)			; Save the empty stack pointer
+ 			b		chkfac						; Go end it all...
+ 
+ 
+@@ -1684,13 +1648,13 @@ LEXT(chandler)									; Choke handler
+ 
+ 			li		r31,0						; Get a 0
+ 			mfsprg	r25,1						; Get the current activation
+-			lwz		r25,ACT_PER_PROC(r25)		; Get the per_proc block 
++			ld		r25,ACT_PER_PROC(r25)		; Get the per_proc block 
+ 			stw		r31,traceMask(0)			; Force tracing off right now
+ 		
+ 		
+ 		
+-			lwz		r1,PP_DEBSTACKPTR(r25)		; Get debug stack pointer
+-			cmpwi	r1,-1						; Are we already choking?
++			ld		r1,PP_DEBSTACKPTR(r25)		; Get debug stack pointer
++			cmpdi	r1,-1						; Are we already choking?
+ 			bne		chokefirst					; Nope...
+ 			
+ chokespin:	addi	r31,r31,1					; Spin and hope for an analyzer connection...				
+@@ -1703,20 +1667,20 @@ chokespin:	addi	r31,r31,1					; Spin and hope for an analyzer connection...
+ 			
+ chokefirst:	li		r0,-1						; Set choke value
+ 			mr.		r1,r1						; See if we are on debug stack yet
+-			lwz		r10,saver1+4(r4)			; 
+-			stw		r0,PP_DEBSTACKPTR(r25)		; Show we are choking
++			ld		r10,saver1(r4)			; 
++			std		r0,PP_DEBSTACKPTR(r25)		; Show we are choking
+ 			bne		chokestart					; We are not on the debug stack yet...
+ 			
+-			lwz		r2,PP_DEBSTACK_TOP_SS(r25)	; Get debug stack top
++			ld		r2,PP_DEBSTACK_TOP_SS(r25)	; Get debug stack top
+ 			sub		r11,r2,r10					; Get stack depth
+ 
+-			cmplwi	r11,KERNEL_STACK_SIZE-FM_SIZE-TRAP_SPACE_NEEDED	; Check if stack pointer is ok			
++			cmpldi	r11,KERNEL_STACK_SIZE-FM_SIZE-TRAP_SPACE_NEEDED	; Check if stack pointer is ok			
+ 			bgt		chokespin					; Bad stack pointer or too little left, just die...
+ 
+ 			subi	r1,r10,FM_REDZONE			; Make a red zone
+ 
+ chokestart:	li		r0,0						; Get a zero
+-			stw		r0,FM_BACKPTR(r1)			; We now have terminated the back chain
++			std		r0,FM_BACKPTR(r1)			; We now have terminated the back chain
+ 
+ 			bl		EXT(SysChoked)				; Call the "C" phase of this
+ 			b		chokespin					; Should not be here so just go spin...
+@@ -1735,7 +1699,7 @@ versave:
+ 			mr.		r23,r23							; (TEST/DEBUG)
+ 			beqlr-									; (TEST/DEBUG)
+ 			mfsprg	r20,1							; Get the current activation
+-			lwz		r20,ACT_PER_PROC(r20)			; Get the per_proc block 
++			ld		r20,ACT_PER_PROC(r20)			; Get the per_proc block 
+ 			lwz		r21,pfAvailable(r20)			; (TEST/DEBUG)
+ 			mr.		r21,r21							; (TEST/DEBUG)
+ 			bnelr+									; (TEST/DEBUG)
+@@ -1773,7 +1737,7 @@ fckxxx:		lwz		r28,THREAD_PSTHRN(r28)			; (TEST/DEBUG) Get next thread
+ 
+ fckgo:		subi	r27,r27,1						; (TEST/DEBUG) Decrement thread count
+ 			lwz		r24,THREAD_TOP_ACT(r28)			; (TEST/DEBUG) Get activation for the thread
+-			lwz		r20,ACT_MACT_PCB(r24)			; (TEST/DEBUG) Get the normal context
++			ld		r20,ACT_MACT_PCB(r24)			; (TEST/DEBUG) Get the normal context
+ 			li		r21,SAVgeneral					; (TEST/DEBUG) Make sure this is all general context
+ 			bl		versavetype						; (TEST/DEBUG) Check the chain
+ 			
+@@ -1824,7 +1788,7 @@ versavetype:
+ 			stw		r22,0(r22)						; (TEST/DEBUG) Lock out more checks
+ 			BREAKPOINT_TRAP							; (TEST/DEBUG) Get into debugger
+ 			
+-versvok:	lwz		r20,SAVprev+4(r20)				; (TEST/DEBUG) Get the previous one
++versvok:	ld		r20,SAVprev(r20)				; (TEST/DEBUG) Get the previous one
+ 			b		versavetype						; (TEST/DEBUG) Go check its type...
+ #endif
+ 
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -3705,7 +3705,9 @@ mapDrainBusy:
+ LEXT(handleDSeg)
+ 
+ 			li		r11,T_DATA_ACCESS			; Change fault to DSI
++			li		r0,0						; Get a zero
+ 			stw		r11,saveexception(r13)		; Change the exception code from seg fault to PTE miss
++			stw		r0,savedsisr(r13)			; A segment fault leaves the DSISR undefined, so forget it all
+ 			b		EXT(handlePF)				; Join common...
+ 
+ 			.align	5
+@@ -4156,7 +4158,8 @@ hpfLoadSeg64:
+ 			cntlzd	r17,r3						; Find a free SLB	
+ 			xor		r12,r12,r4					; Alter the storage key before loading segment table entry
+ 			or		r9,r8,r30					; Form full 64-bit address
+-			cmplwi	r17,63						; Did we find a free SLB entry?		
++			cmplwi	r17,31						; Did we find a free SLB entry?		
++			rldicr	r9,r9,0,35					; Keep the ESID, clear the page and byte
+ 			sldi	r0,r0,63					; Get bit 0 set
+ 			or		r10,r10,r12					; Move in low part and keys
+ 			addi	r17,r17,1					; Skip SLB 0 always
+@@ -4169,7 +4172,7 @@ hpfLoadSeg64:
+ 			addi	r17,r4,pmapSegCacheUse+1	; Select stealee from non-cached slots only
+ 			addi	r4,r4,1						; Set next slot to steal
+ 			slbmfee	r7,r17						; Get the entry that is in the selected spot
+-			subi	r2,r4,63-pmapSegCacheUse	; Force steal to wrap
++			subi	r2,r4,31-pmapSegCacheUse	; Force steal to wrap
+ 			rldicr	r7,r7,0,35					; Clear the valid bit and the rest
+ 			srawi	r2,r2,31					; Get -1 if steal index still in range
+ 			slbie	r7							; Invalidate the in-use SLB entry
+@@ -5309,7 +5312,7 @@ LEXT(hw_map_seg)
+ 			not		r3,r6						; Make valids be 0s
+ 			
+ 			cntlzd	r7,r3						; Find a free SLB	
+-			cmplwi	r7,63						; Did we find a free SLB entry?		
++			cmplwi	r7,31						; Did we find a free SLB entry?		
+ 			
+ 			slbie	r4							; Since this ESID may still be in an SLBE, kill it
+ 
+@@ -5324,7 +5327,7 @@ LEXT(hw_map_seg)
+ 			addi	r7,r2,pmapSegCacheUse+1		; Select stealee from non-cached slots only
+ 			addi	r2,r2,1						; Set next slot to steal
+ 			slbmfee	r3,r7						; Get the entry that is in the selected spot
+-			subi	r8,r2,64-(pmapSegCacheUse+1)	; Force steal to wrap
++			subi	r8,r2,32-(pmapSegCacheUse+1)	; Force steal to wrap
+ 			rldicr	r3,r3,0,35					; Clear the valid bit and the rest
+ 			srawi	r8,r8,31					; Get -1 if steal index still in range
+ 			slbie	r3							; Invalidate the in-use SLB entry
+--- a/osfmk/ppc/interrupt.c
++++ b/osfmk/ppc/interrupt.c
+@@ -78,7 +78,7 @@ struct savearea * interrupt(
+         int type,
+         struct savearea *ssp,
+ 	unsigned int dsisr,
+-	unsigned int dar)
++	addr64_t dar)
+ {
+ 	int	current_cpu;
+ 	struct per_proc_info	*proc_info;
+@@ -126,7 +126,7 @@ struct savearea * interrupt(
+ 			if(thread->machine.qactTimer != 0) {	/* Is the timer set? */
+ 				if (thread->machine.qactTimer <= now) {	/* It is set, has it popped? */
+ 					thread->machine.qactTimer = 0;		/* Clear single shot timer */
+-					if((unsigned int)thread->machine.vmmControl & 0xFFFFFFFE) {	/* Are there any virtual machines? */
++					if((uintptr_t)thread->machine.vmmControl & ~1UL) {	/* Are there any virtual machines? */
+ 						vmm_timer_pop(thread);			/* Yes, check out them out... */
+ 					}
+ 				}
+--- a/osfmk/ppc/trap.c
++++ b/osfmk/ppc/trap.c
+@@ -56,6 +56,7 @@
+ #include <ppc/mappings.h>
+ #include <ppc/Firmware.h>
+ #include <ppc/low_trace.h>
++#include <ppc/lowglobals.h>
+ #include <ppc/Diagnostics.h>
+ #include <ppc/hw_perfmon.h>
+ #include <ppc/fpu_protos.h>
+@@ -146,7 +147,7 @@ struct savearea *trap(int trapno,
+ 	perfCallback fn = perfASTHook;
+ 	if(fn) {
+ 		if(*myast & AST_CHUD_ALL) {
+-			fn(trapno, ssp, dsisr, (unsigned int)dar);
++			fn(trapno, ssp, dsisr, dar);
+ 		}
+ 	} else {
+ 		*myast &= ~AST_CHUD_ALL;
+@@ -154,12 +155,12 @@ struct savearea *trap(int trapno,
+ 
+ 	fn = perfTrapHook;
+ 	if(fn) {							/* Is there a hook? */
+-		if(fn(trapno, ssp, dsisr, (unsigned int)dar) == KERN_SUCCESS) return ssp;	/* If it succeeds, we are done... */
++		if(fn(trapno, ssp, dsisr, dar) == KERN_SUCCESS) return ssp;	/* If it succeeds, we are done... */
+ 	}
+ 
+ #if CONFIG_DTRACE
+ 	if(tempDTraceTrapHook) {							/* Is there a hook? */
+-		if(tempDTraceTrapHook(trapno, ssp, dsisr, (unsigned int)dar) == KERN_SUCCESS) return ssp;	/* If it succeeds, we are done... */
++		if(tempDTraceTrapHook(trapno, ssp, dsisr, dar) == KERN_SUCCESS) return ssp;	/* If it succeeds, we are done... */
+ 	}
+ #endif
+ 
+@@ -245,7 +246,7 @@ struct savearea *trap(int trapno,
+ 			}
+ 			KERNEL_DEBUG_CONSTANT(
+ 				MACHDBG_CODE(DBG_MACH_EXCP_ALNG, 0) | DBG_FUNC_NONE,
+-				(int)ssp->save_srr0 - 4, (int)dar, (int)dsisr, (int)ssp->save_lr, 0);
++				(uintptr_t)ssp->save_srr0 - 4, (uintptr_t)dar, dsisr, (uintptr_t)ssp->save_lr, 0);
+ 			break;
+ 
+ 		case T_EMULATE:
+@@ -258,7 +259,7 @@ struct savearea *trap(int trapno,
+ 
+ 			KERNEL_DEBUG_CONSTANT(
+ 				MACHDBG_CODE(DBG_MACH_EXCP_EMUL, 0) | DBG_FUNC_NONE,
+-				(int)ssp->save_srr0 - 4, (int)((savearea_comm *)ssp)->save_misc2, (int)dsisr, (int)ssp->save_lr, 0);
++				(uintptr_t)ssp->save_srr0 - 4, (uintptr_t)((savearea_comm *)ssp)->save_misc2, dsisr, (uintptr_t)ssp->save_lr, 0);
+ 			break;
+ 
+ 
+@@ -312,7 +313,7 @@ struct savearea *trap(int trapno,
+ 
+ 			if(intr) ml_set_interrupts_enabled(TRUE);	/* Enable if we were */
+ 			
+-			if(((dar >> 28) < 0xE) | ((dar >> 28) > 0xF))  {	/* User memory window access? */
++			if((dar - lowGlo.lgUMWvaddr) >= 0x20000000ULL)  {	/* User memory window access? */
+ 			
+ 				offset = (vm_map_offset_t)dar;				/* Set the failing address */
+ 				map = kernel_map;						/* No, this is a normal kernel access */
+@@ -522,7 +523,7 @@ struct savearea *trap(int trapno,
+ 				
+ 				KERNEL_DEBUG_CONSTANT(
+ 					MACHDBG_CODE(DBG_MACH_EXCP_ALNG, 0) | DBG_FUNC_NONE,
+-					(int)ssp->save_srr0 - 4, (int)dar, (int)dsisr, (int)ssp->save_lr, 0);
++					(uintptr_t)ssp->save_srr0 - 4, (uintptr_t)dar, dsisr, (uintptr_t)ssp->save_lr, 0);
+ 				
+ 				if(ssp->save_hdr.save_misc3) {			/* Was it a handled exception? */
+ 					exception = EXC_BAD_ACCESS;			/* Yes, throw exception */
+@@ -541,7 +542,7 @@ struct savearea *trap(int trapno,
+ 	
+ 				KERNEL_DEBUG_CONSTANT(
+ 					MACHDBG_CODE(DBG_MACH_EXCP_EMUL, 0) | DBG_FUNC_NONE,
+-					(int)ssp->save_srr0 - 4, (int)((savearea_comm *)ssp)->save_misc2, (int)dsisr, (int)ssp->save_lr, 0);
++					(uintptr_t)ssp->save_srr0 - 4, (uintptr_t)((savearea_comm *)ssp)->save_misc2, dsisr, (uintptr_t)ssp->save_lr, 0);
+ 				break;
+ 	
+ 			case T_TRACE:			/* Real PPC chips */
+@@ -772,7 +773,7 @@ extern int pmdebug;
+ int syscall_trace(int retval, struct savearea *ssp)
+ {
+ 	int i, argc;
+-	int kdarg[3];
++	uintptr_t kdarg[3];
+ /* Always prepare to trace mach system calls */
+ 
+ 	kdarg[0]=0;
+@@ -785,9 +786,9 @@ int syscall_trace(int retval, struct savearea *ssp)
+ 		argc = 3;
+ 	
+ 	for (i=0; i < argc; i++)
+-		kdarg[i] = (int)*(&ssp->save_r3 + i);
++		kdarg[i] = (uintptr_t)*(&ssp->save_r3 + i);
+ 	
+-	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_EXCP_SC, (-(ssp->save_r0))) | DBG_FUNC_START,
++	KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_EXCP_SC, (-((unsigned int)ssp->save_r0))) | DBG_FUNC_START,
+ 		kdarg[0], kdarg[1], kdarg[2], 0, 0);
+ 
+ 	return retval;
+@@ -988,7 +989,7 @@ thread_syscall_return(
+ 
+ 	if (kdebug_enable && ((unsigned int)regs->save_r0 & 0x80000000)) {
+ 	  /* Mach trap */
+-	  KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_EXCP_SC,(-(regs->save_r0))) | DBG_FUNC_END,
++	  KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_EXCP_SC,(-((unsigned int)regs->save_r0))) | DBG_FUNC_END,
+ 		       ret, 0, 0, 0, 0);
+ 	}	    
+         regs->save_r3 = ret;
+--- a/osfmk/ppc/trap.h
++++ b/osfmk/ppc/trap.h
+@@ -60,7 +60,7 @@
+ /* maximum number of arguments to a syscall trap */
+ #define NARGS	12
+ /* Size to reserve in frame for arguments - first 8 are in registers */
+-#define ARG_SIZE FM_ALIGN((NARGS-8)*4)
++#define ARG_SIZE FM_ALIGN((NARGS-8)*8)
+ #define MUNGE_ARGS_SIZE FM_ALIGN(8*8)
+ 
+ /*
+@@ -92,7 +92,7 @@ extern volatile perfCallback perfIntHook;
+ extern struct savearea* interrupt(int intno,
+ 					 struct savearea *ss,
+ 					 unsigned int dsisr,
+-					 unsigned int dar);
++					 addr64_t dar);
+ 
+ extern int			syscall_error(int exception,
+ 					      int64_t code,

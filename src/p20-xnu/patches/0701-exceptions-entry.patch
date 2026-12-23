@@ -1,0 +1,1209 @@
+Exceptions, the first level, in 64 bits: the vectors, the entry that fills a savearea, the return from it, the emulation of
+instructions. All 64 bits of the registers were saved before; now what is a pointer is loaded whole, and the frames are those of
+the 64-bit ABI. The code for processors without 64 bits stays where it was and is never taken: every processor of the table has
+pf64Bit.
+xcpTable and a64BranchTable hold addresses of 64 bits. The linker reads the addend of a 32-bit pointer to a local label of a
+64-bit object wrongly ("32-bit absolute address out of range"), so no table of code addresses is one of .long.
+Carried over from the 32-bit kernel's patches for the POWER8, with their reasons there (src/p6-xnu/patches):
+  0301  illegal instructions from 0xE40, VSX unavailable from 0xF40
+  0302  hypervisor maintenance, decrementer and doorbell; their fields of the per_proc and counters
+  0303  the denormal assist at 0x1500
+  0401  a program's dcbz of 32 bytes, the half in Emulate64.s
+  0901  PPR, AMR and PURR saved and given back, by places that patch_table fills on a POWER8; so does the nap's
+  1202  the end of a nap at the reset vector
+  1301  LPCR[LPES] in start.s, so that external interrupts use SRR0 and SRR1; LPCR[PECE] for the nap
+ppc/asm.h has the numbers of the registers these need.
+--- a/osfmk/ppc/Emulate64.s
++++ b/osfmk/ppc/Emulate64.s
+@@ -84,6 +84,26 @@ LEXT(Emulate64)
+ a64HandleProgramInt:
+         rlwinm.	r0,r29,0,SRR1_PRG_ILL_INS_BIT,SRR1_PRG_ILL_INS_BIT	// illegal opcode?
+         beq		a64PassAlong					// No, must have been trap or priv violation etc
++
++// A program's 32-byte dcbz, which this processor would do to 128 bytes: pmap.c has put primary opcode 5 for its 31.
++// The word read here may again be the true one, when the page was written since.
++
++        rlwinm	r5,r20,0,21,10					// all but the registers' two fields
++        rlwinm	r6,r29,0,MSR_PR_BIT,MSR_PR_BIT	// was it a program?
++        xoris	r3,r5,0x1400					// opcode 5 gone...
++        xoris	r4,r5,0x7C00					// ...or opcode 31
++        cmplwi	cr0,r3,0x07EC					// the replaced word?
++        cmplwi	cr1,r4,0x07EC					// the true one?
++        cmplwi	cr4,r6,0
++        cror	cr0_eq,cr0_eq,cr1_eq
++        crandc	cr0_eq,cr0_eq,cr4_eq			// only of a program
++        bne++	a64NotDcbz32
++        rlwinm	r20,r20,0,6,31					// make it dcbz again
++        oris	r20,r20,0x7C00
++        crset	kAlignment						// and do it as after an alignment exception
++        b		a64GotInstruction
++
++a64NotDcbz32:
+         rlwinm	r3,r20,6,26,31					// right justify opcode field (bits 0-5)
+         rlwinm	r4,r20,31,22,31					// right justify extended opcode field (bits 21-30)
+         cmpwi	cr0,r3,31						// X-form?
+@@ -326,7 +346,8 @@ a64GotInstruction:					// here from program interrupt with instruction in r20
+         xor		r17,r17,r30			// bit 29 ("B") of hash is xor(bit29,bit30)
+         addi	r10,r10,lo16(a64BranchTable)
+         or		r12,r12,r11			// r12 <- (RB) or displacement, as appropriate
+-        lwzx	r30,r10,r17			// get address from branch table
++        add		r17,r17,r17			// an address has 8 bytes
++        ldx		r30,r10,r17			// get address from branch table
+         mtcrf	0x01,r21			// move opcode bits 28-31 to CR7
+         sradi	r15,r29,32			// propogate SF bit from SRR1 (MSR_SF, which is bit 0)
+         andc	r18,r18,r24			// r18 <- (RA|0)
+@@ -921,37 +942,37 @@ a64Redrive:
+ // This is the branch table, indexed by the "AAAAB" opcode hash.
+ 
+ a64BranchTable:
+-        .long	a64LwzLwzxLwarx		// 00000  lwz[u], lwzx[u], lwarx
+-        .long	a64Ldx				// 00001  ldx[u]
+-        .long	a64PassAlong		// 00010  ldarx 	(never emulate these)
+-        .long	a64PassAlong		// 00011
+-        .long	a64StwStwx			// 00100  stw[u], stwx[u]
+-        .long	a64StdxStwcx		// 00101  stdx[u], stwcx
+-        .long	a64PassAlong		// 00110
+-        .long	a64PassAlong		// 00111  stdcx		(never emulate these)
+-        .long	a64LhzLhzx			// 01000  lhz[u], lhzx[u]
+-        .long	a64PassAlong		// 01001
+-        .long	a64LhaLhax			// 01010  lha[u], lhax[u]
+-        .long	a64Lwax				// 01011  lwax[u]
+-        .long	a64SthSthx			// 01100  sth[u], sthx[u]
+-        .long	a64PassAlong		// 01101
+-        .long	a64LmwStmw			// 01110  lmw, stmw
+-        .long	a64PassAlong		// 01111
+-        .long	a64LfsLfsx			// 10000  lfs[u], lfsx[u]
+-        .long	a64LswxLwbrx		// 10001  lswx, lwbrx
+-        .long	a64LfdLfdx			// 10010  lfd[u], lfdx[u]
+-        .long	a64Lswi				// 10011  lswi
+-        .long	a64StfsStfsx		// 10100  stfs[u], stfsx[u]
+-        .long	a64StswxStwbrx		// 10101  stswx, stwbrx
+-        .long	a64StfdStfdx		// 10110  stfd[u], stfdx[u]
+-        .long	a64Stswi			// 10111  stswi
+-        .long	a64PassAlong		// 11000
+-        .long	a64Lhbrx			// 11001  lhbrx
+-        .long	a64LdLwa			// 11010  ld[u], lwa
+-        .long	a64PassAlong		// 11011
+-        .long	a64PassAlong		// 11100
+-        .long	a64Sthbrx			// 11101  sthbrx
+-        .long	a64StdStfiwx		// 11110  std[u], stfiwx
+-        .long	a64DcbzDcbz128		// 11111  dcbz, dcbz128
++        .quad	a64LwzLwzxLwarx		// 00000  lwz[u], lwzx[u], lwarx
++        .quad	a64Ldx				// 00001  ldx[u]
++        .quad	a64PassAlong		// 00010  ldarx 	(never emulate these)
++        .quad	a64PassAlong		// 00011
++        .quad	a64StwStwx			// 00100  stw[u], stwx[u]
++        .quad	a64StdxStwcx		// 00101  stdx[u], stwcx
++        .quad	a64PassAlong		// 00110
++        .quad	a64PassAlong		// 00111  stdcx		(never emulate these)
++        .quad	a64LhzLhzx			// 01000  lhz[u], lhzx[u]
++        .quad	a64PassAlong		// 01001
++        .quad	a64LhaLhax			// 01010  lha[u], lhax[u]
++        .quad	a64Lwax				// 01011  lwax[u]
++        .quad	a64SthSthx			// 01100  sth[u], sthx[u]
++        .quad	a64PassAlong		// 01101
++        .quad	a64LmwStmw			// 01110  lmw, stmw
++        .quad	a64PassAlong		// 01111
++        .quad	a64LfsLfsx			// 10000  lfs[u], lfsx[u]
++        .quad	a64LswxLwbrx		// 10001  lswx, lwbrx
++        .quad	a64LfdLfdx			// 10010  lfd[u], lfdx[u]
++        .quad	a64Lswi				// 10011  lswi
++        .quad	a64StfsStfsx		// 10100  stfs[u], stfsx[u]
++        .quad	a64StswxStwbrx		// 10101  stswx, stwbrx
++        .quad	a64StfdStfdx		// 10110  stfd[u], stfdx[u]
++        .quad	a64Stswi			// 10111  stswi
++        .quad	a64PassAlong		// 11000
++        .quad	a64Lhbrx			// 11001  lhbrx
++        .quad	a64LdLwa			// 11010  ld[u], lwa
++        .quad	a64PassAlong		// 11011
++        .quad	a64PassAlong		// 11100
++        .quad	a64Sthbrx			// 11101  sthbrx
++        .quad	a64StdStfiwx		// 11110  std[u], stfiwx
++        .quad	a64DcbzDcbz128		// 11111  dcbz, dcbz128
+ 
+ 
+--- a/osfmk/ppc/asm.h
++++ b/osfmk/ppc/asm.h
+@@ -187,8 +187,15 @@
+ #define hrmor		313
+ #define hsrr0		314
+ #define hsrr1		315
++#define amr			29
++#define iamr		61
++#define uamor		157
++#define purr		309
+ #define lpcr		318
+ #define lpidr		319
++#define hmer		336
++#define hmeer		337
++#define ppr			896
+ 
+ #define ummcra_gp	770
+ #define upmc1_gp	771
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -206,7 +206,8 @@ struct hwCtrs {
+ 	unsigned int	hwrsvd14;				/* Reserved */
+ 	unsigned int 	hwhdec;					/* 0B4 Hypervisor decrementer */
+ 
+-	unsigned int	hwspare0[11];			/* 0B8 Reserved */
++	unsigned int	hwhdbell;				/* 0B8 Hypervisor doorbell */
++	unsigned int	hwspare0[10];			/* 0BC Reserved */
+ 	unsigned int	hwspare0a;				/* 0E4 Reserved */
+ 	unsigned int	hwspare0b;				/* 0E8 Reserved */
+ 	unsigned int	hwspare0c;				/* 0EC Reserved */
+@@ -536,7 +537,15 @@ struct per_proc_info {
+ 	pmsd			pms;					/* Power Management Stepper control */
+ 	unsigned int	pprsvd0AC0[16];			/* Reserved */
+ /*								   - B00 */
+-	uint32_t		pprsvd0B00[16];			/* Reserved */
++	addr64_t		hvR11;					/* R11 of what an interruption with HSRR0 and HSRR1 came to */
++	addr64_t		hvR12;					/* Its R12 */
++	uint32_t		hvCR;					/* Its CR */
++	uint32_t		hvrsvd;					/* Reserved */
++	uint64_t		hvHmer;					/* Every bit a hypervisor maintenance interruption found in HMER */
++	uint64_t		hvHmerOff;				/* Those that could not be cleared, turned off in HMEER */
++	addr64_t		hvMaintPC;				/* Where the last of them came */
++	uint64_t		exitPurr;				/* PURR when the kernel was last left, POWER8 */
++	uint32_t		pprsvd0B38[2];			/* Reserved */
+ 	
+ 	unsigned int	pprsvd0B40[304];		/* Reserved out to next page boundary */
+ /*								   - 1000 */
+@@ -696,7 +705,9 @@ extern resethandler_t ResetHandler;
+ #endif
+ 
+ /* ResetHandler lies in low memory, right below the reset vector */
++#ifndef	RESET_HANDLER_REAL				/* assym.s has it too */
+ #define	RESET_HANDLER_REAL	0xE8
++#endif
+ 
+ #define	RESET_HANDLER_NULL	0x0
+ #define	RESET_HANDLER_START	0x1
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -37,6 +37,7 @@
+ #include <ppc/asm.h>
+ #include <ppc/proc_reg.h>
+ #include <ppc/exception.h>
++#include <ppc/spec_reg.h>
+ #include <ppc/Performance.h>
+ #include <ppc/savearea.h>
+ #include <mach/ppc/vm_param.h>
+@@ -72,27 +73,30 @@ baseR:												/* Used so we have more readable code */
+ ;			always the case until the previous reset is handled (i.e., we have exited
+ ;			from the debugger).
+ ;
+-			. = 0xf0
++			. = 0xe8
+ 			.globl	EXT(ResetHandler)
+ EXT(ResetHandler):
+-			.long	0x0
+-			.long	0x0
+-			.long	0x0
++			.long	0,0								; type, and nothing
++			.quad	0								; Pointer: call_paddr
++			.quad	0								; Pointer: arg__paddr
+ 
+ 			. = 0x100
+ .L_handler100:
+ 			mtsprg	2,r13			/* Save R13 */
+ 			mtsprg	3,r11			/* Save R11 */
+-			lwz		r13,lo16(EXT(ResetHandler)-EXT(ExceptionVectorsStart)+RESETHANDLER_TYPE)(br0)	; Get reset type
+ 			mfcr	r11
++			mfsrr1	r13								; Get the SRR1
++			rlwinm.	r13,r13,0,14,15					; Bits 46 and 47, did this end a power saving mode?
++			bne--	rxNapEnd						; Yes, see about it, before a reset type meant for another processor...
++rxNoNap:	lwz		r13,lo16(EXT(ResetHandler)-EXT(ExceptionVectorsStart)+RESETHANDLER_TYPE)(br0)	; Get reset type
+ 			cmpi	cr0,r13,RESET_HANDLER_START
+ 			bne		resetexc
+ 
+ 			li		r11,RESET_HANDLER_NULL
+ 			stw		r11,lo16(EXT(ResetHandler)-EXT(ExceptionVectorsStart)+RESETHANDLER_TYPE)(br0)	; Clear reset type
+ 
+-			lwz		r4,lo16(EXT(ResetHandler)-EXT(ExceptionVectorsStart)+RESETHANDLER_CALL)(br0)
+-			lwz		r3,lo16(EXT(ResetHandler)-EXT(ExceptionVectorsStart)+RESETHANDLER_ARG)(br0)
++			ld		r4,lo16(EXT(ResetHandler)-EXT(ExceptionVectorsStart)+RESETHANDLER_CALL)(br0)
++			ld		r3,lo16(EXT(ResetHandler)-EXT(ExceptionVectorsStart)+RESETHANDLER_ARG)(br0)
+ 			mtlr	r4
+ 			blr
+ 
+@@ -153,9 +157,17 @@ LEXT(extPatchMCK)									; This is patched to a nop for 64-bit
+ 			b		h200aaa							; Skip 64-bit code... 
+ 
+ ;
+-;			Fall through here for 970 MCKs.
++;			Fall through here for 970 MCKs.  A POWER8 only passes it on: it flushes and reloads its caches and ERATs itself after an
++;			error in them, and its HID4 has no flash invalidate.
+ ;
+ 
++			mfcr	r13								; Save the CR
++			mfsprg	r11,0							; Get the per_proc
++			lwz		r11,pfAvailable(r11)			; Get the feature flags
++			mtcrf	0x02,r11						; Put the one we need in the CR
++			bt		pfPower8b,notDCache				; POWER8, restore the CR and join common...
++			mtcrf	255,r13							; Restore CRs
++
+ 			li		r11,1							; ?
+ 			sldi	r11,r11,32+3					; ?
+ 			mfspr	r13,hid4						; ?
+@@ -322,6 +334,17 @@ notDCache:	mtcrf	255,r13							; Restore CRs
+ 			li		r11,T_DECREMENTER				/* Set 'rupt code */
+ 			b		.L_exception_entry				/* Join common... */
+ 
++/*
++ *			Hypervisor decrementer - nothing here uses it
++ */
++
++			. = 0x980
++.L_handler980:
++			mtspr	hsprg1,r13						; Save R13, not in an SPRG: this can come to any code
++			mfsprg	r13,0							; Get the per_proc
++			std		r11,hvR11(r13)					; Save R11
++			b		hvDecr          				; There is no room for the rest before the next vector
++
+ /*
+  * 			I/O controller interface error - MACH does not use this
+  */
+@@ -417,6 +440,38 @@ notDCache:	mtcrf	255,r13							; Restore CRs
+ 			li		r11,T_FP_ASSIST					/* Set 'rupt code */
+ 			b		.L_exception_entry				/* Join common... */
+ 
++/*
++ *			Hypervisor emulation assistance - an illegal instruction, on a processor that sends it here and not to 0x700
++ */
++
++			. = 0xE40
++.L_handlerE40:
++			mtsprg	2,r13							; Save R13
++			mtsprg	3,r11							; Save R11
++			b		hvIllegal						; There is no room for the rest before the next vector
++
++/*
++ *			Hypervisor maintenance
++ */
++
++			. = 0xE60
++.L_handlerE60:
++			mtspr	hsprg1,r13						; Save R13, not in an SPRG: this can come to any code
++			mfsprg	r13,0							; Get the per_proc
++			std		r11,hvR11(r13)					; Save R11
++			b		hvMaint         				; There is no room for the rest before the next vector
++
++/*
++ *			Directed hypervisor doorbell - nothing here sends one
++ */
++
++			. = 0xE80
++.L_handlerE80:
++			mtspr	hsprg1,r13						; Save R13, not in an SPRG: this can come to any code
++			mfsprg	r13,0							; Get the per_proc
++			std		r11,hvR11(r13)					; Save R11
++			b		hvDbell         				; There is no room for the rest before the next vector
++
+ 
+ /*
+  *			Performance monitor interruption
+@@ -441,6 +496,20 @@ VMXhandler:
+ 			li		r11,T_VMX						/* Set 'rupt code */
+ 			b		.L_exception_entry				/* Join common... */
+ 
++/*
++ *			VSX unavailable - VSX is off for all, as we do not save its registers: an illegal instruction
++ */
++
++			. = 0xF40
++.L_handlerF40:
++			mtsprg	2,r13							; Save R13
++			mtsprg	3,r11							; Save R11
++			mfsrr1	r11								; Get the interrupted MSR
++			oris	r11,r11,hi16(MASK(SRR1_PRG_ILL_INS))	; Say that the instruction is illegal
++			mtsrr1	r11								; Where a program interruption has it
++			li		r11,T_PROGRAM|T_FAM				; Set program interruption code
++			b		.L_exception_entry				; Join common...
++
+ 	
+ 
+ ;
+@@ -505,15 +574,15 @@ VMXhandler:
+ 
+ 
+ /*
+- * 			Soft Patch
++ * 			Soft Patch - on a POWER8 a denormalized number in a register whose instruction cannot take it
+  */
+ 
+ 			. = 0x1500
+ .L_handler1500:
+-			mtsprg	2,r13							/* Save R13 */
+-			mtsprg	3,r11							/* Save R11 */
+-			li		r11,T_SOFT_PATCH				/* Set 'rupt code */
+-			b		.L_exception_entry				/* Join common... */
++			mtspr	hsprg1,r13						; Save R13, not in an SPRG: this can come to any code
++			mfsprg	r13,0							; Get the per_proc
++			std		r11,hvR11(r13)					; Save R11
++			b		hvSoftPatch						; The rest is with the others of its kind
+ 
+ ;
+ ; 			Altivec Java Mode Assist interrupt or Maintenace interrupt
+@@ -552,6 +621,146 @@ VMXhandler:
+  * There is now a large gap of reserved traps
+  */
+ 
++/*
++ *			The parts of the handlers above that have no room at their vectors
++ */
++
++			. = 0x1900
++
++;
++;			An illegal instruction from 0xE40. HSRR0 and HSRR1 have what SRR0 and SRR1 have at 0x700, but for the reason.
++;			R13 and R11 are saved already.
++;
++
++hvIllegal:	mfspr	r13,hsrr0						; Get the address of the instruction
++			mfspr	r11,hsrr1						; Get the interrupted MSR
++			mtsrr0	r13								; Hand on the address
++			oris	r11,r11,hi16(MASK(SRR1_PRG_ILL_INS))	; Say that the instruction is illegal
++			mtsrr1	r11								; Hand on the MSR
++			li		r11,T_PROGRAM|T_FAM				; Set program interruption code
++			b		.L_exception_entry				; Join common...
++
++;
++;			The interruptions that have HSRR0 and HSRR1 and are not ours to pass up. They can come to any code, also where SRR0,
++;			SRR1, SPRG2, SPRG3 or the savearea of another interruption are in use, so they touch none of these and return by
++;			themselves. Here R13 is saved in HSPRG1 and points to the per_proc, R11 is saved in hvR11, and external
++;			interruptions are off, so that none of them comes to another.
++;
++
++;			Hypervisor decrementer: a positive value ends the exception
++
++hvDecr:		lwz		r11,hwhdec(r13)					; Get the count of these
++			addi	r11,r11,1						; Count this one
++			stw		r11,hwhdec(r13)					; Save it
++			lis		r11,0x7FFF						; Get the farthest time
++			ori		r11,r11,0xFFFF					; And its low half
++			mtspr	hdec,r11						; Not again before that
++			b		hvReturn11						; Go back...
++
++;			Directed hypervisor doorbell: the exception ended when the interruption was taken
++
++hvDbell:	lwz		r11,hwhdbell(r13)				; Get the count of these
++			addi	r11,r11,1						; Count this one
++			stw		r11,hwhdbell(r13)				; Save it
++			b		hvReturn11						; Go back...
++
++;			Hypervisor maintenance: keep the cause and clear it. The bits of HMER stay until they are cleared, and mtspr ands
++;			into it, so that a bit that comes meanwhile is kept for the next interruption. A bit that does not go
++;			would bring us here without end: its source is turned off.
++
++hvMaint:	mfcr	r11								; Get the CR
++			std		r12,hvR12(r13)					; Save R12
++			stw		r11,hvCR(r13)					; Save the CR
++			lwz		r11,hwMaintenances(r13)			; Get the count of these
++			addi	r11,r11,1						; Count this one
++			stw		r11,hwMaintenances(r13)			; Save it
++			mfspr	r11,hsrr0						; Get where it came
++			std		r11,hvMaintPC(r13)				; Remember it
++			mfspr	r11,hmer						; Get the causes
++			ld		r12,hvHmer(r13)					; Get those we had before
++			or		r12,r12,r11						; Add these
++			std		r12,hvHmer(r13)					; Remember them
++			nor		r12,r11,r11						; All bits but the causes
++			mtspr	hmer,r12						; Clear the causes
++			isync									; Make sure of it
++hvMaintLook:
++			mfspr	r12,hmer						; Look again
++			and.	r12,r12,r11						; Is one of them still there?
++			beq++	hvMaintDone						; No, as it should be...
++			ld		r11,hvHmerOff(r13)				; Get those turned off before
++			or		r11,r11,r12						; Add these
++			std		r11,hvHmerOff(r13)				; Remember them
++			mfspr	r11,hmeer						; Get the sources that are on
++			andc	r11,r11,r12						; Take these out
++			mtspr	hmeer,r11						; They come no more
++hvMaintDone:
++			ld		r12,hvR12(r13)					; Restore R12
++
++;			The way back
++
++hvReturn:	lwz		r11,hvCR(r13)					; Get the CR
++			mtcrf	255,r11							; Restore it
++hvReturn11:	ld		r11,hvR11(r13)					; Restore R11
++			mfspr	r13,hsprg1						; Restore R13
++			.long	0x4C000224						; hrfid: back to where we came from
++
++;			Soft patch. HSRR1[43] says that a source register has a denormalized number in the form a load leaves it in. A copy of
++;			the register onto itself puts it into the form every instruction takes. It is done for all 64 registers, which spares
++;			us the decoding of the instruction, and changes no value. Then the instruction runs again: HSRR0 is behind it.
++
++#define vsrAgain(n) (0xF0000780|(((n)&31)*0x00210800)|(((n)>>5)*7))
++
++hvSoftPatch:
++			mfcr	r11								; Get the CR
++			stw		r11,hvCR(r13)					; Save it
++			mfspr	r11,hsrr1						; Get the reason
++			andis.	r11,r11,0x0010					; Is it a denormalized number?
++			beq--	hvSoftOther						; No, we do not know what it is...
++			lwz		r11,hwSoftPatches(r13)			; Get the count of these
++			addi	r11,r11,1						; Count this one
++			stw		r11,hwSoftPatches(r13)			; Save it
++			mfmsr	r11								; Get our MSR
++			oris	r11,r11,hi16(MASK(MSR_VEC)|0x00800000)	; Vectors and VSX (MSR[40]) on
++			ori		r11,r11,lo16(MASK(MSR_FP))		; Floating point too
++			mtmsrd	r11								; For us alone, the way back has the old MSR
++			isync									; Make sure of it
++			.long	vsrAgain(0),vsrAgain(1),vsrAgain(2),vsrAgain(3)	; xvcpsgndp vsN,vsN,vsN for each of the 64
++			.long	vsrAgain(4),vsrAgain(5),vsrAgain(6),vsrAgain(7)
++			.long	vsrAgain(8),vsrAgain(9),vsrAgain(10),vsrAgain(11)
++			.long	vsrAgain(12),vsrAgain(13),vsrAgain(14),vsrAgain(15)
++			.long	vsrAgain(16),vsrAgain(17),vsrAgain(18),vsrAgain(19)
++			.long	vsrAgain(20),vsrAgain(21),vsrAgain(22),vsrAgain(23)
++			.long	vsrAgain(24),vsrAgain(25),vsrAgain(26),vsrAgain(27)
++			.long	vsrAgain(28),vsrAgain(29),vsrAgain(30),vsrAgain(31)
++			.long	vsrAgain(32),vsrAgain(33),vsrAgain(34),vsrAgain(35)
++			.long	vsrAgain(36),vsrAgain(37),vsrAgain(38),vsrAgain(39)
++			.long	vsrAgain(40),vsrAgain(41),vsrAgain(42),vsrAgain(43)
++			.long	vsrAgain(44),vsrAgain(45),vsrAgain(46),vsrAgain(47)
++			.long	vsrAgain(48),vsrAgain(49),vsrAgain(50),vsrAgain(51)
++			.long	vsrAgain(52),vsrAgain(53),vsrAgain(54),vsrAgain(55)
++			.long	vsrAgain(56),vsrAgain(57),vsrAgain(58),vsrAgain(59)
++			.long	vsrAgain(60),vsrAgain(61),vsrAgain(62),vsrAgain(63)
++			mfspr	r11,hsrr0						; Get the address behind the instruction
++			addi	r11,r11,-4						; That of the instruction
++			mtspr	hsrr0,r11						; It runs again
++			b		hvReturn						; Go back...
++
++;			A soft patch for another reason: hand it on, it ends with a message
++
++hvSoftOther:
++			lwz		r11,hvCR(r13)					; Get the CR
++			mtcrf	255,r11							; Restore it
++			mfspr	r11,hsrr0						; Get the address
++			mtsrr0	r11								; Hand it on
++			mfspr	r11,hsrr1						; Get the MSR
++			mtsrr1	r11								; Hand it on
++			ld		r11,hvR11(r13)					; Get the interrupted R11
++			mtsprg	3,r11							; Save it where the common code has it
++			mfspr	r13,hsprg1						; Get the interrupted R13
++			mtsprg	2,r13							; The same
++			li		r11,T_SOFT_PATCH				; Set 'rupt code
++			b		.L_exception_entry				; Join common...
++
+ /*
+  * 			Instrumentation interruption
+  */
+@@ -569,7 +778,7 @@ VMXhandler:
+ 			.align	ALIGN
+ 			.globl	EXT(exception_entry)
+ EXT(exception_entry):
+-			.long	.L_exception_entry-EXT(ExceptionVectorsStart) /* phys addr of fn */
++			.quad	.L_exception_entry-EXT(ExceptionVectorsStart) /* phys addr of fn */
+ 				
+ 			VECTOR_SEGMENT
+ 
+@@ -1061,19 +1270,19 @@ uftct64:	std		r20,tempr0(r11)					; Save some work registers
+ ;
+ 
+ 			li		r23,trcWork						; Get the trace work area address
+-			lwz		r21,traceStart(0)				; Get the start of trace table
+-			lwz		r22,traceEnd(0)					; Get end of trace table
++			ld		r21,traceStart(0)				; Get the start of trace table
++			ld		r22,traceEnd(0)					; Get end of trace table
+ 			
+ 			beq--	ctdisa64						; Leave because tracing is disabled...					
+ 
+-ctgte64:	lwarx	r20,0,r23						; Get and reserve the next slot to allocate
++ctgte64:	ldarx	r20,0,r23						; Get and reserve the next slot to allocate
+ 			addi	r24,r20,LTR_size				; Point to the next trace entry
+-			cmplw	r24,r22							; Do we need to wrap the trace table?
++			cmpld	r24,r22							; Do we need to wrap the trace table?
+ 			bne++	ctgte64s						; No wrap, we got us a trace entry...
+ 			
+ 			mr		r24,r21							; Wrap back to start
+ 
+-ctgte64s:	stwcx.	r24,0,r23						; Try to update the current pointer
++ctgte64s:	stdcx.	r24,0,r23						; Try to update the current pointer
+ 			bne--	ctgte64							; Collision, try again...
+ 			
+ #if ESPDEBUG
+@@ -1581,6 +1790,42 @@ xcp32xit:	mr		r14,r11							; Save the interrupt code across the call
+ 
+ 			b		xcpCommon						; Go join the common interrupt processing...
+ 
++;
++;
++;			A POWER8 comes here from its reset vector when something ends the nap of machine_idle.  Nothing was interrupted.
++;			R11 has the CR for the way back.  The stack pointer and the MSR to go on with are in hsprg1 and hsprg0, which nap keeps.
++;
++
++			.align	5
++
++rxNapEnd:	mfpvr	r13								; We may have no per_proc yet, so ask the processor
++			srwi	r13,r13,16						; Get the version alone
++			cmplwi	r13,PROCESSOR_VERSION_POWER8	; Is it one POWER8...
++			cmplwi	cr1,r13,PROCESSOR_VERSION_POWER8E	; or the other?
++			cror	cr0_eq,cr0_eq,cr1_eq			; Either will do
++			bne--	rxNoNap							; No, a 970 only sleeps this way, treat it as any reset...
++
++			mfsprg	r12,0							; Get the per_proc
++			lwz		r11,pfAvailable(r12)			; Get the features
++			ld		r10,UAW(r12)					; Get the User Assist DoubleWord
++			mtsprg	2,r11							; Restore sprg2
++			mtsprg	3,r10							; Set the UAW in sprg3
++
++			mftb	r7								; Get the timebase
++			ld		r6,napStamp(r12)				; Pick up nap stamp
++			ld		r8,napTotal(r12)				; Pick up total
++			sub		r7,r7,r6						; Subtract stamp from now
++			add		r8,r8,r7						; Add to total
++			std		r8,napTotal(r12)				; Save the total
++
++			mfspr	r1,hsprg1						; Get the stack pointer back
++			mfspr	r5,hsprg0						; Get the MSR from before the nap, interruptions are off in it
++			lis		r4,hi16(EXT(machine_idle_p8ret))	; Get high part of where to go on
++			ori		r4,r4,lo16(EXT(machine_idle_p8ret))	; Get low part of where to go on
++			mtsrr0	r4								; Set it
++			mtsrr1	r5								; Translation is on again with this
++			rfid									; Finish machine_idle
++
+ ;
+ ;
+ ;			This is the 64-bit context saving stuff
+@@ -1619,6 +1864,8 @@ extEntry64:	mfsprg  r13,0							; Load per_proc
+ 			stwcx.	r2,0,r2							; Kill any pending reservation
+ 			dcbz128	r1,r13							; Blow away the line
+ 			sldi	r3,r3,32						; Position it
++			.globl	EXT(extPatchP8Nap)
++LEXT(extPatchP8Nap)									; This is patched to li r1,0 for POWER8, whose HID0 has no nap or doze
+ 			mfspr	r1,hid0							; Get HID0
+ 			andc	r3,r1,r3						; Clear nap and doze
+ 			xor		r11,r11,r4						; Transform 970 rupt code to standard keeping FAM bit
+@@ -1668,6 +1915,29 @@ eEnoFAM:	lwz		r1,pfAvailable(r2)				; Get the CPU features flags
+ 			std		r7,saver7(r13)					; Save this one
+ 			mtcrf	0x80,r1							; Put the features flags (that we care about) in the CR
+ 			std		r8,saver8(r13)					; Save this one
++
++;
++;			What a program may have set of a POWER8. The kernel itself runs at medium priority with every key open.
++;			Translation is off, so AMR says nothing about the storage we touch here, and the rfid is what makes it count.
++;			CR5 is free until the trace.
++;
++			.globl	EXT(extPatchP8Entry)
++LEXT(extPatchP8Entry)								; This is patched to a no-op for POWER8
++			b		eEnoP8							; There is no such register...
++
++			mfspr	r8,ppr							; Get the priority we came with
++			or		r2,r2,r2						; We go on at medium
++			std		r8,saveppr(r13)					; Save it
++			mfspr	r8,purr							; Get this thread's share of the core so far
++			std		r8,savepurr(r13)				; Save it
++			mfspr	r8,amr							; Get the keys that are closed
++			cmpldi	cr5,r8,0						; Are there any?
++			std		r8,saveamr(r13)					; Save them
++			beq++	cr5,eEnoP8						; No, almost never...
++			li		r8,0							; Open...
++			mtspr	amr,r8							; ...all of them for us
++eEnoP8:
++
+ 			mtcrf	0x40,r1							; Put the features flags (that we care about) in the CR
+ 			mfsrr0	r6								; Get the interruption SRR0 
+ 			mtcrf	0x20,r1							; Put the features flags (that we care about) in the CR
+@@ -1806,19 +2076,19 @@ noPerfMonSave64:
+ ;			another processor could wrap an trash our entry.  Who cares?
+ ;
+ 
+-			lwz		r25,traceStart(0)				; Get the start of trace table
+-			lwz		r26,traceEnd(0)					; Get end of trace table
++			ld		r25,traceStart(0)				; Get the start of trace table
++			ld		r26,traceEnd(0)					; Get end of trace table
+ 
+-trcselSF:	lwarx	r20,0,r23						; Get and reserve the next slot to allocate
++trcselSF:	ldarx	r20,0,r23						; Get and reserve the next slot to allocate
+ 			
+ 			addi	r22,r20,LTR_size				; Point to the next trace entry
+-			cmplw	r22,r26							; Do we need to wrap the trace table?
++			cmpld	r22,r26							; Do we need to wrap the trace table?
+ 			bne++	gotTrcEntSF						; No wrap, we got us a trace entry...
+ 			
+ 			mr		r22,r25							; Wrap back to start
+ 
+ gotTrcEntSF:	
+-			stwcx.	r22,0,r23						; Try to update the current pointer
++			stdcx.	r22,0,r23						; Try to update the current pointer
+ 			bne-	trcselSF						; Collision, try again...
+ 			
+ #if ESPDEBUG
+@@ -1955,7 +2225,8 @@ Redrive:
+ 			lwz		r0,saver0+4(r13)				; Get back interrupt time syscall number
+ 			mfsprg	r2,0							; Restore per_proc
+ 		
+-			lwz		r20,lo16(xcpTable)(r11)         ; Get the interrupt handler (note: xcpTable must be in 1st 32k of physical memory)
++			add		r20,r11,r11						; An address in the table has 8 bytes, a code counts by 4
++			ld		r20,lo16(xcpTable)(r20)			; Get the interrupt handler (note: xcpTable must be in 1st 32k of physical memory)
+ 			la		r12,hwCounts(r2)				; Point to the exception count area
+ 			andis.	r24,r22,hi16(SAVeat)			; Should we eat this one?		
+ 			rlwinm	r22,r22,SAVredriveb+1,31,31		; Get a 1 if we are redriving
+@@ -1982,56 +2253,56 @@ Redrive:
+ 			.align	7
+ 			
+ xcpTable:
+-			.long	EatRupt							; T_IN_VAIN			
+-			.long	PassUpTrap						; T_RESET				
+-			.long	MachineCheck					; T_MACHINE_CHECK		
+-			.long	EXT(handlePF)					; T_DATA_ACCESS		
+-			.long	EXT(handlePF)					; T_INSTRUCTION_ACCESS
+-			.long	PassUpRupt						; T_INTERRUPT		
+-			.long	EXT(AlignAssist)				; T_ALIGNMENT			
+-			.long	ProgramChk						; T_PROGRAM
+-			.long	PassUpFPU						; T_FP_UNAVAILABLE		
+-			.long	PassUpRupt						; T_DECREMENTER		
+-			.long	PassUpTrap						; T_IO_ERROR			
+-			.long	PassUpTrap						; T_RESERVED			
+-			.long	xcpSyscall						; T_SYSTEM_CALL			
+-			.long	PassUpTrap						; T_TRACE				
+-			.long	PassUpTrap						; T_FP_ASSIST			
+-			.long	PassUpTrap						; T_PERF_MON				
+-			.long	PassUpVMX						; T_VMX					
+-			.long	PassUpTrap						; T_INVALID_EXCP0		
+-			.long	PassUpTrap						; T_INVALID_EXCP1			
+-			.long	PassUpTrap						; T_INVALID_EXCP2		
+-			.long	PassUpTrap						; T_INSTRUCTION_BKPT		
+-			.long	PassUpRupt						; T_SYSTEM_MANAGEMENT		
+-			.long	EXT(AltivecAssist)				; T_ALTIVEC_ASSIST		
+-			.long	PassUpRupt						; T_THERMAL				
+-			.long	PassUpTrap						; T_INVALID_EXCP5		
+-			.long	PassUpTrap						; T_INVALID_EXCP6			
+-			.long	PassUpTrap						; T_INVALID_EXCP7			
+-			.long	PassUpTrap						; T_INVALID_EXCP8			
+-			.long	PassUpTrap						; T_INVALID_EXCP9			
+-			.long	PassUpTrap						; T_INVALID_EXCP10		
+-			.long	PassUpTrap						; T_INVALID_EXCP11		
+-			.long	PassUpTrap						; T_INVALID_EXCP12	
+-			.long	PassUpTrap						; T_INVALID_EXCP13		
+-
+-			.long	PassUpTrap						; T_RUNMODE_TRACE			
+-
+-			.long	PassUpRupt						; T_SIGP					
+-			.long	PassUpTrap						; T_PREEMPT				
+-			.long	conswtch						; T_CSWITCH				
+-			.long	PassUpRupt						; T_SHUTDOWN				
+-			.long	PassUpAbend						; T_CHOKE					
+-
+-			.long	EXT(handleDSeg)					; T_DATA_SEGMENT			
+-			.long	EXT(handleISeg)					; T_INSTRUCTION_SEGMENT	
+-
+-			.long	WhoaBaby						; T_SOFT_PATCH			
+-			.long	WhoaBaby						; T_MAINTENANCE			
+-			.long	WhoaBaby						; T_INSTRUMENTATION		
+-			.long	WhoaBaby						; T_ARCHDEP0
+-			.long	EatRupt							; T_HDEC
++			.quad	EatRupt							; T_IN_VAIN			
++			.quad	PassUpTrap						; T_RESET				
++			.quad	MachineCheck					; T_MACHINE_CHECK		
++			.quad	EXT(handlePF)					; T_DATA_ACCESS		
++			.quad	EXT(handlePF)					; T_INSTRUCTION_ACCESS
++			.quad	PassUpRupt						; T_INTERRUPT		
++			.quad	EXT(AlignAssist)				; T_ALIGNMENT			
++			.quad	ProgramChk						; T_PROGRAM
++			.quad	PassUpFPU						; T_FP_UNAVAILABLE		
++			.quad	PassUpRupt						; T_DECREMENTER		
++			.quad	PassUpTrap						; T_IO_ERROR			
++			.quad	PassUpTrap						; T_RESERVED			
++			.quad	xcpSyscall						; T_SYSTEM_CALL			
++			.quad	PassUpTrap						; T_TRACE				
++			.quad	PassUpTrap						; T_FP_ASSIST			
++			.quad	PassUpTrap						; T_PERF_MON				
++			.quad	PassUpVMX						; T_VMX					
++			.quad	PassUpTrap						; T_INVALID_EXCP0		
++			.quad	PassUpTrap						; T_INVALID_EXCP1			
++			.quad	PassUpTrap						; T_INVALID_EXCP2		
++			.quad	PassUpTrap						; T_INSTRUCTION_BKPT		
++			.quad	PassUpRupt						; T_SYSTEM_MANAGEMENT		
++			.quad	EXT(AltivecAssist)				; T_ALTIVEC_ASSIST		
++			.quad	PassUpRupt						; T_THERMAL				
++			.quad	PassUpTrap						; T_INVALID_EXCP5		
++			.quad	PassUpTrap						; T_INVALID_EXCP6			
++			.quad	PassUpTrap						; T_INVALID_EXCP7			
++			.quad	PassUpTrap						; T_INVALID_EXCP8			
++			.quad	PassUpTrap						; T_INVALID_EXCP9			
++			.quad	PassUpTrap						; T_INVALID_EXCP10		
++			.quad	PassUpTrap						; T_INVALID_EXCP11		
++			.quad	PassUpTrap						; T_INVALID_EXCP12	
++			.quad	PassUpTrap						; T_INVALID_EXCP13		
++
++			.quad	PassUpTrap						; T_RUNMODE_TRACE			
++
++			.quad	PassUpRupt						; T_SIGP					
++			.quad	PassUpTrap						; T_PREEMPT				
++			.quad	conswtch						; T_CSWITCH				
++			.quad	PassUpRupt						; T_SHUTDOWN				
++			.quad	PassUpAbend						; T_CHOKE					
++
++			.quad	EXT(handleDSeg)					; T_DATA_SEGMENT			
++			.quad	EXT(handleISeg)					; T_INSTRUCTION_SEGMENT	
++
++			.quad	PassUpTrap						; T_SOFT_PATCH			
++			.quad	WhoaBaby						; T_MAINTENANCE			
++			.quad	WhoaBaby						; T_INSTRUMENTATION		
++			.quad	WhoaBaby						; T_ARCHDEP0
++			.quad	EatRupt							; T_HDEC
+ ;
+ ;			Just what the heck happened here???? 
+ ;           NB: also get here from UFT dispatch table, on bogus index
+@@ -2077,7 +2348,7 @@ FCisok:		beq++	cr2,EatRupt						; This is a CutTrace system call, we are done wi
+ ;			while you are away.  Anything else is ok.
+ ;			
+ 
+-			lwz		r3,saver3+4(r13)				; Restore the first parameter
++			ld		r3,saver3(r13)				; Restore the first parameter
+ 			b		EXT(FirmwareCall)				; Go handle the firmware call....
+ 
+ ;
+@@ -2292,8 +2563,6 @@ opopop:
+ 			b		EatRupt
+ 
+ NoFamPf:	andi.	r4,r0,lo16(MASK(MSR_RI))		; See if the recover bit is on
+-			lis		r0,0x8000						; Get 0xFFFFFFFF80000000
+-			add		r0,r0,r0						; Get 0xFFFFFFFF00000000
+ 			beq++	PassUpTrap						; Not on, normal case...
+ ;
+ ;			Here is where we handle the "recovery mode" stuff.
+@@ -2303,28 +2572,21 @@ NoFamPf:	andi.	r4,r0,lo16(MASK(MSR_RI))		; See if the recover bit is on
+ ;			If we get a fault, we turn off RI, set CR0_EQ to false, bump the PC, and set R0
+ ;			and R1 to the DAR and DSISR, respectively.
+ ;
+-			lwz		r3,savesrr0(r13)				; Get the failing instruction address
+-			lwz		r4,savesrr0+4(r13)				; Get the failing instruction address
++			ld		r4,savesrr0(r13)				; Get the failing instruction address
+ 			lwz		r5,savecr(r13)					; Get the condition register
+-			or		r4,r4,r0						; Fill the high part with foxes
+-			lwz		r0,savedar(r13)					; Get the DAR
+-			addic	r4,r4,4							; Skip failing instruction
+-			lwz		r6,savedar+4(r13)				; Get the DAR
+-			addze	r3,r3							; Propagate carry
++			ld		r6,savedar(r13)					; Get the DAR
++			addi	r4,r4,4							; Skip failing instruction
+ 			rlwinm	r5,r5,0,3,1						; Clear CR0_EQ to let emulation code know we failed
+ 			lwz		r7,savedsisr(r13)				; Grab the DSISR
+-			stw		r3,savesrr0(r13)				; Save resume address
+-			stw		r4,savesrr0+4(r13)				; Save resume address
++			std		r4,savesrr0(r13)				; Save resume address
+ 			stw		r5,savecr(r13)					; And the resume CR
+-			stw		r0,saver0(r13)					; Pass back the DAR
+-			stw		r6,saver0+4(r13)				; Pass back the DAR
+-			stw		r7,saver1+4(r13)				; Pass back the DSISR
++			std		r6,saver0(r13)					; Pass back the DAR
++			std		r7,saver1(r13)					; Pass back the DSISR
+ 			b		EatRupt							; Resume emulated code
+ 
+ ;
+ ;			Here is where we handle the context switch firmware call.  The old 
+-;			context has been saved. The new savearea is in kind of hokey, the high order
+-;			half is stored in saver7 and the low half is in saver3. We will just
++;			context has been saved. The new savearea is whole in saver3. We will just
+ ;			muck around with the savearea pointers, and then join the exit routine 
+ ;
+ 
+@@ -2334,18 +2596,12 @@ conswtch:
+ 			li		r0,0xFFF						; Get page boundary
+ 			mr		r29,r13							; Save the save
+ 			andc	r30,r13,r0						; Round down to page boundary (64-bit safe)
+-			lwz		r5,saver3+4(r13)				; Switch to the new savearea
+-			bf--	pf64Bitb,xcswNo64				; Not 64-bit...
+-			lwz		r6,saver7+4(r13)				; Get the high order half
+-			sldi	r6,r6,32						; Position high half
+-			or		r5,r5,r6						; Merge them
++			ld		r5,saver3(r13)				; Switch to the new savearea
+ 
+-xcswNo64:	lwz		r30,SACvrswap+4(r30)			; get real to virtual translation
++			ld		r30,SACvrswap(r30)			; get real to virtual translation
+ 			mr		r13,r5							; Switch saveareas
+-			li		r0,0							; Clear this
+ 			xor		r27,r29,r30						; Flip to virtual
+-			stw		r0,saver3(r5)					; Push the new virtual savearea to the switch to routine
+-			stw		r27,saver3+4(r5)				; Push the new virtual savearea to the switch to routine
++			std		r27,saver3(r5)				; Push the new virtual savearea to the switch to routine
+ 			b		EatRupt							; Start it up... 
+ 
+ ;
+@@ -2422,6 +2678,8 @@ mck64:
+ 			lwz		r21,savedsisr(r13)				; We might need this in a bit
+ 			ld		r22,savedar(r13)				; We might need this in a bit
+ 
++			bt		pfPower8b,mckDUE				; The FIRs and codes below are a 970's, on POWER8 only see if a probe failed...
++
+ 			lis		r8,AsyMCKSrc					; Get the Async MCK Source register address
+ 			mfsprg	r19,2							; Get the feature flags
+ 			ori		r8,r8,0x8000					; Set to read data
+@@ -2567,7 +2825,7 @@ mckSLBck2:	cmpld	r4,r3							; Have we reached the end of the table?
+ 			b		mckSLBck2						; Check the next...
+ 
+ mckSLBnx:	addi	r5,r5,1							; Point to next SLBE
+-			cmplwi	r5,64							; Have we checked all of them?
++			cmplwi	r5,32							; Have we checked all of them?
+ 			bne++	mckSLBck						; Not yet, check again...
+ 			b		mckSLBrec						; We looked at them all, go recover...
+ 			
+@@ -2587,7 +2845,7 @@ mckSLBrec:	li		r0,0							; Set an SLB slot index of 0
+ 			
+ mckSLBclr:	slbmte	r0,r3							; Clear the whole entry to 0s
+ 			addi	r3,r3,1							; Bump index
+-			cmplwi	cr1,r3,64						; Have we done them all?
++			cmplwi	cr1,r3,32						; Have we done them all?
+ 			bne++	cr1,mckSLBclr					; Yup....
+ 			
+ 			sth		r3,ppInvSeg(r2)					; Store non-zero to trigger SLB reload 
+@@ -2851,13 +3109,11 @@ ueMck:		li		r0,0							; Set the unrecovered flag before passing up
+ 			.align	5
+ 
+ ProgramChk:	lwz		r5,savesrr1+4(r13)				; Get the interrupt SRR1
+-			lwz		r3,ijsave(r2)					; Get the inject savearea top
+-			lwz		r4,ijsave+4(r2)					; And get the bottom of the inject savearea pointer
++			ld		r3,ijsave(r2)					; And get the bottom of the inject savearea pointer
+ 			rlwimi	r5,r5,15,31,31					; Scoot trap flag down to a spare bit
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits of to top 32
+ 			li		r0,0x0023						; Get bits that match scooted trap flag, IR, and RI
+ 			and		r0,r5,r0						; Clear any extra SRR1 bits
+-			rlwimi.	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits and see if ijsave is 0		
++			mr.		r3,r3					; Insert low part of 64-bit address in bottom 32 bits and see if ijsave is 0		
+ 			cmplwi	cr1,r0,1						; Make sure we were IR off, RI off, and got a trap exception
+ 			crandc	cr0_eq,cr1_eq,cr0_eq			; If we are injecting, ijsave will be non-zero and we had the trap bit set
+ 			mfsrr0	r4								; Get the PC
+@@ -2869,17 +3125,14 @@ ProgramChk:	lwz		r5,savesrr1+4(r13)				; Get the interrupt SRR1
+ 			cmplw	r4,r5							; Correct trap instruction?
+ 			bne		mustem							; No, not inject exit...
+ 
+-			lwz		r4,savesrr0(r3)					; Get the original SRR0
+-			lwz		r5,savesrr0+4(r3)				; And the rest of it
+-			lwz		r6,savesrr1(r3)					; Get the original SRR1
+-			stw		r4,savesrr0(r13)				; Set the new SRR0 to the original
++			ld		r4,savesrr0(r3)					; Get the original SRR0
++			ld		r6,savesrr1(r3)					; Get the original SRR1
++			std		r4,savesrr0(r13)				; Set the new SRR0 to the original
+ 			lwz		r4,savesrr1+4(r13)				; Get the bottom of the new SRR1
+-			lwz		r7,savesrr1+4(r3)				; Get the bottom of the original SRR1
+ 			li		r11,T_INJECT_EXIT				; Set an inject exit exception
+-			stw		r5,savesrr0+4(r13)				; Set the new bottom of SRR0 to the original
+-			rlwimi	r7,r4,0,MSR_FP_BIT,MSR_FP_BIT	; Make sure we retain the current floating point enable bit
++			rlwimi	r6,r4,0,MSR_FP_BIT,MSR_FP_BIT	; Make sure we retain the current floating point enable bit
++			rlwimi	r6,r4,0,0,15					; Keep what the trap says of itself
+ 			stw		r6,savesrr1(r13)				; Save the top half of the original SRR1
+-			sth		r7,savesrr1+6(r13)				; And the last bottom
+ 			stw		r11,saveexception(r13)			; Set the new the exception code
+ 			b		PassUpTrap						; Go pass it on up...
+ 
+@@ -2960,34 +3213,29 @@ PassUp:
+ 			mfsprg	r29,0							; Get the per_proc block back
+ 			
+ 			cmplwi	cr1,r11,T_INJECT_EXIT			; Are we exiting from an injection?
+-			lwz		r3,ijsave(r29)					; Get the inject savearea top
+-			lwz		r4,ijsave+4(r29)				; And get the bottom of the inject savearea pointer
+-			rlwinm	r3,r3,0,1,0						; Copy low 32 bits to top 32
+-			rlwimi.	r3,r4,0,0,31					; Insert low part of 64-bit address in bottom 32 bits and see if ijsave is 0		
++			ld		r3,ijsave(r29)					; Get the inject savearea top
++			mr.		r3,r3					; Insert low part of 64-bit address in bottom 32 bits and see if ijsave is 0		
+ 			beq++	notaninjct						; Skip tossing savearea if no injection...
+ 
+ 			beq--	cr1,nonullify					; Have not finished the instruction, go nullify it...
+ 			
+ 			lwz		r4,savesrr1+4(r3)				; Get the interrupt modifiers from the original SRR1
+ 			lwz		r5,savesrr1+4(r13)				; Get the interrupt modifiers from the new SRR1
+-			lwz		r6,savedar(r13)					; Get the top of the DAR
++			ld		r6,savedar(r13)					; Get the top of the DAR
+ 			rlwimi	r4,r5,0,0,15					; copy the new top to the original SRR1
+-			lwz		r7,savedar+4(r13)				; Get the bottom of the DAR
+ 			rlwimi	r4,r5,0,MSR_FP_BIT,MSR_FP_BIT	; Copy the new FP enable bit into the old SRR1
+ 			stw		r4,savesrr1+4(r3)				; Save the updated SRR1
+ 			lwz		r5,savedsisr(r13)				; Grab the new DSISR
+ 			
+ 			mr		r4,r13							; Save the new savearea pointer
+ 			mr		r13,r3							; Point to the old savearea we are keeping
+-			stw		r6,savedar(r13)					; Save top of new DAR
+-			stw		r7,savedar+4(r13)				; Save bottom of new DAR
++			std		r6,savedar(r13)					; Save top of new DAR
+ 			stw		r5,savedsisr(r13)				; Set the new DSISR
+ 			stw		r11,saveexception(r13)			; Set the new exception code
+ 			mr		r3,r4							; Point to the new savearea in order to toss it
+ 			
+ nonullify:	li		r0,0							; Get a zero
+-			stw		r0,ijsave(r29)					; Clear the pointer to the saved savearea
+-			stw		r0,ijsave+4(r29)				; Clear the pointer to the saved savearea
++			std		r0,ijsave(r29)					; Clear the pointer to the saved savearea
+ 			
+ 			bl		EXT(save_ret_phys)				; Dump that pesky extra savearea			
+ 			
+@@ -2998,14 +3246,15 @@ notaninjct:	lwz		r10,SAVflags(r13)				; Pick up the flags
+ 			andc	r5,r13,r0						; Back off to the start of savearea block
+ 			mfmsr	r3								; Get our MSR
+ 			rlwinm	r10,r10,0,SAVredriveb+1,SAVredriveb-1	; Clear the redrive before we pass it up
+-			li		r21,MSR_SUPERVISOR_INT_OFF		; Get our normal MSR value
++			li		r21,1		; Get our normal MSR value
++			rldicr	r21,r21,63,MSR_SF_BIT				; Handlers run in 64-bit mode
++			ori		r21,r21,lo16(MSR_SUPERVISOR_INT_OFF)	; Get our normal MSR value
+ 			and		r3,r3,r2						; Clear all but trace
+-			lwz		r5,SACvrswap+4(r5)				; Get real to virtual conversion			
++			ld		r5,SACvrswap(r5)				; Get real to virtual conversion			
+ 			or		r21,r21,r3						; Keep the trace bits if they are on
+ 			stw		r10,SAVflags(r13)				; Set the flags with the cleared redrive flag
+ 
+ 			xor		r4,r13,r5						; Pass up the virtual address of context savearea
+-			rlwinm	r4,r4,0,0,31					; Clean top half of virtual savearea if 64-bit
+ 
+ 			mr		r3,r21							; Pass in the MSR we will go to
+ 			bl		EXT(switchSegs)					; Go handle the segment registers/STB
+@@ -3019,7 +3268,11 @@ notaninjct:	lwz		r10,SAVflags(r13)				; Pick up the flags
+ 
+ 			rfi										; Launch the exception handler
+ 			
+-puLaunch:	rfid									; Launch the exception handler
++puLaunch:	mfmsr	r20								; Get the MSR we run with
++			rldicl	r20,r20,MSR_HV_BIT+1,63			; Isolate hypervisor state
++			rldimi	r21,r20,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
++			mtsrr1	r21								; Set up our normal MSR value
++			rfid									; Launch the exception handler
+ 
+ /*
+  *			This routine is the main place where we return from an interruption.
+@@ -3420,8 +3673,11 @@ injected2:	lwz		r3,savesrr1+4(r31)				; Pass in the MSR we will be going to
+ 			bl		EXT(switchSegs)					; Go handle the segment registers/STB
+ 
+ 			ld		r8,savesrr1(r31)				; Get destination MSR
++			mfmsr	r6								; Get the MSR we run with
+ 			cmplw	cr3,r14,r14						; Set that we do not need to stop streams
++			rldicl	r6,r6,MSR_HV_BIT+1,63			; Isolate hypervisor state
+ 			li		r21,emfp0						; Point to a workarea
++			rldimi	r8,r6,63-MSR_HV_BIT,MSR_HV_BIT	; Stay in it if we are in it
+ 
+ 			ld		r25,savesrr0(r31)				; Get the SRR0 to use
+ 			la		r28,saver16(r31)				; Point to the 128-byte line with r16-r31
+@@ -3535,6 +3791,18 @@ er64rrst:	ld		r24,saver24(r31)				; Restore R24
+ 
+ noPerfMonRestore64:		
+ 			mfsprg	r30,0							; Get per_proc
++
++			.globl	EXT(extPatchP8Exit)
++LEXT(extPatchP8Exit)								; This is patched to a no-op for POWER8
++			b		eExnoP8							; There is no such register...
++
++			ld		r28,saveamr(r31)				; Get the keys to close
++			mfspr	r29,purr						; Get this thread's share of the core so far
++			cmpldi	r28,0							; Are there any keys?
++			std		r29,exitPurr(r30)				; What the next entry has more is what ran outside the kernel
++			beq++	eExnoP8							; No, all are open already...
++			mtspr	amr,r28							; Close them, from the rfid on
++eExnoP8:
+ 			lwz		r28,savecr(r31)					; Get CR to restore
+ 			ld		r29,savexer(r31)				; Get XER to restore
+ 			mtcr	r28								; Restore the CR
+@@ -3546,6 +3814,10 @@ noPerfMonRestore64:
+ 			mtctr	r29								; Restore the CTR
+ 			ld		r29,saver31(r31)				; Get R31
+ 			mtspr	hsprg0,r28						; Save R30 for later
++			ld		r28,saveppr(r31)				; Get the priority to go back to
++			.globl	EXT(extPatchP8Ppr)
++LEXT(extPatchP8Ppr)									; This is patched to mtspr ppr,r28 for POWER8
++			nop										; There is no such register
+ 			ld		r28,saver28(r31)				; Restore R28			
+ 			mtsprg	3,r29							; Save R31 for later
+ 			ld		r29,saver29(r31)				; Restore R29
+@@ -3580,7 +3852,7 @@ LEXT(exception_exit)
+ 			li		r0,1							; Get this just in case		
+ 			mtcrf	0x02,r29						; Set the features			
+ 			lis		r30,hi16(MASK(MSR_VEC)|MASK(MSR_FP)|MASK(MSR_ME))	; Set up the MSR we will use throughout. Note that ME come on here if MCK
+-			rlwinm	r4,r3,0,0,19					; Round down to savearea block base
++			rldicr	r4,r3,0,51					; Round down to savearea block base
+ 			lis		r1,hi16(SAVredrive)				; Get redrive request
+ 			mfsprg	r2,0							; Get the per_proc block
+ 			ori		r30,r30,lo16(MASK(MSR_VEC)|MASK(MSR_FP)|MASK(MSR_ME))	; Rest of MSR
+@@ -3650,34 +3922,27 @@ EXT(ExceptionVectorsEnd):							/* Used if relocating the exception vectors */
+ 			.ascii	"Hagfish "						; 5000 Unique eyecatcher
+ 			.long	0								; 5008 Zero
+ 			.long	0								; 500C Zero cont...
+-			.long	EXT(PerProcTable)				; 5010 pointer to per_proc_entry table
+-			.long	0								; 5014 Zero
++			.quad	EXT(PerProcTable)				; 5010 pointer to per_proc_entry table
++			.quad	0								; 5018 CHUD XNU function glue table
+ 
+ 			.globl	EXT(mckFlags)
+ EXT(mckFlags):
+-			.long	0								; 5018 Machine check flags
++			.long	0								; 5020 Machine check flags
++			.long	0								; 5024 VMM boot-args forced feature flags
+ 			
+-			.long	EXT(version)					; 501C Pointer to kernel version string
+-			.long	0								; 5020 physical memory window virtual address
+-			.long	0								; 5024 physical memory window virtual address
+-			.long	0								; 5028 user memory window virtual address
+-			.long	0								; 502C user memory window virtual address
+-			.long	0								; 5030 VMM boot-args forced feature flags
++			.quad	EXT(version)					; 5028 Pointer to kernel version string
++			.quad	0								; 5030 physical memory window virtual address
++			.quad	0								; 5038 user memory window virtual address
+ 
+ 			.globl	EXT(maxDec)
+ EXT(maxDec):
+-			.long	0x7FFFFFFF						; 5034 maximum decrementer value
+-			
++			.long	0x7FFFFFFF						; 5040 maximum decrementer value
++			.long	0								; 5044 reserved
+ 
+ 			.globl	EXT(pmsCtlp)
+ EXT(pmsCtlp):
+-			.long	0								; 5038 Pointer to power management stepper control
++			.quad	0								; 5048 Pointer to power management stepper control
+ 			
+-			.long	0								; 503C reserved
+-			.long	0								; 5040 reserved
+-			.long	0								; 5044 reserved
+-			.long	0								; 5048 reserved
+-			.long	0								; 504C reserved
+ 			.long	0								; 5050 reserved
+ 			.long	0								; 5054 reserved
+ 			.long	0								; 5058 reserved
+@@ -3693,21 +3958,17 @@ EXT(pmsCtlp):
+ 
+ 			.globl	EXT(trcWork)
+ EXT(trcWork):
+-			.long	0								; 5080 The next trace entry to use
++			.quad	0								; 5080 The next trace entry to use
++			.quad	0								; 5088 Start of the trace table
++			.quad	0								; 5090 End (wrap point) of the trace
+ #if DEBUG
+-			.long	0xFFFFFFFF 						; 5084 All enabled 
++			.long	0xFFFFFFFF 						; 5098 All enabled 
+ #else
+-			.long	0x00000000						; 5084 All disabled on non-debug systems
++			.long	0x00000000						; 5098 All disabled on non-debug systems
+ #endif
+-			.long	0								; 5088 Start of the trace table
+-			.long	0								; 508C End (wrap point) of the trace
+-			.long	0								; 5090 Saved mask while in debugger
+-			.long	0								; 5094 Size of trace table (1 - 256 pages)
+-			.long	0								; 5098 traceGas[0]
+-			.long	0								; 509C traceGas[1]
+-
+-			.long	0								; 50A0 reserved			
+-			.long	0								; 50A4 reserved			
++			.long	0								; 509C Saved mask while in debugger
++			.long	0								; 50A0 Size of trace table (1 - 256 pages)
++			.long	0								; 50A4 traceGas
+ 			.long	0								; 50A8 reserved			
+ 			.long	0								; 50AC reserved			
+ 			.long	0								; 50B0 reserved			
+@@ -3962,14 +4223,14 @@ EXT(killresv):
+ 			.long	0								; 5474 reserved			
+ 			.long	0								; 5478 reserved			
+ 			.long	0								; 547C reserved
+-			.long	EXT(kmod)						; 5480 Pointer to kmod, debugging aid
+-			.long	EXT(kdp_trans_off)				; 5484 Pointer to kdp_trans_off, debugging aid
+-			.long	EXT(kdp_read_io)				; 5488 Pointer to kdp_read_io, debugging aid
+-			.long	0								; 548C Reserved for developer use
+-			.long	0								; 5490 Reserved for developer use
+-			.long	EXT(osversion)					; 5494	Pointer to osversion string, debugging aid
+-			.long	EXT(flag_kdp_trigger_reboot)					; 5498	Pointer to KDP reboot trigger, debugging aid
+-			.long	EXT(manual_pkt)					; 549C	Pointer to KDP manual packet, debugging aid
++			.quad	EXT(kmod)						; 5480 Pointer to kmod, debugging aid
++			.quad	EXT(kdp_trans_off)				; 5488 Pointer to kdp_trans_off, debugging aid
++			.quad	EXT(kdp_read_io)				; 5490 Pointer to kdp_read_io, debugging aid
++			.long	0								; 5498 Reserved for developer use
++			.long	0								; 549C Reserved for developer use
++			.quad	EXT(osversion)					; 54A0 Pointer to osversion string, debugging aid
++			.quad	EXT(flag_kdp_trigger_reboot)	; 54A8 Pointer to KDP reboot trigger, debugging aid
++			.quad	EXT(manual_pkt)					; 54B0 Pointer to KDP manual packet, debugging aid
+ 
+ ;
+ ;	The "shared page" is used for low-level debugging and is actually 1/2 page long
+@@ -4004,7 +4265,7 @@ EXT(ijcode):										; Code injection area
+ 	.align	ALIGN
+ 	.globl	EXT(exception_end)
+ EXT(exception_end):
+-	.long	EXT(ExceptionVectorsEnd) -EXT(ExceptionVectorsStart) /* phys fn */
++	.quad	EXT(ExceptionVectorsEnd) -EXT(ExceptionVectorsStart) /* phys fn */
+ 
+ 
+ 
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -85,6 +85,10 @@ extern unsigned int xsum_nop_if_32bit;
+ extern unsigned int uft_nop_if_32bit;
+ extern unsigned int uft_uaw_nop_if_32bit;
+ extern unsigned int uft_cuttrace;
++extern unsigned int extPatchP8Entry;
++extern unsigned int extPatchP8Exit;
++extern unsigned int extPatchP8Ppr;
++extern unsigned int extPatchP8Nap;
+ 
+ int forcenap = 0;
+ int wcte = 0;				/* Non-cache gather timer disabled */
+@@ -115,6 +119,10 @@ patch_entry_t patch_table[] = {
+ 	{&uft_nop_if_32bit,		0x60000000,	PATCH_FEATURE,		PatchExt32},
+ 	{&uft_uaw_nop_if_32bit,	0x60000000,	PATCH_FEATURE,		PatchExt32},
+ 	{&uft_cuttrace,			0x60000000,	PATCH_FEATURE,		PatchExt32},
++	{&extPatchP8Entry,		0x60000000, PATCH_FEATURE, PatchPower8},
++	{&extPatchP8Exit,		0x60000000, PATCH_FEATURE, PatchPower8},
++	{&extPatchP8Ppr,		0x7f80e3a6, PATCH_FEATURE, PatchPower8},	/* mtspr ppr,r28 */
++	{&extPatchP8Nap,		0x38200000, PATCH_FEATURE, PatchPower8},	/* li r1,0 */
+     {NULL,                  0x00000000, PATCH_END_OF_TABLE, 0}
+ 	};
+ 
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -186,6 +186,21 @@ nextPVR:	lwz		r28,ptFilter(r26)					; Get the filter
+ donePVR:	ld		r20,ptInitRout(r26)					; Grab the special init routine
+ 			mtlr	r20									; Setup to call the init
+ 
++;
++;			POWER8: external interruptions put the address and MSR they came from into HSRR0 and HSRR1 while LPCR[LPES] is 0, as
++;			firmware leaves it. We read SRR0 and SRR1. Each processor that starts or wakes passes here and has its own LPCR.
++;
++			srwi	r9,r27,16							; Get the version alone
++			cmplwi	r9,PROCESSOR_VERSION_POWER8			; Is it one POWER8...
++			cmplwi	cr1,r9,PROCESSOR_VERSION_POWER8E	; or the other?
++			cror	cr0_eq,cr0_eq,cr1_eq				; Either will do
++			bne		noLPES								; No, there is no such register...
++			mfspr	r9,lpcr								; Get the LPCR
++			ori		r9,r9,8								; Set LPES, bit 60
++			mtspr	lpcr,r9								; External interruptions use SRR0 and SRR1
++			isync										; From here on
++noLPES:
++
+ 			bf		firstBoot,notFirst					; Not first boot, go...
+ 			
+ ;			
+@@ -436,7 +451,18 @@ noFloat:	rlwinm.	r0,r17,0,pfAltivecb,pfAltivecb		; See if there is Altivec
+ 			mtmsr	r0
+ 			isync
+ 
+-noVector:
++noVector:	rlwinm.	r0,r17,0,pfPower8b,pfPower8b		; Has it storage keys and are we their master?
++			beq-	noKeys								; Only a POWER8...
++
++			li		r0,0								; Every key is open...
++			mtspr	amr,r0								; ...to loads and stores, whatever ran here before us
++			mtspr	iamr,r0								; ...and to instructions
++			li		r0,-1								; A program may close and open keys 1 to 31, but
++			rldicl	r0,r0,0,2							; not 0, which is that of every page we map
++			mtspr	uamor,r0
++			isync
++
++noKeys:
+ 			bl		EXT(cacheInit)						; Initializes all caches (including the TLB)
+ 
+ 			bt		bootCPU,run32					
+@@ -895,8 +921,16 @@ inin970ki:	icbi	0,r11								; Kill I$
+ ;			reserved bits are not to be written, and what init970 and init970nb set has no use here.  There is no dnap bit, dcbz
+ ;			always clears 128 bytes, and the L2 keeps the instruction cache coherent.  0 is the interrupt prefix, there is no HIOR.
+ ;
++;			LPCR[PECE] says what ends the nap of machine_idle.  It is each thread's own.
++;
+ 
+ initPower8:
++			mfspr	r11,lpcr							; Get the LPCR
++			li		r0,0x0E								; PECE, bits 47 to 51: external, decrementer, machine check and HMI, no doorbell; MER, 52: 0
++			rldimi	r11,r0,11,47						; Set these six bits
++			mtspr	lpcr,r11							; What we nap with
++			isync
++
+ 			bflr	firstBoot							; HIDs are not ours, so a wakeup or second processor has nothing to restore
+ 
+ 			lis		r20,8								; Set up for 512K L2
