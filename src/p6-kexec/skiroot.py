@@ -26,6 +26,18 @@ class Console:
         self.ready = selectors.DefaultSelector()
         self.ready.register(self.qemu.stdout, selectors.EVENT_READ)
 
+    def read(self, seconds, what):
+        """Takes what the console says within that time; False when it said nothing."""
+        if not self.ready.select(max(0, seconds)):
+            return False
+        data = os.read(self.qemu.stdout.fileno(), 65536)
+        if not data:
+            raise Lost(f"QEMU ended while waiting for {what}")
+        self.log.write(data)
+        self.log.flush()
+        self.seen += data.replace(b"\r", b"")
+        return True
+
     def wait(self, pattern, what):
         """The match of pattern in what the console said after the last match."""
         end = time.monotonic() + self.limit
@@ -37,14 +49,8 @@ class Console:
             dead = re.search(DEAD, self.seen[self.at:])
             if dead:
                 raise Lost(f"{dead[0].decode(errors='replace').strip()} while waiting for {what}")
-            if not self.ready.select(max(0, end - time.monotonic())):
+            if not self.read(end - time.monotonic(), what):
                 raise Lost(f"{what} did not come in {self.limit} s")
-            data = os.read(self.qemu.stdout.fileno(), 65536)
-            if not data:
-                raise Lost(f"QEMU ended while waiting for {what}")
-            self.log.write(data)
-            self.log.flush()
-            self.seen += data.replace(b"\r", b"")
 
     def type(self, text):
         self.qemu.stdin.write(text.encode())

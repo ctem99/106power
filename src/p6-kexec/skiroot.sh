@@ -2,11 +2,13 @@
 # P6: petitboot's own Linux on qemu-system-ppc64 -M powernv8, started by skiboot.lid as the firmware of an OpenPOWER
 # machine starts it. The image is zImage.epapr of the op-build release v2.7: one little-endian ELF with Linux
 # 5.10.50-openpower1 and, inside it, the root with petitboot v1.12, a BusyBox shell and kexec. Nothing is flashed.
-#   skiroot.sh [-f file]... [-c command]... [-o dir] [-- QEMU argument...]
+#   skiroot.sh [-f file]... [-c command]... [-p word]... [-o dir] [-- QEMU argument...]
 # -f  hands a file in: all of them lie in the root of an ext4 disk made here, on an AHCI controller; petitboot mounts it
 #     read-only, and in the shell $HANDIN is the folder. Writes go to a temporary overlay.
 # -c  runs a command, one line, in petitboot's shell, as root; several run in their order, and QEMU is ended after the last. Without
 #     -c the serial console is this terminal (petitboot's menu; x leaves it for the shell, C-a x ends QEMU).
+# -p  a program that drives the console instead of skiroot.py, and its arguments, a -p for each word: it is run with the
+#     folder of -o, the limit and the QEMU command line behind them (src/p6-kexec/kexec.py is one). Not together with -c.
 # -o  the folder that gets the disk and, with -c, console.txt, qemu.txt (the command line and what QEMU says) and for the
 #     n-th command <n>.txt (its output) and <n>.status; without it a temporary one, removed at the end.
 # SKIROOT_SMP (2,cores=2,threads=1), SKIROOT_MEM (4G), SKIROOT_MACHINE (powernv8), SKIROOT_IMAGE, SKIROOT_QEMU and
@@ -28,11 +30,12 @@ lid=$brew/share/qemu/skiboot.lid
 mke2fs=$brew/opt/e2fsprogs/sbin/mke2fs
 image=${SKIROOT_IMAGE:-/Volumes/osport/resources/tools/ibmpower/op-build-releases/v2.7/zImage.epapr}
 
-files=() commands=() out=
-while getopts f:c:o: o; do
+files=() commands=() program=() out=
+while getopts f:c:p:o: o; do
   case $o in
     f) files+=("$OPTARG") ;;
     c) commands+=("$OPTARG") ;;
+    p) program+=("$OPTARG") ;;
     o) out=$OPTARG ;;
     *) sed -n '5s/^# *//p' "$0" >&2; exit 2 ;;
   esac
@@ -62,7 +65,9 @@ command=("$qemu" -M "${SKIROOT_MACHINE:-powernv8}" -m "${SKIROOT_MEM:-4G}" -smp 
   -vga none -display none -net none
   -device ich9-ahci,id=sata0,bus=pcie.0,addr=0
   -drive "file=$out/handin.img,if=none,id=handin,format=raw,snapshot=on" -device ide-hd,bus=sata0.0,drive=handin "$@")
-if [ ${#commands[@]} -eq 0 ]; then
+if [ ${#program[@]} -gt 0 ]; then
+  python3 -I "${program[@]}" "$out" "${SKIROOT_LIMIT:-900}" "${command[@]}" -monitor none -serial stdio
+elif [ ${#commands[@]} -eq 0 ]; then
   "${command[@]}" -serial mon:stdio
 else
   python3 -I "$here/skiroot.py" "$out" "${SKIROOT_LIMIT:-900}" "${#commands[@]}" "${commands[@]}" \

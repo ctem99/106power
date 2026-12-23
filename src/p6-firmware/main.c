@@ -44,6 +44,11 @@ long opal_console_write(long term, int64_t *length, const char *buffer);
 long opal_cec_power_down(long request);
 long opal_query_cpu_status(uint64_t server, uint8_t *status);
 long opal_reinit_cpus(uint64_t flags);
+long opal_start_cpu(uint64_t server, uint64_t address);
+void p6_thread_state(uint64_t lpcr);
+extern char p6_thread_code[];
+extern uint64_t p6_thread_opal_base, p6_thread_opal_entry;
+extern volatile uint32_t p6_thread_count;
 void p6_move_self(void *code, uint64_t to, uint64_t from, uint64_t bytes, void *fdt,
 		  uint64_t opal_base, uint64_t opal_entry);
 
@@ -394,6 +399,68 @@ static void big_endian_interrupts(void)
 		fail("interrupts are still taken little-endian");
 }
 
+/* --- the settings of the threads --- */
+
+static uint32_t nstarted;
+
+static uint64_t mflpcr(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("mfspr %0, 318" : "=r"(v));	/* SPRN_LPCR */
+	return v;
+}
+
+static void start_thread(uint32_t server)
+{
+	uint8_t status;
+
+	if (server == my_pir)
+		return;
+	/* one that OPAL does not have runs no program */
+	if (opal_query_cpu_status(server, &status) != OPAL_SUCCESS)
+		return;
+	if (opal_start_cpu(server, (uint64_t)p6_thread_code) != OPAL_SUCCESS)
+		fail("OPAL does not start a thread to put its settings right");
+	nstarted++;
+}
+
+/*
+ * An operating system that starts the layer by kexec leaves its settings in every thread, also in those it
+ * gave back to OPAL: skiboot sets them when it starts the machine, not when a thread returns
+ * (core/cpu.c opal_return_cpu). The worst is LPCR[AIL], bits 39:40: Linux has 3 there, and an interrupt
+ * that comes while address translation is on is then taken at 0xc000000000004000 and up, where the
+ * kernel has nothing. So this thread and, by a start and a return, every other gets skiboot's.
+ * Nothing is done when LPCR is as skiboot leaves it: then skiboot has started the layer.
+ */
+static void thread_settings(const void *fdt)
+{
+	struct line l = { .len = 0 };
+	uint64_t before = mflpcr(), began;
+
+	if ((before & ~LPCR_PECE) == LPCR_SKIBOOT)
+		return;
+	__asm__ volatile("mfspr %0, 1023" : "=r"(my_pir));	/* PIR */
+	p6_thread_state(LPCR_SKIBOOT | LPCR_PECE_EE | LPCR_PECE_DEC);
+	p6_thread_opal_base = p6_opal_base;
+	p6_thread_opal_entry = p6_opal_entry;
+	p6_thread_count = 0;
+	__asm__ volatile("sync" : : : "memory");
+	nstarted = 0;
+	each_thread(fdt, start_thread);
+	for (began = mftb(); p6_thread_count != nstarted;)
+		if (mftb() - began > 10 * 512000000UL)		/* 10 s of POWER8's timebase */
+			fail("a thread started to put its settings right did not come");
+	each_thread(fdt, wait_thread);
+	line_str(&l, "p6-firmware: an operating system's settings taken from this thread and ");
+	line_dec(&l, nstarted);
+	line_str(&l, " other(s), LPCR ");
+	line_hex(&l, before);
+	line_str(&l, " to ");
+	line_hex(&l, mflpcr());
+	line_end(&l);
+}
+
 /* --- the places --- */
 
 /*
@@ -643,6 +710,7 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry, uint64_t here)
 	hold_release(fdt, opal_base, opal_entry);
 	put_in_place(fdt, &in, here, opal_base, opal_entry);
 	big_endian_interrupts();
+	thread_settings(fdt);
 
 	/* over low memory, where before this the kernel file, the tree or the image may have lain */
 	exc_install();

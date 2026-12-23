@@ -12,6 +12,7 @@
 #define OPAL_CONSOLE_WRITE	1	/* doc/opal-api/opal-console-read-write-1-2.rst line 10 */
 #define OPAL_CONSOLE_READ	2	/* R/tools/ibmpower/skiboot/include/opal-api.h line 51 */
 #define OPAL_CEC_POWER_DOWN	5	/* R/tools/ibmpower/skiboot/include/opal-api.h line 54 */
+#define OPAL_START_CPU		41	/* the same, line 90 */
 #define OPAL_QUERY_CPU_STATUS	42	/* the same, line 91 */
 #define OPAL_RETURN_CPU		69	/* the same, line 118 */
 #define OPAL_REINIT_CPUS	70	/* the same, line 119; doc/opal-api/opal-reinit-cpus-70.rst */
@@ -34,6 +35,10 @@
 #define MSR_SF			0x8000000000000000
 #define MSR_HV			0x1000000000000000
 #define MSR_LE			0x0000000000000001
+/* the units' own bits (Power ISA 2.07B 3.2.1, Book III-S: bits 50, 38 and 40) */
+#define MSR_FP			0x0000000000002000
+#define MSR_VEC			0x0000000002000000
+#define MSR_VSX			0x0000000000800000
 
 /* SPR numbers (R/tools/ibmpower/ppc64le_hello/ppc-defs.h lines 115-120) */
 #define SPRN_SRR0		0x01A
@@ -42,6 +47,42 @@
 #define SPRN_HSPRG1		0x131
 #define SPRN_HSRR0		0x13A
 #define SPRN_HSRR1		0x13B
+
+/*
+ * What an operating system leaves in a thread's own registers when it starts the layer by kexec, and
+ * skiboot does not have there (POWER8 User's Manual v1.3, table 3-8, numbers and "Replicated")
+ */
+#define SPRN_DSISR		18
+#define SPRN_DAR		19
+#define SPRN_SDR1		25
+#define SPRN_CTRLT		152
+#define SPRN_FSCR		153
+#define SPRN_DAWR		180
+#define SPRN_DAWRX		188
+#define SPRN_CIABR		187
+#define SPRN_HFSCR		190
+#define SPRN_VRSAVE		256
+#define SPRN_SPRG0		272
+#define SPRN_LPCR		318
+#define SPRN_PMC5		791
+#define SPRN_PMC6		792
+#define SPRN_MMCR0		795
+
+/*
+ * LPCR as skiboot sets it (R/tools/ibmpower/skiboot/asm/head.S, init_replicated_sprs), without its
+ * bits 47:51, PECE, which skiboot's idle loop changes: bit 49 on every thread, bit 50 on the one
+ * that starts the payload too (core/cpu.c lines 381-393)
+ */
+#define LPCR_SKIBOOT		0x0040000000000000
+#define LPCR_PECE		0x000000000001f000
+#define LPCR_PECE_EE		0x0000000000004000
+#define LPCR_PECE_DEC		0x0000000000002000
+
+/* Floating point, and vector and VSX, for problem state (Power ISA 2.07B 6.2.11, bits 63 and 62) */
+#define HFSCR_FP_VECTOR		3
+
+/* MMCR0[FC], bit 32: the performance counters stand */
+#define MMCR0_FC		0x80000000
 
 /*
  * Exception vectors are copied to real address EXC_COPY_START and up. skiboot copies its own

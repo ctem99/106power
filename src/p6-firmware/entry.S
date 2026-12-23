@@ -189,6 +189,109 @@ FUNC_START(p6_move_self)
 FUNC_END(p6_move_self)
 
 /*
+ * void p6_thread_state(uint64_t lpcr): the settings of this thread as skiboot leaves them, in place of
+ * those of an operating system that started the layer by kexec. LPCR as main.c says; interrupts are then
+ * taken at 0x100 to 0xfff with address translation on, too (LPCR[AIL] 0). No facility for problem
+ * state from FSCR, no watch on data or instructions, no event counted, no hash table, no segment and
+ * no translation kept (512 sets of the TLB, as skiboot's asm/misc.S cleanup_local_tlb). HFSCR alone
+ * differs from skiboot's start, which leaves what the hardware had: programs need floating point and
+ * vectors from it, in hypervisor state's problem state as well (Power ISA 2.07B 6.2.11).
+ */
+FUNC_START(p6_thread_state)
+	li	%r0, 0
+	mtspr	SPRN_LPCR, %r3
+	isync
+	li	%r4, HFSCR_FP_VECTOR
+	mtspr	SPRN_HFSCR, %r4
+	mtspr	SPRN_FSCR, %r0
+	mtspr	SPRN_DAWRX, %r0
+	mtspr	SPRN_DAWR, %r0
+	mtspr	SPRN_CIABR, %r0
+	lis	%r4, MMCR0_FC >> 16
+	clrldi	%r4, %r4, 32
+	mtspr	SPRN_MMCR0, %r4
+	isync
+	mtspr	SPRN_PMC5, %r0
+	mtspr	SPRN_PMC6, %r0
+	mtspr	SPRN_CTRLT, %r0
+	mtspr	SPRN_DSISR, %r0
+	mtspr	SPRN_DAR, %r0
+	mtspr	SPRN_HSPRG0, %r0
+	mtspr	SPRN_HSPRG1, %r0
+	mtspr	SPRN_SPRG0, %r0
+	mtspr	SPRN_SPRG0 + 1, %r0
+	mtspr	SPRN_SPRG0 + 2, %r0
+	mtspr	SPRN_SPRG0 + 3, %r0
+
+	/* VSCR, FPSCR and VRSAVE, with the units on for as long as it takes */
+	mfmsr	%r5
+	LOAD_IMM64(%r4, MSR_FP | MSR_VEC | MSR_VSX)
+	or	%r4, %r4, %r5
+	mtmsrd	%r4
+	isync
+	.machine push
+	.machine power8
+	vspltisw %v0, 0
+	mtvscr	%v0
+	xxlxor	%vs0, %vs0, %vs0
+	mtfsf	0xff, %f0, 1, 0
+	.machine pop
+	mtspr	SPRN_VRSAVE, %r0
+	mtmsrd	%r5
+	isync
+
+	/* the segments: entry 0 is one slbia keeps */
+	li	%r4, 32			/* entries of POWER8's SLB */
+	mtctr	%r4
+	li	%r4, 0
+1:	slbmte	%r0, %r4
+	addi	%r4, %r4, 1
+	bdnz	1b
+	slbia
+	isync
+	ptesync
+	mtspr	SPRN_SDR1, %r0
+	isync
+	li	%r4, 512
+	mtctr	%r4
+	li	%r4, 0xc00		/* IS = 0b11: every entry of the set */
+	ptesync
+1:	tlbiel	%r4
+	addi	%r4, %r4, 0x1000
+	bdnz	1b
+	ptesync
+	isync
+	blr
+FUNC_END(p6_thread_state)
+
+/*
+ * Where OPAL_START_CPU sends a thread that is to have its settings put right: it does so, counts itself
+ * and goes back to OPAL. No stack; what it needs lies behind the code, written by main.c.
+ */
+	.balign	8
+	.globl	p6_thread_code, p6_thread_opal_base, p6_thread_opal_entry, p6_thread_count
+p6_thread_code:
+	bcl	20, 31, 1f
+1:	mflr	%r28
+	LOAD_IMM64(%r3, LPCR_SKIBOOT | LPCR_PECE_EE)
+	bl	.L.p6_thread_state
+	addi	%r5, %r28, p6_thread_count - 1b
+2:	lwarx	%r6, 0, %r5
+	addi	%r6, %r6, 1
+	stwcx.	%r6, 0, %r5
+	bne-	2b
+	ld	%r2, p6_thread_opal_base - 1b(%r28)
+	ld	%r4, p6_thread_opal_entry - 1b(%r28)
+	mtctr	%r4
+	li	%r0, OPAL_RETURN_CPU
+	bctrl				/* does not return */
+3:	b	3b
+	.balign	8
+p6_thread_opal_base:	.quad	0
+p6_thread_opal_entry:	.quad	0
+p6_thread_count:	.quad	0	/* its first word */
+
+/*
  * void p6_enter32(uint64_t entry32, void *fdt, uint64_t opal_base, uint64_t opal_entry,
  *                 uint64_t ofw_entry, uint64_t table)
  *
