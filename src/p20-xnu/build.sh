@@ -10,6 +10,7 @@
 #   XNU_BUILD_PATCHES=<dir>  another folder than src/p20-xnu/patches
 #   XNU_BUILD_DIR=<dir>      another folder than work/p20-xnu/common of the main checkout (common-<name> for a worktree)
 #   XNU_BUILD_MACHINE=1      with the 64-bit files of osfmk/ppc; give it an XNU_BUILD_DIR of its own
+#   XNU_BUILD_BSD=1          bsd and security too
 #   XNU_BUILD_FRESH=1        compile everything anew: the objects of earlier runs in the folder are removed first
 #   XNU_BUILD_KEEP=1         go on after a file that fails, to see all of them (still exits 1)
 # In the folder: xnu-1504.15.3/ the patched source, .obj/ and .sym/ beside it (objects under .obj/RELEASE_PPC/<part>/RELEASE),
@@ -77,7 +78,7 @@ for target in exporthdrs all; do
   (cd "$src" && env -i HOME="$HOME" TMPDIR="$tmp/t" LC_ALL=C TZ=UTC MACOSX_DEPLOYMENT_TARGET=10.6 \
     PATH="$tools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin" SRCROOT="$src" OBJROOT="$obj" SYMROOT="$sym" DSTROOT="$dir/dst" \
     /usr/bin/make ${XNU_BUILD_KEEP:+-k} "${args[@]}" WERROR= MAKEJOBS="--jobs=$jobs" TARGET_CONFIGS="RELEASE PPC DEFAULT" \
-    $([ $target = exporthdrs ] || echo CONFIG_SUBDIRS= CONFIG_SUBDIRS_PPC=) ALL_SUBDIRS="$([ $target = exporthdrs ] && echo iokit osfmk bsd pexpert libkern libsa security || echo osfmk libkern pexpert iokit libsa)" \
+    $([ $target = exporthdrs ] || echo CONFIG_SUBDIRS= CONFIG_SUBDIRS_PPC=) ALL_SUBDIRS="$([ $target = exporthdrs ] && echo iokit osfmk bsd pexpert libkern libsa security || echo osfmk libkern pexpert iokit libsa ${XNU_BUILD_BSD:+bsd security})" \
     $target) > "$dir/$target.log" 2>&1 || { rc=1; [ -n "${XNU_BUILD_KEEP:-}" ] || break; }
 done
 cat "$dir/exporthdrs.log" "$dir/all.log" > "$dir/build.log" 2> /dev/null || true

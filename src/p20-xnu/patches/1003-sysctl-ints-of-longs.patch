@@ -1,0 +1,159 @@
+sysctl: a variable of 64 bits that programs know as an int.
+The handler for an int reads four bytes at the variable's address: of a 64-bit variable on a big-endian machine that is the upper half,
+and hw.pagesize, hw.busfrequency, hw.cpufrequency, hw.tbfrequency by their numbers, kern.num_vnodes, kern.hostid and the two of the
+kernel's stacks would all have read 0. SYSCTL_COMPAT_LONG reads the whole variable and shows no more than its limit.
+hw.physmem is held to 2 GiB, as host_info's memory_size is; hw.memsize has the whole number, on ppc64 of the
+memory that is built in (mem_actual), what the firmware and the loader hold included.
+The length of a program's buffer is held to INT_MAX where it is kept as an int.
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -361,7 +361,13 @@ SYSCTL_PROC    (_hw, OID_AUTO, l1dcachesize, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG
+ SYSCTL_PROC    (_hw, OID_AUTO, l2cachesize, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_KERN, 0, HW_L2CACHESIZE | CTLHW_RETQUAD, sysctl_hw_generic, "Q", "");
+ SYSCTL_PROC    (_hw, OID_AUTO, l3cachesize, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_KERN, 0, HW_L3CACHESIZE | CTLHW_RETQUAD, sysctl_hw_generic, "Q", "");
+ SYSCTL_PROC(_hw, OID_AUTO, tbfrequency, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_KERN, 0, 0, sysctl_tbfrequency, "Q", "");
++#ifdef __ppc64__
++/* What the machine has; max_mem is that less what its firmware keeps */
++extern uint64_t mem_actual;
++SYSCTL_QUAD    (_hw, HW_MEMSIZE, memsize, CTLFLAG_RD | CTLFLAG_KERN, &mem_actual, "");
++#else
+ SYSCTL_QUAD    (_hw, HW_MEMSIZE, memsize, CTLFLAG_RD | CTLFLAG_KERN, &max_mem, "");
++#endif
+ SYSCTL_INT     (_hw, OID_AUTO, packages, CTLFLAG_RD | CTLFLAG_KERN, &packages, 0, "");
+ 
+ /*
+@@ -388,18 +394,19 @@ SYSCTL_INT(_hw_optional, OID_AUTO, floatingpoint, CTLFLAG_RD | CTLFLAG_KERN, (in
+  *
+  * The *_compat nodes are *NOT* visible within the kernel.
+  */
+-SYSCTL_COMPAT_INT (_hw, HW_PAGESIZE,     pagesize_compat, CTLFLAG_RD | CTLFLAG_MASKED, &page_size, 0, "");
+-SYSCTL_COMPAT_INT (_hw, HW_BUS_FREQ,     busfrequency_compat, CTLFLAG_RD | CTLFLAG_MASKED, &gPEClockFrequencyInfo.bus_clock_rate_hz, 0, "");
+-SYSCTL_COMPAT_INT (_hw, HW_CPU_FREQ,     cpufrequency_compat, CTLFLAG_RD | CTLFLAG_MASKED, &gPEClockFrequencyInfo.cpu_clock_rate_hz, 0, "");
++SYSCTL_COMPAT_LONG(_hw, HW_PAGESIZE,     pagesize_compat, CTLFLAG_RD | CTLFLAG_MASKED, &page_size, 0, "");
++SYSCTL_COMPAT_LONG(_hw, HW_BUS_FREQ,     busfrequency_compat, CTLFLAG_RD | CTLFLAG_MASKED, &gPEClockFrequencyInfo.bus_clock_rate_hz, 0, "");
++SYSCTL_COMPAT_LONG(_hw, HW_CPU_FREQ,     cpufrequency_compat, CTLFLAG_RD | CTLFLAG_MASKED, &gPEClockFrequencyInfo.cpu_clock_rate_hz, 0, "");
+ SYSCTL_PROC(_hw, HW_CACHELINE,    cachelinesize_compat, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_CACHELINE, sysctl_hw_generic, "I", "");
+ SYSCTL_PROC(_hw, HW_L1ICACHESIZE, l1icachesize_compat, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_L1ICACHESIZE, sysctl_hw_generic, "I", "");
+ SYSCTL_PROC(_hw, HW_L1DCACHESIZE, l1dcachesize_compat, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_L1DCACHESIZE, sysctl_hw_generic, "I", "");
+ SYSCTL_PROC(_hw, HW_L2CACHESIZE,  l2cachesize_compat, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_L2CACHESIZE, sysctl_hw_generic, "I", "");
+ SYSCTL_PROC(_hw, HW_L3CACHESIZE,  l3cachesize_compat, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_L3CACHESIZE, sysctl_hw_generic, "I", "");
+-SYSCTL_COMPAT_INT (_hw, HW_TB_FREQ,      tbfrequency_compat, CTLFLAG_RD | CTLFLAG_MASKED, &gPEClockFrequencyInfo.timebase_frequency_hz, 0, "");
++SYSCTL_COMPAT_LONG(_hw, HW_TB_FREQ,      tbfrequency_compat, CTLFLAG_RD | CTLFLAG_MASKED, &gPEClockFrequencyInfo.timebase_frequency_hz, 0, "");
+ SYSCTL_PROC(_hw, HW_MACHINE,      machine, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_MACHINE, sysctl_hw_generic, "A", "");
+ SYSCTL_PROC(_hw, HW_MODEL,        model, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_MODEL, sysctl_hw_generic, "A", "");
+-SYSCTL_COMPAT_UINT(_hw, HW_PHYSMEM,      physmem, CTLFLAG_RD | CTLFLAG_MASKED, &mem_size, 0, "");
++/* 2 GiB and more are shown as 2 GiB, as in host_info's memory_size: programs read this one as an int */
++SYSCTL_COMPAT_LONG(_hw, HW_PHYSMEM,      physmem, CTLFLAG_RD | CTLFLAG_MASKED, &mem_size, 0x80000000, "");
+ SYSCTL_PROC(_hw, HW_USERMEM,      usermem, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_USERMEM,	sysctl_hw_generic, "I", "");
+ SYSCTL_PROC(_hw, HW_EPOCH,        epoch, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_EPOCH, sysctl_hw_generic, "I", "");
+ SYSCTL_PROC(_hw, HW_VECTORUNIT,   vectorunit, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_VECTORUNIT, sysctl_hw_generic, "I", "");
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -774,6 +774,30 @@ sysctl_handle_quad(__unused struct sysctl_oid *oidp, void *arg1,
+ 	return sysctl_io_number(req, *(long long*)arg1, sizeof(long long), arg1, NULL);
+ }
+ 
++/*
++ * Expose a value of a long's width as an int.
++ *
++ * Programs ask for these by number or name and take an int. A value that
++ * does not fit is shown as the limit in arg2, or as 0xffffffff without one.
++ */
++int
++sysctl_handle_long2int(__unused struct sysctl_oid *oidp, void *arg1,
++	int arg2, struct sysctl_req *req)
++{
++	unsigned long value, limit;
++	int val, error, changed;
++
++	if (!arg1)
++		return (EINVAL);
++	value = *(unsigned long *)arg1;
++	limit = arg2 ? (unsigned int)arg2 : 0xffffffffUL;
++	val = (int)(value > limit ? limit : value);
++	error = sysctl_io_number(req, val, sizeof(int), &val, &changed);
++	if (!error && changed)
++		*(long *)arg1 = val;
++	return (error);
++}
++
+ /*
+  * Expose an int value as a quad.
+  *
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -1268,7 +1268,7 @@ sysctl_doproc(int *name, u_int namelen, user_addr_t where, size_t *sizep)
+ {
+ 	user_addr_t dp = where;
+ 	size_t needed = 0;
+-	int buflen = where != USER_ADDR_NULL ? *sizep : 0;
++	int buflen = where != USER_ADDR_NULL ? (int)MIN(*sizep, INT_MAX) : 0;
+ 	int error = 0;
+ 	boolean_t is_64_bit = FALSE;
+ 	struct user32_kinfo_proc  user32_kproc;
+@@ -1726,7 +1726,7 @@ sysctl_procargsx(int *name, u_int namelen, user_addr_t where,
+                  size_t *sizep, proc_t cur_proc, int argc_yes)
+ {
+ 	proc_t p;
+-	int buflen = where != USER_ADDR_NULL ? *sizep : 0;
++	int buflen = where != USER_ADDR_NULL ? (int)MIN(*sizep, INT_MAX) : 0;
+ 	int error = 0;
+ 	struct _vm_map *proc_map;
+ 	struct task * task;
+@@ -2176,7 +2176,7 @@ SYSCTL_INT(_kern, KERN_SAVED_IDS, saved_ids,
+ SYSCTL_INT(_kern, OID_AUTO, num_files, 
+ 		CTLFLAG_RD, 
+ 		&nfiles, 0, "");
+-SYSCTL_COMPAT_INT(_kern, OID_AUTO, num_vnodes, 
++SYSCTL_COMPAT_LONG(_kern, OID_AUTO, num_vnodes, 
+ 		CTLFLAG_RD, 
+ 		&numvnodes, 0, "");
+ SYSCTL_INT(_kern, OID_AUTO, num_tasks, 
+@@ -2262,7 +2262,7 @@ SYSCTL_PROC(_kern, KERN_DOMAINNAME, nisdomainname,
+ 		CTLTYPE_STRING | CTLFLAG_RW,
+ 		0, 0, sysctl_domainname, "A", "");
+ 
+-SYSCTL_COMPAT_INT(_kern, KERN_HOSTID, hostid, 
++SYSCTL_COMPAT_LONG(_kern, KERN_HOSTID, hostid, 
+ 		CTLFLAG_RW | CTLFLAG_KERN, 
+ 		&hostid, 0, "");
+ 
+@@ -2851,10 +2851,10 @@ SYSCTL_INT (_kern, OID_AUTO, kdebug_thread_block,
+ /*
+  * Kernel stack size and depth
+  */
+-SYSCTL_INT (_kern, OID_AUTO, stack_size,
+-	    CTLFLAG_RD, (int *) &kernel_stack_size, 0, "Kernel stack size");
+-SYSCTL_INT (_kern, OID_AUTO, stack_depth_max,
+-	    CTLFLAG_RD, (int *) &kernel_stack_depth_max, 0, "Max kernel stack depth at interrupt or context switch");
++SYSCTL_COMPAT_LONG(_kern, OID_AUTO, stack_size,
++	    CTLFLAG_RD, &kernel_stack_size, 0, "Kernel stack size");
++SYSCTL_COMPAT_LONG(_kern, OID_AUTO, stack_depth_max,
++	    CTLFLAG_RD, &kernel_stack_depth_max, 0, "Max kernel stack depth at interrupt or context switch");
+ 
+ /*
+  * enable back trace for port allocations
+--- a/bsd/sys/sysctl.h
++++ b/bsd/sys/sysctl.h
+@@ -236,6 +236,7 @@ int sysctl_handle_int SYSCTL_HANDLER_ARGS;
+ int sysctl_handle_long SYSCTL_HANDLER_ARGS;
+ int sysctl_handle_quad SYSCTL_HANDLER_ARGS;
+ int sysctl_handle_int2quad SYSCTL_HANDLER_ARGS;
++int sysctl_handle_long2int SYSCTL_HANDLER_ARGS;
+ int sysctl_handle_string SYSCTL_HANDLER_ARGS;
+ int sysctl_handle_opaque SYSCTL_HANDLER_ARGS;
+ /* new interface */
+@@ -290,6 +291,14 @@ __END_DECLS
+ 	SYSCTL_OID(parent, nbr, name, CTLTYPE_INT|access, \
+ 		ptr, val, sysctl_handle_int, "IU", descr)
+ 
++/*
++ * Oid for a variable of a long's width that programs know as an int.  A value
++ * above limit is shown as limit; with a limit of 0 it is 0xffffffff.
++ */
++#define SYSCTL_COMPAT_LONG(parent, nbr, name, access, ptr, limit, descr) \
++	SYSCTL_OID(parent, nbr, name, CTLTYPE_INT|access, \
++		ptr, (int)(limit), sysctl_handle_long2int, "IU", descr)
++
+ /* Oid for an int.  If ptr is NULL, val is returned. */
+ #define SYSCTL_INT(parent, nbr, name, access, ptr, val, descr) \
+ 	SYSCTL_OID(parent, nbr, name, CTLTYPE_INT|access, \

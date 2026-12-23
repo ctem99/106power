@@ -1,0 +1,71 @@
+The internet checksum in 64-bit mode.
+xsum_assym() cut the address of unaligned data to 32 bits, kept four registers of its caller as words, and took the carry out of 32-bit
+sums from xer(ca), where 64-bit mode does not leave it.
+--- a/bsd/dev/ppc/xsumas.s
++++ b/bsd/dev/ppc/xsumas.s
+@@ -73,7 +73,11 @@ _xsum_assym:
+         
+ ;       Partial word at start: zero filled on left, it becomes initial checksum.
+         
++#ifdef __ppc64__
++        rldicr  r3,r3,0,61      ; word align address, all 64 bits of it
++#else
+         rlwinm  r3,r3,0,0,29    ; word align address
++#endif
+         mtcrf   0x01,r2         ; move byte offset to cr7
+         lwz     r6,0(r3)        ; get partial word
+         li      r7,-1           ; start of mask for partial fill
+@@ -181,6 +185,15 @@ Lleftover1:
+ Lwrapup:
+         addze   r2,r2           ; add in last carry
+         addze   r2,r2           ; in case the "addze" carries
++#ifdef __ppc64__
++;       In 64-bit mode the sums above carry into the upper half and not into xer(ca): bring it down, twice as that may carry again.
++        srdi    r6,r2,32
++        rldicl  r7,r2,0,32
++        add     r2,r6,r7
++        srdi    r6,r2,32
++        rldicl  r7,r2,0,32
++        add     r2,r6,r7
++#endif
+ Lwrapupx:                       ; here from short-operand case, with xer(ca) undefined
+         srwi    r6,r2,16        ; top half of 32-bit checksum
+         rlwinm  r7,r2,0,0xFFFF  ; lower half
+@@ -247,10 +260,17 @@ Lshort2:
+ ;      cr6,cr7 = residual length
+ 
+ L64BitPath:
++#ifdef __ppc64__
++        std     r13,-8(r1)      ; save a few nonvolatile regs in red zone so we can use them
++        std     r14,-16(r1)
++        std     r15,-24(r1)
++        std     r16,-32(r1)
++#else
+         stw     r13,-4(r1)      ; save a few nonvolatile regs in red zone so we can use them
+         stw     r14,-8(r1)
+         stw     r15,-12(r1)
+         stw     r16,-16(r1)
++#endif
+         li      r0,128          ; to touch next line
+         li      r13,0           ; r13-r15 are the accumulators, so initialize them
+         dcbt    r3,r0           ; touch in next cache line, and keep loads away from the above stores
+@@ -391,6 +411,14 @@ Lleft4:
+ Lleft5:
+         add     r8,r13,r14      ; add the four accumulators together
+         add     r9,r15,r16
++#ifdef __ppc64__
++        ld      r13,-8(r1)      ; start to restore nonvolatiles from red zone
++        ld      r14,-16(r1)
++        add     r2,r8,r9        ; the 64-bit sum of the four accumulators, which Lwrapup folds
++        ld      r15,-24(r1)
++        ld      r16,-32(r1)
++        b       Lwrapup         ; merge r2 and r5 into a 16-bit checksum, xer(ca) is still off
++#else
+         lwz     r13,-4(r1)      ; start to restore nonvolatiles from red zone
+         lwz     r14,-8(r1)
+         add     r8,r8,r9        ; now r8 is 64-bit sum of the four accumulators
+@@ -399,3 +427,4 @@ Lleft5:
+         srdi    r7,r8,32        ; get upper half of 64-bit sum
+         addc    r2,r7,r8        ; finally, do a 32-bit add of the two halves of r8 (setting carry)
+         b       Lwrapup         ; merge r2, r5, and carry into a 16-bit checksum
++#endif

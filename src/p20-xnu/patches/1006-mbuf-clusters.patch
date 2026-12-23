@@ -1,0 +1,43 @@
+The physical address of an mbuf cluster.
+The table keeps page numbers and mcl_to_paddr() forms the address in 64 bits: a cluster above 4 GiB had the address of another page.
+--- a/bsd/kern/uipc_mbuf.c
++++ b/bsd/kern/uipc_mbuf.c
+@@ -313,7 +313,7 @@ static int mbuf_expand_mcl;	/* number of cluster creation requets */
+ static int mbuf_expand_big;	/* number of big cluster creation requests */
+ static int mbuf_expand_16k;	/* number of 16K cluster creation requests */
+ static int ncpu;		/* number of CPUs */
+-static ppnum_t *mcl_paddr;	/* Array of cluster physical addresses */
++static ppnum_t *mcl_paddr;	/* Array of clusters' physical page numbers */
+ static ppnum_t mcl_pages;	/* Size of array (# physical pages) */
+ static ppnum_t mcl_paddr_base;	/* Handle returned by IOMapper::iovmAlloc() */
+ static mcache_t *ref_cache;	/* Cache of cluster reference & flags */
+@@ -2328,7 +2328,7 @@ m_clalloc(const u_int32_t num, const int wait, const u_int32_t bufsize)
+ 		 */
+ 		VERIFY(offset < mcl_pages);
+ 		new_page = IOMapperInsertPage(mcl_paddr_base, offset, new_page);
+-		mcl_paddr[offset] = new_page << PGSHIFT;
++		mcl_paddr[offset] = new_page;
+ 
+ 		/* Pattern-fill this fresh page */
+ 		if (mclaudit != NULL)
+@@ -4949,15 +4949,16 @@ enobufs:
+ char *
+ mcl_to_paddr(char *addr)
+ {
+-	vm_offset_t base_phys;
++	ppnum_t base_page;
+ 
+ 	if (!MBUF_IN_MAP(addr))
+ 		return (NULL);
+-	base_phys = mcl_paddr[(addr - (char *)mbutl) >> PGSHIFT];
++	base_page = mcl_paddr[(addr - (char *)mbutl) >> PGSHIFT];
+ 
+-	if (base_phys == 0)
++	if (base_page == 0)
+ 		return (NULL);
+-	return ((char *)((uintptr_t)base_phys | ((uintptr_t)addr & PGOFSET)));
++	return ((char *)(((uintptr_t)base_page << PGSHIFT) |
++	    ((uintptr_t)addr & PGOFSET)));
+ }
+ 
+ /*
