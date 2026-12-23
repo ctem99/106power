@@ -47,7 +47,10 @@ packages)
   [ -d "$2/System/Installation/Packages" ] || fail "no packages in $2"
   rm -rf $dir
   mkdir $dir
-  launchctl unload /System/Library/LaunchDaemons/com.apple.metadata.mds.plist  # Spotlight, until the next start
+  # until the next start no Spotlight, and no kextd, which makes an mkext of the volume at each change of its extensions
+  # and holds up the shutdown until it is done
+  launchctl unload /System/Library/LaunchDaemons/com.apple.metadata.mds.plist
+  launchctl unload /System/Library/LaunchDaemons/com.apple.kextd.plist
   cat > $dir/run.sh <<END
 echo began > $dir/began
 for p in $(echo $packages); do
