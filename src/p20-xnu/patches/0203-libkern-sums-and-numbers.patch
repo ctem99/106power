@@ -1,0 +1,337 @@
+MD5, SHA-1, CRC-32 and Adler-32 are made in words of 32 bits whatever a long is. SHA-1 hands the hardware routine at most
+1 GB at once, since the count it takes has 32 bits.
+--- a/libkern/OSKextVersion.c
++++ b/libkern/OSKextVersion.c
+@@ -463,14 +463,14 @@ Boolean OSKextVersionGetString(
+ 			(uint32_t)vers_revision);
+     }
+ 
+-    stage_string = __OSKextVersionStringForStage(vers_stage);
++    stage_string = __OSKextVersionStringForStage((OSKextVersionStage)vers_stage);
+     if (!stage_string) {
+         strlcpy(buffer, "(invalid)", bufferLength);
+         return TRUE;
+     }
+     if (stage_string[0]) {
+         strlcat(buffer, stage_string, bufferLength);
+-        cpos += strlen(stage_string);
++        cpos += (uint32_t)strlen(stage_string);
+     }
+ 
+     if (vers_stage < kOSKextVersionStageRelease) {
+--- a/libkern/crypto/md5.c
++++ b/libkern/crypto/md5.c
+@@ -123,25 +123,25 @@ static unsigned char PADDING[64] = { 0x80, /* zeros */ };
+  * Rotation is separate from addition to prevent recomputation.
+  */
+ #define	FF(a, b, c, d, x, s, ac) {					\
+-	(a) += F((b), (c), (d)) + (x) + (unsigned long long)(ac);	\
++	(a) += F((b), (c), (d)) + (x) + (u_int32_t)(ac);	\
+ 	(a) = ROTATE_LEFT((a), (s));					\
+ 	(a) += (b);							\
+ }
+ 
+ #define	GG(a, b, c, d, x, s, ac) {					\
+-	(a) += G((b), (c), (d)) + (x) + (unsigned long long)(ac);	\
++	(a) += G((b), (c), (d)) + (x) + (u_int32_t)(ac);	\
+ 	(a) = ROTATE_LEFT((a), (s));					\
+ 	(a) += (b);							\
+ }
+ 
+ #define	HH(a, b, c, d, x, s, ac) {					\
+-	(a) += H((b), (c), (d)) + (x) + (unsigned long long)(ac);	\
++	(a) += H((b), (c), (d)) + (x) + (u_int32_t)(ac);	\
+ 	(a) = ROTATE_LEFT((a), (s));					\
+ 	(a) += (b);							\
+ }
+ 
+ #define	II(a, b, c, d, x, s, ac) {					\
+-	(a) += I((b), (c), (d)) + (x) + (unsigned long long)(ac);	\
++	(a) += I((b), (c), (d)) + (x) + (u_int32_t)(ac);	\
+ 	(a) = ROTATE_LEFT((a), (s));					\
+ 	(a) += (b);							\
+ }
+--- a/libkern/crypto/sha1.c
++++ b/libkern/crypto/sha1.c
+@@ -109,10 +109,10 @@ Encode(unsigned char *output, u_int32_t *input, unsigned int len)
+ static unsigned char PADDING[64] = { 0x80, /* zeros */ };
+ 
+ /* Constants from FIPS 180-1 */
+-#define	K_00_19		0x5a827999UL
+-#define	K_20_39		0x6ed9eba1UL
+-#define	K_40_59		0x8f1bbcdcUL
+-#define	K_60_79		0xca62c1d6UL
++#define	K_00_19		0x5a827999U
++#define	K_20_39		0x6ed9eba1U
++#define	K_40_59		0x8f1bbcdcU
++#define	K_60_79		0xca62c1d6U
+ 
+ /* F, G, H and I are basic SHA1 functions. */
+ #define	F(b, c, d)	((((c) ^ (d)) & (b)) ^ (d))
+@@ -163,11 +163,11 @@ SHA1Init(SHA1_CTX *context)
+ 	context->count = 0;
+ 
+ 	/* Load magic initialization constants.  */
+-	context->state[0] = 0x67452301UL;
+-	context->state[1] = 0xefcdab89UL;
+-	context->state[2] = 0x98badcfeUL;
+-	context->state[3] = 0x10325476UL;
+-	context->state[4] = 0xc3d2e1f0UL;
++	context->state[0] = 0x67452301U;
++	context->state[1] = 0xefcdab89U;
++	context->state[2] = 0x98badcfeU;
++	context->state[3] = 0x10325476U;
++	context->state[4] = 0xc3d2e1f0U;
+ }
+ 
+ /*
+@@ -178,7 +178,8 @@ SHA1Init(SHA1_CTX *context)
+ void
+ _SHA1Update(SHA1_CTX *context, const void *inpp, size_t inputLen)
+ {
+-	u_int32_t i, index, partLen;
++	size_t i;
++	u_int32_t index, partLen;
+ 	const unsigned char *input = (const unsigned char *)inpp;
+ 
+ 	if (inputLen == 0)
+@@ -188,9 +189,9 @@ _SHA1Update(SHA1_CTX *context, const void *inpp, size_t inputLen)
+ 	index = (context->bcount[1] >> 3) & 0x3F;
+ 
+ 	/* Update number of bits */
+-	if ((context->bcount[1] += (inputLen << 3)) < (inputLen << 3))
++	if ((context->bcount[1] += (u_int32_t)(inputLen << 3)) < (u_int32_t)(inputLen << 3))
+ 		context->bcount[0]++;
+-	context->bcount[0] += (inputLen >> 29);
++	context->bcount[0] += (u_int32_t)(inputLen >> 29);
+ 
+ 	partLen = 64 - index;
+ 
+@@ -258,10 +259,10 @@ static u_int32_t SHA1UpdateWithHardware(SHA1_CTX *context, const unsigned char *
+ 
+ 	//Update the context with the total length.
+         /* Update number of bits */
+-        if ((context->bcount[1] += (dataLen << 3)) < (dataLen << 3))
++        if ((context->bcount[1] += (u_int32_t)(dataLen << 3)) < (u_int32_t)(dataLen << 3))
+                 context->bcount[0]++;
+-        context->bcount[0] += (dataLen >> 29);
+-	return dataLen;
++        context->bcount[0] += (u_int32_t)(dataLen >> 29);
++	return (u_int32_t)dataLen;
+ }
+ 
+ /*
+@@ -307,7 +308,7 @@ void SHA1Update(SHA1_CTX *context, const void *inpp, size_t inputLen)
+ 			input += partLen; 
+ 		}
+ 		
+-		u_int32_t lenForHardware = inputLen & (~0x3F); //multiple of 64
++		u_int32_t lenForHardware = (u_int32_t)MIN(inputLen, 0x40000000) & (~0x3F); //multiple of 64
+ 		u_int32_t bytesHashed = 0;
+ 		bytesHashed = SHA1UpdateWithHardware(context, input, lenForHardware, usePhysicalAddress); 	
+ 		
+--- a/libkern/mkext.c
++++ b/libkern/mkext.c
+@@ -30,7 +30,7 @@
+ #include <libkern/mkext.h>
+ 
+ 
+-#define BASE 65521L /* largest prime smaller than 65536 */
++#define BASE 65521 /* largest prime smaller than 65536 */
+ #define NMAX 5552  // the largest n such that 255n(n+1)/2 + (n+1)(BASE-1) <= 2^32-1
+ 
+ #define DO1(buf,i)  {s1 += buf[i]; s2 += s1;}
+@@ -42,8 +42,8 @@
+ u_int32_t
+ mkext_adler32(uint8_t *buf, int32_t len)
+ {
+-    unsigned long s1 = 1; // adler & 0xffff;
+-    unsigned long s2 = 0; // (adler >> 16) & 0xffff;
++    u_int32_t s1 = 1; // adler & 0xffff;
++    u_int32_t s2 = 0; // (adler >> 16) & 0xffff;
+     int k;
+ 
+ #if defined _ARM_ARCH_6
+@@ -164,7 +164,7 @@ decompress_lzss(u_int8_t *dst, u_int32_t dstlen, u_int8_t *src, u_int32_t srclen
+         }
+     }
+ finish:
+-    return dst - dststart;
++    return (u_int32_t)(dst - dststart);
+ }
+ 
+ #if !KERNEL
+--- a/libkern/stdio/scanf.c
++++ b/libkern/stdio/scanf.c
+@@ -149,7 +149,7 @@ vsscanf(const char *inp, char const *fmt0, va_list ap)
+ 	static short basefix[17] =
+ 		{ 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+ 
+-	inr = strlen(inp);
++	inr = (int)strlen(inp);
+ 	
+ 	nassigned = 0;
+ 	nconversions = 0;
+@@ -328,17 +328,17 @@ literal:
+ 						break;
+ 					} else {
+ 						sum += width;
+-						inr -= width;
++						inr -= (int)width;
+ 						inp += width;
+ 						break;
+ 					}
+ 				}
+-				nread += sum;
++				nread += (int)sum;
+ 			} else {
+ 				bcopy(inp, va_arg(ap, char *), width);
+-				inr -= width;
++				inr -= (int)width;
+ 				inp += width;
+-				nread += width;
++				nread += (int)width;
+ 				nassigned++;
+ 			}
+ 			nconversions++;
+@@ -376,7 +376,7 @@ literal:
+ 						break;
+ 					}
+ 				}
+-				n = p - p0;
++				n = (int)(p - p0);
+ 				if (n == 0)
+ 					goto match_failure;
+ 				*p = 0;
+@@ -411,7 +411,7 @@ literal:
+ 						break;
+ 				}
+ 				*p = 0;
+-				nread += p - p0;
++				nread += (int)(p - p0);
+ 				nassigned++;
+ 			}
+ 			nconversions++;
+@@ -558,10 +558,10 @@ literal:
+ 				else if (flags & LONGLONG)
+ 					*va_arg(ap, long long *) = res;
+ 				else
+-					*va_arg(ap, int *) = res;
++					*va_arg(ap, int *) = (int)res;
+ 				nassigned++;
+ 			}
+-			nread += p - buf;
++			nread += (int)(p - buf);
+ 			nconversions++;
+ 			break;
+ 
+--- a/libkern/zlib/crc32.c
++++ b/libkern/zlib/crc32.c
+@@ -281,8 +281,8 @@ unsigned long ZEXPORT z_crc32(crc, buf, len)
+ 
+ /* ========================================================================= */
+ #define DOLIT4 c ^= *buf4++; \
+-        c = crc_table[3][c & 0xff] ^ crc_table[2][(c >> 8) & 0xff] ^ \
+-            crc_table[1][(c >> 16) & 0xff] ^ crc_table[0][c >> 24]
++        c = (u4)(crc_table[3][c & 0xff] ^ crc_table[2][(c >> 8) & 0xff] ^ \
++            crc_table[1][(c >> 16) & 0xff] ^ crc_table[0][c >> 24])
+ #define DOLIT32 DOLIT4; DOLIT4; DOLIT4; DOLIT4; DOLIT4; DOLIT4; DOLIT4; DOLIT4
+ 
+ /* ========================================================================= */
+@@ -297,7 +297,7 @@ local unsigned long crc32_little(crc, buf, len)
+     c = (u4)crc;
+     c = ~c;
+     while (len && ((ptrdiff_t)buf & 3)) {
+-        c = crc_table[0][(c ^ *buf++) & 0xff] ^ (c >> 8);
++        c = (u4)crc_table[0][(c ^ *buf++) & 0xff] ^ (c >> 8);
+         len--;
+     }
+ 
+@@ -313,7 +313,7 @@ local unsigned long crc32_little(crc, buf, len)
+     buf = (const unsigned char FAR *)buf4;
+ 
+     if (len) do {
+-        c = crc_table[0][(c ^ *buf++) & 0xff] ^ (c >> 8);
++        c = (u4)crc_table[0][(c ^ *buf++) & 0xff] ^ (c >> 8);
+     } while (--len);
+     c = ~c;
+     return (unsigned long)c;
+@@ -321,8 +321,8 @@ local unsigned long crc32_little(crc, buf, len)
+ 
+ /* ========================================================================= */
+ #define DOBIG4 c ^= *++buf4; \
+-        c = crc_table[4][c & 0xff] ^ crc_table[5][(c >> 8) & 0xff] ^ \
+-            crc_table[6][(c >> 16) & 0xff] ^ crc_table[7][c >> 24]
++        c = (u4)(crc_table[4][c & 0xff] ^ crc_table[5][(c >> 8) & 0xff] ^ \
++            crc_table[6][(c >> 16) & 0xff] ^ crc_table[7][c >> 24])
+ #define DOBIG32 DOBIG4; DOBIG4; DOBIG4; DOBIG4; DOBIG4; DOBIG4; DOBIG4; DOBIG4
+ 
+ /* ========================================================================= */
+@@ -337,7 +337,7 @@ local unsigned long crc32_big(crc, buf, len)
+     c = REV((u4)crc);
+     c = ~c;
+     while (len && ((ptrdiff_t)buf & 3)) {
+-        c = crc_table[4][(c >> 24) ^ *buf++] ^ (c << 8);
++        c = (u4)crc_table[4][(c >> 24) ^ *buf++] ^ (c << 8);
+         len--;
+     }
+ 
+@@ -355,7 +355,7 @@ local unsigned long crc32_big(crc, buf, len)
+     buf = (const unsigned char FAR *)buf4;
+ 
+     if (len) do {
+-        c = crc_table[4][(c >> 24) ^ *buf++] ^ (c << 8);
++        c = (u4)crc_table[4][(c >> 24) ^ *buf++] ^ (c << 8);
+     } while (--len);
+     c = ~c;
+     return (unsigned long)(REV(c));
+--- a/libkern/zlib/deflate.c
++++ b/libkern/zlib/deflate.c
+@@ -330,7 +330,7 @@ int ZEXPORT deflateInit2_(strm, level, method, windowBits, memLevel, strategy,
+         deflateEnd (strm);
+         return Z_MEM_ERROR;
+     }
+-    s->d_buf = overlay + s->lit_bufsize/sizeof(ush);
++    s->d_buf = overlay + s->lit_bufsize/(uInt)sizeof(ush);
+     s->l_buf = s->pending_buf + (1+sizeof(ush))*s->lit_bufsize;
+ 
+     s->level = level;
+@@ -964,7 +964,7 @@ int ZEXPORT deflateCopy (dest, source)
+     zmemcpy(ds->pending_buf, ss->pending_buf, (uInt)ds->pending_buf_size);
+ 
+     ds->pending_out = ds->pending_buf + (ss->pending_out - ss->pending_buf);
+-    ds->d_buf = overlay + ds->lit_bufsize/sizeof(ush);
++    ds->d_buf = overlay + ds->lit_bufsize/(uInt)sizeof(ush);
+     ds->l_buf = ds->pending_buf + (1+sizeof(ush))*ds->lit_bufsize;
+ 
+     ds->l_desc.dyn_tree = ds->dyn_ltree;
+--- a/libkern/zlib/inflate.c
++++ b/libkern/zlib/inflate.c
+@@ -162,7 +162,7 @@ int value;
+     if (strm == Z_NULL || strm->state == Z_NULL) return Z_STREAM_ERROR;
+     state = (struct inflate_state FAR *)strm->state;
+     if (bits > 16 || state->bits + bits > 32) return Z_STREAM_ERROR;
+-    value &= (1L << bits) - 1;
++    value &= (1 << bits) - 1;
+     state->hold += value << state->bits;
+     state->bits += bits;
+     return Z_OK;
+--- a/libkern/zlib/trees.c
++++ b/libkern/zlib/trees.c
+@@ -242,13 +242,13 @@ local void send_bits(s, value, length)
+ #else /* !DEBUG */
+ 
+ #define send_bits(s, value, length) \
+-{ int len = length;\
++{ int len = (int)(length);\
+   if (s->bi_valid > (int)Buf_size - len) {\
+-    int val = value;\
++    int val = (int)(value);\
+     s->bi_buf |= (val << s->bi_valid);\
+     put_short(s, s->bi_buf);\
+     s->bi_buf = (ush)val >> (Buf_size - s->bi_valid);\
+-    s->bi_valid += len - Buf_size;\
++    s->bi_valid += len - (int)Buf_size;\
+   } else {\
+     s->bi_buf |= (value) << s->bi_valid;\
+     s->bi_valid += len;\
