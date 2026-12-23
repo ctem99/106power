@@ -256,18 +256,36 @@ bool rdn_target_surface_init(uint32_t id, uint32_t offset, uint32_t row_bytes, u
    return false;
 }
 
-/* No surface has a second picture in a program's memory: the kext refuses to make one. */
+static bool place_of(uint32_t id, struct AccelUserPlace *place)
+{
+   const uint64_t in[1] = { id };
+   size_t size = sizeof(*place);
+
+   return winsys && IOConnectCallMethod(accel_winsys_connection(winsys), kAccelSurfacePlace, in, 1, NULL, 0, NULL, NULL, place, &size) == KERN_SUCCESS;
+}
+
+/* The picture the window server keeps in its memory beside a surface's store; the kext tells it to nobody else. */
 bool rdn_target_surface_backing(uint32_t id, void **address, uint32_t *stride, uint32_t *width, uint32_t *height)
 {
-   return false;
+   struct AccelUserPlace place;
+
+   if (!place_of(id, &place) || !place.backing || place.backing > UINTPTR_MAX)
+      return false;
+   *address = (void *)(uintptr_t)place.backing;
+   *stride = place.backingPitch;
+   *width = place.width;
+   *height = place.height;
+   return true;
 }
 
 bool rdn_target_surface_backing_stale(uint32_t id)
 {
-   return false;
+   struct AccelUserPlace place;
+
+   return place_of(id, &place) && place.backingStale;
 }
 
-/* The kext tells one surface's store at a time and no list, and not where a surface is visible; it copies that part itself. */
+/* The kext tells one surface's store at a time and no list. */
 bool rdn_target_surface_snapshot(uint32_t (*list)[5], uint32_t max, uint32_t *count)
 {
    *count = 0;
@@ -279,10 +297,22 @@ uint32_t rdn_target_surface_list(uint32_t (*list)[5], uint32_t max)
    return 0;
 }
 
+/* bounds and rectangles as x, y, width, height on the screen */
 bool rdn_target_surface_region(uint32_t id, int32_t bounds[4], int16_t (*rects)[4], uint32_t max, uint32_t *count)
 {
+   struct AccelUserPlace place;
+
    *count = 0;
-   return false;
+   if (!place_of(id, &place))
+      return false;
+   bounds[0] = place.screenX;
+   bounds[1] = place.screenY;
+   bounds[2] = place.width;
+   bounds[3] = place.height;
+   *count = place.count;
+   if (place.count <= kAccelPlaceRects)
+      memcpy(rects, place.rects, MIN2(place.count, max) * sizeof(rects[0]));
+   return true;
 }
 
 uint32_t rdn_target_surface_locked(void)

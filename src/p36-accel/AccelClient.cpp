@@ -89,6 +89,7 @@ IOReturn org_106power_AccelClient::externalMethod(uint32_t selector, IOExternalM
 		{0, 1, true, 0},			/* kAccelCopy */
 		{1, 0, false, sizeof(AccelUserSurface)},	/* kAccelSurfaceBuffer */
 		{0, 0, false, sizeof(AccelUserSurface)},	/* kAccelScreenBuffer */
+		{1, 0, false, sizeof(AccelUserPlace)},		/* kAccelSurfacePlace */
 	};
 
 	if (!fAccel || isInactive())
@@ -112,6 +113,7 @@ IOReturn org_106power_AccelClient::externalMethod(uint32_t selector, IOExternalM
 	case kAccelCopy: return copy(a);
 	case kAccelSurfaceBuffer: return surfaceBuffer(a);
 	case kAccelScreenBuffer: return screenBuffer(a);
+	case kAccelSurfacePlace: return surfacePlace(a);
 	}
 	return kIOReturnUnsupported;
 }
@@ -481,9 +483,14 @@ IOReturn org_106power_AccelClient::surfaceBuffer(IOExternalMethodArguments *a)
 {
 	org_106power_AccelBuffer *store;
 	AccelSurfaceShape shape;
-	IOReturn result = fAccel->copySurface((SInt32)a->scalarInput[0], 0, &store, &shape);
+	IOReturn result = fAccel->copySurface((SInt32)a->scalarInput[0], 0, &store, &shape, fTask);
 
 	return result == kIOReturnSuccess ? lend(store, &shape, (AccelUserSurface *)a->structureOutput) : result;
+}
+
+IOReturn org_106power_AccelClient::surfacePlace(IOExternalMethodArguments *a)
+{
+	return fAccel->surfacePlace((SInt32)a->scalarInput[0], fTask, (AccelUserPlace *)a->structureOutput);
 }
 
 IOReturn org_106power_AccelClient::screenBuffer(IOExternalMethodArguments *a)

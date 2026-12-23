@@ -32,6 +32,7 @@ enum {
 	kAccelCopy,		/* struct AccelUserCopy, rectangles -> fence */
 	kAccelSurfaceBuffer,	/* a surface's window number -> struct AccelUserSurface; a handle to be freed */
 	kAccelScreenBuffer,	/* -> struct AccelUserSurface of the screen as it is scanned out; a handle to be freed */
+	kAccelSurfacePlace,	/* a surface's window number -> struct AccelUserPlace: where it is seen, and its backing */
 	kAccelSelectors
 };
 
@@ -97,7 +98,7 @@ struct AccelUserCopy {
 	uint32_t zero;
 };
 
-enum { kAccelMaxRects = 128, kAccelMaxBuffers = 1024 };
+enum { kAccelMaxRects = 128, kAccelMaxBuffers = 1024, kAccelPlaceRects = 256 };
 
 struct AccelUserSurface {
 	uint32_t handle;
@@ -105,6 +106,17 @@ struct AccelUserSurface {
 	int32_t screenX, screenY;	/* where its first pixel is shown */
 	uint32_t zero;
 	uint64_t address;		/* the card's, of the first pixel: the same store has the same one while a handle is kept */
+};
+
+struct AccelUserPlace {
+	int32_t screenX, screenY;	/* where the surface's first pixel is shown */
+	uint32_t width, height;
+	uint64_t backing;		/* the picture the window server keeps in its memory beside the store; 0 for another program */
+	uint32_t backingPitch;
+	uint32_t backingStale;		/* the store is newer than the backing */
+	uint32_t count;			/* visible rectangles on the screen: none is all of it; more than kAccelPlaceRects are not given */
+	uint32_t zero;
+	struct { int16_t x, y, width, height; } rects[kAccelPlaceRects];
 };
 
 #endif

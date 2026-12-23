@@ -31,6 +31,12 @@ public:
 	SInt32 screenX, screenY;	/* where its first pixel is shown */
 	AccelRect *visible;		/* on the screen; none is asked of the program as all of the surface */
 	UInt32 visibleCount;
+	task_t opener;			/* tasks are only compared here */
+	bool drawn;			/* another program has had the store */
+	task_t backingTask;		/* whose memory holds the backing, a second picture beside the store */
+	UInt64 backing;
+	UInt32 backingPitch;
+	bool backingStale;
 	org_106power_AccelSurface *next;
 };
 
@@ -49,8 +55,13 @@ public:
 private:
 	void release();
 	void dropMap();
-	IOReturn lock(IOExternalMethodArguments *a);
+	IOReturn lock(IOExternalMethodArguments *a, bool write);
+	IOReturn shape(IOExternalMethodArguments *a, const IOAccelDeviceRegion *region, UInt32 bytes, bool backed);
 	IOReturn read(IOExternalMethodArguments *a);
+	IOReturn control(IOExternalMethodArguments *a);
+	void dropBacking();
+	IOReturn takeBacking(UInt64 address, UInt64 pitch, UInt64 length, const IOAccelDeviceRegion *region, bool stale);
+	IOReturn sync(bool toBacking);
 
 	org_106power_Accel *fAccel;
 	task_t fTask;
@@ -58,6 +69,16 @@ private:
 	org_106power_AccelSurface *fSurface;
 	org_106power_AccelBuffer *fMapped;	/* the store fMap shows, kept as long as it is mapped */
 	IOMemoryMap *fMap;
+
+	/* the backing: the window server's own picture of a window, wired, and what the card copies through */
+	IOMemoryDescriptor *fBacking;
+	IOMemoryMap *fBackingMap;
+	org_106power_AccelBuffer *fBetween;
+	IOMemoryMap *fBetweenMap;
+	UInt64 fBackingAddress;
+	UInt32 fBackingPitch, fBackingWidth, fBackingHeight;
+	bool fStale;		/* the store is newer, and the backing not worth copying */
+	bool fFetched;		/* the backing holds what the store did; nothing went up since */
 };
 
 #endif

@@ -8,6 +8,47 @@ With gallium's r300 in the build the bundle is linked with it and with r300_targ
 Firebrand's kext. There the kernel makes the store of a window's surface when the window server tells its shape
 (rdn_target_surface_kernel), and the bundle takes it as it is. rdn_engine.h gets the places in the engine of 10.5.4.
 ---
+diff --git a/radeonni/gld/RadeonNIGLDriver.c b/radeonni/gld/RadeonNIGLDriver.c
+index 083726a..96bb286 100644
+--- a/radeonni/gld/RadeonNIGLDriver.c
++++ b/radeonni/gld/RadeonNIGLDriver.c
+@@ -1193,6 +1193,8 @@ int rdn_ext_year_capped(void)
+ }
+ /* The words of extension bits in that record, and the bit. */
+ #define ENGINE_FEATURES			0x124
++
++extern void OSMesaGetIntegerv(int pname, int *value);
+ #define ENGINE_FEATURE_FRAGMENT_PROGRAM	0x8000ul
+ 
+ int rdn_ws_no_core_image(void)
+@@ -1787,6 +1789,27 @@ static long forward(int idx, long a, long b, long c, long d, long e, long f,
+ 	if (restore_id)
+ 		*(uint32_t *)b = saved_id;
+ #ifdef RDN_MESA
++	/*
++	 * The software renderer has written its own limits, 16384 a side, and
++	 * the window server reads them here: the viewport's in words 2 and 3,
++	 * the kinds of textures' in the four halves from 0xa4 on, and one more
++	 * in the word at 0xd0; Apple's driver for the card has 2048 there (10.5.4).
++	 */
++	if (idx == IDX_gldCreateContext && ret == 0 && e) {
++		uint32_t *viewport = (uint32_t *)(e + 8);
++		uint16_t *texture = (uint16_t *)(e + 0xa4);
++		int most = 0, i;
++
++		OSMesaGetIntegerv(0x24 /* OSMESA_MAX_WIDTH */, &most);
++		if (most >= 1024 && viewport[0] == 16384 && viewport[1] == 16384 && texture[0] == 16384) {
++			viewport[0] = viewport[1] = most;
++			if (*(uint32_t *)(e + 0xd0) == 16384)
++				*(uint32_t *)(e + 0xd0) = most;
++			for (i = 0; i < 4; i++)
++				if (texture[i] > most)
++					texture[i] = most;
++		}
++	}
+ 	/* No Core Image to report: the engine's own list (rdn_ws_no_core_image). */
+ 	if (idx == IDX_gldCreateContext && ret == 0 && e && rdn_ws_no_core_image()) {
+ 		unsigned long *features = (unsigned long *)(e + ENGINE_FEATURES);
 diff --git a/radeonni/gld/gen_dispatch.py b/radeonni/gld/gen_dispatch.py
 index 881d8d2..6de28cd 100644
 --- a/radeonni/gld/gen_dispatch.py

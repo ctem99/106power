@@ -61,6 +61,7 @@ bool org_106power_Accel::start(IOService *provider)
 	}
 	setProperty("AccelChip", fChip->name());
 	setProperty("AccelFenceAtStart", fChip->completed(), 32);
+	setProperty("AccelRefusedStreams", 0ULL, 32);
 
 	match = serviceMatching("IOFramebuffer");
 	if (match)
@@ -193,6 +194,7 @@ void org_106power_Accel::announce(bool present)
 	if (plugIn)
 		fFramebuffer->setProperty(kIOCFPlugInTypesKey, plugIn);
 	if (getProperty("AnnounceOpenGL") == kOSBooleanTrue && getPath(path, &length, gIOServicePlane)) {
+		setProperty("AccelCaps", 3ULL, 32);	/* what the window server may do by OpenGL: 1 compose, 2 draw windows */
 		fFramebuffer->setProperty(kIOAccelTypesKey, path);
 		fFramebuffer->setProperty(kIOAccelIndexKey, 0ULL, 32);
 		fFramebuffer->setProperty(kIOAccelRevisionKey, (unsigned long long)kCurrentGraphicsInterfaceRevision, 32);
@@ -672,8 +674,15 @@ IOReturn org_106power_Accel::submit(UInt32 *words, UInt32 count, org_106power_Ac
 	result = fChip->checkCommands(words, count, ranges, bufferCount, where, why);
 	if (ranges)
 		IOFree(ranges, bufferCount * sizeof(*ranges));
-	if (result != kIOReturnSuccess)
+	if (result != kIOReturnSuccess) {
+		IOLockLock(fLock);
+		i = ++fRefused;
+		IOLockUnlock(fLock);
+		setProperty("AccelRefusedStreams", i, 32);
+		if (i <= 8)
+			LOG("a stream of %lu words was refused at word %lu: %s", (unsigned long)count, (unsigned long)*where, *why ? *why : "?");
 		return result;
+	}
 
 	IOLockLock(fLock);
 	slot = fSlot;
