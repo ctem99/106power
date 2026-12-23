@@ -1,0 +1,25 @@
+r300: the fast clear of an RGB565 buffer on a big-endian host
+
+r300 clears half of a colour buffer through the depth buffer. On a big-endian host it keeps RGB565 with red and blue exchanged;
+the value for the depth buffer's half was packed without that, so that half came out with red and blue exchanged.
+SPDX-License-Identifier: MIT
+
+--- a/src/gallium/drivers/r300/r300_blit.c
++++ b/src/gallium/drivers/r300/r300_blit.c
+@@ -109,6 +109,16 @@
+                                           const float* rgba)
+ {
+     union util_color uc;
++
++#if UTIL_ARCH_BIG_ENDIAN
++    /* The colour buffer holds RGB565 with red and blue in each other's place
++     * (r300_translate_out_fmt, r300_copy_b5g6r5_map), and the half of the
++     * clear that goes through the depth buffer has to write the same.
++     */
++    const float swapped[4] = { rgba[2], rgba[1], rgba[0], rgba[3] };
++    if (format == PIPE_FORMAT_B5G6R5_UNORM)
++        rgba = swapped;
++#endif
+ 
+     format = r300_unbyteswap_array_format(format);
+ 

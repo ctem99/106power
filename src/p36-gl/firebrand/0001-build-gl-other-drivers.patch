@@ -1,0 +1,42 @@
+From: 106power
+Subject: [PATCH] build-gl.sh: other gallium drivers, one target alone
+
+Origin: 106power P36
+Applies to: Firebrand (https://github.com/jbettcher-wg/firebrand), commit 8e91246, MIT licence
+
+RDN_DRIVERS names the gallium drivers, RDN_ONLY one ninja target that is built in place of the bundle, and the folder
+mesa/r300-model, where there is one, becomes a target of Mesa's tree.
+---
+--- a/radeonni/build-gl.sh
++++ b/radeonni/build-gl.sh
+@@ -109,6 +109,9 @@
+ rsync -ac --delete "$SRC/video/" "$TGT/video/"
+ rsync -ac --delete "$SRC/hw/" "$TGT/hw/"
+ rsync -ac --delete "$SRC/gld/" "$TGT/gld/"
++if [ -d "$SRC/mesa/r300-model" ]; then
++	rsync -ac --delete "$SRC/mesa/r300-model/" "$MESA/src/gallium/targets/r300-model/"
++fi
+ 
+ build_slice() {
+ 	local slice="$1" archflags cpu_family cpu m
+@@ -172,7 +175,7 @@
+ 	if [ ! -f "$BUILD/build.ninja" ]; then
+ 		say "$slice: meson setup ($("$MESON" --version))"
+ 		(cd "$MESA" && "$MESON" setup "$BUILD" \
+-			-Drdn=true -Dgallium-drivers=r600,radeonsi,softpipe -Dvulkan-drivers= \
++			-Drdn=true -Dgallium-drivers="${RDN_DRIVERS:-r600,radeonsi,softpipe}" -Dvulkan-drivers= \
+ 			-Damd-use-llvm=false \
+ 			-Dglx=disabled -Degl=disabled -Dgbm=disabled -Dllvm=disabled \
+ 			-Dplatforms= -Dgles1=disabled -Dgles2=disabled -Dzstd=disabled \
+@@ -185,6 +188,11 @@
+ 	python3 "$SRC/scripts/meson-darwin9-args.py" "$CROSS" "$BUILD" || true
+ 
+ 	say "$slice: ninja (-j$JOBS)"
++	if [ -n "${RDN_ONLY:-}" ]; then # one target of the Mesa tree, and no bundle
++		ninja -C "$BUILD" -j"$JOBS" "$RDN_ONLY"
++		say "built $BUILD/$RDN_ONLY"
++		exit 0
++	fi
+ 	ninja -C "$BUILD" -j"$JOBS" src/gallium/targets/rdn/RadeonNIGLDriver.dylib
+ 	local DYLIB="$BUILD/src/gallium/targets/rdn/RadeonNIGLDriver.dylib"
+ 	gates "$DYLIB" "$slice"

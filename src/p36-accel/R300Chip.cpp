@@ -4,7 +4,8 @@
  * The order of register writes, the packets of fence, copy and ring start and the register rules of checkCommands() are those
  * of Linux's radeon driver: drivers/gpu/drm/radeon/r100.c (r100_pci_gart_enable, r100_cp_init, r100_cp_load_microcode,
  * r100_cp_disable, r100_copy_blit, r100_cs_parse_packet0, r100_packet3_load_vbpntr, r100_reloc_pitch_offset), r300.c
- * (r300_ring_start, r300_mc_program, r300_fence_ring_emit, r300_packet0_check, r300_packet3_check) and radeon_cs.c; the
+ * (r300_ring_start, r300_mc_program, r300_fence_ring_emit, r300_packet0_check, r300_packet3_check) and radeon_cs.c; the sizes of
+ * colour, depth, texture and vertex buffers against a draw follow r100_cs_track_check and r100_cs_track_texture_check there; the
  * registers a client may write freely are its reg_srcs/r300 (r300-registers.txt).
  *
  * Copyright 2008 Advanced Micro Devices, Inc.
@@ -460,7 +461,25 @@ IOReturn org_106power_R300Chip::copy(const AccelPixels *from, const AccelPixels 
 	return kIOReturnSuccess;
 }
 
-/* a client's commands */
+/*
+ * a client's commands
+ *
+ * Every draw is held against the buffers the stream has named: colour and depth buffers up to the scissor's corner, each enabled
+ * texture with all its levels, vertices up to the greatest index, the resolve's target. The card keeps what an earlier stream
+ * wrote, so what this one has not written counts as the worst it can be. The rules begin as those of Linux's r100_cs_track_check
+ * and are closer where that one lets something pass: tiles, the stencil, samples, the scissor's first corner, the 2D engine.
+ */
+
+struct R300Place {
+	UInt64 left;			/* bytes from the place to its buffer's end */
+	bool given;
+};
+
+struct R300Texture {
+	struct R300Place place;
+	UInt32 offset, filter, format0, format1, format2;	/* the registers' words */
+	UInt8 written;			/* a bit for format0, format1, format2 */
+};
 
 struct R300Check {
 	UInt32 *words;
@@ -468,7 +487,168 @@ struct R300Check {
 	const AccelRange *ranges;
 	UInt32 rangeCount, where;
 	const char *why;
+
+	UInt32 first, last;		/* the scissor's corners */
+	UInt32 colors, colorPitch[4], channels, samples;
+	struct R300Place color[4], depth, resolve;
+	bool blendReads, clearsByDepth, depthUsed, resolves;
+	UInt32 depthFormat, depthPitch, resolvePitch;
+	UInt32 textures;		/* a bit for each enabled one */
+	struct R300Texture texture[16];
+	UInt32 arrays, vertexWords, greatestIndex;
+	struct { struct R300Place place; UInt32 words, stride; } array[16];
+	UInt32 gui, target, targetPitch, corner;	/* the 2D engine's: control, bytes left, bytes a line, y << 16 | x */
+	bool targetGiven, cornerGiven;
 };
+
+enum { kR300Border = 1440 };		/* what the scissor's coordinates are ahead of the pixels' */
+
+static bool refuse(struct R300Check *c, const char *why)
+{
+	c->why = why;
+	return false;
+}
+
+static UInt64 roundUp(UInt64 value, UInt32 to)
+{
+	return (value + to - 1) / to * to;
+}
+
+/* The bytes of a level or buffer: tiles are 32 bytes, a large tile eight by eight of them. False: the card has no such tile. */
+static bool surfaceSize(UInt64 width, UInt64 height, UInt32 bytes, UInt32 micro, bool macro, UInt64 *size)
+{
+	UInt32 tileWidth, tileHeight;
+
+	if (micro == 0)
+		tileWidth = 32 / bytes, tileHeight = 1;
+	else if (micro == 1 && bytes <= 8)
+		tileWidth = bytes <= 2 ? 8 : 16 / bytes, tileHeight = bytes == 1 ? 4 : 2;
+	else if (micro == 2 && bytes == 2)
+		tileWidth = 4, tileHeight = 4;
+	else
+		return false;
+	if (macro)
+		tileWidth *= 8, tileHeight *= 8;
+	*size = roundUp(width, tileWidth) * roundUp(height, tileHeight) * bytes;
+	return true;
+}
+
+static bool fits(struct R300Check *c, const struct R300Place *place, UInt32 pitch, UInt32 bytes, UInt32 layout, UInt32 samples,
+	const char *none, const char *small)
+{
+	UInt32 lines = (c->last >> 13 & 0x1fff) + 1 - kR300Border, columns = (c->last & 0x1fff) + 1 - kR300Border;
+	UInt64 size;
+
+	if (!place->given)
+		return refuse(c, none);
+	if (columns > pitch || !surfaceSize(pitch, lines, bytes, layout >> 17 & 3, layout >> 16 & 1, &size) ||
+	    size * samples > place->left)
+		return refuse(c, small);
+	return true;
+}
+
+static UInt32 colorBytes(UInt32 pitch)
+{
+	static const UInt8 bytes[16] = { 0, 0, 0, 2, 2, 0, 4, 16, 0, 1, 8, 1, 1, 2, 0, 2 };
+
+	return bytes[pitch >> 21 & 15];
+}
+
+static bool checkTexture(struct R300Check *c, const struct R300Texture *t)
+{
+	/* bytes of a pixel; of a block with bit 7 */
+	static const UInt8 formats[32] = {
+		1, 2, 1, 2, 4, 1, 2, 2, 4, 4, 2, 2, 4, 4, 8, 0x88, 0x90, 0x90, 2, 0, 2, 2, 0, 0, 2, 4, 8, 4, 8, 16, 0, 0
+	};
+	UInt32 bytes = formats[t->format1 & 31], kind = t->format1 >> 25 & 3, levels = t->format0 >> 26 & 15, level;
+	UInt32 micro = t->offset >> 3 & 3, tileWidth, tileHeight, height = (t->format0 >> 11 & 0x7ff) + 1;
+	bool pitched = t->format0 >> 31, macro = t->offset >> 2 & 1;
+	UInt32 width = pitched ? (t->format2 & 0x3fff) + 1 : (t->format0 & 0x7ff) + 1, wrap = t->filter >> 3 & 7;
+	UInt64 total = 0, size;
+
+	if (!t->place.given)
+		return refuse(c, "a texture without a buffer");
+	if ((t->written & 3) != 3 || (pitched && !(t->written & 4)))
+		return refuse(c, "a texture without its size");
+	if (!bytes || kind == 3 || ((bytes & 0x80) && (micro || macro)))
+		return refuse(c, "a texture's format is unknown");
+	/* the card finds the lines of a level by shifts, unless the texture ends at its edge */
+	if (!pitched)
+		while (width & (width - 1))
+			width += width & -width;
+	if (levels || kind || !(wrap == 2 || wrap == 4 || wrap == 6))
+		while (height & (height - 1))
+			height += height & -height;
+	tileWidth = micro == 0 ? 256 / (bytes & 0x7f) : micro == 1 ? (bytes <= 2 ? 64 : 128 / bytes) : 32;
+	tileHeight = micro == 0 ? 8 : micro == 1 ? (bytes == 1 ? 32 : 16) : 32;
+	for (level = 0; level <= levels; level++) {
+		UInt32 w = width >> level, h = height >> level, d = kind == 1 ? (1u << (t->format0 >> 22 & 15)) >> level : 1;
+
+		w = w ? w : 1, h = h ? h : 1, d = d ? d : 1;
+		if (bytes & 0x80)
+			size = roundUp((UInt64)((w + 3) / 4) * (bytes & 0x7f), 32) * ((h + 3) / 4);
+		else if (!surfaceSize(w, h, bytes, micro, macro && w > tileWidth && h > tileHeight, &size))
+			return refuse(c, "a texture's tiles are unknown");
+		total += size * d;
+	}
+	if (total * (kind == 2 ? 6 : 1) > t->place.left)
+		return refuse(c, "a texture larger than its buffer");
+	return true;
+}
+
+/* A draw whose control word is at `at`; `inStream`: the words of its vertices in the packet. */
+static bool checkDraw(struct R300Check *c, UInt32 at, UInt32 inStream)
+{
+	UInt32 control = c->words[at], walk = control >> 4 & 3, vertices = control >> 16, i;
+	UInt32 colors = c->channels || c->blendReads || c->clearsByDepth ? c->colors : 0, bytes;
+
+	c->where = at;
+	if ((c->first & 0x1fff) < kR300Border || (c->first >> 13 & 0x1fff) < kR300Border)
+		return refuse(c, "the scissor begins before the first pixel");
+	if ((c->last & 0x1fff) < kR300Border || (c->last >> 13 & 0x1fff) < kR300Border)
+		return refuse(c, "the scissor ends before the first pixel");
+	for (i = 0; i < colors; i++) {
+		if (!(bytes = colorBytes(c->colorPitch[i])))
+			return refuse(c, "a colour buffer's format is unknown");
+		if (!fits(c, &c->color[i], c->colorPitch[i] & 0x3ffe, bytes, c->colorPitch[i], c->samples, "a colour buffer is missing",
+		    "a colour buffer smaller than the scissor"))
+			return false;
+	}
+	if (c->depthUsed) {
+		if (c->depthFormat > 2)
+			return refuse(c, "the depth buffer's format is unknown");
+		if (!fits(c, &c->depth, c->depthPitch & 0x3ffc, c->depthFormat == 2 ? 4 : 2, c->depthPitch, c->samples,
+		    "the depth buffer is missing", "a depth buffer smaller than the scissor"))
+			return false;
+	}
+	if (c->resolves) {
+		if (!(bytes = colorBytes(c->colorPitch[0])))
+			return refuse(c, "a colour buffer's format is unknown");
+		if (!fits(c, &c->resolve, c->resolvePitch & 0x3ffe, bytes, c->colorPitch[0], 1, "the resolve has no buffer",
+		    "the resolve's buffer smaller than the scissor"))
+			return false;
+	}
+	for (i = 0; i < 16; i++)
+		if ((c->textures >> i & 1) && !checkTexture(c, &c->texture[i]))
+			return false;
+	if (control & 1 << 14)
+		return refuse(c, "a draw this card does not have");
+	if (walk == 3)
+		return (UInt64)vertices * c->vertexWords == inStream ? true : refuse(c, "a wrong number of words for the vertices");
+	if (walk == 0 || inStream)
+		return refuse(c, "a draw without vertices");
+	if (walk == 2 && !vertices)
+		return true;
+	for (i = 0; i < c->arrays; i++) {
+		UInt64 most = walk == 1 ? c->greatestIndex : vertices - 1;
+
+		if (!c->array[i].place.given)
+			return refuse(c, "a vertex array is missing");
+		if ((most * c->array[i].stride + c->array[i].words) * 4 > c->array[i].place.left)
+			return refuse(c, "vertices beyond their buffer");
+	}
+	return true;
+}
 
 /* The relocation that follows: a NOP packet whose word is four times the range's number, as Linux's users write it. */
 static const AccelRange *nextRange(struct R300Check *c, UInt32 at)
@@ -493,88 +673,180 @@ static const AccelRange *nextRange(struct R300Check *c, UInt32 at)
 	return &c->ranges[number];
 }
 
-static bool relocate(struct R300Check *c, UInt32 at, UInt32 kept)
+/*
+ * The 2D engine: a client may fill rectangles of one colour in a buffer it names, no more; copies are the accelerator's own. A
+ * rectangle starts with the write of its size.
+ */
+static bool check2D(struct R300Check *c, UInt32 at, UInt32 reg)
+{
+	UInt32 value = c->words[at], bytes, x, y;
+	const AccelRange *range;
+	UInt64 place;
+
+	c->where = at;
+	switch (reg) {
+	case RADEON_DST_PITCH_OFFSET:
+		range = nextRange(c, at);
+		if (!range)
+			return false;
+		place = (UInt64)(value & 0x3fffff) << 10;
+		if (place >= range->size)
+			return refuse(c, "the place lies beyond the buffer");
+		if (value >> 30)
+			return refuse(c, "tiles are not given to clients of the 2D engine");
+		c->targetGiven = true;
+		c->target = range->size - place > 0xffffffff ? 0xffffffff : (UInt32)(range->size - place);
+		c->targetPitch = (value >> 22 & 0xff) * 64;
+		c->words[at] = (value & 0xffc00000) | ((value & 0x3fffff) + (UInt32)(range->address >> 10));
+		return true;
+	case 0x146c:						/* DP_GUI_MASTER_CNTL */
+		c->gui = value;
+		return true;
+	case 0x1438:						/* DST_Y_X */
+		c->corner = value;
+		c->cornerGiven = true;
+		return true;
+	case 0x1598:						/* DST_WIDTH_HEIGHT */
+		bytes = (c->gui >> 8 & 15) == 2 ? 1 : (c->gui >> 8 & 15) == 4 ? 2 : (c->gui >> 8 & 15) == 6 ? 4 : 0;
+		if (!bytes || (c->gui & (RADEON_GMC_DST_PITCH_OFFSET_CNTL | 15 << 4 | 0xff << 16)) !=
+		    (RADEON_GMC_DST_PITCH_OFFSET_CNTL | RADEON_GMC_BRUSH_SOLID_COLOR | RADEON_ROP3_P))
+			return refuse(c, "the 2D engine only fills for clients");
+		if (!c->targetGiven || !c->cornerGiven)
+			return refuse(c, "a rectangle without its place");
+		c->cornerGiven = false;				/* the engine moves it */
+		x = c->corner & 0xffff, y = c->corner >> 16;
+		if (x > 0x1fff || y > 0x1fff || (value >> 16) > 0x1fff || (value & 0xffff) > 0x1fff)
+			return refuse(c, "a rectangle beyond the buffer");
+		x = (x + (value >> 16)) * bytes, y += value & 0xffff;
+		if (x > c->targetPitch || (UInt64)y * c->targetPitch > c->target)
+			return refuse(c, "a rectangle beyond the buffer");
+		return true;
+	case 0x1474: case 0x1478: case 0x147c: case 0x1480: case 0x1484:	/* the brush */
+	case 0x15c0: case 0x15c4: case 0x15c8: case 0x15cc:			/* CLR_CMP */
+	case 0x15d8: case 0x15dc: case 0x16cc:					/* DP_SRC_FRGD_CLR, DP_SRC_BKGD_CLR, DP_WRITE_MSK */
+	case 0x16e8: case 0x16ec: case 0x16f0: case 0x16f4:			/* the scissors */
+		return true;
+	}
+	return refuse(c, "a register clients may not write");
+}
+
+static bool relocate(struct R300Check *c, UInt32 at, UInt32 kept, struct R300Place *place)
 {
 	const AccelRange *range = nextRange(c, at);
 	UInt32 value = c->words[at];
 
 	if (!range)
 		return false;
-	if ((value & ~kept) >= range->size) {
-		c->why = "the place lies beyond the buffer";
-		return false;
-	}
+	if ((value & ~kept) >= range->size)
+		return refuse(c, "the place lies beyond the buffer");
+	place->given = true;
+	place->left = range->size - (value & ~kept);
 	c->words[at] = (value & kept) | (UInt32)((value & ~kept) + range->address);
 	return true;
 }
 
 static bool checkRegister(struct R300Check *c, UInt32 at, UInt32 reg)
 {
-	UInt32 value = c->words[at];
-	const AccelRange *range;
+	UInt32 value = c->words[at], i = reg >> 2 & 15;
+	struct R300Place place;
 
 	c->where = at;
-	if (reg >= R300_TX_OFFSET_0 && reg < R300_TX_OFFSET_0 + 16 * 4)
-		return relocate(c, at, 31);	/* the low five bits: tiling and byte order */
-	switch (reg) {
-	case RADEON_SRC_PITCH_OFFSET:
-	case RADEON_DST_PITCH_OFFSET:
-		range = nextRange(c, at);
-		if (!range)
-			return false;
-		if ((UInt64)(value & 0x3fffff) << 10 >= range->size) {
-			c->why = "the place lies beyond the buffer";
-			return false;
-		}
-		c->words[at] = (value & 0xffc00000) | ((value & 0x3fffff) + (UInt32)(range->address >> 10));
+	if (reg >= R300_TX_OFFSET_0 && reg < R300_TX_OFFSET_0 + 16 * 4) {
+		c->texture[i].offset = value;
+		return relocate(c, at, 31, &c->texture[i].place);	/* the low five bits: tiling and byte order */
+	}
+	if (reg >= 0x4400 && reg < 0x4440) {				/* TX_FILTER0 */
+		c->texture[i].filter = value;
 		return true;
+	}
+	if (reg >= 0x4480 && reg < 0x44c0) {				/* TX_FORMAT0 */
+		c->texture[i].format0 = value;
+		c->texture[i].written |= 1;
+		return true;
+	}
+	if (reg >= 0x44c0 && reg < 0x4500) {				/* TX_FORMAT1 */
+		c->texture[i].format1 = value;
+		c->texture[i].written |= 2;
+		return true;
+	}
+	if (reg >= 0x4500 && reg < 0x4540) {				/* TX_FORMAT2 */
+		c->texture[i].format2 = value;
+		c->texture[i].written |= 4;
+		return true;
+	}
+	switch (reg) {
 	case R300_RB3D_COLOROFFSET0:
 	case R300_RB3D_COLOROFFSET0 + 4:
 	case R300_RB3D_COLOROFFSET0 + 8:
 	case R300_RB3D_COLOROFFSET0 + 12:
-	case R300_ZB_DEPTHOFFSET:
-	case R300_ZB_ZPASS_ADDR:
-	case R300_RB3D_AARESOLVE_OFFSET:
-		return relocate(c, at, 0);
-	case R300_RB3D_CCTL:
-		if (!(value & (1 << 10)))
-			return true;
-		c->why = "the colour mask memory is not given to clients";
-		return false;
-	case R300_SC_HYPERZ_EN:
-		c->words[at] = value & ~1;
-		return true;
-	case R300_ZB_BW_CNTL:
-		if (!(value & R300_HYPERZ_BITS))
-			return true;
-		c->why = "HyperZ is not given to clients";
-		return false;
-	case R300_ZB_MASK_OFFSET:
-	case R300_ZB_ZMASK_PITCH:
-	case R300_ZB_HIZ_OFFSET:
-	case R300_ZB_HIZ_PITCH:
-		if (!value)
-			return true;
-		c->why = "HyperZ is not given to clients";
-		return false;
+		return relocate(c, at, 0, &c->color[(reg - R300_RB3D_COLOROFFSET0) / 4]);
 	case R300_RB3D_COLORPITCH0:
 	case R300_RB3D_COLORPITCH0 + 4:
 	case R300_RB3D_COLORPITCH0 + 8:
 	case R300_RB3D_COLORPITCH0 + 12:
-	case 0x2084: case 0x20b4: case 0x2134:			/* VAP_VF_CNTL, VAP_VTX_SIZE, VAP_VF_MAX_VTX_INDX */
+		c->colorPitch[(reg - R300_RB3D_COLORPITCH0) / 4] = value;
+		return true;
+	case R300_ZB_DEPTHOFFSET:
+		return relocate(c, at, 0, &c->depth);
+	case R300_RB3D_AARESOLVE_OFFSET:
+		return relocate(c, at, 0, &c->resolve);
+	case R300_ZB_ZPASS_ADDR:					/* each pipe writes its count there */
+		return relocate(c, at, 0, &place) && (place.left >= 4 || refuse(c, "the place lies beyond the buffer"));
+	case R300_RB3D_CCTL:
+		c->colors = (value >> 5 & 3) + 1;
+		return !(value & 1 << 10) || refuse(c, "the colour mask memory is not given to clients");
+	case R300_SC_HYPERZ_EN:
+		c->words[at] = value & ~1;
+		return true;
+	case R300_ZB_BW_CNTL:
+		c->clearsByDepth = value >> 5 & 1;
+		return !(value & R300_HYPERZ_BITS) || refuse(c, "HyperZ is not given to clients");
+	case R300_ZB_MASK_OFFSET:
+	case R300_ZB_ZMASK_PITCH:
+	case R300_ZB_HIZ_OFFSET:
+	case R300_ZB_HIZ_PITCH:
+		return !value || refuse(c, "HyperZ is not given to clients");
+	case R300_GB_AA_CONFIG:
+		c->samples = !(value & 1) ? 1 : (value >> 1 & 3) == 3 ? 6 : (value >> 1 & 3) + 2;
+		return true;
+	case R300_RE_SCISSORS_TL:
+		c->first = value;
+		return true;
 	case R300_RE_SCISSORS_BR:
-	case 0x4104:						/* TX_ENABLE */
-	case 0x4e04: case 0x4e0c:				/* RB3D_BLENDCNTL, RB3D_COLOR_CHANNEL_MASK */
-	case 0x4e84: case 0x4e88:				/* RB3D_AARESOLVE_PITCH, RB3D_AARESOLVE_CTL */
-	case 0x4f00: case 0x4f10: case 0x4f24:			/* ZB_CNTL, ZB_FORMAT, ZB_DEPTHPITCH */
+		c->last = value;
+		return true;
+	case 0x20b4:							/* VAP_VTX_SIZE */
+		c->vertexWords = value & 0x7f;
+		return true;
+	case 0x2134:							/* VAP_VF_MAX_VTX_INDX */
+		c->greatestIndex = value & 0xffffff;
+		return true;
+	case 0x4104:							/* TX_ENABLE */
+		c->textures = value & 0xffff;
+		return true;
+	case 0x4e04:							/* RB3D_BLENDCNTL: the buffer is read */
+		c->blendReads = value >> 2 & 1;
+		return true;
+	case 0x4e0c:							/* RB3D_COLOR_CHANNEL_MASK */
+		c->channels = value;
+		return true;
+	case 0x4e84:							/* RB3D_AARESOLVE_PITCH */
+		c->resolvePitch = value;
+		return true;
+	case 0x4e88:							/* RB3D_AARESOLVE_CTL */
+		c->resolves = value & 1;
+		return true;
+	case 0x4f00:							/* ZB_CNTL: stencil, depth, depth written */
+		c->depthUsed = value & 7;
+		return true;
+	case 0x4f10:							/* ZB_FORMAT */
+		c->depthFormat = value & 15;
+		return true;
+	case 0x4f24:							/* ZB_DEPTHPITCH */
+		c->depthPitch = value;
 		return true;
 	}
-	if ((reg >= 0x4400 && reg < 0x4440) || (reg >= 0x4480 && reg < 0x4540))	/* TX_FILTER0, TX_SIZE, TX_FORMAT, TX_PITCH */
-		return true;
-	if (reg >= 0x44c0 && reg < 0x4500)
-		return true;
-	c->why = "a register clients may not write";
-	return false;
+	return refuse(c, "a register clients may not write");
 }
 
 static bool checkPacket0(struct R300Check *c, UInt32 at, UInt32 header)
@@ -589,7 +861,11 @@ static bool checkPacket0(struct R300Check *c, UInt32 at, UInt32 header)
 			c->why = "a register clients may not write";
 			return false;
 		}
-		if ((r300Checked[word] >> ((reg >> 2) & 31) & 1) && !checkRegister(c, at + 1 + i, reg))
+		if (reg >= 0x1400 && reg < RADEON_DSTCACHE_CTLSTAT) {
+			if (!check2D(c, at + 1 + i, reg))
+				return false;
+		} else if ((reg == R300_RE_SCISSORS_TL || reg == R300_GB_AA_CONFIG || (r300Checked[word] >> (reg >> 2 & 31) & 1)) &&
+		    !checkRegister(c, at + 1 + i, reg))
 			return false;
 		if (!PACKET0_ONE_REG(header))
 			reg += 4;
@@ -600,6 +876,7 @@ static bool checkPacket0(struct R300Check *c, UInt32 at, UInt32 header)
 static bool checkPacket3(struct R300Check *c, UInt32 at, UInt32 header)
 {
 	UInt32 body = at + 1, count = PACKET_COUNT(header) + 1, arrays, i;
+	struct R300Place place;
 
 	c->where = at;
 	switch (PACKET3_OPCODE(header)) {
@@ -612,28 +889,39 @@ static bool checkPacket3(struct R300Check *c, UInt32 at, UInt32 header)
 			c->why = "a wrong number of vertex arrays";
 			return false;
 		}
-		for (i = 0; i < arrays; i++)
-			if (!relocate(c, body + 1 + i / 2 * 3 + 1 + (i & 1), 0))
+		c->arrays = arrays;
+		for (i = 0; i < arrays; i++) {
+			UInt32 sizes = c->words[body + 1 + i / 2 * 3] >> (i & 1) * 16;
+
+			c->array[i].words = sizes & 0x7f;
+			c->array[i].stride = sizes >> 8 & 0x7f;
+			if (!relocate(c, body + 1 + i / 2 * 3 + 1 + (i & 1), 0, &c->array[i].place))
 				return false;
+		}
 		return true;
 	case PACKET3_INDX_BUFFER:
 		if (count < 3) {
 			c->why = "a short packet";
 			return false;
 		}
-		return relocate(c, body + 1, 0);
-	case PACKET3_3D_DRAW_IMMD:
-	case PACKET3_3D_DRAW_IMMD_2:
-		i = PACKET3_OPCODE(header) == PACKET3_3D_DRAW_IMMD ? 1 : 0;
-		if (count > i && (c->words[body + i] >> 4 & 3) == 3)
-			return true;
-		c->why = "an immediate draw without its vertices in the stream";
-		return false;
+		if (c->words[body] != (1u << 31 | 0x2040 >> 2)) {	/* all to VAP_PORT_IDX0 */
+			c->why = "indices for another register";
+			return false;
+		}
+		if (!relocate(c, body + 1, 0, &place))
+			return false;
+		return (UInt64)c->words[body + 2] * 4 <= place.left || refuse(c, "indices beyond their buffer");
+	case PACKET3_3D_DRAW_IMMD:			/* a word of the vertex format goes first, then the control word */
 	case PACKET3_3D_DRAW_VBUF:
-	case PACKET3_3D_DRAW_VBUF_2:
 	case PACKET3_3D_DRAW_INDX:
+		body++, count--;
+		/* fall through */
+	case PACKET3_3D_DRAW_IMMD_2:
+	case PACKET3_3D_DRAW_VBUF_2:
 	case PACKET3_3D_DRAW_INDX_2:
-		return true;
+		if (!count)
+			return refuse(c, "a short packet");
+		return checkDraw(c, body, count - 1);
 	}
 	c->why = "a packet clients may not send";
 	return false;
@@ -646,12 +934,20 @@ IOReturn org_106power_R300Chip::checkCommands(UInt32 *words, UInt32 count, const
 	UInt32 at = 0;
 	bool good = true;
 
+	bzero(&c, sizeof(c));
 	c.words = words;
 	c.count = count;
 	c.ranges = ranges;
 	c.rangeCount = rangeCount;
-	c.why = 0;
-	c.where = 0;
+	/* what the stream does not write counts as the worst */
+	c.colors = 4;
+	c.channels = ~0u;
+	c.samples = 6;
+	c.blendReads = c.clearsByDepth = c.depthUsed = c.resolves = true;
+	c.textures = 0xffff;
+	c.arrays = 16;
+	c.vertexWords = 0x7f;
+	c.greatestIndex = 0xffffff;
 	while (good && at < count) {
 		UInt32 header = words[at];
 
