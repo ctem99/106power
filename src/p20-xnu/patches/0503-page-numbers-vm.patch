@@ -1,0 +1,1810 @@
+The memory system: page numbers and counts of pages in 64 bits, the hash of pages over the whole object address and offset,
+counters changed by 64-bit atomic operations, statistics for programs held at the largest value 32 bits show.
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -130,7 +130,7 @@ extern void 		*pmap_steal_memory(vm_size_t size);
+ 						/* During VM initialization,
+ 						 * steal a chunk of memory.
+ 						 */
+-extern unsigned int	pmap_free_pages(void);	/* During VM initialization,
++extern ppnum_t	pmap_free_pages(void);	/* During VM initialization,
+ 						 * report remaining unused
+ 						 * physical pages.
+ 						 */
+--- a/osfmk/vm/vm_debug.c
++++ b/osfmk/vm/vm_debug.c
+@@ -210,7 +210,8 @@ vm32_region_info(
+ 				vio->vio_ref_count =
+ 					cobject->ref_count;
+ 				vio->vio_resident_page_count =
+-					cobject->resident_page_count;
++					VM_STATISTICS_TRUNCATE_TO_32_BIT(
++						cobject->resident_page_count);
+ 				vio->vio_copy =
+ 					(natural_t)(uintptr_t) cobject->copy;
+ 				vio->vio_shadow =
+@@ -412,7 +413,8 @@ vm32_region_info_64(
+ 				vio->vio_ref_count =
+ 					cobject->ref_count;
+ 				vio->vio_resident_page_count =
+-					cobject->resident_page_count;
++					VM_STATISTICS_TRUNCATE_TO_32_BIT(
++						cobject->resident_page_count);
+ 				vio->vio_copy =
+ 					(natural_t)(uintptr_t) cobject->copy;
+ 				vio->vio_shadow =
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -3732,23 +3732,21 @@ handle_copy_delay:
+ 				/*
+ 				 * Set up a block mapped area
+ 				 */
+-				assert((uint32_t)((ldelta + hdelta) >> 12) == ((ldelta + hdelta) >> 12));
+ 				pmap_map_block(caller_pmap, 
+ 					       (addr64_t)(caller_pmap_addr - ldelta), 
+ 					       (ppnum_t)((((vm_map_offset_t) (entry->object.vm_object->shadow_offset)) +
+ 							  entry->offset + (laddr - entry->vme_start) - ldelta) >> 12),
+-					       (uint32_t)((ldelta + hdelta) >> 12), prot, 
++					       (ppnum_t)((ldelta + hdelta) >> 12), prot, 
+ 					       (VM_WIMG_MASK & (int)object->wimg_bits) | superpage, 0);
+ 			} else { 
+ 				/*
+ 				 * Set up a block mapped area
+ 				 */
+-				assert((uint32_t)((ldelta + hdelta) >> 12) == ((ldelta + hdelta) >> 12));
+ 				pmap_map_block(real_map->pmap, 
+ 					       (addr64_t)(vaddr - ldelta), 
+ 					       (ppnum_t)((((vm_map_offset_t)(entry->object.vm_object->shadow_offset)) +
+ 							  entry->offset + (laddr - entry->vme_start) - ldelta) >> 12),
+-					       (uint32_t)((ldelta + hdelta) >> 12), prot, 
++					       (ppnum_t)((ldelta + hdelta) >> 12), prot, 
+ 					       (VM_WIMG_MASK & (int)object->wimg_bits) | superpage, 0);
+ 			}
+ 		}
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -426,7 +426,7 @@ static void		*map_data;
+ static vm_size_t	map_data_size;
+ static void		*kentry_data;
+ static vm_size_t	kentry_data_size;
+-static int		kentry_count = 2048;		/* to init kentry_data_size */
++static vm_size_t	kentry_count = 2048;		/* to init kentry_data_size */
+ 
+ #define         NO_COALESCE_LIMIT  ((1024 * 128) - 1)
+ 
+@@ -1520,9 +1520,9 @@ boolean_t vm_map_pmap_is_empty(
+ 		phys_page = pmap_find_phys(map->pmap, offset);
+ 		if (phys_page) {
+ 			kprintf("vm_map_pmap_is_empty(%p,0x%llx,0x%llx): "
+-				"page %d at 0x%llx\n",
++				"page %lld at 0x%llx\n",
+ 				map, (long long)start, (long long)end,
+-				phys_page, (long long)offset);
++				(long long)phys_page, (long long)offset);
+ 			return FALSE;
+ 		}
+ 	}
+@@ -4280,8 +4280,7 @@ vm_map_wire(
+ 	 * existing mappings
+ 	 */
+ 	VM_MAP_RANGE_CHECK(map, start, end);
+-	assert((unsigned int) (end - start) == (end - start));
+-	mapping_prealloc((unsigned int) (end - start));
++	mapping_prealloc(end - start);
+ #endif
+ 	kret = vm_map_wire_nested(map, start, end, access_type, 
+ 				  user_wire, (pmap_t)NULL, 0);
+@@ -9315,10 +9314,11 @@ vm_map_region(
+ }
+ 
+ #define OBJ_RESIDENT_COUNT(obj, entry_size)				\
++	VM_STATISTICS_TRUNCATE_TO_32_BIT(					\
+ 	MIN((entry_size),						\
+ 	    ((obj)->all_reusable ?					\
+ 	     (obj)->wired_page_count :					\
+-	     (obj)->resident_page_count - (obj)->reusable_page_count))
++	     (obj)->resident_page_count - (obj)->reusable_page_count)))
+ 
+ void
+ vm_map_region_top_walk(
+@@ -9336,9 +9336,10 @@ vm_map_region_top_walk(
+ 	{
+ 	        struct	vm_object *obj, *tmp_obj;
+ 		int		ref_count;
+-		uint32_t	entry_size;
++		uint64_t	entry_size;
++		uint64_t	shared_pages = 0;
+ 
+-		entry_size = (uint32_t) ((entry->vme_end - entry->vme_start) / PAGE_SIZE_64);
++		entry_size = ((entry->vme_end - entry->vme_start) / PAGE_SIZE_64);
+ 
+ 		obj = entry->object.vm_object;
+ 
+@@ -9367,8 +9368,11 @@ vm_map_region_top_walk(
+ 					ref_count--;
+ 
+ 				assert(obj->reusable_page_count <= obj->resident_page_count);
+-				top->shared_pages_resident +=
++				/* a sum may not pass what the structure can show */
++				shared_pages = (uint64_t) top->shared_pages_resident +
+ 					OBJ_RESIDENT_COUNT(obj, entry_size);
++				top->shared_pages_resident =
++					VM_STATISTICS_TRUNCATE_TO_32_BIT(shared_pages);
+ 				top->ref_count += ref_count - 1;
+ 			}
+ 		} else {
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -66,6 +66,8 @@
+ #include <mach_pagemap.h>
+ #include <task_swapper.h>
+ 
++#include <libkern/OSAtomic.h>
++
+ #include <mach/mach_types.h>
+ #include <mach/memory_object.h>
+ #include <mach/memory_object_default.h>
+@@ -2235,7 +2237,7 @@ deactivate_pages_in_object(
+ 	struct	dw	dw_array[DELAYED_WORK_LIMIT];
+ 	struct	dw	*dwp;
+ 	int		dw_count;
+-	unsigned int	reusable = 0;
++	uint64_t	reusable = 0;
+ 
+ 
+ 	/*
+@@ -2334,8 +2336,8 @@ deactivate_pages_in_object(
+ 
+ 				if (dw_count >= DELAYED_WORK_LIMIT) {
+ 					if (reusable) {
+-						OSAddAtomic(reusable,
+-							    &vm_page_stats_reusable.reusable_count);
++						OSAddAtomic64(reusable,
++							    (SInt64 *)&vm_page_stats_reusable.reusable_count);
+ 						vm_page_stats_reusable.reusable += reusable;
+ 						reusable = 0;
+ 					}
+@@ -2372,7 +2374,7 @@ deactivate_pages_in_object(
+ 	}
+ 
+ 	if (reusable) {
+-		OSAddAtomic(reusable, &vm_page_stats_reusable.reusable_count);
++		OSAddAtomic64(reusable, (SInt64 *)&vm_page_stats_reusable.reusable_count);
+ 		vm_page_stats_reusable.reusable += reusable;	
+ 		reusable = 0;
+ 	}
+@@ -2516,14 +2518,14 @@ vm_object_deactivate_pages(
+ 
+ 	if (all_reusable) {
+ 		if (!object->all_reusable) {
+-			unsigned int reusable;
++			uint64_t reusable;
+ 
+ 			object->all_reusable = TRUE;
+ 			assert(object->reusable_page_count == 0);
+ 			/* update global stats */
+ 			reusable = object->resident_page_count;
+-			OSAddAtomic(reusable,
+-				    &vm_page_stats_reusable.reusable_count);
++			OSAddAtomic64(reusable,
++				    (SInt64 *)&vm_page_stats_reusable.reusable_count);
+ 			vm_page_stats_reusable.reusable += reusable;
+ 			vm_page_stats_reusable.all_reusable_calls++;
+ 		}
+@@ -2541,7 +2543,7 @@ vm_object_reuse_pages(
+ {
+ 	vm_object_offset_t	cur_offset;
+ 	vm_page_t		m;
+-	unsigned int		reused, reusable;
++	uint64_t		reused, reusable;
+ 
+ #define VM_OBJECT_REUSE_PAGE(object, m, reused)				\
+ 	MACRO_BEGIN							\
+@@ -2610,7 +2612,7 @@ vm_object_reuse_pages(
+ 	}
+ 
+ 	/* update global stats */
+-	OSAddAtomic(reusable-reused, &vm_page_stats_reusable.reusable_count);
++	OSAddAtomic64(reusable-reused, (SInt64 *)&vm_page_stats_reusable.reusable_count);
+ 	vm_page_stats_reusable.reused += reused;
+ 	vm_page_stats_reusable.reusable += reusable;
+ }
+@@ -4557,8 +4559,8 @@ vm_object_collapse(
+ 	boolean_t				can_bypass)
+ {
+ 	register vm_object_t			backing_object;
+-	register unsigned int			rcount;
+-	register unsigned int			size;
++	register uint64_t			rcount;
++	register uint64_t			size;
+ 	vm_object_t				original_object;
+ 	int					object_lock_type;
+ 	int					backing_object_lock_type;
+@@ -4767,7 +4769,7 @@ retry:
+ 		if (rcount != size) {
+ 			vm_object_offset_t	offset;
+ 			vm_object_offset_t	backing_offset;
+-			unsigned int     	backing_rcount;
++			uint64_t     		backing_rcount;
+ 			unsigned int		lookups = 0;
+ 
+ 			/*
+@@ -4880,7 +4882,7 @@ retry:
+ 			    size > (backing_rcount >> 1)
+ #endif	/* MACH_PAGEMAP */
+ 				) {
+-				unsigned int rc = rcount;
++				uint64_t rc = rcount;
+ 				vm_page_t p;
+ 
+ 				backing_rcount = backing_object->resident_page_count;
+@@ -5022,7 +5024,7 @@ vm_object_page_remove(
+ 	 *	It balances vm_object_lookup vs iteration.
+ 	 */
+ 
+-	if (atop_64(end - start) < (unsigned)object->resident_page_count/16) {
++	if (atop_64(end - start) < object->resident_page_count/16) {
+ 		vm_object_page_remove_lookup++;
+ 
+ 		for (; start < end; start += PAGE_SIZE_64) {
+@@ -5185,7 +5187,7 @@ vm_object_page_map(
+ 		void 		*map_fn_data)	/* private to map_fn */
+ {
+ 	int64_t	num_pages;
+-	int	i;
++	int64_t	i;
+ 	vm_page_t	m;
+ 	vm_page_t	old_page;
+ 	vm_object_offset_t	addr;
+@@ -5353,7 +5355,7 @@ vm_object_print(db_expr_t db_addr, __unused boolean_t have_addr,
+ #if	TASK_SWAPPER
+ 	printf("res_count=%d, ", object->res_count);
+ #endif	/* TASK_SWAPPER */
+-	printf("resident_page_count=%d\n", object->resident_page_count);
++	printf("resident_page_count=%lld\n", object->resident_page_count);
+ 
+ 	iprintf("shadow=0x%x", object->shadow);
+ 	if (object->shadow) {
+@@ -6024,7 +6026,7 @@ vm_object_purge(vm_object_t object)
+ 	assert(object->copy_strategy == MEMORY_OBJECT_COPY_NONE);
+ 
+ 	if(object->purgable == VM_PURGABLE_VOLATILE) {
+-		unsigned int delta;
++		uint64_t delta;
+ 		assert(object->resident_page_count >=
+ 		       object->wired_page_count);
+ 		delta = (object->resident_page_count -
+@@ -6032,14 +6034,14 @@ vm_object_purge(vm_object_t object)
+ 		if (delta != 0) {
+ 			assert(vm_page_purgeable_count >=
+ 			       delta);
+-			OSAddAtomic(-delta,
+-				    (SInt32 *)&vm_page_purgeable_count);
++			OSAddAtomic64(-delta,
++				    (SInt64 *)&vm_page_purgeable_count);
+ 		}
+ 		if (object->wired_page_count != 0) {
+ 			assert(vm_page_purgeable_wired_count >=
+ 			       object->wired_page_count);
+-			OSAddAtomic(-object->wired_page_count,
+-				    (SInt32 *)&vm_page_purgeable_wired_count);
++			OSAddAtomic64(-object->wired_page_count,
++				    (SInt64 *)&vm_page_purgeable_wired_count);
+ 		}
+ 	}
+ 	object->purgable = VM_PURGABLE_EMPTY;
+@@ -6177,7 +6179,7 @@ vm_object_purgable_control(
+ 		object->purgable = new_state;
+ 
+ 		if (old_state == VM_PURGABLE_VOLATILE) {
+-			unsigned int delta;
++			uint64_t delta;
+ 
+ 			assert(object->resident_page_count >=
+ 			       object->wired_page_count);
+@@ -6187,14 +6189,14 @@ vm_object_purgable_control(
+ 			assert(vm_page_purgeable_count >= delta);
+ 
+ 			if (delta != 0) {
+-				OSAddAtomic(-delta,
+-					    (SInt32 *)&vm_page_purgeable_count);
++				OSAddAtomic64(-delta,
++					    (SInt64 *)&vm_page_purgeable_count);
+ 			}
+ 			if (object->wired_page_count != 0) {
+ 				assert(vm_page_purgeable_wired_count >=
+ 				       object->wired_page_count);
+-				OSAddAtomic(-object->wired_page_count,
+-					    (SInt32 *)&vm_page_purgeable_wired_count);
++				OSAddAtomic64(-object->wired_page_count,
++					    (SInt64 *)&vm_page_purgeable_wired_count);
+ 			}
+ 
+ 			vm_page_lock_queues();
+@@ -6247,7 +6249,7 @@ vm_object_purgable_control(
+         
+ 		if (old_state == VM_PURGABLE_NONVOLATILE ||
+ 		    old_state == VM_PURGABLE_EMPTY) {
+-			unsigned int delta;
++			uint64_t delta;
+ 
+ 		        /* try to add token... this can fail */
+ 		        vm_page_lock_queues();
+@@ -6265,12 +6267,12 @@ vm_object_purgable_control(
+ 				 object->wired_page_count);
+ 
+ 			if (delta != 0) {
+-				OSAddAtomic(delta,
+-					    &vm_page_purgeable_count);
++				OSAddAtomic64(delta,
++					    (SInt64 *)&vm_page_purgeable_count);
+ 			}
+ 			if (object->wired_page_count != 0) {
+-				OSAddAtomic(object->wired_page_count,
+-					    &vm_page_purgeable_wired_count);
++				OSAddAtomic64(object->wired_page_count,
++					    (SInt64 *)&vm_page_purgeable_wired_count);
+ 			}
+ 
+ 			object->purgable = new_state;
+--- a/osfmk/vm/vm_object.h
++++ b/osfmk/vm/vm_object.h
+@@ -126,10 +126,10 @@ struct vm_object {
+ #if	TASK_SWAPPER
+ 	int			res_count;	/* Residency references (swap)*/
+ #endif	/* TASK_SWAPPER */
+-	unsigned int		resident_page_count;
++	uint64_t		resident_page_count;
+ 						/* number of resident pages */
+-	unsigned int		wired_page_count; /* number of wired pages */
+-	unsigned int		reusable_page_count;
++	uint64_t		wired_page_count; /* number of wired pages */
++	uint64_t		reusable_page_count;
+ 
+ 	struct vm_object	*copy;		/* Object that should receive
+ 						 * a copy of my changed pages,
+@@ -276,8 +276,8 @@ struct vm_object {
+ 	vm_object_offset_t	last_alloc;	/* last allocation offset */
+ 	int			sequential;	/* sequential access size */
+ 
+-        uint32_t		pages_created;
+-        uint32_t		pages_used;
++        uint64_t		pages_created;
++        uint64_t		pages_used;
+ #if	MACH_PAGEMAP
+ 	vm_external_map_t	existence_map;	/* bitmap of pages written to
+ 						 * backing storage */
+--- a/osfmk/vm/vm_page.h
++++ b/osfmk/vm/vm_page.h
+@@ -192,6 +192,16 @@ struct vm_page {
+ 		        local:1,
+ 			__unused_pageq_bits:5;	/* 5 bits available here */
+ 
++#if __LP64__
++	/*
++	 * Each word of flags has a doubleword of its own.  The compiler
++	 * writes a bit field with the 8 bytes around it; two words of
++	 * flags in one doubleword, each under its own lock, would undo
++	 * each other's changes.
++	 */
++	unsigned int	__unused_pageq_padding;
++#endif
++
+ 	ppnum_t		phys_page;	/* Physical address of page, passed
+ 					 *  to pmap_enter (read-only) */
+ 
+@@ -416,54 +426,56 @@ extern
+ vm_offset_t	last_phys_addr;		/* physical address for last_page */
+ 
+ extern
+-unsigned int	vm_page_free_count;	/* How many pages are free? (sum of all colors) */
++uint64_t	vm_page_free_count;	/* How many pages are free? (sum of all colors) */
++extern
++uint64_t	vm_page_fictitious_count;/* How many fictitious pages are free? */
+ extern
+-unsigned int	vm_page_fictitious_count;/* How many fictitious pages are free? */
++uint64_t	vm_page_active_count;	/* How many pages are active? */
+ extern
+-unsigned int	vm_page_active_count;	/* How many pages are active? */
++uint64_t	vm_page_inactive_count;	/* How many pages are inactive? */
+ extern
+-unsigned int	vm_page_inactive_count;	/* How many pages are inactive? */
++uint64_t	vm_page_throttled_count;/* How many inactives are throttled */
+ extern
+-unsigned int	vm_page_throttled_count;/* How many inactives are throttled */
++uint64_t	vm_page_speculative_count;	/* How many speculative pages are unclaimed? */
+ extern
+-unsigned int	vm_page_speculative_count;	/* How many speculative pages are unclaimed? */
++uint64_t	vm_page_wire_count;	/* How many pages are wired? */
+ extern
+-unsigned int	vm_page_wire_count;	/* How many pages are wired? */
++ppnum_t	vm_page_highest;	/* the highest page number the pageable memory holds */
+ extern
+-unsigned int	vm_page_free_target;	/* How many do we want free? */
++uint64_t	vm_page_free_target;	/* How many do we want free? */
+ extern
+-unsigned int	vm_page_free_min;	/* When to wakeup pageout */
++uint64_t	vm_page_free_min;	/* When to wakeup pageout */
+ extern
+-unsigned int	vm_page_throttle_limit;	/* When to throttle new page creation */
++uint64_t	vm_page_throttle_limit;	/* When to throttle new page creation */
+ extern
+-uint32_t	vm_page_creation_throttle;	/* When to throttle new page creation */
++uint64_t	vm_page_creation_throttle;	/* When to throttle new page creation */
+ extern
+-unsigned int	vm_page_inactive_target;/* How many do we want inactive? */
++uint64_t	vm_page_inactive_target;/* How many do we want inactive? */
+ extern
+-unsigned int	vm_page_inactive_min;   /* When do wakeup pageout */
++uint64_t	vm_page_inactive_min;   /* When do wakeup pageout */
+ extern
+-unsigned int	vm_page_free_reserved;	/* How many pages reserved to do pageout */
++uint64_t	vm_page_free_reserved;	/* How many pages reserved to do pageout */
+ extern
+-unsigned int	vm_page_throttle_count;	/* Count of page allocations throttled */
++uint64_t	vm_page_throttle_count;	/* Count of page allocations throttled */
+ extern
+-unsigned int	vm_page_gobble_count;
++uint64_t	vm_page_gobble_count;
+ 
+ #if DEVELOPMENT || DEBUG
+ extern
+-unsigned int	vm_page_speculative_used;
++uint64_t	vm_page_speculative_used;
+ #endif
+ 
+ extern
+-unsigned int	vm_page_purgeable_count;/* How many pages are purgeable now ? */
++uint64_t	vm_page_purgeable_count;/* How many pages are purgeable now ? */
+ extern
+-unsigned int	vm_page_purgeable_wired_count;/* How many purgeable pages are wired now ? */
++uint64_t	vm_page_purgeable_wired_count;/* How many purgeable pages are wired now ? */
+ extern
+ uint64_t	vm_page_purged_count;	/* How many pages got purged so far ? */
+ 
+-extern unsigned int	vm_page_free_wanted;
++extern uint64_t	vm_page_free_wanted;
+ 				/* how many threads are waiting for memory */
+ 
+-extern unsigned int	vm_page_free_wanted_privileged;
++extern uint64_t	vm_page_free_wanted_privileged;
+ 				/* how many VM privileged threads are waiting for memory */
+ 
+ extern ppnum_t	vm_page_fictitious_addr;
+@@ -483,9 +495,9 @@ extern boolean_t	vm_page_deactivate_hint;
+ extern int		vm_himemory_mode;
+ 
+ extern boolean_t	vm_lopage_needed;
+-extern uint32_t		vm_lopage_free_count;
+-extern uint32_t		vm_lopage_free_limit;
+-extern uint32_t		vm_lopage_lowater;
++extern uint64_t		vm_lopage_free_count;
++extern uint64_t		vm_lopage_free_limit;
++extern uint64_t		vm_lopage_lowater;
+ extern boolean_t	vm_lopage_refill;
+ extern uint64_t		max_valid_dma_address;
+ extern ppnum_t		max_valid_low_ppnum;
+@@ -817,7 +829,7 @@ extern void vm_page_queues_assert(vm_page_t mem, int val);
+ #if DEVELOPMENT || DEBUG
+ #define VM_PAGE_SPECULATIVE_USED_ADD()				\
+ 	MACRO_BEGIN						\
+-	OSAddAtomic(1, &vm_page_speculative_used);	\
++	OSAddAtomic64(1, (SInt64 *)&vm_page_speculative_used);	\
+ 	MACRO_END
+ #else
+ #define	VM_PAGE_SPECULATIVE_USED_ADD()
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -288,9 +288,9 @@ unsigned int vm_pageout_burst_inactive_throttle = 0;
+  */
+ unsigned int vm_accellerate_zf_pageout_trigger = 400;
+ unsigned int zf_queue_min_count = 100;
+-unsigned int vm_zf_queue_count = 0;
++uint64_t vm_zf_queue_count = 0;
+ 
+-#if defined(__ppc__) /* On ppc, vm statistics are still 32-bit */
++#if defined(__ppc__) && !defined(__LP64__) /* On ppc, vm statistics are still 32-bit */
+ unsigned int vm_zf_count = 0;
+ #else
+ uint64_t vm_zf_count __attribute__((aligned(8))) = 0;
+@@ -335,8 +335,8 @@ unsigned int vm_pageout_scan_deadlock_detected = 0;		/* debugging */
+ unsigned int vm_pageout_scan_active_throttle_success = 0;	/* debugging */
+ unsigned int vm_pageout_scan_inactive_throttle_success = 0;	/* debugging */
+ 
+-unsigned int vm_page_speculative_count_drifts = 0;
+-unsigned int vm_page_speculative_count_drift_max = 0;
++uint64_t vm_page_speculative_count_drifts = 0;
++uint64_t vm_page_speculative_count_drift_max = 0;
+ 
+ /*
+  * Backing store throttle when BS is exhausted
+@@ -362,7 +362,7 @@ boolean_t vm_pages_encrypted = FALSE; /* are there encrypted pages ? */
+ struct	vm_pageout_queue vm_pageout_queue_internal;
+ struct	vm_pageout_queue vm_pageout_queue_external;
+ 
+-unsigned int vm_page_speculative_target = 0;
++uint64_t vm_page_speculative_target = 0;
+ 
+ vm_object_t 	vm_pageout_scan_wants_object = VM_OBJECT_NULL;
+ 
+@@ -955,7 +955,7 @@ compute_memory_pressure(
+ unsigned int
+ mach_vm_ctl_page_free_wanted(void)
+ {
+-	unsigned int page_free_target, page_free_count, page_free_wanted;
++	uint64_t page_free_target, page_free_count, page_free_wanted;
+ 
+ 	page_free_target = vm_page_free_target;
+ 	page_free_count = vm_page_free_count;
+@@ -965,7 +965,7 @@ mach_vm_ctl_page_free_wanted(void)
+ 		page_free_wanted = 0;
+ 	}
+ 
+-	return page_free_wanted;
++	return VM_STATISTICS_TRUNCATE_TO_32_BIT(page_free_wanted);
+ }
+ 
+ kern_return_t
+@@ -1068,16 +1068,16 @@ mach_vm_pressure_monitor(
+ void
+ vm_pageout_scan(void)
+ {
+-	unsigned int loop_count = 0;
++	uint64_t loop_count = 0;
+ 	unsigned int inactive_burst_count = 0;
+-	unsigned int active_burst_count = 0;
++	uint64_t active_burst_count = 0;
+ 	unsigned int reactivated_this_call;
+-	unsigned int reactivate_limit;
++	uint64_t reactivate_limit;
+ 	vm_page_t   local_freeq = NULL;
+ 	int         local_freed = 0;
+ 	int         delayed_unlock;
+ 	int	    refmod_state = 0;
+-        int	vm_pageout_deadlock_target = 0;
++        uint64_t	vm_pageout_deadlock_target = 0;
+ 	struct	vm_pageout_queue *iq;
+ 	struct	vm_pageout_queue *eq;
+         struct	vm_speculative_age_q *sq;
+@@ -1088,14 +1088,14 @@ vm_pageout_scan(void)
+ 	unsigned int msecs = 0;
+ 	vm_object_t	object;
+ 	vm_object_t	last_object_tried;
+-#if defined(__ppc__) /* On ppc, vm statistics are still 32-bit */
++#if defined(__ppc__) && !defined(__LP64__) /* On ppc, vm statistics are still 32-bit */
+ 	unsigned int	zf_ratio;
+ 	unsigned int	zf_run_count;
+ #else
+ 	uint64_t	zf_ratio;
+ 	uint64_t	zf_run_count;
+ #endif
+-	uint32_t	catch_up_count = 0;
++	uint64_t	catch_up_count = 0;
+ 	uint32_t	inactive_reclaim_run;
+ 	boolean_t	forced_reclaim;
+ 	int		page_prev_state = 0;
+@@ -1163,7 +1163,7 @@ Restart:
+ 	 *	but at the moment mach vm cannot do this.
+ 	 */
+ 	{
+-#if defined(__ppc__) /* On ppc, vm statistics are still 32-bit */
++#if defined(__ppc__) && !defined(__LP64__) /* On ppc, vm statistics are still 32-bit */
+  		uint32_t  total  = vm_page_active_count + vm_page_inactive_count;
+  		uint32_t  normal = total - vm_zf_count;
+ #else
+@@ -1469,7 +1469,7 @@ done_moving_active_pages:
+ 				/* report the anomaly... */
+ 				printf("vm_pageout_scan: "
+ 				       "all speculative queues empty "
+-				       "but count=%d.  Re-adjusting.\n",
++				       "but count=%lld.  Re-adjusting.\n",
+ 				       vm_page_speculative_count);
+ 				if (vm_page_speculative_count >
+ 				    vm_page_speculative_count_drift_max)
+@@ -2276,13 +2276,13 @@ done_with_inactivepage:
+ }
+ 
+ 
+-int vm_page_free_count_init;
++uint64_t vm_page_free_count_init;
+ 
+ void
+ vm_page_free_reserve(
+-	int pages)
++	int64_t pages)
+ {
+-	int		free_after_reserve;
++	int64_t		free_after_reserve;
+ 
+ 	vm_page_free_reserved += pages;
+ 
+@@ -2366,7 +2366,7 @@ vm_pageout_iothread_continue(struct vm_pageout_queue *q)
+ #ifdef FAKE_DEADLOCK
+ 		   if (q == &vm_pageout_queue_internal) {
+ 		           vm_offset_t addr;
+-			   int	pg_count;
++			   uint64_t	pg_count;
+ 
+ 			   internal_count++;
+ 
+@@ -2769,20 +2769,20 @@ static upl_t
+ upl_create(int type, int flags, upl_size_t size)
+ {
+ 	upl_t	upl;
+-	int	page_field_size = 0;
++	vm_size_t	page_field_size = 0;
+ 	int	upl_flags = 0;
+-	int	upl_size  = sizeof(struct upl);
++	vm_size_t	upl_size  = sizeof(struct upl);
+ 
+-	size = round_page_32(size);
++	size = round_page(size);
+ 
+ 	if (type & UPL_CREATE_LITE) {
+ 		page_field_size = (atop(size) + 7) >> 3;
+-		page_field_size = (page_field_size + 3) & 0xFFFFFFFC;
++		page_field_size = (page_field_size + 3) & ~(vm_size_t) 3;
+ 
+ 		upl_flags |= UPL_LITE;
+ 	}
+ 	if (type & UPL_CREATE_INTERNAL) {
+-		upl_size += (int) sizeof(struct upl_page_info) * atop(size);
++		upl_size += sizeof(struct upl_page_info) * atop(size);
+ 
+ 		upl_flags |= UPL_INTERNAL;
+ 	}
+@@ -2818,8 +2818,8 @@ upl_create(int type, int flags, upl_size_t size)
+ static void
+ upl_destroy(upl_t upl)
+ {
+-	int	page_field_size;  /* bit field in word size buf */
+-        int	size;
++	vm_size_t	page_field_size;  /* bit field in word size buf */
++        vm_size_t	size;
+ 
+ #if UPL_DEBUG
+ 	{
+@@ -2850,7 +2850,7 @@ upl_destroy(upl_t upl)
+ 
+ 	if (upl->flags & UPL_LITE) {
+ 		page_field_size = ((size/PAGE_SIZE) + 7) >> 3;
+-		page_field_size = (page_field_size + 3) & 0xFFFFFFFC;
++		page_field_size = (page_field_size + 3) & ~(vm_size_t) 3;
+ 	}
+ 	upl_lock_destroy(upl);
+ 	upl->vector_upl = (vector_upl_t) 0xfeedbeef;
+@@ -3831,9 +3831,9 @@ vm_object_super_upl_request(
+ 
+ 		if (offset > (base_offset + super_size)) {
+ 		        panic("vm_object_super_upl_request: Missed target pageout"
+-			      " %#llx,%#llx, %#x, %#x, %#x, %#llx\n",
+-			      offset, base_offset, super_size, super_cluster,
+-			      size, object->paging_offset);
++			      " %#llx,%#llx, %#llx, %#llx, %#llx, %#llx\n",
++			      offset, base_offset, (uint64_t) super_size, (uint64_t) super_cluster,
++			      (uint64_t) size, object->paging_offset);
+ 		}
+ 		/*
+ 		 * apparently there is a case where the vm requests a
+@@ -4150,7 +4150,7 @@ process_upl_to_enter:
+ 		vm_object_t 		object;
+ 		vm_page_t		alias_page;
+ 		vm_object_offset_t	new_offset;
+-		unsigned int		pg_num;
++		uint64_t		pg_num;
+ 		wpl_array_t 		lite_list;
+ 
+ 		if (upl->flags & UPL_INTERNAL) {
+@@ -4178,8 +4178,7 @@ process_upl_to_enter:
+ 		upl->flags |= UPL_SHADOWED;
+ 
+ 		while (size) {
+-			pg_num = (unsigned int) (new_offset / PAGE_SIZE);
+-			assert(pg_num == new_offset / PAGE_SIZE);
++			pg_num = new_offset / PAGE_SIZE;
+ 
+ 			if (lite_list[pg_num>>5] & (1 << (pg_num & 31))) {
+ 
+@@ -4509,7 +4508,7 @@ upl_commit_range(
+ 	vm_object_t		object;
+ 	vm_object_offset_t	target_offset;
+ 	upl_offset_t		subupl_offset = offset;
+-	int			entry;
++	vm_size_t		entry;
+ 	wpl_array_t 		lite_list;
+ 	int			occupied;
+ 	int			clear_refmod = 0;
+@@ -4635,10 +4634,9 @@ process_upl_to_commit:
+ 		m = VM_PAGE_NULL;
+ 
+ 		if (upl->flags & UPL_LITE) {
+-			unsigned int	pg_num;
++			uint64_t	pg_num;
+ 
+-			pg_num = (unsigned int) (target_offset/PAGE_SIZE);
+-			assert(pg_num == target_offset/PAGE_SIZE);
++			pg_num = target_offset/PAGE_SIZE;
+ 
+ 			if (lite_list[pg_num>>5] & (1 << (pg_num & 31))) {
+ 			        lite_list[pg_num>>5] &= ~(1 << (pg_num & 31));
+@@ -4980,8 +4978,8 @@ commit_next_page:
+ 	if (upl->flags & UPL_DEVICE_MEMORY)  {
+ 		occupied = 0;
+ 	} else if (upl->flags & UPL_LITE) {
+-		int	pg_num;
+-		int	i;
++		vm_size_t	pg_num;
++		vm_size_t	i;
+ 
+ 		pg_num = upl->size/PAGE_SIZE;
+ 		pg_num = (pg_num + 31) >> 5;
+@@ -5068,7 +5066,7 @@ upl_abort_range(
+ 	vm_object_t		object;
+ 	vm_object_offset_t	target_offset;
+ 	upl_offset_t		subupl_offset = offset;
+-	int			entry;
++	vm_size_t		entry;
+ 	wpl_array_t 	 	lite_list;
+ 	int			occupied;
+ 	struct	dw		dw_array[DELAYED_WORK_LIMIT];
+@@ -5178,10 +5176,9 @@ process_upl_to_abort:
+ 		m = VM_PAGE_NULL;
+ 
+ 		if (upl->flags & UPL_LITE) {
+-			unsigned int	pg_num;
++			uint64_t	pg_num;
+ 
+-			pg_num = (unsigned int) (target_offset/PAGE_SIZE);
+-			assert(pg_num == target_offset/PAGE_SIZE);
++			pg_num = target_offset/PAGE_SIZE;
+ 			
+ 
+ 			if (lite_list[pg_num>>5] & (1 << (pg_num & 31))) {
+@@ -5334,8 +5331,8 @@ abort_next_page:
+ 	if (upl->flags & UPL_DEVICE_MEMORY)  {
+ 		occupied = 0;
+ 	} else if (upl->flags & UPL_LITE) {
+-		int	pg_num;
+-		int	i;
++		vm_size_t	pg_num;
++		vm_size_t	i;
+ 
+ 		pg_num = upl->size/PAGE_SIZE;
+ 		pg_num = (pg_num + 31) >> 5;
+@@ -5449,7 +5446,7 @@ vm_object_iopl_request(
+ 	unsigned int		entry;
+ 	wpl_array_t 		lite_list = NULL;
+ 	int			no_zero_fill = FALSE;
+-	u_int32_t		psize;
++	upl_size_t		psize;
+ 	kern_return_t		ret;
+ 	vm_prot_t		prot;
+ 	struct vm_object_fault_info fault_info;
+@@ -6943,10 +6940,10 @@ process_upl_to_encrypt:
+ 				      base_offset + offset_in_upl);
+ 		if (page == VM_PAGE_NULL) {
+ 			panic("upl_encrypt: "
+-			      "no page for (obj=%p,off=%lld+%d)!\n",
++			      "no page for (obj=%p,off=%lld+%lld)!\n",
+ 			      shadow_object,
+ 			      base_offset,
+-			      offset_in_upl);
++			      (uint64_t) offset_in_upl);
+ 		}
+ 		/*
+ 		 * Disconnect the page from all pmaps, so that nobody can
+--- a/osfmk/vm/vm_pageout.h
++++ b/osfmk/vm/vm_pageout.h
+@@ -126,10 +126,10 @@ extern vm_page_t          vm_page_get_next(vm_page_t page);
+ #include <vm/vm_page.h>
+ 
+ extern unsigned int	vm_pageout_scan_event_counter;
+-extern unsigned int	vm_zf_queue_count;
++extern uint64_t	vm_zf_queue_count;
+ 
+ 
+-#if defined(__ppc__) /* On ppc, vm statistics are still 32-bit */
++#if defined(__ppc__) && !defined(__LP64__) /* On ppc, vm statistics are still 32-bit */
+ 
+ extern unsigned int	vm_zf_count;
+ 
+@@ -343,7 +343,7 @@ extern kern_return_t vm_map_remove_upl(
+ /* wired  page list structure */
+ typedef uint32_t *wpl_array_t;
+ 
+-extern void vm_page_free_reserve(int pages);
++extern void vm_page_free_reserve(int64_t pages);
+ 
+ extern void vm_pageout_throttle_down(vm_page_t page);
+ extern void vm_pageout_throttle_up(vm_page_t page);
+@@ -418,7 +418,7 @@ vm_set_buffer_cleanup_callout(
+ 	boolean_t	(*func)(int));
+ 
+ struct vm_page_stats_reusable {
+-	SInt32		reusable_count;
++	SInt64		reusable_count;
+ 	uint64_t	reusable;
+ 	uint64_t	reused;
+ 	uint64_t	reused_wire;
+--- a/osfmk/vm/vm_purgeable.c
++++ b/osfmk/vm/vm_purgeable.c
+@@ -39,7 +39,7 @@ vm_size_t	token_q_cur_size = 0;
+ 
+ token_idx_t     token_free_idx = 0;		/* head of free queue */
+ token_idx_t     token_init_idx = 1;		/* token 0 is reserved!! */
+-int32_t		token_new_pagecount = 0;	/* count of pages that will
++int64_t		token_new_pagecount = 0;	/* count of pages that will
+ 						 * be added onto token queue */
+ 
+ int             available_for_purge = 0;	/* increase when ripe token
+@@ -69,10 +69,11 @@ static token_idx_t vm_purgeable_token_remove_first(purgeable_q_t queue);
+ static void
+ vm_purgeable_token_check_queue(purgeable_q_t queue)
+ {
+-	int             token_cnt = 0, page_cnt = 0;
++	int             token_cnt = 0;
++	int64_t         page_cnt = 0;
+ 	token_idx_t     token = queue->token_q_head;
+ 	token_idx_t     unripe = 0;
+-	int             our_inactive_count;
++	int64_t         our_inactive_count;
+ 
+ 	while (token) {
+ 		if (tokens[token].count != 0) {
+@@ -99,7 +100,7 @@ vm_purgeable_token_check_queue(purgeable_q_t queue)
+ 	{
+ 		our_inactive_count = page_cnt + queue->new_pages + token_new_pagecount;
+ 		assert(our_inactive_count >= 0);
+-		assert((uint32_t) our_inactive_count == vm_page_inactive_count);
++		assert((uint64_t) our_inactive_count == vm_page_inactive_count);
+ 	}
+ }
+ #endif
+@@ -209,8 +210,7 @@ find_available_token:
+ 	for (i = PURGEABLE_Q_TYPE_FIFO; i < PURGEABLE_Q_TYPE_MAX; i++) {
+ 		int64_t pages = purgeable_queues[i].new_pages += token_new_pagecount;
+ 		assert(pages >= 0);
+-		assert(pages <= TOKEN_COUNT_MAX);
+-		purgeable_queues[i].new_pages = (int32_t) pages;
++		purgeable_queues[i].new_pages = pages;
+ 		assert(purgeable_queues[i].new_pages == pages);
+ 	}
+ 	token_new_pagecount = 0;
+@@ -357,8 +357,7 @@ vm_purgeable_q_advance_all()
+ 		for (i = PURGEABLE_Q_TYPE_FIFO; i < PURGEABLE_Q_TYPE_MAX; i++) {
+ 			int64_t pages = purgeable_queues[i].new_pages += token_new_pagecount;
+ 			assert(pages >= 0);
+-			assert(pages <= TOKEN_COUNT_MAX);
+-			purgeable_queues[i].new_pages = (int32_t) pages;
++				purgeable_queues[i].new_pages = pages;
+ 			assert(purgeable_queues[i].new_pages == pages);
+ 		}
+ 		token_new_pagecount = 0;
+@@ -413,7 +412,7 @@ vm_purgeable_q_advance_all()
+ 		 */
+ 		if (!queue->token_q_unripe) {
+ 			queue->new_pages -= num_pages;
+-			assert((int32_t) token_new_pagecount + queue->new_pages >= 0);
++			assert(token_new_pagecount + queue->new_pages >= 0);
+ 		}
+ #if MACH_ASSERT
+ 		vm_purgeable_token_check_queue(queue);
+--- a/osfmk/vm/vm_purgeable_internal.h
++++ b/osfmk/vm/vm_purgeable_internal.h
+@@ -52,8 +52,8 @@ typedef uint16_t token_cnt_t;
+ #define TOKEN_COUNT_MAX UINT16_MAX
+ #else
+ typedef uint32_t token_idx_t;
+-typedef uint32_t token_cnt_t;
+-#define TOKEN_COUNT_MAX UINT32_MAX
++typedef uint64_t token_cnt_t;		/* a count of pages */
++#define TOKEN_COUNT_MAX UINT32_MAX	/* the most tokens there are */
+ #endif
+ 
+ #define NUM_VOLATILE_GROUPS 8
+@@ -61,7 +61,7 @@ struct purgeable_q {
+ 	token_idx_t token_q_head;    /* first token */
+ 	token_idx_t token_q_tail;    /* last token  */
+ 	token_idx_t token_q_unripe;  /* first token which is not ripe */
+-	int32_t new_pages;
++	int64_t new_pages;
+ 	queue_head_t objq[NUM_VOLATILE_GROUPS];
+ 	enum purgeable_q_type type;
+ #if MACH_ASSERT
+@@ -73,8 +73,8 @@ struct purgeable_q {
+ typedef struct purgeable_q * purgeable_q_t;
+ 
+ extern struct purgeable_q purgeable_queues[PURGEABLE_Q_TYPE_MAX];
+-extern int32_t token_new_pagecount;
+-#define TOKEN_NEW_PAGECOUNT_MAX INT32_MAX
++extern int64_t token_new_pagecount;
++#define TOKEN_NEW_PAGECOUNT_MAX INT64_MAX
+ extern int available_for_purge;
+ 
+ 
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -103,9 +103,9 @@
+ 
+ boolean_t	vm_page_free_verify = TRUE;
+ 
+-uint_t		vm_lopage_free_count = 0;
+-uint_t		vm_lopage_free_limit = 0;
+-uint_t		vm_lopage_lowater    = 0;
++uint64_t		vm_lopage_free_count = 0;
++uint64_t		vm_lopage_free_limit = 0;
++uint64_t		vm_lopage_lowater    = 0;
+ boolean_t	vm_lopage_refill = FALSE;
+ boolean_t	vm_lopage_needed = FALSE;
+ 
+@@ -137,7 +137,7 @@ static void			vm_page_free_prepare(vm_page_t	page);
+ 
+ vm_offset_t virtual_space_start;
+ vm_offset_t virtual_space_end;
+-int	vm_page_pages;
++uint64_t	vm_page_pages;
+ 
+ /*
+  *	The vm_page_lookup() routine, which provides for fast
+@@ -159,11 +159,11 @@ typedef struct {
+ #define BUCKETS_PER_LOCK	16
+ 
+ vm_page_bucket_t *vm_page_buckets;		/* Array of buckets */
+-unsigned int	vm_page_bucket_count = 0;	/* How big is array? */
+-unsigned int	vm_page_hash_mask;		/* Mask for hash function */
++uint64_t	vm_page_bucket_count = 0;	/* How big is array? */
++uint64_t	vm_page_hash_mask;		/* Mask for hash function */
+ unsigned int	vm_page_hash_shift;		/* Shift for hash function */
+-uint32_t	vm_page_bucket_hash;		/* Basic bucket hash */
+-unsigned int	vm_page_bucket_lock_count = 0;		/* How big is array of locks? */
++uint64_t	vm_page_bucket_hash;		/* Basic bucket hash */
++uint64_t	vm_page_bucket_lock_count = 0;		/* How big is array of locks? */
+ 
+ lck_spin_t	*vm_page_bucket_locks;
+ 
+@@ -176,9 +176,9 @@ lck_spin_t	*vm_page_bucket_locks;
+ void
+ hash_debug(void)
+ {
+-	int	i;
+-	int	numbuckets = 0;
+-	int	highsum = 0;
++	uint64_t	i;
++	uint64_t	numbuckets = 0;
++	uint64_t	highsum = 0;
+ 	int	maxdepth = 0;
+ 
+ 	for (i = 0; i < vm_page_bucket_count; i++) {
+@@ -189,14 +189,14 @@ hash_debug(void)
+ 				maxdepth = vm_page_buckets[i].hi_count;
+ 		}
+ 	}
+-	printf("Total number of buckets: %d\n", vm_page_bucket_count);
+-	printf("Number used buckets:     %d = %d%%\n",
++	printf("Total number of buckets: %lld\n", vm_page_bucket_count);
++	printf("Number used buckets:     %lld = %lld%%\n",
+ 		numbuckets, 100*numbuckets/vm_page_bucket_count);
+-	printf("Number unused buckets:   %d = %d%%\n",
++	printf("Number unused buckets:   %lld = %lld%%\n",
+ 		vm_page_bucket_count - numbuckets,
+ 		100*(vm_page_bucket_count-numbuckets)/vm_page_bucket_count);
+-	printf("Sum of bucket max depth: %d\n", highsum);
+-	printf("Average bucket depth:    %d.%2d\n",
++	printf("Sum of bucket max depth: %lld\n", highsum);
++	printf("Average bucket depth:    %lld.%2lld\n",
+ 		highsum/vm_page_bucket_count,
+ 		highsum%vm_page_bucket_count);
+ 	printf("Maximum bucket depth:    %d\n", maxdepth);
+@@ -229,8 +229,9 @@ int		page_shift = PAGE_SHIFT;
+ struct vm_page	vm_page_template;
+ 
+ vm_page_t	vm_pages = VM_PAGE_NULL;
+-unsigned int	vm_pages_count = 0;
++uint64_t	vm_pages_count = 0;
+ ppnum_t		vm_page_lowest = 0;
++ppnum_t		vm_page_highest = 0;
+ 
+ /*
+  *	Resident pages that represent real memory
+@@ -242,12 +243,12 @@ unsigned int    vm_color_mask;			/* mask is == (vm_colors-1) */
+ unsigned int	vm_cache_geometry_colors = 0;	/* set by hw dependent code during startup */
+ queue_head_t	vm_page_queue_free[MAX_COLORS];
+ vm_page_t       vm_page_queue_fictitious;
+-unsigned int	vm_page_free_wanted;
+-unsigned int	vm_page_free_wanted_privileged;
+-unsigned int	vm_page_free_count;
+-unsigned int	vm_page_fictitious_count;
++uint64_t	vm_page_free_wanted;
++uint64_t	vm_page_free_wanted_privileged;
++uint64_t	vm_page_free_count;
++uint64_t	vm_page_fictitious_count;
+ 
+-unsigned int	vm_page_free_count_minimum;	/* debugging */
++uint64_t	vm_page_free_count_minimum;	/* debugging */
+ 
+ /*
+  *	Occasionally, the virtual memory system uses
+@@ -301,28 +302,28 @@ queue_head_t	vm_page_queue_inactive;
+ queue_head_t	vm_page_queue_zf;	/* inactive memory queue for zero fill */
+ queue_head_t	vm_page_queue_throttled;
+ 
+-unsigned int	vm_page_active_count;
+-unsigned int	vm_page_inactive_count;
+-unsigned int	vm_page_throttled_count;
+-unsigned int	vm_page_speculative_count;
+-unsigned int	vm_page_wire_count;
+-unsigned int	vm_page_wire_count_initial;
+-unsigned int	vm_page_gobble_count = 0;
+-unsigned int	vm_page_wire_count_warning = 0;
+-unsigned int	vm_page_gobble_count_warning = 0;
+-
+-unsigned int	vm_page_purgeable_count = 0; /* # of pages purgeable now */
+-unsigned int	vm_page_purgeable_wired_count = 0; /* # of purgeable pages that are wired now */
++uint64_t	vm_page_active_count;
++uint64_t	vm_page_inactive_count;
++uint64_t	vm_page_throttled_count;
++uint64_t	vm_page_speculative_count;
++uint64_t	vm_page_wire_count;
++uint64_t	vm_page_wire_count_initial;
++uint64_t	vm_page_gobble_count = 0;
++uint64_t	vm_page_wire_count_warning = 0;
++uint64_t	vm_page_gobble_count_warning = 0;
++
++uint64_t	vm_page_purgeable_count = 0; /* # of pages purgeable now */
++uint64_t	vm_page_purgeable_wired_count = 0; /* # of purgeable pages that are wired now */
+ uint64_t	vm_page_purged_count = 0;    /* total count of purged pages */
+ 
+ #if DEVELOPMENT || DEBUG
+-unsigned int	vm_page_speculative_recreated = 0;
+-unsigned int	vm_page_speculative_created = 0;
+-unsigned int	vm_page_speculative_used = 0;
++uint64_t	vm_page_speculative_recreated = 0;
++uint64_t	vm_page_speculative_created = 0;
++uint64_t	vm_page_speculative_used = 0;
+ #endif
+ 
+ uint64_t	max_valid_dma_address = 0xffffffffffffffffULL;
+-ppnum_t		max_valid_low_ppnum = 0xffffffff;
++ppnum_t		max_valid_low_ppnum = PPNUM_MAX;
+ 
+ 
+ /*
+@@ -331,14 +332,14 @@ ppnum_t		max_valid_low_ppnum = 0xffffffff;
+  *	(done here in vm_page_alloc) can trigger the
+  *	pageout daemon.
+  */
+-unsigned int	vm_page_free_target = 0;
+-unsigned int	vm_page_free_min = 0;
+-unsigned int	vm_page_throttle_limit = 0;
+-uint32_t	vm_page_creation_throttle = 0;
+-unsigned int	vm_page_inactive_target = 0;
+-unsigned int	vm_page_inactive_min = 0;
+-unsigned int	vm_page_free_reserved = 0;
+-unsigned int	vm_page_throttle_count = 0;
++uint64_t	vm_page_free_target = 0;
++uint64_t	vm_page_free_min = 0;
++uint64_t	vm_page_throttle_limit = 0;
++uint64_t	vm_page_creation_throttle = 0;
++uint64_t	vm_page_inactive_target = 0;
++uint64_t	vm_page_inactive_min = 0;
++uint64_t	vm_page_free_reserved = 0;
++uint64_t	vm_page_throttle_count = 0;
+ 
+ /*
+  *	The VM system has a couple of heuristics for deciding
+@@ -459,9 +460,9 @@ vm_page_init_local_q()
+ 
+ 
+ uint64_t initial_max_mem;
+-int initial_wire_count;
+-int initial_free_count;
+-int initial_lopage_count;
++uint64_t initial_wire_count;
++uint64_t initial_free_count;
++uint64_t initial_lopage_count;
+ 
+ /*
+  *	vm_page_bootstrap:
+@@ -480,10 +481,10 @@ vm_page_bootstrap(
+ 	vm_offset_t		*endp)
+ {
+ 	register vm_page_t	m;
+-	unsigned int		i;
++	uint64_t		i;
+ 	unsigned int		log1;
+ 	unsigned int		log2;
+-	unsigned int		size;
++	uint64_t		size;
+ 
+ 	/*
+ 	 *	Initialize the vm_page template.
+@@ -562,7 +563,7 @@ vm_page_bootstrap(
+ 		for (group = 0; group < NUM_VOLATILE_GROUPS; group++)
+ 		        queue_init(&purgeable_queues[i].objq[group]);
+ 
+-		purgeable_queues[i].type = i;
++		purgeable_queues[i].type = (enum purgeable_q_type) i;
+ 		purgeable_queues[i].new_pages = 0;
+ #if MACH_ASSERT
+ 		purgeable_queues[i].debug_count_tokens = 0;
+@@ -609,7 +610,7 @@ vm_page_bootstrap(
+ 	 */
+ 
+ 	if (vm_page_bucket_count == 0) {
+-		unsigned int npages = pmap_free_pages();
++		uint64_t npages = pmap_free_pages();
+ 
+ 		vm_page_bucket_count = 1;
+ 		while (vm_page_bucket_count < npages)
+@@ -634,8 +635,8 @@ vm_page_bootstrap(
+ 		size /= 2;
+ 	vm_page_hash_shift = log1/2 - log2 + 1;
+ 	
+-	vm_page_bucket_hash = 1 << ((log1 + 1) >> 1);		/* Get (ceiling of sqrt of table size) */
+-	vm_page_bucket_hash |= 1 << ((log1 + 1) >> 2);		/* Get (ceiling of quadroot of table size) */
++	vm_page_bucket_hash = 1ULL << ((log1 + 1) >> 1);		/* Get (ceiling of sqrt of table size) */
++	vm_page_bucket_hash |= 1ULL << ((log1 + 1) >> 2);		/* Get (ceiling of quadroot of table size) */
+ 	vm_page_bucket_hash |= 1;							/* Set bit and add 1 - always must be 1 to insure unique series */
+ 
+ 	if (vm_page_hash_mask & vm_page_bucket_count)
+@@ -684,8 +685,7 @@ vm_page_bootstrap(
+ 	 *	wired, they nonetheless can't be moved. At this moment,
+ 	 *	all VM managed pages are "free", courtesy of pmap_startup.
+ 	 */
+-	assert((unsigned int) atop_64(max_mem) == atop_64(max_mem));
+-	vm_page_wire_count = ((unsigned int) atop_64(max_mem)) - vm_page_free_count - vm_lopage_free_count;	/* initial value */
++	vm_page_wire_count = atop_64(max_mem) - vm_page_free_count - vm_lopage_free_count;	/* initial value */
+ 	vm_page_wire_count_initial = vm_page_wire_count;
+ 	vm_page_free_count_minimum = vm_page_free_count;
+ 
+@@ -694,7 +694,7 @@ vm_page_bootstrap(
+ 	initial_free_count = vm_page_free_count;
+ 	initial_lopage_count = vm_lopage_free_count;
+ 
+-	printf("vm_page_bootstrap: %d free pages and %d wired pages\n",
++	printf("vm_page_bootstrap: %lld free pages and %lld wired pages\n",
+ 	       vm_page_free_count, vm_page_wire_count);
+ 
+ 	simple_lock_init(&vm_paging_lock, 0);
+@@ -782,7 +782,8 @@ pmap_startup(
+ 	vm_offset_t *startp,
+ 	vm_offset_t *endp)
+ {
+-	unsigned int i, npages, pages_initialized, fill, fillval;
++	uint64_t i, npages, pages_initialized;
++	unsigned int fill, fillval;
+ 	ppnum_t		phys_page;
+ 	addr64_t	tmpaddr;
+ 
+@@ -793,7 +794,7 @@ pmap_startup(
+ 
+ 	tmpaddr = (addr64_t)pmap_free_pages() * (addr64_t)PAGE_SIZE;	/* Get the amount of memory left */
+ 	tmpaddr = tmpaddr + (addr64_t)(round_page(virtual_space_start) - virtual_space_start);	/* Account for any slop */
+-	npages = (unsigned int)(tmpaddr / (addr64_t)(PAGE_SIZE + sizeof(*vm_pages)));	/* Figure size of all vm_page_ts, including enough to hold the vm_page_ts */
++	npages = tmpaddr / (addr64_t)(PAGE_SIZE + sizeof(*vm_pages));	/* Figure size of all vm_page_ts, including enough to hold the vm_page_ts */
+ 
+ 	vm_pages = (vm_page_t) pmap_steal_memory(npages * sizeof *vm_pages);
+ 
+@@ -805,6 +806,8 @@ pmap_startup(
+ 			break;
+ 		if (pages_initialized == 0 || phys_page < vm_page_lowest)
+ 			vm_page_lowest = phys_page;
++		if (phys_page > vm_page_highest)
++			vm_page_highest = phys_page;
+ 
+ 		vm_page_init(&vm_pages[i], phys_page, FALSE);
+ 		vm_page_pages++;
+@@ -950,6 +953,8 @@ vm_page_create(
+ 
+ 		vm_page_init(m, phys_page, FALSE);
+ 		pmap_clear_noencrypt(phys_page);
++		if (phys_page > vm_page_highest)
++			vm_page_highest = phys_page;
+ 		vm_page_pages++;
+ 		vm_page_release(m);
+ 	}
+@@ -963,7 +968,7 @@ vm_page_create(
+  *	NOTE:	The bucket count must be a power of 2
+  */
+ #define vm_page_hash(object, offset) (\
+-	( (natural_t)((uintptr_t)object * vm_page_bucket_hash) + ((uint32_t)atop_64(offset) ^ vm_page_bucket_hash))\
++	( ((uintptr_t)object * vm_page_bucket_hash) + (atop_64(offset) ^ vm_page_bucket_hash))\
+ 	 & vm_page_hash_mask)
+ 
+ 
+@@ -994,7 +999,7 @@ vm_page_insert_internal(
+ {
+ 	vm_page_bucket_t *bucket;
+ 	lck_spin_t	*bucket_lock;
+-	int	hash_id;
++	uint64_t	hash_id;
+ 
+         XPR(XPR_VM_PAGE,
+                 "vm_page_insert, object 0x%X offset 0x%X page 0x%X\n",
+@@ -1075,9 +1080,9 @@ vm_page_insert_internal(
+ 
+ 	if (object->purgable == VM_PURGABLE_VOLATILE) {
+ 		if (VM_PAGE_WIRED(mem)) {
+-			OSAddAtomic(1, &vm_page_purgeable_wired_count);
++			OSAddAtomic64(1, (SInt64 *)&vm_page_purgeable_wired_count);
+ 		} else {
+-			OSAddAtomic(1, &vm_page_purgeable_count);
++			OSAddAtomic64(1, (SInt64 *)&vm_page_purgeable_count);
+ 		}
+ 	} else if (object->purgable == VM_PURGABLE_EMPTY &&
+ 		   mem->throttled) {
+@@ -1114,7 +1119,7 @@ vm_page_replace(
+ 	vm_page_bucket_t *bucket;
+ 	vm_page_t	 found_m = VM_PAGE_NULL;
+ 	lck_spin_t	*bucket_lock;
+-	int		hash_id;
++	uint64_t	hash_id;
+ 
+ 	VM_PAGE_CHECK(mem);
+ 	vm_object_lock_assert_exclusive(object);
+@@ -1199,7 +1204,7 @@ vm_page_remove(
+ 	vm_page_bucket_t *bucket;
+ 	vm_page_t	this;
+ 	lck_spin_t	*bucket_lock;
+-	int		hash_id;
++	uint64_t	hash_id;
+ 
+         XPR(XPR_VM_PAGE,
+                 "vm_page_remove, object 0x%X offset 0x%X page 0x%X\n",
+@@ -1265,20 +1270,20 @@ vm_page_remove(
+ 		assert(mem->object->reusable_page_count <=
+ 		       mem->object->resident_page_count);
+ 		mem->reusable = FALSE;
+-		OSAddAtomic(-1, &vm_page_stats_reusable.reusable_count);
++		OSAddAtomic64(-1, (SInt64 *)&vm_page_stats_reusable.reusable_count);
+ 		vm_page_stats_reusable.reused_remove++;
+ 	} else if (mem->object->all_reusable) {
+-		OSAddAtomic(-1, &vm_page_stats_reusable.reusable_count);
++		OSAddAtomic64(-1, (SInt64 *)&vm_page_stats_reusable.reusable_count);
+ 		vm_page_stats_reusable.reused_remove++;
+ 	}
+ 
+ 	if (mem->object->purgable == VM_PURGABLE_VOLATILE) {
+ 		if (VM_PAGE_WIRED(mem)) {
+ 			assert(vm_page_purgeable_wired_count > 0);
+-			OSAddAtomic(-1, &vm_page_purgeable_wired_count);
++			OSAddAtomic64(-1, (SInt64 *)&vm_page_purgeable_wired_count);
+ 		} else {
+ 			assert(vm_page_purgeable_count > 0);
+-			OSAddAtomic(-1, &vm_page_purgeable_count);
++			OSAddAtomic64(-1, (SInt64 *)&vm_page_purgeable_count);
+ 		}
+ 	}
+ 	mem->tabled = FALSE;
+@@ -1313,7 +1318,7 @@ vm_page_lookup(
+ 	vm_page_bucket_t *bucket;
+ 	queue_entry_t	qe;
+ 	lck_spin_t	*bucket_lock;
+-	int		hash_id;
++	uint64_t	hash_id;
+ 
+ 	vm_object_lock_assert_held(object);
+ 	mem = object->memq_hint;
+@@ -1781,13 +1786,13 @@ return_page_from_cpu_list:
+ 	 */
+ 	if (vm_page_wire_count_warning > 0
+ 	    && vm_page_wire_count >= vm_page_wire_count_warning) {
+-		printf("mk: vm_page_grab(): high wired page count of %d\n",
++		printf("mk: vm_page_grab(): high wired page count of %lld\n",
+ 			vm_page_wire_count);
+ 		assert(vm_page_wire_count < vm_page_wire_count_warning);
+ 	}
+ 	if (vm_page_gobble_count_warning > 0
+ 	    && vm_page_gobble_count >= vm_page_gobble_count_warning) {
+-		printf("mk: vm_page_grab(): high gobbled page count of %d\n",
++		printf("mk: vm_page_grab(): high gobbled page count of %lld\n",
+ 			vm_page_gobble_count);
+ 		assert(vm_page_gobble_count < vm_page_gobble_count_warning);
+ 	}
+@@ -1806,7 +1811,7 @@ return_page_from_cpu_list:
+ 	else {
+ 	       vm_page_t	head;
+ 	       vm_page_t	tail;
+-	       unsigned int	pages_to_steal;
++	       uint64_t		pages_to_steal;
+ 	       unsigned int	color;
+ 
+ 	       while ( vm_page_free_count == 0 ) {
+@@ -1999,7 +2004,7 @@ vm_page_release(
+ 	        mem->lopage = FALSE;
+ 		mem->free = TRUE;
+ 
+-	        color = mem->phys_page & vm_color_mask;
++	        color = (unsigned int) (mem->phys_page & vm_color_mask);
+ 		queue_enter_first(&vm_page_queue_free[color],
+ 				  mem,
+ 				  vm_page_t,
+@@ -2345,7 +2350,7 @@ vm_page_free_list(
+ 	boolean_t	prepare_object)
+ {
+         vm_page_t	nxt;
+-	int		pg_count = 0;
++	uint64_t	pg_count = 0;
+ 	int		color;
+ 	int		inuse_list_head = -1;
+ 
+@@ -2392,7 +2397,7 @@ vm_page_free_list(
+ 			 * cause trouble because the page is not actually
+ 			 * in the free queue yet...
+ 			 */
+-				color = mem->phys_page & vm_color_mask;
++				color = (unsigned int) (mem->phys_page & vm_color_mask);
+ 				if (queue_empty(&free_list[color])) {
+ 					inuse[color] = inuse_list_head;
+ 					inuse_list_head = color;
+@@ -2411,9 +2416,9 @@ vm_page_free_list(
+ 		mem = nxt;
+ 	}
+ 	if (pg_count) {
+-	        unsigned int	avail_free_count;
+-		unsigned int	need_wakeup = 0;
+-		unsigned int	need_priv_wakeup = 0;
++	        uint64_t	avail_free_count;
++		uint64_t	need_wakeup = 0;
++		uint64_t	need_priv_wakeup = 0;
+ 	  
+ 	        lck_mtx_lock_spin(&vm_page_queue_free_lock);
+ 
+@@ -2482,7 +2487,7 @@ vm_page_free_list(
+ 
+ 		if (vm_page_free_wanted > 0 &&
+ 		    avail_free_count > vm_page_free_reserved) {
+-		        unsigned int  available_pages;
++		        uint64_t  available_pages;
+ 
+ 			available_pages = (avail_free_count -
+ 					   vm_page_free_reserved);
+@@ -2582,8 +2587,8 @@ vm_page_wire(
+ 			       mem->object->wired_page_count);
+ 			if (mem->object->purgable == VM_PURGABLE_VOLATILE) {
+ 				assert(vm_page_purgeable_count > 0);
+-				OSAddAtomic(-1, &vm_page_purgeable_count);
+-				OSAddAtomic(1, &vm_page_purgeable_wired_count);
++				OSAddAtomic64(-1, (SInt64 *)&vm_page_purgeable_count);
++				OSAddAtomic64(1, (SInt64 *)&vm_page_purgeable_wired_count);
+ 			}
+ 			if (mem->object->all_reusable) {
+ 				/*
+@@ -2704,9 +2709,9 @@ vm_page_unwire(
+ 		assert(mem->object->resident_page_count >=
+ 		       mem->object->wired_page_count);
+ 		if (mem->object->purgable == VM_PURGABLE_VOLATILE) {
+-			OSAddAtomic(+1, &vm_page_purgeable_count);
++			OSAddAtomic64(+1, (SInt64 *)&vm_page_purgeable_count);
+ 			assert(vm_page_purgeable_wired_count > 0);
+-			OSAddAtomic(-1, &vm_page_purgeable_wired_count);
++			OSAddAtomic64(-1, (SInt64 *)&vm_page_purgeable_wired_count);
+ 		}
+ 		assert(!mem->laundry);
+ 		assert(mem->object != kernel_object);
+@@ -3075,7 +3080,7 @@ vm_page_reactivate_all_throttled(void)
+ 	vm_page_t	first_throttled, last_throttled;
+ 	vm_page_t	first_active;
+ 	vm_page_t	m;
+-	int		extra_active_count;
++	uint64_t	extra_active_count;
+ 
+ 	extra_active_count = 0;
+ 	vm_page_lock_queues();
+@@ -3417,7 +3422,7 @@ _vm_page_print(
+ 	printf("  %szero_fill\n",
+ 	       (p->zero_fill ? "" : "!"));
+ 
+-	printf("phys_page=0x%x\n", p->phys_page);
++	printf("phys_page=0x%llx\n", (uint64_t) p->phys_page);
+ }
+ 
+ /*
+@@ -3427,26 +3432,26 @@ _vm_page_print(
+ static int
+ vm_page_verify_contiguous(
+ 	vm_page_t	pages,
+-	unsigned int	npages)
++	uint64_t	npages)
+ {
+ 	register vm_page_t	m;
+-	unsigned int		page_count;
+-	vm_offset_t		prev_addr;
++	uint64_t		page_count;
++	ppnum_t			prev_addr;
+ 
+ 	prev_addr = pages->phys_page;
+ 	page_count = 1;
+ 	for (m = NEXT_PAGE(pages); m != VM_PAGE_NULL; m = NEXT_PAGE(m)) {
+ 		if (m->phys_page != prev_addr + 1) {
+-			printf("m %p prev_addr 0x%lx, current addr 0x%x\n",
+-			       m, (long)prev_addr, m->phys_page);
+-			printf("pages %p page_count %d\n", pages, page_count);
++			printf("m %p prev_addr 0x%llx, current addr 0x%llx\n",
++			       m, (uint64_t) prev_addr, (uint64_t) m->phys_page);
++			printf("pages %p page_count %lld\n", pages, page_count);
+ 			panic("vm_page_verify_contiguous:  not contiguous!");
+ 		}
+ 		prev_addr = m->phys_page;
+ 		++page_count;
+ 	}
+ 	if (page_count != npages) {
+-		printf("pages %p actual count 0x%x but requested 0x%x\n",
++		printf("pages %p actual count 0x%llx but requested 0x%llx\n",
+ 		       pages, page_count, npages);
+ 		panic("vm_page_verify_contiguous:  count error");
+ 	}
+@@ -3457,14 +3462,14 @@ vm_page_verify_contiguous(
+ /*
+  *	Check the free lists for proper length etc.
+  */
+-static unsigned int
++static uint64_t
+ vm_page_verify_free_list(
+ 	queue_head_t	*vm_page_queue,
+ 	unsigned int	color,
+ 	vm_page_t	look_for_page,
+ 	boolean_t	expect_page)
+ {
+-	unsigned int 	npages;
++	uint64_t 	npages;
+ 	vm_page_t	m;
+ 	vm_page_t	prev_m;
+ 	boolean_t	found_page;
+@@ -3480,17 +3485,17 @@ vm_page_verify_free_list(
+ 			found_page = TRUE;
+ 		}
+ 		if ((vm_page_t) m->pageq.prev != prev_m)
+-			panic("vm_page_verify_free_list(color=%u, npages=%u): page %p corrupted prev ptr %p instead of %p\n",
++			panic("vm_page_verify_free_list(color=%u, npages=%llu): page %p corrupted prev ptr %p instead of %p\n",
+ 			      color, npages, m, m->pageq.prev, prev_m);
+ 		if ( ! m->free )
+-			panic("vm_page_verify_free_list(color=%u, npages=%u): page %p not free\n",
++			panic("vm_page_verify_free_list(color=%u, npages=%llu): page %p not free\n",
+ 			      color, npages, m);
+ 		if ( ! m->busy )
+-			panic("vm_page_verify_free_list(color=%u, npages=%u): page %p not busy\n",
++			panic("vm_page_verify_free_list(color=%u, npages=%llu): page %p not busy\n",
+ 			      color, npages, m);
+ 		if ( color != (unsigned int) -1 && (m->phys_page & vm_color_mask) != color)
+-			panic("vm_page_verify_free_list(color=%u, npages=%u): page %p wrong color %u instead of %u\n",
+-			      color, npages, m, m->phys_page & vm_color_mask, color);
++			panic("vm_page_verify_free_list(color=%u, npages=%llu): page %p wrong color %u instead of %u\n",
++			      color, npages, m, (unsigned int) (m->phys_page & vm_color_mask), color);
+ 		++npages;
+ 		prev_m = m;
+ 	}
+@@ -3498,8 +3503,8 @@ vm_page_verify_free_list(
+ 		unsigned int other_color;
+ 
+ 		if (expect_page && !found_page) {
+-			printf("vm_page_verify_free_list(color=%u, npages=%u): page %p not found phys=%u\n",
+-			       color, npages, look_for_page, look_for_page->phys_page);
++			printf("vm_page_verify_free_list(color=%u, npages=%llu): page %p not found phys=%llu\n",
++			       color, npages, look_for_page, (uint64_t) look_for_page->phys_page);
+ 			_vm_page_print(look_for_page);
+ 			for (other_color = 0;
+ 			     other_color < vm_colors;
+@@ -3517,8 +3522,8 @@ vm_page_verify_free_list(
+ 			panic("vm_page_verify_free_list(color=%u)\n", color);
+ 		}
+ 		if (!expect_page && found_page) {
+-			printf("vm_page_verify_free_list(color=%u, npages=%u): page %p found phys=%u\n",
+-			       color, npages, look_for_page, look_for_page->phys_page);
++			printf("vm_page_verify_free_list(color=%u, npages=%llu): page %p found phys=%llu\n",
++			       color, npages, look_for_page, (uint64_t) look_for_page->phys_page);
+ 		}
+ 	}
+ 	return npages;
+@@ -3528,7 +3533,8 @@ static boolean_t vm_page_verify_free_lists_enabled = FALSE;
+ static void
+ vm_page_verify_free_lists( void )
+ {
+-	unsigned int	color, npages, nlopages;
++	unsigned int	color;
++	uint64_t	npages, nlopages;
+ 
+ 	if (! vm_page_verify_free_lists_enabled)
+ 		return;
+@@ -3547,7 +3553,7 @@ vm_page_verify_free_lists( void )
+ 					    VM_PAGE_NULL, FALSE);
+ 	if (npages != vm_page_free_count || nlopages != vm_lopage_free_count)
+ 		panic("vm_page_verify_free_lists:  "
+-		      "npages %u free_count %d nlopages %u lo_free_count %u",
++		      "npages %llu free_count %lld nlopages %llu lo_free_count %llu",
+ 		      npages, vm_page_free_count, nlopages, vm_lopage_free_count);
+ 	lck_mtx_unlock(&vm_page_queue_free_lock);
+ }
+@@ -3633,14 +3639,14 @@ vm_page_queues_assert(
+  */
+ #define VM_PAGE_FIND_CONTIGUOUS_CAN_STEAL 1
+ 
+-static unsigned int vm_page_find_contiguous_last_idx = 0,  vm_page_lomem_find_contiguous_last_idx = 0;
++static uint64_t vm_page_find_contiguous_last_idx = 0,  vm_page_lomem_find_contiguous_last_idx = 0;
+ #if DEBUG
+ int vm_page_find_contig_debug = 0;
+ #endif
+ 
+ static vm_page_t
+ vm_page_find_contiguous(
+-	unsigned int	contig_pages,
++	uint64_t	contig_pages,
+ 	ppnum_t		max_pnum,
+ 	ppnum_t     pnum_mask,
+ 	boolean_t	wire,
+@@ -3649,11 +3655,11 @@ vm_page_find_contiguous(
+ 	vm_page_t	m = NULL;
+ 	ppnum_t		prevcontaddr;
+ 	ppnum_t		start_pnum;
+-	unsigned int	npages, considered, scanned;
+-	unsigned int	page_idx, start_idx, last_idx, orig_last_idx;
+-	unsigned int	idx_last_contig_page_found = 0;
+-	int		free_considered, free_available;
+-	int		substitute_needed;
++	uint64_t	npages, considered, scanned;
++	uint64_t	page_idx, start_idx, last_idx, orig_last_idx;
++	uint64_t	idx_last_contig_page_found = 0;
++	int64_t		free_considered, free_available;
++	int64_t		substitute_needed;
+ 	boolean_t	wrapped;
+ #if DEBUG
+ 	clock_sec_t	tv_start_sec, tv_end_sec;
+@@ -3662,7 +3668,7 @@ vm_page_find_contiguous(
+ #if MACH_ASSERT
+ 	int		yielded = 0;
+ 	int		dumped_run = 0;
+-	int		stolen_pages = 0;
++	int64_t		stolen_pages = 0;
+ #endif
+ 
+ 	if (contig_pages == 0)
+@@ -3870,8 +3876,8 @@ did_consider:
+ 	} else {
+ 		vm_page_t	m1;
+ 		vm_page_t	m2;
+-		unsigned int	cur_idx;
+-		unsigned int	tmp_start_idx;
++		uint64_t	cur_idx;
++		uint64_t	tmp_start_idx;
+ 		vm_object_t	locked_object = VM_OBJECT_NULL;
+ 		boolean_t	abort_run = FALSE;
+ 		
+@@ -3899,7 +3905,7 @@ did_consider:
+ 			if (m1->free) {
+ 				unsigned int color;
+ 
+-				color = m1->phys_page & vm_color_mask;
++				color = (unsigned int) (m1->phys_page & vm_color_mask);
+ #if MACH_ASSERT
+ 				vm_page_verify_free_list(&vm_page_queue_free[color],
+ 							 color, m1, TRUE);
+@@ -4156,7 +4162,7 @@ done_scanning:
+ 		tv_end_sec -= 1000000;
+ 	}
+ 	if (vm_page_find_contig_debug) {
+-		printf("%s(num=%d,low=%d): found %d pages at 0x%llx in %ld.%06ds...  started at %d... scanned %d pages...  yielded %d times...  dumped run %d times... stole %d pages\n",
++		printf("%s(num=%lld,low=%lld): found %lld pages at 0x%llx in %ld.%06ds...  started at %lld... scanned %lld pages...  yielded %d times...  dumped run %d times... stole %lld pages\n",
+ 	       __func__, contig_pages, max_pnum, npages, (vm_object_offset_t)start_pnum << PAGE_SHIFT,
+ 	       (long)tv_end_sec, tv_end_usec, orig_last_idx,
+ 	       scanned, yielded, dumped_run, stolen_pages);
+@@ -4182,16 +4188,12 @@ cpm_allocate(
+ 	int		flags)
+ {
+ 	vm_page_t		pages;
+-	unsigned int		npages;
++	vm_size_t		npages;
+ 
+ 	if (size % page_size != 0)
+ 		return KERN_INVALID_ARGUMENT;
+ 
+-	npages = (unsigned int) (size / PAGE_SIZE);
+-	if (npages != size / PAGE_SIZE) {
+-		/* 32-bit overflow */
+-		return KERN_INVALID_ARGUMENT;
+-	}
++	npages = size / PAGE_SIZE;
+ 
+ 	/*
+ 	 *	Obtain a pointer to a subset of the free
+@@ -4307,7 +4309,7 @@ extern boolean_t (* volatile consider_buffer_cache_collect)(int);
+ 
+ static int  hibernate_drain_pageout_queue(struct vm_pageout_queue *);
+ static int  hibernate_flush_dirty_pages(void);
+-static int  hibernate_flush_queue(queue_head_t *, int);
++static int  hibernate_flush_queue(queue_head_t *, uint64_t);
+ static void hibernate_dirty_page(vm_page_t);
+ 
+ void hibernate_flush_wait(void);
+@@ -4418,7 +4420,7 @@ hibernate_dirty_page(vm_page_t m)
+ }
+ 
+ static int
+-hibernate_flush_queue(queue_head_t *q, int qcount)
++hibernate_flush_queue(queue_head_t *q, uint64_t qcount)
+ {
+ 	vm_page_t	m;
+ 	vm_object_t	l_object = NULL;
+@@ -4631,7 +4633,7 @@ hibernate_flush_dirty_pages()
+ 	}
+ 
+ 	for (i = 0; i <= VM_PAGE_MAX_SPECULATIVE_AGE_Q; i++) {
+-		int		qcount;
++		uint64_t	qcount;
+ 		vm_page_t	m;
+ 
+ 		aq = &vm_page_queue_speculative[i];
+@@ -4938,7 +4940,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+     hibernate_page_list_zero(page_list);
+     hibernate_page_list_zero(page_list_wired);
+ 
+-    hibernate_stats.cd_vm_page_wire_count = vm_page_wire_count;
++    hibernate_stats.cd_vm_page_wire_count = (int) vm_page_wire_count;
+     hibernate_stats.cd_pages = pages;
+ 
+     if (vm_page_local_q) {
+@@ -4951,8 +4953,8 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+     {
+ 	pages--;
+ 	count_wire--;
+-	hibernate_page_bitset(page_list,       TRUE, m->phys_page);
+-	hibernate_page_bitset(page_list_wired, TRUE, m->phys_page);
++	hibernate_page_bitset(page_list,       TRUE, (uint32_t) m->phys_page);
++	hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) m->phys_page);
+ 	m = (vm_page_t) m->pageq.next;
+     }
+ #ifndef PPC
+@@ -4964,8 +4966,8 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+ 	    {
+ 		pages--;
+ 		count_wire--;
+-		hibernate_page_bitset(page_list,       TRUE, m->phys_page);
+-		hibernate_page_bitset(page_list_wired, TRUE, m->phys_page);
++		hibernate_page_bitset(page_list,       TRUE, (uint32_t) m->phys_page);
++		hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) m->phys_page);
+ 
+ 		hibernate_stats.cd_local_free++;
+ 		hibernate_stats.cd_total_free++;
+@@ -4982,8 +4984,8 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+ 	{
+ 	    pages--;
+ 	    count_wire--;
+-	    hibernate_page_bitset(page_list,       TRUE, m->phys_page);
+-	    hibernate_page_bitset(page_list_wired, TRUE, m->phys_page);
++	    hibernate_page_bitset(page_list,       TRUE, (uint32_t) m->phys_page);
++	    hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) m->phys_page);
+ 
+ 	    hibernate_stats.cd_total_free++;
+ 	}
+@@ -4996,8 +4998,8 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+     {
+ 	pages--;
+ 	count_wire--;
+-	hibernate_page_bitset(page_list,       TRUE, m->phys_page);
+-	hibernate_page_bitset(page_list_wired, TRUE, m->phys_page);
++	hibernate_page_bitset(page_list,       TRUE, (uint32_t) m->phys_page);
++	hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) m->phys_page);
+ 
+ 	hibernate_stats.cd_total_free++;
+     }
+@@ -5010,13 +5012,13 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+         if ((kIOHibernateModeDiscardCleanInactive & gIOHibernateMode) 
+          && hibernate_consider_discard(m))
+         {
+-            hibernate_page_bitset(page_list, TRUE, m->phys_page);
++            hibernate_page_bitset(page_list, TRUE, (uint32_t) m->phys_page);
+             count_discard_inactive++;
+         }
+         else
+             count_throttled++;
+ 	count_wire--;
+-	hibernate_page_bitset(page_list_wired, TRUE, m->phys_page);
++	hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) m->phys_page);
+     }
+ 
+     queue_iterate( &vm_page_queue_zf,
+@@ -5027,7 +5029,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+         if ((kIOHibernateModeDiscardCleanInactive & gIOHibernateMode) 
+          && hibernate_consider_discard(m))
+         {
+-            hibernate_page_bitset(page_list, TRUE, m->phys_page);
++            hibernate_page_bitset(page_list, TRUE, (uint32_t) m->phys_page);
+ 	    if (m->dirty)
+ 		count_discard_purgeable++;
+ 	    else
+@@ -5036,7 +5038,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+         else
+             count_zf++;
+ 	count_wire--;
+-	hibernate_page_bitset(page_list_wired, TRUE, m->phys_page);
++	hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) m->phys_page);
+     }
+ 
+     queue_iterate( &vm_page_queue_inactive,
+@@ -5047,7 +5049,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+         if ((kIOHibernateModeDiscardCleanInactive & gIOHibernateMode) 
+          && hibernate_consider_discard(m))
+         {
+-            hibernate_page_bitset(page_list, TRUE, m->phys_page);
++            hibernate_page_bitset(page_list, TRUE, (uint32_t) m->phys_page);
+ 	    if (m->dirty)
+ 		count_discard_purgeable++;
+ 	    else
+@@ -5056,7 +5058,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+         else
+             count_inactive++;
+ 	count_wire--;
+-	hibernate_page_bitset(page_list_wired, TRUE, m->phys_page);
++	hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) m->phys_page);
+     }
+ 
+     for( i = 0; i <= VM_PAGE_MAX_SPECULATIVE_AGE_Q; i++ )
+@@ -5069,13 +5071,13 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+            if ((kIOHibernateModeDiscardCleanInactive & gIOHibernateMode) 
+             && hibernate_consider_discard(m))
+            {
+-               hibernate_page_bitset(page_list, TRUE, m->phys_page);
++               hibernate_page_bitset(page_list, TRUE, (uint32_t) m->phys_page);
+                count_discard_speculative++;
+            }
+            else
+                count_speculative++;
+            count_wire--;
+-           hibernate_page_bitset(page_list_wired, TRUE, m->phys_page);
++           hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) m->phys_page);
+        }
+     }
+ 
+@@ -5087,7 +5089,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+         if ((kIOHibernateModeDiscardCleanActive & gIOHibernateMode) 
+          && hibernate_consider_discard(m))
+         {
+-            hibernate_page_bitset(page_list, TRUE, m->phys_page);
++            hibernate_page_bitset(page_list, TRUE, (uint32_t) m->phys_page);
+ 	    if (m->dirty)
+ 		count_discard_purgeable++;
+ 	    else
+@@ -5096,7 +5098,7 @@ hibernate_page_list_setall(hibernate_page_list_t * page_list,
+         else
+             count_active++;
+ 	count_wire--;
+-	hibernate_page_bitset(page_list_wired, TRUE, m->phys_page);
++	hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) m->phys_page);
+     }
+ 
+     // pull wired from hibernate_bitmap
+@@ -5148,7 +5150,7 @@ hibernate_page_list_discard(hibernate_page_list_t * page_list)
+     while (m && !queue_end(&vm_page_queue_zf, (queue_entry_t)m))
+     {
+         next = (vm_page_t) m->pageq.next;
+-        if (hibernate_page_bittst(page_list, m->phys_page))
++        if (hibernate_page_bittst(page_list, (uint32_t) m->phys_page))
+         {
+ 	    if (m->dirty)
+ 		count_discard_purgeable++;
+@@ -5165,7 +5167,7 @@ hibernate_page_list_discard(hibernate_page_list_t * page_list)
+        while (m && !queue_end(&vm_page_queue_speculative[i].age_q, (queue_entry_t)m))
+        {
+            next = (vm_page_t) m->pageq.next;
+-           if (hibernate_page_bittst(page_list, m->phys_page))
++           if (hibernate_page_bittst(page_list, (uint32_t) m->phys_page))
+            {
+                count_discard_speculative++;
+                hibernate_discard_page(m);
+@@ -5178,7 +5180,7 @@ hibernate_page_list_discard(hibernate_page_list_t * page_list)
+     while (m && !queue_end(&vm_page_queue_inactive, (queue_entry_t)m))
+     {
+         next = (vm_page_t) m->pageq.next;
+-        if (hibernate_page_bittst(page_list, m->phys_page))
++        if (hibernate_page_bittst(page_list, (uint32_t) m->phys_page))
+         {
+ 	    if (m->dirty)
+ 		count_discard_purgeable++;
+@@ -5193,7 +5195,7 @@ hibernate_page_list_discard(hibernate_page_list_t * page_list)
+     while (m && !queue_end(&vm_page_queue_active, (queue_entry_t)m))
+     {
+         next = (vm_page_t) m->pageq.next;
+-        if (hibernate_page_bittst(page_list, m->phys_page))
++        if (hibernate_page_bittst(page_list, (uint32_t) m->phys_page))
+         {
+ 	    if (m->dirty)
+ 		count_discard_purgeable++;

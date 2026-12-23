@@ -1,0 +1,557 @@
+The machine's structures for a 64-bit kernel, as its C and its assembler both see them (genassym.c). Darwin's ppc64 frame: CR at 8,
+LR at 16, 112 bytes at least. A pointer has 8 bytes and lies on a multiple of 8: per_proc_info is laid out anew within its 8 KiB,
+the places its cache lines and page boundary need kept; the saved state keeps every offset. Mutexes and locks for readers and
+writers have 16 bytes, the pointer of an extended or destroyed one in the second 8. genassym.c refuses to compile when a layout
+the assembler relies on is not so. POWER8 has its versions and a feature bit of its own; the reset handler's words have 24
+bytes, right below the reset vector.
+--- a/osfmk/ppc/asm.h
++++ b/osfmk/ppc/asm.h
+@@ -692,10 +692,10 @@
+ /* (should use genassym to get these offsets) */
+ 
+ #define FM_BACKPTR 0
+-#define	FM_CR_SAVE 4
+-#define FM_LR_SAVE 8 /* MacOSX is NOT following the ABI at the moment.. */
+-#define FM_SIZE    64   /* minimum frame contents, backptr and LR save. Make sure it is quadaligned */
+-#define FM_ARG0	   56
++#define	FM_CR_SAVE 8
++#define FM_LR_SAVE 16
++#define FM_SIZE    112  /* minimum frame: six doublewords of linkage and the eight of the register arguments, quadaligned */
++#define FM_ARG0	   112  /* the first argument that is not in a register */
+ #define FM_ALIGN(l) ((l+15)&-16)
+ #define	PK_SYSCALL_BEGIN	0x7000
+ 
+@@ -703,7 +703,7 @@
+ /* redzone is the area under the stack pointer which must be preserved
+  * when taking a trap, interrupt etc.
+  */
+-#define FM_REDZONE 224				/* is ((32-14+1)*4) */
++#define FM_REDZONE 288				/* what a function may use below its stack pointer: 18 floating point and 18 general registers */
+ 
+ #define COPYIN_ARG0_OFFSET FM_ARG0
+ 
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -99,6 +99,8 @@ struct procFeatures {
+ #define pfL3pdetb	22
+ #define	pf128Byte	0x00000080
+ #define	pf128Byteb	24
++#define	pfPower8	0x00000040	/* POWER8: no HID register is written */
++#define	pfPower8b	25
+ #define	pf32Byte	0x00000020
+ #define	pf32Byteb	26
+ #define	pf64Bit		0x00000010
+@@ -275,6 +277,8 @@ typedef struct patch_entry patch_entry_t;
+ #define PatchExt32b		0
+ #define PatchLwsync		0x40000000
+ #define PatchLwsyncb	1
++#define PatchPower8		0x20000000
++#define PatchPower8b	2
+ 
+ /* When an exception is taken, this info is accessed via sprg0 */
+ /* We should always have this one on a cache line boundary */
+@@ -283,48 +287,47 @@ typedef struct patch_entry patch_entry_t;
+ struct per_proc_info {
+ 	unsigned short	cpu_number;
+ 	unsigned short	cpu_flags;			/* Various low-level flags */
++	unsigned int 	spcFlags;			/* Special thread flags */
+ 	vm_offset_t  	istackptr;
+ 	vm_offset_t  	intstack_top_ss;
+-
+ 	vm_offset_t  	debstackptr;
+-	vm_offset_t  	debstack_top_ss;
+ 
+-	unsigned int 	spcFlags;			/* Special thread flags */
+-	unsigned int	old_thread;
++	/* 020 */
++	vm_offset_t  	debstack_top_ss;
++	vm_offset_t		old_thread;
+ 	ast_t			pending_ast;		/* mask of pending ast(s) */
+-
+-	/* PPC cache line boundary here - 020 */
+-
+ 	int				cpu_type;
+ 	int				cpu_subtype;
+ 	int				cpu_threadtype;
++
++	/* 040 */
+ /*
+- *	Note: the following two pairs of words need to stay in order and each pair must
++ *	Note: the following two pairs need to stay in order and each pair must
+  *	be in the same reservation (line) granule 
+  */
+ 	struct facility_context	*FPU_owner;	/* Owner of the FPU on this cpu */
+ 	unsigned int 	liveVRSave;			/* VRSave assiciated with live vector registers */
+-	struct facility_context	*VMX_owner;	/* Owner of the VMX on this cpu */
+ 	unsigned int	spcTRc;				/* Special trace count */
+-	unsigned int	spcTRp;				/* Special trace buffer pointer */
++	struct facility_context	*VMX_owner;	/* Owner of the VMX on this cpu */
++	vm_offset_t		spcTRp;				/* Special trace buffer pointer */
+ 
+-	/* PPC cache line boundary here - 040 */
++	/* 060 */
+ 	addr64_t		quickfret;			/* List of saveareas to release */
+ 	addr64_t		lclfree;			/* Pointer to local savearea list */
+ 	unsigned int	lclfreecnt;			/* Entries in local savearea list */
+ 	unsigned int 	holdQFret;			/* Hold off releasing quickfret list */
+ 	uint64_t		rtcPop;				/* Real Time Clock pop */
+ 
+-	/* PPC cache line boundary here - 060 */
++	/* 080 */
+ 	boolean_t		interrupts_enabled;
++	unsigned int	interrupt_source;
+ 	IOInterruptHandler	interrupt_handler;
+ 	void *			interrupt_nub;
+-	unsigned int	interrupt_source;
+ 	void *			interrupt_target;
++
++	/* 0A0 */
+ 	void *			interrupt_refCon;
+ 	uint64_t		next_savearea;			/* pointer to the next savearea */
+-
+-	/* PPC cache line boundary here - 080 */
+ 	unsigned int	MPsigpStat;			/* Signal Processor status (interlocked update for this one) */
+ #define MPsigpMsgp		0xC0000000		/* Message pending (busy + pass ) */
+ #define MPsigpBusy		0x80000000		/* Processor area busy, i.e., locked */
+@@ -337,23 +340,29 @@ struct per_proc_info {
+ #define MPsigpIdle		0x00			/* No function pending */
+ #define MPsigpSigp		0x04			/* Signal a processor */
+ 	unsigned int	MPsigpParm0;		/* SIGP parm 0 */
+-	unsigned int	MPsigpParm1;		/* SIGP parm 1 */
+-	unsigned int	MPsigpParm2;		/* SIGP parm 2 */
++	uintptr_t		MPsigpParm1;		/* SIGP parm 1 */
++
++	/* 0C0 */
++	uintptr_t		MPsigpParm2;		/* SIGP parm 2 */
+ 	cpu_id_t		cpu_id;
+ 	vm_offset_t		start_paddr;
+ 	unsigned int	ruptStamp[2];		/* Timebase at last interruption */
+ 
+-	/* PPC cache line boundary here - 0A0 */
+-	procFeatures 	pf;					/* Processor features */
+-	
+-	/* PPC cache line boundary here - 140 */
++	/* 0E0 */
+ 	void *			pp_cbfr;
+ 	void *			pp_chud;
+-	rtclock_timer_t	rtclock_timer;
+-	unsigned int	ppbbTaskEnv;		/* BlueBox Task Environment */
+-    
+-	/* PPC cache line boundary here - 160 */
+ 	struct savearea *	db_saved_state;
++	unsigned int	ppbbTaskEnv;		/* BlueBox Task Environment */
++	unsigned int	ppMapFlags;			/* Mapping flags */
++
++	/* 100 */
++	rtclock_timer_t	rtclock_timer;
++	unsigned int	pprsvd011C;
++
++	/* 120 */
++	procFeatures 	pf;					/* Processor features */
++
++	/* 1C0 */
+ 	time_base_enable_t	time_base_enable;
+ 	uint32_t		ppXFlags;
+ 	int				running;
+@@ -361,29 +370,32 @@ struct per_proc_info {
+ 	int				debugger_active;
+ 	int				debugger_pending;
+ 	uint32_t		debugger_holdoff;
+-	
+-	/* PPC cache line boundary here - 180 */
+-    uint64_t        Uassist;            /* User Assist DoubleWord */
++
++	/* 1E0 */
++	uint64_t        Uassist;            /* User Assist DoubleWord */
+ 	uint64_t		validSegs;			/* Valid SR/STB slots */
+ 	addr64_t		ppUserPmap;			/* Current user state pmap (physical address) */
+-	unsigned int	ppUserPmapVirt;		/* Current user state pmap (virtual address) */
+-	unsigned int	ppMapFlags;			/* Mapping flags */
+-	
+-	/* PPC cache line boundary here - 1A0 */
+-	unsigned short	ppInvSeg;			/* Forces complete invalidate of SRs/SLB (this must stay with ppInvSeg) */
++	vm_offset_t		ppUserPmapVirt;		/* Current user state pmap (virtual address) */
++
++	/* 200 */
++	unsigned short	ppInvSeg;			/* Forces complete invalidate of SRs/SLB (this must stay with ppCurSeg) */
+ 	unsigned short	ppCurSeg;			/* Set to 1 if user segments, 0 if kernel (this must stay with ppInvSeg) */
+ 	unsigned int	ppSegSteal;			/* Count of segment slot steals */
+ 	ppnum_t			VMMareaPhys;		/* vmm state page physical addr */
+ 	unsigned int	VMMXAFlgs;			/* vmm extended flags */
+ 	unsigned int	FAMintercept;		/* vmm FAM Exceptions to intercept */
+ 	unsigned int	hibernate;			/* wake from hibernate */
++	unsigned int	pprsvd021C;
++
++	/* 220 */
+ 	uint32_t		save_tbl;
+ 	uint32_t		save_tbu;
+-	
+-	/* PPC cache line boundary here - 1C0 */
++	uint32_t		pprsvd0228[6];
++
++	/* 240 */
+ 	unsigned int	ppUMWmp[16];		/* Linkage mapping for user memory window - 64 bytes */
+-	
+-	/* PPC cache line boundary here - 200 */
++
++	/* 280 */
+ 	uint64_t		tempr0;				/* temporary savearea */
+ 	uint64_t		tempr1;			
+ 	uint64_t		tempr2;
+@@ -425,7 +437,7 @@ struct per_proc_info {
+ 	uint64_t		tempr31;
+ 
+ 
+-	/* PPC cache line boundary here - 300 */
++	/* 380 */
+ 	double			emfp0;				/* Copies of floating point registers */
+ 	double			emfp1;				/* Used for emulation purposes */
+ 	double			emfp2;
+@@ -466,12 +478,12 @@ struct per_proc_info {
+ 	double			emfp30;
+ 	double			emfp31;
+ 
+-/*								   - 400 */
++/*								   - 480 */
+ 	unsigned int 	emfpscr_pad;
+ 	unsigned int 	emfpscr;
+ 	unsigned int	empadfp[6];
+ 	
+-/*								   - 420 */
++/*								   - 4A0 */
+ 	unsigned int	emvr0[4];			/* Copies of vector registers used both */
+ 	unsigned int	emvr1[4];			/* for full vector emulation or */
+ 	unsigned int	emvr2[4];			/* as saveareas while assisting denorms */
+@@ -506,27 +518,27 @@ struct per_proc_info {
+ 	unsigned int	emvr31[4];
+ 	unsigned int	emvscr[4];			
+ 	unsigned int	empadvr[4];			
+-/*								   - 640 */
++/*								   - 6C0 */
+ /* note implicit dependence on kSkipListMaxLists, which must be <= 28 */
+     addr64_t		skipListPrev[28];	/* prev ptrs saved as side effect of calling mapSearchFull() */
+     
+-/*								   - 720 */
++/*								   - 7A0 */
+ 
+ 	unsigned int	patcharea[56];
+-/*								   - 800 */
++/*								   - 880 */
+ 
+ 	hwCtrs			hwCtr;					/* Hardware exception counters */
+-/*								   - A00 */
++/*								   - A80 */
+ 	addr64_t		pp2ndPage;				/* Physical address of the second page of the per_proc */
+ 	addr64_t		ijsave;					/* Pointer to original savearea for injected code */
+-	uint32_t		pprsvd0A10[4];
+-/*								   - A20 */
++	uint32_t		pprsvd0A90[4];
++/*								   - AA0 */
+ 	pmsd			pms;					/* Power Management Stepper control */
+-	unsigned int	pprsvd0A40[16];			/* Reserved */
+-/*								   - A80 */
+-	uint32_t		pprsvd0A80[16];			/* Reserved */
++	unsigned int	pprsvd0AC0[16];			/* Reserved */
++/*								   - B00 */
++	uint32_t		pprsvd0B00[16];			/* Reserved */
+ 	
+-	unsigned int	pprsvd0AC0[336];		/* Reserved out to next page boundary */
++	unsigned int	pprsvd0B40[304];		/* Reserved out to next page boundary */
+ /*								   - 1000 */
+ 
+ /*
+@@ -540,9 +552,9 @@ struct per_proc_info {
+  *	for the first time.
+  */
+ 
+-	unsigned int	processor[384];			/* processor structure */
++	unsigned int	processor[704];			/* processor structure */
+ 	
+-	unsigned int	pprsvd1[640];			/* Reserved out to next page boundary */
++	unsigned int	pprsvd1[320];			/* Reserved out to next page boundary */
+ /*								   - 2000 */
+ 
+ };
+@@ -554,8 +566,8 @@ struct per_proc_info {
+  * Macro to convert a processor_t processor to its attached per_proc_info_t per_proc
+  */
+ #define PROCESSOR_TO_PER_PROC(x)										\
+-			((struct per_proc_info*)((unsigned int)(x)					\
+-			- (unsigned int)(((struct per_proc_info *)0)->processor)))
++			((struct per_proc_info*)((vm_offset_t)(x)					\
++			- (vm_offset_t)(((struct per_proc_info *)0)->processor)))
+ 
+ extern struct per_proc_info BootProcInfo;
+ 
+@@ -563,7 +575,6 @@ extern struct per_proc_info BootProcInfo;
+ 
+ struct per_proc_entry {
+ 	addr64_t				ppe_paddr;		/* Physical address of the first page of per_proc, 2nd is in pp2ndPage. */
+-	unsigned int			ppe_pad4[1];
+ 	struct per_proc_info	*ppe_vaddr;		/* Virtual address of the per_proc */
+ };
+ 
+@@ -673,18 +684,20 @@ extern const char *trap_type[];
+ 
+ #ifndef ASSEMBLER
+ 
+-#pragma pack(4)							/* Make sure the structure stays as we defined it */
+ typedef struct resethandler {
+ 	unsigned int	type;
++	unsigned int	pad4;
+ 	vm_offset_t	call_paddr;
+ 	vm_offset_t	arg__paddr;
+ } resethandler_t;
+-#pragma pack()
+ 
+ extern resethandler_t ResetHandler;
+ 
+ #endif
+ 
++/* ResetHandler lies in low memory, right below the reset vector */
++#define	RESET_HANDLER_REAL	0xE8
++
+ #define	RESET_HANDLER_NULL	0x0
+ #define	RESET_HANDLER_START	0x1
+ #define	RESET_HANDLER_BUPOR	0x2
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -85,6 +85,35 @@
+ #define DECLARE(SYM,VAL) \
+ 	__asm("#DEFINITION##define\t" SYM "\t%0" : : "n" ((u_int)(VAL)))
+ 
++/*
++ *	What the assembler and other files take for granted; the compiler refuses the
++ *	file where it does not hold.
++ */
++#define HOLDS(NAME,COND)	typedef char holds_ ## NAME [(COND) ? 1 : -1]
++
++HOLDS(per_proc_size,	sizeof(struct per_proc_info) == 0x2000);
++HOLDS(per_proc_page,	offsetof(struct per_proc_info *, processor) == 0x1000);
++HOLDS(processor_room,	sizeof(struct processor) <= sizeof(((struct per_proc_info *)0)->processor));
++HOLDS(per_proc_fpu,		(offsetof(struct per_proc_info *, FPU_owner) & 15) == 0);
++HOLDS(per_proc_vmx,		(offsetof(struct per_proc_info *, VMX_owner) & 15) == 0);
++HOLDS(per_proc_feat,	(offsetof(struct per_proc_info *, pf) & 31) == 0);
++HOLDS(per_proc_temps,	(offsetof(struct per_proc_info *, tempr0) & 127) == 0);
++HOLDS(per_proc_fp,		(offsetof(struct per_proc_info *, emfp0) & 127) == 0);
++HOLDS(per_proc_vec,		(offsetof(struct per_proc_info *, emvr0) & 15) == 0);
++HOLDS(per_proc_counts,	(offsetof(struct per_proc_info *, hwCtr) & 127) == 0);
++HOLDS(per_proc_entry,	sizeof(struct per_proc_entry) == 16);
++HOLDS(reset_handler,	RESET_HANDLER_REAL + sizeof(struct resethandler) == 0x100);
++HOLDS(savearea_size,	sizeof(struct savearea) == 0x280);
++HOLDS(savearea_flags,	offsetof(struct savearea *, save_hdr.save_flags) == 0x38);
++HOLDS(savearea_regs,	offsetof(struct savearea *, save_r0) == 0x80);
++HOLDS(lowglo_trace,		offsetof(struct lowglo *, lgTrcWork) == 0x5080);
++HOLDS(lowglo_anchor,	offsetof(struct lowglo *, lgSaveanchor) == 0x5100);
++HOLDS(lowglo_tlbie,		offsetof(struct lowglo *, lgTlbieLck) == 0x5180);
++HOLDS(lowglo_diag,		offsetof(struct lowglo *, lgdgWork) == 0x5200);
++HOLDS(lowglo_size,		sizeof(struct lowglo) == 0x6000);
++HOLDS(mutex_size,		sizeof(lck_mtx_t) == 16 && sizeof(lck_mtx_ext_t) == 120);
++HOLDS(rwlock_size,		sizeof(lck_rw_t) == 16);
++
+ int main(int argc, char *argv[])
+ {
+ 	/* Process Control Block */
+@@ -203,6 +232,8 @@ int main(int argc, char *argv[])
+ 	DECLARE("pfL3pdetb",			pfL3pdetb);
+     DECLARE("pf128Byte",			pf128Byte);
+     DECLARE("pf128Byteb",			pf128Byteb);
++    DECLARE("pfPower8",				pfPower8);
++    DECLARE("pfPower8b",			pfPower8b);
+     DECLARE("pf32Byte",				pf32Byte);
+     DECLARE("pf32Byteb",			pf32Byteb);
+     DECLARE("pf64Bit",				pf64Bit);
+@@ -465,7 +496,10 @@ int main(int argc, char *argv[])
+ 	DECLARE("PatchExt32b",			PatchExt32b);
+ 	DECLARE("PatchLwsync",			PatchLwsync);
+ 	DECLARE("PatchLwsyncb",			PatchLwsyncb);
++	DECLARE("PatchPower8",			PatchPower8);
++	DECLARE("PatchPower8b",			PatchPower8b);
+ 
++	DECLARE("RESET_HANDLER_REAL",	RESET_HANDLER_REAL);
+ 	DECLARE("RESETHANDLER_TYPE", 	offsetof(struct resethandler *, type));
+ 	DECLARE("RESETHANDLER_CALL", 	offsetof(struct resethandler *, call_paddr));
+ 	DECLARE("RESETHANDLER_ARG", 	offsetof(struct resethandler *, arg__paddr));
+@@ -860,9 +894,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("vxsGtdMiss",			offsetof(struct pmap_vmm_ext *, vmxStats.vxsGtdMiss));
+ 
+ 	/* values from kern/timer.h */
+-	DECLARE("TIMER_LOW",		offsetof(struct timer *, low_bits));
+-	DECLARE("TIMER_HIGH",		offsetof(struct timer *, high_bits));
+-	DECLARE("TIMER_HIGHCHK",	offsetof(struct timer *, high_bits_check));
++	DECLARE("TIMER_ALL",		offsetof(struct timer *, all_bits));
+ 	DECLARE("TIMER_TSTAMP",		offsetof(struct timer *, tstamp));
+ 
+ 	DECLARE("THREAD_TIMER",		offsetof(struct processor *, processor_data.thread_timer));
+--- a/osfmk/ppc/locks.h
++++ b/osfmk/ppc/locks.h
+@@ -78,12 +78,12 @@ typedef struct _lck_mtx_ {
+ 			unsigned int			lck_mtxd_data;
+ 			unsigned short			lck_mtxd_waiters;
+ 			unsigned short			lck_mtxd_pri;
+-			unsigned int			lck_mtxd_pad8;
++			unsigned int			lck_mtxd_pad8[2];
+ 		} lck_mtxd;
+ 		struct {
+ 			unsigned int			lck_mtxi_tag;
++			unsigned int			lck_mtxi_pad4;
+ 			struct _lck_mtx_ext_	*lck_mtxi_ptr;
+-			unsigned int			lck_mtxi_pad8;
+ 		} lck_mtxi;
+ 	} lck_mtx_sw; 
+ } lck_mtx_t;
+@@ -129,11 +129,11 @@ typedef struct _lck_mtx_ext_ {
+ #else
+ #ifdef	KERNEL_PRIVATE
+ typedef struct {
+-    unsigned int   		 opaque[3];
++    uint64_t	   		 opaque[2];
+ } lck_mtx_t;
+ 
+ typedef struct {
+-    unsigned int   		 opaque[16];
++    uint64_t	   		 opaque[15];
+ } lck_mtx_ext_t;
+ #else
+ typedef struct __lck_mtx_t__		lck_mtx_t;
+@@ -153,12 +153,12 @@ typedef struct {
+ 									lck_rwd_waiting:1,		/* Someone is sleeping on lock */
+ 									lck_rwd_interlock:1;	/* Read-to-write upgrade waiting */
+ 			unsigned int			lck_rwd_pad4;
+-			unsigned int			lck_rwd_pad8;
++			unsigned int			lck_rwd_pad8[2];
+ 		} lck_rwd;
+ 		struct {
+ 			unsigned int			lck_rwi_tag;
++			unsigned int			lck_rwi_pad4;
+ 			struct _lck_rw_ext_	*lck_rwi_ptr;
+-			unsigned int			lck_rwi_pad8;
+ 		} lck_rwi;
+ 	} lck_rw_sw; 
+ } lck_rw_t;
+@@ -210,7 +210,7 @@ typedef struct _lck_rw_ext_ {
+ #else
+ #ifdef	KERNEL_PRIVATE
+ typedef struct {
+-    unsigned int   		 opaque[3];
++    uint64_t	   		 opaque[2];
+ } lck_rw_t;
+ #else
+ typedef	struct __lck_rw_t__	lck_rw_t;
+--- a/osfmk/ppc/low_trace.h
++++ b/osfmk/ppc/low_trace.h
+@@ -75,13 +75,13 @@ typedef struct LowTraceRecord {
+ #pragma pack(4)							/* Make sure the structure stays as we defined it */
+ typedef struct traceWork {
+ 
+-	unsigned int traceCurr;				/* Address of next slot */
++	uint64_t traceCurr;					/* Address of next slot */
++	uint64_t traceStart;			/* Start of trace table */
++	uint64_t traceEnd;					/* End of trace table */
+ 	unsigned int traceMask;				/* Types to be traced */
+-	unsigned int traceStart;			/* Start of trace table */
+-	unsigned int traceEnd;				/* End of trace table */
+ 	unsigned int traceMsnd;				/* Saved trace mask */
+ 	unsigned int traceSize;				/* Size of trace table. Min 1 page */
+-	unsigned int traceGas[2];
++	unsigned int traceGas;
+ } traceWork;
+ #pragma pack()
+ 
+--- a/osfmk/ppc/lowglobals.h
++++ b/osfmk/ppc/lowglobals.h
+@@ -56,21 +56,22 @@
+ #pragma pack(4)								/* Make sure the structure stays as we defined it */
+ typedef struct lowglo {
+ 
+-	unsigned long	lgForceAddr[5*1024];	/* 0000 Force to page 5 */
++	unsigned int	lgForceAddr[5*1024];	/* 0000 Force to page 5 */
+ 	unsigned char	lgVerCode[8];			/* 5000 System verification code */
+ 	unsigned long long lgZero;				/* 5008 Double constant 0 */
+-	unsigned int	lgPPStart;				/* 5010 Start of per_proc blocks */
+-	unsigned int    lgCHUDXNUfnStart;		/* 5014 CHUD XNU function glue table */
+-	unsigned int	lgMckFlags;				/* 5018 Machine check flags */
+-	unsigned int    lgVersion;				/* 501C Pointer to kernel version string */
+-	uint64_t		lgPMWvaddr;				/* 5020 physical memory window virtual address */
+-	uint64_t		lgUMWvaddr;				/* 5028 user memory window virtual address */
+-	unsigned int	lgVMMforcedFeats;		/* 5030 VMM boot-args forced feature flags */
+-	unsigned int	lgMaxDec;				/* 5034 Maximum decrementer we can set */
+-	unsigned int	lgPmsCtlp;				/* 5038 Pointer to power management stepper control */
+-	unsigned int	lgRsv03C[17];			/* 503C reserved */
++	uint64_t		lgPPStart;				/* 5010 Start of per_proc blocks */
++	uint64_t	    lgCHUDXNUfnStart;		/* 5018 CHUD XNU function glue table */
++	unsigned int	lgMckFlags;				/* 5020 Machine check flags */
++	unsigned int	lgVMMforcedFeats;		/* 5024 VMM boot-args forced feature flags */
++	uint64_t	    lgVersion;				/* 5028 Pointer to kernel version string */
++	uint64_t		lgPMWvaddr;				/* 5030 physical memory window virtual address */
++	uint64_t		lgUMWvaddr;				/* 5038 user memory window virtual address */
++	unsigned int	lgMaxDec;				/* 5040 Maximum decrementer we can set */
++	unsigned int	lgRsv044;				/* 5044 reserved */
++	uint64_t		lgPmsCtlp;				/* 5048 Pointer to power management stepper control */
++	unsigned int	lgRsv050[12];			/* 5050 reserved */
+ 	traceWork		lgTrcWork;				/* 5080 Tracing control block - trcWork */
+-	unsigned int	lgRsv0A0[24];			/* 50A0 reserved */
++	unsigned int	lgRsv0A8[22];			/* 50A8 reserved */
+ 	struct Saveanchor	lgSaveanchor;		/* 5100 Savearea anchor - saveanchor */
+ 	unsigned int	lgRsv140[16];			/* 5140 reserved */
+ 	unsigned int	lgTlbieLck;				/* 5180 TLBIE lock */
+@@ -86,15 +87,15 @@ typedef struct lowglo {
+ 	unsigned int	lgRsv380[32];			/* 5380 - 5400 reserved  */
+ 
+ 	unsigned int	lgRsv400[32];			/* 5400 - 5480 reserved  */
+-	uint32_t		lgKmodptr;		/* 0x5480 Pointer to kmod, debugging aid */
+-	uint32_t		lgTransOff;		/* 0x5484 Pointer to kdp_trans_off, debugging aid */
+-	uint32_t		lgReadIO;		/* 0x5488 Pointer to kdp_read_io, debugging aid */
+-	uint32_t		lgDevSlot1;		/* 0x548C For developer use */
+-	uint32_t		lgDevSlot2;		/* 0x5490 For developer use */
+-	uint32_t		lgOSVersion;		/* 0x5494 Pointer to OS version string */
+-	uint32_t		lgRebootFlag;		/* 0x5498 Pointer to debugger reboot trigger */
+-	uint32_t                lgManualPktAddr;        /* 0x549C Pointer to manual packet structure */
+-	uint32_t		lgRsv49C[728];		/* 0x54A0 Reserved - push to 1 page */
++	uint64_t		lgKmodptr;		/* 0x5480 Pointer to kmod, debugging aid */
++	uint64_t		lgTransOff;		/* 0x5488 Pointer to kdp_trans_off, debugging aid */
++	uint64_t		lgReadIO;		/* 0x5490 Pointer to kdp_read_io, debugging aid */
++	uint32_t		lgDevSlot1;		/* 0x5498 For developer use */
++	uint32_t		lgDevSlot2;		/* 0x549C For developer use */
++	uint64_t		lgOSVersion;		/* 0x54A0 Pointer to OS version string */
++	uint64_t		lgRebootFlag;		/* 0x54A8 Pointer to debugger reboot trigger */
++	uint64_t		lgManualPktAddr;	/* 0x54B0 Pointer to manual packet structure */
++	uint32_t		lgRsv4B8[722];		/* 0x54B8 Reserved - push to 1 page */
+ } lowglo;
+ 
+ extern lowglo lowGlo;
+--- a/osfmk/ppc/savearea.h
++++ b/osfmk/ppc/savearea.h
+@@ -66,7 +66,6 @@ typedef struct savearea_comm {
+ 												/*	 0x20 */
+ 	unsigned int	save_time[2];				/* Context save time - for debugging or performance */
+ 	struct thread	*save_act;					/* Associated thread */
+-    unsigned int	save_02c;
+ 	uint64_t		sac_vrswap;					/* XOR mask to swap V to R or vice versa */
+ 	unsigned int	save_flags;					/* Various flags */
+ 	unsigned int	sac_flags;					/* Various flags */
+--- a/osfmk/ppc/spec_reg.h
++++ b/osfmk/ppc/spec_reg.h
+@@ -43,5 +43,7 @@
+ #define PROCESSOR_VERSION_7447A		0x8003	/* ? */
+ #define PROCESSOR_VERSION_970		0x0039	/* ? */
+ #define PROCESSOR_VERSION_970FX		0x003C	/* ? */
++#define PROCESSOR_VERSION_POWER8E	0x004B	/* Murano */
++#define PROCESSOR_VERSION_POWER8	0x004D	/* Venice */
+ 
+ #endif /* _PPC_SPEC_REG_H_ */
+--- a/osfmk/ppc/thread.h
++++ b/osfmk/ppc/thread.h
+@@ -108,10 +108,10 @@ struct machine_thread {
+ #define	umwSwitchAway 0x80000000	/* Context switched away from thread since MapUserAddressWindow */
+ #define umwSwitchAwayb 0
+ 	addr64_t		umwRelo;		/* Relocation value for user memory window */
+-	unsigned int	ksp;			/* points to TOP OF STACK or zero */
++	vm_offset_t		ksp;			/* points to TOP OF STACK or zero */
+ 	unsigned int	preemption_count;	/* preemption count */
+ 	struct per_proc_info	*PerProc;	/* current per processor data */
+-	unsigned int	bbDescAddr;		/* Points to Blue Box Trap descriptor area in kernel (page aligned) */
++	vm_offset_t		bbDescAddr;		/* Points to Blue Box Trap descriptor area in kernel (page aligned) */
+ 	unsigned int	bbUserDA;		/* Points to Blue Box Trap descriptor area in user (page aligned) */
+ 	unsigned int	bbTableStart;	/* Points to Blue Box Trap dispatch area in user */
+ 	unsigned int	emPendRupts;	/* Number of pending emulated interruptions */

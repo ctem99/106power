@@ -1,0 +1,139 @@
+Page numbers of 64 bits (ppnum_t), and offsets and sizes of a UPL with them, in the kernel only: programs keep the forms they are
+compiled with. MIG's servers hand these types on in the form of the kernel. Where a statistic for programs has 32 bits it shows
+the largest value they hold.
+--- a/libkern/libkern/OSAtomic.h
++++ b/libkern/libkern/OSAtomic.h
+@@ -67,7 +67,7 @@ extern Boolean OSCompareAndSwap64(
+ 
+ #endif /* defined(__i386__) || defined(__x86_64__) */
+ 
+-#if defined(__i386__) || defined(__x86_64__) || defined(__arm__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__arm__) || (defined(__ppc__) && defined(__LP64__))
+ 
+ /*!
+  * @function OSAddAtomic64
+--- a/osfmk/mach/mach_types.defs
++++ b/osfmk/mach/mach_types.defs
+@@ -79,9 +79,15 @@ type memory_object_fault_info_t = array[16] of integer_t;
+ #ifdef KERNEL_PRIVATE
+ 
+ /* Universal Page Lists - restricted to (in-kernel) pagers for now */
++#if defined(__LP64__)	/* as in <mach/memory_object_types.h>: no program sends these */
++type upl_size_t			= uint64_t;
++type upl_offset_t			= uint64_t;
++type upl_page_info_t		= struct[4] of integer_t;
++#else
+ type upl_size_t			= uint32_t;
+ type upl_offset_t			= uint32_t;
+ type upl_page_info_t		= struct[2] of integer_t;
++#endif
+ type upl_page_info_array_t	= array[*:256] of upl_page_info_t;
+ 
+ type upl_t = mach_port_t
+--- a/osfmk/mach/memory_object_control.defs
++++ b/osfmk/mach/memory_object_control.defs
+@@ -178,7 +178,11 @@ routine memory_object_page_op(
+ 		memory_control	: memory_object_control_t;
+ 	in	offset		: memory_object_offset_t;
+ 	in	ops		: integer_t;
++#if	defined(__LP64__)
++	out	phys_entry	: uint64_t;
++#else
+ 	out	phys_entry	: uint32_t;
++#endif
+ 	out	flags		: integer_t);
+ 
+ routine memory_object_recover_named(
+--- a/osfmk/mach/memory_object_types.h
++++ b/osfmk/mach/memory_object_types.h
+@@ -416,7 +416,11 @@ struct upl_page_info {
+ #else
+ 
+ struct upl_page_info {
++#if defined(KERNEL) && defined(__LP64__)
++	uint64_t	opaque[2];	/* use upl_page_xxx() accessor funcs */
++#else
+ 	unsigned int	opaque[2];	/* use upl_page_xxx() accessor funcs */
++#endif
+ };
+ 
+ #endif /* PRIVATE */
+@@ -425,8 +429,13 @@ typedef struct upl_page_info	upl_page_info_t;
+ typedef upl_page_info_t		*upl_page_info_array_t;
+ typedef upl_page_info_array_t	upl_page_list_ptr_t;
+ 
++#if defined(KERNEL) && defined(__LP64__)
++typedef uint64_t	upl_offset_t;	/* page-aligned byte offset */
++typedef uint64_t	upl_size_t;	/* page-aligned byte size */
++#else
+ typedef uint32_t	upl_offset_t;	/* page-aligned byte offset */
+ typedef uint32_t	upl_size_t;	/* page-aligned byte size */
++#endif
+ 
+ /* upl invocation flags */
+ /* top nibble is used by super upl */
+--- a/osfmk/mach/vm_param.h
++++ b/osfmk/mach/vm_param.h
+@@ -106,8 +106,13 @@
+  */
+ 
+ #if 1
++#if defined(KERNEL) && defined(__LP64__)
++#define atop(x)	((uint64_t)(x) >> PAGE_SHIFT)
++#define ptoa(x)	((uint64_t)(x) << PAGE_SHIFT)
++#else
+ #define atop(x)	((uint32_t)(x) >> PAGE_SHIFT)
+ #define ptoa(x)	((uint32_t)(x) << PAGE_SHIFT)
++#endif
+ #else
+ #define atop(x) (0UL = 0)
+ #define ptoa(x) (0UL = 0)
+--- a/osfmk/mach/vm_statistics.h
++++ b/osfmk/mach/vm_statistics.h
+@@ -118,8 +118,6 @@ typedef struct vm_statistics	vm_statistics_data_t;
+ typedef struct vm_statistics	*vm_statistics64_t;
+ typedef struct vm_statistics	vm_statistics64_data_t;
+ 
+-#define VM_STATISTICS_TRUNCATE_TO_32_BIT(value) value
+-
+ #else /* !(defined(__ppc__))  */
+ 
+ /* 
+@@ -169,6 +167,8 @@ struct vm_statistics64 {
+ typedef struct vm_statistics64	*vm_statistics64_t;
+ typedef struct vm_statistics64	vm_statistics64_data_t;
+ 
++#endif /* !(defined(__ppc__)) */
++
+ /* 
+  * VM_STATISTICS_TRUNCATE_TO_32_BIT
+  *
+@@ -177,8 +177,6 @@ typedef struct vm_statistics64	vm_statistics64_data_t;
+  */
+ #define VM_STATISTICS_TRUNCATE_TO_32_BIT(value) ((uint32_t)(((value) > UINT32_MAX ) ? UINT32_MAX : (value)))
+ 
+-#endif /* !(defined(__ppc__)) */
+-
+ 
+ /* included for the vm_map_page_query call */
+ 
+--- a/osfmk/mach/vm_types.h
++++ b/osfmk/mach/vm_types.h
+@@ -64,9 +64,17 @@ typedef	uint32_t	reg64_t;
+  * To minimize the use of 64-bit fields, we keep some physical
+  * addresses (that are page aligned) as 32-bit page numbers. 
+  * This limits the physical address space to 16TB of RAM.
++ *
++ * A 64-bit kernel has page numbers of 64 bits.  Programs keep the
++ * 32-bit form: they get no page number from the kernel, only this name.
+  */
++#if defined(KERNEL) && defined(__LP64__)
++typedef uint64_t ppnum_t;		/* Physical page number */
++#define PPNUM_MAX UINT64_MAX
++#else
+ typedef uint32_t ppnum_t;		/* Physical page number */
+ #define PPNUM_MAX UINT32_MAX
++#endif
+ 
+ 
+ #ifdef	KERNEL_PRIVATE

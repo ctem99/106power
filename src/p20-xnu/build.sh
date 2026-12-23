@@ -3,11 +3,13 @@
 # by the tag's own makefiles, headers, MIG and config, with the tools of src/p6-xnu/tools.sh and src/p20-xnu/patches/*.patch
 # (patch -p1 -F0, in name order). No kernel is linked: osfmk/ppc and osfmk/chud/ppc, the machine's own part, are left out of
 # the list of files (osfmk/conf/files.ppc) in the work copy, and with them assym.s, which is made from osfmk/ppc.
+# XNU_BUILD_MACHINE=1 leaves in what of them is written for 64 bits, the files of $machine below, and makes assym.s.
 #
 # Usage: src/p20-xnu/build.sh
 #   XNU_BUILD_JOBS=<n>       compilers at once (default 4)
 #   XNU_BUILD_PATCHES=<dir>  another folder than src/p20-xnu/patches
 #   XNU_BUILD_DIR=<dir>      another folder than work/p20-xnu/common of the main checkout (common-<name> for a worktree)
+#   XNU_BUILD_MACHINE=1      with the 64-bit files of osfmk/ppc; give it an XNU_BUILD_DIR of its own
 #   XNU_BUILD_FRESH=1        compile everything anew: the objects of earlier runs in the folder are removed first
 #   XNU_BUILD_KEEP=1         go on after a file that fails, to see all of them (still exits 1)
 # In the folder: xnu-1504.15.3/ the patched source, .obj/ and .sym/ beside it (objects under .obj/RELEASE_PPC/<part>/RELEASE),
@@ -23,6 +25,7 @@ xnu=/Volumes/osport/resources/os/src/macosx/xnu
 tag=xnu-1504.15.3
 jobs=${XNU_BUILD_JOBS:-4}
 patches=${XNU_BUILD_PATCHES:-$here/patches}
+machine='start.s aligned_data.s ppc_init.c model_dep.c cpu.c opal.c opal_asm.s memory_handover.c'
 fail() { echo "build: $*" >&2; exit 1; }
 if [ $# -ne 0 ] || ! [[ $jobs =~ ^[1-9][0-9]*$ ]]; then echo "usage: $0" >&2; exit 2; fi
 export LC_ALL=C
@@ -51,8 +54,11 @@ find "$tmp/x" -name '*.orig' -delete
 # config is where the tools are; no kernel is linked; the machine's part is left out
 sed -i '' "s|^set CONFIG_DIR=/usr/bin\$|set CONFIG_DIR=$tools/usr/bin|" "$tmp"/x/*/conf/tools/doconf/doconf.csh
 sed -i '' 's/^do_build_all: do_build_mach_kernel$/do_build_all:/' "$tmp/x/makedefs/MakeInc.rule"
-sed -i '' -e '/^osfmk\/ppc\//d' -e '/^osfmk\/chud\/ppc\//d' "$tmp/x/osfmk/conf/files.ppc"
-sed -i '' -e 's/^\(\$(COMPONENT)\.o: \$(LDOBJS)\) assym\.s$/\1/' -e '/^\${SOBJS}: assym\.s$/d' "$tmp/x/osfmk/conf/Makefile.template"
+awk -v kept="${XNU_BUILD_MACHINE:+$machine}" '
+  BEGIN { n = split(kept, f, " "); for (i = 1; i <= n; i++) keep["osfmk/ppc/" f[i]] = 1 }
+  !/^osfmk\/(chud\/)?ppc\// || $1 in keep' "$tmp/x/osfmk/conf/files.ppc" > "$tmp/files.ppc"
+cat "$tmp/files.ppc" > "$tmp/x/osfmk/conf/files.ppc"
+[ -n "${XNU_BUILD_MACHINE:-}" ] || sed -i '' -e 's/^\(\$(COMPONENT)\.o: \$(LDOBJS)\) assym\.s$/\1/' -e '/^\${SOBJS}: assym\.s$/d' "$tmp/x/osfmk/conf/Makefile.template"
 [ -z "${XNU_BUILD_FRESH:-}" ] || rm -rf "${obj:?}" "${sym:?}"
 mkdir -p "$src" "$obj" "$sym"
 /usr/bin/rsync -rlc --delete "$tmp/x/" "$src/"
