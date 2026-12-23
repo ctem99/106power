@@ -1,0 +1,179 @@
+Input from OPAL's console.
+With serial=2 (or 3) in the boot-args the kernel polls the Mac's serial chip for characters and gives them to the console's
+terminal. A POWER8 has none: where the device tree has OPAL's node, they come from OPAL's terminal 0, by OPAL_CONSOLE_READ, for
+the poll and for all else that reads the serial line. Before a read OPAL_POLL_EVENTS lets OPAL take them from its chip, since the
+kernel polls OPAL nowhere else. The poll leaves the characters in OPAL while the terminal has 1 KiB unread, which is where it
+begins to drop them: a pasted text of any length arrives whole.
+ttypend, which takes the unread characters again when a program sets the terminal back to lines, read and wrote one ring: once
+that had wrapped, characters typed ahead were lost and others came twice.
+--- a/osfmk/ppc/opal.h
++++ b/osfmk/ppc/opal.h
+@@ -8,6 +8,7 @@
+ 
+ /* Tokens (skiboot include/opal-api.h) */
+ #define OPAL_CONSOLE_WRITE		1
++#define OPAL_CONSOLE_READ		2
+ #define OPAL_POLL_EVENTS		10
+ #define OPAL_CHECK_TOKEN		80
+ #define OPAL_CONSOLE_FLUSH		117
+@@ -22,6 +23,7 @@
+ 
+ #define OPAL_TOKEN_PRESENT		1			/* OPAL_CHECK_TOKEN */
+ #define OPAL_EVENT_CONSOLE_OUTPUT	0x8ULL	/* OPAL_POLL_EVENTS: the console has text it has not sent */
++#define OPAL_EVENT_CONSOLE_INPUT	0x10ULL	/* and here: text has come in on it */
+ 
+ /*
+  * long long ml_opal_call(unsigned int token, const unsigned long long args[8])
+@@ -56,4 +58,7 @@
+ /* Sends text to OPAL's terminal 0 and sees it out.  From any place, a panic included */
+ extern void		opal_console_write(const char *text, unsigned int length);
+ 
++/* The next character typed on OPAL's terminal 0, or -1 when there is none; with wait it stays until one comes */
++extern int		opal_console_getc(boolean_t wait);
++
+ #endif /* _PPC_OPAL_H_ */
+--- a/osfmk/ppc/opal.c
++++ b/osfmk/ppc/opal.c
+@@ -130,3 +130,34 @@
+ 
+ 	(void)ml_set_interrupts_enabled(state);
+ }
++
++/*
++ * One character for each call of OPAL's: nothing is left over here, so nothing has to be locked or kept for the next caller, and
++ * what is not asked for yet waits in OPAL.  OPAL takes the characters from the serial chip when it polls.
++ */
++int
++opal_console_getc(boolean_t wait)
++{
++	struct opal_text	*t;
++	int					c = -1;
++	boolean_t			state;
++
++	if (!opal_console)
++		return -1;
++
++	do {
++		state = ml_set_interrupts_enabled(FALSE);
++		t = &opal_text[cpu_number()];
++		t->length = 0;
++		if (opal_call(OPAL_POLL_EVENTS, (unsigned long)&t->length, 0, 0) == OPAL_SUCCESS
++		    && (t->length & OPAL_EVENT_CONSOLE_INPUT)) {
++			t->length = 1;								/* A closed terminal leaves it as it is: the result comes first */
++			if (opal_call(OPAL_CONSOLE_READ, 0, (unsigned long)&t->length, (unsigned long)t->text) == OPAL_SUCCESS
++			    && t->length == 1)
++				c = (unsigned char)t->text[0];
++		}
++		(void)ml_set_interrupts_enabled(state);
++	} while (c < 0 && wait);
++
++	return c;
++}
+--- a/osfmk/ppc/serial_io.c
++++ b/osfmk/ppc/serial_io.c
+@@ -77,6 +77,7 @@
+ #include <sys/syslog.h>
+ #include <kern/thread.h>
+ #include <ppc/misc_protos.h>
++#include <ppc/opal.h>
+ #include <ppc/proc_reg.h>
+ #include <ppc/exception.h>
+ #include <ppc/Firmware.h>
+@@ -325,9 +326,14 @@
+ 	scc_regmap_t	regs;
+ 	unsigned char   c, value;
+ 	int             rcvalue;
+-	spl_t		s = splhigh();
++	spl_t		s;
+ 	DECL_FUNNEL_VARS
++
++	if (opal_console)						/* OPAL's console is the serial line, there is no chip here */
++		return opal_console_getc(wait);
+ 
++	s = splhigh();
++
+ 	FUNNEL_ENTER(&SCC_FUNNEL);
+ 
+ 
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -41,6 +41,9 @@
+ #include <console/serial_protos.h>
+ 
+ extern void cons_cinput(char ch);		/* The BSD routine that gets characters */
++#ifdef __ppc__
++extern int cons_room(void);				/* Whether it has room for one */
++#endif
+ 
+ unsigned int serialmode;				/* Serial mode keyboard and console control */
+ 
+@@ -82,6 +85,10 @@
+ 
+ 
+ 	while(1) {
++#ifdef __ppc__
++		if(!cons_room()) /* It would be lost: it stays in the serial line until a program has read what is there */
++			break;
++#endif
+ 		chr = _serial_getc(0, 1, 0, 1);	/* Get a character if there is one */
+ 		if(chr < 0) /* The serial buffer is empty */
+ 			break;
+--- a/bsd/dev/ppc/km.c
++++ b/bsd/dev/ppc/km.c
+@@ -66,6 +66,7 @@
+ extern void cnputcusr(char);		// From osfmk
+ extern int  cngetc(void);		// From osfmk
+ extern void cons_cinput(char ch);	// Used by osfmk
++extern int  cons_room(void);		// Used by osfmk
+ 
+ static int kmoutput(struct tty *tp);
+ static void kmtimeout(struct tty *tp);
+@@ -323,3 +324,15 @@
+ 	(*linesw[tp->t_line].l_rint) (ch, tp);
+ }
+ 
++/*
++ * Whether the console takes another character without loss.  ttyinput drops what comes when MAX_INPUT are unread; one can become
++ * three there (PARMRK).  A full line without its end is not waited for: no program can read it, so waiting would never end;
++ * unless the terminal has only just begun to take lines (PENDIN): the next read finds those that are there.
++ */
++int cons_room(void)
++{
++	struct tty *tp = &cons;
++
++	return tp->t_rawq.c_cc + tp->t_canq.c_cc <= MAX_INPUT - 3 ||
++		((tp->t_lflag & (ICANON | PENDIN)) == ICANON && tp->t_canq.c_cc == 0);
++}
+--- a/bsd/kern/tty.c
++++ b/bsd/kern/tty.c
+@@ -1565,17 +1565,27 @@
+ static void
+ ttypend(struct tty *tp)
+ {
+-	struct clist tq;
++	struct clist tq, empty;
+ 	int c;
+ 
++	/*
++	 * A clist is one ring of characters: ttyinput needs another than the
++	 * one read here, or it writes over what is not read yet.
++	 */
++	if (clalloc(&empty, TTYCLSIZE, 1))
++		return;
++	if (!ISSET(tp->t_lflag, PENDIN)) {	/* done while this one waited */
++		clfree(&empty);
++		return;
++	}
+ 	CLR(tp->t_lflag, PENDIN);
+ 	SET(tp->t_state, TS_TYPEN);
+ 	tq = tp->t_rawq;
+-	tp->t_rawq.c_cc = 0;
+-	tp->t_rawq.c_cf = tp->t_rawq.c_cl = NULL;
++	tp->t_rawq = empty;
+ 	while ((c = getc(&tq)) >= 0)
+ 		ttyinput(c, tp);
+ 	CLR(tp->t_state, TS_TYPEN);
++	clfree(&tq);
+ }
+ 
+ /*

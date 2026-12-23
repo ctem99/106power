@@ -9,9 +9,10 @@ struct powernv_display powernv_display;
 struct powernv_io powernv_io;		/* no display, no window above all memory: set_banks takes nothing for them */
 
 void powernv_quiesce(void) { abort(); }
-void powernv_start_kernel(uint32_t entry, uint32_t args, const void *low, uint32_t low_addr, uint32_t low_len)
+void powernv_put_real(uint64_t addr, uint64_t len, const void *src) { (void)addr; (void)len; (void)src; abort(); }
+void powernv_start_kernel(uint64_t entry, uint32_t args, const void *low, uint32_t low_addr, uint32_t low_len, int mode64)
 {
-	(void)entry; (void)args; (void)low; (void)low_addr; (void)low_len;
+	(void)entry; (void)args; (void)low; (void)low_addr; (void)low_len; (void)mode64;
 	abort();
 }
 

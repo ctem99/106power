@@ -57,6 +57,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0070` | OPAL's clock, `/ibm,opal/rtc`, as skiboot describes it. `src/p17-kexts/PowerNVClock` reads and sets the date through it |
 | `patches/powernv/0080` | The window of the PCI bridge is not moved when a start before a restart has moved it already. QEMU otherwise loses the window, and the restart ends in a checkstop |
 | `patches/powernv/0090` | OPAL's NVRAM, `/ibm,opal/nvram`, as skiboot describes it, and under QEMU with the empty property `os-may-write`. `src/p17-kexts/PowerNVNVRAM` keeps Mac OS X's variables in a partition of its own there, and writes only where the node has that property |
+| `patches/powernv/0100` | Start of a 64-bit kernel (`load_kernel64` in `macosx.c`, `powernv_put_real` in `start.S`); see [Start of a kernel](#start-of-a-kernel) |
 
 Not taken from the branches for the G5:
 
@@ -76,7 +77,8 @@ The kernel comes from the initrd of the payload, which QEMU takes with `-initrd`
 
 The initrd holds one of these:
 
-- A kernel: a Mach-O file for ppc, or a universal file with a ppc part. OpenBIOS does not change the kernel in memory.
+- A kernel: a Mach-O file for ppc or ppc64, or a universal file with such a part. From a universal file with both, OpenBIOS takes
+  the ppc part. OpenBIOS does not change the kernel in memory.
 - A bundle, made by `src/p6-firmware/bundle.py -o <bundle> [--drivers <mkext>] [--disk <image>] <kernel>`: the kernel with a driver
   package, a disk image, or both. The limit is 128 MiB, the largest initrd that QEMU accepts.
 
@@ -101,6 +103,10 @@ image as `/dev/md0`.
 The memory banks of the kernel leave out the memory of skiboot, the payload and OpenBIOS (0x20000000–0x20d00000), the frame
 buffer and the I/O range of a G5 (0x80000000–0xffffffff). Each bank has at most 256 MiB or a multiple of 32 MiB, so that xnu maps
 it as one block.
+
+A ppc64 kernel starts in 64-bit mode. Its segments can also be in free memory above the frame buffer, including memory above 4 GiB.
+OpenBIOS refuses a segment that is partly in one of these areas and partly outside. For such a kernel, the ranges in
+`/chosen/memory-map` are two 64-bit numbers, base and size. `boot_args` is the same as for a ppc kernel, with 32-bit fields.
 
 A kernel that does not recognise the processor returns. OpenBIOS then reports "the kernel returned (PVR ...), halted".
 
