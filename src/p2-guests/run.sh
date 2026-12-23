@@ -154,7 +154,8 @@ for f in ${disks[@]+"${disks[@]}"}; do
   fi
   i=$((i + 1))
 done
-[ -z "$nvram" ] || cp "$nvram" "$run/nvram.img"
+# QEMU opens it for writing; a copy of a read-only file is read-only and would be left aside for an empty NVRAM
+[ -z "$nvram" ] || { cp "$nvram" "$run/nvram.img"; chmod u+w "$run/nvram.img"; }
 
 [ -n "$ssh" ] || ssh=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 printf 'machine %s: %s %s\naccelerator tcg\nssh 127.0.0.1:%s\n' "$machine" "$bin" "${opts[*]}" "$ssh" > "$run/machine.txt"

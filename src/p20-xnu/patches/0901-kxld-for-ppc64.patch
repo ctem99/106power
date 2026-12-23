@@ -1,0 +1,862 @@
+kxld, the kernel's own linker of kexts, links kexts for ppc64.
+They come as object files (ld64 -arch ppc64 -r) of code compiled with -fPIC. ld64 can also put islands of long branches into a kext
+compiled with -mkernel, but such an island names an absolute address by two halves and so reaches 2 GiB; a kext lies in kernel_map,
+above 4 GiB and far from the kernel's text. So kxld makes the way itself: a call of a symbol out of a branch's reach goes through a
+stub of at most seven instructions, one for each symbol, in a section that kxld adds to the kext, with the symbol's address in full
+and r12, the register calls between modules may use. That holds for memory of any size and any number of kexts.
+All forms ld64 writes are taken: pointers and differences of 8 and 4 bytes, branches, and the halves HI16, LO16, HA16 and LO14, each
+also as the difference of two sections; LO14 leaves the two lowest bits, which belong to ld, std and lwa. The section of pointers
+to symbols, which was read in finished images only, is filled in object files too. An address that does not fit its field ends the
+link with an error; none is cut.
+Faults of the original that came to light and are mended here:
+  kxld_kext   the check whether a table is needed did not compile for ppc64, and a kext without calls outside itself was refused
+              what goes wrong while the table is filled was not looked at
+Not here: a kext for ppc in a 64-bit kernel.
+
+diff --git a/libkern/kxld/kxld_kext.c b/libkern/kxld/kxld_kext.c
+index 6b588af..9980ba1 100644
+--- a/libkern/kxld/kxld_kext.c
++++ b/libkern/kxld/kxld_kext.c
+@@ -137,9 +137,12 @@ static kern_return_t process_relocs_from_sections(KXLDKext *kext);
+ static boolean_t target_supports_bundle(const KXLDKext *kext) __attribute((pure));
+ static kern_return_t init_from_bundle(KXLDKext *kext);
+ static kern_return_t process_relocs_from_tables(KXLDKext *kext);
++#endif /* KXLD_USER_OR_BUNDLE */
++
+ static kern_return_t process_symbol_pointers(KXLDKext *kext);
++static void set_ptr(u_char *symptr, kxld_addr_t val, boolean_t is_32_bit);
+ static void add_to_ptr(u_char *symptr, kxld_addr_t val, boolean_t is_32_bit);
+-#endif /* KXLD_USER_OR_BUNDLE */
++static kern_return_t add_displacement_to_ptr(KXLDKext *kext, u_char *symptr);
+ 
+ static kern_return_t get_metaclass_symbol_from_super_meta_class_pointer_symbol(
+     KXLDKext *kext, KXLDSym *super_metaclass_pointer_sym, KXLDSym **meta_class);
+@@ -655,6 +658,10 @@ init_from_object(KXLDKext *kext)
+             uuid_hdr = (struct uuid_command *) cmd_hdr;
+             kxld_uuid_init_from_macho(&kext->uuid, uuid_hdr);
+             break;
++        case LC_DYSYMTAB:
++            /* Names the symbols of the section of symbol pointers */
++            kext->dysymtab_hdr = (struct dysymtab_command *) cmd_hdr;
++            break;
+         case LC_UNIXTHREAD:
+             /* Don't need to do anything with UNIXTHREAD */
+             break;
+@@ -1338,6 +1345,7 @@ kxld_kext_clear(KXLDKext *kext)
+     kext->link_type = KXLD_LINK_UNKNOWN;
+     kext->is_final_image = FALSE;
+     kext->got_is_created = FALSE;
++    kext->dysymtab_hdr = NULL;
+ }
+ 
+ 
+@@ -1941,6 +1949,9 @@ kxld_kext_relocate(KXLDKext *kext, kxld_addr_t link_address,
+         require_noerr(rval, finish);
+ #endif /* KXLD_USER_OR_GOT */
+ #if KXLD_USER_OR_OBJECT
++        rval = process_symbol_pointers(kext);
++        require_noerr(rval, finish);
++
+         rval = process_relocs_from_sections(kext);
+         require_noerr(rval, finish);
+ #else
+@@ -2399,7 +2410,7 @@ finish:
+ static boolean_t
+ target_has_got(const KXLDKext *kext)
+ {
+-    return FALSE:
++    return (kext->cputype == CPU_TYPE_POWERPC64);
+ }
+ 
+ /*******************************************************************************
+@@ -2424,6 +2435,12 @@ create_got(KXLDKext *kext)
+             kext->symtab);
+     }
+ 
++    /* A kext that calls nothing outside itself needs no table */
++    if (!ngots) {
++        rval = KERN_SUCCESS;
++        goto finish;
++    }
++
+     rval = add_section(kext, &sect);
+     require_noerr(rval, finish);
+ 
+@@ -2456,13 +2473,14 @@ populate_got(KXLDKext *kext)
+         if (streq_safe(sect->segname, KXLD_SEG_GOT, sizeof(KXLD_SEG_GOT)) &&
+             streq_safe(sect->sectname, KXLD_SECT_GOT, sizeof(KXLD_SECT_GOT)))
+         {
+-            kxld_sect_populate_got(sect, kext->symtab,
++            rval = kxld_sect_populate_got(sect, kext->symtab,
+                 kxld_kext_target_needs_swap(kext));
++            require_noerr(rval, finish);
+             break;
+         }
+     }
+ 
+-    require_action(i < kext->sects.nitems, finish, rval=KXLD_MISSING_GOT);
++    require_action(i < kext->sects.nitems, finish, rval=KERN_FAILURE);
+ 
+     rval = KERN_SUCCESS;
+ 
+@@ -2742,6 +2760,19 @@ process_relocs_from_tables(KXLDKext *kext)
+ finish:
+     return rval;
+ }
++#endif /* KXLD_USER_OR_BUNDLE */
++
++/*******************************************************************************
++*******************************************************************************/
++static void
++set_ptr(u_char *symptr, kxld_addr_t val, boolean_t is_32_bit)
++{
++    if (is_32_bit) {
++        *(uint32_t *) symptr = (uint32_t) val;
++    } else {
++        *(uint64_t *) symptr = (uint64_t) val;
++    }
++}
+ 
+ /*******************************************************************************
+ *******************************************************************************/
+@@ -2757,6 +2788,37 @@ add_to_ptr(u_char *symptr, kxld_addr_t val, boolean_t is_32_bit)
+     }
+ }
+ 
++/*******************************************************************************
++* The sections of an object file are moved one by one: a pointer in it moves with
++* the section it points into.
++*******************************************************************************/
++static kern_return_t
++add_displacement_to_ptr(KXLDKext *kext, u_char *symptr)
++{
++    kern_return_t rval = KERN_FAILURE;
++    KXLDSect *sect = NULL;
++    kxld_addr_t addr = 0;
++    u_int i = 0;
++
++    if (kxld_kext_is_32_bit(kext)) {
++        addr = *(uint32_t *) symptr;
++    } else {
++        addr = *(uint64_t *) symptr;
++    }
++
++    for (i = 0; i < kext->sects.nitems; ++i) {
++        sect = kxld_array_get_item(&kext->sects, i);
++        if (sect->base_addr <= addr && addr < sect->base_addr + sect->size) {
++            add_to_ptr(symptr, sect->link_addr - sect->base_addr, 
++                kxld_kext_is_32_bit(kext));
++            rval = KERN_SUCCESS;
++            break;
++        }
++    }
++
++    return rval;
++}
++
+ #define SECT_SYM_PTRS "__nl_symbol_ptr"
+ 
+ /*******************************************************************************
+@@ -2765,6 +2827,10 @@ add_to_ptr(u_char *symptr, kxld_addr_t val, boolean_t is_32_bit)
+ * entries, the linker creates an "indirect symbol table" which stores indexes
+ * into the symbol table corresponding to the entries of this section.  This
+ * function populates the section with the relocated addresses of those symbols.
++*
++* An object file has the section too if its code was compiled to be independent of
++* its place, as that of ppc64 is.  There the entry of a symbol the file defines
++* holds the address of that symbol in the file, so it is set and not added to.
+ *******************************************************************************/
+ static kern_return_t
+ process_symbol_pointers(KXLDKext *kext)
+@@ -2781,9 +2847,6 @@ process_symbol_pointers(KXLDKext *kext)
+ 
+     check(kext);
+ 
+-    require_action(kext->is_final_image && kext->dysymtab_hdr, 
+-        finish, rval=KERN_FAILURE);
+-
+     /* Get the __DATA,__nl_symbol_ptr section.  If it doesn't exist, we have
+      * nothing to do.
+      */
+@@ -2794,6 +2857,9 @@ process_symbol_pointers(KXLDKext *kext)
+         goto finish;
+     }
+ 
++    require_action(kext->dysymtab_hdr, finish, rval=KERN_FAILURE;
++        kxld_log(kKxldLogLinking, kKxldLogErr, kKxldLogMalformedMachO));
++
+     require_action(sect->flags & S_NON_LAZY_SYMBOL_POINTERS,
+         finish, rval=KERN_FAILURE;
+         kxld_log(kKxldLogLinking, kKxldLogErr, kKxldLogMalformedMachO 
+@@ -2832,12 +2898,21 @@ process_symbol_pointers(KXLDKext *kext)
+         if (*symidx & INDIRECT_SYMBOL_LOCAL) {
+             if (*symidx & INDIRECT_SYMBOL_ABS) continue;
+ 
+-            add_to_ptr(symptr, kext->link_addr, kxld_kext_is_32_bit(kext));
++            if (kext->is_final_image) {
++                add_to_ptr(symptr, kext->link_addr, kxld_kext_is_32_bit(kext));
++            } else {
++                rval = add_displacement_to_ptr(kext, symptr);
++                require_noerr(rval, finish);
++            }
+         } else {
+             sym = kxld_symtab_get_symbol_by_index(kext->symtab, *symidx);
+             require_action(sym, finish, rval=KERN_FAILURE);
+ 
+-            add_to_ptr(symptr, sym->link_addr, kxld_kext_is_32_bit(kext));
++            if (kext->is_final_image) {
++                add_to_ptr(symptr, sym->link_addr, kxld_kext_is_32_bit(kext));
++            } else {
++                set_ptr(symptr, sym->link_addr, kxld_kext_is_32_bit(kext));
++            }
+         }
+     }
+ 
+@@ -2845,7 +2920,6 @@ process_symbol_pointers(KXLDKext *kext)
+ finish:
+     return rval;
+ }
+-#endif /* KXLD_USER_OR_BUNDLE */
+ 
+ /*******************************************************************************
+ *******************************************************************************/
+diff --git a/libkern/kxld/kxld_reloc.c b/libkern/kxld/kxld_reloc.c
+index c96ba43..27eba32 100644
+--- a/libkern/kxld/kxld_reloc.c
++++ b/libkern/kxld/kxld_reloc.c
+@@ -104,7 +104,7 @@ static boolean_t generic_reloc_has_got(u_int _type)
+     __attribute__((const));
+ static kern_return_t generic_process_reloc(u_char *instruction, u_int length, 
+     u_int pcrel, kxld_addr_t base_pc, kxld_addr_t link_pc, kxld_addr_t link_disp,
+-    u_int type, kxld_addr_t target, kxld_addr_t pair_target, boolean_t swap);
++    u_int type, kxld_addr_t target, kxld_addr_t pair_target, u_int pair_half __unused, boolean_t swap);
+ #endif /* KXLD_USER_OR_I386 */
+ 
+ #if KXLD_USER_OR_PPC 
+@@ -116,9 +116,22 @@ static boolean_t ppc_reloc_has_got(u_int _type)
+     __attribute__((const));
+ static kern_return_t ppc_process_reloc(u_char *instruction, u_int length, 
+     u_int pcrel, kxld_addr_t base_pc, kxld_addr_t link_pc, kxld_addr_t link_disp,
+-    u_int type, kxld_addr_t target, kxld_addr_t pair_target, boolean_t swap);
++    u_int type, kxld_addr_t target, kxld_addr_t pair_target, u_int pair_half __unused, boolean_t swap);
+ #endif /* KXLD_USER_OR_PPC */
+ 
++#if KXLD_USER_OR_PPC && KXLD_USER_OR_LP64
++static boolean_t ppc64_reloc_has_pair(u_int _type) 
++    __attribute__((const));
++static boolean_t ppc64_reloc_has_got(u_int _type)
++    __attribute__((const));
++static boolean_t ppc64_fits_in_32_bits(int64_t value)
++    __attribute__((const));
++static kern_return_t ppc64_process_reloc(u_char *instruction, u_int length, 
++    u_int pcrel, kxld_addr_t base_pc, kxld_addr_t link_pc, kxld_addr_t link_disp,
++    u_int type, kxld_addr_t target, kxld_addr_t pair_target, u_int pair_half,
++    boolean_t swap);
++#endif /* KXLD_USER_OR_PPC && KXLD_USER_OR_LP64 */
++
+ #if KXLD_USER_OR_X86_64 
+ static boolean_t x86_64_reloc_has_pair(u_int _type) 
+     __attribute__((const));
+@@ -128,7 +141,7 @@ static boolean_t x86_64_reloc_has_got(u_int _type)
+     __attribute__((const));
+ static kern_return_t x86_64_process_reloc(u_char *instruction, u_int length, 
+     u_int pcrel, kxld_addr_t base_pc, kxld_addr_t link_pc, kxld_addr_t link_disp,
+-    u_int type, kxld_addr_t target, kxld_addr_t pair_target, boolean_t swap);
++    u_int type, kxld_addr_t target, kxld_addr_t pair_target, u_int pair_half __unused, boolean_t swap);
+ static kern_return_t calculate_displacement_x86_64(uint64_t target, 
+     uint64_t adjustment, int32_t *instr32);
+ #endif /* KXLD_USER_OR_X86_64 */
+@@ -142,7 +155,7 @@ static boolean_t arm_reloc_has_got(u_int _type)
+     __attribute__((const));
+ static kern_return_t arm_process_reloc(u_char *instruction, u_int length, 
+     u_int pcrel, kxld_addr_t base_pc, kxld_addr_t link_pc, kxld_addr_t link_disp,
+-    u_int type, kxld_addr_t target, kxld_addr_t pair_target, boolean_t swap);
++    u_int type, kxld_addr_t target, kxld_addr_t pair_target, u_int pair_half __unused, boolean_t swap);
+ #endif /* KXLD_USER_OR_ARM */
+ 
+ #if KXLD_USER_OR_ILP32
+@@ -188,14 +201,22 @@ kxld_relocator_init(KXLDRelocator *relocator, cpu_type_t cputype,
+ #endif /* KXLD_USER_OR_I386 */
+ #if KXLD_USER_OR_PPC
+     case CPU_TYPE_POWERPC:
+-    case CPU_TYPE_POWERPC64:
+         relocator->reloc_has_pair = ppc_reloc_has_pair;
+         relocator->reloc_is_pair = ppc_reloc_is_pair;
+         relocator->reloc_has_got = ppc_reloc_has_got;
+         relocator->process_reloc = ppc_process_reloc;
+-        relocator->is_32_bit = kxld_is_32_bit(cputype);
++        relocator->is_32_bit = TRUE;
+         break;
+ #endif /* KXLD_USER_OR_PPC */
++#if KXLD_USER_OR_PPC && KXLD_USER_OR_LP64
++    case CPU_TYPE_POWERPC64:
++        relocator->reloc_has_pair = ppc64_reloc_has_pair;
++        relocator->reloc_is_pair = ppc_reloc_is_pair;
++        relocator->reloc_has_got = ppc64_reloc_has_got;
++        relocator->process_reloc = ppc64_process_reloc;
++        relocator->is_32_bit = FALSE;
++        break;
++#endif /* KXLD_USER_OR_PPC && KXLD_USER_OR_LP64 */
+ #if KXLD_USER_OR_X86_64
+     case CPU_TYPE_X86_64:
+         relocator->reloc_has_pair = x86_64_reloc_has_pair;
+@@ -324,10 +345,12 @@ kxld_reloc_create_macho(KXLDArray *relocarray, const KXLDRelocator *relocator,
+                         scatsrc->r_type, reloc->reloc_type), 
+                         finish, rval=KERN_FAILURE);
+                     reloc->pair_target = scatsrc->r_value;
++                    reloc->pair_half = LO16(scatsrc->r_address);
+                     reloc->pair_target_type = KXLD_TARGET_LOOKUP;
+                 } else {
+                     require_action(relocator->reloc_is_pair(src->r_type, 
+                         reloc->reloc_type), finish, rval=KERN_FAILURE);
++                    reloc->pair_half = LO16(src->r_address);
+ 
+                     if (src->r_extern) {
+                         reloc->pair_target = src->r_symbolnum;
+@@ -339,7 +362,10 @@ kxld_reloc_create_macho(KXLDArray *relocarray, const KXLDRelocator *relocator,
+                 }
+             } else {
+                 reloc->pair_target = 0;
+-                if (relocator->reloc_has_got(reloc->reloc_type)) {
++                reloc->pair_half = 0;
++                if (relocator->reloc_has_got(reloc->reloc_type) &&
++                    reloc->target_type == KXLD_TARGET_SYMBOLNUM) 
++                {
+                    reloc->pair_target_type = KXLD_TARGET_GOT;
+                 } else {
+                    reloc->pair_target_type = KXLD_TARGET_NONE;
+@@ -445,6 +471,16 @@ kxld_relocator_has_got(const KXLDRelocator *relocator, u_int r_type)
+     return relocator->reloc_has_got(r_type);
+ }
+ 
++/*******************************************************************************
++*******************************************************************************/
++boolean_t
++kxld_reloc_needs_got(const KXLDReloc *reloc)
++{
++    check(reloc);
++
++    return (reloc->pair_target_type == KXLD_TARGET_GOT);
++}
++
+ /*******************************************************************************
+ *******************************************************************************/
+ KXLDSym *
+@@ -606,7 +642,7 @@ kxld_relocator_process_sect_reloc(const KXLDRelocator *relocator,
+ 
+     rval = relocator->process_reloc(instruction, reloc->length, reloc->pcrel,
+         base_pc, link_pc, link_disp, reloc->reloc_type, target, pair_target, 
+-        relocator->swap);
++        reloc->pair_half, relocator->swap);
+     require_noerr(rval, finish);
+     
+     /* Return */
+@@ -673,7 +709,7 @@ kxld_relocator_process_table_reloc(const KXLDRelocator *relocator,
+ 
+     rval = relocator->process_reloc(instruction, reloc->length, reloc->pcrel,
+         base_pc, link_pc, link_disp, reloc->reloc_type, target, pair_target, 
+-        relocator->swap);
++        reloc->pair_half, relocator->swap);
+     require_noerr(rval, finish);
+     
+     /* Return */
+@@ -850,7 +886,7 @@ static boolean_t generic_reloc_has_got(u_int _type __unused)
+ static kern_return_t 
+ generic_process_reloc(u_char *instruction, u_int length, u_int pcrel,
+     kxld_addr_t _base_pc, kxld_addr_t _link_pc, kxld_addr_t _link_disp __unused, 
+-    u_int _type, kxld_addr_t _target, kxld_addr_t _pair_target, 
++    u_int _type, kxld_addr_t _target, kxld_addr_t _pair_target, u_int pair_half __unused, 
+     boolean_t swap __unused)
+ {
+     kern_return_t rval = KERN_FAILURE;
+@@ -947,7 +983,7 @@ static boolean_t ppc_reloc_has_got(u_int _type __unused)
+ static kern_return_t
+ ppc_process_reloc(u_char *instruction, u_int length, u_int pcrel,
+     kxld_addr_t _base_pc, kxld_addr_t _link_pc, kxld_addr_t _link_disp __unused,
+-    u_int _type, kxld_addr_t _target, kxld_addr_t _pair_target __unused,
++    u_int _type, kxld_addr_t _target, kxld_addr_t _pair_target __unused, u_int pair_half __unused,
+     boolean_t swap __unused)
+ {
+     kern_return_t rval = KERN_FAILURE;
+@@ -969,29 +1005,6 @@ ppc_process_reloc(u_char *instruction, u_int length, u_int pcrel,
+ 
+     if (pcrel) displacement = target + base_pc - link_pc;
+ 
+-#if KXLD_USER_OR_LP64
+-    /* A pointer of a 64-bit file is a datum of 8 bytes */
+-    if (length == 3 && (type == PPC_RELOC_VANILLA || type == PPC_RELOC_SECTDIFF)) {
+-        uint64_t *data_addr = (uint64_t *)instruction;
+-        uint64_t data = *data_addr;
+-
+-        require_action(!pcrel, finish, rval=KERN_FAILURE);
+-
+-#if !KERNEL
+-        if (swap) data = OSSwapInt64(data);
+-#endif
+-        data += _target;
+-        if (type == PPC_RELOC_SECTDIFF) data -= _pair_target;
+-#if !KERNEL
+-        if (swap) data = OSSwapInt64(data);
+-#endif
+-        *data_addr = data;
+-
+-        rval = KERN_SUCCESS;
+-        goto finish;
+-    }
+-#endif /* KXLD_USER_OR_LP64 */
+-
+     instr_addr = (uint32_t *)instruction;
+     instr_data = *instr_addr;
+     
+@@ -1112,6 +1125,248 @@ finish:
+ }
+ #endif /* KXLD_USER_OR_PPC */
+ 
++#if KXLD_USER_OR_PPC && KXLD_USER_OR_LP64
++/*******************************************************************************
++*******************************************************************************/
++static boolean_t
++ppc64_reloc_has_pair(u_int _type)
++{
++    enum reloc_type_ppc type = _type;
++
++    switch(type) {
++    case PPC_RELOC_HI16_SECTDIFF:
++    case PPC_RELOC_LO16_SECTDIFF:
++    case PPC_RELOC_HA16_SECTDIFF:
++    case PPC_RELOC_LO14_SECTDIFF:
++    case PPC_RELOC_LOCAL_SECTDIFF:
++        return TRUE;
++    default:
++        return ppc_reloc_has_pair(_type);
++    }
++}
++
++/*******************************************************************************
++* A call of a symbol outside the kext goes through a branch stub if the symbol is
++* out of a branch's reach.
++*******************************************************************************/
++static boolean_t 
++ppc64_reloc_has_got(u_int _type)
++{
++    return (_type == PPC_RELOC_BR24);
++}
++
++/*******************************************************************************
++*******************************************************************************/
++static boolean_t
++ppc64_fits_in_32_bits(int64_t value)
++{
++    return (value == (int64_t) (int32_t) value);
++}
++
++/*******************************************************************************
++* Every address is computed with 64 bits.  What does not fit in the field of an
++* instruction or a datum is refused; no address is ever cut.
++*
++* target and pair_target are what the linker adds to the addresses the file was
++* made for: a section's displacement, or a symbol's address.  pair_target is the
++* address of the branch stub for a call of a symbol outside the kext.  pair_half
++* is the half of the address that the instruction itself does not hold.
++*******************************************************************************/
++static kern_return_t
++ppc64_process_reloc(u_char *instruction, u_int length, u_int pcrel,
++    kxld_addr_t base_pc __unused, kxld_addr_t link_pc, kxld_addr_t link_disp,
++    u_int _type, kxld_addr_t target, kxld_addr_t pair_target, u_int pair_half,
++    boolean_t swap __unused)
++{
++    kern_return_t rval = KERN_FAILURE;
++    uint32_t *instr_addr = (uint32_t *) instruction;
++    uint64_t *data_addr = (uint64_t *) instruction;
++    uint32_t instr_data = 0;
++    uint64_t data = 0;
++    int64_t value = 0;
++    int64_t addend = 0;
++    int64_t limit = 0;
++    enum reloc_type_ppc type = _type;
++    boolean_t is_branch = FALSE;
++    boolean_t is_difference = FALSE;
++
++    check(instruction);
++    require_action(length == 2 || length == 3, finish, rval=KERN_FAILURE);
++
++    is_branch = (type == PPC_RELOC_BR14 || type == PPC_RELOC_BR24);
++    require_action(is_branch ? pcrel : !pcrel, finish, rval=KERN_FAILURE);
++
++    is_difference = (type == PPC_RELOC_SECTDIFF || 
++        type == PPC_RELOC_LOCAL_SECTDIFF);
++
++    /* A pointer, or the difference of two */
++
++    if (length == 3 && (type == PPC_RELOC_VANILLA || is_difference)) {
++        data = *data_addr;
++#if !KERNEL
++        if (swap) data = OSSwapInt64(data);
++#endif
++        data += target;
++        if (is_difference) data -= pair_target;
++#if !KERNEL
++        if (swap) data = OSSwapInt64(data);
++#endif
++        *data_addr = data;
++
++        rval = KERN_SUCCESS;
++        goto finish;
++    }
++
++    instr_data = *instr_addr;
++#if !KERNEL
++    if (swap) instr_data = OSSwapInt32(instr_data);
++#endif
++
++    switch (type) {
++    case PPC_RELOC_VANILLA:
++        value = (int64_t) (instr_data + target);
++        require_action(value == (int64_t) (uint32_t) value, overflow, 
++            rval=KERN_FAILURE);
++        instr_data = (uint32_t) value;
++        break;
++    case PPC_RELOC_SECTDIFF:
++    case PPC_RELOC_LOCAL_SECTDIFF:
++        value = (int64_t) ((int64_t) (int32_t) instr_data + target - pair_target);
++        require_action(ppc64_fits_in_32_bits(value), overflow, 
++            rval=KERN_FAILURE);
++        instr_data = (uint32_t) value;
++        break;
++    case PPC_RELOC_BR14:
++    case PPC_RELOC_BR24:
++        /* The field holds the distance from the instruction to the target at the
++         * addresses the file was made for.
++         */
++        if (type == PPC_RELOC_BR14) {
++            limit = BR14_LIMIT;
++            addend = (int16_t) BR14D(instr_data);
++        } else {
++            limit = BR24_LIMIT;
++            addend = ((int32_t) (BR24D(instr_data) << 6)) >> 6;
++        }
++        value = (int64_t) (addend + target - link_disp);
++
++        if ((value < -limit || value >= limit) && 
++            type == PPC_RELOC_BR24 && pair_target && !(pair_target & 0x3))
++        {
++            /* Through the stub, which leads to the symbol itself */
++            addend += link_pc - link_disp;
++            require_action(addend == 0, overflow, rval=KERN_FAILURE);
++            value = (int64_t) (pair_target - link_pc);
++        }
++        require_action(value >= -limit && value < limit, overflow, 
++            rval=KERN_FAILURE);
++        require_action(!(value & 0x3), finish, rval=KERN_FAILURE);
++
++        if (type == PPC_RELOC_BR14) {
++            /* As in ppc_process_reloc: keep the prediction the compiler meant */
++            boolean_t flip = ((length == 3) && IS_COND_BR_INSTR(instr_data) &&
++                IS_NOT_ALWAYS_TAKEN(instr_data) && 
++                (BIT15(instr_data) != BIT15((uint32_t) value)));
++
++            instr_data = BR14I(instr_data) | BR14D((uint32_t) value);
++            if (flip) FLIP_PREDICT_BIT(instr_data);
++        } else {
++            instr_data = BR24I(instr_data) | BR24D((uint32_t) value);
++        }
++        break;
++    case PPC_RELOC_JBSR:
++        /* See ppc_process_reloc: the island stays in use if the target itself is
++         * out of reach.
++         */
++        value = (int64_t) (target + pair_target - link_pc);
++        if (value >= -BR24_LIMIT && value < BR24_LIMIT) {
++            instr_data = BR24I(instr_data) | BR24D((uint32_t) value);
++        }
++        break;
++    case PPC_RELOC_HI16:
++    case PPC_RELOC_HI16_SECTDIFF:
++    case PPC_RELOC_HA16:
++    case PPC_RELOC_HA16_SECTDIFF:
++    case PPC_RELOC_LO16:
++    case PPC_RELOC_LO16_SECTDIFF:
++    case PPC_RELOC_LO14:
++    case PPC_RELOC_LO14_SECTDIFF:
++        /* The address the file was made for, put together from its two halves */
++        switch (type) {
++        case PPC_RELOC_HI16:
++        case PPC_RELOC_HI16_SECTDIFF:
++            value = (int32_t) (LO16S(instr_data) | pair_half);
++            break;
++        case PPC_RELOC_HA16:
++        case PPC_RELOC_HA16_SECTDIFF:
++            value = (int32_t) (LO16S(instr_data) + (int16_t) pair_half);
++            break;
++        case PPC_RELOC_LO16:
++        case PPC_RELOC_LO16_SECTDIFF:
++            value = (int32_t) (LO16S(pair_half) | LO16(instr_data));
++            break;
++        default:
++            value = (int32_t) (LO16S(pair_half) | BR14D(instr_data));
++            break;
++        }
++
++        value += target;
++        if (type == PPC_RELOC_HI16_SECTDIFF || type == PPC_RELOC_HA16_SECTDIFF ||
++            type == PPC_RELOC_LO16_SECTDIFF || type == PPC_RELOC_LO14_SECTDIFF)
++        {
++            value -= pair_target;
++        }
++
++        /* Two halves reach 2 GB up and down: an absolute address above that, or
++         * data farther away from the code, has no form here.
++         */
++        require_action(ppc64_fits_in_32_bits(value) && 
++            ppc64_fits_in_32_bits(value + 0x8000), overflow, rval=KERN_FAILURE);
++
++        switch (type) {
++        case PPC_RELOC_HI16:
++        case PPC_RELOC_HI16_SECTDIFF:
++            instr_data = HI16(instr_data) | HI16S((uint32_t) value);
++            break;
++        case PPC_RELOC_HA16:
++        case PPC_RELOC_HA16_SECTDIFF:
++            instr_data = HI16(instr_data) | HI16S((uint32_t) (value + 0x8000));
++            break;
++        case PPC_RELOC_LO16:
++        case PPC_RELOC_LO16_SECTDIFF:
++            instr_data = HI16(instr_data) | LO16((uint32_t) value);
++            break;
++        default:
++            /* ld, std and lwa: the two lowest bits belong to the operation */
++            require_action(!(value & 0x3), finish, rval=KERN_FAILURE);
++            instr_data = BR14I(instr_data) | BR14D((uint32_t) value);
++            break;
++        }
++        break;
++    case PPC_RELOC_PB_LA_PTR:
++    case PPC_RELOC_PAIR:
++    default:
++        rval = KERN_FAILURE;
++        goto finish;
++    }
++
++#if !KERNEL
++    if (swap) instr_data = OSSwapInt32(instr_data);
++#endif
++
++    *instr_addr = instr_data;
++
++    rval = KERN_SUCCESS;
++    goto finish;
++
++overflow:
++    kxld_log(kKxldLogLinking, kKxldLogErr, kKxldLogRelocationOverflow);
++
++finish:
++    return rval;
++}
++#endif /* KXLD_USER_OR_PPC && KXLD_USER_OR_LP64 */
++
+ #if KXLD_USER_OR_X86_64
+ /*******************************************************************************
+ *******************************************************************************/
+@@ -1149,7 +1404,7 @@ x86_64_reloc_has_got(u_int _type)
+ static kern_return_t 
+ x86_64_process_reloc(u_char *instruction, u_int length, u_int pcrel,
+     kxld_addr_t _base_pc __unused, kxld_addr_t _link_pc, kxld_addr_t _link_disp,
+-    u_int _type, kxld_addr_t _target, kxld_addr_t _pair_target, 
++    u_int _type, kxld_addr_t _target, kxld_addr_t _pair_target, u_int pair_half __unused, 
+     boolean_t swap __unused)
+ {
+     kern_return_t rval = KERN_FAILURE;
+@@ -1375,7 +1630,7 @@ arm_reloc_has_got(u_int _type __unused)
+ static kern_return_t 
+ arm_process_reloc(u_char *instruction, u_int length, u_int pcrel,
+     kxld_addr_t _base_pc __unused, kxld_addr_t _link_pc __unused, kxld_addr_t _link_disp __unused,
+-    u_int _type __unused, kxld_addr_t _target __unused, kxld_addr_t _pair_target __unused, 
++    u_int _type __unused, kxld_addr_t _target __unused, kxld_addr_t _pair_target __unused, u_int pair_half __unused, 
+     boolean_t swap __unused)
+ {
+     kern_return_t rval = KERN_FAILURE;
+diff --git a/libkern/kxld/kxld_reloc.h b/libkern/kxld/kxld_reloc.h
+index 679a958..5512143 100644
+--- a/libkern/kxld/kxld_reloc.h
++++ b/libkern/kxld/kxld_reloc.h
+@@ -47,7 +47,7 @@ typedef boolean_t (*RelocIsPair)(u_int r_type, u_int prev_r_type);
+ typedef boolean_t (*RelocHasGot)(u_int r_type);
+ typedef kern_return_t(*ProcessReloc)(u_char *instruction, u_int length, u_int pcrel, 
+     kxld_addr_t base_pc, kxld_addr_t link_pc, kxld_addr_t link_disp, u_int type, 
+-    kxld_addr_t target, kxld_addr_t pair_target, boolean_t swap);
++    kxld_addr_t target, kxld_addr_t pair_target, u_int pair_half, boolean_t swap);
+ 
+ struct kxld_relocator {
+     RelocHasPair reloc_has_pair;
+@@ -67,6 +67,7 @@ struct kxld_reloc {
+     u_int reloc_type:4;
+     u_int length:2;
+     u_int pcrel:1;
++    u_int pair_half:16;     /* ppc: the other half of an address in two halves */
+ };
+ 
+ struct kxld_array;
+@@ -104,6 +105,10 @@ boolean_t kxld_relocator_is_pair(const KXLDRelocator *relocator, u_int r_type,
+ boolean_t kxld_relocator_has_got(const KXLDRelocator *relocator, u_int r_type)
+     __attribute__((pure, nonnull,visibility("hidden")));
+ 
++/* Whether the relocation needs an entry in the table the linker makes */
++boolean_t kxld_reloc_needs_got(const KXLDReloc *reloc)
++    __attribute__((pure, nonnull,visibility("hidden")));
++
+ struct kxld_sym * kxld_reloc_get_symbol(const KXLDRelocator *relocator,
+     const KXLDReloc *reloc, u_char *data, 
+     const struct kxld_symtab *symtab)
+diff --git a/libkern/kxld/kxld_sect.c b/libkern/kxld/kxld_sect.c
+index 0c286b5..a0ee01b 100644
+--- a/libkern/kxld/kxld_sect.c
++++ b/libkern/kxld/kxld_sect.c
+@@ -147,8 +147,20 @@ finish:
+ #endif /* KXLD_USER_OR_LP64 */
+ 
+ #if KXLD_USER_OR_GOT
++/* A branch stub of ppc64 is at most seven instructions long; r12 is the register
++ * that calls between modules may use.
++ */
++#define KXLD_STUB_SIZE          32
++#define PPC_LIS_R12(x)          (0x3D800000 | ((uint32_t) (x) & 0xFFFF))
++#define PPC_ORI_R12(x)          (0x618C0000 | ((uint32_t) (x) & 0xFFFF))
++#define PPC_ORIS_R12(x)         (0x658C0000 | ((uint32_t) (x) & 0xFFFF))
++#define PPC_SLDI_R12_32         0x798C07C6
++#define PPC_MTCTR_R12           0x7D8903A6
++#define PPC_BCTR                0x4E800420
++#define PPC_TRAP                0x7FE00008
++
+ /*******************************************************************************
+-* Assumes GOT is comprised of kxld_addr_t entries
++* The table is comprised of branch stubs
+ *******************************************************************************/
+ kern_return_t
+ kxld_sect_init_got(KXLDSect *sect, u_int ngots)
+@@ -162,11 +174,11 @@ kxld_sect_init_got(KXLDSect *sect, u_int ngots)
+     sect->base_addr = 0;
+     sect->link_addr = 0;
+     sect->flags = 0;
+-    sect->align = 4;
++    sect->align = 5;
+     sect->reserved1 = 0;
+     sect->reserved2 = 0;
+ 
+-    sect->size = ngots * sizeof(kxld_addr_t);
++    sect->size = (kxld_size_t) ngots * KXLD_STUB_SIZE;
+     sect->data = kxld_alloc((u_long) sect->size);
+     require_action(sect->data, finish, rval=KERN_RESOURCE_SHORTAGE);
+ 
+@@ -293,12 +305,10 @@ kxld_sect_get_ngots(const KXLDSect *sect, const KXLDRelocator *relocator,
+     for (i = 0; i < sect->relocs.nitems; ++i) {
+         reloc = kxld_array_get_item(&sect->relocs, i);
+ 
+-        if (relocator->reloc_has_got(reloc->reloc_type)) {
+-            /* @TODO This assumes 64-bit symbols (which is valid at the
+-             * moment since only x86_64 has a GOT)
+-             */
++        if (kxld_reloc_needs_got(reloc)) {
++            /* A symbol of the kext itself is in reach */
+             sym = kxld_reloc_get_symbol(relocator, reloc, sect->data, symtab);
+-            if (!kxld_sym_is_got(sym)) {
++            if (sym && kxld_sym_is_unresolved(sym) && !kxld_sym_is_got(sym)) {
+                 kxld_sym_set_got(sym);
+                 ++ngots;
+             }
+@@ -571,8 +581,11 @@ kxld_sect_populate_got(KXLDSect *sect, KXLDSymtab *symtab,
+     kern_return_t rval = KERN_FAILURE;
+     KXLDSymtabIterator iter;
+     KXLDSym *sym = NULL;
+-    kxld_addr_t *entry = NULL;
++    uint32_t *entry = NULL;
+     kxld_addr_t entry_addr = 0;
++    kxld_addr_t entry_end = 0;
++    kxld_addr_t addr = 0;
++    u_int i = 0;
+ 
+     check(sect);
+     check(symtab);
+@@ -583,18 +596,40 @@ kxld_sect_populate_got(KXLDSect *sect, KXLDSymtab *symtab,
+ 
+     kxld_symtab_iterator_init(&iter, symtab, kxld_sym_is_got, FALSE);
+     
+-    entry = (kxld_addr_t *) sect->data;
++    entry = (uint32_t *) sect->data;
+     entry_addr = sect->link_addr;
++    entry_end = sect->link_addr + sect->size;
+     while ((sym = kxld_symtab_iterator_get_next(&iter))) {
+-        *entry = sym->link_addr;
++        require(entry_addr < entry_end, finish);
++
++        addr = sym->link_addr;
+         sym->got_addr = entry_addr;
+ 
++        i = 0;
++        if (addr >> 31) {
++            entry[i++] = PPC_LIS_R12(addr >> 48);
++            entry[i++] = PPC_ORI_R12(addr >> 32);
++            entry[i++] = PPC_SLDI_R12_32;
++            entry[i++] = PPC_ORIS_R12(addr >> 16);
++            entry[i++] = PPC_ORI_R12(addr);
++        } else {
++            entry[i++] = PPC_LIS_R12(addr >> 16);
++            entry[i++] = PPC_ORI_R12(addr);
++        }
++        entry[i++] = PPC_MTCTR_R12;
++        entry[i++] = PPC_BCTR;
++        while (i < KXLD_STUB_SIZE / sizeof(*entry)) entry[i++] = PPC_TRAP;
++
+ #if !KERNEL
+-        if (swap) *entry = OSSwapInt64(*entry);
++        if (swap) {
++            for (i = 0; i < KXLD_STUB_SIZE / sizeof(*entry); ++i) {
++                entry[i] = OSSwapInt32(entry[i]);
++            }
++        }
+ #endif /* !KERNEL */
+ 
+-        ++entry;
+-        entry_addr += sizeof(*entry);
++        entry += KXLD_STUB_SIZE / sizeof(*entry);
++        entry_addr += KXLD_STUB_SIZE;
+     }
+ 
+     rval = KERN_SUCCESS;
+diff --git a/libkern/kxld/kxld_util.h b/libkern/kxld/kxld_util.h
+index 3392b4a..2fb25e3 100644
+--- a/libkern/kxld/kxld_util.h
++++ b/libkern/kxld/kxld_util.h
+@@ -82,8 +82,8 @@
+ 
+ /* Misc definitions */
+ #define KXLD_MAX_NAME_LEN                       256
+-#define KXLD_SEG_GOT                            "__DATA"
+-#define KXLD_SECT_GOT                           "__kxld_got"
++#define KXLD_SEG_GOT                            "__TEXT"
++#define KXLD_SECT_GOT                           "__kxld_stubs"
+ #define KXLD_KMOD_INFO_SYMBOL                   "_kmod_info"
+ #define KXLD_WEAK_TEST_SYMBOL                   "_gOSKextUnresolved"
+ #define KXLD_OPERATOR_NEW_SYMBOL                "__Znwm"
+diff --git a/libkern/libkern/kxld_types.h b/libkern/libkern/kxld_types.h
+index cd7153c..98370c4 100644
+--- a/libkern/libkern/kxld_types.h
++++ b/libkern/libkern/kxld_types.h
+@@ -86,10 +86,15 @@
+     #define KXLD_USER_OR_BUNDLE 1
+ #endif
+ 
+-/* We no longer need to generate our own GOT for any architectures, but the code
+- * required to do this will be saved inside this macro.
++/* For linking code specific to architectures whose object files need a table made
++ * by the linker.  On ppc64 its entries are not addresses but branch stubs: a bl
++ * reaches 32 MB, and a kext may lie anywhere in the kernel's address space.
+  */
+-#define KXLD_USER_OR_GOT 0
++#if (!KERNEL || (__ppc__ && __LP64__))
++    #define KXLD_USER_OR_GOT 1
++#else
++    #define KXLD_USER_OR_GOT 0
++#endif
+ 
+ /*******************************************************************************
+ * Types

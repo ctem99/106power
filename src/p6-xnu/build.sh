@@ -5,11 +5,14 @@
 #   patched  with every src/p6-xnu/patches/*.patch, in name order (patch -p1 -F0: no fuzz, an offset is allowed)
 # To both goes src/p6-xnu/host/*.patch, which changes makefiles and host tools alone, never kernel source.
 #
-# Usage: src/p6-xnu/build.sh [--whole] [plain|patched]
+# Usage: src/p6-xnu/build.sh [--host guest] [--whole] [plain|patched]
 #   without a name: patched when there are patches, else plain      --whole: nothing of the build before is used again
+#   --host guest             not on this Mac but in a Leopard 10.5.8 guest with Xcode 3.1.4, as the reference this Mac's build is
+#                            compared with: src/p6-xnu/guest.sh, whose head says what it makes and where; hours, not minutes
 #   XNU_BUILD_JOBS=<n>       compilers at once (default 4)
 #   XNU_BUILD_PATCHES=<dir>  another folder than src/p6-xnu/patches
 #   XNU_BUILD_DIR=<dir>      another folder than the one below
+#   XNU_BUILD_OWN=yes        in a git worktree: a plain folder of its own too, plain-<name of the worktree>
 # Prints the folder of the build and nothing else on stdout, so that a test can say
 #   MD0_KERNEL=$(src/p6-xnu/build.sh patched)/mach_kernel tests/p6/md0_prompt.sh
 # Exits 0 when the kernel there is that of the sources and patches of now; 1 when a step fails; 2 on a usage error.
@@ -46,7 +49,12 @@ jobs=${XNU_BUILD_JOBS:-4}
 patches=${XNU_BUILD_PATCHES:-$here/patches}
 
 fail() { echo "build: $*" >&2; exit 1; }
-usage() { echo "usage: $0 [--whole] [plain|patched]" >&2; exit 2; }
+usage() { echo "usage: $0 [--host guest] [--whole] [plain|patched]" >&2; exit 2; }
+if [ "${1:-}" = --host ]; then
+  [ "${2:-}" = guest ] || usage
+  shift 2
+  exec "$here/guest.sh" "$@"
+fi
 whole='' name=''
 for a in "$@"; do
   case $a in
@@ -70,7 +78,9 @@ dir=${XNU_BUILD_DIR:-}
 worktree=''
 if [ -z "$dir" ]; then
   dir=$work/$name
-  if [ $name = patched ] && [ "$root" != "$main" ]; then worktree=$root dir=$work/patched-$(basename "$root"); fi
+  if [ "$root" != "$main" ] && { [ $name = patched ] || [ -n "${XNU_BUILD_OWN:-}" ]; }; then
+    worktree=$root dir=$work/$name-$(basename "$root")
+  fi
 fi
 tools=$("$here/tools.sh") || fail "no tools (src/p6-xnu/tools.sh)"
 mkdir -p "$(dirname "$dir")"
@@ -102,7 +112,7 @@ trap 'echo "build: stopped at line $LINENO: $BASH_COMMAND" >&2' ERR       # no s
 take "$dir.lock"
 lock=$dir.lock
 
-for d in "$work"/patched-*/; do
+for d in "$work"/patched-*/ "$work"/plain-*/; do
   d=${d%/}
   of=$(cat "$d/worktree" 2> /dev/null || true)
   if [ -n "$of" ] && [ ! -e "$of" ] && [ "$d" != "$dir" ]; then

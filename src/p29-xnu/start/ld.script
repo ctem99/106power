@@ -1,0 +1,17 @@
+/*
+ * skiboot runs an uncompressed payload where it loaded it, at KERNEL_LOAD_BASE 0x20000000 (its include/mem-map.h), and
+ * finds the entry by its offset in the file (core/init.c, try_load_elf64_le): the headers are part of the image, so that
+ * link address and place are the same.
+ */
+OUTPUT_FORMAT("elf64-powerpcle")
+ENTRY(_start)
+PHDRS { all PT_LOAD FILEHDR PHDRS FLAGS(7); }
+SECTIONS
+{
+	. = 0x20000000 + SIZEOF_HEADERS;
+	.text : ALIGN(0x100) { *(.text.entry) *(.text .text.*) } :all
+	.rodata : { *(.rodata .rodata.*) }
+	.data : ALIGN(8) { *(.data .data.*) *(.got) *(.toc) }
+	.bss : ALIGN(16) { *(.bss .bss.*) *(COMMON) . = ALIGN(8); }
+	/DISCARD/ : { *(.comment) *(.note.*) *(.llvm_addrsig) *(.eh_frame) }
+}

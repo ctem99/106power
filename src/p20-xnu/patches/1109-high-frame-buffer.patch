@@ -1,0 +1,40 @@
+A frame buffer above 4 GiB.
+boot_args has 32 bits for its address. The layer writes 0 there when the frame buffer in RAM lies above 4 GiB, and names it as
+FrameBuffer in /chosen/memory-map, with 64 bits. Without this the kernel finds no screen and gives its console to the serial line.
+--- a/pexpert/ppc/pe_init.c
++++ b/pexpert/ppc/pe_init.c
+@@ -72,6 +72,26 @@ static int PE_stub_write_IIC(__unused unsigned char addr, __unused unsigned char
+     return 1;
+ }
+ 
++/*
++ * boot_args has 32 bits for the frame buffer's address. One above 4 GiB
++ * stands there as 0, and in /chosen/memory-map as FrameBuffer: base and
++ * size, 64 bits each.
++ */
++static void PE_find_high_video(void)
++{
++    DTEntry		map;
++    uint32_t *		range;
++    unsigned int	size;
++
++    if (PE_state.video.v_baseAddr != 0 || PE_state.video.v_rowBytes == 0)
++	return;
++    if (DTLookupEntry(NULL, "/chosen/memory-map", &map) != kSuccess
++     || DTGetProperty(map, "FrameBuffer", (void **)&range, &size) != kSuccess
++     || size != 4 * sizeof(uint32_t))
++	return;
++    PE_state.video.v_baseAddr = (unsigned long)range[0] << 32 | range[1];
++}
++
+ int (*PE_read_write_time_of_day)(unsigned int options, long * secs)
+ 	= PE_stub_read_write_time_of_day;
+ int (*PE_poll_input)(unsigned int options, char * c)
+@@ -176,6 +196,7 @@ void PE_init_platform(boolean_t vm_initialized, void *_args)
+              * can be used..
+              */
+             DTInit(PE_state.deviceTreeHead);
++            PE_find_high_video();
+ 
+             /* The serial line of a POWER8 speaks from here on */
+             opal_init();

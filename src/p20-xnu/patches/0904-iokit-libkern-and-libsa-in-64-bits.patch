@@ -1,0 +1,1883 @@
+The rest of iokit, and libkern, libsa and pexpert, as 64-bit PowerPC code.
+OSKext and OSRuntime take kexts for ppc64: code compiled with -fPIC has its constructors in __mod_init_func and its destructors in
+__mod_term_func, and the kernel runs them, as LP64 kexts have no code of their own for it. Pages a loaded package held are freed
+whole. libsa, pexpert and IOKitBSDInit read a range of the loader as two words of the kernel's own width; a memory disk is handed to
+mdevadd by its real pages, since it may lie anywhere in memory.
+Where a count or a size stays in 32 bits because its structure or message has them, the code says so; one that a caller can make
+larger is refused: a shared queue, what a user client's method returns, the older form of an asynchronous reference.
+Faults of the original that came to light and are mended here:
+  IOCPU    a property of four bytes was filled from a variable of eight
+Not here: hibernation, whose image counts pages in 32 bits.
+
+diff --git a/iokit/Drivers/platform/drvAppleMacIO/AppleMacIO.cpp b/iokit/Drivers/platform/drvAppleMacIO/AppleMacIO.cpp
+index 846d0aa..ae9f060 100644
+--- a/iokit/Drivers/platform/drvAppleMacIO/AppleMacIO.cpp
++++ b/iokit/Drivers/platform/drvAppleMacIO/AppleMacIO.cpp
+@@ -179,7 +179,7 @@ bool AppleMacIO::selfTest( void )
+     enum { 				kTestChannel = 0x8000 };
+ 
+     ioBaseDMA = (volatile IODBDMAChannelRegisters *)
+-		(((UInt32)fMemory->getVirtualAddress())
++		((fMemory->getVirtualAddress())
+ 		+ kTestChannel );
+ 
+     do {
+@@ -189,7 +189,7 @@ bool AppleMacIO::selfTest( void )
+         if (!dmaDescriptors)
+ 	    continue;
+ 
+-        if ( (UInt32)dmaDescriptors & (page_size - 1) ) {
++        if ( (uintptr_t)dmaDescriptors & (page_size - 1) ) {
+             IOLog("AppleMacIO::%s() - DMA Descriptor memory not page aligned!!", __FUNCTION__);
+ 	    continue;
+         }
+@@ -220,7 +220,7 @@ bool AppleMacIO::selfTest( void )
+                                 kdbdmaBranchNever,
+                                 kdbdmaWaitNever,
+                                 4,
+-                                dmaDescriptorsPhys+16*sizeof(IODBDMADescriptor),
++                                (UInt32) (dmaDescriptorsPhys+16*sizeof(IODBDMADescriptor)),
+                                 0x12345678 );
+ 
+         dmaDesc++;
+diff --git a/iokit/Drivers/platform/drvAppleNMI/AppleNMI.cpp b/iokit/Drivers/platform/drvAppleNMI/AppleNMI.cpp
+index bf941dc..68f7882 100644
+--- a/iokit/Drivers/platform/drvAppleNMI/AppleNMI.cpp
++++ b/iokit/Drivers/platform/drvAppleNMI/AppleNMI.cpp
+@@ -129,10 +129,10 @@ IOReturn AppleNMI::powerStateWillChangeTo ( IOPMPowerFlags theFlags, unsigned lo
+             nmiIntSourceAddr = (volatile unsigned long *)kExtInt9_NMIIntSource;
+             nmiIntSource = ml_phys_read((vm_address_t)nmiIntSourceAddr);
+             nmiIntSource |= kNMIIntLevelMask;
+-            ml_phys_write((vm_address_t)nmiIntSourceAddr, nmiIntSource);
++            ml_phys_write((vm_address_t)nmiIntSourceAddr, (unsigned int) nmiIntSource);
+             eieio();
+             nmiIntSource |= kNMIIntMask;
+-            ml_phys_write((vm_address_t)nmiIntSourceAddr, nmiIntSource);
++            ml_phys_write((vm_address_t)nmiIntSourceAddr, (unsigned int) nmiIntSource);
+             eieio();
+         }
+         else
+@@ -141,10 +141,10 @@ IOReturn AppleNMI::powerStateWillChangeTo ( IOPMPowerFlags theFlags, unsigned lo
+             nmiIntSourceAddr = (volatile unsigned long *)kExtInt9_NMIIntSource;
+             nmiIntSource = ml_phys_read((vm_address_t)nmiIntSourceAddr);
+             nmiIntSource &= ~kNMIIntLevelMask;
+-            ml_phys_write((vm_address_t)nmiIntSourceAddr, nmiIntSource);
++            ml_phys_write((vm_address_t)nmiIntSourceAddr, (unsigned int) nmiIntSource);
+             eieio();
+             nmiIntSource &= ~kNMIIntMask;
+-            ml_phys_write((vm_address_t)nmiIntSourceAddr, nmiIntSource);
++            ml_phys_write((vm_address_t)nmiIntSourceAddr, (unsigned int) nmiIntSource);
+             eieio();
+         }
+     }
+diff --git a/iokit/IOKit/IOLib.h b/iokit/IOKit/IOLib.h
+index 6183a33..432a914 100644
+--- a/iokit/IOKit/IOLib.h
++++ b/iokit/IOKit/IOLib.h
+@@ -384,12 +384,16 @@ static inline IOFixed IOFixedDivide(IOFixed a, IOFixed b)
+ 
+ void IOGetTime( mach_timespec_t * clock_time) __attribute__((deprecated));
+ 
+-#if !defined(__LP64__)
++#if !defined(__LP64__) || defined(__ppc__)
+ 
+ #undef eieio
+ #define eieio() \
+     OSSynchronizeIO()
+ 
++#endif /* !defined(__LP64__) || defined(__ppc__) */
++
++#if !defined(__LP64__)
++
+ extern mach_timespec_t IOZeroTvalspec;
+ 
+ #endif /* !defined(__LP64__) */
+diff --git a/iokit/IOKit/IOTimeStamp.h b/iokit/IOKit/IOTimeStamp.h
+index a1d22f4..47fa821 100644
+--- a/iokit/IOKit/IOTimeStamp.h
++++ b/iokit/IOKit/IOTimeStamp.h
+@@ -35,7 +35,7 @@ IOTimeStampStartConstant(unsigned int csc,
+ 			 uintptr_t a = 0, uintptr_t b = 0,
+ 			 uintptr_t c = 0, uintptr_t d = 0)
+ {
+-    KERNEL_DEBUG_CONSTANT(csc | DBG_FUNC_START, a, b, c, d, 0);
++    KERNEL_DEBUG_CONSTANT((uint32_t) csc | DBG_FUNC_START, a, b, c, d, 0);
+ }
+ 
+ static inline void
+@@ -43,7 +43,7 @@ IOTimeStampEndConstant(uintptr_t csc,
+ 		       uintptr_t a = 0, uintptr_t b = 0,
+ 		       uintptr_t c = 0, uintptr_t d = 0)
+ {
+-    KERNEL_DEBUG_CONSTANT(csc | DBG_FUNC_END, a, b, c, d, 0);
++    KERNEL_DEBUG_CONSTANT((uint32_t) csc | DBG_FUNC_END, a, b, c, d, 0);
+ }
+ 
+ static inline void
+@@ -51,7 +51,7 @@ IOTimeStampConstant(uintptr_t csc,
+ 		    uintptr_t a = 0, uintptr_t b = 0,
+ 		    uintptr_t c = 0, uintptr_t d = 0)
+ {
+-    KERNEL_DEBUG_CONSTANT(csc | DBG_FUNC_NONE, a, b, c, d, 0);
++    KERNEL_DEBUG_CONSTANT((uint32_t) csc | DBG_FUNC_NONE, a, b, c, d, 0);
+ }
+ 
+ #if KDEBUG
+diff --git a/iokit/Kernel/IODataQueue.cpp b/iokit/Kernel/IODataQueue.cpp
+index 1001ebe..17a3726 100644
+--- a/iokit/Kernel/IODataQueue.cpp
++++ b/iokit/Kernel/IODataQueue.cpp
+@@ -91,7 +91,13 @@ Boolean IODataQueue::initWithCapacity(UInt32 size)
+ 
+ Boolean IODataQueue::initWithEntries(UInt32 numEntries, UInt32 entrySize)
+ {
+-    return (initWithCapacity((numEntries + 1) * (DATA_QUEUE_ENTRY_HEADER_SIZE + entrySize)));
++    UInt64 size = ((UInt64) numEntries + 1) * ((UInt64) DATA_QUEUE_ENTRY_HEADER_SIZE + entrySize);
++
++    // the offsets in the queue have 32 bits
++    if (size > 0xffffffffU) {
++        return false;
++    }
++    return (initWithCapacity((UInt32) size));
+ }
+ 
+ void IODataQueue::free()
+@@ -109,7 +115,7 @@ Boolean IODataQueue::enqueue(void * data, UInt32 dataSize)
+ {
+     const UInt32       head      = dataQueue->head;  // volatile
+     const UInt32       tail      = dataQueue->tail;
+-    const UInt32       entrySize = dataSize + DATA_QUEUE_ENTRY_HEADER_SIZE;
++    const UInt32       entrySize = (UInt32) (dataSize + DATA_QUEUE_ENTRY_HEADER_SIZE);
+     IODataQueueEntry * entry;
+ 
+     if ( tail >= head )
+diff --git a/iokit/Kernel/IOHibernateIO.cpp b/iokit/Kernel/IOHibernateIO.cpp
+index bc180fb..9316aaf 100644
+--- a/iokit/Kernel/IOHibernateIO.cpp
++++ b/iokit/Kernel/IOHibernateIO.cpp
+@@ -238,7 +238,7 @@ IOMemoryDescriptorWriteFromPhysical(IOMemoryDescriptor * md,
+             dstLen = remaining;
+ 
+ #if 1
+-	bcopy_phys(srcAddr, dstAddr64, dstLen);
++	bcopy_phys(srcAddr, dstAddr64, (int) dstLen);
+ #else
+         copypv(srcAddr, dstAddr64, dstLen,
+                             cppvPsnk | cppvFsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap);
+@@ -276,7 +276,7 @@ IOMemoryDescriptorReadToPhysical(IOMemoryDescriptor * md,
+             dstLen = remaining;
+ 
+ #if 1
+-	bcopy_phys(srcAddr64, dstAddr, dstLen);
++	bcopy_phys(srcAddr64, dstAddr, (int) dstLen);
+ #else
+         copypv(srcAddr, dstAddr64, dstLen,
+                             cppvPsnk | cppvFsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap);
+@@ -304,24 +304,24 @@ hibernate_set_page_state(hibernate_page_list_t * page_list, hibernate_page_list_
+ 	// unwired save
+ 	for (; ppnum < count; ppnum++)
+ 	{
+-	    hibernate_page_bitset(page_list,       FALSE, ppnum);
+-	    hibernate_page_bitset(page_list_wired, TRUE,  ppnum);
++	    hibernate_page_bitset(page_list,       FALSE, (uint32_t) ppnum);
++	    hibernate_page_bitset(page_list_wired, TRUE,  (uint32_t) ppnum);
+ 	}
+ 	break;
+       case kIOHibernatePageStateWiredSave:
+ 	// wired save
+ 	for (; ppnum < count; ppnum++)
+ 	{
+-	    hibernate_page_bitset(page_list,       FALSE, ppnum);
+-	    hibernate_page_bitset(page_list_wired, FALSE, ppnum);
++	    hibernate_page_bitset(page_list,       FALSE, (uint32_t) ppnum);
++	    hibernate_page_bitset(page_list_wired, FALSE, (uint32_t) ppnum);
+ 	}
+ 	break;
+       case kIOHibernatePageStateFree:
+ 	// free page
+ 	for (; ppnum < count; ppnum++)
+ 	{
+-	    hibernate_page_bitset(page_list,       TRUE, ppnum);
+-	    hibernate_page_bitset(page_list_wired, TRUE, ppnum);
++	    hibernate_page_bitset(page_list,       TRUE, (uint32_t) ppnum);
++	    hibernate_page_bitset(page_list_wired, TRUE, (uint32_t) ppnum);
+ 	}
+ 	break;
+       default:
+@@ -332,7 +332,7 @@ hibernate_set_page_state(hibernate_page_list_t * page_list, hibernate_page_list_
+ static vm_offset_t
+ hibernate_page_list_iterate(hibernate_page_list_t * list, vm_offset_t * pPage)
+ {
+-    uint32_t		 page = *pPage;
++    uint32_t		 page = (uint32_t) *pPage;
+     uint32_t		 count;
+     hibernate_bitmap_t * bitmap;
+ 
+@@ -707,8 +707,8 @@ IOPolledFileOpen( const char * filename, IOBufferMemoryDescriptor * ioBuffer,
+ 		char * tail = strchr(str1, ':');
+ 		if (!tail)
+ 		    tail = str1 - 1;
+-		data = OSData::withBytes(tail + 1, strlen(tail + 1));
+-		data->appendBytes(str2, strlen(str2));
++		data = OSData::withBytes(tail + 1, (unsigned int) strlen(tail + 1));
++		data->appendBytes(str2, (unsigned int) strlen(str2));
+ 	    }
+ #endif
+ 	if (kIOReturnSuccess == err)
+@@ -820,7 +820,7 @@ IOPolledFileWrite(IOPolledFileIOVars * vars,
+ 	{
+ 	    uint64_t offset = (vars->position - vars->bufferOffset 
+ 				- vars->extentPosition + vars->currentExtent->start);
+-	    uint32_t length = (vars->bufferOffset);
++	    uint32_t length = (uint32_t) (vars->bufferOffset);
+ 
+ #if CRYPTO
+             if (cryptvars && vars->encryptStart
+@@ -828,12 +828,12 @@ IOPolledFileWrite(IOPolledFileIOVars * vars,
+                 && ((vars->position - length) < vars->encryptEnd))
+             {
+                 uint32_t encryptLen, encryptStart;
+-                encryptLen = vars->position - vars->encryptStart;
++                encryptLen = (uint32_t) (vars->position - vars->encryptStart);
+                 if (encryptLen > length)
+                     encryptLen = length;
+                 encryptStart = length - encryptLen;
+                 if (vars->position > vars->encryptEnd)
+-                    encryptLen -= (vars->position - vars->encryptEnd);
++                    encryptLen -= (uint32_t) (vars->position - vars->encryptEnd);
+ 
+                 // encrypt the buffer
+                 aes_encrypt_cbc(vars->buffer + vars->bufferHalf + encryptStart,
+@@ -858,7 +858,7 @@ IOPolledFileWrite(IOPolledFileIOVars * vars,
+ if (vars->position & (vars->blockSize - 1)) HIBLOG("misaligned file pos %qx\n", vars->position);
+ //if (length != vars->bufferSize) HIBLOG("short write of %qx ends@ %qx\n", length, offset + length);
+ 
+-	    err = IOHibernatePollerIO(vars, kIOPolledWrite, vars->bufferHalf, offset, length);
++	    err = IOHibernatePollerIO(vars, kIOPolledWrite, (uint32_t) vars->bufferHalf, offset, (uint32_t) length);
+             if (kIOReturnSuccess != err)
+                 break;
+ 	    vars->io = true;
+@@ -957,7 +957,7 @@ if (vars->position & (vars->blockSize - 1)) HIBLOG("misaligned file pos %qx\n",
+ 
+ //if (length != vars->bufferSize) HIBLOG("short read of %qx ends@ %qx\n", length, offset + length);
+ 
+-	    err = IOHibernatePollerIO(vars, kIOPolledRead, vars->bufferHalf, offset, length);
++	    err = IOHibernatePollerIO(vars, kIOPolledRead, (uint32_t) vars->bufferHalf, offset, (uint32_t) length);
+             if (kIOReturnSuccess != err)
+                 break;
+ 	    vars->io = true;
+@@ -976,7 +976,7 @@ if (vars->position & (vars->blockSize - 1)) HIBLOG("misaligned file pos %qx\n",
+                 // decrypt the buffer
+                 aes_decrypt_cbc(vars->buffer + vars->bufferHalf,
+                                 &thisVector[0],
+-                                lastReadLength / AES_BLOCK_SIZE,
++                                (unsigned int) (lastReadLength / AES_BLOCK_SIZE),
+                                 vars->buffer + vars->bufferHalf,
+                                 &cryptvars->ctx.decrypt);
+             }
+@@ -1162,7 +1162,7 @@ IOHibernateSystemSleep(void)
+                     vars->haveFastBoot = true;
+ 
+                     len = snprintf(valueString, sizeof(valueString), "0x%lx", *((UInt32 *)data->getBytesNoCopy()));
+-                    data = OSData::withBytes(valueString, len + 1);
++                    data = OSData::withBytes(valueString, (unsigned int) len + 1);
+                     sym = OSSymbol::withCStringNoCopy(kIOHibernateMemorySignatureEnvKey);
+                     if (sym && data)
+                         gIOOptionsEntry->setProperty(sym, data);
+@@ -1506,10 +1506,10 @@ IOHibernateSystemHasSlept(void)
+ 
+ 	    IOService::getPlatform()->getConsoleInfo(&consoleInfo);
+ 
+-	    graphicsInfo->width    = consoleInfo.v_width;
+-	    graphicsInfo->height   = consoleInfo.v_height;
+-	    graphicsInfo->rowBytes = consoleInfo.v_rowBytes;
+-	    graphicsInfo->depth    = consoleInfo.v_depth;
++	    graphicsInfo->width    = (uint32_t) consoleInfo.v_width;
++	    graphicsInfo->height   = (uint32_t) consoleInfo.v_height;
++	    graphicsInfo->rowBytes = (uint32_t) consoleInfo.v_rowBytes;
++	    graphicsInfo->depth    = (uint32_t) consoleInfo.v_depth;
+ 	    vars->consoleMapping   = (uint8_t *) consoleInfo.v_baseAddr;
+ 
+ 	    HIBPRINT("video %p %d %d %d\n",
+@@ -1891,7 +1891,7 @@ hibernate_write_image(void)
+         count = vars->fileExtents->getLength();
+         if (count > sizeof(header->fileExtentMap))
+         {
+-            count -= sizeof(header->fileExtentMap);
++            count -= (uint32_t) sizeof(header->fileExtentMap);
+             err = IOPolledFileWrite(vars->fileVars,
+                                     ((uint8_t *) &fileExtents[0]) + sizeof(header->fileExtentMap), count, cryptvars);
+             if (kIOReturnSuccess != err)
+@@ -1910,19 +1910,19 @@ hibernate_write_image(void)
+         hibernateEnd = (sectHIBB + sectSizeHIB);
+         // copy out restore1 code
+     
+-        page = atop_32(hibernateBase);
+-        count = atop_32(round_page(hibernateEnd)) - page;
+-        header->restore1CodePage = page;
++        page = (uint32_t) atop_64(hibernateBase);
++        count = (uint32_t) (atop_64(round_page(hibernateEnd)) - page);
++        header->restore1CodePage = (uint32_t) page;
+         header->restore1PageCount = count;
+-        header->restore1CodeOffset = ((uintptr_t) &hibernate_machine_entrypoint)      - hibernateBase;
+-        header->restore1StackOffset = ((uintptr_t) &gIOHibernateRestoreStackEnd[0]) - 64 - hibernateBase;
++        header->restore1CodeOffset = (uint32_t) (((uintptr_t) &hibernate_machine_entrypoint)      - hibernateBase);
++        header->restore1StackOffset = (uint32_t) (((uintptr_t) &gIOHibernateRestoreStackEnd[0]) - 64 - hibernateBase);
+ 
+         // sum __HIB sect, with zeros for the stack
+         src = (uint8_t *) trunc_page(hibernateBase);
+         for (page = 0; page < count; page++)
+         {
+             if ((src < &gIOHibernateRestoreStack[0]) || (src >= &gIOHibernateRestoreStackEnd[0]))
+-                restore1Sum += hibernate_sum_page(src, header->restore1CodePage + page);
++                restore1Sum += hibernate_sum_page(src, (uint32_t) (header->restore1CodePage + page));
+             else
+                 restore1Sum += 0x00000000;
+             src += page_size;
+@@ -1932,7 +1932,7 @@ hibernate_write_image(void)
+         // write the __HIB sect, with zeros for the stack
+ 
+         src = (uint8_t *) trunc_page(hibernateBase);
+-        count = ((uintptr_t) &gIOHibernateRestoreStack[0]) - trunc_page(hibernateBase);
++        count = (uint32_t) (((uintptr_t) &gIOHibernateRestoreStack[0]) - trunc_page(hibernateBase));
+         if (count)
+         {
+             err = IOPolledFileWrite(vars->fileVars, src, count, cryptvars);
+@@ -1946,7 +1946,7 @@ hibernate_write_image(void)
+         if (kIOReturnSuccess != err)
+             break;
+         src = &gIOHibernateRestoreStackEnd[0];
+-        count = round_page(hibernateEnd) - ((uintptr_t) src);
++        count = (uint32_t) (round_page(hibernateEnd) - ((uintptr_t) src));
+         if (count)
+         {
+             err = IOPolledFileWrite(vars->fileVars, src, count, cryptvars);
+@@ -1966,14 +1966,14 @@ hibernate_write_image(void)
+             do
+             {
+                 phys64 = vars->previewBuffer->getPhysicalSegment(count, &segLen, kIOMemoryMapperNone);
+-                pageAndCount[0] = atop_64(phys64);
+-                pageAndCount[1] = atop_32(segLen);
++                pageAndCount[0] = (uint32_t) atop_64(phys64);
++                pageAndCount[1] = (uint32_t) atop_64(segLen);
+                 err = IOPolledFileWrite(vars->fileVars, 
+                                         (const uint8_t *) &pageAndCount, sizeof(pageAndCount), 
+                                         cryptvars);
+                 if (kIOReturnSuccess != err)
+                     break;
+-                count += segLen;
++                count += (uint32_t) segLen;
+                 ppnum += sizeof(pageAndCount);
+             }
+             while (phys64);
+@@ -1981,15 +1981,15 @@ hibernate_write_image(void)
+                 break;
+ 
+             src = (uint8_t *) vars->previewBuffer->getPhysicalSegment(0, NULL, _kIOMemorySourceSegment);
+-            count = vars->previewBuffer->getLength();
++            count = (uint32_t) vars->previewBuffer->getLength();
+ 
+-            header->previewPageListSize = ppnum;
+-            header->previewSize = count + ppnum;
++            header->previewPageListSize = (uint32_t) ppnum;
++            header->previewSize = (uint32_t) (count + ppnum);
+ 
+             for (page = 0; page < count; page += page_size)
+             {
+                 phys64 = vars->previewBuffer->getPhysicalSegment(page, NULL, kIOMemoryMapperNone);
+-                sum1 += hibernate_sum_page(src + page, atop_64(phys64));
++                sum1 += hibernate_sum_page(src + page, (uint32_t) atop_64(phys64));
+             }
+             err = IOPolledFileWrite(vars->fileVars, src, count, cryptvars);
+             if (kIOReturnSuccess != err)
+@@ -2000,22 +2000,22 @@ hibernate_write_image(void)
+     
+         for (count = 0;
+             (phys64 = vars->ioBuffer->getPhysicalSegment(count, &segLen, kIOMemoryMapperNone));
+-            count += segLen)
++            count += (uint32_t) segLen)
+         {
+             hibernate_set_page_state(vars->page_list, vars->page_list_wired, 
+-                                        atop_64(phys64), atop_32(segLen),
++                                        atop_64(phys64), (uint32_t) atop_64(segLen),
+                                         kIOHibernatePageStateFree);
+-            pageCount -= atop_32(segLen);
++            pageCount -= (uint32_t) atop_64(segLen);
+         }
+     
+         for (count = 0;
+             (phys64 = vars->srcBuffer->getPhysicalSegment(count, &segLen, kIOMemoryMapperNone));
+-            count += segLen)
++            count += (uint32_t) segLen)
+         {
+             hibernate_set_page_state(vars->page_list, vars->page_list_wired, 
+-                                        atop_64(phys64), atop_32(segLen),
++                                        atop_64(phys64), (uint32_t) atop_64(segLen),
+                                         kIOHibernatePageStateFree);
+-            pageCount -= atop_32(segLen);
++            pageCount -= (uint32_t) atop_64(segLen);
+         }
+ 
+         // copy out bitmap of pages available for trashing during restore
+@@ -2031,8 +2031,8 @@ hibernate_write_image(void)
+ 
+ 	hibernate_page_list_set_volatile(vars->page_list, vars->page_list_wired, &pageCount);
+     
+-        page = atop_32(hibernateBase);
+-        count = atop_32(round_page(hibernateEnd)) - page;
++        page = (uint32_t) atop_64(hibernateBase);
++        count = (uint32_t) (atop_64(round_page(hibernateEnd)) - page);
+         hibernate_set_page_state(vars->page_list, vars->page_list_wired,
+                                         page, count,
+                                         kIOHibernatePageStateFree);
+@@ -2040,12 +2040,12 @@ hibernate_write_image(void)
+ 
+         if (vars->previewBuffer) for (count = 0;
+                                         (phys64 = vars->previewBuffer->getPhysicalSegment(count, &segLen, kIOMemoryMapperNone));
+-                                        count += segLen)
++                                        count += (uint32_t) segLen)
+         {
+             hibernate_set_page_state(vars->page_list, vars->page_list_wired, 
+-                                        atop_64(phys64), atop_32(segLen),
++                                        atop_64(phys64), (uint32_t) atop_64(segLen),
+                                         kIOHibernatePageStateFree);
+-            pageCount -= atop_32(segLen);
++            pageCount -= (uint32_t) atop_64(segLen);
+         }
+ 
+         src = (uint8_t *) vars->srcBuffer->getBytesNoCopy();
+@@ -2084,7 +2084,7 @@ hibernate_write_image(void)
+             }
+             for (iterDone = false, ppnum = 0; !iterDone; )
+             {
+-                count = hibernate_page_list_iterate((kWired & pageType) 
++                count = (uint32_t) hibernate_page_list_iterate((kWired & pageType) 
+                                                             ? vars->page_list_wired : vars->page_list,
+                                                         &ppnum);
+ //              kprintf("[%d](%x : %x)\n", pageType, ppnum, count);
+@@ -2116,7 +2116,7 @@ hibernate_write_image(void)
+                 if (iterDone && (kWiredEncrypt == pageType))   {/* not yet end of wired list */}
+                 else
+                 {
+-                    pageAndCount[0] = ppnum;
++                    pageAndCount[0] = (uint32_t) ppnum;
+                     pageAndCount[1] = count;
+                     err = IOPolledFileWrite(vars->fileVars, 
+                                             (const uint8_t *) &pageAndCount, sizeof(pageAndCount), 
+@@ -2134,7 +2134,7 @@ hibernate_write_image(void)
+                         break;
+                     }
+         
+-                    sum = hibernate_sum_page(src, page);
++                    sum = hibernate_sum_page(src, (uint32_t) page);
+                     if (kWired & pageType)
+                         sum1 += sum;
+                     else
+@@ -2163,7 +2163,7 @@ hibernate_write_image(void)
+                     else
+                         data = src;
+     
+-                    tag = pageCompressedSize | kIOHibernateTagSignature;
++                    tag = (uint32_t) pageCompressedSize | kIOHibernateTagSignature;
+                     err = IOPolledFileWrite(vars->fileVars, (const uint8_t *) &tag, sizeof(tag), cryptvars);
+                     if (kIOReturnSuccess != err)
+                         break;
+@@ -2191,7 +2191,7 @@ hibernate_write_image(void)
+                         clock_get_uptime(&endTime);
+                         SUB_ABSOLUTETIME(&endTime, &allTime);
+                         absolutetime_to_nanoseconds(endTime, &nsec);
+-                        progressStamp = nsec / 750000000ULL;
++                        progressStamp = (uint32_t) (nsec / 750000000ULL);
+                         if (progressStamp != lastProgressStamp)
+                         {
+                             lastProgressStamp = progressStamp;
+@@ -2434,8 +2434,8 @@ hibernate_machine_init(void)
+ 
+     if (vars->videoMapSize)
+     {
+-        lastBlob = ((vars->fileVars->position - progressZeroPosition) * kIOHibernateProgressCount)
+-                        / (gIOHibernateCurrentHeader->imageSize - progressZeroPosition);
++        lastBlob = (uint32_t) (((vars->fileVars->position - progressZeroPosition) * kIOHibernateProgressCount)
++                        / (gIOHibernateCurrentHeader->imageSize - progressZeroPosition));
+         ProgressUpdate(gIOHibernateGraphicsInfo, (uint8_t *) vars->videoMapping, 0, lastBlob);
+     }
+ 
+@@ -2509,13 +2509,13 @@ hibernate_machine_init(void)
+ 
+ 	    if (compressedSize < page_size)
+ 	    {
+-		decoOffset = page_size;
++		decoOffset = (uint32_t) page_size;
+ 		WKdm_decompress((WK_word*) src, (WK_word*) (src + decoOffset), PAGE_SIZE_IN_WORDS);
+ 	    }
+ 	    else
+ 		decoOffset = 0;
+ 
+-	    sum += hibernate_sum_page((src + decoOffset), ppnum);
++	    sum += hibernate_sum_page((src + decoOffset), (uint32_t) ppnum);
+ 
+ 	    err = IOMemoryDescriptorReadToPhysical(vars->srcBuffer, decoOffset, ptoa_64(ppnum), page_size);
+ 	    if (err)
+@@ -2530,8 +2530,8 @@ hibernate_machine_init(void)
+ 
+             if (vars->videoMapSize && (0 == (1023 & pagesDone)))
+             {
+-                blob = ((vars->fileVars->position - progressZeroPosition) * kIOHibernateProgressCount)
+-                        / (gIOHibernateCurrentHeader->imageSize - progressZeroPosition);
++                blob = (uint32_t) (((vars->fileVars->position - progressZeroPosition) * kIOHibernateProgressCount)
++                        / (gIOHibernateCurrentHeader->imageSize - progressZeroPosition));
+                 if (blob != lastBlob)
+                 {
+                     ProgressUpdate(gIOHibernateGraphicsInfo, (uint8_t *) vars->videoMapping, lastBlob, blob);
+@@ -2544,7 +2544,7 @@ hibernate_machine_init(void)
+ 		clock_get_uptime(&endTime);
+ 		SUB_ABSOLUTETIME(&endTime, &allTime);
+ 		absolutetime_to_nanoseconds(endTime, &nsec);
+-		progressStamp = nsec / 750000000ULL;
++		progressStamp = (uint32_t) (nsec / 750000000ULL);
+ 		if (progressStamp != lastProgressStamp)
+ 		{
+ 		    lastProgressStamp = progressStamp;
+diff --git a/iokit/Kernel/IOHibernateRestoreKernel.c b/iokit/Kernel/IOHibernateRestoreKernel.c
+index 280b8c4..9907b97 100644
+--- a/iokit/Kernel/IOHibernateRestoreKernel.c
++++ b/iokit/Kernel/IOHibernateRestoreKernel.c
+@@ -467,7 +467,7 @@ hibernate_kernel_entrypoint(IOHibernateImageHeader * header,
+     src = (uint32_t *)
+                 (((uintptr_t) &header->fileExtentMap[0]) 
+                             + header->fileExtentMapSize 
+-                            + ptoa_32(header->restore1PageCount));
++                            + ptoa_64(header->restore1PageCount));
+ 
+     if (header->previewSize)
+     {
+@@ -482,11 +482,11 @@ hibernate_kernel_entrypoint(IOHibernateImageHeader * header,
+         src = (uint32_t *) (((uintptr_t) map) + header->bitmapSize);
+     }
+ 
+-    lastPageIndexPage = atop_32((uintptr_t) src);
++    lastPageIndexPage = (uint32_t) atop_64((uintptr_t) src);
+ 
+-    lastImagePage = atop_32(((uintptr_t) header) + header->image1Size);
++    lastImagePage = (uint32_t) atop_64(((uintptr_t) header) + header->image1Size);
+ 
+-    lastMapPage = atop_32(((uintptr_t) map) + header->bitmapSize);
++    lastMapPage = (uint32_t) atop_64(((uintptr_t) map) + header->bitmapSize);
+ 
+     debug_code(kIOHibernateRestoreCodeImageEnd,       ptoa_64(lastImagePage));
+     debug_code(kIOHibernateRestoreCodePageIndexStart, (uintptr_t) pageIndexSource);
+@@ -495,14 +495,14 @@ hibernate_kernel_entrypoint(IOHibernateImageHeader * header,
+     debug_code(kIOHibernateRestoreCodeMapEnd,         ptoa_64(lastMapPage));
+ 
+     // knock all the image pages to be used out of free map
+-    for (ppnum = atop_32((uintptr_t) header); ppnum <= lastImagePage; ppnum++)
++    for (ppnum = (uint32_t) atop_64((uintptr_t) header); ppnum <= lastImagePage; ppnum++)
+     {
+ 	hibernate_page_bitset(map, FALSE, ppnum);
+     }
+ 
+     nextFree = 0;
+     hibernate_page_list_grab(map, &nextFree);
+-    buffer = (uint32_t *) (uintptr_t) ptoa_32(hibernate_page_list_grab(map, &nextFree));
++    buffer = (uint32_t *) (uintptr_t) ptoa_64(hibernate_page_list_grab(map, &nextFree));
+ 
+     if (header->memoryMapSize && (count = header->memoryMapOffset))
+     {
+@@ -512,7 +512,7 @@ hibernate_kernel_entrypoint(IOHibernateImageHeader * header,
+ 	debug_code(kIOHibernateRestoreCodeWakeMapSize, gIOHibernateWakeMapSize);
+ 	if (gIOHibernateWakeMapSize > PAGE_SIZE)
+ 	    fatal();
+-	bcopy_internal(p4, (void  *) (uintptr_t) ptoa_32(gIOHibernateWakeMap), gIOHibernateWakeMapSize);
++	bcopy_internal(p4, (void  *) (uintptr_t) ptoa_64(gIOHibernateWakeMap), (uint32_t) gIOHibernateWakeMapSize);
+     }
+     else
+ 	gIOHibernateWakeMapSize = 0;
+@@ -565,11 +565,11 @@ hibernate_kernel_entrypoint(IOHibernateImageHeader * header,
+                 compressedSize = kIOHibernateTagLength & tag;
+             }
+ 
+-	    conflicts = (((ppnum >= atop_32((uintptr_t) map)) && (ppnum <= lastMapPage))
+-		      || ((ppnum >= atop_32((uintptr_t) src)) && (ppnum <= lastImagePage)));
++	    conflicts = (((ppnum >= (uint32_t) atop_64((uintptr_t) map)) && (ppnum <= lastMapPage))
++		      || ((ppnum >= (uint32_t) atop_64((uintptr_t) src)) && (ppnum <= lastImagePage)));
+ 
+             if (pageIndexSource)
+-                conflicts |= ((ppnum >= atop_32((uintptr_t) pageIndexSource)) && (ppnum <= lastPageIndexPage));
++                conflicts |= ((ppnum >= (uint32_t) atop_64((uintptr_t) pageIndexSource)) && (ppnum <= lastPageIndexPage));
+ 
+ 	    if (!conflicts)
+ 	    {
+@@ -589,18 +589,18 @@ hibernate_kernel_entrypoint(IOHibernateImageHeader * header,
+ 		conflictCount++;
+ 
+ 		// alloc new buffer page
+-		bufferPage = hibernate_page_list_grab(map, &nextFree);
++		bufferPage = (uint32_t) hibernate_page_list_grab(map, &nextFree);
+ 
+ 		if (copyPageIndex > ((PAGE_SIZE >> 2) - 3))
+ 		{
+ 		    // alloc new copy list page
+-		    uint32_t pageListPage = hibernate_page_list_grab(map, &nextFree);
++		    uint32_t pageListPage = (uint32_t) hibernate_page_list_grab(map, &nextFree);
+ 		    // link to current
+ 		    if (copyPageList)
+ 			copyPageList[1] = pageListPage;
+ 		    else
+ 			copyPageListHead = pageListPage;
+-		    copyPageList = (uint32_t *) (uintptr_t) ptoa_32(pageListPage);
++		    copyPageList = (uint32_t *) (uintptr_t) ptoa_64(pageListPage);
+ 		    copyPageList[1] = 0;
+ 		    copyPageIndex = 2;
+ 		}
+@@ -610,7 +610,7 @@ hibernate_kernel_entrypoint(IOHibernateImageHeader * header,
+ 		copyPageList[copyPageIndex++] = compressedSize;
+ 		copyPageList[0] = copyPageIndex;
+ 
+-		dst = (uint32_t *) (uintptr_t) ptoa_32(bufferPage);
++		dst = (uint32_t *) (uintptr_t) ptoa_64(bufferPage);
+ 		for (idx = 0; idx < ((compressedSize + 3) >> 2); idx++)
+ 		    dst[idx] = src[idx];
+ 	    }
+@@ -620,20 +620,20 @@ hibernate_kernel_entrypoint(IOHibernateImageHeader * header,
+ 
+     // -- copy back conflicts
+ 
+-    copyPageList = (uint32_t *)(uintptr_t) ptoa_32(copyPageListHead);
++    copyPageList = (uint32_t *)(uintptr_t) ptoa_64(copyPageListHead);
+     while (copyPageList)
+     {
+ 	for (copyPageIndex = 2; copyPageIndex < copyPageList[0]; copyPageIndex += 3)
+ 	{
+ 	    ppnum	   =              copyPageList[copyPageIndex + 0];
+-	    src		   = (uint32_t *) (uintptr_t) ptoa_32(copyPageList[copyPageIndex + 1]);
++	    src		   = (uint32_t *) (uintptr_t) ptoa_64(copyPageList[copyPageIndex + 1]);
+ 	    compressedSize =              copyPageList[copyPageIndex + 2];
+ 
+ 	    sum += store_one_page(gIOHibernateCurrentHeader->processorFlags,
+ 				    src, compressedSize, buffer, ppnum);
+ 	    uncompressedPages++;
+ 	}
+-	copyPageList = (uint32_t *) (uintptr_t) ptoa_32(copyPageList[1]);
++	copyPageList = (uint32_t *) (uintptr_t) ptoa_64(copyPageList[1]);
+     }
+ 
+     // -- image has been destroyed...
+diff --git a/iokit/Kernel/IOKitDebug.cpp b/iokit/Kernel/IOKitDebug.cpp
+index 31d6816..f57019c 100644
+--- a/iokit/Kernel/IOKitDebug.cpp
++++ b/iokit/Kernel/IOKitDebug.cpp
+@@ -220,7 +220,7 @@ bool IOKitDiagnostics::serialize(OSSerialize *s) const
+     updateOffset( dict, debug_ivars_size, "Instance allocation" );
+     updateOffset( dict, debug_container_malloc_size, "Container allocation" );
+     updateOffset( dict, debug_iomalloc_size, "IOMalloc allocation" );
+-    updateOffset( dict, debug_iomallocpageable_size, "Pageable allocation" );
++    updateOffset( dict, (UInt32) debug_iomallocpageable_size, "Pageable allocation" );
+ 
+     OSMetaClass::serializeClassDictionary(dict);
+ 
+diff --git a/iokit/Kernel/IOLib.cpp b/iokit/Kernel/IOLib.cpp
+index a5415e7..a8480be 100644
+--- a/iokit/Kernel/IOLib.cpp
++++ b/iokit/Kernel/IOLib.cpp
+@@ -180,7 +180,7 @@ void * IOMalloc(vm_size_t size)
+     address = (void *)kalloc(size);
+ #if IOALLOCDEBUG
+     if (address) {
+-		debug_iomalloc_size += size;
++		debug_iomalloc_size += (int) size;
+ 	}
+ #endif
+     return address;
+@@ -191,7 +191,7 @@ void IOFree(void * address, vm_size_t size)
+     if (address) {
+ 		kfree(address, size);
+ #if IOALLOCDEBUG
+-		debug_iomalloc_size -= size;
++		debug_iomalloc_size -= (int) size;
+ #endif
+     }
+ }
+@@ -252,7 +252,7 @@ void * IOMallocAligned(vm_size_t size, vm_size_t alignment)
+ 
+ #if IOALLOCDEBUG
+     if( address) {
+-		debug_iomalloc_size += size;
++		debug_iomalloc_size += (int) size;
+ 	}
+ #endif
+ 
+@@ -287,7 +287,7 @@ void IOFreeAligned(void * address, vm_size_t size)
+     }
+ 
+ #if IOALLOCDEBUG
+-    debug_iomalloc_size -= size;
++    debug_iomalloc_size -= (int) size;
+ #endif
+ }
+ 
+@@ -319,7 +319,7 @@ IOKernelFreePhysical(mach_vm_address_t address, mach_vm_size_t size)
+     }
+ 
+ #if IOALLOCDEBUG
+-    debug_iomalloc_size -= size;
++    debug_iomalloc_size -= (int) size;
+ #endif
+ }
+ 
+@@ -385,7 +385,7 @@ IOKernelAllocateWithPhysicalRestrict(mach_vm_size_t size, mach_vm_address_t maxP
+                     + (sizeof(mach_vm_size_t) + sizeof(mach_vm_address_t)))
+                     & (~alignMask);
+ 
+-            if (atop_32(address) != atop_32(address + size - 1))
++            if (atop_64(address) != atop_64(address + size - 1))
+                 address = round_page(address);
+ 
+             *((mach_vm_size_t *)(address - sizeof(mach_vm_size_t)
+@@ -398,7 +398,7 @@ IOKernelAllocateWithPhysicalRestrict(mach_vm_size_t size, mach_vm_address_t maxP
+ 
+ #if IOALLOCDEBUG
+     if (address) {
+-	debug_iomalloc_size += size;
++	debug_iomalloc_size += (int) size;
+     }
+ #endif
+ 
+@@ -789,7 +789,7 @@ OSString * IOCopyLogNameForPID(int pid)
+     size_t len;
+     snprintf(buf, sizeof(buf), "pid %d, ", pid);
+     len = strlen(buf);
+-    proc_name(pid, buf + len, sizeof(buf) - len);
++    proc_name(pid, buf + len, (int) (sizeof(buf) - len));
+     return (OSString::withCString(buf));
+ }
+ 
+diff --git a/iokit/Kernel/IONVRAM.cpp b/iokit/Kernel/IONVRAM.cpp
+index 4c51e44..a3f32cd 100644
+--- a/iokit/Kernel/IONVRAM.cpp
++++ b/iokit/Kernel/IONVRAM.cpp
+@@ -562,7 +562,7 @@ IOByteCount IODTNVRAM::savePanicInfo(UInt8 *buffer, IOByteCount length)
+   bcopy(buffer, _piImage + 4, length);
+   
+   // Save the Panic Info length.
+-  *(UInt32 *)_piImage = length;
++  *(UInt32 *)_piImage = (UInt32) length;
+   
+   _nvramImageDirty = true;
+   /* 
+@@ -1133,7 +1133,7 @@ bool IODTNVRAM::convertObjectToProp(UInt8 *buffer, UInt32 *length,
+     break;
+   }
+   
+-  propDataLength = strlen((const char *)buffer);  
++  propDataLength = (UInt32) strlen((const char *)buffer);  
+   
+   *length = propNameLength + propDataLength + 2;
+   
+@@ -1217,7 +1217,7 @@ void IODTNVRAM::updateOWBootArgs(const OSSymbol *key, OSObject *value)
+     tmpData = IONew(UInt8, tmpDataLength + 1);
+     if (tmpData == 0) return;
+     
+-    cnt -= strlcpy((char *)tmpData, (const char *)bootCommandData, cnt);
++    cnt -= (UInt32) strlcpy((char *)tmpData, (const char *)bootCommandData, cnt);
+     strlcat((char *)tmpData, (const char *)bootArgsData, cnt);
+     
+     bootCommand = OSString::withCString((const char *)tmpData);
+@@ -1275,7 +1275,7 @@ bool IODTNVRAM::searchNVRAMProperty(IONVRAMDescriptor *hdr, UInt32 *where)
+       *where = offset;
+       return true;
+     }
+-    offset += sizeof(NVRAMProperty);
++    offset += (UInt32) sizeof(NVRAMProperty);
+   }
+   
+   if ((nvEnd + sizeof(NVRAMProperty)) <= kIODTNVRAMNameRegistrySize)
+@@ -1314,7 +1314,7 @@ IOReturn IODTNVRAM::readNVRAMPropertyType0(IORegistryEntry *entry,
+     
+     length = prop->dataLength;
+     if (length > kMaxNVDataLength) length = kMaxNVDataLength;
+-    *value = OSData::withBytes(prop->data, length);
++    *value = OSData::withBytes(prop->data, (unsigned int) length);
+     
+     if ((*name != 0) && (*value != 0)) return kIOReturnSuccess;
+     else return kIOReturnNoMemory;
+@@ -1429,7 +1429,7 @@ OSData * IODTNVRAM::escapeDataToData(OSData * value)
+   wherePtr = (const UInt8 *) value->getBytesNoCopy();
+   endPtr = wherePtr + value->getLength();
+ 
+-  result = OSData::withCapacity(endPtr - wherePtr);
++  result = OSData::withCapacity((unsigned int) (endPtr - wherePtr));
+   if (!result)
+     return result;
+ 
+@@ -1508,7 +1508,7 @@ IOReturn IODTNVRAM::readNVRAMPropertyType1(IORegistryEntry *entry,
+         if (!appleProp || !resultName) {
+           resultName     = nvName;
+           resultValue    = startPtr;
+-          resultValueLen = wherePtr - startPtr - 1;
++          resultValueLen = (UInt32) (wherePtr - startPtr - 1);
+         }
+         if (!appleProp)
+           break;
+@@ -1576,9 +1576,9 @@ IOReturn IODTNVRAM::writeNVRAMPropertyType1(IORegistryEntry *entry,
+           if ((settingAppleProp && propName->isEqualTo(nvName))
+            || (!settingAppleProp && !IsApplePropertyName(nvName))) {
+              // delete old property (nvPath -> wherePtr)
+-             data = OSData::withBytes(propStart, nvPath - propStart);
++             data = OSData::withBytes(propStart, (unsigned int) (nvPath - propStart));
+              if (data)
+-               ok &= data->appendBytes(wherePtr, endPtr - wherePtr);
++               ok &= data->appendBytes(wherePtr, (unsigned int) (endPtr - wherePtr));
+              break;
+           }
+         }
+@@ -1633,7 +1633,7 @@ IOReturn IODTNVRAM::writeNVRAMPropertyType1(IORegistryEntry *entry,
+ 					comp = name;
+ 				}
+ 			}
+-			ok &= data->appendBytes(comp, strlen(comp));
++			ok &= data->appendBytes(comp, (unsigned int) strlen(comp));
+ 		}
+ 		ok &= data->appendByte(0, 1);
+ 		array->release();
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+index 3ccda1a..3256444 100644
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -594,7 +594,7 @@ sysctl_sleepwaketime SYSCTL_HANDLER_ARGS
+     return sysctl_io_opaque(req, &t, sizeof(t), NULL);
+   } else {
+     struct user32_timeval t;
+-    t.tv_sec = swt->tv_sec;
++    t.tv_sec = (user32_time_t) swt->tv_sec;
+     t.tv_usec = swt->tv_usec;
+     return sysctl_io_opaque(req, &t, sizeof(t), NULL);
+   }
+@@ -1120,7 +1120,7 @@ void IOPMrootDomain::aggressivenessChanged( void )
+             changePowerStateToPriv(ON_STATE);
+             if (idleSeconds)
+             {
+-                startIdleSleepTimer( idleSeconds );
++                startIdleSleepTimer( (uint32_t) idleSeconds );
+             }
+         }
+         else
+@@ -1141,12 +1141,12 @@ void IOPMrootDomain::aggressivenessChanged( void )
+                 {
+                     SUB_ABSOLUTETIME(&now, &wranglerSleepTime);
+                     absolutetime_to_nanoseconds(now, &nanos);
+-                    minutesSinceDisplaySleep = nanos / (60000000000ULL);
++                    minutesSinceDisplaySleep = (uint32_t) (nanos / (60000000000ULL));
+                 }
+ 
+                 if (extraSleepDelay > minutesSinceDisplaySleep)
+                 {
+-                    sleepDelay = extraSleepDelay - minutesSinceDisplaySleep;
++                    sleepDelay = (uint32_t) (extraSleepDelay - minutesSinceDisplaySleep);
+                 }
+                 else
+                 {
+@@ -1230,7 +1230,7 @@ IOReturn IOPMrootDomain::setAggressiveness(
+                 (entry->data.record.type == type) &&
+                 ((entry->options & kAggressivesOptionQuickSpindownMask) == 0))
+             {
+-                entry->data.record.value = value;
++                entry->data.record.value = (uint32_t) value;
+                 found = true;
+                 break;
+             }
+@@ -1310,7 +1310,7 @@ IOReturn IOPMrootDomain::getAggressiveness (
+         AggressivesRecord * record;
+         int                 i, count;
+ 
+-        count  = aggressivesData->getLength() / sizeof(AggressivesRecord);
++        count  = (int) (aggressivesData->getLength() / sizeof(AggressivesRecord));
+         record = (AggressivesRecord *) aggressivesData->getBytesNoCopy();
+ 
+         for (i = 0; i < count; i++, record++)
+@@ -1413,7 +1413,7 @@ void IOPMrootDomain::handleAggressivesRequests( void )
+         goto unlock_done;
+ 
+     gAggressivesState |= kAggressivesStateBusy;
+-    count = aggressivesData->getLength() / sizeof(AggressivesRecord);
++    count = (int) (aggressivesData->getLength() / sizeof(AggressivesRecord));
+     start = (AggressivesRecord *) aggressivesData->getBytesNoCopy();
+ 
+     do
+@@ -1489,7 +1489,7 @@ void IOPMrootDomain::handleAggressivesRequests( void )
+                         aggressivesData->appendBytes(&newRecord, sizeof(newRecord));
+ 
+                         // OSData may have switched to another (larger) buffer.
+-                        count = aggressivesData->getLength() / sizeof(AggressivesRecord);
++                        count = (int) (aggressivesData->getLength() / sizeof(AggressivesRecord));
+                         start = (AggressivesRecord *) aggressivesData->getBytesNoCopy();
+                         broadcast = true;
+                     }
+@@ -3483,7 +3483,7 @@ IOReturn IOPMrootDomain::requestPowerDomainState (
+             if (idleSeconds)
+             {
+                 // stay awake for at least idleSeconds
+-                startIdleSleepTimer(idleSeconds);        
++                startIdleSleepTimer( (uint32_t) idleSeconds );        
+             }
+         }
+         else if (!extraSleepDelay && !idleSleepTimerPending)
+@@ -3820,7 +3820,7 @@ void IOPMrootDomain::tellNoChangeDown( unsigned long stateNum )
+     {
+         // stay awake for at least idleSeconds
+         sleepASAP = false;
+-        startIdleSleepTimer(idleSeconds);
++        startIdleSleepTimer( (uint32_t) idleSeconds );
+     }
+     DLOG("kIOMessageSystemWillNotSleep (%d)\n", gMessageClientType);
+     return tellClients(kIOMessageSystemWillNotSleep, clientMessageFilter);
+@@ -3864,7 +3864,7 @@ void IOPMrootDomain::tellChangeUp( unsigned long stateNum )
+             {
+                 // stay awake for at least idleSeconds
+                 sleepASAP = false;
+-                startIdleSleepTimer(idleSeconds);
++                startIdleSleepTimer( (uint32_t) idleSeconds );
+             }
+             DLOG("kIOMessageSystemWillPowerOn (%d)\n", gMessageClientType);
+             tellClients(kIOMessageSystemWillPowerOn, clientMessageFilter);
+@@ -4478,7 +4478,7 @@ IOReturn IOPMrootDomain::displayWranglerNotification(
+     if (!gRootDomain)
+         return kIOReturnUnsupported;
+ 
+-    displayPowerState = params->stateNumber;
++    displayPowerState = (uint32_t) params->stateNumber;
+     DLOG("DisplayWrangler message 0x%x, new power state %d\n",
+               (uint32_t) messageType, displayPowerState);
+ 
+@@ -4511,7 +4511,7 @@ IOReturn IOPMrootDomain::displayWranglerNotification(
+ 
+             if ( gRootDomain->extraSleepDelay )
+             {
+-                gRootDomain->startIdleSleepTimer(gRootDomain->extraSleepDelay * 60);            
++                gRootDomain->startIdleSleepTimer((uint32_t) (gRootDomain->extraSleepDelay * 60));            
+             }
+             else if ( gRootDomain->sleepSlider )
+             {
+@@ -5123,7 +5123,7 @@ void PMHaltWorker::work( PMHaltWorker * me )
+ 			me->timeout   = false;
+ 			IOLockUnlock(me->lock);
+ 
+-			service->systemWillShutdown( gPMHaltEvent );
++			service->systemWillShutdown( (IOOptionBits) gPMHaltEvent );
+ 
+ 			// Wait for driver acknowledgement
+ 			IOLockLock(me->lock);
+diff --git a/iokit/Kernel/IORegistryEntry.cpp b/iokit/Kernel/IORegistryEntry.cpp
+index e41a94b..dc4f835 100644
+--- a/iokit/Kernel/IORegistryEntry.cpp
++++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -967,9 +967,9 @@ bool IORegistryEntry::getPathComponent( char * path, int * length,
+     maxLength = *length;
+ 
+     compName = getName( plane );
+-    len = strlen( compName );
++    len = (int) strlen( compName );
+     if( (loc = getLocation( plane )))
+-	locLen = 1 + strlen( loc );
++	locLen = 1 + (int) strlen( loc );
+     else
+ 	locLen = 0;
+ 
+@@ -1235,7 +1235,7 @@ IORegistryEntry * IORegistryEntry::fromPath(
+ 
+ 	if( opath && length) {
+             // copy out residual path
+-	    len2 = strlen( path );
++	    len2 = (int) strlen( path );
+ 	    if( (len + len2) < *length)
+                 strlcpy( opath + len, path, len2 + 1 );
+ 	    *length = (len + len2);
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 1a28626..3e2644a 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1830,7 +1830,7 @@ void IOService::terminateThread( void * arg, wait_result_t waitResult )
+     IOLockLock( gJobsLock );
+ 
+     while (gIOTerminateWork)
+-	terminateWorker( (uintptr_t) arg );
++	terminateWorker( (IOOptionBits) (uintptr_t) arg );
+ 
+     thread_deallocate(gIOTerminateThread);
+     gIOTerminateThread = 0;
+@@ -4986,7 +4986,7 @@ IOReturn IOService::resolveInterrupt(IOService *nub, int source)
+     
+     bzero(interruptSources, numSources * sizeof(IOInterruptSource));
+     
+-    nub->_numInterruptSources = numSources;
++    nub->_numInterruptSources = (int) numSources;
+     nub->_interruptSources = interruptSources;
+     return kIOReturnSuccess;
+   }
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+index fcecfbf..4975f5e 100644
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -878,7 +878,7 @@ void IOService::addPowerChild1 ( IOPMRequest * request )
+ 
+ 	if (tempDesire && (IS_PM_ROOT() || (fMaxCapability >= tempDesire)))
+ 	{
+-		adjustPowerState(tempDesire);
++		adjustPowerState((uint32_t) tempDesire);
+ 	}
+ }
+ 
+@@ -932,7 +932,7 @@ void IOService::addPowerChild2 ( IOPMRequest * request )
+         // initially change into the state we are already in
+         tempDesire = fControllingDriver->initialPowerStateForDomainState(fParentsCurrentPowerFlags);
+         fPreviousRequest = 0xffffffff;
+-        adjustPowerState(tempDesire);
++        adjustPowerState((uint32_t) tempDesire);
+     }
+ 
+ #if ROOT_DOMAIN_RUN_STATES
+@@ -1191,7 +1191,7 @@ void IOService::handleRegisterPowerDriver ( IOPMRequest * request )
+                     uint32_t powerState = getPowerStateForClient(client);
+                     if (powerState >= numberOfStates)
+                     {
+-                        updatePowerClient(client, numberOfStates - 1);
++                        updatePowerClient(client, (uint32_t) (numberOfStates - 1));
+                     }
+                 }
+                 iter->release();
+@@ -1204,7 +1204,7 @@ void IOService::handleRegisterPowerDriver ( IOPMRequest * request )
+ 			fMaxCapability = fControllingDriver->maxCapabilityForDomainState(fParentsCurrentPowerFlags);
+ 			// initially change into the state we are already in
+ 			tempDesire = fControllingDriver->initialPowerStateForDomainState(fParentsCurrentPowerFlags);
+-			adjustPowerState(tempDesire);
++			adjustPowerState((uint32_t) tempDesire);
+ 		}
+ 	}
+ 	else
+@@ -2130,7 +2130,7 @@ IOPMPowerFlags IOService::currentCapability ( void )
+ IOReturn IOService::changePowerStateTo ( unsigned long ordinal )
+ {
+     OUR_PMLog(kPMLogChangeStateTo, ordinal, 0);
+-    return requestPowerState( gIOPMPowerClientDriver, ordinal );
++    return requestPowerState( gIOPMPowerClientDriver, (uint32_t) ordinal );
+ }
+ 
+ //*********************************************************************************
+@@ -2144,7 +2144,7 @@ IOReturn IOService::changePowerStateTo ( unsigned long ordinal )
+ IOReturn IOService::changePowerStateToPriv ( unsigned long ordinal )
+ {
+     OUR_PMLog(kPMLogChangeStateToPriv, ordinal, 0);
+-    return requestPowerState( gIOPMPowerClientDevice, ordinal );
++    return requestPowerState( gIOPMPowerClientDevice, (uint32_t) ordinal );
+ }
+ 
+ //*********************************************************************************
+@@ -2185,7 +2185,7 @@ IOReturn IOService::changePowerStateWithOverrideTo ( unsigned long ordinal )
+ 	{
+ 		fTempClampPowerState = max(fTempClampPowerState, ordinal);
+ 		fTempClampCount++;
+-        fOverrideMaxPowerState = ordinal;
++        fOverrideMaxPowerState = (uint32_t) ordinal;
+ 		request->fArg2 = (void *) true;
+ 	}
+ 
+@@ -2253,7 +2253,7 @@ void IOService::handleRequestPowerState ( IOPMRequest * request )
+ 	}
+ 
+ 	if (fNumberOfPowerStates && (state >= fNumberOfPowerStates))
+-		state = fNumberOfPowerStates - 1;
++		state = (uint32_t) (fNumberOfPowerStates - 1);
+ 
+     // Override from changePowerStateWithOverrideTo() persists until
+     // the next "device" power request, such as changePowerStateToPriv().
+@@ -2357,7 +2357,7 @@ void IOService::computeDesiredState ( unsigned long localClamp )
+                 if (connection->childHasRequestedPower())
+                     hasChildren = true;
+                 if (connection->getDesiredDomainState() > desiredState)
+-                    desiredState = connection->getDesiredDomainState();
++                    desiredState = (uint32_t) connection->getDesiredDomainState();
+             }
+         }
+         iter->release();
+@@ -2401,8 +2401,8 @@ void IOService::computeDesiredState ( unsigned long localClamp )
+ 
+     // Factor in the temporary power desires.
+ 
+-    newPowerState = max(newPowerState, localClamp);
+-    newPowerState = max(newPowerState, fTempClampPowerState);
++    newPowerState = (uint32_t) max(newPowerState, localClamp);
++    newPowerState = (uint32_t) max(newPowerState, fTempClampPowerState);
+ 
+     // Limit check against max power override.
+ 
+@@ -2411,7 +2411,7 @@ void IOService::computeDesiredState ( unsigned long localClamp )
+     // Limit check against number of power states.
+ 
+     if (newPowerState >= fNumberOfPowerStates)
+-        newPowerState = fNumberOfPowerStates - 1;
++        newPowerState = (uint32_t) (fNumberOfPowerStates - 1);
+ 
+     fDesiredPowerState = newPowerState;
+ 
+@@ -2547,7 +2547,7 @@ void IOService::handleActivityTickle ( IOPMRequest * request )
+ 	{
+ 		// Power drop due to idle timer expiration.
+ 		// Do not allow idle timer to reduce power below tickle power.		
+-		ticklePowerState = fDeviceDesire - 1;
++		ticklePowerState = (uint32_t) (fDeviceDesire - 1);
+ 		adjustPower = true;
+ 	}
+ 
+@@ -2640,7 +2640,7 @@ void IOService::start_PM_idle_timer ( void )
+     clock_get_uptime(&uptime);
+     
+     // Subclasses may modify idle sleep algorithm
+-    idle_in = nextIdleTimeout(uptime, fDeviceActiveTimestamp, fCurrentPowerState);
++    idle_in = nextIdleTimeout(uptime, fDeviceActiveTimestamp, (unsigned int) fCurrentPowerState);
+ 
+     // Check for out-of range responses
+     if (idle_in > maxTimeout)
+@@ -2648,9 +2648,9 @@ void IOService::start_PM_idle_timer ( void )
+         // use standard implementation
+         idle_in = IOService::nextIdleTimeout(uptime,
+                         fDeviceActiveTimestamp,
+-                        fCurrentPowerState);
++                        (unsigned int) fCurrentPowerState);
+     } else if (idle_in < minTimeout) {
+-        idle_in = fIdleTimerPeriod;
++        idle_in = (SInt32) fIdleTimerPeriod;
+     }
+ 
+     IOLockUnlock(fActivityLock);
+@@ -2771,7 +2771,7 @@ UInt32 IOService::getPowerState ( void )
+     if (!initialized)
+         return 0;
+ 
+-    return fCurrentPowerState;
++    return (uint32_t) fCurrentPowerState;
+ }
+ 
+ #ifndef __LP64__
+@@ -3003,7 +3003,7 @@ bool IOService::notifyInterestedDrivers ( void )
+ 
+     fHeadNotePendingAcks = 0;
+ 
+-	count = list->numberOfItems();
++	count = (uint32_t) list->numberOfItems();
+ 	if (!count)
+ 		goto done;	// no interested drivers
+ 
+@@ -3444,7 +3444,7 @@ bool IOService::notifyChild ( IOPowerConnection * theNub, bool is_prechange )
+ 	fHeadNotePendingAcks++;
+     theNub->setAwaitingAck(true);
+ 
+-    requestArg2 = fHeadNoteFlags;
++    requestArg2 = (uint32_t) fHeadNoteFlags;
+     if (fHeadNotePowerState < fCurrentPowerState)
+         requestArg2 |= kIOPMDomainPowerDrop;
+ 
+@@ -4925,7 +4925,7 @@ void IOService::pmTellClientWithResponse ( OSObject * object, void * arg )
+                 // so note its time requirement
+                 if ( context->maxTimeRequested < notify.returnValue ) 
+                 {
+-                    context->maxTimeRequested = notify.returnValue;
++                    context->maxTimeRequested = (uint32_t) notify.returnValue;
+                 }
+             }
+         }
+@@ -5283,7 +5283,7 @@ unsigned long IOService::maxCapabilityForDomainState ( IOPMPowerFlags domainStat
+    {
+        return 0;
+    }
+-   for ( i = fNumberOfPowerStates - 1; i >= 0; i-- )
++   for ( i = (int) fNumberOfPowerStates - 1; i >= 0; i-- )
+    {
+        if ( (domainState & fPowerStates[i].inputPowerRequirement) ==
+ 			               fPowerStates[i].inputPowerRequirement )
+@@ -5310,7 +5310,7 @@ unsigned long IOService::initialPowerStateForDomainState ( IOPMPowerFlags domain
+     {
+         return 0;
+     }
+-    for ( i = fNumberOfPowerStates - 1; i >= 0; i-- )
++    for ( i = (int) fNumberOfPowerStates - 1; i >= 0; i-- )
+     {
+         if ( (domainState & fPowerStates[i].inputPowerRequirement) ==
+ 			fPowerStates[i].inputPowerRequirement )
+@@ -5337,7 +5337,7 @@ unsigned long IOService::powerStateForDomainState ( IOPMPowerFlags domainState )
+     {
+         return 0;
+     }
+-    for ( i = fNumberOfPowerStates - 1; i >= 0; i-- )
++    for ( i = (int) fNumberOfPowerStates - 1; i >= 0; i-- )
+     {
+         if ( (domainState & fPowerStates[i].inputPowerRequirement) ==
+ 			fPowerStates[i].inputPowerRequirement )
+diff --git a/iokit/Kernel/IOSharedDataQueue.cpp b/iokit/Kernel/IOSharedDataQueue.cpp
+index 7fb3af4..363d84e 100644
+--- a/iokit/Kernel/IOSharedDataQueue.cpp
++++ b/iokit/Kernel/IOSharedDataQueue.cpp
+@@ -168,12 +168,12 @@ Boolean IOSharedDataQueue::dequeue(void *data, UInt32 *dataSize)
+ 				((headOffset + headSize + DATA_QUEUE_ENTRY_HEADER_SIZE) > queueSize)) {
+                 entry           = dataQueue->queue;
+                 entrySize       = entry->size;
+-                newHeadOffset   = entrySize + DATA_QUEUE_ENTRY_HEADER_SIZE;
++                newHeadOffset   = (UInt32) (entrySize + DATA_QUEUE_ENTRY_HEADER_SIZE);
+             // else it is at the end
+             } else {
+                 entry           = head;
+                 entrySize       = entry->size;
+-                newHeadOffset   = headOffset + entrySize + DATA_QUEUE_ENTRY_HEADER_SIZE;
++                newHeadOffset   = (UInt32) (headOffset + entrySize + DATA_QUEUE_ENTRY_HEADER_SIZE);
+             }
+         }
+ 
+diff --git a/iokit/Kernel/IOStringFuncs.c b/iokit/Kernel/IOStringFuncs.c
+index 548e980..c5bd55d 100644
+--- a/iokit/Kernel/IOStringFuncs.c
++++ b/iokit/Kernel/IOStringFuncs.c
+@@ -177,7 +177,7 @@ strtol(const char *nptr, char **endptr, int base)
+ 	 * overflow.
+ 	 */
+ 	cutoff = neg ? -(unsigned long)LONG_MIN : LONG_MAX;
+-	cutlim = cutoff % (unsigned long)base;
++	cutlim = (int) (cutoff % (unsigned long)base);
+ 	cutoff /= (unsigned long)base;
+ 	for (acc = 0, any = 0;; c = *s++) {
+ 		if (isdigit(c))
+@@ -249,7 +249,7 @@ strtoul(const char *nptr, char **endptr, int base)
+ 	if (base == 0)
+ 		base = c == '0' ? 8 : 10;
+ 	cutoff = (unsigned long)ULONG_MAX / (unsigned long)base;
+-	cutlim = (unsigned long)ULONG_MAX % (unsigned long)base;
++	cutlim = (int) ((unsigned long)ULONG_MAX % (unsigned long)base);
+ 	for (acc = 0, any = 0;; c = *s++) {
+ 		if (isdigit(c))
+ 			c -= '0';
+@@ -348,7 +348,7 @@ strtoq(const char *nptr, char **endptr, int base)
+ 	 */
+ 	qbase = (unsigned)base;
+ 	cutoff = neg ? -(u_quad_t)QUAD_MIN : QUAD_MAX;
+-	cutlim = cutoff % qbase;
++	cutlim = (int) (cutoff % qbase);
+ 	cutoff /= qbase;
+ 	for (acc = 0, any = 0;; c = *s++) {
+ 		if (isdigit(c))
+@@ -430,7 +430,7 @@ strtouq(const char *nptr,
+ 		base = c == '0' ? 8 : 10;
+ 	qbase = (unsigned)base;
+ 	cutoff = (u_quad_t)UQUAD_MAX / qbase;
+-	cutlim = (u_quad_t)UQUAD_MAX % qbase;
++	cutlim = (int) ((u_quad_t)UQUAD_MAX % qbase);
+ 	for (acc = 0, any = 0;; c = *s++) {
+ 		if (isdigit(c))
+ 			c -= '0';
+@@ -490,7 +490,7 @@ char *
+ strncat(char *s1, const char *s2, unsigned long n)
+ {
+ 	char *os1;
+-	int i = n;
++	long i = n;
+ 
+ 	os1 = s1;
+ 	while (*s1++)
+diff --git a/iokit/Kernel/IOSubMemoryDescriptor.cpp b/iokit/Kernel/IOSubMemoryDescriptor.cpp
+index 3e06210..e6b76ca 100644
+--- a/iokit/Kernel/IOSubMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOSubMemoryDescriptor.cpp
+@@ -124,7 +124,7 @@ IOSubMemoryDescriptor::getPhysicalSegment(IOByteCount offset, IOByteCount * leng
+     address = _parent->getPhysicalSegment( offset + _start, &actualLength, options );
+ 
+     if( address && length)
+-	*length = min( _length - offset, actualLength );
++	*length = ((_length - offset) < actualLength) ? (_length - offset) : actualLength;
+ 
+     return( address );
+ }
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 084471c..7486b13 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -556,7 +556,7 @@ bool IOServiceUserNotification::init( mach_port_t port, natural_t type,
+     pingMsg->msgHdr.msgh_bits 		= MACH_MSGH_BITS(
+                                             MACH_MSG_TYPE_COPY_SEND /*remote*/,
+                                             MACH_MSG_TYPE_MAKE_SEND /*local*/);
+-    pingMsg->msgHdr.msgh_size 		= msgSize;
++    pingMsg->msgHdr.msgh_size 		= (mach_msg_size_t) msgSize;
+     pingMsg->msgHdr.msgh_id		= kOSNotificationMessageID;
+ 
+     pingMsg->notifyHeader.size = 0;
+@@ -694,7 +694,7 @@ bool IOServiceMessageUserNotification::init( mach_port_t port, natural_t type,
+ 					|  MACH_MSGH_BITS(
+                                             MACH_MSG_TYPE_COPY_SEND /*remote*/,
+                                             MACH_MSG_TYPE_MAKE_SEND /*local*/);
+-    pingMsg->msgHdr.msgh_size 		= msgSize;
++    pingMsg->msgHdr.msgh_size 		= (mach_msg_size_t) msgSize;
+     pingMsg->msgHdr.msgh_id		= kOSNotificationMessageID;
+ 
+     pingMsg->msgBody.msgh_descriptor_count = 1;
+@@ -703,7 +703,7 @@ bool IOServiceMessageUserNotification::init( mach_port_t port, natural_t type,
+     pingMsg->ports[0].disposition 	= MACH_MSG_TYPE_MAKE_SEND;
+     pingMsg->ports[0].type 		= MACH_MSG_PORT_DESCRIPTOR;
+ 
+-    pingMsg->notifyHeader.size 		= extraSize;
++    pingMsg->notifyHeader.size 		= (natural_t) extraSize;
+     pingMsg->notifyHeader.type 		= type;
+     bcopy( reference, pingMsg->notifyHeader.reference, referenceSize );
+ 
+@@ -767,10 +767,10 @@ IOReturn IOServiceMessageUserNotification::handler( void * ref,
+             argSize = kIOUserNotifyMaxMessageSize;
+         bcopy( messageArgument, data->messageArgument, argSize );
+     }
+-    pingMsg->msgHdr.msgh_size = msgSize - pingMsg->notifyHeader.size
++    pingMsg->msgHdr.msgh_size = (mach_msg_size_t) (msgSize - pingMsg->notifyHeader.size
+         + sizeof( IOServiceInterestContent64 )
+         - sizeof( data->messageArgument)
+-        + argSize;
++        + argSize);
+ 
+     providerPort = iokit_port_for_object( provider, IKOT_IOKIT_OBJECT );
+     pingMsg->ports[0].name = providerPort;
+@@ -811,10 +811,15 @@ void IOUserClient::setAsyncReference(OSAsyncReference asyncRef,
+                                      mach_port_t wakePort,
+                                      void *callback, void *refcon)
+ {
+-    asyncRef[kIOAsyncReservedIndex]      = ((uintptr_t) wakePort) 
+-					 | (kIOUCAsync0Flags & asyncRef[kIOAsyncReservedIndex]);
+-    asyncRef[kIOAsyncCalloutFuncIndex]   = (uintptr_t) callback;
+-    asyncRef[kIOAsyncCalloutRefconIndex] = (uintptr_t) refcon;
++#ifdef __LP64__
++    // the words of this reference have 32 bits: a port of the kernel is a pointer
++    if (((uintptr_t) wakePort | (uintptr_t) callback | (uintptr_t) refcon) >> 32)
++	panic("IOUserClient::setAsyncReference: use setAsyncReference64");
++#endif
++    asyncRef[kIOAsyncReservedIndex]      = (natural_t) (((uintptr_t) wakePort) 
++					 | (kIOUCAsync0Flags & asyncRef[kIOAsyncReservedIndex]));
++    asyncRef[kIOAsyncCalloutFuncIndex]   = (natural_t) (uintptr_t) callback;
++    asyncRef[kIOAsyncCalloutRefconIndex] = (natural_t) (uintptr_t) refcon;
+ }
+ 
+ void IOUserClient::setAsyncReference64(OSAsyncReference64 asyncRef,
+@@ -1206,10 +1211,10 @@ IOReturn IOUserClient::sendAsyncResult64(OSAsyncReference64 reference,
+     if (kIOUCAsync64Flag & reference[0])
+     {
+ 	replyMsg.msgHdr.msgh_size =
+-	    sizeof(replyMsg.msgHdr) + sizeof(replyMsg.m.msg64) 
+-	    - (kMaxAsyncArgs - numArgs) * sizeof(io_user_reference_t);
+-	replyMsg.m.msg64.notifyHdr.size = sizeof(IOAsyncCompletionContent)
+-					+ numArgs * sizeof(io_user_reference_t);
++	    (mach_msg_size_t) (sizeof(replyMsg.msgHdr) + sizeof(replyMsg.m.msg64) 
++	    - (kMaxAsyncArgs - numArgs) * sizeof(io_user_reference_t));
++	replyMsg.m.msg64.notifyHdr.size = (natural_t) (sizeof(IOAsyncCompletionContent)
++					+ numArgs * sizeof(io_user_reference_t));
+ 	replyMsg.m.msg64.notifyHdr.type = kIOAsyncCompletionNotificationType;
+ 	bcopy(reference, replyMsg.m.msg64.notifyHdr.reference, sizeof(OSAsyncReference64));
+ 
+@@ -1222,11 +1227,11 @@ IOReturn IOUserClient::sendAsyncResult64(OSAsyncReference64 reference,
+ 	unsigned int idx;
+ 
+ 	replyMsg.msgHdr.msgh_size =
+-	    sizeof(replyMsg.msgHdr) + sizeof(replyMsg.m.msg32)
+-	    - (kMaxAsyncArgs - numArgs) * sizeof(uint32_t);
++	    (mach_msg_size_t) (sizeof(replyMsg.msgHdr) + sizeof(replyMsg.m.msg32)
++	    - (kMaxAsyncArgs - numArgs) * sizeof(uint32_t));
+ 
+-	replyMsg.m.msg32.notifyHdr.size = sizeof(IOAsyncCompletionContent)
+-					+ numArgs * sizeof(uint32_t);
++	replyMsg.m.msg32.notifyHdr.size = (natural_t) (sizeof(IOAsyncCompletionContent)
++					+ numArgs * sizeof(uint32_t));
+ 	replyMsg.m.msg32.notifyHdr.type = kIOAsyncCompletionNotificationType;
+ 
+ 	for (idx = 0; idx < kOSAsyncRefCount; idx++)
+@@ -1569,7 +1574,7 @@ static kern_return_t internal_io_service_add_notification(
+ 
+         userNotify = new IOServiceUserNotification;
+ 
+-        if( userNotify && !userNotify->init( port, userMsgType,
++        if( userNotify && !userNotify->init( port, (natural_t) userMsgType,
+                                              reference, referenceSize, client64)) {
+             userNotify->release();
+             userNotify = 0;
+@@ -2047,7 +2052,7 @@ kern_return_t is_io_registry_entry_get_property_bytes(
+ 	bytes = str->getCStringNoCopy();
+ 
+     } else if( (boo = OSDynamicCast( OSBoolean, obj ))) {
+-	len = boo->isTrue() ? sizeof("Yes") : sizeof("No");
++	len = (unsigned int) (boo->isTrue() ? sizeof("Yes") : sizeof("No"));
+ 	bytes = boo->isTrue() ? "Yes" : "No";
+ 
+     } else if( (off = OSDynamicCast( OSNumber, obj ))) {
+@@ -2056,7 +2061,7 @@ kern_return_t is_io_registry_entry_get_property_bytes(
+ 	bytes = &offsetBytes;
+ #ifdef __BIG_ENDIAN__
+ 	bytes = (const void *)
+-		(((UInt32) bytes) + (sizeof( UInt64) - len));
++		(((uintptr_t) bytes) + (sizeof( UInt64) - len));
+ #endif
+ 
+     } else
+@@ -2102,7 +2107,7 @@ kern_return_t is_io_registry_entry_get_property(
+ 
+     if( obj->serialize( s )) {
+         len = s->getLength();
+-        *propertiesCnt = len;
++        *propertiesCnt = (mach_msg_type_number_t) len;
+         err = copyoutkdata( s->text(), len, properties );
+ 
+     } else
+@@ -2144,7 +2149,7 @@ kern_return_t is_io_registry_entry_get_property_recursively(
+ 
+     if( obj->serialize( s )) {
+         len = s->getLength();
+-        *propertiesCnt = len;
++        *propertiesCnt = (mach_msg_type_number_t) len;
+         err = copyoutkdata( s->text(), len, properties );
+ 
+     } else
+@@ -2175,7 +2180,7 @@ kern_return_t is_io_registry_entry_get_properties(
+ 
+     if( entry->serializeProperties( s )) {
+         len = s->getLength();
+-        *propertiesCnt = len;
++        *propertiesCnt = (mach_msg_type_number_t) len;
+         err = copyoutkdata( s->text(), len, properties );
+ 
+     } else
+@@ -2733,6 +2738,14 @@ kern_return_t is_io_connect_method
+     args.structureOutput = inband_output;
+     args.structureOutputSize = *inband_outputCnt;
+ 
++    if (ool_output && (*ool_output_size > 0xffffffffU))
++    {
++	// what a method returns is counted in 32 bits
++	if (inputMD)
++	    inputMD->release();
++	return (kIOReturnBadArgument);
++    }
++
+     if (ool_output)
+     {
+ 	outputMD = IOMemoryDescriptor::withAddressRange(ool_output, *ool_output_size, 
+@@ -2740,7 +2753,7 @@ kern_return_t is_io_connect_method
+     }
+ 
+     args.structureOutputDescriptor = outputMD;
+-    args.structureOutputDescriptorSize = *ool_output_size;
++    args.structureOutputDescriptorSize = (uint32_t) *ool_output_size;
+ 
+     ret = client->externalMethod( selector, &args );
+ 
+@@ -2814,6 +2827,14 @@ kern_return_t is_io_connect_async_method
+     args.structureOutput = inband_output;
+     args.structureOutputSize = *inband_outputCnt;
+ 
++    if (ool_output && (*ool_output_size > 0xffffffffU))
++    {
++	// what a method returns is counted in 32 bits
++	if (inputMD)
++	    inputMD->release();
++	return (kIOReturnBadArgument);
++    }
++
+     if (ool_output)
+     {
+ 	outputMD = IOMemoryDescriptor::withAddressRange(ool_output, *ool_output_size,
+@@ -2821,7 +2842,7 @@ kern_return_t is_io_connect_async_method
+     }
+ 
+     args.structureOutputDescriptor = outputMD;
+-    args.structureOutputDescriptorSize = *ool_output_size;
++    args.structureOutputDescriptorSize = (uint32_t) *ool_output_size;
+ 
+     ret = client->externalMethod( selector, &args );
+ 
+@@ -3954,7 +3975,7 @@ kern_return_t is_io_catalog_get_data(
+             kr = vm_map_copyin(kernel_map, (vm_map_address_t)data,
+ 			       (vm_map_size_t)size, true, &copy);
+             *outData = (char *)copy;
+-            *outDataCount = size;
++            *outDataCount = (mach_msg_type_number_t) size;
+         }
+     }
+ 
+@@ -4205,7 +4226,7 @@ IOReturn IOUserClient::externalMethod( uint32_t selector, IOExternalMethodArgume
+ 	}
+     }
+ 
+-    args->structureOutputSize = structureOutputSize;
++    args->structureOutputSize = (uint32_t) structureOutputSize;
+ 
+     return (err);
+ }
+diff --git a/iokit/Kernel/WKdm.h b/iokit/Kernel/WKdm.h
+index fc73454..9f525f0 100644
+--- a/iokit/Kernel/WKdm.h
++++ b/iokit/Kernel/WKdm.h
+@@ -68,11 +68,11 @@ typedef unsigned int WK_word;
+ 
+ /* the next few are used during compression to write the header */
+ #define SET_QPOS_AREA_START(compr_dest_buf,qpos_start_addr)  \
+-        (compr_dest_buf[1] = qpos_start_addr - compr_dest_buf)
++        (compr_dest_buf[1] = (WK_word) (qpos_start_addr - compr_dest_buf))
+ #define SET_LOW_BITS_AREA_START(compr_dest_buf,lb_start_addr) \
+-        (compr_dest_buf[2] = lb_start_addr - compr_dest_buf)
++        (compr_dest_buf[2] = (WK_word) (lb_start_addr - compr_dest_buf))
+ #define SET_LOW_BITS_AREA_END(compr_dest_buf,lb_end_addr) \
+-        (compr_dest_buf[3] = lb_end_addr - compr_dest_buf)
++        (compr_dest_buf[3] = (WK_word) (lb_end_addr - compr_dest_buf))
+ 
+ /* the next few are only use during decompression to read the header */
+ #define TAGS_AREA_START(decomp_src_buf)       \
+diff --git a/iokit/Kernel/WKdmCompress.c b/iokit/Kernel/WKdmCompress.c
+index c584773..c7d566a 100644
+--- a/iokit/Kernel/WKdmCompress.c
++++ b/iokit/Kernel/WKdmCompress.c
+@@ -245,7 +245,7 @@ WKdm_compress (WK_word* src_buf,
+    */
+ 
+   {
+-    unsigned int num_bytes_to_pack = next_qp - (char *) tempQPosArray;
++    unsigned int num_bytes_to_pack = (unsigned int) (next_qp - (char *) tempQPosArray);
+     unsigned int num_packed_words = (num_bytes_to_pack + 7) >> 3; // ceil((double) num_bytes_to_pack / 8);
+     unsigned int num_source_words = num_packed_words * 2;
+     WK_word* endQPosArray = tempQPosArray + num_source_words;
+@@ -296,7 +296,7 @@ WKdm_compress (WK_word* src_buf,
+ 
+   {
+     unsigned int num_tenbits_to_pack =
+-      next_low_bits - tempLowBitsArray;
++      (unsigned int) (next_low_bits - tempLowBitsArray);
+     unsigned int num_packed_words = (num_tenbits_to_pack + 2) / 3; //ceil((double) num_tenbits_to_pack / 3);
+     unsigned int num_source_words = num_packed_words * 3;
+     WK_word* endLowBitsArray = tempLowBitsArray + num_source_words;
+@@ -324,5 +324,5 @@ WKdm_compress (WK_word* src_buf,
+ 
+   }
+ 
+-  return ((char *) boundary_tmp - (char *) dest_buf);
++  return (unsigned int) ((char *) boundary_tmp - (char *) dest_buf);
+ } 
+diff --git a/iokit/Kernel/ppc/IODBDMA.cpp b/iokit/Kernel/ppc/IODBDMA.cpp
+index f706e28..ae065ea 100644
+--- a/iokit/Kernel/ppc/IODBDMA.cpp
++++ b/iokit/Kernel/ppc/IODBDMA.cpp
+@@ -44,8 +44,8 @@ void
+ IODBDMAStart( volatile IODBDMAChannelRegisters *registers, volatile IODBDMADescriptor *physicalDescPtr)
+ {
+ 
+-    if( ((int) physicalDescPtr) & 0xf)
+-	panic("IODBDMAStart: unaligned IODBDMADescriptor");
++    if( (((uintptr_t) physicalDescPtr) & 0xf) || ((uintptr_t) physicalDescPtr > 0xffffffffUL))
++	panic("IODBDMAStart: unaligned IODBDMADescriptor, or one above 4 GiB");
+ 
+     eieio();
+     IOSetDBDMAInterruptSelect(registers, 0xff000000);		// clear out interrupts
+@@ -56,7 +56,7 @@ IODBDMAStart( volatile IODBDMAChannelRegisters *registers, volatile IODBDMADescr
+     while( IOGetDBDMAChannelStatus( registers) & kdbdmaActive)
+ 	eieio();
+ 
+-    IOSetDBDMACommandPtr( registers, (unsigned int) physicalDescPtr);
++    IOSetDBDMACommandPtr( registers, (unsigned int) (uintptr_t) physicalDescPtr);
+ 
+     IOSetDBDMAChannelControl( registers,
+ 	IOSetDBDMAChannelControlBits( kdbdmaRun | kdbdmaWake ));
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 6568afd..db7a891 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -189,7 +189,7 @@ OSDictionary * IONetworkMatching(  const char * path,
+ 
+     do {
+ 
+-	len = strlen( kIODeviceTreePlane ":" );
++	len = (int) strlen( kIODeviceTreePlane ":" );
+ 	maxLen -= len;
+ 	if( maxLen <= 0)
+ 	    continue;
+@@ -202,7 +202,7 @@ OSDictionary * IONetworkMatching(  const char * path,
+ 	if( !skip)
+ 	    continue;
+ 
+-        len = skip - path;
++        len = (int) (skip - path);
+ 	maxLen -= len;
+ 	if( maxLen <= 0)
+ 	    continue;
+@@ -385,7 +385,7 @@ OSDictionary * IODiskMatching( const char * path, char * buf, int maxLen )
+         if( c || unit == -1 || partition == -1)
+             continue;
+ 		
+-        len = strlen( "{" kIOPathMatchKey "='" kIODeviceTreePlane ":" );
++        len = (int) strlen( "{" kIOPathMatchKey "='" kIODeviceTreePlane ":" );
+         maxLen -= len;
+         if( maxLen <= 0)
+             continue;
+@@ -394,7 +394,7 @@ OSDictionary * IODiskMatching( const char * path, char * buf, int maxLen )
+         comp = buf + len;
+ 
+         if( alias) {
+-            len = strlen( alias );
++            len = (int) strlen( alias );
+             maxLen -= len;
+             if( maxLen <= 0)
+                 continue;
+@@ -404,7 +404,7 @@ OSDictionary * IODiskMatching( const char * path, char * buf, int maxLen )
+         }
+ 
+         if ( (look - path)) {
+-            len = (look - path);
++            len = (int) (look - path);
+             maxLen -= len;
+             if( maxLen <= 0)
+                 continue;
+@@ -415,7 +415,7 @@ OSDictionary * IODiskMatching( const char * path, char * buf, int maxLen )
+ 			
+         if ( lun != -1 )
+         {
+-            len = strlen( "/@hhhhhhhh,hhhhhhhh:dddddddddd';}" );
++            len = (int) strlen( "/@hhhhhhhh,hhhhhhhh:dddddddddd';}" );
+             maxLen -= len;
+             if( maxLen <= 0)
+                 continue;
+@@ -424,7 +424,7 @@ OSDictionary * IODiskMatching( const char * path, char * buf, int maxLen )
+         }
+         else
+         {
+-            len = strlen( "/@hhhhhhhh:dddddddddd';}" );
++            len = (int) strlen( "/@hhhhhhhh:dddddddddd';}" );
+             maxLen -= len;
+             if( maxLen <= 0)
+                 continue;
+@@ -455,7 +455,7 @@ OSDictionary * IOOFPathMatching( const char * path, char * buf, int maxLen )
+ 
+     do {
+ 
+-	len = strlen( kIODeviceTreePlane ":" );
++	len = (int) strlen( kIODeviceTreePlane ":" );
+ 	maxLen -= len;
+ 	if( maxLen <= 0)
+ 	    continue;
+@@ -463,7 +463,7 @@ OSDictionary * IOOFPathMatching( const char * path, char * buf, int maxLen )
+ 	strlcpy( buf, kIODeviceTreePlane ":", len + 1 );
+ 	comp = buf + len;
+ 
+-	len = strlen( path );
++	len = (int) strlen( path );
+ 	maxLen -= len;
+ 	if( maxLen <= 0)
+ 	    continue;
+@@ -537,7 +537,6 @@ kern_return_t IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     OSString *		iostr;
+     OSNumber *		off;
+     OSData *		data = 0;
+-    UInt32		*ramdParms = 0;
+ 
+     UInt32		flags = 0;
+     int			mnr, mjr;
+@@ -636,8 +635,15 @@ kern_return_t IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 			data = (OSData *)regEntry->getProperty("RAMDisk");	/* Find the ram disk, if there */
+ 			if(data) {											/* We found one */
+ 
+-				ramdParms = (UInt32 *)data->getBytesNoCopy();	/* Point to the ram disk base and size */
++#if defined(__ppc__) && defined(__LP64__)
++				/* 64 bits each, and the disk may lie anywhere: it is read by its physical pages */
++				const uint64_t * ramdRange = (const uint64_t *)data->getBytesNoCopy(0, 2 * sizeof(uint64_t));
++				if(ramdRange)
++					(void)mdevadd(-1, (ppnum_t)(ramdRange[0] >> 12), (unsigned int)(ramdRange[1] >> 12), 1);
++#else
++				UInt32 * ramdParms = (UInt32 *)data->getBytesNoCopy();	/* Point to the ram disk base and size */
+ 				(void)mdevadd(-1, ml_static_ptovirt(ramdParms[0]) >> 12, ramdParms[1] >> 12, 0);	/* Initialize it and pass back the device number */
++#endif
+ 			}
+ 			regEntry->release();								/* Toss the entry */
+ 		}
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index 9627182..d666c58 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -329,7 +329,11 @@ void osdata_kmem_free(void * ptr, unsigned int length) {
+ }
+ 
+ void osdata_phys_free(void * ptr, unsigned int length) {
++#if defined(__ppc__) && defined(__LP64__)
++    ml_static_mfree((vm_offset_t)ptr, round_page((vm_size_t)length)); /* the loader gives whole pages */
++#else
+     ml_static_mfree((vm_offset_t)ptr, length);
++#endif
+     return;
+ }
+ 
+@@ -529,7 +533,8 @@ OSKext::initialize(void)
+     kernelStart = (u_char *)&_mh_execute_header;
+     kernelLength = getlastaddr() - (vm_offset_t)kernelStart;
+     kernelExecutable = OSData::withBytesNoCopy(
+-        kernelStart, (unsigned int)kernelLength);
++        // (only its header is read through this, and an OSData holds what 32 bits count)
++        kernelStart, (kernelLength > 0xffffffffU) ? 0xffffffffU : (unsigned int)kernelLength);
+     assert(kernelExecutable);
+ 
+     sKernelKext->loadTag = sNextLoadTag++;  // the kernel is load tag 0
+@@ -4807,14 +4812,14 @@ OSKext::start(bool startDependenciesFlag)
+ 
+     flags.starting = 1;
+ 
+-#if !__i386__ && !__ppc__
++#if __LP64__ || (!__i386__ && !__ppc__)
+     result = OSRuntimeInitializeCPP(kmod_info, NULL);
+     if (result == KERN_SUCCESS) {
+ #endif
+ 
+         result = startfunc(kmod_info, kmodStartData);
+ 
+-#if !__i386__ && !__ppc__
++#if __LP64__ || (!__i386__ && !__ppc__)
+         if (result != KERN_SUCCESS) {
+             (void) OSRuntimeFinalizeCPP(kmod_info, NULL);
+         }
+@@ -4968,7 +4973,7 @@ OSKext::stop(void)
+         flags.stopping = 1;
+ 
+         result = stopfunc(kmod_info, /* userData */ NULL);
+-#if !__i386__ && !__ppc__
++#if __LP64__ || (!__i386__ && !__ppc__)
+         if (result == KERN_SUCCESS) {
+             result = OSRuntimeFinalizeCPP(kmod_info, NULL);
+         }
+diff --git a/libkern/c++/OSRuntime.cpp b/libkern/c++/OSRuntime.cpp
+index 0e39bbb..3abd90a 100644
+--- a/libkern/c++/OSRuntime.cpp
++++ b/libkern/c++/OSRuntime.cpp
+@@ -222,6 +222,17 @@ void __cxa_pure_virtual( void )    { panic("%s", __FUNCTION__); }
+ void __pure_virtual( void )        { panic("%s", __FUNCTION__); }
+ #endif
+ 
++/* What a kext compiled with -fPIC, as those for ppc64 are, has in the place of __constructor and __destructor */
++#define SECT_MODINITFUNC  "__mod_init_func"
++#define SECT_MODTERMFUNC  "__mod_term_func"
++
++static inline bool
++OSRuntimeSectionIs(kernel_section_t * section, const char * name, const char * picName)
++{
++    return !strncmp(section->sectname, name, sizeof(section->sectname)) ||
++        !strncmp(section->sectname, picName, sizeof(section->sectname));
++}
++
+ typedef void (*structor_t)(void);
+ 
+ /*********************************************************************
+@@ -249,8 +260,7 @@ OSRuntimeUnloadCPPForSegmentInKmod(
+          section != 0;
+          section = nextsect(segment, section)) {
+ 
+-        if (strncmp(section->sectname, SECT_DESTRUCTOR, 
+-            sizeof(SECT_DESTRUCTOR)) == 0) {
++        if (OSRuntimeSectionIs(section, SECT_DESTRUCTOR, SECT_MODTERMFUNC)) {
+ 
+             structor_t * destructors = (structor_t *)section->addr;
+ 
+@@ -422,8 +432,7 @@ OSRuntimeInitializeCPP(
+              section != NULL;
+              section = nextsect(segment, section)) {
+ 
+-            if (strncmp(section->sectname, SECT_CONSTRUCTOR, 
+-                sizeof(SECT_CONSTRUCTOR)) == 0) {
++            if (OSRuntimeSectionIs(section, SECT_CONSTRUCTOR, SECT_MODINITFUNC)) {
+ 
+                 structor_t * constructors = (structor_t *)section->addr;
+ 
+diff --git a/libsa/bootstrap.cpp b/libsa/bootstrap.cpp
+index 2862552..7f1f7b4 100644
+--- a/libsa/bootstrap.cpp
++++ b/libsa/bootstrap.cpp
+@@ -295,7 +295,7 @@ KLDBootstrap::readPrelinkedExtensions(
+     }
+     memcpy(prelinkCopy, prelinkData, prelinkLength);
+ 
+-    theKernel->linkState = OSData::withBytesNoCopy(prelinkCopy, prelinkLength);
++    theKernel->linkState = OSData::withBytesNoCopy(prelinkCopy, (unsigned int) prelinkLength);
+     if (!theKernel->linkState) {
+         OSKextLog(/* kext */ NULL,
+             kOSKextLogErrorLevel |
+@@ -506,9 +506,15 @@ finish:
+ #define BOOTER_KEXT_PREFIX   "Driver-"
+ #define BOOTER_MKEXT_PREFIX  "DriversPackage-"
+ 
++/* The loader names a range in words of the kernel's own width. */
+ typedef struct _DeviceTreeBuffer {
++#if defined(__ppc__) && defined(__LP64__)
++    uint64_t paddr;
++    uint64_t length;
++#else
+     uint32_t paddr;
+     uint32_t length;
++#endif
+ } _DeviceTreeBuffer;
+ 
+ void
+@@ -591,7 +597,7 @@ KLDBootstrap::readBooterExtensions(void)
+         }
+ 
+         deviceTreeBuffer = (const _DeviceTreeBuffer *)
+-            deviceTreeEntry->getBytesNoCopy(0, sizeof(deviceTreeBuffer));
++            deviceTreeEntry->getBytesNoCopy(0, sizeof(*deviceTreeBuffer));
+         if (!deviceTreeBuffer) {
+            /* We can't get to the data, so we can't do anything,
+             * not even free it from physical memory (if it's there).
+@@ -620,7 +626,7 @@ KLDBootstrap::readBooterExtensions(void)
+         * from the booter memory map after this is done.
+         */
+         booterData = OSData::withBytesNoCopy(booterDataPtr,
+-            deviceTreeBuffer->length);
++            (unsigned int)deviceTreeBuffer->length);
+         if (!booterData) {
+             OSKextLog(/* kext */ NULL,
+                 kOSKextLogErrorLevel |
+diff --git a/pexpert/ppc/pe_identify_machine.c b/pexpert/ppc/pe_identify_machine.c
+index a9df56a..3ce5b86 100644
+--- a/pexpert/ppc/pe_identify_machine.c
++++ b/pexpert/ppc/pe_identify_machine.c
+@@ -177,7 +177,7 @@ vm_offset_t PE_find_scc(void)
+ unsigned int PE_init_taproot(vm_offset_t *taddr)
+ {
+ 	DTEntry     entryP;
+-	uint32_t    *tappdata;					/* Address and length, 32 bits each */
++	uintptr_t   *tappdata;					/* Address and length, as wide as the kernel's own */
+ 	unsigned int tappsize;
+ 	
+ 	
+@@ -185,8 +185,8 @@ unsigned int PE_init_taproot(vm_offset_t *taddr)
+ 
+ 	if (DTGetProperty(entryP, "TapRoot", (void **)&tappdata, &tappsize) != kSuccess) return 0;	/* No TapRoot */
+ 
+-	tappdata[1] = (tappdata[1] + 4095 ) & -4096;	/* Make sure this is a whole page */
++	tappdata[1] = (tappdata[1] + 4095 ) & -4096L;	/* Make sure this is a whole page */
+ 
+ 	*taddr = io_map_spec(tappdata[0], tappdata[1], VM_WIMG_IO);	/* Map it in and return the address */
+-	return tappdata[1];						/* And the size */
++	return (unsigned int)tappdata[1];						/* And the size */
+ }
+diff --git a/pexpert/ppc/pe_init.c b/pexpert/ppc/pe_init.c
+index 5cb6d82..3208ed9 100644
+--- a/pexpert/ppc/pe_init.c
++++ b/pexpert/ppc/pe_init.c
+@@ -121,7 +121,7 @@ void PE_init_iokit(void)
+     kern_return_t	ret;
+     DTEntry			entry;
+     unsigned int	size;
+-    uint32_t *			map;	/* address and length, 32 bits each */
++    uintptr_t *			map;	/* address and length, as wide as the kernel's own */
+ 
+     PE_init_kprintf(TRUE);
+     PE_init_printf(TRUE);
+@@ -131,11 +131,11 @@ void PE_init_iokit(void)
+ 	boot_progress_element * bootPict;
+ 
+ 	if( kSuccess == DTGetProperty(entry, "BootCLUT", (void **) &map, &size))
+-	    bcopy( (void *)(uintptr_t)map[0], appleClut8, sizeof(appleClut8) );
++	    bcopy( (void *)map[0], appleClut8, sizeof(appleClut8) );
+ 
+ 	if( kSuccess == DTGetProperty(entry, "Pict-FailedBoot", (void **) &map, &size)) {
+ 
+-	    bootPict = (boot_progress_element *)(uintptr_t) map[0];
++	    bootPict = (boot_progress_element *)map[0];
+ 	    default_noroot.width  = bootPict->width;
+ 	    default_noroot.height = bootPict->height;
+ 	    default_noroot.dx     = 0;

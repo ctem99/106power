@@ -1,0 +1,184 @@
+Signal frames in both widths.
+The context of a 32-bit program is written and read through user_ucontext32: struct ucontext64 has the kernel's own pointers, which are
+64 bits wide here.
+A 32-bit program that has used the vector registers gets both contexts and the style 55. It was given 60, 5 for each context, which
+neither the C library's trampoline nor sigreturn() knows, so the upper halves of the registers and the vector registers were not restored.
+The context, the siginfo and their padding are cleared before they are filled: they are copied out whole.
+clear_procsiglist() is defined with the types of its declaration.
+--- a/bsd/dev/ppc/unix_signal.c
++++ b/bsd/dev/ppc/unix_signal.c
+@@ -119,7 +119,7 @@ extern int thread_enable_fpe(thread_t act, int onoff);
+  * NOTE: Source and target may *NOT* overlap!
+  */
+ static void
+-ucontext_32to64(struct ucontext64 *in, struct user_ucontext64 *out)
++ucontext_32to64(struct user_ucontext32 *in, struct user_ucontext64 *out)
+ {
+ 	out->uc_onstack		= in->uc_onstack;
+ 	out->uc_sigmask		= in->uc_sigmask;
+@@ -131,7 +131,7 @@ ucontext_32to64(struct ucontext64 *in, struct user_ucontext64 *out)
+ 
+ 	out->uc_link		= CAST_USER_ADDR_T(in->uc_link);
+ 	out->uc_mcsize		= in->uc_mcsize;
+-	out->uc_mcontext64	= CAST_USER_ADDR_T(in->uc_mcontext64);
++	out->uc_mcontext64	= CAST_USER_ADDR_T(in->uc_mcontext);
+ }
+ 
+ /*
+@@ -141,19 +141,19 @@ ucontext_32to64(struct ucontext64 *in, struct user_ucontext64 *out)
+  * NOTE: Source and target may *NOT* overlap!
+  */
+ static void
+-ucontext_64to32(struct user_ucontext64 *in, struct ucontext64 *out)
++ucontext_64to32(struct user_ucontext64 *in, struct user_ucontext32 *out)
+ {
+ 	out->uc_onstack		= in->uc_onstack;
+ 	out->uc_sigmask		= in->uc_sigmask;
+ 
+ 	/* internal "structure assign" */
+-	out->uc_stack.ss_sp	= CAST_DOWN(void *,in->uc_stack.ss_sp);
+-	out->uc_stack.ss_size	= in->uc_stack.ss_size;	/* range reduction */
++	out->uc_stack.ss_sp	= CAST_DOWN_EXPLICIT(user32_addr_t,in->uc_stack.ss_sp);
++	out->uc_stack.ss_size	= CAST_DOWN_EXPLICIT(user32_size_t,in->uc_stack.ss_size);	/* range reduction */
+ 	out->uc_stack.ss_flags	= in->uc_stack.ss_flags;
+ 
+-	out->uc_link		= CAST_DOWN(void *,in->uc_link);
+-	out->uc_mcsize		= in->uc_mcsize;	/* range reduction */
+-	out->uc_mcontext64	= CAST_DOWN(void *,in->uc_mcontext64);
++	out->uc_link		= CAST_DOWN_EXPLICIT(user32_addr_t,in->uc_link);
++	out->uc_mcsize		= CAST_DOWN_EXPLICIT(user32_size_t,in->uc_mcsize);	/* range reduction */
++	out->uc_mcontext	= CAST_DOWN_EXPLICIT(user32_addr_t,in->uc_mcontext64);
+ }
+ 
+ /*
+@@ -162,6 +162,7 @@ ucontext_64to32(struct user_ucontext64 *in, struct ucontext64 *out)
+ static void
+ siginfo_user_to_user32(user_siginfo_t *in, user32_siginfo_t *out)
+ {
++	bzero((caddr_t)out, sizeof(*out));	/* the padding goes out too */
+ 	out->si_signo	= in->si_signo;
+ 	out->si_errno	= in->si_errno;
+ 	out->si_code	= in->si_code;
+@@ -178,6 +179,7 @@ siginfo_user_to_user32(user_siginfo_t *in, user32_siginfo_t *out)
+ static void
+ siginfo_user_to_user64(user_siginfo_t *in, user64_siginfo_t *out)
+ {
++	bzero((caddr_t)out, sizeof(*out));	/* the padding goes out too */
+ 	out->si_signo	= in->si_signo;
+ 	out->si_errno	= in->si_errno;
+ 	out->si_code	= in->si_code;
+@@ -217,7 +219,7 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+ 	int dualcontext =0;
+ 	user_addr_t trampact;
+ 	int vec_used = 0;
+-	int stack_size = 0;
++	user_size_t stack_size = 0;
+ 	void * tstate;
+ 	int flavor;
+         int ctx32 = 1;
+@@ -356,7 +358,6 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+                     state_count = PPC_VECTOR_STATE_COUNT;
+                     if (thread_getstatus(th_act, flavor, (thread_state_t)tstate, &state_count)  != KERN_SUCCESS)
+                     goto bad;
+-                    infostyle += 5;
+             } 
+        
+             if ((ctx32 == 0) || dualcontext) {
+@@ -365,8 +366,12 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+                     state_count = PPC_VECTOR_STATE_COUNT;
+                     if (thread_getstatus(th_act, flavor, (thread_state_t)tstate, &state_count)  != KERN_SUCCESS)
+                         goto bad;
+-                    infostyle += 5;
+            }
++	    /*
++	     * Once, also where both contexts are given: the trampoline and
++	     * sigreturn() know 55 and nothing above it.
++	     */
++	    infostyle += 5;
+ 	}  
+ 
+ 	trampact = ps->ps_trampact[sig];
+@@ -418,14 +423,13 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+ 		sp = TRUNC_DOWN64(sp, C_64_PARAMSAVE_LEN+C_64_LINKAGE_LEN, C_64_STK_ALIGN);
+ 	} else {
+ 		/*
+-		 * struct ucontext and struct ucontext64 are identical in
+-		 * size and content; the only difference is the internal
+-		 * pointer type for the last element, which makes no
+-		 * difference for the copyout().
++		 * The program's struct ucontext and struct ucontext64 are
++		 * identical in size and content, and struct user_ucontext32
++		 * is both: the kernel's own have pointers of 64 bits.
+ 		 */
+ 
+ 		/* context goes first on stack */
+-		sp -= sizeof(struct ucontext64);
++		sp -= sizeof(struct user_ucontext32);
+ 		p_uctx = sp;
+ 
+ 		/* this is where siginfo goes on stack */
+@@ -435,6 +439,7 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+ 		sp = TRUNC_DOWN32(sp, C_32_PARAMSAVE_LEN+C_32_LINKAGE_LEN, C_32_STK_ALIGN);
+ 	}
+ 
++	bzero((caddr_t)&uctx, sizeof(uctx));	/* all of it is copied out */
+ 	uctx.uc_onstack = oonstack;
+ 	uctx.uc_sigmask = mask;
+ 	uctx.uc_stack.ss_sp = sp;
+@@ -655,7 +660,7 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+ 		if (copyout(&sinfo64, p_sinfo, sizeof(sinfo64)))
+ 			goto bad;
+ 	} else {
+-		struct ucontext64 uctx32;
++		struct user_ucontext32 uctx32;
+ 		user32_siginfo_t sinfo32;
+ 
+ 		ucontext_64to32(&uctx, &uctx32);
+@@ -685,7 +690,7 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+ 			void (*)(void), CAST_DOWN(sig_t, catcher));
+ #endif /* CONFIG_DTRACE */
+ 
+-		if (copyout(&uctx32, p_uctx, sizeof(struct ucontext64)))
++		if (copyout(&uctx32, p_uctx, sizeof(struct user_ucontext32)))
+ 			goto bad;
+ 
+ 		if (copyout(&sinfo32, p_sinfo, sizeof(sinfo32)))
+@@ -808,15 +813,13 @@ sigreturn(struct proc *p, struct sigreturn_args *uap, __unused int *retval)
+ 		if (error)
+ 			return(error);
+ 	} else {
+-		struct ucontext64 uctx32;
++		struct user_ucontext32 uctx32;
+ 
+ 		/*
+-		 * struct ucontext and struct ucontext64 are identical in
+-		 * size and content; the only difference is the internal
+-		 * pointer type for the last element, which makes no
+-		 * difference for the copyin().
++		 * The program's struct ucontext and struct ucontext64 are
++		 * identical in size and content.
+ 		 */
+-		error = copyin(uap->uctx, &uctx32, sizeof(struct ucontext));
++		error = copyin(uap->uctx, &uctx32, sizeof(struct user_ucontext32));
+ 		if (error)
+ 			return(error);
+ 		ucontext_32to64(&uctx32, &uctx);
+@@ -866,6 +869,7 @@ sigreturn(struct proc *p, struct sigreturn_args *uap, __unused int *retval)
+                             state_count = PPC_THREAD_STATE64_COUNT;
+                     } 
+                     break;
++		case UC_DUAL_VEC :	/* as sendsig() gave it: the 32 bit context is the one named */
+ 		case UC_FLAVOR_VEC :
+ 		case UC_TRAD_VEC :
+                                 vec_used = 1;
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -434,7 +434,7 @@ sigaction(proc_t p, struct sigaction_args *uap, __unused int32_t *retval)
+ 
+ /* Routines to manipulate bits on all threads */
+ int
+-clear_procsiglist(proc_t p,  int bit, boolean_t in_signalstart)
++clear_procsiglist(proc_t p,  int bit, int in_signalstart)
+ {
+ 	struct uthread * uth;
+ 	thread_t thact;

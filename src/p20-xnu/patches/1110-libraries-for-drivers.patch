@@ -1,0 +1,79 @@
+What the drivers of this machine link against on a ppc64 kernel.
+Only a kext of Apple's may name com.apple.kpi.private. The classes under the drivers of interrupts and NVRAM therefore stand in
+com.apple.kpi.unsupported, and with them PE_read_write_time_of_day, the place the driver of the clock puts its function in, which
+no list of the 64-bit libraries had.
+--- a/config/Private.ppc64.exports
++++ b/config/Private.ppc64.exports
+@@ -55,18 +55,6 @@ __ZN16AppleMacIODeviceD0Ev
+ __ZN16AppleMacIODeviceD1Ev
+ __ZN16AppleMacIODeviceD2Ev
+ __ZN16IOPlatformExpert23registerNVRAMControllerEP17IONVRAMController
+-__ZN17IONVRAMController10gMetaClassE
+-__ZN17IONVRAMController10superClassE
+-__ZN17IONVRAMController4syncEv
+-__ZN17IONVRAMController5startEP9IOService
+-__ZN17IONVRAMController9MetaClassC1Ev
+-__ZN17IONVRAMController9MetaClassC2Ev
+-__ZN17IONVRAMController9metaClassE
+-__ZN17IONVRAMControllerC1EPK11OSMetaClass
+-__ZN17IONVRAMControllerC2EPK11OSMetaClass
+-__ZN17IONVRAMControllerD0Ev
+-__ZN17IONVRAMControllerD1Ev
+-__ZN17IONVRAMControllerD2Ev
+ __ZN18IODTPlatformExpert23registerNVRAMControllerEP17IONVRAMController
+ __ZN19ApplePlatformExpert10deleteListEv
+ __ZN19ApplePlatformExpert10gMetaClassE
+@@ -137,8 +125,6 @@ __ZNK10AppleNVRAM9MetaClass5allocEv
+ __ZNK16AppleMacIODevice11compareNameEP8OSStringPS1_
+ __ZNK16AppleMacIODevice12getMetaClassEv
+ __ZNK16AppleMacIODevice9MetaClass5allocEv
+-__ZNK17IONVRAMController12getMetaClassEv
+-__ZNK17IONVRAMController9MetaClass5allocEv
+ __ZNK19ApplePlatformExpert12getMetaClassEv
+ __ZNK19ApplePlatformExpert9MetaClass5allocEv
+ __ZNK8AppleCPU12getMetaClassEv
+@@ -148,14 +134,12 @@ __ZNK8AppleNMI9MetaClass5allocEv
+ __ZTV10AppleMacIO
+ __ZTV10AppleNVRAM
+ __ZTV16AppleMacIODevice
+-__ZTV17IONVRAMController
+ __ZTV19ApplePlatformExpert
+ __ZTV8AppleCPU
+ __ZTV8AppleNMI
+ __ZTVN10AppleMacIO9MetaClassE
+ __ZTVN10AppleNVRAM9MetaClassE
+ __ZTVN16AppleMacIODevice9MetaClassE
+-__ZTVN17IONVRAMController9MetaClassE
+ __ZTVN19ApplePlatformExpert9MetaClassE
+ __ZTVN8AppleCPU9MetaClassE
+ __ZTVN8AppleNMI9MetaClassE
+--- /dev/null
++++ b/config/Unsupported.ppc64.exports
+@@ -0,0 +1,27 @@
++# iokit/Families and iokit/Kernel/IOCPU.cpp: what the drivers of a machine's interrupts, NVRAM and clock are made from.
++# com.apple.kpi.private is for Apple's kexts alone.
++__ZN5IOCPU*
++__ZNK5IOCPU*
++__ZTV5IOCPU
++__ZTVN5IOCPU9MetaClassE
++__ZN24IOCPUInterruptController*
++__ZNK24IOCPUInterruptController*
++__ZTV24IOCPUInterruptController
++__ZTVN24IOCPUInterruptController9MetaClassE
++__ZN17IONVRAMController10gMetaClassE
++__ZN17IONVRAMController10superClassE
++__ZN17IONVRAMController4syncEv
++__ZN17IONVRAMController5startEP9IOService
++__ZN17IONVRAMController9MetaClassC1Ev
++__ZN17IONVRAMController9MetaClassC2Ev
++__ZN17IONVRAMController9metaClassE
++__ZN17IONVRAMControllerC1EPK11OSMetaClass
++__ZN17IONVRAMControllerC2EPK11OSMetaClass
++__ZN17IONVRAMControllerD0Ev
++__ZN17IONVRAMControllerD1Ev
++__ZN17IONVRAMControllerD2Ev
++__ZNK17IONVRAMController12getMetaClassEv
++__ZNK17IONVRAMController9MetaClass5allocEv
++__ZTV17IONVRAMController
++__ZTVN17IONVRAMController9MetaClassE
++_PE_read_write_time_of_day

@@ -1,0 +1,27 @@
+munge_llllll, which only chud() has: the fourth argument's low half and the fifth of a 32-bit program were given as zero although they
+are in r10, r11 and r12.
+--- a/bsd/dev/ppc/munge.s
++++ b/bsd/dev/ppc/munge.s
+@@ -464,13 +464,15 @@ _munge_llllll:
+ 		stw		r10,2*8+4(r4)
+ 		stw		r11,3*8+0(r4)
+ 
+-		// the rest spill to the stack (r1)
+-		// we'll zero fill for now
+-		// and make the syscall handler
+-		// do the copyin from the user stack
+-		stw		r0,3*8+4(r4)
+-		stw		r0,4*8+0(r4)
+-		stw		r0,4*8+4(r4)
++		// the eighth word is in r10; the ninth and tenth come in r11 and r12, as for the
++		// other calls of more than eight words; the last argument lies on the caller's
++		// stack and is given as zero
++		lwz		r5,7*8+4(r3)
++		lwz		r6,8*8+4(r3)	// l5
++		lwz		r7,9*8+4(r3)
++		stw		r5,3*8+4(r4)
++		stw		r6,4*8+0(r4)
++		stw		r7,4*8+4(r4)
+ 		stw		r0,5*8+0(r4)
+ 		stw		r0,5*8+4(r4)
+ 
