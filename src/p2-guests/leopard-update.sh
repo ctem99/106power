@@ -1,6 +1,6 @@
 #!/bin/sh
-# P2: the guest's side of src/p2-guests/leopard.sh's update run, which sends it to the Leopard guest over ssh and runs it
-# as root there:
+# P2: the guest's side of the runs of src/p2-guests/leopard.sh and src/p2-guests/xcode.sh, which send it to the Leopard
+# guest over ssh and run it as root there:
 #   install <pkg>     starts /usr/sbin/installer on <pkg> with / as the target, in the background, so that a lost connection
 #                     does not end it; its messages go to $dir/installer.txt, its status at the end to $dir/installer.rc.
 #                     Then it restarts the guest itself: once the package's files are written, the launchd in memory can
@@ -18,15 +18,19 @@
 #                     kextcache got next to nothing of the rest
 #   indexing          looks for a minute how much of the processor Spotlight's indexing (mds, mdworker) takes: "indexing yes"
 #                     from 3 s on, else "indexing no", each with the seconds
-#   verify <id>       compares each file that the bill of materials of the package <id> lists with the disk, by its size and
-#                     CRC, and prints "same <n>", "missing <path>" and "different <path>"
+#   choose <mpkg> <package> ...   makes $chosen/<name of mpkg>, the installer package <mpkg> with none of its component
+#                     packages but the named ones (their ids without com.apple.pkg.), each installed where the mpkg puts it
+#   verify <package> [<folder>]   compares each file that the bill of materials of <package>, the id of an installed one or
+#                     a flat package file, lists with the disk (in <folder>, default /), by its size and CRC, and prints
+#                     "same <n>", "missing <path>" and "different <path>"
 #   shutdown -r|-h    restarts the guest or shuts it down (Spotlight's menu going on, so that it can end)
-#   clean             removes $dir
+#   clean             removes $dir and $chosen
 # What an update cannot replace in the running system it leaves in /System/InstallAtStartup; at the next start launchctl
 # runs /etc/rc.installer_cleanup (Install.framework's), which moves it into place, removes both and restarts once more. A
 # LaunchDaemon com.apple.su.startup of the package does the last step and removes itself.
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 dir=/private/var/root/p2-update  # /tmp is emptied at each start
+chosen=/private/var/root/p2-chosen
 
 # pids <extended regular expression>: of the processes whose command line has it
 pids() { ps -axo pid,command | egrep "$1" | grep -v egrep | awk '{ print $1 }'; }
@@ -81,10 +85,27 @@ indexing)
   sleep 60
   echo "$before $(used)" | awk '{ d = $2 - $1; if (d < 0) d = -d; print "indexing " (d >= 3 ? "yes" : "no") " " d }'
   ;;
+choose)
+  mpkg=$2
+  shift 2
+  rm -rf $chosen
+  mkdir -p $chosen/parts
+  cd $chosen/parts
+  xar -xf "$mpkg" || exit 1
+  names=$(echo "$*" | sed 's/\./\\./g;s/ /|/g')
+  for p in "$@"; do
+    grep -q "<pkg-ref id=[\"']com\.apple\.pkg\.$p[\"'].*file:" Distribution || { echo "no package $p in $mpkg" >&2; exit 1; }
+  done
+  sed '/<pkg-ref id=/!s/^/K/' Distribution | egrep "^K|com\.apple\.pkg\.($names)[\"']" | sed 's/^K//' > new
+  mv new Distribution
+  xar -cf "$chosen/$(basename "$mpkg")" * || exit 1
+  ln -s "$(dirname "$mpkg")/Packages" $chosen/Packages  # where the Distribution's file: addresses point
+  ;;
 verify)
   bom=/Library/Receipts/boms/$2.bom
+  if [ -f "$2" ]; then (cd $dir && xar -xf "$2" Bom) && bom=$dir/Bom; fi
   [ -f "$bom" ] || { echo "no $bom" >&2; exit 1; }
-  cd /
+  cd "${3:-/}" || exit 1
   lsbom -f -p csf "$bom" | sed 's/	/ /;s/	/ /' | sort > $dir/want
   sed 's/^[0-9]* [0-9]* //' $dir/want | tr '\n' '\0' | xargs -0 cksum 2> /dev/null | sort > $dir/have
   echo "same $(comm -12 $dir/want $dir/have | wc -l | tr -d ' ')"
@@ -100,7 +121,7 @@ shutdown)
   launchctl submit -l p2.shutdown -- /bin/sh -c 'sleep 3; shutdown "$1" now; sleep 600' sh "$2"
   ;;
 clean)
-  rm -rf $dir
+  rm -rf $dir $chosen
   ;;
 *)
   sed -n '/^#   install/,/^#   clean/s/^#   //p' "$0" >&2
