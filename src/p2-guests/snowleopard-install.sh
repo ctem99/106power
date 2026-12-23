@@ -130,6 +130,11 @@ account)
   defaults write "$volume/Library/Preferences/com.apple.loginwindow" autoLoginUser user 2> /dev/null
   chmod 644 "$volume/Library/Preferences/com.apple.loginwindow.plist"
   touch "$volume/var/db/.AppleSetupDone"
+  # QEMU's USB keyboard (product 1, vendor 1575, country 0) is an ANSI one: without this Keyboard Setup Assistant asks
+  kind="$volume/Library/Preferences/com.apple.keyboardtype.plist"
+  rm -f "$kind"
+  $buddy -c "Add :keyboardtype dict" -c "Add :keyboardtype:1-1575-0 integer 40" "$kind" > /dev/null
+  chmod 644 "$kind"
   for t in rsa1:ssh_host_key rsa:ssh_host_rsa_key dsa:ssh_host_dsa_key; do
     [ -f "$volume/etc/${t#*:}" ] || ssh-keygen -q -t ${t%%:*} -f "$volume/etc/${t#*:}" -N "" -C "" < /dev/null > /dev/null
   done
