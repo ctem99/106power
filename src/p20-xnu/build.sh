@@ -25,7 +25,11 @@ xnu=/Volumes/osport/resources/os/src/macosx/xnu
 tag=xnu-1504.15.3
 jobs=${XNU_BUILD_JOBS:-4}
 patches=${XNU_BUILD_PATCHES:-$here/patches}
-machine='start.s aligned_data.s ppc_init.c model_dep.c cpu.c opal.c opal_asm.s memory_handover.c'
+machine='start.s aligned_data.s ppc_init.c model_dep.c cpu.c opal.c opal_asm.s memory_handover.c
+  lowmem_vectors.s hw_exception.s Emulate.s Emulate64.s AltiAssist.s Firmware.s FirmwareC.c savearea.c savearea_asm.s
+  cswtch.s pcb.c status.c trap.c interrupt.c machine_routines.c machine_routines_asm.s machine_task.c movc.s misc_asm.s
+  cache.s bits.s bcopy.s bzero.s _setjmp.s hw_lock.s locks_ppc.c atomic_switch.s rtclock.c etimer.c pms.c pmsCPU.c
+  PseudoKernel.c PPCcalls.c conf.c'
 fail() { echo "build: $*" >&2; exit 1; }
 if [ $# -ne 0 ] || ! [[ $jobs =~ ^[1-9][0-9]*$ ]]; then echo "usage: $0" >&2; exit 2; fi
 export LC_ALL=C
@@ -54,8 +58,8 @@ find "$tmp/x" -name '*.orig' -delete
 # config is where the tools are; no kernel is linked; the machine's part is left out
 sed -i '' "s|^set CONFIG_DIR=/usr/bin\$|set CONFIG_DIR=$tools/usr/bin|" "$tmp"/x/*/conf/tools/doconf/doconf.csh
 sed -i '' 's/^do_build_all: do_build_mach_kernel$/do_build_all:/' "$tmp/x/makedefs/MakeInc.rule"
-awk -v kept="${XNU_BUILD_MACHINE:+$machine}" '
-  BEGIN { n = split(kept, f, " "); for (i = 1; i <= n; i++) keep["osfmk/ppc/" f[i]] = 1 }
+awk -v kept="${XNU_BUILD_MACHINE:+${machine//$'\n'/ }}" '
+  BEGIN { n = split(kept, f); for (i = 1; i <= n; i++) keep["osfmk/ppc/" f[i]] = 1 }
   !/^osfmk\/(chud\/)?ppc\// || $1 in keep' "$tmp/x/osfmk/conf/files.ppc" > "$tmp/files.ppc"
 cat "$tmp/files.ppc" > "$tmp/x/osfmk/conf/files.ppc"
 [ -n "${XNU_BUILD_MACHINE:-}" ] || sed -i '' -e 's/^\(\$(COMPONENT)\.o: \$(LDOBJS)\) assym\.s$/\1/' -e '/^\${SOBJS}: assym\.s$/d' "$tmp/x/osfmk/conf/Makefile.template"

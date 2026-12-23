@@ -1,0 +1,829 @@
+bcopy, bzero and the copies between address spaces in 64 bits: lengths and addresses are doublewords, a physical address is one
+register. bcopy_phys has the 970's hole for devices between 2 and 4 GiB only on a 970. copyin and copyout still use the user memory
+window that the memory's part gives them, and with it the limit of one segment at a time.
+--- a/osfmk/ppc/bcopy.s
++++ b/osfmk/ppc/bcopy.s
+@@ -39,8 +39,8 @@
+ 
+ 
+ ;       The bcopy_phys variants use a stack frame so they can call bcopy as a subroutine.
+-#define BCOPY_SF_SIZE   32      // total size
+-#define BCOPY_SF_MSR    16      // we save caller's MSR here (possibly minus VEC and FP)
++#define BCOPY_SF_SIZE   (FM_SIZE+16)      // total size
++#define BCOPY_SF_MSR    FM_SIZE      // we save caller's MSR here (possibly minus VEC and FP)
+ 
+ 
+ #define kShort  32              // short operands are special cased
+@@ -72,6 +72,7 @@
+ ; on a 64-bit processor, use the physical memory window instead; please refer to copypv()
+ ; for an example of how this is done.
+ 
++#ifndef __ppc64__
+ 			.align	5
+ 			.globl	EXT(bcopy_physvir_32)
+ 
+@@ -137,6 +138,7 @@ bcpvsame:
+             addi    r1,r1,BCOPY_SF_SIZE         ; pop off stack frame
+             mtlr    r0
+             blr
++#endif /* __ppc64__: there it is a second name of bcopy_phys */
+ 
+ 
+ ; void bcopy_phys(from, to, nbytes)
+@@ -158,18 +160,17 @@ bcpvsame:
+ 
+ 			.align	5
+ 			.globl	EXT(bcopy_phys)
++#ifdef __ppc64__
++			.globl	EXT(bcopy_physvir_32)
++LEXT(bcopy_physvir_32)
++#endif
+ 
+ LEXT(bcopy_phys)
+             mflr    r0                          ; get return address
+-            rlwinm	r3,r3,0,1,0					; Duplicate high half of long long paddr into top of reg
+-            stw     r0,8(r1)                    ; save
++            std     r0,FM_LR_SAVE(r1)           ; save
+             mfsprg	r8,2						; get processor feature flags
+-            stwu    r1,-BCOPY_SF_SIZE(r1)       ; push on a stack frame so we can call bcopy
+-			rlwimi	r3,r4,0,0,31				; Combine bottom of long long to full 64-bits
+-			rlwinm	r4,r5,0,1,0					; Duplicate high half of long long paddr into top of reg
++            stdu    r1,-BCOPY_SF_SIZE(r1)       ; push on a stack frame so we can call bcopy
+ 			mtcrf	0x02,r8						; move pf64Bit to cr6 so we can test
+-			rlwimi	r4,r6,0,0,31				; Combine bottom of long long to full 64-bits
+-			mr		r5,r7						; Get the length into the right register
+ 
+ bcopy_phys1:									; enter from bcopy_physvir with pf64Bit in cr6 and parms in r3-r5
+ 			mfmsr	r9							; Get the MSR
+@@ -189,13 +190,13 @@ bcopy_phys1:									; enter from bcopy_physvir with pf64Bit in cr6 and parms in
+             ori     r9,r9,lo16(MASK(MSR_DR))    ; turn translation back on (but leave VEC and FP off)
+             mtmsr   r9                          ; restore msr
+             isync                               ; wait for it to happen
+-            lwz     r0,BCOPY_SF_SIZE+8(r1)      ; get return address once translation is back on
++            ld      r0,BCOPY_SF_SIZE+FM_LR_SAVE(r1)      ; get return address once translation is back on
+             mtlr    r0
+             addi    r1,r1,BCOPY_SF_SIZE         ; pop off stack frame
+             blr
+ 
+             
+-; 64-bit: turn DR off and SF on.
++; 64-bit: turn DR off.
+ 
+ bcopy_phys64:									; r9 = MSR with DP, VEC, and FP off
+             ori     r8,r9,lo16(MASK(MSR_DR))    ; make a copy with DR back on... this is what we return to caller
+@@ -203,23 +204,24 @@ bcopy_phys64:									; r9 = MSR with DP, VEC, and FP off
+             li		r0,1						; Note - we use this in a couple places below
+ 			srdi	r10,r4,31					; Get a 1 if sink is in I/O memory
+             std     r8,BCOPY_SF_MSR(r1)         ; save caller's MSR so we remember whether EE was on
+-            rldimi	r9,r0,63,MSR_SF_BIT			; set SF on in MSR we will copy with
++            
+ 			cmpldi	cr0,r2,1					; Is source in I/O memory?
+ 			cmpldi	cr7,r10,1					; Is sink in I/O memory?
+-            mtmsrd	r9							; turn 64-bit addressing on, data translation off
++            mtmsrd	r9							; turn data translation off
+             isync								; wait for it to happen
+ 			cror	cr7_eq,cr0_eq,cr7_eq		; See if either source or sink is in I/O area
++			crandc	cr7_eq,cr7_eq,pfPower8b		; Not on a POWER8, that has memory there (and no HID4)
+             beq--   cr7,io_space_real_mode_copy ; an operand is in I/O space
+             
+             bl      EXT(bcopy)                  ; do copy with DR off and SF on, cache enabled
+                         
+ bcopy_phys64x:
+ 			mfmsr	r9							; Get the MSR we used to copy
+-            rldicl	r9,r9,0,MSR_SF_BIT+1		; clear SF
++            
+             ori     r9,r9,lo16(MASK(MSR_DR))    ; turn translation back on
+-            mtmsrd  r9                          ; turn 64-bit mode off, translation back on
++            mtmsrd  r9                          ; turn translation back on
+             isync								; wait for it to happen
+-            lwz     r0,BCOPY_SF_SIZE+8(r1)      ; get return address once translation is back on
++            ld      r0,BCOPY_SF_SIZE+FM_LR_SAVE(r1)      ; get return address once translation is back on
+             ld      r8,BCOPY_SF_MSR(r1)         ; get caller's MSR once translation is back on
+             mtlr    r0
+             mtmsrd  r8,1                        ; turn EE back on if necessary
+@@ -284,7 +286,7 @@ io_space_real_mode_copy:                        ; r0=1, r9=MSR we want to copy w
+ 
+             .align  5
+ shortcopy:
+-            cmplw   r12,r5                      ; must move reverse if (dest-source)<length
++            cmpld   r12,r5                      ; must move reverse if (dest-source)<length
+             mtcrf   2,r5                        ; move length to cr6 and cr7 one at a time...
+             mtcrf   1,r5                        ; ...which is faster on G4 and G5
+             bge++   backend                     ; handle forward moves (most common case)
+@@ -311,7 +313,7 @@ shortcopy:
+             .globl  EXT(bcopy_nop_if_32bit)
+ 
+ LEXT(bcopy)
+-			cmplwi	cr1,r5,kShort               ; less than 32 bytes?
++			cmpldi	cr1,r5,kShort               ; less than 32 bytes?
+             sub.    r12,r4,r3					; test for to==from in mode-independent way, start fwd/rev check
+ 			mr		r6,r3						; Set source (must preserve r3 for memcopy return)
+ 			blt     cr1,shortcopy               ; special case short operands
+@@ -334,7 +336,7 @@ LEXT(bcopy_nop_if_32bit)
+             .globl  EXT(bcopy_nc_nop_if_32bit)
+ 
+ LEXT(bcopy_nc)
+-			cmpwi	cr1,r5,0					; Check if we have a 0 length
++			cmpdi	cr1,r5,0					; Check if we have a 0 length
+             sub.	r12,r4,r3					; test for to==from in mode-independent way, start fwd/rev check
+ 			mr		r6,r3						; Set source (must preserve r3 for memcopy return)
+ 			crset	noncache					; Set non-cached
+@@ -358,7 +360,7 @@ LEXT(bcopy_nc_nop_if_32bit)
+ 
+ LEXT(memcpy)
+ LEXT(memmove)
+-			cmplwi	cr1,r5,kShort               ; less than 32 bytes?
++			cmpldi	cr1,r5,kShort               ; less than 32 bytes?
+             sub.    r12,r3,r4					; test for to==from in mode-independent way, start fwd/rev check
+ 			mr		r6,r4						; Set source
+ 			mr		r4,r3						; Set the "to" (must preserve r3 for return value)
+@@ -384,7 +386,7 @@ LEXT(memcpy_nop_if_32bit)
+ ;               cr5 = noncache flag
+ 
+ copyit32:                                       ; WARNING! can drop down to this label
+-            cmplw   cr1,r12,r5                  ; must move reverse if (dest-source)<length
++            cmpld   cr1,r12,r5                  ; must move reverse if (dest-source)<length
+             cntlzw  r11,r5                      ; get magnitude of length
+             dcbt    0,r6                        ; start to touch in source
+             lis     r10,hi16(0x80000000)        ; get 0x80000000
+@@ -460,7 +462,7 @@ alquad:		bf		27,alline					; No quad to do...
+ 			
+ ;			Sink is line aligned here
+ 
+-alline:		rlwinm.	r0,r5,27,5,31				; Get the number of full lines to move
++alline:		srdi.	r0,r5,5					; Get the number of full lines to move
+             mtcrf   0x02,r5                     ; move length to cr6 and cr7 one cr at a time...
+ 			mtcrf	0x01,r5						; ...since moving more than one is slower on G4 and G5			
+ 			beq-	backend						; No full lines to move
+@@ -617,7 +619,7 @@ balquad:	bf		27,balline					; No quad to do...
+ 			
+ ;			Sink is line aligned here
+ 
+-balline:	rlwinm.	r0,r5,27,5,31				; Get the number of full lines to move
++balline:	srdi.	r0,r5,5					; Get the number of full lines to move
+             mtcrf   0x02,r5                     ; move length to cr6 and cr7 one cr at a time...
+ 			mtcrf	0x01,r5						; ...since moving more than one is slower on G4 and G5			
+ 			beq-	bbackend					; No full lines to move
+@@ -715,16 +717,16 @@ bnohalf:	bflr    31                          ; Leave cuz we are all done...
+ 
+         .align	5
+ copyit64:
+-        rlwinm  r7,r5,0,0,31        // truncate length to 32-bit, in case we're running in 64-bit mode
+-        cntlzw	r11,r5				// get magnitude of length
++        cntlzd	r11,r5				// get magnitude of length
+         dcbt	0,r6				// touch in 1st block of source
+         dcbtst	0,r4				// touch in 1st destination cache block
+-        subc    r7,r12,r7           // set Carry if (dest-source)>=length, in mode-independent way
++        subc    r7,r12,r5           // set Carry if (dest-source)>=length, in mode-independent way
+         li      r0,0                // get a 0
+-        lis     r10,hi16(0x80000000)// get 0x80000000
++        li      r10,-1
++        sldi    r10,r10,63          // get the highest bit
+         addze.  r0,r0               // set cr0 on carry bit (beq if reverse move required)
+         neg     r9,r4               // start to get alignment for destination
+-        sraw    r8,r10,r11          // get mask based on operand length, to limit alignment
++        srad    r8,r10,r11          // get mask based on operand length, to limit alignment
+         bt--	noncache,c64uncached// skip if uncached
+         beq--	c64rdouble          // handle cached reverse moves        
+                 
+@@ -746,8 +748,8 @@ c64double:
+         srwi	r9,r7,3				// r9 <- #doublewords to 128-byte align
+         sub		r5,r5,r7			// adjust length remaining
+         cmpwi	cr1,r9,0			// any doublewords to move to cache align?
+-        srwi	r10,r5,7			// r10 <- 128-byte chunks to xfer after aligning dest
+-        cmpwi	cr7,r10,0			// set cr7 on chunk count
++        srdi	r10,r5,7			// r10 <- 128-byte chunks to xfer after aligning dest
++        cmpdi	cr7,r10,0			// set cr7 on chunk count
+         beq		c64double2			// dest already doubleword aligned
+         mtctr	r8
+         b		c64double1
+@@ -891,7 +893,7 @@ c64uncached:
+         
+         beq		cr7,c64double		// doubleword aligned
+         beq		cr1,forward32bit    // word aligned, use G3/G4 code
+-        cmpwi	r5,0				// set cr0 on byte count
++        cmpdi	r5,0				// set cr0 on byte count
+         b		c64byte				// unaligned operands
+ 
+ c64reverseUncached:
+@@ -899,7 +901,7 @@ c64reverseUncached:
+         beq		cr1,reverse32bit	// word aligned, use G3/G4 code
+         add		r6,r6,r5			// point to (end+1) of source and dest
+         add		r4,r4,r5
+-        cmpwi	r5,0				// set cr0 on length
++        cmpdi	r5,0				// set cr0 on length
+         b		c64rbyte			// copy a byte at a time
+         
+         
+@@ -918,8 +920,8 @@ c64rdouble:
+         rlwinm	r7,r4,0,29,31		// r7 <- #bytes to doubleword align dest
+         andc.   r7,r7,r8            // limit by operand length
+         sub		r5,r5,r7			// adjust length
+-        srwi	r8,r5,6				// r8 <- 64-byte chunks to xfer
+-        cmpwi	cr1,r8,0			// any chunks?
++        srdi	r8,r5,6				// r8 <- 64-byte chunks to xfer
++        cmpdi	cr1,r8,0			// any chunks?
+         beq		c64rd2				// source already doubleword aligned
+         mtctr	r7
+ 
+--- a/osfmk/ppc/bzero.s
++++ b/osfmk/ppc/bzero.s
+@@ -50,9 +50,6 @@
+         .align	5
+ LEXT(bzero_phys_nc)
+         mflr	r12				// save return address
+-        rlwinm	r3,r3,0,1,0		// coallesce long-long in (r3,r4) into reg64_t in r3
+-        rlwimi	r3,r4,0,0,31
+-        mr		r4,r5			// put length where bzero() expects it
+         bl		EXT(ml_set_physical_get_ffs)	// turn DR off, SF on, features in cr6, old MSR in r11
+         bl		EXT(bzero_nc)		// use normal bzero() routine
+         mtlr	r12				// restore return
+@@ -70,9 +67,6 @@ LEXT(bzero_phys_nc)
+         .align	5
+ LEXT(bzero_phys)
+         mflr	r12				// save return address
+-        rlwinm	r3,r3,0,1,0		// coallesce long-long in (r3,r4) into reg64_t in r3
+-        rlwimi	r3,r4,0,0,31
+-        mr		r4,r5			// put length where bzero() expects it
+         bl		EXT(ml_set_physical_get_ffs)	// turn DR off, SF on, features in cr6, old MSR in r11
+         bl		EXT(bzero)		// use normal bzero() routine
+         mtlr	r12				// restore return
+@@ -91,8 +85,8 @@ LEXT(bzero_phys)
+ // memory.  Of course, we must also avoid dcbz.
+ 
+ LEXT(bzero_nc)
+-        cmplwi	cr1,r4,20		// too short to bother with 16-byte loops?
+-        cmplwi	cr7,r4,0		// check for (len==0)
++        cmpldi	cr1,r4,20		// too short to bother with 16-byte loops?
++        cmpldi	cr7,r4,0		// check for (len==0)
+         li		r6,0			// get a 0
+         bge		cr1,bznc1		// skip if length >=20
+         mtctr	r4				// set up byte loop
+@@ -160,7 +154,7 @@ LEXT(bzero)						// void	bzero(void *b, size_t len);
+         neg		r7,r3			// start to compute #bytes to align
+         andi.	r0,r10,pf128Byte+pf32Byte // get cache line size
+         mtcrf	0x02,r10		// put pf128Byte etc in cr6
+-        cmplw	r4,r0			// operand length >= cache line size?
++        cmpld	r4,r0			// operand length >= cache line size?
+         mr		r5,r3			// make copy of operand ptr (can't change r3)
+         blt		bzero_tail		// too short for dcbz (or dcbz128)
+         rlwinm	r0,r7,0,0x1F	// get #bytes to  32-byte align
+@@ -174,8 +168,8 @@ LEXT(bzero)						// void	bzero(void *b, size_t len);
+ //		r6 = 0
+ 
+         sub		r2,r4,r0		// adjust length
+-        cmpwi	cr1,r0,0		// already 32-byte aligned?
+-        srwi.	r8,r2,5			// get #32-byte chunks
++        cmpdi	cr1,r0,0		// already 32-byte aligned?
++        srdi.	r8,r2,5			// get #32-byte chunks
+         beq		bzero_tail		// not long enough to dcbz
+         mtctr	r8				// set up loop count
+         rlwinm	r4,r2,0,27,31	// mask down to leftover byte count
+@@ -210,7 +204,7 @@ bz_dcbz32:
+ //     cr6 = pf64Bit etc flags
+ 
+ bzero_tail:
+-        srwi.	r0,r4,4			// get #(16-byte-chunks)
++        srdi.	r0,r4,4			// get #(16-byte-chunks)
+         mtcrf	0x01,r4			// remaining byte count to cr7
+         beq		bzt3			// no 16-byte chunks
+         mtctr	r0				// set up loop count
+@@ -265,7 +259,7 @@ bzt6:
+ bzero_128:
+         sub		r2,r4,r9		// r2 <- length remaining after cache-line aligning
+         rlwinm	r0,r7,0,0xF		// r0 <- #bytes to 16-byte align
+-        srwi.	r8,r2,7			// r8 <- number of cache lines to 0
++        srdi.	r8,r2,7			// r8 <- number of cache lines to 0
+         std		r6,0(r5)		// always store 16 bytes to 16-byte align...
+         std		r6,8(r5)		// ...even if too short for dcbz128
+         add		r5,r5,r0		// 16-byte align ptr
+@@ -311,7 +305,7 @@ bz_dcbz128:
+ //		r6 = value in lower byte (nonzero)
+ 
+ memset1:
+-        cmplwi	r4,16			// too short to bother aligning?
++        cmpldi	r4,16			// too short to bother aligning?
+         rlwimi	r6,r6,8,16,23	// replicate value to low 2 bytes
+         mr		r5,r3			// make working copy of operand ptr
+         rlwimi	r6,r6,16,0,15	// value now in all 4 bytes
+--- a/osfmk/ppc/movc.s
++++ b/osfmk/ppc/movc.s
+@@ -105,14 +105,10 @@ page_zero_1:									// loop zeroing cache lines
+ 
+ LEXT(phys_copy)
+ 
+-		rlwinm	r3,r3,0,1,0					; Duplicate high half of long long paddr into top of reg
+         mflr	r12								// get return address
+-		rlwimi	r3,r4,0,0,31				; Combine bottom of long long to full 64-bits
+-		rlwinm	r4,r5,0,1,0					; Duplicate high half of long long paddr into top of reg
+         bl		EXT(ml_set_physical_disabled)	// turn DR and EE off, SF on, get features in r10
+-		rlwimi	r4,r6,0,0,31				; Combine bottom of long long to full 64-bits
+         mtlr	r12								// restore return address
+-        subic.	r5,r7,4							// a word to copy?
++        subic.  r5,r5,4							// a word to copy?
+         b		phys_copy_2
+         
+ 		.align	5
+@@ -164,8 +160,8 @@ ENTRY(pmap_copy_page, TAG_NO_FRAME_USED)
+ 		lis		r2,hi16(MASK(MSR_VEC))			; Get the vector flag
+         mflr	r0								// get return
+  		ori		r2,r2,lo16(MASK(MSR_FP))		; Add the FP flag
+-		stw		r0,8(r1)						// save
+-        stwu	r1,-kSFSize(r1)					// set up a stack frame for VRs or FPRs
++		std		r0,FM_LR_SAVE(r1)						// save
++        stdu	r1,-kSFSize(r1)					// set up a stack frame for VRs or FPRs
+         mfmsr	r11								// save MSR at entry
+         mfsprg	r10,2							// get feature flags
+         andc	r11,r11,r2						// Clear out vec and fp
+@@ -295,7 +291,7 @@ pmap_g4_restore:								// r11=MSR
+         mtmsr	r11								// turn EE on, VEC and FR off
+         isync									// wait for it to happen
+         addi	r1,r1,kSFSize					// pop off our stack frame
+-        lwz		r0,8(r1)						// restore return address
++        ld		r0,FM_LR_SAVE(r1)						// restore return address
+         mtlr	r0
+         blr
+         
+@@ -465,22 +461,19 @@ pmap_novmx_icache_flush:
+ //<><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><>	
+ 		
+ // Stack frame format used by copyin, copyout, copyinstr and copyoutstr.
+-// These routines all run both on 32 and 64-bit machines, though because they are called
+-// by the BSD kernel they are always in 32-bit mode when entered.  The mapped ptr returned
+-// by MapUserMemoryWindow will be 64 bits however on 64-bit machines.  Beware to avoid
+-// using compare instructions on this ptr.  This mapped ptr is kept globally in r31, so there
+-// is no need to store or load it, which are mode-dependent operations since it could be
+-// 32 or 64 bits.
++// These routines all run in 64-bit mode: the user's address and the mapped ptr returned
++// by MapUserMemoryWindow are whole registers.  This mapped ptr is kept globally in r31,
++// so there is no need to store or load it.
+ 
+-#define	kkFrameSize	(FM_SIZE+32)
++#define	kkFrameSize	(FM_SIZE+64)
+ 
+ #define	kkBufSize	(FM_SIZE+0)
+-#define	kkCR3		(FM_SIZE+4)
+-#define	kkSource	(FM_SIZE+8)
+-#define	kkDest		(FM_SIZE+12)
+-#define	kkCountPtr	(FM_SIZE+16)
+-#define	kkR31Save	(FM_SIZE+20)
+-#define	kkThrErrJmp	(FM_SIZE+24)
++#define	kkCR3		(FM_SIZE+8)
++#define	kkSource	(FM_SIZE+16)
++#define	kkDest		(FM_SIZE+24)
++#define	kkCountPtr	(FM_SIZE+32)
++#define	kkR31Save	(FM_SIZE+40)
++#define	kkThrErrJmp	(FM_SIZE+48)
+  
+  
+ // nonvolatile CR bits we use as flags in cr3
+@@ -506,11 +499,12 @@ pmap_novmx_icache_flush:
+ 
+ ENTRY(copyoutstr, TAG_NO_FRAME_USED)
+         mfcr	r2,0x10                         // save caller's cr3, which we use for flags
+-        mr      r10,r4                          // move high word of 64-bit user address to r10
+         li		r0,0
+         crset	kkString						// flag as a string op
+-        mr      r11,r5                          // move low word of 64-bit user address to r11
+-        stw		r0,0(r7)						// initialize #bytes moved
++        mr      r11,r4                          // user space ptr
++        std     r0,0(r6)						// initialize #bytes moved
++        mr      r7,r6                           // the count's place
++        mr      r6,r5                           // the length
+         crclr	kkIn							// flag as copyout
+         b		copyJoin
+ 
+@@ -531,13 +525,15 @@ ENTRY(copyoutstr, TAG_NO_FRAME_USED)
+ 
+ ENTRY(copyinstr, TAG_NO_FRAME_USED)
+         mfcr	r2,0x10                         // save caller's cr3, which we use for flags
+-        cmplwi	r5,0							// dst==NULL?
+-        mr      r10,r3                          // move high word of 64-bit user address to r10
++        cmpldi  r4,0							// dst==NULL?
+         li		r0,0
+         crset	kkString						// flag as a string op
+-        mr      r11,r4                          // move low word of 64-bit user address to r11
++        mr      r11,r3                          // user space ptr
+         crmove	kkNull,cr0_eq					// remember if (dst==NULL)
+-        stw		r0,0(r7)						// initialize #bytes moved
++        std     r0,0(r6)						// initialize #bytes moved
++        mr      r7,r6                           // the count's place
++        mr      r6,r5                           // the length
++        mr      r5,r4                           // the dest
+         crset	kkIn							// flag as copyin (rather than copyout)
+         b		copyJoin1						// skip over the "crclr kkNull"
+ 
+@@ -569,9 +565,9 @@ LEXT(copyoutmsg)
+         stw		r12,0x6100+(12*16)+0xC(0)		; INSTRUMENT - Save it
+ #endif			
+         mfcr	r2,0x10                         // save caller's cr3, which we use for flags
+-        mr      r10,r4                          // move high word of 64-bit user address to r10
+         crclr	kkString						// not a string version
+-        mr      r11,r5                          // move low word of 64-bit user address to r11
++        mr      r11,r4                          // user space ptr
++        mr      r6,r5                           // the length
+         crclr	kkIn							// flag as copyout
+         b		copyJoin
+         
+@@ -594,9 +590,10 @@ LEXT(copyin)
+ LEXT(copyinmsg)
+ 
+         mfcr	r2,0x10                         // save caller's cr3, which we use for flags
+-        mr      r10,r3                          // move high word of 64-bit user address to r10
+         crclr	kkString						// not a string version
+-        mr      r11,r4                          // move low word of 64-bit user address to r11
++        mr      r11,r3                          // user space ptr
++        mr      r6,r5                           // the length
++        mr      r5,r4                           // the dest
+         crset	kkIn							// flag as copyin
+         
+         
+@@ -606,29 +603,28 @@ LEXT(copyinmsg)
+ //      r5 = dest if copyin
+ //      r6 = buffer length or count
+ //      r7 = count output ptr (if kkString set)
+-//	   r10 = high word of 64-bit user-space address (source if copyin, dest if copyout)
+-//	   r11 = low word of 64-bit user-space address
++//      r11 = 64-bit user-space address (source if copyin, dest if copyout)
+ //     cr3 = kkIn, kkString, kkNull flags
+ 
+ copyJoin:
+         crclr	kkNull							// (dst==NULL) convention not used with this call
+ copyJoin1:										// enter from copyinstr with kkNull set
+ 		mflr	r0								// get return address
+-        cmplwi	r6,0							// buffer length 0?
++        cmpldi	r6,0							// buffer length 0?
+         lis		r9,0x1000						// r9 <- 0x10000000 (256MB)
+-		stw		r0,FM_LR_SAVE(r1)				// save return
+-        cmplw	cr1,r6,r9						// buffer length > 256MB ?
++		std		r0,FM_LR_SAVE(r1)				// save return
++        cmpld	cr1,r6,r9						// buffer length > 256MB ?
+         mfsprg	r8,2							// get the features
+         beq--	copyinout_0						// 0 length is degenerate case
+-		stwu	r1,-kkFrameSize(r1)				// set up stack frame
++		stdu	r1,-kkFrameSize(r1)				// set up stack frame
+         stw		r2,kkCR3(r1)                    // save caller's cr3, which we use for flags
+         mtcrf	0x02,r8							// move pf64Bit to cr6
+-        stw		r3,kkSource(r1)					// save args across MapUserMemoryWindow
+-        stw		r5,kkDest(r1)
+-        stw		r6,kkBufSize(r1)
++        std		r3,kkSource(r1)					// save args across MapUserMemoryWindow
++        std		r5,kkDest(r1)
++        std		r6,kkBufSize(r1)
+         crmove	kk64bit,pf64Bitb				// remember if this is a 64-bit processor
+-        stw		r7,kkCountPtr(r1)
+-        stw		r31,kkR31Save(r1)				// we use r31 globally for mapped user ptr
++        std		r7,kkCountPtr(r1)
++        std		r31,kkR31Save(r1)				// we use r31 globally for mapped user ptr
+ 
+         
+         
+@@ -642,7 +638,7 @@ copyJoin1:										// enter from copyinstr with kkNull set
+         ble++	cr1,copyin0						// skip if buffer length <= 256MB
+         bf		kkString,copyinout_too_big		// error if not string op
+         mr		r6,r9							// silently clamp buffer length to 256MB
+-        stw		r9,kkBufSize(r1)				// update saved copy too
++        std		r9,kkBufSize(r1)				// update saved copy too
+ 
+ 
+ // Set up thread_recover in case we hit an illegal address.
+@@ -652,23 +648,22 @@ copyin0:
+ 		mfsprg  r8,1							// Get the current thread 
+ 		lis		r2,hi16(copyinout_error)
+ 		ori		r2,r2,lo16(copyinout_error)
+-		lwz		r4,THREAD_RECOVER(r8)
+-		lwz		r3,ACT_VMMAP(r8)				// r3 <- vm_map virtual address
+-		stw		r2,THREAD_RECOVER(r8)
+-		stw		r4,kkThrErrJmp(r1)
++		ld		r4,THREAD_RECOVER(r8)
++		ld		r3,ACT_VMMAP(r8)				// r3 <- vm_map virtual address
++		std		r2,THREAD_RECOVER(r8)
++		std		r4,kkThrErrJmp(r1)
+ 
+ 
+ // Map user segment into kernel map, turn on 64-bit mode.  At this point:
+ //		r3 = vm map
+ //		r6 = buffer length
+-// r10/r11 = 64-bit user-space ptr (source if copyin, dest if copyout)
++// r11     = 64-bit user-space ptr (source if copyin, dest if copyout)
+ //
+ // When we call MapUserMemoryWindow, we pass:
+ //      r3 = vm map ptr
+-//   r4/r5 = 64-bit user space address as an addr64_t
++//      r4 = 64-bit user space address as an addr64_t
+         
+-        mr      r4,r10                          // copy user ptr into r4/r5
+-        mr      r5,r11
++        mr      r4,r11                          // copy user ptr into r4/r5
+ #if INSTRUMENT
+         mfspr	r12,pmc1						; INSTRUMENT - saveinstr[13] - Take stamp before mapuseraddressspace
+         stw		r12,0x6100+(13*16)+0x0(0)		; INSTRUMENT - Save it
+@@ -690,27 +685,20 @@ copyin0:
+         mfspr	r12,pmc4						; INSTRUMENT - Get stamp
+         stw		r12,0x6100+(14*16)+0xC(0)		; INSTRUMENT - Save it
+ #endif			
+-        mr		r31,r4							// r31 <- mapped ptr into user space (may be 64-bit)
+-        bf--	kk64bit,copyin1					// skip if a 32-bit processor
++        mr      r31,r3                          // r31 <- mapped ptr into user space (may be 64-bit)
+  
+- 		rldimi	r31,r3,32,0						// slam high-order bits into mapped ptr
+-        mfmsr	r4								// if 64-bit, turn on SF so we can use returned ptr
+-        li		r0,1
+-        rldimi	r4,r0,63,MSR_SF_BIT				// light bit 0
+-        mtmsrd	r4								// turn on 64-bit mode
+-        isync									// wait for mode to change
+         
+         
+ // Load r3-r5, substituting mapped ptr as appropriate.
+ 
+ copyin1:
+-        lwz		r5,kkBufSize(r1)				// restore length to copy
++        ld		r5,kkBufSize(r1)				// restore length to copy
+         bf		kkIn,copyin2					// skip if copyout
+-        lwz		r4,kkDest(r1)					// copyin: dest is kernel ptr
++        ld		r4,kkDest(r1)					// copyin: dest is kernel ptr
+         mr		r3,r31							// source is mapped ptr
+         b		copyin3
+ copyin2:										// handle copyout
+-        lwz		r3,kkSource(r1)					// source is kernel buffer (r3 at entry)
++        ld		r3,kkSource(r1)					// source is kernel buffer (r3 at entry)
+         mr		r4,r31							// dest is mapped ptr into user space
+         
+         
+@@ -735,18 +723,13 @@ copyin3:
+ copyinx: 
+         lwz		r2,kkCR3(r1)                    // get callers cr3
+ 		mfsprg  r6,1							// Get the current thread 
+-        bf--	kk64bit,copyinx1				// skip if 32-bit processor
+-        mfmsr	r12
+-        rldicl	r12,r12,0,MSR_SF_BIT+1			// if 64-bit processor, turn 64-bit mode off
+-        mtmsrd	r12								// turn SF off
+-        isync									// wait for the mode to change
+ copyinx1:
+-		lwz		r0,FM_LR_SAVE+kkFrameSize(r1)   // get return address
+-        lwz		r31,kkR31Save(r1)				// restore callers r31
+-        lwz		r4,kkThrErrJmp(r1)				// load saved thread recover
++		ld		r0,FM_LR_SAVE+kkFrameSize(r1)   // get return address
++        ld		r31,kkR31Save(r1)				// restore callers r31
++        ld		r4,kkThrErrJmp(r1)				// load saved thread recover
+         addi	r1,r1,kkFrameSize				// pop off our stack frame
+ 		mtlr	r0
+-		stw		r4,THREAD_RECOVER(r6)			// restore thread recover
++		std		r4,THREAD_RECOVER(r6)			// restore thread recover
+         mtcrf	0x10,r2							// restore cr3
+ 		blr
+ 
+@@ -768,7 +751,7 @@ copyinout_0:									// degenerate case: 0-length copy
+         
+ copyinout_too_big:								// degenerate case
+         mtcrf	0x10,r2							// restore cr3
+-        lwz		r1,0(r1)						// pop off stack frame
++        ld		r1,0(r1)						// pop off stack frame
+         li		r3,ENAMETOOLONG
+         blr
+         
+@@ -919,10 +902,10 @@ copyinstr9:
+ //     cr3 = kkZero set iff 0 found
+ 
+ copyinstr10:
+-        lwz		r9,kkCountPtr(r1)				// get ptr to place to store count of bytes moved
++        ld		r9,kkCountPtr(r1)				// get ptr to place to store count of bytes moved
+         sub     r2,r3,r12                       // compute #bytes copied (including the 0)
+         li		r3,0							// assume success return status
+-        stw		r2,0(r9)						// store #bytes moved
++        std		r2,0(r9)						// store #bytes moved
+         bt++	kkZero,copyinx					// we did find the 0 so return 0
+         li		r3,ENAMETOOLONG					// buffer filled
+         b		copyinx							// join main exit routine
+@@ -1006,21 +989,21 @@ LEXT(copypv)
+ // Push a 32-bit ABI-compliant stack frame and preserve all non-volatiles that we'll clobber.        
+ copypv_64:
+ 		mfsprg	r9,1							// get current thread
+-		stwu	r1,-(FM_ALIGN((31-26+11)*4)+FM_SIZE)(r1)
++		stdu	r1,-(FM_ALIGN(12*8)+FM_SIZE)(r1)
+ 												// allocate stack frame and link it
+ 		mflr	r0								// get return address
+ 		mfcr	r10								// get cr2 and cr3
+-		lwz		r12,THREAD_RECOVER(r9)			// get error callback
+-		stw		r26,FM_ARG0+0x00(r1)			// save non-volatile r26
+-		stw		r27,FM_ARG0+0x04(r1)			// save non-volatile r27
+-		stw		r28,FM_ARG0+0x08(r1)			// save non-volatile r28
+-		stw		r29,FM_ARG0+0x0C(r1)			// save non-volatile r29
+-		stw		r30,FM_ARG0+0x10(r1)			// save non-volatile r30
+-		stw		r31,FM_ARG0+0x14(r1)			// save non-volatile r31
+-		stw		r12,FM_ARG0+0x20(r1)			// save error callback
+-		stw		r0,(FM_ALIGN((31-26+11)*4)+FM_SIZE+FM_LR_SAVE)(r1)
++		ld			r12,THREAD_RECOVER(r9)			// get error callback
++		std		r26,FM_ARG0+0x00(r1)			// save non-volatile r26
++		std		r27,FM_ARG0+0x08(r1)			// save non-volatile r27
++		std		r28,FM_ARG0+0x10(r1)			// save non-volatile r28
++		std		r29,FM_ARG0+0x18(r1)			// save non-volatile r29
++		std		r30,FM_ARG0+0x20(r1)			// save non-volatile r30
++		std		r31,FM_ARG0+0x28(r1)			// save non-volatile r31
++		std		r12,FM_ARG0+0x30(r1)			// save error callback
++		std		r0,(FM_ALIGN(12*8)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												// save return address
+-		stw		r10,(FM_ALIGN((31-26+11)*4)+FM_SIZE+FM_CR_SAVE)(r1)
++		stw		r10,(FM_ALIGN(12*8)+FM_SIZE+FM_CR_SAVE)(r1)
+ 												// save non-volatile cr2 and cr3
+ 
+ // Non-volatile register usage in this routine is:
+@@ -1032,21 +1015,19 @@ copypv_64:
+ //	r31: byte count to copy
+ //	cr2/3: parameter 'which' bits
+ 
+-		rlwinm	r8,r8,whichAlign,whichMask		// align and mask which bits
+-		mr		r31,r7							// copy size to somewhere non-volatile
++		rlwinm	r8,r6,whichAlign,whichMask		// align and mask which bits
++		mr		r31,r5							// copy size to somewhere non-volatile
+ 		mtcrf	0x20,r8							// insert which bits into cr2 and cr3
+ 		mtcrf	0x10,r8							// insert which bits into cr2 and cr3
+-		rlwinm	r29,r3,0,1,0					// form source address high-order bits
+-		rlwinm	r30,r5,0,1,0					// form destination address high-order bits
+-		rlwimi	r29,r4,0,0,31					// form source address low-order bits
+-		rlwimi	r30,r6,0,0,31					// form destination address low-order bits
++		mr		r29,r3						// the source address
++		mr		r30,r4						// the destination address
+ 		crand	cr7_lt,pvPsnk,pvPsrc			// are both operand addresses physical?
+-		cntlzw	r0,r31							// count leading zeroes in byte count
++		cntlzd	r0,r31							// count leading zeroes in byte count
+ 		cror	cr7_eq,pvPsnk,pvPsrc			// cr7_eq <- source or destination is physical
+ 		bf--	cr7_eq,copypv_einval			// both operands may not be virtual
+-		cmplwi	r0,4							// byte count greater than or equal 256M (2**28)?
++		cmplwi	r0,36							// byte count greater than or equal 256M (2**28)?
+ 		blt--	copypv_einval					// byte count too big, give EINVAL
+-		cmplwi	r31,0							// byte count zero?
++		cmpldi	r31,0							// byte count zero?
+ 		beq--	copypv_zero						// early out
+ 		bt		cr7_lt,copypv_phys				// both operand addresses are physical
+ 		mr		r28,r30							// assume destination is virtual
+@@ -1054,18 +1035,16 @@ copypv_64:
+ 		mr		r28,r29							// no, so source must be virtual
+ copypv_dv:
+ 		lis		r27,ha16(EXT(kernel_pmap))		// get kernel's pmap_t *, high-order
+-		lwz		r27,lo16(EXT(kernel_pmap))(r27) // get kernel's pmap_t
++		ld			r27,lo16(EXT(kernel_pmap))(r27) // get kernel's pmap_t
+ 		bt		pvKmap,copypv_kern				// virtual address in kernel map?
+-		lwz		r3,ACT_VMMAP(r9)				// get user's vm_map *
+-		rldicl	r4,r28,32,32					// r4, r5 <- addr64_t virtual address 
+-		rldicl	r5,r28,0,32
+-		std		r29,FM_ARG0+0x30(r1)			// preserve 64-bit r29 across 32-bit call
+-		std		r30,FM_ARG0+0x38(r1)			// preserve 64-bit r30 across 32-bit call
++		ld		r3,ACT_VMMAP(r9)				// get user's vm_map *
++		mr		r4,r28						// r4 <- addr64_t virtual address
++		std		r29,FM_ARG0+0x48(r1)			// preserve 64-bit r29 across 32-bit call
++		std		r30,FM_ARG0+0x50(r1)			// preserve 64-bit r30 across 32-bit call
+ 		bl		EXT(MapUserMemoryWindow)		// map slice of user space into kernel space
+-		ld		r29,FM_ARG0+0x30(r1)			// restore 64-bit r29
+-		ld		r30,FM_ARG0+0x38(r1)			// restore 64-bit r30
+-		rlwinm	r28,r3,0,1,0					// convert relocated addr64_t virtual address 
+-		rlwimi	r28,r4,0,0,31					//  into a single 64-bit scalar
++		ld		r29,FM_ARG0+0x48(r1)			// restore 64-bit r29
++		ld		r30,FM_ARG0+0x50(r1)			// restore 64-bit r30
++		mr		r28,r3						// the relocated address
+ copypv_kern:
+ 
+ // Since we'll be accessing the virtual operand with data-relocation on, we won't need to 
+@@ -1089,14 +1068,13 @@ copypv_kern:
+ // (a non-cacheable operand must be a block mapping, which will always exist); otherwise, we
+ // examine the mapping's caching-inhibited bit.
+ 		mr		r3,r27							// r3 <- pmap_t pmap
+-		rldicl	r4,r28,32,32					// r4, r5 <- addr64_t va
+-		rldicl	r5,r28,0,32
+-		la		r6,FM_ARG0+0x18(r1)				// r6 <- addr64_t *nextva
+-		li		r7,1							// r7 <- int full, search nested mappings
+-		std		r26,FM_ARG0+0x28(r1)			// preserve 64-bit r26 across 32-bit calls
+-		std		r28,FM_ARG0+0x30(r1)			// preserve 64-bit r28 across 32-bit calls
+-		std		r29,FM_ARG0+0x38(r1)			// preserve 64-bit r29 across 32-bit calls
+-		std		r30,FM_ARG0+0x40(r1)			// preserve 64-bit r30 across 32-bit calls
++		mr		r4,r28						// r4 <- addr64_t va
++		la		r5,FM_ARG0+0x38(r1)				// r5 <- addr64_t *nextva
++		li		r6,1							// r6 <- int full, search nested mappings
++		std		r26,FM_ARG0+0x40(r1)			// preserve 64-bit r26 across 32-bit calls
++		std		r28,FM_ARG0+0x48(r1)			// preserve 64-bit r28 across 32-bit calls
++		std		r29,FM_ARG0+0x50(r1)			// preserve 64-bit r29 across 32-bit calls
++		std		r30,FM_ARG0+0x58(r1)			// preserve 64-bit r30 across 32-bit calls
+ 		bl		EXT(mapping_find)				// find mapping for virtual operand
+ 		mr.		r3,r3							// did we find it?
+ 		beq		copypv_nomapping				// nope, so we'll assume it's cacheable
+@@ -1105,10 +1083,10 @@ copypv_kern:
+ 		crnot	pvNoCache,cr0_eq				// if it is, use bcopy_nc
+ 		bl		EXT(mapping_drop_busy)			// drop busy on the mapping
+ copypv_nomapping:
+-		ld		r26,FM_ARG0+0x28(r1)			// restore 64-bit r26
+-		ld		r28,FM_ARG0+0x30(r1)			// restore 64-bit r28
+-		ld		r29,FM_ARG0+0x38(r1)			// restore 64-bit r29
+-		ld		r30,FM_ARG0+0x40(r1)			// restore 64-bit r30
++		ld		r26,FM_ARG0+0x40(r1)			// restore 64-bit r26
++		ld		r28,FM_ARG0+0x48(r1)			// restore 64-bit r28
++		ld		r29,FM_ARG0+0x50(r1)			// restore 64-bit r29
++		ld		r30,FM_ARG0+0x58(r1)			// restore 64-bit r30
+ 		mtmsrd	r26								// restore msr to it's previous state
+ 
+ // Set both the source and destination virtual addresses to the virtual operand's address --
+@@ -1140,14 +1118,8 @@ copypv_srcvirt:
+ 		mfsprg	r8,1							// get current threads stuff
+ 		lis		r3,hi16(copypv_error)			// get our error callback's address, high
+ 		ori		r3,r3,lo16(copypv_error)		// get our error callback's address, low
+-		stw		r3,THREAD_RECOVER(r8)			// set our error callback
++		std		r3,THREAD_RECOVER(r8)			// set our error callback
+ 		
+-// Since our physical operand(s) are relocated at or above the 2**32 line, we must enter
+-// 64-bit mode.
+-		li		r0,1							// get a handy one bit
+-		mfmsr	r3								// get current msr
+-		rldimi	r3,r0,63,MSR_SF_BIT				// set SF bit on in our msr copy
+-		mtmsrd	r3								// enter 64-bit mode
+ 
+ // If requested, flush data cache
+ // Note that we don't flush, the code is being saved "just in case".
+@@ -1198,10 +1170,6 @@ copypv_nfsx:
+ copypv_nfd:
+ #endif
+ 
+-// Leave 64-bit mode.
+-		mfmsr	r3								// get current msr
+-		rldicl	r3,r3,0,MSR_SF_BIT+1			// clear SF bit in our copy
+-		mtmsrd	r3								// leave 64-bit mode
+ 
+ // If requested, set ref/chg on source/dest physical operand(s). It is possible that copy is
+ // from/to a RAM disk situated outside of mapped physical RAM, so we check each page by calling
+@@ -1209,7 +1177,7 @@ copypv_nfd:
+ // Note that this code is page-size sensitive, so it should probably be a part of our low-level
+ // code in hw_vm.s.
+ 		bt		pvNoModSnk,copypv_nomod			// skip destination update if not requested
+-		std		r29,FM_ARG0+0x30(r1)			// preserve 64-bit r29 across 32-bit calls
++		std		r29,FM_ARG0+0x48(r1)			// preserve 64-bit r29 across 32-bit calls
+ 		li		r26,1							// r26 <- 4K-page count						
+ 		mr		r27,r31							// r27 <- byte count
+ 		rlwinm	r3,r30,0,20,31					// does destination cross a page boundary?
+@@ -1224,7 +1192,7 @@ copypv_modnox:
+ 		srdi	r27,r30,12						// r27 <- destination page number
+ copypv_modloop:
+ 		mr		r3,r27							// r3 <- destination page number				
+-		la		r4,FM_ARG0+0x18(r1)				// r4 <- unsigned int *pindex
++		la		r4,FM_ARG0+0x38(r1)				// r4 <- unsigned int *pindex
+ 		bl		EXT(mapping_phys_lookup)		// see if page is really there
+ 		mr.		r3,r3							// is it?
+ 		beq--	copypv_modend					// nope, break out of modify loop
+@@ -1234,7 +1202,7 @@ copypv_modloop:
+ 		cmpwi	r26,0							// done yet?
+ 		bgt		copypv_modloop					// nope, iterate
+ copypv_modend:
+-		ld		r29,FM_ARG0+0x30(r1)			// restore 64-bit r29
++		ld		r29,FM_ARG0+0x48(r1)			// restore 64-bit r29
+ copypv_nomod:
+ 		bt		pvNoRefSrc,copypv_done			// skip source update if not requested
+ copypv_debugref:
+@@ -1252,7 +1220,7 @@ copypv_refnox:
+ 		srdi	r27,r29,12						// r27 <- source page number
+ copypv_refloop:
+ 		mr		r3,r27							// r3 <- source page number
+-		la		r4,FM_ARG0+0x18(r1)				// r4 <- unsigned int *pindex
++		la		r4,FM_ARG0+0x38(r1)				// r4 <- unsigned int *pindex
+ 		bl		EXT(mapping_phys_lookup)		// see if page is really there
+ 		mr.		r3,r3							// is it?
+ 		beq--	copypv_done						// nope, break out of modify loop
+@@ -1270,22 +1238,22 @@ copypv_zero:
+ // Pop frame, restore caller's non-volatiles, clear recovery routine pointer.
+ copypv_return:
+ 		mfsprg	r9,1							// get current threads stuff
+-		lwz		r0,(FM_ALIGN((31-26+11)*4)+FM_SIZE+FM_LR_SAVE)(r1)
++		ld		r0,(FM_ALIGN(12*8)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												// get return address
+-		lwz		r4,(FM_ALIGN((31-26+11)*4)+FM_SIZE+FM_CR_SAVE)(r1)
++		lwz		r4,(FM_ALIGN(12*8)+FM_SIZE+FM_CR_SAVE)(r1)
+ 												// get non-volatile cr2 and cr3
+-		lwz		r26,FM_ARG0+0x00(r1)			// restore non-volatile r26
+-		lwz		r27,FM_ARG0+0x04(r1)			// restore non-volatile r27
++		ld		r26,FM_ARG0+0x00(r1)			// restore non-volatile r26
++		ld		r27,FM_ARG0+0x08(r1)			// restore non-volatile r27
+ 		mtlr	r0								// restore return address
+-		lwz		r28,FM_ARG0+0x08(r1)			// restore non-volatile r28
++		ld		r28,FM_ARG0+0x10(r1)			// restore non-volatile r28
+ 		mtcrf	0x20,r4							// restore non-volatile cr2
+ 		mtcrf	0x10,r4							// restore non-volatile cr3
+-		lwz		r11,FM_ARG0+0x20(r1)			// save error callback
+-		lwz		r29,FM_ARG0+0x0C(r1)			// restore non-volatile r29
+-		lwz		r30,FM_ARG0+0x10(r1)			// restore non-volatile r30
+-		lwz		r31,FM_ARG0+0x14(r1)			// restore non-volatile r31
+-		stw		r11,THREAD_RECOVER(r9)			// restore our error callback
+-		lwz		r1,0(r1)						// release stack frame
++		ld		r11,FM_ARG0+0x30(r1)			// save error callback
++		ld		r29,FM_ARG0+0x18(r1)			// restore non-volatile r29
++		ld		r30,FM_ARG0+0x20(r1)			// restore non-volatile r30
++		ld		r31,FM_ARG0+0x28(r1)			// restore non-volatile r31
++		std		r11,THREAD_RECOVER(r9)			// restore our error callback
++		ld			r1,0(r1)						// release stack frame
+ 												
+ 		blr										// y'all come back now
+ 
+@@ -1296,8 +1264,5 @@ copypv_einval:
+ 
+ // Error encountered during bcopy or bcopy_nc.		
+ copypv_error:
+-		mfmsr	r3								// get current msr
+-		rldicl	r3,r3,0,MSR_SF_BIT+1			// clear SF bit in our copy
+-		mtmsrd	r3								// leave 64-bit mode
+ 		li		r3,EFAULT						// it was all his fault
+ 		b		copypv_return					// return
