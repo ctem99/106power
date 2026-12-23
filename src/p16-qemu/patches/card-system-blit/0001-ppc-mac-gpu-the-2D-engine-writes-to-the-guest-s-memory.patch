@@ -1,0 +1,209 @@
+From: 106power
+Subject: [PATCH] ppc-mac-gpu: the 2D engine writes to the guest's memory
+
+Origin: 106power P36
+
+The model read a 2D copy's source from the guest's memory when its address lay
+in the GART or AGP aperture, but took every destination for an offset into
+VRAM: a copy or fill to such an address was lost. The card does both. Linux
+moves buffers of the R300 from the card's memory to the guest's with this
+engine: radeon_move_blit (drivers/gpu/drm/radeon/radeon_ttm.c) passes GPU
+addresses of either place to the chip's copy function, r100_copy_blit
+(r100.c) for the R300 (radeon_asic.c), which puts them into BITBLT_MULTI.
+
+BITBLT_MULTI, PAINT_MULTI and the copies and fills started by registers now
+write such a destination through the same translation as a source. The guest
+gets each pixel least significant byte first, the card's own order.
+
+0x15D4, the swap of a source in the guest's memory, acted only on a copy
+started by DST_HEIGHT_WIDTH. It is the engine's state, so BITBLT_MULTI honours
+it too.
+---
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -5133,11 +5133,118 @@
+             stw_be_p(vram + addr, color);
+         } else {
+             vram[addr] = color;
++        }
++    }
++}
++
++/*
++ * Pixels of the 2D engine between the guest's memory and VRAM's order, in
++ * place: swap is 0x15D4's mode.  A row may end in half a dword, so 16-bit
++ * pixels are taken one by one; for them only "not swapped" and "swapped" are
++ * told apart, as in gart_blit_rows().
++ */
++static void r300_2d_order(uint8_t *p, size_t n, uint32_t bpp, unsigned swap)
++{
++    if (bpp == 4) {
++        r300_ram_order(p, n, 4, swap);
++    } else if (bpp == 2 && !swap) {
++        for (size_t i = 0; i + 2 <= n; i += 2) {
++            stw_he_p(p + i, bswap16(lduw_he_p(p + i)));
+         }
+     }
+ }
+ 
+ /*
++ * The 2D engine with its destination in the guest's memory, which it reaches
++ * through the GART or AGP aperture as it does a source there.  Linux copies
++ * buffers of the R300 from the card's memory to the guest's this way
++ * (radeon_move_blit in radeon_ttm.c, r100_copy_blit in r100.c).  The source is
++ * read whole before the first pixel is written; fill, when not NULL, is the
++ * colour of a solid fill, which has no source.
++ *
++ * The guest's memory gets each pixel least significant byte first, the card's
++ * own order.  Returns false when the destination is not in the guest's memory.
++ */
++static bool r300_2d_to_ram(PPCMacGPUState *s, uint8_t *vram,
++                           uint32_t dst_offset, uint32_t dst_pitch,
++                           uint32_t dst_x, uint32_t dst_y,
++                           uint32_t src_offset, uint32_t src_pitch,
++                           uint32_t src_x, uint32_t src_y,
++                           uint32_t w, uint32_t h, uint32_t bpp,
++                           const uint32_t *fill)
++{
++    AddressSpace *as = pci_get_address_space(&s->pci);
++    size_t row_bytes = (size_t)w * bpp;
++    uint32_t dst = dst_offset + dst_y * dst_pitch + dst_x * bpp, off;
++    uint32_t src = src_offset + src_y * src_pitch + src_x * bpp;
++    g_autofree uint8_t *pixels = NULL;
++    hwaddr phys;
++
++    if (!s->r300 || !w || !h ||
++        ppc_mac_gpu_in_vram(s, dst, (uint64_t)(h - 1) * dst_pitch + row_bytes, &off) ||
++        !(ppc_mac_gpu_agp_translate(s, dst, &phys) ||
++          ppc_mac_gpu_gart_translate(s, dst, &phys))) {
++        return false;
++    }
++
++    /* row_bytes a row, in the order VRAM has */
++    pixels = g_malloc0(row_bytes * h);
++    if (fill) {
++        for (size_t i = 0; i < (size_t)w * h; i++) {
++            if (bpp == 4) {
++                stl_be_p(pixels + i * 4, *fill);
++            } else if (bpp == 2) {
++                stw_be_p(pixels + i * 2, *fill);
++            } else {
++                pixels[i] = *fill;
++            }
++        }
++    } else if (ppc_mac_gpu_in_vram(s, src, (uint64_t)(h - 1) * src_pitch + row_bytes, &off)) {
++        for (uint32_t row = 0; row < h; row++) {
++            uint64_t from = (uint64_t)off + (uint64_t)row * src_pitch;
++
++            if (bpp != 4) {
++                memcpy(pixels + row * row_bytes, vram + from, row_bytes);
++                continue;
++            }
++            for (uint32_t col = 0; col < w; col++) {
++                stl_he_p(pixels + row * row_bytes + col * 4,
++                         mc_vram_read32(s, vram, from + col * 4));
++            }
++        }
++    } else {
++        for (uint32_t row = 0; row < h; row++) {
++            for (size_t done = 0, n; done < row_bytes; done += n) {
++                uint32_t gpu = src + row * src_pitch + done;
++
++                n = MIN(0x1000 - (gpu & 0xFFF), row_bytes - done);
++                if (ppc_mac_gpu_agp_translate(s, gpu, &phys) ||
++                    ppc_mac_gpu_gart_translate(s, gpu, &phys)) {
++                    address_space_read(as, phys, CARD_DMA_ATTRS,
++                                       pixels + row * row_bytes + done, n);
++                }
++            }
++        }
++        r300_2d_order(pixels, row_bytes * h, bpp, s->r300_src_swap);
++    }
++
++    r300_2d_order(pixels, row_bytes * h, bpp, 0);
++    for (uint32_t row = 0; row < h; row++) {
++        for (size_t done = 0, n; done < row_bytes; done += n) {
++            uint32_t gpu = dst + row * dst_pitch + done;
++
++            n = MIN(0x1000 - (gpu & 0xFFF), row_bytes - done);
++            if (ppc_mac_gpu_agp_translate(s, gpu, &phys) ||
++                ppc_mac_gpu_gart_translate(s, gpu, &phys)) {
++                address_space_write(as, phys, CARD_DMA_ATTRS,
++                                    pixels + row * row_bytes + done, n);
++            }
++        }
++    }
++    return true;
++}
++
++/*
+  * MC VRAM read: read a 32-bit pixel from VRAM at a linear address.
+  * If the address falls within a tiled surface, the tiling swizzle is
+  * applied transparently.
+@@ -5391,6 +5498,13 @@
+                        src_offset >= s->regs.aic_lo_addr &&
+                        src_offset <= s->regs.aic_hi_addr;
+ 
++    if ((rop3 == 0xCC || rop3 == 0xF0) &&
++        r300_2d_to_ram(s, vram, dst_offset, dst_pitch, dst_x, dst_y,
++                       src_offset, src_pitch, src_x, src_y, blit_w, blit_h,
++                       bpp, rop3 == 0xF0 ? &s->regs.dp_brush_frgd_clr : NULL)) {
++        return;
++    }
++
+     if (rop3 == 0xCC) {
+         /* SRC copy blit — MC helpers handle tiling transparently */
+ 
+@@ -5875,6 +5989,13 @@
+         }
+     }
+ 
++    if ((rop3 == 0xCC || rop3 == 0xF0) &&
++        r300_2d_to_ram(s, vram, dst_offset, dst_pitch, dst_x, dst_y,
++                       src_offset, src_pitch, src_x, src_y, blit_w, blit_h,
++                       bpp, rop3 == 0xF0 ? &s->regs.dp_brush_frgd_clr : NULL)) {
++        return;
++    }
++
+     /* Path instrumentation */
+     g_blit_stats.sep_count++;
+     {
+@@ -8881,6 +9002,14 @@
+                             rop3, src_offset, src_pitch, src_x, src_y,
+                             dst_offset, dst_pitch, dst_x, dst_y,
+                             blit_w, blit_h);
++
++                    if (rop3 == 0xCC &&
++                        r300_2d_to_ram(s, vram, dst_offset, dst_pitch,
++                                       dst_x, dst_y, src_offset, src_pitch,
++                                       src_x, src_y, blit_w, blit_h, bpp,
++                                       NULL)) {
++                        continue;
++                    }
+ 
+                     /* Record BLIT region for 3D coordinate mapping.
+                      * Record all SRCCOPY BLITs from off-screen RTs.
+@@ -8980,6 +9109,10 @@
+                                             pci_get_address_space(&s->pci), phys,
+                                             CARD_DMA_ATTRS,
+                                             &pixel, 4);
++                                        if (s->r300) {
++                                            r300_2d_order((uint8_t *)&pixel, bpp,
++                                                          bpp, s->r300_src_swap);
++                                        }
+                                     }
+                                     uint64_t d_linear = (uint64_t)dst_offset +
+                                         (uint64_t)(dst_y + row) * dst_pitch +
+@@ -9294,6 +9427,12 @@
+                     dst_y = cy0;
+                     blit_w = cx1 - cx0;
+                     blit_h = cy1 - cy0;
++                    if ((rop3 == 0xF0 || rop3 == 0xCC) &&
++                        r300_2d_to_ram(s, vram, offset, pitch, dst_x, dst_y,
++                                       0, 0, 0, 0, blit_w, blit_h, bpp,
++                                       &color)) {
++                        continue;
++                    }
+                     if ((uint64_t)offset + (uint64_t)(dst_y + blit_h) * pitch >
+                         s->vram_size) {
+                         continue;

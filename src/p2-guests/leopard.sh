@@ -62,8 +62,8 @@ usage() { sed -n '/^#   usage:/,/^#          leopard/s/^# \{0,3\}//p' "$0" >&2; 
 die() { echo "leopard: $*" >&2; exit 1; }
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/p2-leopard.XXXXXX")
-runner= stepper= combo_cd=
-trap 'kill $stepper $runner 2>/dev/null || true; rm -rf "$tmp"; [ -z "$combo_cd" ] || rm -f "$combo_cd"' EXIT
+runner= stepper= cd_image=
+trap 'kill $stepper $runner 2>/dev/null || true; rm -rf "$tmp"; [ -z "$cd_image" ] || rm -f "$cd_image"' EXIT
 trap 'exit 1' INT TERM
 
 credentials() {
@@ -241,20 +241,19 @@ shut_down() {
     || die "the guest did not end by itself: $rec; its disk is $disk"
 }
 
-update() {
-  local port boot= progress= last= end
-  [ ! -e "$updated" ] || die "$updated is there already"
-  [ -r "$out" ] || die "no $out"
-  mkdir -p "$images/overlays"
-  credentials
-  combo_cd=$images/leopard-combo-$$.cdr
-  grep -F "\`$(basename "$combo")\`" "$(dirname "$combo")/_SOURCE.md" \
-    | grep -qF "$(openssl dgst -sha256 -r "$combo" | cut -d' ' -f1)" || die "$combo has not the sha256 of its _SOURCE.md"
-  hdiutil convert -quiet "$combo" -format UDTO -o "$combo_cd" 2> /dev/null || die "hdiutil cannot convert $combo"
-  start --secs 172800 --disk "$out" --cd "$combo_cd" leopard-update
-  settled 10.5.4 14400
-  in_guest install "/Volumes/Mac OS X Update Combined/$(basename "$combo" .dmg).pkg" || die "the installer did not start: $rec"
-  end=$((SECONDS + 57600))
+# raw_cd <disk image>: checks its sha256 and makes it a raw image for the guest's CD, $cd_image, removed at the end
+raw_cd() {
+  grep -F "\`$(basename "$1")\`" "$(dirname "$1")/_SOURCE.md" \
+    | grep -qF "$(openssl dgst -sha256 -r "$1" | cut -d' ' -f1)" || die "$1 has not the sha256 of its _SOURCE.md"
+  cd_image=$images/$(basename "$1" .dmg)-$$.cdr
+  hdiutil convert -quiet "$1" -format UDTO -o "$cd_image" 2> /dev/null || die "hdiutil cannot convert $1"
+}
+
+# installed <package> <secs>: installs it in the guest and waits for the installer's end, after which leopard-update.sh
+# restarts the guest
+installed() {
+  local end=$((SECONDS + $2)) progress= last=
+  in_guest install "$1" || die "the installer did not start: $rec"
   until grep -q '^exit ' <<< "$progress"; do
     kill -0 $runner 2>/dev/null && [ $SECONDS -lt $end ] || die "the installer did not end: $rec; its disk is $disk"
     sleep 30
@@ -262,7 +261,19 @@ update() {
   done
   in_guest messages > "$rec/installer.txt" || true
   grep -q '^exit 0$' <<< "$progress" || die "the installer failed: $rec; its disk is $disk"
-  settled 10.5.8 43200           # leopard-update.sh has restarted the guest at the installer's end
+}
+
+update() {
+  local port boot=
+  [ ! -e "$updated" ] || die "$updated is there already"
+  [ -r "$out" ] || die "no $out"
+  mkdir -p "$images/overlays"
+  credentials
+  raw_cd "$combo"
+  start --secs 172800 --disk "$out" --cd "$cd_image" leopard-update
+  settled 10.5.4 14400
+  installed "/Volumes/Mac OS X Update Combined/$(basename "$combo" .dmg).pkg" 57600
+  settled 10.5.8 43200
   in_guest verify com.apple.pkg.update.os.10.5.8.combo > "$rec/verify.txt" || die "the files are not compared: $rec"
   note "files: $(cut -d' ' -f1 "$rec/verify.txt" | sort | uniq -c | tr '\n' ' ')($(head -1 "$rec/verify.txt"))"
   in_guest shutdown -r
@@ -294,6 +305,8 @@ g5() {
   echo "$g5_nvram sha256 $(openssl dgst -sha256 -r "$g5_nvram" | cut -d' ' -f1)"
   rm -f "$disk"
 }
+
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0  # xcode.sh takes the functions above
 
 case ${1:-}:$# in
   install:1) install ;;

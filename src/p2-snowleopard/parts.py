@@ -4,6 +4,7 @@
 Usage:
   parts.py list [--media DIR] [-o FILE]                 writes the table (parts.tsv) to FILE or standard output
   parts.py link [--media DIR] KEXT BUILD [KEXT ...]     what KEXT's ppc slice misses on BUILD
+  parts.py vtables [--media DIR] KEXT BUILD [KEXT ...]  whether KEXT's vtables fit those of BUILD
   parts.py unpack DIR                                   the unpacked media, kept in DIR (new or empty) for --media
 
 Media: BaseSystem.pkg and iPodSupport.pkg of the 10.5.4, 10A96 and 10A190 DVDs, and the 10.5.8 combo update. Each image is
@@ -31,10 +32,22 @@ link prints one finding per line and exits 1 when there is one, 0 when there is 
   library IDENTIFIER VERSION: ...  a library of OSBundleLibraries that the build lacks, or whose OSBundleCompatibleVersion to
          CFBundleVersion range leaves VERSION out (OSKext.cpp lines 3428-3429).
 
+vtables compares the vtable of each class of KEXT, and of its metaclass, slot by slot with that of the class it is made from, in
+  KEXT itself, a kext beside it, BUILD's kernel or a kext of BUILD. A slot holds the parent's own entry, or a method that KEXT
+  defines for the class, with the name and arguments of the parent's (against a pure virtual one nothing can be compared).
+  The kernel and the families call a method by its slot, so one in a wrong slot links and is still the wrong one. Exits as
+  link does, a last line telling what was compared; its findings:
+  vtable CLASS slot N: SYMBOL, PARENT has SYMBOL
+  vtable CLASS slot N: SYMBOL, PARENT ends before it     past the parent's slots, and no method of the class
+  vtable CLASS: ...              a table that is missing, or shorter than the parent's
+  override CLASS::METHOD: ...    10.5.8's kext of the same identifier replaces that method of the parent class, KEXT does not:
+         its arguments are no longer the parent's, so that nothing calls it
+
 The table has one line per node, part and build; COLUMNS below names its columns.
 """
 import argparse
 import collections
+import itertools
 import json
 import os
 import plistlib
@@ -237,24 +250,32 @@ def ppc_slice(data):
 
 
 class Object:
-    """The external symbols of a ppc Mach-O: defined (common ones too), undefined, and for a kernel its vtables."""
+    """The external symbols of a ppc Mach-O: defined (common ones too), undefined, and the vtables of a kernel or a kext."""
 
     def __init__(self, m):
         self.defined, self.undefined = set(), set()
         self.address, self.at, self.segments, self.m = {}, collections.defaultdict(list), [], m
+        self.target = {}        # what the relocations of a kext's data words name: address -> [symbols]
+        relocations, symbols, kext = [], [], struct.unpack(">I", m[12:16])[0] == 1
         ncmds, offset = struct.unpack(">I", m[16:20])[0], 28
         for _ in range(ncmds):
             cmd, size = struct.unpack(">II", m[offset:offset + 8])
             if cmd == 1:        # LC_SEGMENT
                 va, _, fileoff, filesize = struct.unpack(">4I", m[offset + 24:offset + 40])
                 self.segments.append((va, fileoff, filesize))
+                for s in range(offset + 56, offset + 56 + 68 * struct.unpack(">I", m[offset + 48:offset + 52])[0], 68):
+                    base, _, _, _, first, count = struct.unpack(">6I", m[s + 32:s + 56])
+                    relocations += [(base, first + 8 * i) for i in range(count)]
             elif cmd == 2:      # LC_SYMTAB
                 symoff, nsyms, stroff, _ = struct.unpack(">4I", m[offset + 8:offset + 24])
                 for i in range(nsyms):
                     strx, typ, _, _, value = struct.unpack(">IBBhI", m[symoff + 12 * i:symoff + 12 * i + 12])
-                    if typ & 0xE0 or not typ & 1:       # a stab, or not external
-                        continue
                     name = m[stroff + strx:m.index(b"\0", stroff + strx)].decode("latin-1")
+                    symbols.append(name)
+                    if typ & 0xE0 or not typ & 1:       # a stab, or not external
+                        if kext and typ & 0xEE == 0x0E:
+                            self.at[value].append(name)
+                        continue
                     if typ & 0x0E == 0 and value == 0:
                         self.undefined.add(name)
                     else:
@@ -263,6 +284,13 @@ class Object:
                             self.address[name] = value
                             self.at[value].append(name)
             offset += size
+        for base, r in relocations:     # a word's own relocation is PPC_RELOC_VANILLA, 0, with a length of 2 (4 bytes)
+            where, what = struct.unpack(">II", m[r:r + 8])
+            if where >> 31:             # scattered: the target's address is in the second word
+                if where >> 24 & 0xF == 0 and where >> 28 & 3 == 2:
+                    self.target[base + (where & 0xFFFFFF)] = self.at.get(what, [])
+            elif what & 0xF == 0 and what >> 5 & 3 == 2:
+                self.target[base + where] = [symbols[what >> 8]] if what >> 4 & 1 else self.at.get(self.word(base + where), [])
 
     def word(self, va):
         for start, fileoff, size in self.segments:
@@ -270,15 +298,37 @@ class Object:
                 return struct.unpack(">I", self.m[fileoff + va - start:fileoff + va - start + 4])[0]
         return 0
 
+    def names(self, va):
+        """The symbols of what the word at va points to; None when it points to nothing named."""
+        if self.target:
+            return self.target.get(va)
+        return self.at.get(self.word(va)) if self.word(va) else None
+
     def vtable(self, cls):
         """The names at each entry of the class's vtable, after the two words before its first method; [] without one."""
-        start, out = self.address.get("__ZTV%d%s" % (len(cls), cls)), []
+        start, out = self.address.get("__ZTV" + mangled(cls)), []
         while start is not None:
-            names = self.at.get(self.word(start + 8 + 4 * len(out)))
+            names = self.names(start + 8 + 4 * len(out))
             if not names:
                 break
             out.append(sorted(names))
         return out
+
+    def classes(self):
+        """The I/O Kit classes defined here with the class each is made from: superClass points to that one's gMetaClass."""
+        out = {}
+        for symbol, va in self.address.items():
+            m = re.match(r"^__ZN(\d+)(\w+)10superClassE$", symbol)
+            if m and int(m[1]) == len(m[2]):
+                parent = [re.match(r"^__ZN\d+(\w+)10gMetaClassE$", n) for n in self.names(va) or []]
+                out[m[2]] = parent[0][1] if parent and parent[0] else None
+        return out
+
+
+def mangled(cls):
+    """A class's name as g++ writes it in a symbol; its metaclass is named NAME::MetaClass."""
+    outer, inner = cls.partition("::")[::2]
+    return "N%d%s%d%sE" % (len(outer), outer, len(inner), inner) if inner else "%d%s" % (len(cls), cls)
 
 
 # ---- kexts ---------------------------------------------------------------------------------------------------------------
@@ -501,6 +551,79 @@ def finding(f):
     if f[0] == "hidden":
         return "hidden %s in %s" % f[1:]
     return "library %s %s: %s" % f[1:]
+
+
+# ---- vtables --------------------------------------------------------------------------------------------------------------
+
+PURE = "___cxa_pure_virtual"
+
+
+def methods(symbols):
+    """symbol -> (class, method with its arguments), by c++filt: the same method is written differently for each class."""
+    symbols = sorted(symbols)
+    text = subprocess.run(["c++filt"], input="\n".join(symbols), stdout=subprocess.PIPE, check=True, text=True).stdout
+    out = {}
+    for symbol, name in zip(symbols, text.splitlines()):
+        cls, _, rest = name.partition("(")[0].rpartition("::")
+        rest += name[len(name.partition("(")[0]):]
+        if rest.startswith("~"):        # the destructor that also frees, or the one that does not
+            rest = "~ " + re.search(r"(D\d)Ev$", symbol)[1]
+        out[symbol] = (cls, rest)
+    return out
+
+
+def tables(kext, system, beside=()):
+    """Of each class of kext and its metaclass: name -> (parent, the vtable, the parent's vtable in system, [] when none)."""
+    def above(cls):
+        for o in itertools.chain([kext.object()], (k.object() for k in beside), [system.kernel],
+                                 (k.object() for k in system.kexts.values())):
+            if o and cls and "__ZTV" + mangled(cls) in o.address:
+                return o.vtable(cls)
+        return []
+
+    out = {}
+    for cls, parent in sorted(kext.object().classes().items()):
+        for c, p in ((cls, parent), (cls + "::MetaClass", "OSMetaClass")):
+            out[c] = (p, kext.object().vtable(c), above(p))
+    return out
+
+
+def overrides(kext, found, names):
+    """The methods of kext's own that stand in a slot of the parent class: {(class, method)}."""
+    return {names[n] for c, (_, own, above) in found.items() for slot in own[:len(above)] for n in slot
+            if n in names and names[n][0] == c and n not in kext.object().undefined}
+
+
+def vtables(media, kext, build, beside=()):
+    """The findings, as lines, and the numbers of classes with a metaclass, and of slots compared."""
+    if kext.object() is None:
+        raise Failed("%s has no ppc slice" % kext.label)
+    found, twin = tables(kext, media[build], beside), media["10.5.8"].kexts.get(kext.identifier)
+    old = tables(twin, media["10.5.8"]) if twin and twin.object() else {}
+    names = methods({n for t in (found, old) for _, own, above in t.values() for slot in own + above for n in slot
+                     if n.startswith("__Z")})
+    out, slots = [], 0
+    if not found:
+        out.append("vtable: no class in the kext")
+    for c, (parent, own, above) in found.items():
+        if not own or not above:
+            out.append("vtable %s: none for %s" % (c, "it" if not own else parent or "its parent class"))
+            continue
+        if len(own) < len(above):
+            out.append("vtable %s: %d slots, %s has %d" % (c, len(own), parent, len(above)))
+        for i, mine in enumerate(own[len(above):], len(above)):     # methods the class adds: its own ones only
+            if PURE not in mine and not any(n in names and names[n][0] == c for n in mine):
+                out.append("vtable %s slot %d: %s, %s ends before it" % (c, i, mine[0], parent))
+        for i, (mine, theirs) in enumerate(zip(own, above)):
+            slots += 1
+            if set(mine) & set(theirs):
+                continue
+            replaced = {names[n][1] for n in mine if n in names and names[n][0] == c and n not in kext.object().undefined}
+            if not replaced or PURE not in theirs and not replaced & {names[n][1] for n in theirs if n in names}:
+                out.append("vtable %s slot %d: %s, %s has %s" % (c, i, mine[0], parent, theirs[0]))
+    for c, m in sorted(overrides(twin, old, names) - overrides(kext, found, names) if old else ()):
+        out.append("override %s::%s: in 10.5.8's kext, not here" % (c, m))
+    return out, len(found) // 2, slots
 
 
 # ---- matching ------------------------------------------------------------------------------------------------------------
@@ -750,11 +873,12 @@ def main():
     s = sub.add_parser("list")
     s.add_argument("--media")
     s.add_argument("-o", dest="out")
-    s = sub.add_parser("link")
-    s.add_argument("--media")
-    s.add_argument("kext")
-    s.add_argument("build", choices=BUILDS + ["10.5.8"])
-    s.add_argument("beside", nargs="*")
+    for name in ("link", "vtables"):
+        s = sub.add_parser(name)
+        s.add_argument("--media")
+        s.add_argument("kext")
+        s.add_argument("build", choices=BUILDS + ["10.5.8"])
+        s.add_argument("beside", nargs="*")
     s = sub.add_parser("unpack")
     s.add_argument("folder")
     args = a.parse_args()
@@ -773,6 +897,11 @@ def main():
             findings = link(media, media.kext(args.kext), args.build, [media.kext(k) for k in args.beside])
             for f in findings:
                 print(finding(f))
+            return 1 if findings else 0
+        if args.command == "vtables":
+            findings, classes, slots = vtables(media, media.kext(args.kext), args.build, [media.kext(k) for k in args.beside])
+            for f in findings + ["%d classes, %d slots compared" % (classes, slots)]:
+                print(f)
             return 1 if findings else 0
         text = "".join("\t".join(r) + "\n" for r in [COLUMNS] + rows(media))
         if args.out:

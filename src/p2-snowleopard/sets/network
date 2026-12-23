@@ -1,0 +1,12 @@
+# The driver of a G4 Mac's Ethernet, the GMAC of the UniNorth chip. In the system it is a plug-in: it goes into
+# IONetworkingFamily.kext/Contents/PlugIns of the build (the column "part" of ../parts.tsv).
+# The keys are in the head of build.sh. No patch is needed: with the build's own headers the vtables are those of its
+# IOUserClient and its IOEthernetController.
+
+kext AppleGMACEthernet
+tag AppleGMACEthernet AppleGMACEthernet-159.3.1
+plist AppleGMACEthernet.xcodeproj/project.pbxproj:AppleGMACEthernet
+file UniNEnet.cpp
+file UniNEnetMII.cpp
+file UniNEnetPrivate.cpp
+file UniNPowerSaver.cpp
