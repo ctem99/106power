@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Wed, 23 Dec 2026 12:33:01 +0300
+Subject: [PATCH 2/2] BootX: the startup mkext of Mac OS X 10.6
+
+kextcache and kextd of 10A190 keep the driver package at
+/System/Library/Caches/com.apple.kext.caches/Startup/Extensions.mkext;
+BootX-81 knows only /System/Library/Extensions.mkext, where 10A96's tools
+still put it. The new place is looked at first, then the old one, then the
+folder Extensions.
+
+The package is taken by the rule of the old place: kextcache sets its time
+one second after that of the folder (kext_tools-177, kextcache_main.c), and
+one with another time was made for another state of the folder. The kernel
+gets it as it is, in either format: BootX checks signature, length and
+checksum, and OSKext::readMkextArchive of 10A190's kernel tells version
+0x01008000 from 0x02002001 by itself.
+
+The same place is tried by apple.powerpc.darwin10's
+BootX-81-snow-ppc-boot.patch, which does not compare the times.
+---
+ bootx.tproj/sl.subproj/drivers.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/bootx.tproj/sl.subproj/drivers.c b/bootx.tproj/sl.subproj/drivers.c
+index cd5385b..c8599ba 100644
+--- a/bootx.tproj/sl.subproj/drivers.c
++++ b/bootx.tproj/sl.subproj/drivers.c
+@@ -123,6 +123,26 @@ static long FileLoadDrivers(char *dirSpec, long plugin)
+   char *name;
+   
+   if (!plugin) {
++    // The startup mkext of Mac OS X 10.6, by the rule of the one below: not
++    // in a safe boot, and only when it is one second newer than the folder.
++    if (((gBootMode & kBootModeSafe) == 0) &&
++	(GetFileInfo(dirSpec, "Extensions", &flags, &time2) == 0) &&
++	((flags & kFileTypeMask) == kFileTypeDirectory)) {
++      sprintf(gDriverSpec, "%sCaches\\com.apple.kext.caches\\Startup\\",
++	      dirSpec);
++      ret = GetFileInfo(gDriverSpec, "Extensions.mkext", &flags, &time);
++      if ((ret == 0) && ((flags & kFileTypeMask) == kFileTypeFlat)) {
++	if (time == (time2 + 1)) {
++	  strcat(gDriverSpec, "Extensions.mkext");
++	  printf("FileLoadDrivers: Loading from [%s]\n", gDriverSpec);
++	  if (LoadDriverMKext(gDriverSpec) == 0) return 0;
++	} else {
++	  printf("startup mkext timestamp isn't quite right (delta: %d); "
++		 "ignoring...\n", time2 - time);
++	}
++      }
++    }
++    
+     ret = GetFileInfo(dirSpec, "Extensions.mkext", &flags, &time);
+     if ((ret == 0) && ((flags & kFileTypeMask) == kFileTypeFlat)) {
+       ret = GetFileInfo(dirSpec, "Extensions", &flags, &time2);

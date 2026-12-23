@@ -1,0 +1,292 @@
+The banks of memory and what is free in them while the kernel starts, for any number of banks at any address.
+The kernel had room for a fixed number of banks and took memory from the start of each. memory_free.c makes pmap_mem_regions from the
+lists the loader hands over (memory_handover.h) and a second list of the free pieces: the banks less the ranges the firmware, the
+loader and the devices hold. Both lists are as long as the machine asks for, sorted, without overlap, and lie in the first free
+piece that has room for them. Numbers of pages have 64 bits.
+Whoever needs memory before the VM system owns it takes it from the highest free piece that fits, aligned if asked, inside a bank if
+asked; the low pages stay for devices that reach no higher. The pages left go to the VM system one by one, the lowest first.
+Memory that was in use only until the kernel started, or only by the loader, stays held: nothing gives it back yet.
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -55,6 +55,7 @@ osfmk/ppc/PseudoKernel.c	standard
+ osfmk/ppc/opal.c			standard
+ osfmk/ppc/opal_asm.s		standard
+ osfmk/ppc/memory_handover.c	standard
++osfmk/ppc/memory_free.c	standard
+ osfmk/ppc/interrupt.c		standard
+ osfmk/ppc/machine_routines.c		standard
+ osfmk/ppc/machine_routines_asm.s		standard
+--- /dev/null
++++ b/osfmk/ppc/memory_free.c
+@@ -0,0 +1,232 @@
++/*
++ * The machine's free memory while the kernel starts: what is taken out of it before the VM system owns its pages.
++ *
++ * The loader hands over the banks and the ranges in use.  Neither list has a length that is known when the kernel is
++ * built, and the place for lists of the right length must come from the memory they describe.  So the pieces are
++ * walked twice: once to find a free one that is large enough for the lists, and once to write them down.
++ *
++ * One processor runs here, so nothing is locked.
++ */
++
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <string.h>
++#include <ppc/mappings.h>
++#include <ppc/memory_free.h>
++
++struct memory_run {						/* A free piece */
++	ppnum_t			first;
++	ppnum_t			end;				/* The page after its last */
++};
++
++/* A walk over the pieces of the banks that no range in use touches */
++struct memory_walk {
++	const struct memory_list *banks;
++	const struct memory_list *in_use;
++	uint64_t		limit;				/* Bytes of banks still to be used */
++	boolean_t		kernel_too;			/* The kernel's own range counts as free */
++	unsigned int	bank;				/* The next bank */
++	ppnum_t			at;					/* What is left of the present one */
++	ppnum_t			end;
++};
++
++static struct memory_run	*runs;		/* Sorted */
++static unsigned int			run_count;
++static unsigned int			run_room;	/* Entries there is room for */
++static ppnum_t				run_pages;	/* Pages in all of them */
++static ppnum_t				lists_first;
++static ppnum_t				lists_pages;
++
++static void
++walk_start(struct memory_walk *walk, const struct memory_list *banks, const struct memory_list *in_use, uint64_t limit,
++	boolean_t kernel_too)
++{
++	walk->banks = banks;
++	walk->in_use = in_use;
++	walk->limit = limit ? limit : ~0ULL;
++	walk->kernel_too = kernel_too;
++	walk->bank = 0;
++	walk->at = walk->end = 0;
++}
++
++/* The next bank that has a whole page, in walk->at and walk->end */
++static boolean_t
++walk_bank(struct memory_walk *walk)
++{
++	struct memory_piece	piece;
++
++	while (walk->bank < walk->banks->count && walk->limit != 0) {
++		piece = memory_handover_piece(walk->banks, walk->bank++);
++		if (piece.size > walk->limit)
++			piece.size = walk->limit;
++		walk->limit -= piece.size;
++		walk->at = (ppnum_t)((piece.base + PAGE_MASK) >> PAGE_SHIFT);
++		walk->end = (ppnum_t)((piece.base + piece.size) >> PAGE_SHIFT);
++		if (walk->at < walk->end)
++			return TRUE;
++	}
++	return FALSE;
++}
++
++/* The next free piece.  A page that a range in use only touches is in use. */
++static boolean_t
++walk_next(struct memory_walk *walk, struct memory_run *run)
++{
++	struct memory_piece	piece;
++	unsigned int		n;
++	ppnum_t				first, end;
++
++	for (;;) {
++		if (walk->at >= walk->end && !walk_bank(walk))
++			return FALSE;
++		run->first = walk->at;
++		run->end = walk->end;
++		for (n = 0; n < walk->in_use->count; n++) {
++			piece = memory_handover_piece(walk->in_use, n);
++			if (walk->kernel_too && piece.what == kMemoryKernel)
++				continue;
++			first = (ppnum_t)(piece.base >> PAGE_SHIFT);
++			end = (ppnum_t)((piece.base + piece.size + PAGE_MASK) >> PAGE_SHIFT);
++			if (end <= run->first)
++				continue;
++			if (first >= run->end)
++				break;
++			if (first > run->first) {
++				run->end = first;
++				break;
++			}
++			run->first = end;
++			if (run->first >= run->end)
++				break;
++		}
++		if (run->first >= walk->end)
++			walk->at = walk->end;
++		else
++			walk->at = run->end;
++		if (run->first < run->end)
++			return TRUE;
++	}
++}
++
++uint64_t
++memory_free_setup(const struct memory_list *banks, const struct memory_list *in_use, uint64_t limit)
++{
++	struct memory_walk	walk;
++	struct memory_run	run;
++	uint64_t			mine = 0;
++	vm_size_t			size;
++
++	walk_start(&walk, banks, in_use, limit, TRUE);
++	while (walk_next(&walk, &run))
++		mine += (uint64_t)(run.end - run.first) << PAGE_SHIFT;
++
++	/*
++	 * Each range in use splits one free piece at most, and so does a piece that memory_free_take takes out of the
++	 * middle: there is one, the hash table.
++	 */
++	run_room = banks->count + in_use->count + 1;
++	size = round_page(banks->count * sizeof(mem_region_t) + run_room * sizeof(struct memory_run));
++	lists_pages = (ppnum_t)(size >> PAGE_SHIFT);
++
++	walk_start(&walk, banks, in_use, limit, FALSE);
++	do {
++		if (!walk_next(&walk, &run))
++			return 0;
++	} while (run.end - run.first < lists_pages);
++	lists_first = run.first;
++	bzero((void *)((uintptr_t)lists_first << PAGE_SHIFT), size);
++
++	pmap_mem_regions = (mem_region_t *)((uintptr_t)lists_first << PAGE_SHIFT);
++	pmap_mem_regions_count = 0;
++	walk_start(&walk, banks, in_use, limit, FALSE);
++	while (walk_bank(&walk)) {
++		pmap_mem_regions[pmap_mem_regions_count].mrStart = walk.at;
++		pmap_mem_regions[pmap_mem_regions_count].mrEnd = walk.end - 1;
++		pmap_mem_regions_count++;
++	}
++
++	runs = (struct memory_run *)(pmap_mem_regions + banks->count);
++	run_count = 0;
++	run_pages = 0;
++	walk_start(&walk, banks, in_use, limit, FALSE);
++	while (walk_next(&walk, &run)) {
++		if (run.first == lists_first)
++			run.first += lists_pages;
++		if (run.first == run.end)
++			continue;
++		runs[run_count++] = run;
++		run_pages += run.end - run.first;
++	}
++	return mine;
++}
++
++void
++memory_free_lists(ppnum_t *first, ppnum_t *pages)
++{
++	*first = lists_first;
++	*pages = lists_pages;
++}
++
++/* Take the pages from first up to end out of run n */
++static boolean_t
++run_cut(unsigned int n, ppnum_t first, ppnum_t end)
++{
++	struct memory_run	*run = &runs[n];
++	unsigned int		i;
++
++	if (first > run->first && end < run->end) {
++		if (run_count == run_room)
++			return FALSE;
++		for (i = run_count++; i > n; i--)
++			runs[i] = runs[i - 1];
++		runs[n].end = first;
++		runs[n + 1].first = end;
++	} else if (first > run->first) {
++		run->end = first;
++	} else if (end < run->end) {
++		run->first = end;
++	} else {
++		run_count--;
++		for (i = n; i < run_count; i++)
++			runs[i] = runs[i + 1];
++	}
++	run_pages -= end - first;
++	return TRUE;
++}
++
++ppnum_t
++memory_free_take(ppnum_t pages, ppnum_t align, ppnum_t below, ppnum_t low, ppnum_t high)
++{
++	ppnum_t			first, end, at;
++	unsigned int	n;
++
++	if (pages == 0)
++		return 0;
++	for (n = run_count; n-- > 0; ) {
++		first = runs[n].first > low ? runs[n].first : low;
++		end = runs[n].end < high ? runs[n].end : high;
++		if (end <= first || end - first < pages || end - first - pages < below)
++			continue;
++		at = (end - pages) & -align;
++		if (at < first || at - first < below)
++			continue;
++		if (run_cut(n, at - below, at + pages))
++			return at;
++	}
++	return 0;
++}
++
++boolean_t
++memory_free_next(ppnum_t *page)
++{
++	if (run_count == 0)
++		return FALSE;
++	*page = runs[0].first;
++	return run_cut(0, runs[0].first, runs[0].first + 1);
++}
++
++ppnum_t
++memory_free_pages(void)
++{
++	return run_pages;
++}
+--- /dev/null
++++ b/osfmk/ppc/memory_free.h
+@@ -0,0 +1,36 @@
++/*
++ * The machine's free memory while the kernel starts: what is taken out of it before the VM system owns its pages.
++ */
++
++#ifndef _PPC_MEMORY_FREE_H_
++#define _PPC_MEMORY_FREE_H_
++
++#include <mach/mach_types.h>
++#include <ppc/memory_handover.h>
++
++/*
++ * Make pmap_mem_regions, one entry for each bank, and the list of free pieces: the banks less the ranges in use.
++ * Both lists have the length the machine asks for and lie in the first free piece that holds them.  The banks beyond
++ * the first `limit' bytes are left out; 0 is no limit.  Called once, with translation off.
++ *
++ * Returns the bytes the kernel has: the free ones and its own.  0 when there is no room for the lists.
++ */
++extern uint64_t		memory_free_setup(const struct memory_list *banks, const struct memory_list *in_use, uint64_t limit);
++
++/* Where the two lists lie, in whole pages: they are used where they lie, with translation on too */
++extern void			memory_free_lists(ppnum_t *first, ppnum_t *pages);
++
++/*
++ * Take `pages' pages that begin at a multiple of `align' pages, and the `below' pages before them, from the highest
++ * free piece in the pages from `low' up to, not including, `high'.  Returns the first page after the `below' ones,
++ * 0 when no piece holds them.
++ */
++extern ppnum_t		memory_free_take(ppnum_t pages, ppnum_t align, ppnum_t below, ppnum_t low, ppnum_t high);
++
++/* Take the lowest free page; FALSE when there is none */
++extern boolean_t	memory_free_next(ppnum_t *page);
++
++/* The free pages left */
++extern ppnum_t		memory_free_pages(void);
++
++#endif /* _PPC_MEMORY_FREE_H_ */
