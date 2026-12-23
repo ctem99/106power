@@ -1,0 +1,765 @@
+The containers count their members in 32 bits; what is allocated and copied is a vm_size_t, and where a count is made from it
+the cast says so. OSObject::free is C++ again: OSObjectAsm.s jumps through a table of 32-bit pointers for programs of
+gcc 2.95, which no 64-bit program is. A package's Adler sum is made in 32 bits, else it does not agree with the file's.
+The kernel's own part of a package is ppc64. kmod_get_info hands out structures with the kernel's pointers in them, so it is
+refused as on 64-bit Intel. The constructors of a ppc64 kernel are looked for in __constructor, where gcc's -static puts
+them at both widths; the 64-bit name found none and no class was set up. The two parsers are changed in the .y and in the .cpp bison made from it, which is compiled.
+--- a/libkern/OSKextLib.cpp
++++ b/libkern/OSKextLib.cpp
+@@ -491,7 +491,7 @@ kmod_dump_log(
+ * Compatibility implementation for kmod_get_info() host_priv routine.
+ * Only supported on old 32-bit architectures.
+ *********************************************************************/
+-#if __ppc__ || __i386__
++#if (__ppc__ && !__LP64__) || __i386__
+ kern_return_t
+ kext_get_kmod_info(
+     kmod_info_array_t      * kmod_list,
+--- a/libkern/c++/OSArray.cpp
++++ b/libkern/c++/OSArray.cpp
+@@ -50,7 +50,7 @@ OSMetaClassDefineReservedUnused(OSArray, 7);
+ extern "C" {
+     extern int debug_container_malloc_size;
+ };
+-#define ACCUMSIZE(s) do { debug_container_malloc_size += (s); } while(0)
++#define ACCUMSIZE(s) do { debug_container_malloc_size += (int)(s); } while(0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif
+@@ -60,7 +60,7 @@ extern "C" {
+ 
+ bool OSArray::initWithCapacity(unsigned int inCapacity)
+ {
+-    int size;
++    vm_size_t size;
+ 
+     if (!super::init())
+         return false;
+@@ -187,7 +187,7 @@ unsigned int OSArray::setCapacityIncrement(unsigned int increment)
+ unsigned int OSArray::ensureCapacity(unsigned int newCapacity)
+ {
+     const OSMetaClassBase **newArray;
+-    int oldSize, newSize;
++    vm_size_t oldSize, newSize;
+ 
+     if (newCapacity <= capacity)
+         return capacity;
+--- a/libkern/c++/OSCollectionIterator.cpp
++++ b/libkern/c++/OSCollectionIterator.cpp
+@@ -40,7 +40,7 @@ OSDefineMetaClassAndStructors(OSCollectionIterator, OSIterator)
+ extern "C" {
+     extern int debug_container_malloc_size;
+ };
+-#define ACCUMSIZE(s) do { debug_container_malloc_size += (s); } while(0)
++#define ACCUMSIZE(s) do { debug_container_malloc_size += (int)(s); } while(0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif
+--- a/libkern/c++/OSData.cpp
++++ b/libkern/c++/OSData.cpp
+@@ -51,7 +51,7 @@ OSMetaClassDefineReservedUnused(OSData, 7);
+ 
+ #if OSALLOCDEBUG
+ extern int debug_container_malloc_size;
+-#define ACCUMSIZE(s) do { debug_container_malloc_size += (s); } while(0)
++#define ACCUMSIZE(s) do { debug_container_malloc_size += (int)(s); } while(0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif
+--- a/libkern/c++/OSDictionary.cpp
++++ b/libkern/c++/OSDictionary.cpp
+@@ -53,7 +53,7 @@ OSMetaClassDefineReservedUnused(OSDictionary, 7);
+ extern "C" {
+     extern int debug_container_malloc_size;
+ };
+-#define ACCUMSIZE(s) do { debug_container_malloc_size += (s); } while(0)
++#define ACCUMSIZE(s) do { debug_container_malloc_size += (int)(s); } while(0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif
+@@ -66,7 +66,7 @@ bool OSDictionary::initWithCapacity(unsigned int inCapacity)
+     if (!super::init())
+         return false;
+ 
+-    int size = inCapacity * sizeof(dictEntry);
++    vm_size_t size = inCapacity * sizeof(dictEntry);
+ 
+     dictionary = (dictEntry *) kalloc(size);
+     if (!dictionary)
+@@ -265,7 +265,7 @@ unsigned int OSDictionary::setCapacityIncrement(unsigned int increment)
+ unsigned int OSDictionary::ensureCapacity(unsigned int newCapacity)
+ {
+     dictEntry *newDict;
+-    int oldSize, newSize;
++    vm_size_t oldSize, newSize;
+ 
+     if (newCapacity <= capacity)
+         return capacity;
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -374,7 +374,7 @@ kern_allocate(
+     * We have to call vm_map_unwire() on it in OSKext::unload()
+     * and an OSData dealloc function can't take all those parameters.
+     */
+-    linkBuffer = OSData::withBytesNoCopy((void *)result, roundSize);
++    linkBuffer = OSData::withBytesNoCopy((void *)result, (unsigned int)roundSize);
+     if (!linkBuffer) {
+         OSKextLog(theKext,
+             kOSKextLogErrorLevel |
+@@ -529,7 +529,7 @@ OSKext::initialize(void)
+     kernelStart = (u_char *)&_mh_execute_header;
+     kernelLength = getlastaddr() - (vm_offset_t)kernelStart;
+     kernelExecutable = OSData::withBytesNoCopy(
+-        kernelStart, kernelLength);
++        kernelStart, (unsigned int)kernelLength);
+     assert(kernelExecutable);
+ 
+     sKernelKext->loadTag = sNextLoadTag++;  // the kernel is load tag 0
+@@ -2045,8 +2045,8 @@ OSKext::readMkext1Archive(
+ 
+     crc_address = (u_int8_t *)&mkextHeader->version;
+     checksum = mkext_adler32(crc_address,
+-        (uintptr_t)mkextHeader +
+-        OSSwapBigToHostInt32(mkextHeader->length) - (uintptr_t)crc_address);
++        (int32_t)((uintptr_t)mkextHeader +
++        OSSwapBigToHostInt32(mkextHeader->length) - (uintptr_t)crc_address));
+ 
+     if (OSSwapBigToHostInt32(mkextHeader->adler32) != checksum) {
+         OSKextLog(/* kext */ NULL,
+@@ -2282,7 +2282,7 @@ OSKext::extractMkext1Entry(
+     }
+ 
+     uncompressedData = OSData::withBytesNoCopy(uncompressedDataBuffer,
+-        alloc_size);
++        (unsigned int)alloc_size);
+     if (uncompressedData == NULL) {
+        /* No need to free uncompressedDataBuffer here, either. */
+         panic(ALLOC_FAIL);
+@@ -2299,9 +2299,9 @@ OSKext::extractMkext1Entry(
+         errmsg = "OSKext::uncompressMkext - "
+             "uncompressed file shorter than expected";
+         uncompressed_size = decompress_lzss(uncompressedDataBuffer,
+-            expected_size,
++            (uint32_t)expected_size,
+             ((uint8_t *)mkextFileBase) + offset,
+-            compressed_size);
++            (uint32_t)compressed_size);
+         if (uncompressed_size != expected_size) {
+             goto finish;
+         }
+@@ -2373,8 +2373,8 @@ OSKext::readMkext2Archive(
+ 
+     crc_address = (u_int8_t *)&mkextHeader->version;
+     checksum = mkext_adler32(crc_address,
+-        (uintptr_t)mkextHeader +
+-        MKEXT_GET_LENGTH(mkextHeader) - (uintptr_t)crc_address);
++        (int32_t)((uintptr_t)mkextHeader +
++        MKEXT_GET_LENGTH(mkextHeader) - (uintptr_t)crc_address));
+ 
+     if (MKEXT_GET_CHECKSUM(mkextHeader) != checksum) {
+         OSKextLog(/* kext */ NULL,
+@@ -2633,7 +2633,7 @@ z_alloc(void * notused __unused, u_int num_items, u_int size)
+     void     * result = NULL;
+     z_mem    * zmem = NULL;
+     uint32_t   total = num_items * size;
+-    uint32_t   allocSize =  total + sizeof(zmem);
++    uint32_t   allocSize =  total + (uint32_t)sizeof(zmem);
+     
+     zmem = (z_mem *)kalloc(allocSize);
+     if (!zmem) {
+@@ -3654,7 +3654,9 @@ finish:
+ 
+ /*********************************************************************
+ *********************************************************************/
+-#if defined (__ppc__)
++#if defined (__ppc__) && defined (__LP64__)
++#define ARCHNAME "ppc64"
++#elif defined (__ppc__)
+ #define ARCHNAME "ppc"
+ #elif defined (__i386__)
+ #define ARCHNAME "i386"
+@@ -3669,12 +3671,12 @@ finish:
+ static char * makeHostArchKey(const char * key, uint32_t * keySizeOut)
+ {
+     char     * result = NULL;
+-    uint32_t   keyLength = strlen(key);
++    uint32_t   keyLength = (uint32_t)strlen(key);
+     uint32_t   keySize;
+ 
+    /* Add 1 for the ARCH_SEPARATOR_CHAR, and 1 for the '\0'.
+     */
+-    keySize = 1 + 1 + strlen(key) + strlen(ARCHNAME);
++    keySize = (uint32_t)(1 + 1 + strlen(key) + strlen(ARCHNAME));
+     result = (char *)kalloc(keySize);
+     if (!result) {
+         goto finish;
+@@ -4361,7 +4363,7 @@ OSKext::loadExecutable()
+     * around for later use linking other kexts that depend on this kext.
+     */
+     if (linkStateBytes && linkStateLength > 0) {
+-        linkState = OSData::withBytesNoCopy(linkStateBytes, linkStateLength);
++        linkState = OSData::withBytesNoCopy(linkStateBytes, (unsigned int)linkStateLength);
+         assert(linkState);
+         linkState->setDeallocFunction(&osdata_kmem_free);
+     }
+@@ -4370,8 +4372,8 @@ OSKext::loadExecutable()
+     * memory, so flush the data cache and invalidate the instruction cache.
+     */
+     if (!isInterface()) {
+-        flush_dcache(kmod_info->address, kmod_info->size, false);
+-        invalidate_icache(kmod_info->address, kmod_info->size, false);
++        flush_dcache(kmod_info->address, (unsigned)kmod_info->size, false);
++        invalidate_icache(kmod_info->address, (unsigned)kmod_info->size, false);
+     }
+ 
+ register_kmod:
+@@ -5308,7 +5310,7 @@ OSKext::getKernelLinkState()
+         goto finish;
+     }
+ 
+-    linkState = OSData::withBytesNoCopy(linkStateBytes, linkStateLength);
++    linkState = OSData::withBytesNoCopy(linkStateBytes, (unsigned int)linkStateLength);
+     linkState->setDeallocFunction(&osdata_kmem_free);
+     sKernelKext->linkState = linkState;
+ 
+@@ -6843,7 +6845,7 @@ OSKext::copyInfo(void)
+             * from that. Otherwise it's the full load size.
+             */
+             if (kmod_info) {
+-                wiredSize = loadSize - kmod_info->hdr_size;
++                wiredSize = loadSize - (uint32_t)kmod_info->hdr_size;
+             } else {
+                 wiredSize = loadSize;
+             }
+@@ -8322,7 +8324,7 @@ substitute(
+     char         marker,
+     char         substitution)
+ {
+-    uint32_t substring_length = strnlen(substring, KMOD_MAX_NAME - 1);
++    uint32_t substring_length = (uint32_t)strnlen(substring, KMOD_MAX_NAME - 1);
+ 
+    /* On a substring match, append the marker (if there is one) and then
+     * the substitution character, updating the output (to) index accordingly.
+@@ -8433,10 +8435,10 @@ assemble_identifier_and_version(
+     int result = 0;
+ 
+     compactIdentifier(kmod_info->name, identPlusVers, NULL);
+-    result = strnlen(identPlusVers, KMOD_MAX_NAME - 1);
++    result = (int)strnlen(identPlusVers, KMOD_MAX_NAME - 1);
+     identPlusVers[result++] = '\t';  // increment for real char
+     identPlusVers[result] = '\0';    // don't increment for nul char
+-    result = strlcat(identPlusVers, kmod_info->version, KMOD_MAX_NAME);
++    result = (int)strlcat(identPlusVers, kmod_info->version, KMOD_MAX_NAME);
+ 
+     return result;
+ }
+@@ -8516,8 +8518,8 @@ OSKext::saveLoadedKextPanicListTyped(
+         if (i + 1 == count) {
+             snprintf(timestampBuffer, sizeof(timestampBuffer), "%llu",
+                 AbsoluteTime_to_scalar(&last_loaded_timestamp));
+-            identPlusVersLength += sizeof(LAST_LOADED) - 1 +
+-                strnlen(timestampBuffer, sizeof(timestampBuffer));
++            identPlusVersLength += (uint32_t)sizeof(LAST_LOADED) - 1 +
++                (uint32_t)strnlen(timestampBuffer, sizeof(timestampBuffer));
+         }
+ 
+        /* Adding 1 for the newline.
+@@ -8526,12 +8528,12 @@ OSKext::saveLoadedKextPanicListTyped(
+             goto finish;
+         }
+         
+-        *list_length_ptr = strlcat(paniclist, identPlusVers, list_size);
++        *list_length_ptr = (uint32_t)strlcat(paniclist, identPlusVers, list_size);
+         if (i + 1 == count) {
+-            *list_length_ptr = strlcat(paniclist, LAST_LOADED, list_size);
+-            *list_length_ptr = strlcat(paniclist, timestampBuffer, list_size);
++            *list_length_ptr = (uint32_t)strlcat(paniclist, LAST_LOADED, list_size);
++            *list_length_ptr = (uint32_t)strlcat(paniclist, timestampBuffer, list_size);
+         }
+-        *list_length_ptr = strlcat(paniclist, "\n", list_size);
++        *list_length_ptr = (uint32_t)strlcat(paniclist, "\n", list_size);
+         
+     } while (i--);
+     
+@@ -8695,7 +8697,7 @@ OSKext::printKextPanicLists(int (*printf_func)(const char *fmt, ...))
+ 
+ /*********************************************************************
+ *********************************************************************/
+-#if __ppc__ || __i386__
++#if (__ppc__ && !__LP64__) || __i386__
+ /* static */
+ kern_return_t
+ OSKext::getKmodInfo(
+@@ -8707,7 +8709,7 @@ OSKext::getKmodInfo(
+     kmod_info_t * k, * kmod_info_scan_ptr;
+     kmod_reference_t * r, * ref_scan_ptr;
+     int ref_count;
+-    unsigned size = 0;
++    vm_size_t size = 0;
+ 
+     *kmodList = (kmod_info_t *)0;
+     *kmodCount = 0;
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -68,7 +68,7 @@ __BEGIN_DECLS
+ *********************************************************************/
+ #if OSALLOCDEBUG
+ extern int debug_container_malloc_size;
+-#define ACCUMSIZE(s) do { debug_container_malloc_size += (s); } while (0)
++#define ACCUMSIZE(s) do { debug_container_malloc_size += (int)(s); } while (0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif /* OSALLOCDEBUG */
+@@ -395,8 +395,8 @@ OSMetaClass::OSMetaClass(
+         // Grow stalled array if neccessary
+         if (sStalled->count >= sStalled->capacity) {
+             OSMetaClass **oldStalled = sStalled->classes;
+-            int oldSize = sStalled->capacity * sizeof(OSMetaClass *);
+-            int newSize = oldSize
++            vm_size_t oldSize = sStalled->capacity * sizeof(OSMetaClass *);
++            vm_size_t newSize = oldSize
+                 + kKModCapacityIncrement * sizeof(OSMetaClass *);
+ 
+             sStalled->classes = (OSMetaClass **)kalloc(newSize);
+--- a/libkern/c++/OSObject.cpp
++++ b/libkern/c++/OSObject.cpp
+@@ -45,7 +45,7 @@ int debug_ivars_size;
+ __END_DECLS
+ 
+ #if OSALLOCDEBUG
+-#define ACCUMSIZE(s) do { debug_ivars_size += (s); } while(0)
++#define ACCUMSIZE(s) do { debug_ivars_size += (int)(s); } while(0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif
+@@ -115,7 +115,7 @@ static const char *getClassName(const OSObject *obj)
+ bool OSObject::init()
+     { return true; }
+ 
+-#if (!__ppc__) || (__GNUC__ < 3)
++#if (!__ppc__) || __LP64__ || (__GNUC__ < 3)
+ 
+ // Implemented in assembler in post gcc 3.x systems as we have a problem
+ // where the destructor in gcc2.95 gets 2 arguments.  The second argument
+@@ -129,7 +129,7 @@ void OSObject::free()
+ 	meta->instanceDestructed();
+     delete this;
+ }
+-#endif /* (!__ppc__) || (__GNUC__ < 3) */
++#endif /* (!__ppc__) || __LP64__ || (__GNUC__ < 3) */
+ 
+ int OSObject::getRetainCount() const
+ {
+@@ -145,7 +145,7 @@ void OSObject::taggedRetain(const void *tag) const
+ 
+     // Increment the collection bucket.
+     if ((const void *) OSTypeID(OSCollection) == tag)
+-	inc |= (1UL<<16);
++	inc |= (1U<<16);
+ 
+     do {
+ 	origCount = *countP;
+@@ -193,7 +193,7 @@ void OSObject::taggedRelease(const void *tag, const int when) const
+ 
+     // Increment the collection bucket.
+     if ((const void *) OSTypeID(OSCollection) == tag)
+-	dec |= (1UL<<16);
++	dec |= (1U<<16);
+ 
+     do {
+ 	origCount = *countP;
+--- a/libkern/c++/OSObjectAsm.s
++++ b/libkern/c++/OSObjectAsm.s
+@@ -26,7 +26,7 @@
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
+ 
+-#if __GNUC__ >= 3
++#if __GNUC__ >= 3 && !__LP64__
+ 
+ ;
+ ; This function was generated by disassembling the 'OSObject::free(void)'
+@@ -72,4 +72,4 @@ delete_this:
+     mtctr   r12
+     bctr
+ 
+-#endif /* __GNUC__ >= 3 */
++#endif /* __GNUC__ >= 3 && !__LP64__ */
+--- a/libkern/c++/OSOrderedSet.cpp
++++ b/libkern/c++/OSOrderedSet.cpp
+@@ -46,7 +46,7 @@ OSMetaClassDefineReservedUnused(OSOrderedSet, 7);
+ extern "C" {
+     extern int debug_container_malloc_size;
+ };
+-#define ACCUMSIZE(s) do { debug_container_malloc_size += (s); } while(0)
++#define ACCUMSIZE(s) do { debug_container_malloc_size += (int)(s); } while(0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif
+@@ -63,7 +63,7 @@ bool OSOrderedSet::
+ initWithCapacity(unsigned int inCapacity,
+                  OSOrderFunction inOrdering, void *inOrderingRef)
+ {
+-    int size;
++    vm_size_t size;
+ 
+     if (!super::init())
+         return false;
+@@ -125,7 +125,7 @@ unsigned int OSOrderedSet::setCapacityIncrement(unsigned int increment)
+ unsigned int OSOrderedSet::ensureCapacity(unsigned int newCapacity)
+ {
+     _Element *newArray;
+-    int oldSize, newSize;
++    vm_size_t oldSize, newSize;
+ 
+     if (newCapacity <= capacity)
+         return capacity;
+--- a/libkern/c++/OSRuntime.cpp
++++ b/libkern/c++/OSRuntime.cpp
+@@ -110,7 +110,7 @@ kern_os_malloc(size_t size)
+     }
+ 
+ #if OSALLOCDEBUG
+-    debug_iomalloc_size += memsize;
++    debug_iomalloc_size += (int)memsize;
+ #endif
+ 
+     mem->mlen = memsize;
+@@ -134,7 +134,7 @@ kern_os_free(void * addr)
+     hdr--;
+ 
+ #if OSALLOCDEBUG
+-    debug_iomalloc_size -= hdr->mlen;
++    debug_iomalloc_size -= (int)hdr->mlen;
+ #endif
+ 
+ #if 0
+@@ -179,7 +179,7 @@ kern_os_realloc(
+     }
+ 
+ #if OSALLOCDEBUG
+-    debug_iomalloc_size += (nmemsize - ohdr->mlen);
++    debug_iomalloc_size += (int)(nmemsize - ohdr->mlen);
+ #endif
+ 
+     nmem->mlen = nmemsize;
+@@ -255,7 +255,7 @@ OSRuntimeUnloadCPPForSegmentInKmod(
+             structor_t * destructors = (structor_t *)section->addr;
+ 
+             if (destructors) {
+-                int num_destructors = section->size / sizeof(structor_t);
++                int num_destructors = (int)(section->size / sizeof(structor_t));
+                 int hit_null_destructor = 0;
+ 
+                 for (int i = 0; i < num_destructors; i++) {
+@@ -428,7 +428,7 @@ OSRuntimeInitializeCPP(
+                 structor_t * constructors = (structor_t *)section->addr;
+ 
+                 if (constructors) {
+-                    int num_constructors = section->size / sizeof(structor_t);
++                    int num_constructors = (int)(section->size / sizeof(structor_t));
+                     int hit_null_constructor = 0;
+ 
+                     for (int i = 0;
+--- a/libkern/c++/OSSerialize.cpp
++++ b/libkern/c++/OSSerialize.cpp
+@@ -53,7 +53,7 @@ OSMetaClassDefineReservedUnused(OSSerialize, 7);
+ extern "C" {
+     extern int debug_container_malloc_size;
+ };
+-#define ACCUMSIZE(s) do { debug_container_malloc_size += (s); } while(0)
++#define ACCUMSIZE(s) do { debug_container_malloc_size += (int)(s); } while(0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif
+--- a/libkern/c++/OSString.cpp
++++ b/libkern/c++/OSString.cpp
+@@ -60,7 +60,7 @@ OSMetaClassDefineReservedUnused(OSString, 15);
+ extern "C" {
+     extern int debug_container_malloc_size;
+ };
+-#define ACCUMSIZE(s) do { debug_container_malloc_size += (s); } while(0)
++#define ACCUMSIZE(s) do { debug_container_malloc_size += (int)(s); } while(0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif
+@@ -75,7 +75,7 @@ bool OSString::initWithCString(const char *cString)
+     if (!cString || !super::init())
+         return false;
+ 
+-    length = strlen(cString) + 1;
++    length = (unsigned int)strlen(cString) + 1;
+     string = (char *) kalloc(length);
+     if (!string)
+         return false;
+@@ -92,7 +92,7 @@ bool OSString::initWithCStringNoCopy(const char *cString)
+     if (!cString || !super::init())
+         return false;
+ 
+-    length = strlen(cString) + 1;
++    length = (unsigned int)strlen(cString) + 1;
+     flags |= kOSStringNoCopy;
+     string = const_cast<char *>(cString);
+ 
+--- a/libkern/c++/OSSymbol.cpp
++++ b/libkern/c++/OSSymbol.cpp
+@@ -46,12 +46,12 @@ typedef struct { int i, j; } OSSymbolPoolState;
+ extern "C" {
+     extern int debug_container_malloc_size;
+ };
+-#define ACCUMSIZE(s) do { debug_container_malloc_size += (s); } while(0)
++#define ACCUMSIZE(s) do { debug_container_malloc_size += (int)(s); } while(0)
+ #else
+ #define ACCUMSIZE(s)
+ #endif
+ 
+-#define INITIAL_POOL_SIZE  (exp2ml(1 + log2(kInitBucketCount)))
++#define INITIAL_POOL_SIZE  ((unsigned int)exp2ml(1 + (unsigned int)log2(kInitBucketCount)))
+ 
+ #define GROW_FACTOR   (1)
+ #define SHRINK_FACTOR (3)
+--- a/libkern/c++/OSUnserialize.cpp
++++ b/libkern/c++/OSUnserialize.cpp
+@@ -1507,7 +1507,7 @@ yyreduce:
+ 
+   case 12:
+ #line 133 "OSUnserialize.y"
+-    { (yyval) = (object_t *)retrieveObject((yyvsp[(2) - (2)])->u.offset);
++    { (yyval) = (object_t *)retrieveObject((int)(yyvsp[(2) - (2)])->u.offset);
+ 				  if ((yyval)) {
+ 				    ((OSObject *)(yyval))->retain();
+ 				  } else { 
+@@ -1521,7 +1521,7 @@ yyreduce:
+   case 13:
+ #line 142 "OSUnserialize.y"
+     { (yyval) = (yyvsp[(1) - (3)]); 
+-				  rememberObject((yyvsp[(3) - (3)])->u.offset, (yyvsp[(1) - (3)]));
++				  rememberObject((int)(yyvsp[(3) - (3)])->u.offset, (yyvsp[(1) - (3)]));
+ 				  freeObject((yyvsp[(3) - (3)])); 
+ 				;}
+     break;
+@@ -1594,7 +1594,7 @@ yyreduce:
+   case 25:
+ #line 192 "OSUnserialize.y"
+     { (yyval) = (yyvsp[(1) - (3)]);
+-				  (yyval)->size = (yyvsp[(3) - (3)])->u.offset;
++				  (yyval)->size = (int)(yyvsp[(3) - (3)])->u.offset;
+ 				  freeObject((yyvsp[(3) - (3)])); 
+ 				;}
+     break;
+@@ -2022,7 +2022,7 @@ yylex()
+ 	
+ 			d++;
+ 			if ((d - lastStart) >= OSDATA_ALLOC_SIZE) {
+-				int oldsize = d - start;
++				int oldsize = (int)(d - start);
+ 				start = (unsigned char *)realloc(start, oldsize + OSDATA_ALLOC_SIZE);
+ 				d = lastStart = start + oldsize;
+ 			}
+@@ -2036,7 +2036,7 @@ yylex()
+ 		// got it!
+ 		yylval = newObject();
+ 		yylval->object = start;
+-		yylval->size = d - start;
++		yylval->size = (int)(d - start);
+ 
+ 		(void)nextChar();	// skip over '>'
+ 		return DATA;
+--- a/libkern/c++/OSUnserialize.y
++++ b/libkern/c++/OSUnserialize.y
+@@ -130,7 +130,7 @@ object:	  dict			{ $$ = (object_t *)buildOSDictionary($1); }
+ 	| data			{ $$ = (object_t *)buildOSData($1); }
+ 	| offset		{ $$ = (object_t *)buildOSOffset($1); }
+ 	| boolean		{ $$ = (object_t *)buildOSBoolean($1); }
+-	| '@' NUMBER		{ $$ = (object_t *)retrieveObject($2->u.offset);
++	| '@' NUMBER		{ $$ = (object_t *)retrieveObject((int)$2->u.offset);
+ 				  if ($$) {
+ 				    ((OSObject *)$$)->retain();
+ 				  } else { 
+@@ -140,7 +140,7 @@ object:	  dict			{ $$ = (object_t *)buildOSDictionary($1); }
+ 				  freeObject($2); 
+ 				}
+ 	| object '@' NUMBER	{ $$ = $1; 
+-				  rememberObject($3->u.offset, $1);
++				  rememberObject((int)$3->u.offset, $1);
+ 				  freeObject($3); 
+ 				}
+ 	;
+@@ -190,7 +190,7 @@ elements: object		{ $$ = newObject();
+ //------------------------------------------------------------------------------
+ 
+ offset:	  NUMBER ':' NUMBER	{ $$ = $1;
+-				  $$->size = $3->u.offset;
++				  $$->size = (int)$3->u.offset;
+ 				  freeObject($3); 
+ 				}
+ 	;
+@@ -416,7 +416,7 @@ yylex()
+ 	
+ 			d++;
+ 			if ((d - lastStart) >= OSDATA_ALLOC_SIZE) {
+-				int oldsize = d - start;
++				int oldsize = (int)(d - start);
+ 				start = (unsigned char *)realloc(start, oldsize + OSDATA_ALLOC_SIZE);
+ 				d = lastStart = start + oldsize;
+ 			}
+@@ -430,7 +430,7 @@ yylex()
+ 		// got it!
+ 		yylval = newObject();
+ 		yylval->object = start;
+-		yylval->size = d - start;
++		yylval->size = (int)(d - start);
+ 
+ 		(void)nextChar();	// skip over '>'
+ 		return DATA;
+--- a/libkern/c++/OSUnserializeXML.cpp
++++ b/libkern/c++/OSUnserializeXML.cpp
+@@ -2237,14 +2237,14 @@ getHexData(parser_state_t *state, unsigned int *size)
+ 	
+ 	d++;
+ 	if ((d - lastStart) >= DATA_ALLOC_SIZE) {
+-	    int oldsize = d - start;
++	    int oldsize = (int)(d - start);
+ 	    start = (unsigned char *)realloc(start, oldsize + DATA_ALLOC_SIZE);
+ 	    d = lastStart = start + oldsize;
+ 	}
+ 	c = nextChar();
+     }
+ 
+-    *size = d - start;
++    *size = (int)(d - start);
+     return start;
+ 
+  error:
+@@ -2296,12 +2296,12 @@ yylex(YYSTYPE *lvalp, parser_state_t *state)
+ 		if (attributes[i][2] == 'R' && attributes[i][3] == 'E' &&
+ 		    attributes[i][4] == 'F' && !attributes[i][5]) {
+ 		    if (tagType != TAG_EMPTY) return SYNTAX_ERROR;
+-		    object->idref = strtol(values[i], NULL, 0);
++		    object->idref = (int)strtol(values[i], NULL, 0);
+ 		    return IDREF;
+ 		}
+ 		// check for id's
+ 		if (!attributes[i][2]) {
+-		    object->idref = strtol(values[i], NULL, 0);
++		    object->idref = (int)strtol(values[i], NULL, 0);
+ 		} else {
+ 		    return SYNTAX_ERROR;
+ 		}
+@@ -2367,7 +2367,7 @@ yylex(YYSTYPE *lvalp, parser_state_t *state)
+ 			object->size = 64;	// default
+ 			for (i=0; i < attributeCount; i++) {
+ 				if (!strcmp(attributes[i], "size")) {
+-					object->size = strtoul(values[i], NULL, 0);
++					object->size = (int)strtoul(values[i], NULL, 0);
+ 				}
+ 			}
+ 			if (tagType == TAG_EMPTY) {
+--- a/libkern/c++/OSUnserializeXML.y
++++ b/libkern/c++/OSUnserializeXML.y
+@@ -628,14 +628,14 @@ getHexData(parser_state_t *state, unsigned int *size)
+ 	
+ 	d++;
+ 	if ((d - lastStart) >= DATA_ALLOC_SIZE) {
+-	    int oldsize = d - start;
++	    int oldsize = (int)(d - start);
+ 	    start = (unsigned char *)realloc(start, oldsize + DATA_ALLOC_SIZE);
+ 	    d = lastStart = start + oldsize;
+ 	}
+ 	c = nextChar();
+     }
+ 
+-    *size = d - start;
++    *size = (int)(d - start);
+     return start;
+ 
+  error:
+@@ -687,12 +687,12 @@ yylex(YYSTYPE *lvalp, parser_state_t *state)
+ 		if (attributes[i][2] == 'R' && attributes[i][3] == 'E' &&
+ 		    attributes[i][4] == 'F' && !attributes[i][5]) {
+ 		    if (tagType != TAG_EMPTY) return SYNTAX_ERROR;
+-		    object->idref = strtol(values[i], NULL, 0);
++		    object->idref = (int)strtol(values[i], NULL, 0);
+ 		    return IDREF;
+ 		}
+ 		// check for id's
+ 		if (!attributes[i][2]) {
+-		    object->idref = strtol(values[i], NULL, 0);
++		    object->idref = (int)strtol(values[i], NULL, 0);
+ 		} else {
+ 		    return SYNTAX_ERROR;
+ 		}
+@@ -758,7 +758,7 @@ yylex(YYSTYPE *lvalp, parser_state_t *state)
+ 			object->size = 64;	// default
+ 			for (i=0; i < attributeCount; i++) {
+ 				if (!strcmp(attributes[i], "size")) {
+-					object->size = strtoul(values[i], NULL, 0);
++					object->size = (int)strtoul(values[i], NULL, 0);
+ 				}
+ 			}
+ 			if (tagType == TAG_EMPTY) {
+--- a/libkern/libkern/c++/OSKext.h
++++ b/libkern/libkern/c++/OSKext.h
+@@ -96,7 +96,7 @@ kern_return_t is_io_catalog_send_data(
+ 
+ void kmod_dump_log(vm_offset_t*, unsigned int);
+ 
+-#if __ppc__ || __i386__
++#if (__ppc__ && !__LP64__) || __i386__
+ kern_return_t kext_get_kmod_info(
+     kmod_info_array_t      * kmod_list,
+     mach_msg_type_number_t * kmodCount);
+@@ -183,7 +183,7 @@ class OSKext : public OSObject
+     friend void kmod_dump_log(vm_offset_t*, unsigned int);
+     friend void kext_dump_panic_lists(int (*printf_func)(const char * fmt, ...));
+ 
+-#if __ppc__ || __i386__
++#if (__ppc__ && !__LP64__) || __i386__
+     friend kern_return_t kext_get_kmod_info(
+         kmod_info_array_t      * kmod_list,
+         mach_msg_type_number_t * kmodCount);
+@@ -476,7 +476,7 @@ private:
+ 
+     virtual void               setCPPInitialized(bool initialized=true);
+ 
+-#if __ppc__ || __i386__
++#if (__ppc__ && !__LP64__) || __i386__
+    /* Backward compatibility for kmod_get_info() MIG call.
+     */
+     static kern_return_t getKmodInfo(
+--- a/libkern/libkern/kernel_mach_header.h
++++ b/libkern/libkern/kernel_mach_header.h
+@@ -57,8 +57,13 @@ typedef struct segment_command_64 kernel_segment_command_t;
+ typedef struct section_64		kernel_section_t;
+ 
+ #define LC_SEGMENT_KERNEL		LC_SEGMENT_64
++#ifdef __ppc__	/* the compiler's -static uses the older sections at both widths */
++#define SECT_CONSTRUCTOR		"__constructor"
++#define SECT_DESTRUCTOR			"__destructor"
++#else
+ #define SECT_CONSTRUCTOR		"__mod_init_func"
+ #define SECT_DESTRUCTOR			"__mod_term_func"
++#endif
+ 
+ #else
+ 
+--- a/osfmk/kern/kmod.c
++++ b/osfmk/kern/kmod.c
+@@ -85,7 +85,7 @@ extern void proc_selfname(char * buf, int size);
+             __FUNCTION__, procname);  \
+     } while (0)
+ 
+-#if __ppc__ || __i386__
++#if (__ppc__ && !__LP64__) || __i386__
+ // in libkern/OSKextLib.cpp
+ extern kern_return_t kext_get_kmod_info(
+     kmod_info_array_t      * kmod_list,
+@@ -148,7 +148,7 @@ kmod_get_info(
+     kmod_info_array_t * kmod_list KMOD_MIG_UNUSED,
+     mach_msg_type_number_t * kmodCount KMOD_MIG_UNUSED)
+ {
+-#if __ppc__ || __i386__
++#if (__ppc__ && !__LP64__) || __i386__
+     if (current_task() != kernel_task && task_has_64BitAddr(current_task())) {
+         NOT_SUPPORTED_USER64();
+         return KERN_NOT_SUPPORTED;

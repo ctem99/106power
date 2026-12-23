@@ -1,0 +1,402 @@
+The debugger's protocol over the network and the core dump on PowerPC: a seek offset has 8 bytes and is sent in the order of a
+big-endian machine; a 64-bit kernel is dumped as a 64-bit Mach-O file with 64-bit thread states; saved registers and frames
+are read at their 64-bit places.
+--- a/osfmk/kdp/kdp_udp.c
++++ b/osfmk/kdp/kdp_udp.c
+@@ -1426,7 +1426,10 @@ TRANSMIT_RETRY:
+ 			*(uint64_t *) th->th_data = OSSwapHostToBigInt64((*(uint64_t *) panic_data));
+ 		else
+ #endif
+-		*(unsigned int *) th->th_data = htonl(*(unsigned int *) panic_data);
++		/* The low 32 bits, of an offset of either width */
++		*(unsigned int *) th->th_data = (length == sizeof(uint64_t)) ?
++			htonl((uint32_t) *(uint64_t *) panic_data) :
++			htonl(*(unsigned int *) panic_data);
+ 	}
+ 
+ 	(*kdp_en_send_pkt)(&pkt.data[pkt.off], pkt.len);
+--- a/osfmk/kdp/ml/ppc/kdp_machdep.c
++++ b/osfmk/kdp/ml/ppc/kdp_machdep.c
+@@ -465,14 +465,14 @@ kdp_us_spin(int usec)
+ 
+ void print_saved_state(void *state)
+ {
+-    struct ppc_thread_state	*saved_state;
++    struct ppc_thread_state64	*saved_state;
+ 
+     saved_state = state;
+ 
+-	printf("pc = 0x%x\n", saved_state->srr0);
+-	printf("msr = 0x%x\n", saved_state->srr1);
+-	printf("rp = 0x%x\n", saved_state->lr);
+-	printf("sp = 0x%x\n", saved_state->r1);
++	printf("pc = 0x%llx\n", saved_state->srr0);
++	printf("msr = 0x%llx\n", saved_state->srr1);
++	printf("rp = 0x%llx\n", saved_state->lr);
++	printf("sp = 0x%llx\n", saved_state->r1);
+ 
+ }
+ 
+@@ -557,18 +557,18 @@ kdp_trap(
+     struct savearea	*saved_state
+ )
+ {
+-	unsigned int *fp;
+-	unsigned int sp;
++	vm_offset_t *fp;
++	vm_offset_t sp;
+ 
+ 	if (kdp_noisy) {
+ 		if (kdp_backtrace) {
+ 			printf("\nvector=%x, \n", exception/4);
+ 			sp = saved_state->save_r1;
+-			printf("stack backtrace - sp(%x)  ", sp);
+-			fp = (unsigned int *) *((unsigned int *)sp);
++			printf("stack backtrace - sp(%lx)  ", sp);
++			fp = (vm_offset_t *) *((vm_offset_t *)sp);
+ 			while (fp) {
+-				printf("0x%08x ", fp[2]);
+-				fp = (unsigned int *)*fp;
++				printf("0x%08lx ", fp[2]);
++				fp = (vm_offset_t *)*fp;
+ 			}
+ 			printf("\n");
+ 		}
+@@ -664,19 +664,19 @@ machine_trace_thread(thread_t thread, char *tracepos, char *tracebound, int nfra
+ 	int framecount = 0;
+ 	uint32_t init_srr0 = 0;
+ 	uint32_t prevsp = 0;
+-	uint32_t framesize = 2 * sizeof(vm_offset_t);
++	uint32_t framesize = 2 * sizeof(uint32_t);	/* Frames of 32-bit code */
+ 	
+ 	if (user_p) {
+ 		/* Examine the user savearea */
+-		init_srr0 = thread->machine.upcb->save_srr0;
+-		stackptr = thread->machine.upcb->save_r1;
++		init_srr0 = (uint32_t) thread->machine.upcb->save_srr0;
++		stackptr = (uint32_t) thread->machine.upcb->save_r1;
+ 		/* This bound isn't useful, but it doesn't hinder us */
+ 		stacklimit = 0xffffffff;
+ 		kdp_pmap = thread->task->map->pmap;
+ 	}
+ 	else {
+-		stackptr = thread->machine.pcb->save_r1;
+-		init_srr0 = thread->machine.pcb->save_srr0;
++		stackptr = (uint32_t) thread->machine.pcb->save_r1;
++		init_srr0 = (uint32_t) thread->machine.pcb->save_srr0;
+ 	}
+ 	/* Fill in the "current" program counter */
+ 	*tracebuf++ = init_srr0;
+@@ -705,14 +705,14 @@ machine_trace_thread(thread_t thread, char *tracepos, char *tracebound, int nfra
+ 			break;
+ 		}
+ /* Assume there's a saved link register, and read it */
+-		if (kdp_machine_vm_read((caddr_t) (stackptr + LR_OFFSET), (caddr_t) tracebuf, sizeof(caddr_t)) != sizeof(caddr_t)) {
++		if (kdp_machine_vm_read((mach_vm_address_t) stackptr + LR_OFFSET, (caddr_t) tracebuf, sizeof(uint32_t)) != sizeof(uint32_t)) {
+ 			break;
+ 		}
+ 
+ 		tracebuf++;
+ 		prevsp = stackptr;
+ /* Next frame */
+-		if (kdp_machine_vm_read((caddr_t) stackptr, (caddr_t) &stackptr, sizeof(caddr_t)) != sizeof(caddr_t)) {
++		if (kdp_machine_vm_read((mach_vm_address_t) stackptr, (caddr_t) &stackptr, sizeof(uint32_t)) != sizeof(uint32_t)) {
+ 			*tracebuf++ = 0;
+ 			break;
+ 		}
+@@ -728,7 +728,7 @@ machine_read64(addr64_t srcaddr, caddr_t dstaddr, uint32_t len)
+ {
+ 	unsigned retval;
+ 	
+-	retval = kdp_machine_vm_read(srcaddr, dstaddr, len);
++	retval = (unsigned) kdp_machine_vm_read(srcaddr, dstaddr, len);
+ 	return retval;
+ }
+ 
+@@ -738,7 +738,7 @@ machine_trace_thread64(thread_t thread, char *tracepos, char *tracebound, int nf
+ 	uint64_t *tracebuf = (uint64_t *)tracepos;
+ 	uint32_t fence = 0;
+ 	addr64_t stackptr = 0;
+-	uint64_t stacklimit = 0xb0000000;
++	uint64_t stacklimit = VM_MAX_KERNEL_ADDRESS;
+ 	int framecount = 0;
+ 	addr64_t init_srr0 = 0;
+ 	addr64_t prevsp = 0;
+--- a/osfmk/kdp/ml/ppc/kdp_misc.s
++++ b/osfmk/kdp/ml/ppc/kdp_misc.s
+@@ -29,7 +29,6 @@
+ #include <ppc/asm.h>
+ #include <ppc/proc_reg.h>
+ #include <mach/ppc/vm_param.h>
+-#include <assym.s>
+ 
+ ENTRY(kdp_sync_cache, TAG_NO_FRAME_USED)
+ 	sync					/* data sync */
+@@ -39,8 +38,7 @@ ENTRY(kdp_sync_cache, TAG_NO_FRAME_USED)
+ 
+ ;
+ ;		This is a really stupid physical copy. 1 whole byte at a time...
+-;		Source and dest are long longs.  We do this with 64-bit on if
+-;		supported.
++;		Source and dest are 64-bit addresses, one register each.
+ ;
+ 
+ 			.align	5
+@@ -52,17 +50,12 @@ LEXT(kdp_copy_phys)
+ 			
+ 			bl		EXT(ml_set_physical_disabled)	; No DR and get 64-bit
+ 			
+-			rlwinm	r3,r3,0,1,0				; Dup low to high source
+-			rlwinm	r5,r5,0,1,0				; Dup low to high dest
+-			rlwimi	r3,r4,0,0,31			; Copy bottom on in source
+-			rlwimi	r5,r6,0,0,31			; Copy bottom on in dest
+-			
+-kcpagain:	addic.	r7,r7,-1				; Drop count
++kcpagain:	addic.	r5,r5,-1				; Drop count
+ 			blt--	kcpdone					; All done...
+ 			lbz		r0,0(r3)				; Grab a whole one
+-			stb		r0,0(r5)				; Lay it gently down
++			stb		r0,0(r4)				; Lay it gently down
+ 			addi	r3,r3,1					; Next source
+-			addi	r5,r5,1					; Next destination
++			addi	r4,r4,1					; Next destination
+ 			b		kcpagain				; Once more with feeling...
+ 		
+ kcpdone:	bl		EXT(ml_restore)			; Put trans, etc back
+--- a/osfmk/kdp/ml/ppc/kdp_vm.c
++++ b/osfmk/kdp/ml/ppc/kdp_vm.c
+@@ -53,6 +53,7 @@
+ 
+ #include <ppc/misc_protos.h>
+ #include <mach/vm_map.h>
++#include <mach/mach_vm.h>
+ 
+ 
+ pmap_t kdp_pmap;
+@@ -71,7 +72,7 @@ typedef struct {
+ } mythread_state_flavor_t;
+ 
+ static mythread_state_flavor_t thread_flavor_array[] = {
+-  {PPC_THREAD_STATE , PPC_THREAD_STATE_COUNT},
++  {PPC_THREAD_STATE64 , PPC_THREAD_STATE64_COUNT},
+ };
+ 
+ static int kdp_mynum_flavors = 1;
+@@ -79,9 +80,9 @@ static int MAX_TSTATE_FLAVORS = 1;
+ 
+ typedef struct {
+   vm_offset_t header; 
+-  int  hoffset;
++  uint64_t hoffset;
+   mythread_state_flavor_t *flavors;
+-  int tstate_size;
++  unsigned int tstate_size;
+ } tir_t;
+ 
+ char command_buffer[512];
+@@ -114,7 +115,7 @@ kdp_machine_vm_read( mach_vm_address_t src, caddr_t dst, mach_vm_size_t len)
+ {
+ 	addr64_t cur_virt_src, cur_virt_dst;
+ 	addr64_t cur_phys_src, cur_phys_dst;
+-	unsigned resid, cnt;
++	mach_vm_size_t resid, cnt;
+ 	unsigned int dummy;
+ 	pmap_t pmap;
+ 
+@@ -142,7 +143,7 @@ kdp_machine_vm_read( mach_vm_address_t src, caddr_t dst, mach_vm_size_t len)
+ 		
+ 			if (cnt > resid)  cnt = resid;
+ 
+-			bcopy_phys(cur_virt_src, cur_phys_dst, cnt);		/* Copy stuff over */
++			bcopy_phys(cur_virt_src, cur_phys_dst, (int)cnt);		/* Copy stuff over */
+ 
+ 			cur_virt_src += cnt;
+ 			cur_virt_dst += cnt;
+@@ -178,7 +179,7 @@ kdp_machine_vm_read( mach_vm_address_t src, caddr_t dst, mach_vm_size_t len)
+ 					pmap, cur_virt_src, cur_phys_src);
+ #endif
+ 
+-			bcopy_phys(cur_phys_src, cur_phys_dst, cnt);		/* Copy stuff over */
++			bcopy_phys(cur_phys_src, cur_phys_dst, (int)cnt);		/* Copy stuff over */
+ 			
+ 			cur_virt_src +=cnt;
+ 			cur_virt_dst +=cnt;
+@@ -206,7 +207,7 @@ kdp_machine_vm_write( caddr_t src, mach_vm_address_t dst, mach_vm_size_t len)
+ {
+ 	addr64_t cur_virt_src, cur_virt_dst;
+ 	addr64_t cur_phys_src, cur_phys_dst;
+-	unsigned resid, cnt, cnt_src, cnt_dst;
++	mach_vm_size_t resid, cnt, cnt_src, cnt_dst;
+ 
+ #ifdef KDP_VM_WRITE_DEBUG
+ 	printf("kdp_vm_write: src %x dst %x len %x - %08X %08X\n", src, dst, len, ((unsigned long *)src)[0], ((unsigned long *)src)[1]);
+@@ -234,8 +235,8 @@ kdp_machine_vm_write( caddr_t src, mach_vm_address_t dst, mach_vm_size_t len)
+ 		if (cnt > resid) 
+ 			cnt = resid;
+ 
+-		bcopy_phys(cur_phys_src, cur_phys_dst, cnt);		/* Copy stuff over */
+-		sync_cache64(cur_phys_dst, cnt);					/* Sync caches */
++		bcopy_phys(cur_phys_src, cur_phys_dst, (int)cnt);		/* Copy stuff over */
++		sync_cache64(cur_phys_dst, (unsigned)cnt);					/* Sync caches */
+ 
+ 		cur_virt_src +=cnt;
+ 		cur_virt_dst +=cnt;
+@@ -256,7 +257,8 @@ static void
+ kern_collectth_state(thread_t thread, tir_t *t)
+ {
+   vm_offset_t	header;
+-  int  hoffset, i ;
++  uint64_t  hoffset;
++  int  i ;
+   mythread_state_flavor_t *flavors;
+   struct thread_command	*tc;
+   /*
+@@ -268,8 +270,8 @@ kern_collectth_state(thread_t thread, tir_t *t)
+ 	
+   tc = (struct thread_command *) (header + hoffset);
+   tc->cmd = LC_THREAD;
+-  tc->cmdsize = sizeof(struct thread_command)
+-    + t->tstate_size;
++  tc->cmdsize = (uint32_t)(sizeof(struct thread_command)
++    + t->tstate_size);
+   hoffset += sizeof(struct thread_command);
+   /*
+    * Follow with a struct thread_state_flavor and
+@@ -310,7 +312,7 @@ kdp_dump_trap(
+ }
+ 
+ /*
+- * Kernel dump (limited to currently executing 32 bit mach_kernel only)
++ * Kernel dump (limited to currently executing mach_kernel only)
+  */
+ int
+ kern_dump(void)
+@@ -319,12 +321,13 @@ kern_dump(void)
+   vm_map_t	map;
+   unsigned int	thread_count, segment_count;
+   unsigned int	command_size = 0, header_size = 0, tstate_size = 0;
+-  unsigned int	hoffset = 0, foffset = 0, nfoffset = 0,  vmoffset = 0;
+-  unsigned int  max_header_size = 0;
++  uint64_t	hoffset = 0, foffset = 0, nfoffset = 0;
++  vm_map_offset_t	vmoffset = 0;
++  uint64_t	max_header_size = 0;
+   vm_offset_t	header;
+-  struct mach_header	*mh;
+-  struct segment_command	*sc;
+-  vm_size_t	size;
++  struct mach_header_64	*mh;
++  struct segment_command_64	*sc;
++  mach_vm_size_t	size;
+   vm_prot_t	prot = 0;
+   vm_prot_t	maxprot = 0;
+   vm_inherit_t	inherit = 0;
+@@ -339,7 +342,7 @@ kern_dump(void)
+   tir_t tir1;
+ 
+   int panic_error = 0;
+-  unsigned int txstart = 0;
++  vm_offset_t txstart = 0;
+   unsigned int mach_section_count = 4;
+   unsigned int num_sects_txed = 0;
+ 
+@@ -354,37 +357,38 @@ kern_dump(void)
+   bcopy((char *)thread_flavor_array,(char *) flavors,sizeof(thread_flavor_array));
+ 
+   for (i = 0; i < nflavors; i++)
+-    tstate_size += sizeof(mythread_state_flavor_t) +
+-      (flavors[i].count * sizeof(int));
++    tstate_size += (unsigned int)(sizeof(mythread_state_flavor_t) +
++      (flavors[i].count * sizeof(int)));
+ 
+-  command_size = (segment_count + mach_section_count) *
+-    sizeof(struct segment_command) +
++  command_size = (unsigned int)((segment_count + mach_section_count) *
++    sizeof(struct segment_command_64) +
+     thread_count*sizeof(struct thread_command) +
+-    tstate_size*thread_count;
++    tstate_size*thread_count);
+ 
+-  header_size = command_size + sizeof(struct mach_header);
++  header_size = command_size + (unsigned int)sizeof(struct mach_header_64);
+   header = (vm_offset_t) command_buffer;
+ 	
+   /*
+-   *	Set up Mach-O header for currently executing 32 bit kernel.
++   *	Set up Mach-O header for currently executing 64 bit kernel.
+    */
+   printf ("Generated Mach-O header size was %d\n", header_size);
+ 
+-  mh = (struct mach_header *) header;
+-  mh->magic = MH_MAGIC;
++  mh = (struct mach_header_64 *) header;
++  mh->magic = MH_MAGIC_64;
+   mh->cputype = cpu_type();
+   mh->cpusubtype = cpu_subtype();	/* XXX incorrect; should match kernel */
+   mh->filetype = MH_CORE;
+   mh->ncmds = segment_count + thread_count + mach_section_count;
+   mh->sizeofcmds = command_size;
+   mh->flags = 0;
++  mh->reserved = 0;
+ 
+-  hoffset = sizeof(struct mach_header);	/* offset into header */
+-  foffset = round_page_32(header_size); /* offset into file */
++  hoffset = sizeof(struct mach_header_64);	/* offset into header */
++  foffset = round_page(header_size); /* offset into file */
+   /* Padding.. */
+-  if ((foffset - header_size) < (4*sizeof(struct segment_command))) {
++  if ((foffset - header_size) < (4*sizeof(struct segment_command_64))) {
+       /* Hack */
+-      foffset += ((4*sizeof(struct segment_command)) - (foffset-header_size)); 
++      foffset += ((4*sizeof(struct segment_command_64)) - (foffset-header_size)); 
+     }
+ 
+   max_header_size = foffset;
+@@ -401,7 +405,7 @@ kern_dump(void)
+      return -1; 
+    } 
+ 
+-   if ((panic_error = kdp_send_crashdump_data(KDP_DATA, NULL, sizeof(struct mach_header), (caddr_t) mh) < 0)) {
++   if ((panic_error = kdp_send_crashdump_data(KDP_DATA, NULL, sizeof(struct mach_header_64), (caddr_t) mh) < 0)) {
+      printf ("kdp_send_crashdump_data failed with error %d\n", panic_error);
+      return -1 ;
+    }
+@@ -423,7 +427,7 @@ kern_dump(void)
+      */
+ 
+       vbrcount = VM_REGION_SUBMAP_INFO_COUNT_64;
+-      if((kret = vm_region_recurse_64(map, 
++      if((kret = mach_vm_region_recurse(map, 
+ 				      &vmoffset, &size, &nesting_depth, 
+ 				      (vm_region_recurse_info_t)&vbr,
+ 				      &vbrcount)) != KERN_SUCCESS) {
+@@ -486,9 +490,9 @@ kern_dump(void)
+     
+     if (hoffset > max_header_size)
+       break;
+-    sc = (struct segment_command *) (header);
+-    sc->cmd = LC_SEGMENT;
+-    sc->cmdsize = sizeof(struct segment_command);
++    sc = (struct segment_command_64 *) (header);
++    sc->cmd = LC_SEGMENT_64;
++    sc->cmdsize = sizeof(struct segment_command_64);
+     sc->segname[0] = 0;
+     sc->vmaddr = vmoffset;
+     sc->vmsize = size;
+@@ -503,7 +507,7 @@ kern_dump(void)
+ 	return -1; 
+       } 
+     
+-    if ((panic_error = kdp_send_crashdump_data(KDP_DATA, NULL, sizeof(struct segment_command) , (caddr_t) sc)) < 0) {
++    if ((panic_error = kdp_send_crashdump_data(KDP_DATA, NULL, sizeof(struct segment_command_64) , (caddr_t) sc)) < 0) {
+ 	printf ("kdp_send_crashdump_data failed with error %d\n", panic_error);
+ 	return -1 ;
+       }
+@@ -527,7 +531,7 @@ kern_dump(void)
+ 	}
+     }
+ 
+-    hoffset += sizeof(struct segment_command);
++    hoffset += sizeof(struct segment_command_64);
+     foffset += size;
+     vmoffset += size;
+     segment_count--;

@@ -1,0 +1,43 @@
+RELEASE PPC is made with -arch ppc64. The compiler then defines __ppc64__, not __ppc__; the sources take __ppc__ for
+"PowerPC" and __LP64__ for the width of a pointer, so both are given, as the 64-bit Intel kernel has __x86_64__ and __LP64__.
+-mcpu=970: the first processor with the 64-bit instructions the compiler knows. The two warnings name every place where a
+64-bit value goes into 32 bits.
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -191,7 +191,7 @@ endif
+ #
+ # Default ARCH_FLAGS, for use with compiler/linker/assembler/mig drivers
+ 
+-ARCH_FLAGS_PPC		  = -arch ppc
++ARCH_FLAGS_PPC		  = -arch ppc64
+ ARCH_FLAGS_I386		  = -arch i386
+ ARCH_FLAGS_X86_64	  = -arch x86_64
+ ARCH_FLAGS_ARM		  = $($(addsuffix $(MACHINE_CONFIG),ARCH_FLAGS_ARM_))
+@@ -234,8 +234,10 @@ export CFLAGS_DEVELOPMENT 	=
+ export CFLAGS_DEBUG 	= 
+ export CFLAGS_PROFILE 	=  -pg
+ 
+-export CFLAGS_PPC 	= -Dppc -DPPC -D__PPC__ -DPAGE_SIZE_FIXED \
+-				-mno-altivec -force_cpusubtype_ALL
++# __ppc__ says PowerPC and __LP64__ how wide a pointer is; gcc -arch ppc64 defines __ppc64__ alone
++export CFLAGS_PPC 	= -D__ppc__ -Dppc -DPPC -D__PPC__ -DLP64 -DPAGE_SIZE_FIXED \
++				-mno-altivec -force_cpusubtype_ALL \
++				-Wshorten-64-to-32 -Wpointer-to-int-cast
+ export CFLAGS_I386 	= -Di386 -DI386 -D__I386__ \
+ 				-DPAGE_SIZE_FIXED -force_cpusubtype_ALL
+ export CFLAGS_X86_64	= -Dx86_64 -DX86_64 -D__X86_64__ -DLP64 \
+@@ -256,10 +258,10 @@ ifeq (-arch xscale,$(ARCH_FLAGS_ARM))
+ CFLAGS_ARM		+= -mthumb
+ endif
+ 
+-export CFLAGS_RELEASEPPC = -O2 -mcpu=750 -mmultiple
+-export CFLAGS_DEVELOPMENTPPC = -O2 -mcpu=750 -mmultiple
+-export CFLAGS_DEBUGPPC = -O2 -mcpu=750 -mmultiple
+-export CFLAGS_PROFILEPPC = -O2 -mcpu=750 -mmultiple
++export CFLAGS_RELEASEPPC = -O2 -mcpu=970
++export CFLAGS_DEVELOPMENTPPC = -O2 -mcpu=970
++export CFLAGS_DEBUGPPC = -O2 -mcpu=970
++export CFLAGS_PROFILEPPC = -O2 -mcpu=970
+ 
+ export CFLAGS_RELEASEI386 = -Os
+ export CFLAGS_DEVELOPMENTI386 = -Os

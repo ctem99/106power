@@ -1,0 +1,77 @@
+vm_offset_t and vm_size_t have 64 bits in a 64-bit kernel. The kernel's own space gets 2^51 bytes; its upper half is the
+window onto the machine's memory, so the kernel's maps end at 2^50. A probe's address in the table of static probes is a
+word of the pointer's size: the 32-bit form cannot be linked into a 64-bit program.
+--- a/osfmk/mach/ppc/sdt_isa.h
++++ b/osfmk/mach/ppc/sdt_isa.h
+@@ -44,10 +44,15 @@
+  */
+ #define DTRACE_LAB(p, n)                                                                        \
+     "__dtrace_probe$" DTRACE_TOSTRING(__LINE__) DTRACE_STRINGIFY(_##p##___##n)
++#ifdef __LP64__
++#define DTRACE_ADDR	".quad"
++#else
++#define DTRACE_ADDR	".long"
++#endif
+ #define DTRACE_LABEL(p, n)		\
+       ".section __DATA, __data\n\t"	\
+       ".globl " DTRACE_LAB(p, n) "\n\t"	\
+-       DTRACE_LAB(p, n) ":" ".long 1f""\n\t"	\
++       DTRACE_LAB(p, n) ":" DTRACE_ADDR " 1f""\n\t"	\
+        ".text" "\n\t"			\
+ 	"1:"
+ #else	/* !KERNEL */
+@@ -69,7 +74,7 @@
+ 
+ #endif	/* !DTRACE_CALL_TEST */
+ 
+-#ifdef __ppc__
++#if defined(__ppc__) && !defined(__LP64__)
+ 
+ #define DTRACE_NOPS			\
+ 	"nop"			"\n\t"
+@@ -244,7 +249,7 @@
+ 	              : "memory", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12"		\
+ 	);
+ 
+-#endif // __ppc__
++#endif // __ppc__ && !__LP64__
+ 
+ #ifdef __ppc64__
+ 
+@@ -271,7 +276,6 @@
+ 	              "addi r1,r1,0x30"								\
+ 	              :										\
+ 	              :										\
+-	              :										\
+ 	);
+ 
+ #define DTRACE_CALL1ARG(provider, name)								\
+--- a/osfmk/mach/ppc/vm_param.h
++++ b/osfmk/mach/ppc/vm_param.h
+@@ -79,7 +79,15 @@
+ /* Kernel-wide values */
+ #define VM_MIN_KERNEL_ADDRESS	((vm_offset_t) 0x00001000U)
+ #define VM_MIN_KERNEL_AND_KEXT_ADDRESS VM_MIN_KERNEL_ADDRESS
++#if defined(__LP64__)
++/*
++ * The kernel's own space has 2^51 bytes.  Its upper half is the window onto
++ * the machine's memory; the kernel's maps lie in the lower one.
++ */
++#define VM_MAX_KERNEL_ADDRESS	((vm_offset_t) 0x0003FFFFFFFFFFFFUL)
++#else
+ #define VM_MAX_KERNEL_ADDRESS	((vm_offset_t) 0xDFFFFFFFU)
++#endif
+ #define KERNEL_STACK_SIZE		(4 * PPC_PGBYTES)
+ #define INTSTACK_SIZE		(5 * PPC_PGBYTES)
+ 
+--- a/osfmk/mach/ppc/vm_types.h
++++ b/osfmk/mach/ppc/vm_types.h
+@@ -93,7 +93,7 @@
+ typedef __darwin_natural_t	natural_t;
+ typedef int			integer_t;
+ 
+-#if defined(__ppc__)
++#if defined(__ppc__) && !defined(__LP64__)
+ 
+ /*
+  * For 32-bit PowerPC ABIs, the scalable types were

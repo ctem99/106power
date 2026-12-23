@@ -1,0 +1,24 @@
+Two values of 64 bits that were reached as 32: the largest size kalloc has given, whose compare-and-swap never succeeded and
+looped for ever on a big-endian machine, and the boot argument zsize, which is stored as 32 bits.
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -272,7 +272,7 @@ kalloc_canblock(
+ 			 */
+ 			do {
+ 				prev_largest = kalloc_largest_allocated;
+-			} while ((size > prev_largest) && !OSCompareAndSwap((UInt32)prev_largest, (UInt32)size, (volatile UInt32 *) &kalloc_largest_allocated));
++			} while ((size > prev_largest) && !OSCompareAndSwapPtr((void *)prev_largest, (void *)size, (void * volatile *) &kalloc_largest_allocated));
+ 		} else
+ 			alloc_map = kalloc_map;
+ 
+--- a/osfmk/vm/vm_init.c
++++ b/osfmk/vm/vm_init.c
+@@ -99,7 +99,7 @@ void
+ vm_mem_bootstrap(void)
+ {
+ 	vm_offset_t	start, end;
+-	vm_size_t zsizearg;
++	unsigned int zsizearg;	/* a boot argument is stored as 32 bits */
+ 	mach_vm_size_t zsize;
+ 
+ 	/*

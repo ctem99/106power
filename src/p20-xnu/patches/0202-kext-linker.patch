@@ -1,0 +1,109 @@
+Drivers of a 64-bit kernel are ppc64: the linker takes that processor type, with the same relocations as ppc, and fills in
+pointers of 8 bytes (VANILLA and SECTDIFF of length 3).
+--- a/libkern/kxld/kxld_kext.c
++++ b/libkern/kxld/kxld_kext.c
+@@ -325,6 +325,10 @@ get_target_machine_info(KXLDKext *kext, cpu_type_t cputype __unused,
+     kext->cputype = CPU_TYPE_I386;
+     kext->cpusubtype = CPU_SUBTYPE_I386_ALL;
+     return KERN_SUCCESS;
++#elif defined(__ppc__) && defined(__LP64__)
++    kext->cputype = CPU_TYPE_POWERPC64;
++    kext->cpusubtype = CPU_SUBTYPE_POWERPC_ALL;
++    return KERN_SUCCESS;
+ #elif defined(__ppc__)
+     kext->cputype = CPU_TYPE_POWERPC;
+     kext->cpusubtype = CPU_SUBTYPE_POWERPC_ALL;
+@@ -371,6 +375,7 @@ get_target_machine_info(KXLDKext *kext, cpu_type_t cputype __unused,
+             kext->cpusubtype = CPU_SUBTYPE_I386_ALL;
+             break;
+         case CPU_TYPE_POWERPC:
++        case CPU_TYPE_POWERPC64:
+             kext->cpusubtype = CPU_SUBTYPE_POWERPC_ALL;
+             break;
+         case CPU_TYPE_X86_64:
+@@ -395,6 +400,7 @@ get_target_machine_info(KXLDKext *kext, cpu_type_t cputype __unused,
+         kext->target_order = NX_LittleEndian;
+         break;
+     case CPU_TYPE_POWERPC:
++    case CPU_TYPE_POWERPC64:
+         kext->target_order = NX_BigEndian;
+         break;
+     default:
+@@ -546,8 +552,9 @@ target_supports_protected_segments(const KXLDKext *kext)
+ *******************************************************************************/
+ static boolean_t target_supports_object(const KXLDKext *kext)
+ {
+-    return (kext->cputype == CPU_TYPE_POWERPC ||
+-            kext->cputype == CPU_TYPE_I386    ||
++    return (kext->cputype == CPU_TYPE_POWERPC   ||
++            kext->cputype == CPU_TYPE_POWERPC64 ||
++            kext->cputype == CPU_TYPE_I386      ||
+             kext->cputype == CPU_TYPE_ARM);
+ }
+ 
+@@ -2122,7 +2129,8 @@ target_supports_strict_patching(KXLDKext *kext)
+     check(kext);
+ 
+     return (kext->cputype != CPU_TYPE_I386 && 
+-            kext->cputype != CPU_TYPE_POWERPC);
++            kext->cputype != CPU_TYPE_POWERPC &&
++            kext->cputype != CPU_TYPE_POWERPC64);
+ }
+ 
+ /*******************************************************************************
+@@ -2470,7 +2478,8 @@ target_supports_common(const KXLDKext *kext)
+ {
+     check(kext);
+     return (kext->cputype == CPU_TYPE_I386 || 
+-            kext->cputype == CPU_TYPE_POWERPC);
++            kext->cputype == CPU_TYPE_POWERPC ||
++            kext->cputype == CPU_TYPE_POWERPC64);
+ }
+ 
+ #if KXLD_USER_OR_COMMON
+--- a/libkern/kxld/kxld_reloc.c
++++ b/libkern/kxld/kxld_reloc.c
+@@ -188,11 +188,12 @@ kxld_relocator_init(KXLDRelocator *relocator, cpu_type_t cputype,
+ #endif /* KXLD_USER_OR_I386 */
+ #if KXLD_USER_OR_PPC
+     case CPU_TYPE_POWERPC:
++    case CPU_TYPE_POWERPC64:
+         relocator->reloc_has_pair = ppc_reloc_has_pair;
+         relocator->reloc_is_pair = ppc_reloc_is_pair;
+         relocator->reloc_has_got = ppc_reloc_has_got;
+         relocator->process_reloc = ppc_process_reloc;
+-        relocator->is_32_bit = TRUE;
++        relocator->is_32_bit = kxld_is_32_bit(cputype);
+         break;
+ #endif /* KXLD_USER_OR_PPC */
+ #if KXLD_USER_OR_X86_64
+@@ -968,6 +969,29 @@ ppc_process_reloc(u_char *instruction, u_int length, u_int pcrel,
+ 
+     if (pcrel) displacement = target + base_pc - link_pc;
+ 
++#if KXLD_USER_OR_LP64
++    /* A pointer of a 64-bit file is a datum of 8 bytes */
++    if (length == 3 && (type == PPC_RELOC_VANILLA || type == PPC_RELOC_SECTDIFF)) {
++        uint64_t *data_addr = (uint64_t *)instruction;
++        uint64_t data = *data_addr;
++
++        require_action(!pcrel, finish, rval=KERN_FAILURE);
++
++#if !KERNEL
++        if (swap) data = OSSwapInt64(data);
++#endif
++        data += _target;
++        if (type == PPC_RELOC_SECTDIFF) data -= _pair_target;
++#if !KERNEL
++        if (swap) data = OSSwapInt64(data);
++#endif
++        *data_addr = data;
++
++        rval = KERN_SUCCESS;
++        goto finish;
++    }
++#endif /* KXLD_USER_OR_LP64 */
++
+     instr_addr = (uint32_t *)instruction;
+     instr_data = *instr_addr;
+     
