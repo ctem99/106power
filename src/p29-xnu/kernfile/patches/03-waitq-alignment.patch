@@ -1,0 +1,18 @@
+The wait queue's alignment: __BIGGEST_ALIGNMENT__ is 8 for arm64 and 16 for 64-bit PowerPC, and struct ipc_port's size is checked.
+
+--- a/osfmk/kern/waitq.h
++++ b/osfmk/kern/waitq.h
+@@ -107,7 +107,12 @@
+ 
+ /* Opaque sizes and alignment used for struct verification */
+ #if __arm__ || __arm64__
+-	#define WQ_OPAQUE_ALIGN   __BIGGEST_ALIGNMENT__
++	#if defined(__powerpc64__)
++		/* __BIGGEST_ALIGNMENT__ is 16 here; the opaque sizes need 8 */
++		#define WQ_OPAQUE_ALIGN   8
++	#else
++		#define WQ_OPAQUE_ALIGN   __BIGGEST_ALIGNMENT__
++	#endif
+ 	#if __arm__
+ 		#define WQ_OPAQUE_SIZE   32
+ 	#else

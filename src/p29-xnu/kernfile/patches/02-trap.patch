@@ -1,0 +1,32 @@
+The trap with a code, and the registers its values stand in, for 64-bit PowerPC.
+
+--- a/osfmk/arm/trap.h
++++ b/osfmk/arm/trap.h
+@@ -86,7 +86,11 @@
+ 
+ #if !defined(ASSEMBLER)
+ 
+-#if __arm64__
++#if defined(__powerpc64__)
++#define ML_TRAP_REGISTER_1      "r3"
++#define ML_TRAP_REGISTER_2      "r4"
++#define ML_TRAP_REGISTER_3      "r5"
++#elif __arm64__
+ #define ML_TRAP_REGISTER_1      "x8"
+ #define ML_TRAP_REGISTER_2      "x16"
+ #define ML_TRAP_REGISTER_3      "x17"
+@@ -96,8 +100,14 @@
+ #define ML_TRAP_REGISTER_3      "r1"
+ #endif
+ 
++#if defined(__powerpc64__)
++/* TO = 31 traps always; the code stands in the instruction's low 16 bits */
+ #define ml_recoverable_trap(code) \
++	__asm__ volatile ("twi 31, 0, %0" : : "i"((short)(code)))
++#else
++#define ml_recoverable_trap(code) \
+ 	__asm__ volatile ("brk #%0" : : "i"(code))
++#endif
+ 
+ #if __has_builtin(__builtin_arm_trap)
+ #define ml_fatal_trap(code) ({ \

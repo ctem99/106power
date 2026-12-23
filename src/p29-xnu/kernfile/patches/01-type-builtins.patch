@@ -1,0 +1,29 @@
+The second form of the macros that use __builtin_xnu_*, for a compiler that lacks them (IOKit/IOLib.h takes it from here).
+
+--- a/osfmk/kern/kalloc.h
++++ b/osfmk/kern/kalloc.h
+@@ -841,6 +841,24 @@
+ 	    KT_SUMMARY_GRANULE_TO_IDX(KT_GRANULE_DATA) |     \
+ 	    KT_SUMMARY_GRANULE_TO_IDX(KT_GRANULE_DUAL) |     \
+ 	    KT_SUMMARY_GRANULE_TO_IDX(KT_GRANULE_PAC))
++
++#if !__has_builtin(__builtin_xnu_type_signature)
++/*
++ * Second form, for a compiler without the XNU type builtins.
++ *
++ * Every type is described as one that holds both pointers and data:
++ * it is then neither "data-only" nor an array of pointers, and goes to the
++ * zones for general types.  All types share one signature, a pointer granule
++ * and a data granule, and any two types count as compatible: the check at
++ * compile time is lost, not the allocation.
++ */
++#define __builtin_xnu_type_summary(type)                    \
++	((unsigned int)(sizeof(type) != 0) *                 \
++	(KT_SUMMARY_GRANULE_TO_IDX(KT_GRANULE_POINTER) |     \
++	    KT_SUMMARY_GRANULE_TO_IDX(KT_GRANULE_DATA)))
++#define __builtin_xnu_type_signature(type)              "12"
++#define __builtin_xnu_types_compatible(type1, type2)    1
++#endif /* !__has_builtin(__builtin_xnu_type_signature) */
+ 
+ /*!
+  * @macro KT_SUMMARY_GRANULES
