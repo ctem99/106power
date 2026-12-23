@@ -2,7 +2,7 @@
 # Builds the platform's kernel extensions for the 64-bit kernel and packs them, with the kernel's own System.kext, as the driver
 # package the kernel gets at its start: the platform expert (src/p17-kexts/AppleMacRISC4PE) and the drivers of a PowerNV machine, its
 # interrupts, clock, power and NVRAM. They are built against the headers of the very kernel they are for. PowerNVPCI is built too but
-# not packed: it needs IOPCIFamily, which is not there for ppc64.
+# not packed: it needs IOPCIFamily, which is not built for ppc64 yet.
 #
 # Usage: src/p20-xnu/drivers.sh <build folder> <mach_kernel> <out folder>
 #   <build folder>  what src/p20-xnu/build.sh printed: the kernel's source, and beside it what was built of it
