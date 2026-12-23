@@ -175,11 +175,13 @@ setup() {
   rm -f "$disk" "$cd"
 }
 
+side=$here/leopard-update.sh  # what in_guest runs
+
 # in_guest <arguments of leopard-update.sh>: runs it as root in the guest of the update run; no output when ssh fails
 in_guest() {
   local ssh=(ssh -F "$images/ssh/config" -o ServerAliveInterval=60 -o ServerAliveCountMax=5 -p "$port" leopard) args
   args=$(printf " '%s'" "$@")
-  "${ssh[@]}" 'cat > /private/tmp/p2-update.sh' < "$here/leopard-update.sh" 2>> "$tmp/ssh.err" \
+  "${ssh[@]}" 'cat > /private/tmp/p2-update.sh' < "$side" 2>> "$tmp/ssh.err" \
     && "${ssh[@]}" "sudo -H -S -p '' sh /private/tmp/p2-update.sh$args" < "$images/ssh/password" 2>> "$tmp/ssh.err"
 }
 
@@ -306,7 +308,7 @@ g5() {
   rm -f "$disk"
 }
 
-[ "${BASH_SOURCE[0]}" = "$0" ] || return 0  # xcode.sh takes the functions above
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0  # xcode.sh and snowleopard.sh take the functions above
 
 case ${1:-}:$# in
   install:1) install ;;
