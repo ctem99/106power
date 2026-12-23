@@ -1,0 +1,174 @@
+Sizes made from the size of memory, and lengths a program gives.
+The number of trace entries, of fasttrap probes and the journal's transaction buffer are computed in 64 bits and then held to what their
+variable takes. mincore() counts pages in 64 bits.
+readv, writev, sendmsg and recvmsg hold the sum of the lengths to INT_MAX, as read, write and the rest hold their one length: what is
+below them keeps a residual count in an int.
+getattrlist() compares the size of the program's buffer in 64 bits.
+A UPL's size in the vnode pager is at most MAX_UPL_SIZE pages and is an int by an explicit cast.
+--- a/bsd/dev/dtrace/fasttrap.c
++++ b/bsd/dev/dtrace/fasttrap.c
+@@ -2452,7 +2452,7 @@ fasttrap_attach(dev_info_t *devi, ddi_attach_cmd_t cmd)
+ 	 * We're sizing based on system memory. 100k probes per 256M of system memory.
+ 	 * Yes, this is a WAG.
+ 	 */
+-	fasttrap_max = (sane_size >> 28) * 100000;
++	fasttrap_max = (uint32_t)MIN((sane_size >> 28) * 100000, 0xffffffffULL);
+ 	if (fasttrap_max == 0)
+ 		fasttrap_max = 50000;
+ #endif
+--- a/bsd/kern/kdebug.c
++++ b/bsd/kern/kdebug.c
+@@ -1229,12 +1229,12 @@ kdbg_set_nkdbufs(unsigned int value)
+ 	 * We allow a maximum buffer size of 50% of either ram or max mapped address, whichever is smaller
+ 	 * 'value' is the desired number of trace entries
+ 	 */
+-        unsigned int max_entries = (sane_size/2) / sizeof(kd_buf);
++        uint64_t max_entries = (sane_size/2) / sizeof(kd_buf);
+ 
+ 	if (value <= max_entries)
+ 		nkdbufs = value;
+ 	else
+-		nkdbufs = max_entries;
++		nkdbufs = (unsigned int)max_entries;	/* below value, so it fits */
+ }
+ 
+ 
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -871,7 +871,7 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 	vm_map_t map;
+ 	user_addr_t vec;
+ 	int error;
+-	int vecindex, lastvecindex;
++	int64_t vecindex, lastvecindex;
+ 	int mincoreinfo=0;
+ 	int pqueryinfo;
+ 	kern_return_t	ret;
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -412,6 +412,11 @@ readv_nocancel(struct proc *p, struct readv_nocancel_args *uap, user_ssize_t *re
+ 	/* finalize uio_t for use and do the IO 
+ 	 */
+ 	uio_calculateresid(auio);
++	/* the sum of the lengths is held to what a single length is held to */
++	if (uio_resid(auio) < 0 || uio_resid(auio) > INT_MAX) {
++		error = EINVAL;
++		goto ExitThisRoutine;
++	}
+ 	error = rd_uio(p, uap->fd, auio, retval);
+ 
+ ExitThisRoutine:
+@@ -627,6 +632,11 @@ writev_nocancel(struct proc *p, struct writev_nocancel_args *uap, user_ssize_t *
+ 	/* finalize uio_t for use and do the IO 
+ 	 */
+ 	uio_calculateresid(auio);
++	/* the sum of the lengths is held to what a single length is held to */
++	if (uio_resid(auio) < 0 || uio_resid(auio) > INT_MAX) {
++		error = EINVAL;
++		goto ExitThisRoutine;
++	}
+ 	error = wr_uio(p, uap->fd, auio, retval);
+ 
+ ExitThisRoutine:
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -1056,6 +1056,11 @@ sendmsg_nocancel(struct proc *p, struct sendmsg_nocancel_args *uap, int32_t *ret
+ 
+ 		/* finish setup of uio_t */
+ 		uio_calculateresid(auio);
++		/* the sum of the lengths is held to what a single length is held to */
++		if (uio_resid(auio) < 0 || uio_resid(auio) > INT_MAX) {
++			error = EINVAL;
++			goto done;
++		}
+ 	} else {
+ 		user_msg.msg_iov = 0;
+ 	}
+@@ -1469,6 +1474,11 @@ recvmsg_nocancel(struct proc *p, struct recvmsg_nocancel_args *uap, int32_t *ret
+ 
+ 	/* finish setup of uio_t */
+ 	uio_calculateresid(auio);
++	/* the sum of the lengths is held to what a single length is held to */
++	if (uio_resid(auio) < 0 || uio_resid(auio) > INT_MAX) {
++		error = EINVAL;
++		goto done;
++	}
+ 
+ 	error = recvit(p, uap->s, &user_msg, auio, 0, retval);
+ 	if (!error) {
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -845,7 +845,7 @@ getvolattrlist(vnode_t vp, struct getattrlist_args *uap, struct attrlist *alp,
+ 	 * Note that since we won't ever copy out more than the caller requested,
+ 	 * we never need to allocate more than they offer.
+ 	 */
+-	ab.allocated = imin(uap->bufferSize, fixedsize + varsize);
++	ab.allocated = MIN(uap->bufferSize, (size_t)(fixedsize + varsize));
+ 	if (ab.allocated > ATTR_MAX_BUFFER) {
+ 		error = ENOMEM;
+ 		VFS_DEBUG(ctx, vp, "ATTRLIST - ERROR: buffer size too large (%d limit %d)", ab.allocated, ATTR_MAX_BUFFER);
+@@ -1868,7 +1868,7 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 	}
+ 	
+ 	/* Only actually copyout as much out as the user buffer can hold */
+-	error = copyout(ab.base, uap->attributeBuffer, imin(uap->bufferSize, ab.allocated));
++	error = copyout(ab.base, uap->attributeBuffer, MIN(uap->bufferSize, (size_t)ab.allocated));
+ 	
+ out:
+ 	if (va.va_name)
+--- a/bsd/vfs/vfs_journal.c
++++ b/bsd/vfs/vfs_journal.c
+@@ -1409,7 +1409,8 @@ size_up_tbuffer(journal *jnl, int tbuffer_size, int phys_blksz)
+ 		} else if (mem_size < (1024*1024*1024)) {
+ 			def_tbuffer_size = DEFAULT_TRANSACTION_BUFFER_SIZE * 3;
+ 		} else {
+-			def_tbuffer_size = DEFAULT_TRANSACTION_BUFFER_SIZE * (mem_size / (256*1024*1024));
++			// in 64 bits; no more than MAX_TRANSACTION_BUFFER_SIZE is used below
++			def_tbuffer_size = (int)MIN(DEFAULT_TRANSACTION_BUFFER_SIZE * (mem_size / (256*1024*1024)), MAX_TRANSACTION_BUFFER_SIZE);
+ 		}
+ 	}
+ 
+--- a/bsd/vm/vnode_pager.c
++++ b/bsd/vm/vnode_pager.c
+@@ -219,7 +219,7 @@ vnode_pageout(struct vnode *vp,
+ 		else
+ 			request_flags = UPL_UBC_PAGEOUT | UPL_RET_ONLY_DIRTY;
+ 		
+-	        ubc_create_upl(vp, f_offset, size, &upl, &pl, request_flags);
++	        ubc_create_upl(vp, f_offset, (int)size, &upl, &pl, request_flags);	/* no more than MAX_UPL_SIZE pages */
+ 
+ 		if (upl == (upl_t)NULL) {
+ 			result    = PAGER_ERROR;
+@@ -275,9 +275,9 @@ vnode_pageout(struct vnode *vp,
+ 	 * may already have been freed by the preceeding
+ 	 * aborts/completions.
+ 	 */
+-	base_index = upl_offset / PAGE_SIZE;
++	base_index = (int)(upl_offset / PAGE_SIZE);
+ 
+-	for (pg_index = (upl_offset + isize) / PAGE_SIZE; pg_index > base_index;) {
++	for (pg_index = (int)((upl_offset + isize) / PAGE_SIZE); pg_index > base_index;) {
+ 	        if (upl_page_present(pl, --pg_index))
+ 		        break;
+ 		if (pg_index == base_index) {
+@@ -448,7 +448,7 @@ vnode_pagein(
+ 			}
+ 			goto out;
+ 		}
+-	        ubc_create_upl(vp, f_offset, size, &upl, &pl, UPL_UBC_PAGEIN | UPL_RET_ONLY_ABSENT);
++	        ubc_create_upl(vp, f_offset, (int)size, &upl, &pl, UPL_UBC_PAGEIN | UPL_RET_ONLY_ABSENT);
+ 
+ 		if (upl == (upl_t)NULL) {
+ 		        result =  PAGER_ABSENT;
+@@ -466,9 +466,9 @@ vnode_pagein(
+ 		must_commit = 1;
+ 	} else {
+ 	        pl = ubc_upl_pageinfo(upl);
+-		first_pg = upl_offset / PAGE_SIZE;
++		first_pg = (int)(upl_offset / PAGE_SIZE);
+ 	}
+-	pages_in_upl = size / PAGE_SIZE;
++	pages_in_upl = (int)(size / PAGE_SIZE);
+ 	DTRACE_VM2(pgpgin, int, pages_in_upl, (uint64_t *), NULL);
+ 
+ 	/*

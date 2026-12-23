@@ -1,0 +1,124 @@
+DTrace's machine part for ppc64.
+The function boundary provider reads the kernel's 64-bit Mach-O header, segments and symbols. A call to another processor hands over a
+pointer of 64 bits. atomic_add_64() is atomic in all 64 bits.
+--- a/bsd/dev/ppc/dtrace_isa.c
++++ b/bsd/dev/ppc/dtrace_isa.c
+@@ -89,9 +89,9 @@ dtrace_getipl(void)
+ /*
+  * MP coordination
+  */
+-typedef void (*broadcastFunc) (uint32_t);
++typedef void (*broadcastFunc) (uintptr_t);
+ 
+-int32_t cpu_broadcast(uint32_t *, broadcastFunc, uint32_t); /* osfmk/ppc/machine_cpu.h */
++int32_t cpu_broadcast(uint32_t *, broadcastFunc, uintptr_t); /* osfmk/ppc/machine_cpu.h */
+ 
+ typedef struct xcArg {
+ 	processorid_t cpu;
+@@ -101,7 +101,7 @@ typedef struct xcArg {
+ } xcArg_t;
+ 
+ static void
+-xcRemote( uint32_t foo )
++xcRemote( uintptr_t foo )
+ {
+ 	xcArg_t *pArg = (xcArg_t *)foo;
+ 	
+@@ -137,7 +137,7 @@ dtrace_xcall(processorid_t cpu, dtrace_xcall_t f, void *arg)
+ 	xcArg.arg = arg;
+     xcArg.waitVar = 0;
+ 
+-	(void)cpu_broadcast(&(xcArg.waitVar), xcRemote, (uint32_t)&xcArg);
++	(void)cpu_broadcast(&(xcArg.waitVar), xcRemote, (uintptr_t)&xcArg);
+ }
+ 
+ /*
+--- a/bsd/dev/ppc/fbt_ppc.c
++++ b/bsd/dev/ppc/fbt_ppc.c
+@@ -39,8 +39,9 @@
+ 
+ #include <mach-o/loader.h> 
+ #include <mach-o/nlist.h>
++#include <libkern/kernel_mach_header.h>
+ 
+-extern struct mach_header _mh_execute_header; /* the kernel's mach header */
++extern kernel_mach_header_t _mh_execute_header; /* the kernel's mach header */
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -58,6 +59,14 @@ extern struct mach_header _mh_execute_header; /* the kernel's mach header */
+ #include <sys/dtrace_glue.h>
+ #include <machine/cpu_capabilities.h>
+ 
++#if defined(__LP64__)
++#define FBT_MH_MAGIC MH_MAGIC_64
++typedef struct nlist_64 kernel_nlist_t;
++#else
++#define FBT_MH_MAGIC MH_MAGIC
++typedef struct nlist kernel_nlist_t;
++#endif
++
+ #define DTRACE_INVOP_NOP_SKIP 4
+ 
+ #define DTRACE_INVOP_MFLR_R0 11
+@@ -329,11 +338,11 @@ static void
+ __fbt_provide_module(void *arg, struct modctl *ctl)
+ {
+ #pragma unused(arg)
+-	struct mach_header			*mh;
++	kernel_mach_header_t		*mh;
+ 	struct load_command         *cmd;
+-    struct segment_command      *orig_ts = NULL, *orig_le = NULL;
++    kernel_segment_command_t    *orig_ts = NULL, *orig_le = NULL;
+     struct symtab_command       *orig_st = NULL;
+-	struct nlist                *sym = NULL;
++	kernel_nlist_t              *sym = NULL;
+ 	char						*strings;
+ 	uintptr_t					instrLow, instrHigh;
+ 	char						*modname;
+@@ -342,7 +351,7 @@ __fbt_provide_module(void *arg, struct modctl *ctl)
+ 	int gIgnoreFBTBlacklist = 0;
+ 	PE_parse_boot_argn("IgnoreFBTBlacklist", &gIgnoreFBTBlacklist, sizeof (gIgnoreFBTBlacklist));
+ 
+-	mh = (struct mach_header *)(ctl->address);
++	mh = (kernel_mach_header_t *)(ctl->address);
+ 	modname = ctl->mod_modname;
+ 	
+ 	if (0 == ctl->address || 0 == ctl->size) /* Has the linker been jettisoned? */
+@@ -359,13 +368,13 @@ __fbt_provide_module(void *arg, struct modctl *ctl)
+ 	if (strstr(modname, "CHUD") != NULL)
+ 		return;
+ 		
+-	if (mh->magic != MH_MAGIC)
++	if (mh->magic != FBT_MH_MAGIC)
+ 		return;
+ 		
+ 	cmd = (struct load_command *) &mh[1];
+ 	for (i = 0; i < mh->ncmds; i++) {
+-        if (cmd->cmd == LC_SEGMENT) {
+-            struct segment_command *orig_sg = (struct segment_command *) cmd;
++        if (cmd->cmd == LC_SEGMENT_KERNEL) {
++            kernel_segment_command_t *orig_sg = (kernel_segment_command_t *) cmd;
+  
+             if (LIT_STRNEQL(orig_sg->segname, SEG_TEXT))
+                 orig_ts = orig_sg;
+@@ -383,7 +392,7 @@ __fbt_provide_module(void *arg, struct modctl *ctl)
+ 	if ((orig_ts == NULL) || (orig_st == NULL) || (orig_le == NULL))
+ 		return;
+ 
+-	sym = (struct nlist *)(orig_le->vmaddr + orig_st->symoff - orig_le->fileoff);
++	sym = (kernel_nlist_t *)(orig_le->vmaddr + orig_st->symoff - orig_le->fileoff);
+ 	strings = (char *)(orig_le->vmaddr + orig_st->stroff - orig_le->fileoff);
+ 	
+ 	/* Find extent of the TEXT section */
+--- a/bsd/sys/dtrace_glue.h
++++ b/bsd/sys/dtrace_glue.h
+@@ -467,7 +467,7 @@ static inline void atomic_add_32( uint32_t *theValue, int32_t theAmount )
+ 	(void)OSAddAtomic( theAmount, theValue );
+ }
+ 
+-#if defined(__i386__) || defined(__x86_64__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__ppc64__)
+ static inline void atomic_add_64( uint64_t *theValue, int64_t theAmount )
+ {
+ 	(void)OSAddAtomic64( theAmount, (SInt64 *)theValue );

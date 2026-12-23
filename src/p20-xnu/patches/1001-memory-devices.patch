@@ -1,0 +1,178 @@
+/dev/mem and the memory disk (md) in 64 bits.
+/dev/mem refused every address from 2 to 4 GiB and all above max_mem, which is a count of bytes and no last address: it now takes the
+pages that lie in a bank of memory. The length of a transfer is the smaller of two 64-bit numbers; as an unsigned int a length of
+4 GiB was 0 and the loop did not end.
+The length of a memory disk and an offset into it are formed in 64 bits: a disk of 4 GiB and more was taken for its remainder. The
+lengths given in the boot arguments may be as long.
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -113,7 +113,7 @@ static int 				mdevrw(dev_t dev, struct uio *uio, int ioflag);
+ 
+ static char *			nonspace(char *pos, char *end);
+ static char *			getspace(char *pos, char *end);
+-static char *			cvtnum(char *pos, char *end, unsigned int *num);
++static char *			cvtnum(char *pos, char *end, uint64_t *num);
+ 
+ #endif /* CONFIG_MEMDEV_INSECURE */
+ 
+@@ -234,7 +234,8 @@ static int mdevrw(dev_t dev, struct uio *uio, __unused int ioflag) {
+ 
+ static void mdevstrategy(struct buf *bp) {
+ 	unsigned int left, lop, csize;
+-	vm_offset_t vaddr, blkoff;
++	vm_offset_t vaddr;
++	uint64_t blkoff, mdbytes;
+ 	int devid;
+ 	addr64_t paddr, fvaddr;
+ 	ppnum_t pp;
+@@ -249,23 +250,24 @@ static void mdevstrategy(struct buf *bp) {
+ 
+ 	buf_setresid(bp, buf_count(bp));						/* Set byte count */
+ 	
+-	blkoff = buf_blkno(bp) * mdev[devid].mdSecsize;		/* Get offset into file */
++	blkoff = (uint64_t)buf_blkno(bp) * mdev[devid].mdSecsize;	/* Get offset into file */
++	mdbytes = (uint64_t)mdev[devid].mdSize << 12;		/* Length of the file, in 64 bits: it may be 4 GiB and more */
+ 
+ /*
+  *	Note that reading past end is an error, but reading at end is an EOF.  For these
+  *	we just return with resid == count.
+  */
+ 
+-	if (blkoff >= (mdev[devid].mdSize << 12)) {			/* Are they trying to read/write at/after end? */
+-		if(blkoff != (mdev[devid].mdSize << 12)) {		/* Are we trying to read after EOF? */
++	if (blkoff >= mdbytes) {			/* Are they trying to read/write at/after end? */
++		if(blkoff != mdbytes) {		/* Are we trying to read after EOF? */
+ 		        buf_seterror(bp, EINVAL);						/* Yeah, this is an error */
+ 		}
+ 		buf_biodone(bp);								/* Return */
+ 		return;
+ 	}
+ 
+-	if ((blkoff + buf_count(bp)) > (mdev[devid].mdSize << 12)) {		/* Will this read go past end? */
+-		buf_setcount(bp, ((mdev[devid].mdSize << 12) - blkoff));	/* Yes, trim to max */
++	if ((blkoff + buf_count(bp)) > mdbytes) {		/* Will this read go past end? */
++		buf_setcount(bp, (uint32_t)(mdbytes - blkoff));	/* Yes, trim to max */
+ 	}
+ 	/*
+ 	 * make sure the buffer's data area is
+@@ -401,12 +403,12 @@ static int mdevioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 			
+ 		case DKIOCGETBLOCKCOUNT32:
+ 			if(!(mdev[devid].mdFlags & mdInited)) return (ENXIO);
+-			*f = ((mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
++			*f = (((uint64_t)mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
+ 			break;
+ 			
+ 		case DKIOCGETBLOCKCOUNT:
+ 			if(!(mdev[devid].mdFlags & mdInited)) return (ENXIO);
+-			*o = ((mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
++			*o = (((uint64_t)mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
+ 			break;
+ 			
+ 		default:
+@@ -436,8 +438,8 @@ void mdevinit(__unused int the_cnt) {
+ #ifdef CONFIG_MEMDEV_INSECURE
+ 
+ 	int devid, phys;
+-	ppnum_t base;
+-	unsigned int size;
++	uint64_t base;
++	uint64_t size;
+ 	char *ba, *lp;
+ 	dev_t dev;
+ 	
+@@ -476,7 +478,7 @@ void mdevinit(__unused int the_cnt) {
+ 			if((ba[0] != ' ') && (ba[0] != 0)) continue;	/* End must be null or space */
+ 		}
+ 		
+-		dev = mdevadd(devid, base >> 12, size >> 12, phys);	/* Go add the device */ 
++		dev = mdevadd(devid, (ppnum_t)(base >> 12), (unsigned int)(size >> 12), phys);	/* Go add the device */ 
+ 	}
+ 
+ #endif /* CONFIG_MEMDEV_INSECURE */
+@@ -509,7 +511,7 @@ char *getspace(char *pos, char *end) {					/* Find next non-space in string */
+ 	}
+ }
+ 
+-char *cvtnum(char *pos, char *end, unsigned int *num) {		/* Convert to a number */
++char *cvtnum(char *pos, char *end, uint64_t *num) {		/* Convert to a number */
+ 
+ 	int rad, dig;
+ 	
+@@ -555,8 +557,8 @@ dev_t mdevadd(int devid, ppnum_t base, unsigned int size, int phys) {
+ 				if(devid < 0)devid = i;					/* Remember first free one */
+ 				continue;								/* Skip check */
+ 			}
+-			if(!(((base + size -1 ) < mdev[i].mdBase) || ((mdev[i].mdBase + mdev[i].mdSize - 1) < base))) {	/* Is there any overlap? */
+-				panic("mdevadd: attempt to add overlapping memory device at %08lX-%08lX\n", (long) mdev[i].mdBase, (long) mdev[i].mdBase + mdev[i].mdSize - 1);
++			if(!((((uint64_t)base + size - 1) < mdev[i].mdBase) || ((mdev[i].mdBase + mdev[i].mdSize - 1) < base))) {	/* Is there any overlap? */
++				panic("mdevadd: attempt to add overlapping memory device at %016llX-%016llX\n", mdev[i].mdBase << 12, ((mdev[i].mdBase + mdev[i].mdSize) << 12) - 1);
+ 			}
+ 		}
+ 		if(devid < 0) {									/* Do we have free slots? */
+@@ -611,8 +613,8 @@ dev_t mdevadd(int devid, ppnum_t base, unsigned int size, int phys) {
+ 	mdev[devid].mdSecsize = DEV_BSIZE;					/* Set starting block size */
+ 	if(phys) mdev[devid].mdFlags |= mdPhys;				/* Show that we are in physical memory */
+ 	mdev[devid].mdFlags |= mdInited;					/* Show we are all set up */
+-	printf("Added memory device md%x/rmd%x (%08X/%08X) at %08X for %08X\n", 
+-		devid, devid, mdev[devid].mdBDev, mdev[devid].mdCDev, base << 12, size << 12);
++	printf("Added memory device md%x/rmd%x (%08X/%08X) at %016llX for %016llX\n", 
++		devid, devid, mdev[devid].mdBDev, mdev[devid].mdCDev, (uint64_t)base << 12, (uint64_t)size << 12);
+ 	return mdev[devid].mdBDev;
+ }
+ 
+--- a/bsd/dev/ppc/mem.c
++++ b/bsd/dev/ppc/mem.c
+@@ -141,7 +141,7 @@ mmrw(dev, uio, rw)
+ 	struct uio *uio;
+ 	enum uio_rw rw;
+ {
+-	register int o;
++	register uint64_t o;
+ #if LP64KERN
+ 	register uint64_t c;
+ #else
+@@ -161,7 +161,7 @@ mmrw(dev, uio, rw)
+ 			if (setup_kmem == 0)
+ 				return(ENODEV);
+ 			vll = trunc_page_64(uio->uio_offset);
+-			if(((vll >> 31) == 1) || vll >= ((dgWork.dgFlags & enaDiagDM) ? mem_actual : max_mem))
++			if((vll >> 44) || !pmap_valid_page((ppnum_t)(vll >> 12)))	/* A page of a bank of memory? */
+ 				goto fault;
+ 
+ 			if(dgWork.dgFlags & enaDiagDM) {			/* Can we really get all memory? */
+@@ -185,8 +185,8 @@ mmrw(dev, uio, rw)
+ 				}
+ 			}
+ 			o = uio->uio_offset - vll;
+-			c = min(PAGE_SIZE - o, uio_curriovlen(uio));
+-			error = uiomove((caddr_t)(where + o), c, uio);
++			c = MIN(PAGE_SIZE - o, (uint64_t)uio_curriovlen(uio));
++			error = uiomove((caddr_t)(where + o), (int)c, uio);
+ 
+ 			if(dgWork.dgFlags & enaDiagDM) (void)mapping_remove(kernel_pmap, (addr64_t)where);	/* Unmap it */
+ 			kmem_free(kernel_map, where, PAGE_SIZE);
+@@ -200,10 +200,10 @@ mmrw(dev, uio, rw)
+ 			if (((addr64_t)uio->uio_offset > vm_last_addr) ||
+ 				((addr64_t)uio->uio_offset < VM_MIN_KERNEL_ADDRESS))
+ 				goto fault;
+-			c = uio_curriovlen(uio);
++			c = MIN((uint64_t)uio_curriovlen(uio), INT_MAX & ~PAGE_MASK);	/* uiomove64 takes an int */
+ 			if (!kernacc(uio->uio_offset, c))
+ 				goto fault;
+-			error = uiomove64(uio->uio_offset, c, uio);
++			error = uiomove64(uio->uio_offset, (int)c, uio);
+ 			continue;
+ 
+ 		/* minor device 2 is EOF/RATHOLE */
+@@ -222,8 +222,8 @@ mmrw(dev, uio, rw)
+ 				c = uio_curriovlen(uio);
+ 				break;
+ 			}
+-			c = min(uio_curriovlen(uio), PAGE_SIZE);
+-			error = uiomove(devzerobuf, c, uio);
++			c = MIN((uint64_t)uio_curriovlen(uio), PAGE_SIZE);
++			error = uiomove(devzerobuf, (int)c, uio);
+ 			continue;
+ 		default:
+ 			goto fault;
