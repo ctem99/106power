@@ -33,6 +33,11 @@ protected:
     virtual bool initHardware(IOService *provider);
 
 public:
+    static const UInt64 ENDPOINT = 0;		/* the partitionable endpoint that all devices of a bridge are in */
+
+    /* a call of the firmware; false, with a line in the log, when it was not done */
+    static bool opal(UInt32 token, UInt64 arguments[8]);
+
     /* node: the bridge's node in the device tree, whose property "iommu-parent" the mapper becomes */
     static bool startForBridge(IOService *driver, IOService *node, UInt64 registers);
 
