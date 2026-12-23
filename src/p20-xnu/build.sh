@@ -29,7 +29,7 @@ machine='start.s aligned_data.s ppc_init.c model_dep.c cpu.c opal.c opal_asm.s m
   lowmem_vectors.s hw_exception.s Emulate.s Emulate64.s AltiAssist.s Firmware.s FirmwareC.c savearea.c savearea_asm.s
   cswtch.s pcb.c status.c trap.c interrupt.c machine_routines.c machine_routines_asm.s machine_task.c movc.s misc_asm.s
   cache.s bits.s bcopy.s bzero.s _setjmp.s hw_lock.s locks_ppc.c atomic_switch.s rtclock.c etimer.c pms.c pmsCPU.c
-  PseudoKernel.c PPCcalls.c conf.c'
+  PseudoKernel.c PPCcalls.c conf.c hw_vm.s skiplists.s'
 fail() { echo "build: $*" >&2; exit 1; }
 if [ $# -ne 0 ] || ! [[ $jobs =~ ^[1-9][0-9]*$ ]]; then echo "usage: $0" >&2; exit 2; fi
 export LC_ALL=C

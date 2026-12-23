@@ -1,0 +1,213 @@
+skiplists.s in 64 bits: the pointers of the lists, the count of visits and the frames. mapSkipListVerify used cr6, which carries the
+processor's kind through all of hw_vm.s; it uses cr5 now.
+--- a/osfmk/ppc/skiplists.s
++++ b/osfmk/ppc/skiplists.s
+@@ -46,15 +46,15 @@
+  * for example when tearing down an address space.  Large-range deletes are the
+  * primary advantage of skip-lists over a hash, btw.
+  *
+- * We currently use a fanout of 4 and a maximum of 12 lists (cf kSkipListFanoutShift
+- * and kSkipListMaxLists.)  Thus, we can optimally handle pmaps with as many as 4**12 
+- * pages, which is 64GB of resident physical memory per pmap.  Pmaps can be larger than
++ * We currently use a fanout of 4 and a maximum of 11 lists (cf kSkipListFanoutShift
++ * and kSkipListMaxLists.)  Thus, we can optimally handle pmaps with as many as 4**11
++ * pages, which is 16GB of resident physical memory per pmap.  Pmaps can be larger than
+  * this, albeit with diminishing efficiency.
+  *
+- * The major problem with skip-lists is that we could waste a lot of space with 12
++ * The major problem with skip-lists is that we could waste a lot of space with 11
+  * 64-bit link fields in every mapping.  So we currently have two sizes of mappings:
+- * 64-byte nodes with 4 list links, and 128-byte nodes with 12.  Only one in every
+- * (4**4)==256 mappings requires the larger node, so the average size is 64.25 bytes.
++ * 64-byte nodes with 3 list links, and 128-byte nodes with 11.  Only one in every
++ * (4**3)==64 mappings requires the larger node, so the average size is 65 bytes.
+  * In practice, the additional complexity of the variable node size is entirely
+  * contained in the allocate and free routines.
+  *
+@@ -90,11 +90,10 @@
+  *		64-bit mode is enabled (if on a 64-bit machine)
+  *		cr6 is loaded with the corresponding feature flags (in particular, pf64Bit)
+  *		r3 = pmap ptr
+- *		r4 = high 32 bits of key to search for (0 if a 32-bit processor)
+- *		r5 = low 32 bits of key (low 12 bits may be nonzero garbage)
++ *		r4 = key to search for, 64 bits (low 12 bits may be nonzero garbage)
+  *		r7 = mpFlags field if found.  Undefined if not
+  *
+- * We return the mapping ptr (or 0) in r3, and the next VA (or 0 if no more) in r4 and r5.
++ * We return the mapping ptr (or 0) in r3, and the next VA (or 0 if no more) in r4.
+  * Except for cr6 (which is global), we trash nonvolatile regs.  Called both on 32- and 64-bit
+  * machines, though we quickly branch into parallel code paths.
+  */ 
+@@ -104,7 +103,7 @@
+ LEXT(mapSearch)
+             lbz		r7,pmapCurLists(r3)		; get largest #lists any mapping is on
+             la		r8,pmapSkipLists+4(r3)	; point to lists in pmap, assuming 32-bit machine
+-            rlwinm	r5,r5,0,0,19			; zero low 12 bits of key
++			rldicr	r5,r4,0,51					; zero low 12 bits of key
+             mr		r6,r3					; save pmap ptr here so we can accumulate statistics
+             li		r9,0					; initialize prev ptr
+             addic.	r7,r7,-1				; get base-0 number of last list, and test for 0
+@@ -114,7 +113,6 @@ LEXT(mapSearch)
+             lwzx	r3,r8,r7				; get 32-bit ptr to 1st mapping in highest list
+             bf--	pf64Bitb,mapSrch32c		; skip if 32-bit processor
+             subi	r8,r8,4					; we use all 64 bits of ptrs
+-            rldimi	r5,r4,32,0				; r5 <- 64-bit va
+             ldx		r3,r8,r7				; get 64-bit ptr to 1st mapping in highest list
+             b		mapSrch64c				; enter 64-bit search loop
+ 
+@@ -201,9 +199,8 @@ mapSrch64Exit:								; WARNING: can drop down to here
+             stw		r10,pmapSearchCnt(r6)
+             std		r8,pmapSearchVisits(r6)
+ #endif
+-            beqlr-							; next ptr was null, so return 0 in r4 and r5
+-            lwz		r5,mpVAddr+4(r4)		; get VA of next node
+-            lwz		r4,mpVAddr+0(r4)
++            beqlr-							; next ptr was null, so return 0 in r4
++			ld		r4,mpVAddr(r4)				; get VA of next node
+             blr
+ 
+             
+@@ -291,9 +288,8 @@ mapSrch32Exit:
+             stw		r8,pmapSearchVisits(r6)
+             stw		r9,pmapSearchVisits+4(r6)
+ #endif
+-            beqlr-							; next ptr was null, so return 0 in r4 and r5
+-            lwz		r5,mpVAddr+4(r4)		; get VA of next node
+-            lwz		r4,mpVAddr+0(r4)
++            beqlr-							; next ptr was null, so return 0 in r4
++			lwz		r4,mpVAddr+4(r4)			; get VA of next node
+             blr
+ 
+             ; Here when the pmap is empty (ie, pmapCurLists==0), both in 32 and 64-bit mode,
+@@ -303,7 +299,6 @@ mapSrch32Exit:
+ mapSrchPmapEmpty:
+             li		r3,0					; return null
+             li		r4,0					; return 0 as virtual address of next node
+-            li		r5,0
+ #if	SKIPLISTSTATS
+             lwz		r7,pmapSearchCnt(r6)	; prepare to accumulate statistics
+             addi	r7,r7,1					; count searches
+@@ -326,10 +321,9 @@ mapSrchPmapEmpty:
+  *		64-bit mode is enabled (if on a 64-bit machine)
+  *		cr6 is loaded with the corresponding feature flags (in particular, pf64Bit)
+  *		r3 = pmap ptr
+- *		r4 = high 32 bits of key to search for (0 if a 32-bit processor)
+- *		r5 = low 32 bits of key (low 12 bits may be nonzero garbage)
++ *		r4 = key to search for, 64 bits (low 12 bits may be nonzero garbage)
+  *
+- * We return the mapping ptr (or 0) in r3, and the next VA (or 0 if no more) in r4 and r5.
++ * We return the mapping ptr (or 0) in r3, and the next VA (or 0 if no more) in r4.
+  * Except for cr6 (which is global), we trash nonvolatile regs.  Called both on 32- and 64-bit
+  * machines, though we quickly branch into parallel code paths.
+  */ 
+@@ -339,7 +333,7 @@ mapSrchPmapEmpty:
+ LEXT(mapSearchFull)
+             lbz		r7,pmapCurLists(r3)		; get largest #lists any mapping is on
+             la		r8,pmapSkipLists+4(r3)	; point to lists in pmap, assuming 32-bit machine
+-            rlwinm	r5,r5,0,0,19			; zero low 12 bits of key
++			rldicr	r5,r4,0,51					; zero low 12 bits of key
+             mr		r6,r3					; save pmap ptr here so we can accumulate statistics
+             li		r2,0					; initialize count of mappings visited
+             mfsprg	r12,0					; get the per-proc data ptr
+@@ -354,7 +348,6 @@ LEXT(mapSearchFull)
+             bf--	pf64Bitb,mapSrchFull32c	; skip if 32-bit processor
+             subi	r8,r8,4					; we use all 64 bits of ptrs
+             subi	r12,r12,4
+-            rldimi	r5,r4,32,0				; r5 <- 64-bit va
+             ldx		r3,r8,r7				; get 64-bit ptr to 1st mapping in highest list
+             b		mapSrchFull64c			; enter 64-bit search loop
+ 
+@@ -835,24 +828,38 @@ LEXT(mapSetLists)
+ 			.globl	EXT(mapSkipListVerifyC)
+ LEXT(mapSkipListVerifyC)
+ 
+- 			stwu	r1,-(FM_ALIGN((31-13+1)*4)+FM_SIZE)(r1)	; Make some space on the stack
++ 			stdu	r1,-(FM_ALIGN((31-13+1)*8)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stmw	r13,FM_ARG0(r1)				; Save all registers
+-			stw		r0,(FM_ALIGN((31-13+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r13,FM_ARG0+0x00(r1)		; Save all registers
++			std		r14,FM_ARG0+0x08(r1)		; Save all registers
++			std		r15,FM_ARG0+0x10(r1)		; Save all registers
++			std		r16,FM_ARG0+0x18(r1)		; Save all registers
++			std		r17,FM_ARG0+0x20(r1)		; Save all registers
++			std		r18,FM_ARG0+0x28(r1)		; Save all registers
++			std		r19,FM_ARG0+0x30(r1)		; Save all registers
++			std		r20,FM_ARG0+0x38(r1)		; Save all registers
++			std		r21,FM_ARG0+0x40(r1)		; Save all registers
++			std		r22,FM_ARG0+0x48(r1)		; Save all registers
++			std		r23,FM_ARG0+0x50(r1)		; Save all registers
++			std		r24,FM_ARG0+0x58(r1)		; Save all registers
++			std		r25,FM_ARG0+0x60(r1)		; Save all registers
++			std		r26,FM_ARG0+0x68(r1)		; Save all registers
++			std		r27,FM_ARG0+0x70(r1)		; Save all registers
++			std		r28,FM_ARG0+0x78(r1)		; Save all registers
++			std		r29,FM_ARG0+0x80(r1)		; Save all registers
++			std		r30,FM_ARG0+0x88(r1)		; Save all registers
++			std		r31,FM_ARG0+0x90(r1)		; Save all registers
++			std		r0,(FM_ALIGN((31-13+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 			
+-			lwz		r15,pmapvr(r3)				; Get the V to R translation
+-			lwz		r16,pmapvr+4(r3)			; Get the V to R translation
++			ld		r16,pmapvr(r3)				; Get the V to R translation
+ 			mr		r19,r4						; Save register dump area
+ 			
+ 			bl		EXT(mapSetUp)				; Get set up
+ 			
+ 			mr		r17,r11
+-			xor		r20,r3,r16					; Translate 32-bit portion
+-			bf--	pf64Bitb,mslvc32a			; Skip if 32-bit...
+-			
+-			rldimi	r20,r15,32,0				; Shift the fixed upper part of the physical over and cram in top
+-			
+-mslvc32a:	lis		r18,hi16(EXT(DebugWork))
++			xor		r20,r3,r16					; Translate the address of the pmap
++
++			lis		r18,hi16(EXT(DebugWork))
+ 			ori		r18,r18,lo16(EXT(DebugWork))
+ 			li		r0,0x4262
+ 			stw		r0,4(r18)					; Make sure the test knows to run
+@@ -973,10 +980,28 @@ mslvc64a:	mtmsrd	r17							; Restore enables/translation/etc.
+ 			
+ 			
+ mslvcreturn:
+-			lwz		r0,(FM_ALIGN((31-13+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Get the return
+-			lmw		r13,FM_ARG0(r1)				; Get the registers
++			ld		r0,(FM_ALIGN((31-13+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Get the return
++			ld		r13,FM_ARG0+0x00(r1)		; Get the registers
++			ld		r14,FM_ARG0+0x08(r1)		; Get the registers
++			ld		r15,FM_ARG0+0x10(r1)		; Get the registers
++			ld		r16,FM_ARG0+0x18(r1)		; Get the registers
++			ld		r17,FM_ARG0+0x20(r1)		; Get the registers
++			ld		r18,FM_ARG0+0x28(r1)		; Get the registers
++			ld		r19,FM_ARG0+0x30(r1)		; Get the registers
++			ld		r20,FM_ARG0+0x38(r1)		; Get the registers
++			ld		r21,FM_ARG0+0x40(r1)		; Get the registers
++			ld		r22,FM_ARG0+0x48(r1)		; Get the registers
++			ld		r23,FM_ARG0+0x50(r1)		; Get the registers
++			ld		r24,FM_ARG0+0x58(r1)		; Get the registers
++			ld		r25,FM_ARG0+0x60(r1)		; Get the registers
++			ld		r26,FM_ARG0+0x68(r1)		; Get the registers
++			ld		r27,FM_ARG0+0x70(r1)		; Get the registers
++			ld		r28,FM_ARG0+0x78(r1)		; Get the registers
++			ld		r29,FM_ARG0+0x80(r1)		; Get the registers
++			ld		r30,FM_ARG0+0x88(r1)		; Get the registers
++			ld		r31,FM_ARG0+0x90(r1)		; Get the registers
+ 			mtlr	r0							; Restore the return
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r1,0(r1)					; Pop the stack
+ 			blr
+ 
+  
+@@ -1034,9 +1059,9 @@ mapVer64:
+             subi	r25,r25,8
+             ldx		r26,r25,r26				; get 1st mapping on this list, if any
+             lbz		r28,pmapCurLists(r20)	; get #lists in use
+-            cmpdi	cr6,r26,0				; set cr6_eq if this list is null ("null")
++            cmpdi	cr5,r26,0				; set cr5_eq if this list is null ("null")
+             cmpw	cr7,r22,r28				; set cr7_gt if this list is > pmapCurLists ("high")
+-            crxor	cr0_eq,cr6_eq,cr7_gt	; cr0_eq <-- (null & !high) | (!null & high)
++            crxor	cr0_eq,cr5_eq,cr7_gt	; cr0_eq <-- (null & !high) | (!null & high)
+             beql--	mapVerifyDie			; die if this list is null when it should not be, etc
+             b		mapVer64g
+            

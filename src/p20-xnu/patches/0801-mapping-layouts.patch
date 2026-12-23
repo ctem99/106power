@@ -1,0 +1,361 @@
+The layouts hw_vm.s and skiplists.s share with C, for a 64-bit kernel; genassym.c refuses to build with another.
+A mapping stays at 64 bytes: page number and address have 8 bytes each. It keeps the number of its page and no longer the index of the
+page's bank, and mpAlias, with the relocation of a nested mapping in its place, is a whole address. The first list pointer is at
+0x28, so a mapping of 64 bytes holds 3 lists and one of 128 bytes 11; 63 places of 64 bytes make a block, its first is the head.
+The banks of memory are a sorted list of any length (pmap_mem_regions, pmap_mem_regions_count), at an address that is the same
+with translation off. A physent is 8 bytes. hash_table_size counts in 64 bits: PowerISA 2.07 Book III-S 5.7.7.2 lets a table have
+2^18 to 2^46 bytes. pmapTransTab holds whole addresses, and pmap has every 8-byte field at a multiple of 8.
+A virtual segment number has 37 bits here: 2^51 bytes in each of the 16384 spaces, none shared.
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -119,6 +119,42 @@ HOLDS(mutex_size,		sizeof(lck_mtx_t) == 16 && sizeof(lck_mtx_ext_t) == 120);
+ HOLDS(mutex_word,		sizeof(((lck_mtx_t *)0)->lck_mtx_data) == 8 && sizeof(((lck_mtx_t *)0)->lck_mtx_tag) == 8);
+ HOLDS(rwlock_size,		sizeof(lck_rw_t) == 16);
+ 
++/*	Of the structures that hw_vm.s and skiplists.s share with C: every field of 8 bytes at a multiple of 8 */
++#define AT8(TYPE,FIELD)	((offsetof(struct TYPE *, FIELD) & 7) == 0 && sizeof(((struct TYPE *)0)->FIELD) == 8)
++
++HOLDS(phys_entry_size,	sizeof(struct phys_entry) == (1 << physEntryShift));
++HOLDS(mem_region_places, AT8(mem_region, mrPhysTab) && AT8(mem_region, mrStart) && AT8(mem_region, mrEnd) &&
++	(sizeof(struct mem_region) & 7) == 0 && sizeof(struct mem_region) < 32768);
++HOLDS(PCA_size,			sizeof(struct PCA) == 4);
++HOLDS(mapping_size,		sizeof(struct mapping) == mpBasicSize && mpBasicSize == 64);
++HOLDS(mapping_places,	AT8(mapping, mpPte) && AT8(mapping, mpPAddr) && AT8(mapping, mpVAddr) &&
++	AT8(mapping, mpAlias) && AT8(mapping, mpList0) && AT8(mapping, mpList[0]));
++HOLDS(mapping_copy,		offsetof(struct mapping *, mpVAddr) == 24);	/* hw_find_map_gv copies the first 32 bytes */
++HOLDS(mapping_lists,	offsetof(struct mapping *, mpList[0]) == offsetof(struct mapping *, mpList0) + 8 &&
++	offsetof(struct mapping *, mpList0) + (mpBasicLists * 8) == mpBasicSize &&
++	offsetof(struct mapping *, mpList0) + (kSkipListMaxLists * 8) == 2 * mpBasicSize);
++HOLDS(mappingblok_size,	sizeof(struct mappingblok) <= mpBasicSize && (MAPPERBLOK + 1) * mpBasicSize == 4096);
++HOLDS(mappingblok_places, AT8(mappingblok, mapblokvrswap) && AT8(mappingblok, nextblok));
++HOLDS(mappingctl_places, AT8(mappingctl, mapcnext) && AT8(mappingctl, mapclast) && AT8(mappingctl, mapcrel) &&
++	(offsetof(struct mappingctl *, mapcflush) & 7) == 0);
++HOLDS(pmap_size,		sizeof(struct pmap) <= pmapSize && (pmapSize & (pmapSize - 1)) == 0);
++HOLDS(pmap_places,		AT8(pmap, pmapvr) && AT8(pmap, freepmap) && AT8(pmap, pmapVmmExt) && AT8(pmap, pmapVmmExtPhys) &&
++	AT8(pmap, pmapSCSubTag) && (offsetof(struct pmap *, pmapSegCache) & 15) == 0 &&
++	AT8(pmap, pmapSkipLists[0]) && AT8(pmap, pmapSearchVisits));
++HOLDS(pmap_counts,		sizeof(((struct pmap *)0)->stats.resident_count) == 4);
++HOLDS(sgc_places,		sizeof(struct sgc) == 16 && AT8(sgc, sgcESID) && AT8(sgc, sgcVSID));
++HOLDS(pmapTrans_places,	sizeof(struct pmapTransTab) == (1 << pmapTransShift) && AT8(pmapTransTab, pmapPAddr) &&
++	AT8(pmapTransTab, pmapVAddr));
++HOLDS(vmm_ext_places,	AT8(pmap_vmm_ext, vmxSalt) && AT8(pmap_vmm_ext, vmxHostPmapPhys) && AT8(pmap_vmm_ext, vmxHostPmap) &&
++	AT8(pmap_vmm_ext, vmxHashPgIdx) && AT8(pmap_vmm_ext, vmxHashPgList) && AT8(pmap_vmm_ext, vmxActiveBitmap));
++HOLDS(vmm_ext_page,		VMX_ACTMAP_OFFSET + (GV_MAP_WORDS * sizeof(unsigned int)) <= 4096);
++HOLDS(vmm_ext_slot,		GV_SLOT_SZ == mpBasicSize && GV_GRPS_PPG_LG2 >= 0 && GV_HPAGE_SHIFT >= 0 && GV_BAND_SZ_LG2 >= 0);
++HOLDS(vmm_entry_places,	AT8(vmmCntrlEntry, vmmContextKern) && AT8(vmmCntrlEntry, vmmContextPhys) &&
++	AT8(vmmCntrlEntry, vmmContextUser) && AT8(vmmCntrlEntry, vmmPmap) && AT8(vmmCntrlEntry, vmmTimer) &&
++	(offsetof(struct vmmCntrlEntry *, vmmFacCtx) & 7) == 0 && (sizeof(struct vmmCntrlEntry) & 7) == 0);
++HOLDS(vmm_table_places,	AT8(vmmCntrlTable, vmmLastMap) && (offsetof(struct vmmCntrlTable *, vmmc) & 7) == 0 &&
++	(offsetof(struct vmmCntrlTable *, vmmAdsp) & 7) == 0);
++
+ int main(int argc, char *argv[])
+ {
+ 	/* Process Control Block */
+@@ -854,6 +890,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("pmapPAddr",			offsetof(struct pmapTransTab *, pmapPAddr));
+ 	DECLARE("pmapVAddr",			offsetof(struct pmapTransTab *, pmapVAddr));
+ 	DECLARE("pmapTransSize",		sizeof(pmapTransTab));
++	DECLARE("pmapTransShift",		pmapTransShift);
+ 	DECLARE("pmapResidentCnt",		offsetof(struct pmap *, stats.resident_count));
+ 	DECLARE("pmapResidentMax",		offsetof(struct pmap *, stats.resident_max));
+ 
+@@ -1009,7 +1046,6 @@ int main(int argc, char *argv[])
+ 	DECLARE("mpBusy",		mpBusy);
+ 	DECLARE("mpPrevious",	mpPrevious);
+ 	DECLARE("mpNext",		mpNext);
+-	DECLARE("mpPIndex",		mpPIndex);
+ 	DECLARE("mpType",		mpType);
+ 	DECLARE("mpNormal",		mpNormal);
+ 	DECLARE("mpBlock",		mpBlock);
+@@ -1072,7 +1108,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("mpNestReloc",	offsetof(struct mapping *, mpNestReloc));	
+ 	DECLARE("mpBlkRemCur",	offsetof(struct mapping *, mpBlkRemCur));	
+ 	DECLARE("mpList0",		offsetof(struct mapping *, mpList0));
+-	DECLARE("mpList	",		offsetof(struct mapping *, mpList));
++	DECLARE("mpList",		offsetof(struct mapping *, mpList));
+ 	DECLARE("mpBasicSize",	mpBasicSize);
+ 	DECLARE("mpBasicLists",	mpBasicLists);
+ 
+@@ -1098,6 +1134,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("ppC",			ppC);
+ 	DECLARE("ppCb",			ppCb);
+ 	DECLARE("physEntrySize",physEntrySize);
++	DECLARE("physEntryShift",physEntryShift);
+ 	DECLARE("ppLFAmask",	ppLFAmask);
+ 	DECLARE("ppLFArrot",	ppLFArrot);
+ 
+--- a/osfmk/ppc/mappings.h
++++ b/osfmk/ppc/mappings.h
+@@ -57,7 +57,7 @@
+  *	calculations to be 32-bit.
+  */
+ 
+-#pragma pack(4)							/* Make sure the structure stays as we defined it */
++#pragma pack(8)							/* Make sure the structure stays as we defined it */
+ typedef struct phys_entry {
+ 	addr64_t	ppLink;				/* Physical pointer to aliased mappings and flags */
+ #define		ppLock		0x8000000000000000LL	/* Lock for alias chain */
+@@ -82,15 +82,20 @@ typedef struct phys_entry {
+ } phys_entry_t;
+ #pragma pack()
+ #define physEntrySize sizeof(phys_entry_t)
++#define physEntryShift 3						/* log2 of it */
+ 
+ /* Memory may be non-contiguous. This data structure contains info
+  * for mapping this non-contiguous space into the contiguous
+  * physical->virtual mapping tables. An array of this type is
+  * provided to the pmap system at bootstrap by ppc_vm_init.
+  *
++ * The array has as many entries as the machine has banks, sorted by mrStart and without
++ * overlap: hw_vm.s and the C code find a page's bank by halving.  The array and the
++ * tables it points to lie where the virtual address is the real address, because they
++ * are used with translation off, too.  They may lie in any bank.
+  */
+ 
+-#pragma pack(4)							/* Make sure the structure stays as we defined it */
++#pragma pack(8)							/* Make sure the structure stays as we defined it */
+ typedef struct mem_region {
+ 	phys_entry_t	   *mrPhysTab;	/* Base of region table */
+ 	ppnum_t				mrStart;	/* Start of region */
+@@ -101,10 +106,9 @@ typedef struct mem_region {
+ #pragma pack()
+ 
+ #define mrSize sizeof(mem_region_t)
+-#define PMAP_MEM_REGION_MAX 11
+ 
+-extern mem_region_t pmap_mem_regions[PMAP_MEM_REGION_MAX + 1];
+-extern unsigned int pmap_mem_regions_count;
++extern mem_region_t *pmap_mem_regions;			/* The sorted list of banks */
++extern unsigned int pmap_mem_regions_count;		/* How many there are */
+ 
+ /* Prototypes */
+ 
+@@ -138,7 +142,7 @@ typedef struct PCA {					/* PTEG Control Area */
+ #define GV_GROUPS_LG2	10	/* 1024 groups per hash table (log2(max) is 14, viz. 16K groups) */
+ #define GV_SLOTS_LG2	3	/* 8 slots per group (log2(max) is 8, viz. 256 slots) */
+ 
+-#define GV_SLOT_SZ_LG2	5	/* 32 bytes per slot (mapping size) */
++#define GV_SLOT_SZ_LG2	6	/* 64 bytes per slot (mapping size) */
+ #define GV_PGIDX_SZ_LG2	3	/* 64-bit Hash-table-page physical-addrress index entry size */
+ #define GV_PAGE_SZ_LG2	12	/* 4k-byte hash-table-page size */
+ 
+@@ -171,8 +175,8 @@ typedef struct PCA {					/* PTEG Control Area */
+ 
+ 
+ /* Mappings currently come in two sizes: 64 and 128 bytes.  The only difference is the
+- * number of skiplists (ie, mpLists): 64-byte mappings have 1-4 lists and 128-byte mappings
+- * have from 5-12.  Only 1 in 256 mappings is large, so an average mapping is 64.25 bytes.
++ * number of skiplists (ie, mpLists): 64-byte mappings have 1-3 lists and 128-byte mappings
++ * have from 4-11.  Only 1 in 64 mappings is large, so an average mapping is 65 bytes.
+  * All mappings are 64-byte aligned.
+  *
+  * Special note on mpFIP and mpRIP:
+@@ -189,13 +193,13 @@ typedef struct PCA {					/* PTEG Control Area */
+  *  cleared, we can get away with setting it by means of a simple store byte.
+  *	
+  */   
+-#pragma pack(4)							/* Make sure the structure stays as we defined it */
++#pragma pack(8)							/* Make sure the structure stays as we defined it */
+ typedef struct mapping {
+ 	unsigned int		mpFlags;		/* 0x000 - Various flags, lock bit. These are static except for lock */
+ #define	mpBusy				0xFF000000	/*         Busy count */
+ #define mpPrevious			0x00800000	/*		   A previous mapping exists in a composite */
+ #define mpNext				0x00400000	/*		   A next mapping exist in a composite */
+-#define	mpPIndex			0x003F0000	/*         Index into physical table (in words) */
++/*							0x003F0000	Reserved.  The bank of the page is found from mpPAddr */
+ #define mpType				0x0000F000	/*		   Mapping type: */
+ #define mpNormal			0x00000000	/*			Normal logical page - backed by RAM, RC maintained, logical page size == physical page size */
+ 										/*			DO NOT CHANGE THIS CODE */
+@@ -229,11 +233,11 @@ typedef struct mapping {
+ 		unsigned char	mpgCursor;		/* 0x006 - Shadow-cache group allocation cursor (first mapping in the group) */
+ 	} u;
+ 	
+-	unsigned int		mpPte;			/* 0x008 - Offset to PTEG in hash table. Offset to exact PTE if mpHValid set - NOTE: this MUST be 0 for block mappings */
+-#define mpHValid			0x00000001	/* PTE is entered in hash table */
+-#define mpHValidb			31			/* PTE is entered in hash table */
+-	ppnum_t				mpPAddr;		/* 0x00C - Physical page number */
+-	addr64_t			mpVAddr;		/* 0x010 - Starting virtual address */
++	addr64_t			mpPte;			/* 0x008 - Offset to PTEG in hash table. Offset to exact PTE if mpHValid set - NOTE: this MUST be 0 for block mappings */
++#define mpHValid			0x0000000000000001ULL	/* PTE is entered in hash table */
++#define mpHValidb			63			/* PTE is entered in hash table */
++	ppnum_t				mpPAddr;		/* 0x010 - Physical page number */
++	addr64_t			mpVAddr;		/* 0x018 - Starting virtual address */
+ #define mpHWFlags			0x0000000000000FFFULL	/* Reference/Change, WIMG, AC, N, protection flags from PTE */
+ #define mpHWFlagsb			52
+ #define mpN					0x0000000000000004ULL	/* Page-level no-execute (PowerAS machines) */
+@@ -258,20 +262,20 @@ typedef struct mapping {
+ #define mpCb				56
+ #define mpR					0x0000000000000100ULL	/* Reference bit */
+ #define mpRb				55
+-	addr64_t			mpAlias;		/* 0x018 - Pointer to alias mappings of physical page */
+-#define mpNestReloc			mpAlias		/* 0x018 - Redefines mpAlias relocation value of vaddr to nested pmap value */
+-#define mpBlkRemCur			mpAlias		/* 0x018 - Next offset in block map to remove (this is 4 bytes) */
+-	addr64_t			mpList0;		/* 0x020 - Forward chain of mappings. This one is always used */
+-	addr64_t			mpList[3];		/* 0x028 - Forward chain of mappings. Next higher order */
++	addr64_t			mpAlias;		/* 0x020 - Pointer to alias mappings of physical page */
++#define mpNestReloc			mpAlias		/* 0x020 - Redefines mpAlias relocation value of vaddr to nested pmap value */
++#define mpBlkRemCur			mpAlias		/* 0x020 - Next offset in block map to remove (this is 4 bytes) */
++	addr64_t			mpList0;		/* 0x028 - Forward chain of mappings. This one is always used */
++	addr64_t			mpList[2];		/* 0x030 - Forward chain of mappings. Next higher order */
+ /*										   0x040 - End of basic mapping */
+ #define	mpBasicSize			64
+-#define	mpBasicLists		4
++#define	mpBasicLists		3
+ /* note the dependence on kSkipListMaxLists, which must be <= #lists in a 256-byte mapping (ie, <=28) */
+-/*	addr64_t			mpList4[8];		   0x040 - First extended list entries */
++/*	addr64_t			mpList3[8];		   0x040 - First extended list entries */
+ /*										   0x080 - End of first extended mapping */
+-/*	addr64_t			mpList12[8];	   0x080 - Second extended list entries */
++/*	addr64_t			mpList11[8];	   0x080 - Second extended list entries */
+ /*										   0x0C0 - End of second extended mapping */
+-/*	addr64_t			mpList20[8];	   0x0C0 - Third extended list entries */
++/*	addr64_t			mpList19[8];	   0x0C0 - Third extended list entries */
+ /*										   0x100 - End of third extended mapping */
+ 
+ } mapping_t;
+@@ -288,12 +292,12 @@ typedef struct mapping {
+ /* All counts are in units of basic 64-byte mappings.  A 128-byte mapping is
+  * just two adjacent 64-byte entries.
+  */
+-#pragma pack(4)							/* Make sure the structure stays as we defined it */
++#pragma pack(8)							/* Make sure the structure stays as we defined it */
+ 
+ typedef struct mappingflush {
+ 	addr64_t			addr;			/* Start address to search mapping */
+ 	unsigned int		spacenum;		/* Last space num to search pmap */
+-	unsigned int		mapfgas[1];		/* Pad to 64 bytes */
++	unsigned int		mapfgas[1];		/* Pad to 16 bytes */
+ } mappingflush_t;
+ 
+ typedef struct mappingctl {
+@@ -312,7 +316,7 @@ typedef struct mappingctl {
+     unsigned int		mapcbigfails;	/* Times caller asked for a big one but we gave 'em a small one */
+ 	unsigned int		mapcmin;		/* Minimum free mappings to keep */
+ 	unsigned int		mapcmaxalloc;	/* Maximum number of mappings allocated at one time */
+-	unsigned int		mapcgas[1];		/* Pad to 64 bytes */
++	unsigned int		mapcgas[1];		/* Pad to a multiple of 8 */
+ 	struct mappingflush	mapcflush;
+ } mappingctl_t;
+ #pragma pack()
+--- a/osfmk/ppc/mem.h
++++ b/osfmk/ppc/mem.h
+@@ -42,7 +42,7 @@
+ extern vm_offset_t	static_memory_end;
+ 
+ extern addr64_t		hash_table_base;
+-extern unsigned int	hash_table_size;
++extern vm_size_t	hash_table_size;
+ extern int          hash_table_shift;   /* size adjustment: bigger if >0, smaller if <0 */
+ 
+ void hash_table_init(vm_offset_t base, vm_offset_t size);
+--- a/osfmk/ppc/pmap.h
++++ b/osfmk/ppc/pmap.h
+@@ -67,7 +67,7 @@
+ 
+ typedef uint32_t shexlock;
+ 
+-#pragma pack(4)							/* Make sure the structure stays as we defined it */
++#pragma pack(8)							/* Make sure the structure stays as we defined it */
+ 
+ struct sgc {
+ 	uint64_t	sgcESID;				/* ESID portion of segment cache */
+@@ -135,7 +135,7 @@ typedef struct pmap_vmm_stats pmap_vmm_stats;
+    to please, we initialize the hash table. Mmmmm, golden brown perfection.
+  */
+ 
+-#pragma pack(4)
++#pragma pack(8)
+ struct pmap_vmm_ext {
+ 	addr64_t		vmxSalt;			/* This block's virt<->real conversion salt */
+ 	addr64_t		vmxHostPmapPhys;	/* Host pmap physical address */
+@@ -153,7 +153,7 @@ struct pmap_vmm_ext {
+ #pragma pack()
+ typedef struct pmap_vmm_ext pmap_vmm_ext;
+ 
+-#pragma pack(4)							/* Make sure the structure stays as we defined it */
++#pragma pack(8)							/* Make sure the structure stays as we defined it */
+ struct pmap {
+ 	queue_head_t	pmap_link;			/* MUST BE FIRST */
+ 	addr64_t		pmapvr;				/* Virtual to real conversion mask */
+@@ -180,25 +180,25 @@ struct pmap {
+ 	struct pmap		*freepmap;			/* Free pmaps */
+ 	pmap_vmm_ext   *pmapVmmExt;			/* VMM extension block, for VMM host and guest pmaps */
+ 	addr64_t		pmapVmmExtPhys;		/* VMM extension block physical address */
+-/*											0x038 */
++/*											0x048 */
+ 	uint64_t		pmapSCSubTag;		/* Segment cache sub-tags. This is a 16 entry 4 bit array */
+-/*											0x040 */
++/*											0x050 */
+ 	sgc			pmapSegCache[pmapSegCacheCnt];	/* SLD values cached for quick load */
+ 
+-/*											0x140 */	
++/*											0x150 */	
+ /* if fanout is 4, then shift is 1, if fanout is 8 shift is 2, etc */
+ #define	kSkipListFanoutShift	1
+ /* with n lists, we can handle (fanout**n) pages optimally */
+-#define	kSkipListMaxLists		12    
+-    unsigned char	pmapCurLists;		/*  0x140 - max #lists any mapping in this pmap currently has */
++#define	kSkipListMaxLists		11
++    unsigned char	pmapCurLists;		/*  0x150 - max #lists any mapping in this pmap currently has */
+     unsigned char	pmapRsv2[3];
+-    uint32_t		pmapRandNum;		/* 0x144 - used by mapSetLists() as a random number generator */
+-    addr64_t		pmapSkipLists[kSkipListMaxLists];	/* 0x148 - the list headers */
++    uint32_t		pmapRandNum;		/* 0x154 - used by mapSetLists() as a random number generator */
++    addr64_t		pmapSkipLists[kSkipListMaxLists];	/* 0x158 - the list headers */
+ /* following statistics conditionally gathered */
+-    uint64_t		pmapSearchVisits;	/* 0x1A8 - nodes visited searching pmaps */
+-    uint32_t		pmapSearchCnt;		/* 0x1B0 - number of calls to mapSearch or mapSearchFull */
++    uint64_t		pmapSearchVisits;	/* 0x1B0 - nodes visited searching pmaps */
++    uint32_t		pmapSearchCnt;		/* 0x1B8 - number of calls to mapSearch or mapSearchFull */
+ 
+-	unsigned int	pmapRsv3[3];
++	unsigned int	pmapRsv3[1];
+ 
+ /*											0x1C0 */	
+ 
+@@ -209,21 +209,22 @@ struct pmap {
+ };
+ #pragma pack()
+ 
+-#pragma pack(4)
++#pragma pack(8)
+ struct pmapTransTab {
+ 	addr64_t		pmapPAddr;			/* Physcial address of pmap */
+-	unsigned int	pmapVAddr;			/* Virtual address of pmap */
++	vm_offset_t		pmapVAddr;			/* Virtual address of pmap */
+ };
+ #pragma pack()							/* Make sure the structure stays as we defined it */
+ 
+ typedef struct pmapTransTab pmapTransTab;
++#define pmapTransShift 4				/* log2 of its size */
+ 
+ /*
+  *	Address Chunk IDentified Table
+  */
+  
+ struct acidTabEnt {
+-	unsigned int	acidVAddr;			/* Virtual address of pmap or pointer to next free entry */
++	vm_offset_t		acidVAddr;			/* Virtual address of pmap or pointer to next free entry */
+ 	unsigned int	acidGas;			/* reserved */
+ 	addr64_t		acidPAddr;			/* Physcial address of pmap */
+ };
+--- a/osfmk/ppc/vmachmon.h
++++ b/osfmk/ppc/vmachmon.h
+@@ -412,7 +412,7 @@ typedef struct vmmUMList64 {
+ #define kVmmMaxUnmapPages				64
+ #define kVmmMaxMapPages					64
+ 
+-#pragma pack(4)							/* Make sure the structure stays as we defined it */
++#pragma pack(8)							/* Make sure the structure stays as we defined it */
+ typedef struct vmmCntrlEntry {						/* Virtual Machine Monitor control table entry */
+ 	unsigned int	vmmFlags;						/* Assorted control flags */
+ #define vmmInUse 		0x80000000
+@@ -440,7 +440,7 @@ typedef struct vmmCntrlEntry {						/* Virtual Machine Monitor control table ent
+ } vmmCntrlEntry;
+ #pragma pack()
+ 
+-#pragma pack(4)							/* Make sure the structure stays as we defined it */
++#pragma pack(8)							/* Make sure the structure stays as we defined it */
+ typedef struct vmmCntrlTable {						/* Virtual Machine Monitor Control table */
+ 	unsigned int	vmmGFlags;						/* Global flags */
+ #define vmmLastAdSp 0xFF							/* Remember the address space that was mapped last */
