@@ -49,6 +49,7 @@ packages)
   mkdir $dir
   launchctl unload /System/Library/LaunchDaemons/com.apple.metadata.mds.plist  # Spotlight, until the next start
   cat > $dir/run.sh <<END
+echo began > $dir/began
 for p in $(echo $packages); do
   began=\$(date +%s)
   installer -verboseR -pkg "$2/System/Installation/Packages/\$p.pkg" -target "$volume" > $dir/\$p.txt 2>&1
@@ -59,6 +60,8 @@ sync
 END
   : > $dir/done
   nohup sh $dir/run.sh > /dev/null 2>&1 < /dev/null &
+  # when the login ends before nohup has begun its work, the end of the login ends it too
+  until [ -f $dir/began ]; do sleep 1; done
   ;;
 progress)
   cat $dir/done
@@ -69,6 +72,9 @@ messages)
 parts)
   mounted
   ext="$volume/System/Library/Extensions"
+  # Leopard's kextd would make an mkext of its own for the volume and hold up the shutdown until it is done
+  launchctl unload /System/Library/LaunchDaemons/com.apple.kextd.plist
+  killall kextcache 2> /dev/null
   cd "$2/Extensions" || exit 1
   find . -name '*.kext' -prune | while read -r k; do
     for kext in $(find "$k" -name '*.kext'); do
@@ -80,7 +86,7 @@ parts)
     done
   done
   touch "$ext"
-  rm -rf "$volume/System/Library/Extensions.mkext" "$volume/System/Library/Caches/com.apple.kernelcaches" \
+  rm -rf "$volume/System/Library/Extensions.mkext"* "$volume/System/Library/Caches/com.apple.kernelcaches" \
     "$volume/System/Library/Caches/com.apple.kext"* "$volume/System/Library/Caches/com.apple.bootstamps"
   bless --folder "$volume/System/Library/CoreServices" --bootinfo "$volume/usr/standalone/ppc/bootx.bootinfo" \
     --label "Snow Leopard" 2> /dev/null || fail "the volume is not blessed"
@@ -101,6 +107,17 @@ account)
   grep -q "$id" "$admin" || $buddy -c "Add :groupmembers: string $id" "$admin"
   home="$volume/Users/user"
   [ -d "$home" ] || ditto "$volume/System/Library/User Template/English.lproj" "$home"
+  # loginwindow starts Setup Assistant at a user's first login unless the user's file already names this system: the build
+  # 10A96 is 10 << 21 | (A = 0) << 16 | 96 << 5, a letter at the end counts from 1; the version 10.6 is 0x0a060000
+  sys="$volume/System/Library/CoreServices/SystemVersion.plist"
+  b=$($buddy -c "Print :ProductBuildVersion" "$sys") v=$($buddy -c "Print :ProductVersion" "$sys")
+  bn=$(perl -e '$ARGV[0] =~ /^(\d+)([A-Z])(\d+)([a-z]?)$/ or exit 1;
+    print $1 << 21 | (ord($2) - 65) << 16 | $3 << 5 | ($4 ? ord($4) - 96 : 0)' "$b") || fail "the build $b is not read"
+  vn=$(perl -e '@v = split /\./, $ARGV[0]; print $v[0] << 24 | $v[1] << 16 | $v[2] << 8' "$v")
+  stamps="$home/Library/Preferences/loginwindow.plist"
+  rm -f "$stamps"
+  $buddy -c "Add :BuildVersionStampAsNumber integer $bn" -c "Add :BuildVersionStampAsString string $b" \
+    -c "Add :SystemVersionStampAsNumber integer $vn" -c "Add :SystemVersionStampAsString string $v" "$stamps" > /dev/null
   mkdir -p "$home/.ssh"
   cp "$2/authorized_keys" "$home/.ssh/authorized_keys"
   chown -R 501:20 "$home"
