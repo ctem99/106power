@@ -1,0 +1,682 @@
+A program's 32-byte dcbz on a POWER8, the pages (the trap: patch 0401). When an instruction is first fetched from a page of a program the page
+is looked through; if it has such a word, a second page with the words replaced is what the program executes, and the page
+itself stays as the file has it: read(2), a copy, a signature check, a debugger's vm_read and the paging file see the true words.
+dcbzl, the 128-byte form, has bit 10 set and stays.
+A page of a program is therefore executable or writable at one time, on a POWER8 only: page tables have had the no-execute bit since
+the 970, and vm_fault_enter gives the right that the fault asked for. That covers code made at run time, without its maker saying so.
+The kernel's own pages and the common page are not entered by vm_fault_enter for a program and stay as they are.
+pmap.c, before pmap_init, has the whole of it; the other places say when the kernel writes a page without a fault.
+--- a/osfmk/ppc/mappings.c
++++ b/osfmk/ppc/mappings.c
+@@ -1466,6 +1466,8 @@ void mapping_free_prime(void) {									/* Primes the mapping block release list
+ 	}
+ 	if ((mapCtl.mapcinuse + mapCtl.mapcfree + (mapCtl.mapcreln * (MAPPERBLOK + 1))) > mapCtl.mapcmaxalloc)
+ 	        mapCtl.mapcmaxalloc = mapCtl.mapcinuse + mapCtl.mapcfree + (mapCtl.mapcreln * (MAPPERBLOK + 1));
++
++	pmap_fetch_init();
+ }
+ 
+ 
+--- a/osfmk/ppc/movc.s
++++ b/osfmk/ppc/movc.s
+@@ -86,6 +86,54 @@ page_zero_1:									// loop zeroing cache lines
+         b		EXT(ml_restore)					// restore MSR and do the isync
+ 
+ 
++//<><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><>
++/* unsigned int
++ * phys_dcbz32(src, dst)
++ *      ppnum_t 	    src;
++ *      ppnum_t 	    dst;
++ *
++ * Counts the 32-byte dcbz words of a page.  With a dst other than 0 the page is copied there, each of these words
++ * with primary opcode 5 for its 31; dst may be src.  Only for a 64-bit processor.
++ */
++
++		.align	5
++		.globl	EXT(phys_dcbz32)
++
++LEXT(phys_dcbz32)
++
++        mflr	r12								// get return address
++        bl		EXT(ml_set_physical_disabled)	// turn DR and EE off, SF on, get features in r10
++        mtlr	r12								// restore return address
++		lis		r8,0x7C00						// dcbz without its registers...
++		ori		r8,r8,0x07EC
++		cmplwi	cr1,r4,0						// only count?
++		li		r7,1024							// words in a page
++		sldi	r5,r3,12						// get page addresses from page nums
++		sldi	r6,r4,12
++		mtctr	r7
++		li		r3,0							// none yet
++        b		phys_dcbz32_1
++
++		.align	5
++
++phys_dcbz32_1:
++		lwz		r0,0(r5)
++		addi	r5,r5,4
++		rlwinm	r7,r0,0,21,10					// all but the registers' two fields
++		cmplw	r7,r8							// (bit 10 is among what is compared: dcbzl has it set)
++		bne++	phys_dcbz32_2
++		addi	r3,r3,1
++		xoris	r0,r0,0x6800					// opcode 31 to 5
++phys_dcbz32_2:
++		beq		cr1,phys_dcbz32_3
++		stw		r0,0(r6)
++		addi	r6,r6,4
++phys_dcbz32_3:
++		bdnz++	phys_dcbz32_1
++
++        b		EXT(ml_restore)					// restore MSR and do the isync
++
++
+ //<><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><>
+ /* void
+  * phys_copy(src, dst, bytecount)
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -609,6 +609,284 @@ pmap_bootstrap(uint64_t msize, vm_offset_t *first_avail, unsigned int kmapsize)
+ 
+ }
+ 
++/*
++ *	A program's 32-byte dcbz on a processor that clears 128 bytes.
++ *
++ *	Primary opcode 5 is illegal by the architecture, so a dcbz word that has it for its 31 traps with both of its
++ *	registers in it, and Emulate64.s clears the 32 bytes.  The words are replaced in a second page, the twin, which is
++ *	what the program executes; the page itself, which is the file's, stays as it is for whoever reads, copies, signs
++ *	or pages it out.  A page without such a word has no twin.
++ *
++ *	For what is in the twin to stay true, a page of a program is mapped to be executed or to be written, not both:
++ *	the first fetch from it takes the writable mappings down and looks it through, the next store takes the
++ *	executable ones away.  Two exceptions: a page that stores into itself while it runs has the words replaced in
++ *	place and is mapped for both; a wired page may be mapped by a driver that cannot take a fault, so its other
++ *	mappings are left alone and it is looked through at each fetch fault.
++ *
++ *	The state of a page and its twin change under the lock of the page's object.
++ */
++
++#define FETCH_CHECKED	1							/* looked through, and mapped nowhere writable since */
++#define FETCH_TWIN		2							/* has a twin */
++#define TWIN_HEADS		1024
++
++#define PMAP_NO_FETCH	((vm_prot_t)0x400)			/* To pmap_enter: never executable, whatever the pmap allows */
++#define PMAP_KEY_NO_FETCH(prot)	(8 | getProtPPC((prot) & (VM_PROT_READ | VM_PROT_WRITE), FALSE))	/* As a key of ppc_prot */
++
++extern int				nx_enabled;					/* mappings.c */
++int						pmap_fetch_split = 0;		/* On for the processors that need it */
++static uint32_t			*pmap_fetch_state[PMAP_MEM_REGION_MAX + 1];	/* Two bits for each page of a region */
++static vm_page_t		pmap_twin_head[TWIN_HEADS];	/* Twins by page number: offset has it, pageq.next is the chain */
++static vm_page_t		pmap_twin_free;				/* Twins not in use */
++decl_simple_lock_data(static,pmap_twin_lock)
++
++struct {
++	unsigned int	checked;						/* Pages looked through */
++	unsigned int	words;							/* dcbz words replaced */
++	unsigned int	twins;							/* Twins made */
++	unsigned int	pages;							/* Memory pages taken for twins */
++	unsigned int	ended;							/* Checked pages written again */
++	unsigned int	mixed;							/* Pages that store into themselves */
++	unsigned int	nopage;							/* No memory for a twin, fetched again */
++} pmap_fetch_count;
++
++void pmap_fetch_init(void) {								/* When the kernel can allocate, before the first program */
++
++	unsigned int	i;
++	vm_size_t		size;
++	
++	if(!(BootProcInfo.pf.Available & pfPower8)) return;	/* dcbz clears 32 bytes when it is told to */
++	
++	simple_lock_init(&pmap_twin_lock, 0);
++	for(i = 0; i < pmap_mem_regions_count; i++) {
++		size = round_page((((pmap_mem_regions[i].mrEnd - pmap_mem_regions[i].mrStart) >> 4) + 1) * sizeof(uint32_t));
++		if(kmem_alloc(kernel_map, (vm_offset_t *)&pmap_fetch_state[i], size) != KERN_SUCCESS)
++			panic("pmap_fetch_init: no memory for region %d\n", i);
++		bzero((void *)pmap_fetch_state[i], size);
++	}
++	pmap_fetch_split = 1;
++}
++
++static uint32_t *pmap_fetch_word(ppnum_t pa, unsigned int *shift) {	/* Where a page's state is, 0 if it is no memory */
++
++	unsigned int	i;
++	
++	for(i = 0; i < pmap_mem_regions_count; i++) {
++		if((pa < pmap_mem_regions[i].mrStart) || (pa > pmap_mem_regions[i].mrEnd)) continue;
++		pa -= pmap_mem_regions[i].mrStart;
++		*shift = (pa & 15) * 2;
++		return &pmap_fetch_state[i][pa >> 4];
++	}
++	return 0;
++}
++
++static unsigned int pmap_fetch_get(ppnum_t pa) {
++
++	unsigned int	shift;
++	uint32_t		*word;
++	
++	word = pmap_fetch_word(pa, &shift);
++	return word ? (*word >> shift) & 3 : 0;
++}
++
++static void pmap_fetch_set(ppnum_t pa, unsigned int state) {
++
++	unsigned int	shift;
++	uint32_t		*word;
++	
++	word = pmap_fetch_word(pa, &shift);
++	if(!word) return;
++	(void)hw_atomic_and(word, ~(3 << shift));		/* The word has other pages too */
++	if(state) (void)hw_atomic_or(word, state << shift);
++}
++
++static vm_page_t pmap_twin_find(ppnum_t pa) {
++
++	vm_page_t	twin;
++	
++	simple_lock(&pmap_twin_lock);
++	for(twin = pmap_twin_head[pa % TWIN_HEADS]; twin; twin = (vm_page_t)twin->pageq.next)
++		if((ppnum_t)twin->offset == pa) break;
++	simple_unlock(&pmap_twin_lock);
++	return twin;
++}
++
++static vm_page_t pmap_twin_make(ppnum_t pa) {		/* An empty twin, or 0 if there is no page to be had */
++
++	vm_page_t	twin;
++	
++	simple_lock(&pmap_twin_lock);
++	if((twin = pmap_twin_free)) pmap_twin_free = (vm_page_t)twin->pageq.next;
++	simple_unlock(&pmap_twin_lock);
++	
++	if(!twin) {
++		if((twin = vm_page_grab()) == VM_PAGE_NULL) return 0;
++		vm_page_gobble(twin);						/* It is counted with the wired ones */
++		pmap_fetch_count.pages++;
++	}
++	twin->offset = pa;
++	
++	simple_lock(&pmap_twin_lock);
++	twin->pageq.next = (queue_entry_t)pmap_twin_head[pa % TWIN_HEADS];
++	pmap_twin_head[pa % TWIN_HEADS] = twin;
++	simple_unlock(&pmap_twin_lock);
++	pmap_fetch_count.twins++;
++	return twin;
++}
++
++/*
++ *	Forgets what is known of a page and takes the twin away; the page's own mappings stay.
++ *	Returns the twin's reference bits.
++ */
++static unsigned int pmap_fetch_drop(ppnum_t pa) {
++
++	unsigned int	state, refmod;
++	vm_page_t		twin, *link;
++	
++	state = pmap_fetch_get(pa);
++	if(!state) return 0;
++	pmap_fetch_set(pa, 0);
++	if(!(state & FETCH_TWIN)) return 0;
++	
++	simple_lock(&pmap_twin_lock);
++	for(link = &pmap_twin_head[pa % TWIN_HEADS]; (twin = *link); link = (vm_page_t *)&twin->pageq.next)
++		if((ppnum_t)twin->offset == pa) break;
++	if(twin) *link = (vm_page_t)twin->pageq.next;
++	simple_unlock(&pmap_twin_lock);
++	if(!twin) panic("pmap_fetch_drop: no twin for page %08X\n", pa);
++	
++	refmod = pmap_disconnect(twin->phys_page) & VM_MEM_REFERENCED;
++	mapping_clr_refmod(twin->phys_page, VM_MEM_REFERENCED | VM_MEM_MODIFIED);
++	
++	simple_lock(&pmap_twin_lock);
++	twin->pageq.next = (queue_entry_t)pmap_twin_free;
++	pmap_twin_free = twin;
++	simple_unlock(&pmap_twin_lock);
++	return refmod;
++}
++
++/*
++ *	The reference bit of the twin belongs to the page: what a program only executes is in use.
++ */
++static unsigned int pmap_fetch_refmod(ppnum_t pa, unsigned int clear) {
++
++	unsigned int	refmod;
++	vm_page_t		twin;
++	
++	if(!pmap_fetch_split || !(pmap_fetch_get(pa) & FETCH_TWIN) || !(twin = pmap_twin_find(pa))) return 0;
++	refmod = mapping_tst_refmod(twin->phys_page) & VM_MEM_REFERENCED;
++	if(clear & VM_MEM_REFERENCED) mapping_clr_refmod(twin->phys_page, VM_MEM_REFERENCED);
++	return refmod;
++}
++
++/*
++ *	The page is about to be written: nobody executes it until it has been looked through again.
++ */
++void pmap_fetch_end(ppnum_t pa) {
++
++	unsigned int	state;
++	
++	if(!pmap_fetch_split || !(state = pmap_fetch_get(pa))) return;
++	pmap_fetch_count.ended++;
++	if(state & FETCH_CHECKED) (void)pmap_disconnect(pa);	/* This drops the twin too */
++	else (void)pmap_fetch_drop(pa);
++}
++
++boolean_t pmap_fetch_anywhere(pmap_t pmap) {		/* May this program execute what is not mapped for it? */
++
++	return pmap && (!nx_enabled || (pmap->pmapFlags & pmapNXdisabled));	/* A submap may have no pmap */
++}
++
++/*
++ *	Enters a page of a program for vm_fault_enter, which holds the lock of the page's object: exclusive when an
++ *	instruction was to be fetched or data to be written.
++ */
++kern_return_t pmap_enter_split(pmap_t pmap, vm_map_offset_t va, vm_page_t m, vm_prot_t prot, unsigned int flags,
++		boolean_t wired) {
++
++	ppnum_t			pa, pc;
++	unsigned int	state, words;
++	boolean_t		held, mixed;
++	vm_page_t		twin;
++	struct savearea	*sv;
++	
++	pa = m->phys_page;
++	if((flags != VM_WIMG_DEFAULT) || !mapping_phys_lookup(pa, &words)) {	/* A device's, or not cached */
++		PMAP_ENTER(pmap, va, m, prot & VM_PROT_ALL, flags, wired);
++		return KERN_SUCCESS;
++	}
++	
++	held = wired || m->wire_count;
++	state = pmap_fetch_get(pa);
++	twin = (state & FETCH_TWIN) ? pmap_twin_find(pa) : 0;
++	
++	if(prot & PMAP_FETCH) {
++		if(held || !(state & FETCH_CHECKED)) {
++			if(!held) pmap_page_protect(pa, VM_PROT_READ);	/* No store from here on */
++			pmap_sync_page_data_phys(pa);
++			words = phys_dcbz32(pa, 0);
++			if(words && !(held && m->object->internal)) {
++				if(!twin && !(twin = pmap_twin_make(pa))) {
++					pmap_fetch_count.nopage++;
++					return KERN_ABORTED;			/* The program fetches again */
++				}
++				(void)phys_dcbz32(pa, twin->phys_page);
++				pmap_sync_page_data_phys(twin->phys_page);
++				state = FETCH_TWIN;
++			}
++			else {
++				if(twin) (void)pmap_fetch_drop(pa);
++				twin = 0;
++				state = 0;
++				if(words) {							/* No file's page, and wired: in place */
++					(void)phys_dcbz32(pa, pa);
++					pmap_sync_page_data_phys(pa);
++				}
++			}
++			pmap_fetch_set(pa, state | (held ? 0 : FETCH_CHECKED));
++			pmap_fetch_count.checked++;
++			pmap_fetch_count.words += words;
++		}
++		if(twin) pmap_enter(pmap, va, twin->phys_page, VM_PROT_READ | VM_PROT_EXECUTE, flags, wired);
++		else PMAP_ENTER(pmap, va, m, VM_PROT_READ | VM_PROT_EXECUTE, flags, wired);
++		return KERN_SUCCESS;
++	}
++	
++	if((prot & VM_PROT_WRITE) && !(prot & PMAP_STORE) && !held && (state & FETCH_CHECKED))
++		prot &= ~VM_PROT_WRITE;						/* It is only read now, so whoever executes it may go on */
++	
++	if(!(prot & VM_PROT_WRITE)) {
++		if(held || (state != FETCH_CHECKED)) prot = (prot & VM_PROT_READ) | PMAP_NO_FETCH;
++		PMAP_ENTER(pmap, va, m, prot, flags, wired);
++		return KERN_SUCCESS;
++	}
++	
++	mixed = FALSE;
++	if((prot & PMAP_STORE) && (prot & VM_PROT_EXECUTE) && (current_task() != kernel_task) &&
++		(sv = current_thread()->machine.upcb)) {	/* Does the program run in this very page? */
++		pc = pmap_find_phys(current_thread()->map->pmap, sv->save_srr0);
++		mixed = pc && ((pc == pa) || (twin && (pc == twin->phys_page)));
++	}
++	
++	if(held) (void)pmap_fetch_drop(pa);
++	else pmap_fetch_end(pa);
++	
++	if(!mixed) {
++		PMAP_ENTER(pmap, va, m, (prot & (VM_PROT_READ | VM_PROT_WRITE)) | PMAP_NO_FETCH, flags, wired);
++		return KERN_SUCCESS;
++	}
++	
++	if(m->object->internal && (words = phys_dcbz32(pa, 0))) {	/* A file's page keeps its words */
++		(void)phys_dcbz32(pa, pa);
++		pmap_fetch_count.words += words;
++	}
++	pmap_sync_page_data_phys(pa);
++	PMAP_ENTER(pmap, va, m, VM_PROT_ALL, flags, wired);
++	if(!held) pmap_fetch_set(pa, FETCH_CHECKED);
++	pmap_fetch_count.mixed++;
++	return KERN_SUCCESS;
++}
++
+ /*
+  * pmap_init(spa, epa)
+  *	finishes the initialization of the pmap module.
+@@ -1026,6 +1304,7 @@ pmap_page_protect(
+ 								  pp, mp);		/* Handle failure with our usual lack of tact */
+ 			}
+ 		} while (mapRtEmpty != ((unsigned int)mp & mapRetCode));
++		if (pmap_fetch_split) (void)pmap_fetch_drop(pa);	/* Those of its twin too */
+ 
+ #if DEBUG
+ 		if (!pmap_verify_free(pa)) 
+@@ -1056,7 +1335,7 @@ unsigned int pmap_disconnect(
+ 	ppnum_t pa)
+ {
+ 	register struct phys_entry *pp;
+-	unsigned int				pindex;
++	unsigned int				pindex, refmod;
+ 	mapping_t				   *mp;
+ 	
+ 	pp = mapping_phys_lookup(pa, &pindex);		/* Get physical entry */
+@@ -1084,7 +1363,8 @@ unsigned int pmap_disconnect(
+ 		panic("pmap_disconnect: cruft left behind - pa = %08X\n", pa);
+ #endif
+ 
+-	return (mapping_tst_refmod(pa));			/* Return page ref and chg in generic format */
++	refmod = pmap_fetch_split ? pmap_fetch_drop(pa) : 0;	/* The mappings of its twin go too */
++	return (mapping_tst_refmod(pa) | refmod);	/* Return page ref and chg in generic format */
+ }
+ 
+ /*
+@@ -1105,6 +1385,7 @@ void pmap_protect(
+ {
+ 
+ 	addr64_t va, endva;
++	vm_prot_t key;
+ 
+ 	if (pmap == PMAP_NULL) return;				/* Do nothing if no pmap */
+ 
+@@ -1116,8 +1397,12 @@ void pmap_protect(
+ 	va = sva & -4096LL;							/* Round start down to a page */
+ 	endva = eva & -4096LL;						/* Round end down to a page */
+ 
++	key = prot & VM_PROT_ALL;
++	if (pmap_fetch_split && (pmap != kernel_pmap))	/* A program's page is made executable by the fault of a fetch */
++		key = PMAP_KEY_NO_FETCH(prot);
++
+ 	while(1) {									/* Go until we finish the range */
+-		mapping_protect(pmap, va, (prot & VM_PROT_ALL), &va);	/* Change the protection and see what's next */
++		mapping_protect(pmap, va, key, &va);	/* Change the protection and see what's next */
+ 		if((va == 0) || (va >= endva)) break;	/* End loop if we finish range or run off the end */
+ 	}
+ 
+@@ -1144,9 +1429,13 @@ pmap_enter(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm_prot_t prot,
+ {
+ 	unsigned int		mflags;
+ 	addr64_t			colva;
++	vm_prot_t			key;
+ 	
+ 	if (pmap == PMAP_NULL) return;					/* Leave if software pmap */
+ 
++	key = (prot & PMAP_NO_FETCH) ? PMAP_KEY_NO_FETCH(prot) : (prot & VM_PROT_ALL);
++	if (prot & VM_PROT_WRITE) pmap_fetch_end(pa);	/* Who writes takes it from who executes */
++
+ 	mflags = 0;										/* Make sure this is initialized to nothing special */
+ 	if(!(flags & VM_WIMG_USE_DEFAULT)) {			/* Are they supplying the attributes? */
+ 		mflags = mmFlgUseAttr | (flags & VM_MEM_GUARDED) | ((flags & VM_MEM_NOT_CACHEABLE) >> 1);	/* Convert to our mapping_make flags */
+@@ -1158,7 +1447,7 @@ pmap_enter(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm_prot_t prot,
+ 
+ 	while(1) {										/* Keep trying the enter until it goes in */
+ 	
+-		colva = mapping_make(pmap, va, pa, mflags, 1, (prot & VM_PROT_ALL) );		/* Enter the mapping into the pmap */
++		colva = mapping_make(pmap, va, pa, mflags, 1, key );		/* Enter the mapping into the pmap */
+ 		
+ 		if(!colva) break;							/* If there were no collisions, we are done... */
+ 		
+@@ -1533,6 +1822,7 @@ void
+ pmap_clear_reference(ppnum_t pa)
+ {
+ 	mapping_clr_ref(pa);			/* Check for modified */
++	(void)pmap_fetch_refmod(pa, VM_MEM_REFERENCED);	/* And its twin */
+ }
+ 
+ /*
+@@ -1543,7 +1833,7 @@ pmap_clear_reference(ppnum_t pa)
+ boolean_t
+ pmap_is_referenced(ppnum_t pa)
+ {
+-	return mapping_tst_ref(pa);	/* Check for referenced */
++	return mapping_tst_ref(pa) || pmap_fetch_refmod(pa, 0);	/* Check for referenced */
+ }
+ 
+ /*
+@@ -1554,7 +1844,7 @@ pmap_is_referenced(ppnum_t pa)
+ unsigned int
+ pmap_get_refmod(ppnum_t pa)
+ {
+-	return (mapping_tst_refmod(pa));
++	return (mapping_tst_refmod(pa) | pmap_fetch_refmod(pa, 0));
+ }
+ 
+ /*
+@@ -1566,6 +1856,7 @@ void
+ pmap_clear_refmod(ppnum_t pa, unsigned int mask)
+ {
+ 	mapping_clr_refmod(pa, mask);
++	(void)pmap_fetch_refmod(pa, mask);
+ }
+ 
+ /*
+--- a/osfmk/ppc/pmap.h
++++ b/osfmk/ppc/pmap.h
+@@ -306,6 +306,8 @@ extern vm_offset_t pmap_boot_map(vm_size_t size);
+ 
+ extern void sync_cache64(addr64_t pa, unsigned length);
+ extern void sync_ppage(ppnum_t pa);
++extern unsigned int phys_dcbz32(ppnum_t src, ppnum_t dst);
++extern void pmap_fetch_init(void);
+ extern void	sync_cache_virtual(vm_offset_t va, unsigned length);
+ extern void flush_dcache(vm_offset_t va, unsigned length, boolean_t phys);
+ extern void flush_dcache64(addr64_t va, unsigned length, boolean_t phys);
+--- a/osfmk/vm/bsd_vm.c
++++ b/osfmk/vm/bsd_vm.c
+@@ -401,6 +401,7 @@ memory_object_control_uiomove(
+ 
+ 		        if (mark_dirty) {
+ 			        dst_page->dirty = TRUE;
++				pmap_fetch_end(dst_page->phys_page);
+ 				if (dst_page->cs_validated) {
+ 					/*
+ 					 * CODE SIGNING:
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -354,6 +354,28 @@ extern kern_return_t	(pmap_attribute)(	/* Get/Set special memory
+ #endif	/* PMAP_DEACTIVATE */
+ #endif	/* PMAP_DEACTIVATE_KERNEL */
+ 
++/*
++ *	What a page fault was, handed to vm_fault_enter beside the protection it asks for.
++ */
++#define PMAP_FETCH	((vm_prot_t)0x100)	/* an instruction was to be fetched */
++#define PMAP_STORE	((vm_prot_t)0x200)	/* data was to be written */
++
++#ifdef __ppc__
++/*
++ *	On a processor whose dcbz clears 128 bytes a program's page is executable or writable, not both, and is
++ *	looked through for the 32-byte dcbz before it is executable (ppc/pmap.c).
++ */
++struct vm_page;
++extern int		pmap_fetch_split;
++extern kern_return_t	pmap_enter_split(pmap_t pmap, vm_map_offset_t va, struct vm_page *m, vm_prot_t prot,
++				unsigned int flags, boolean_t wired);
++extern void		pmap_fetch_end(ppnum_t pn);	/* the kernel is about to change this page */
++extern boolean_t	pmap_fetch_anywhere(pmap_t pmap);
++#else
++#define pmap_fetch_split	0
++#define pmap_fetch_end(pn)
++#endif
++
+ #ifndef	PMAP_ENTER
+ /*
+  *	Macro to be used in place of pmap_enter()
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2011,7 +2011,9 @@ vm_fault_enter(vm_page_t m,
+ 	unsigned int	cache_attr;
+ 	kern_return_t	kr;
+ 	boolean_t	previously_pmapped = m->pmapped;
++	vm_prot_t	fault_kind = prot & (PMAP_FETCH | PMAP_STORE);
+ 
++	prot &= ~(PMAP_FETCH | PMAP_STORE);
+ 	vm_object_lock_assert_held(m->object);
+ #if DEBUG
+ 	mutex_assert(&vm_page_queue_lock, MA_NOTOWNED);
+@@ -2138,6 +2140,11 @@ vm_fault_enter(vm_page_t m,
+ 			m->wpmapped = TRUE;
+ 		}
+ 
++#ifdef __ppc__
++		if (pmap_fetch_split && pmap != kernel_pmap)
++			kr = pmap_enter_split(pmap, vaddr, m, prot | fault_kind, cache_attr, wired);
++		else
++#endif
+ 		PMAP_ENTER(pmap, vaddr, m, prot, cache_attr, wired);
+ 	}
+ 
+@@ -2252,6 +2259,7 @@ vm_fault(
+ 	vm_map_t		real_map = map;
+ 	vm_map_t		original_map = map;
+ 	vm_prot_t		original_fault_type;
++	vm_prot_t		fault_kind;
+ 	struct vm_object_fault_info fault_info;
+ 	boolean_t		need_collapse = FALSE;
+ 	int			object_lock_type = 0;
+@@ -2289,6 +2297,18 @@ vm_fault(
+ 
+ 	cur_object_lock_type = OBJECT_LOCK_SHARED;
+ 
++	fault_kind = 0;
++	if (original_fault_type & VM_PROT_WRITE)
++		fault_kind = PMAP_STORE;
++	else if (original_fault_type & VM_PROT_EXECUTE) {
++		fault_kind = PMAP_FETCH;
++		if (pmap_fetch_split) {
++			/* what is known of a page's instructions changes under its object's lock */
++			object_lock_type = OBJECT_LOCK_EXCLUSIVE;
++			cur_object_lock_type = OBJECT_LOCK_EXCLUSIVE;
++		}
++	}
++
+ RetryFault:
+ 	/*
+ 	 * assume we will hit a page in the cache
+@@ -2663,7 +2683,7 @@ FastPmapEnter:
+ 				        kr = vm_fault_enter(m,
+ 							    caller_pmap,
+ 							    caller_pmap_addr,
+-							    prot,
++							    prot | fault_kind,
+ 							    wired,
+ 							    change_wiring,
+ 							    fault_info.no_cache,
+@@ -2672,7 +2692,7 @@ FastPmapEnter:
+ 				        kr = vm_fault_enter(m,
+ 							    pmap,
+ 							    vaddr,
+-							    prot,
++							    prot | fault_kind,
+ 							    wired,
+ 							    change_wiring,
+ 							    fault_info.no_cache,
+@@ -3227,7 +3247,7 @@ handle_copy_delay:
+ 			kr = vm_fault_enter(m,
+ 					    caller_pmap,
+ 					    caller_pmap_addr,
+-					    prot,
++					    prot | fault_kind,
+ 					    wired,
+ 					    change_wiring,
+ 					    fault_info.no_cache,
+@@ -3236,7 +3256,7 @@ handle_copy_delay:
+ 			kr = vm_fault_enter(m,
+ 					    pmap,
+ 					    vaddr,
+-					    prot,
++					    prot | fault_kind,
+ 					    wired,
+ 					    change_wiring,
+ 					    fault_info.no_cache,
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -335,6 +335,10 @@ override_nx(vm_map_t map, uint32_t user_tag) /* map unused on arm */
+ 	 * stack or data area and the current architecture.
+ 	 */
+ 
++#ifdef __ppc__
++	if (pmap_fetch_split && pmap_fetch_anywhere(map->pmap))
++		return TRUE;
++#endif
+ 	if (user_tag == VM_MEMORY_STACK)
+ 		return allow_stack_exec & current_abi;
+ 
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -3237,8 +3237,10 @@ check_busy:
+ 					 * original object and its prodigy
+ 					 */
+ 				        refmod_state = pmap_disconnect(dst_page->phys_page);
+-				else
++				else {
+ 				        refmod_state = pmap_get_refmod(dst_page->phys_page);
++					pmap_fetch_end(dst_page->phys_page);
++				}
+ 			} else
+ 			        refmod_state = 0;
+ 
+@@ -5062,8 +5064,10 @@ vm_object_iopl_request(
+ 		 */
+ 		dst_page->reference = TRUE;
+ 
+-   		if (!(cntrl_flags & UPL_COPYOUT_FROM))
++   		if (!(cntrl_flags & UPL_COPYOUT_FROM)) {
+ 			dst_page->dirty = TRUE;
++			pmap_fetch_end(dst_page->phys_page);
++		}
+ 
+ 		if (dst_page->phys_page > upl->highest_page)
+ 		        upl->highest_page = dst_page->phys_page;
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2100,6 +2100,8 @@ vm_page_free_prepare(
+ 	mem->deactivated = FALSE;
+ 	mem->pmapped = FALSE;
+ 	mem->wpmapped = FALSE;
++	if (!mem->private && !mem->fictitious)
++		pmap_fetch_end(mem->phys_page);
+ 
+ 	if (mem->private) {
+ 		mem->private = FALSE;
+@@ -2787,6 +2789,7 @@ vm_page_zero_fill(
+ 	VM_PAGE_CHECK(m);
+ 
+ //	dbgTrace(0xAEAEAEAE, m->phys_page, 0);		/* (BRINGUP) */
++	pmap_fetch_end(m->phys_page);
+ 	pmap_zero_page(m->phys_page);
+ }
+ 
+@@ -2807,6 +2810,7 @@ vm_page_part_copy(
+ 	VM_PAGE_CHECK(src_m);
+ 	VM_PAGE_CHECK(dst_m);
+ 
++	pmap_fetch_end(dst_m->phys_page);
+ 	pmap_copy_part_page(src_m->phys_page, src_pa,
+ 			dst_m->phys_page, dst_pa, len);
+ }
+@@ -2870,6 +2874,7 @@ vm_page_copy(
+ 		vm_page_copy_cs_tainted++;
+ 	}
+ 
++	pmap_fetch_end(dest_m->phys_page);
+ 	pmap_copy_page(src_m->phys_page, dest_m->phys_page);
+ }
+ 

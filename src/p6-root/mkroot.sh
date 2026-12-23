@@ -1,7 +1,7 @@
 #!/bin/bash
 # P6: makes work/p6-root/root.img, the root volume that goes beside the kernel as a memory disk (rd=md0 -s): one HFS+
 # volume, no partition map, with what src/p6-root/files.txt lists, taken from the PowerDarwin guest.
-#   usage: mkroot.sh [--commands | --vectors | --remap]
+#   usage: mkroot.sh [--commands | --vectors | --remap | --dcbz]
 #   guest     src/p2-guests/run.sh --machine mac99, an overlay on work/p2-guests/powerdarwin-9L30-1.qcow2 and as second
 #             disk one on a blank raw image of SIZE bytes; the work is done over ssh, so that HFS+, owners and modes are
 #             the guest's own
@@ -23,10 +23,12 @@
 # profile.sh): what interrupts in ways of its own on a POWER8, first of all a program that compares denormalized numbers.
 # --remap makes work/p6-root/root-remap.img so, with those of remap/: a program that looks for old contents behind addresses mapped
 # again (tests/p6/xnu_strict.sh).
+# --dcbz makes work/p6-root/root-dcbz.img so, with those of dcbz/: what a program's 32-byte dcbz clears (tests/p6/dcbz_programs.sh).
+# A program whose name ends in 64 is compiled for ppc64, any other for ppc.
 # In the guest root.img's own files are compared before and after; the volume holds these and nothing more, every library the
 # new programs name is there, and fsck_hfs finds nothing.
 # The record is runs/P6/mkroot/<UTC time>/: run.sh's, with listing.txt (what is in the volume) and fill.txt (what the guest
-# said); with one of the three listing-added.txt too. An image that is there already is not made again: move it away first.
+# said); with one of these options listing-added.txt too. An image that is there already is not made again: move it away first.
 # Needs: what run.sh and src/p2-guests/screentext.py need; the guest (src/p2-guests/powerdarwin.sh). About 3 minutes.
 # Exits 0 when the image is made; 1 when a step fails, whose record tells where; 2 on a usage error.
 set -euo pipefail
@@ -49,7 +51,8 @@ case $#,${1:-} in
   1,--commands) commands=$here/commands out=$main/work/p6-root/root-commands.img ;;
   1,--vectors) commands=$here/vectors out=$main/work/p6-root/root-vectors.img ;;
   1,--remap) commands=$here/remap out=$main/work/p6-root/root-remap.img ;;
-  *) echo "usage: $0 [--commands | --vectors | --remap]" >&2; exit 2 ;;
+  1,--dcbz) commands=$here/dcbz out=$main/work/p6-root/root-dcbz.img ;;
+  *) echo "usage: $0 [--commands | --vectors | --remap | --dcbz]" >&2; exit 2 ;;
 esac
 [ ! -e "$out" ] || die "$out is there already"
 for f in "$base" "$config"; do [ -r "$f" ] || die "cannot read $f (src/p2-guests/powerdarwin.sh makes it)"; done
@@ -137,7 +140,8 @@ if [ -d /tmp/commands ]; then
   cd /tmp/commands
   mkdir -m 755 $vol/usr/local $vol/usr/local/bin
   for c in *.c; do
-    gcc -O2 -Wall -Werror -o ${c%.c} $c
+    case $c in *64.c) width="-m64 -static-libgcc" ;; *) width=-m32 ;; esac
+    gcc -O2 -Wall -Werror $width -o ${c%.c} $c
     cp ${c%.c} $vol/usr/local/bin/
   done
   cp /bin/sleep $vol/bin/
