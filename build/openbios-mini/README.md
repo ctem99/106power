@@ -58,6 +58,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0080` | The window of the PCI bridge is not moved when a start before a restart has moved it already. QEMU otherwise loses the window, and the restart ends in a checkstop |
 | `patches/powernv/0090` | OPAL's NVRAM, `/ibm,opal/nvram`, as skiboot describes it, and under QEMU with the empty property `os-may-write`. `src/p17-kexts/PowerNVNVRAM` keeps Mac OS X's variables in a partition of its own there, and writes only where the node has that property |
 | `patches/powernv/0100` | Start of a 64-bit kernel (`load_kernel64` in `macosx.c`, `powernv_put_real` in `start.S`); see [Start of a kernel](#start-of-a-kernel) |
+| `patches/powernv/0110` | A 64-bit kernel gets all memory: its banks and the ranges in use in `/chosen/powernv,memory` (`handover.c`, `handover.h`), driver package, disk image and frame buffer at the top of memory; see [Start of a kernel](#start-of-a-kernel). The list of reserved ranges has no fixed length: the entry table, version 4, gives the address of a list that the payload makes |
 
 Not taken from the branches for the G5:
 
@@ -107,6 +108,31 @@ it as one block.
 A ppc64 kernel starts in 64-bit mode. Its segments can also be in free memory above the frame buffer, including memory above 4 GiB.
 OpenBIOS refuses a segment that is partly in one of these areas and partly outside. For such a kernel, the ranges in
 `/chosen/memory-map` are two 64-bit numbers, base and size. `boot_args` is the same as for a ppc kernel, with 32-bit fields.
+
+The memory layout of a ppc64 kernel differs in these points:
+
+- `boot_args` and the device tree follow the last segment below the frame buffer's usual address, 0x1e000000. `topOfKernelData` is
+  the end of the device tree.
+- The driver package, the disk image and a frame buffer in RAM are in the highest free memory of the chip that starts the kernel, in
+  this order from the top. `/chosen/memory-map` gives their addresses, the frame buffer as `FrameBuffer`. If the frame buffer is
+  above 4 GiB, its address in `boot_args` is 0.
+- `/chosen/powernv,memory` describes all memory. Each of its two properties is a list, of any length, of three 64-bit numbers:
+
+| Property | Content |
+|---|---|
+| `banks` | Base, size and chip of each memory bank, as skiboot gives them. Nothing is left out. If skiboot names no chip, all bits of the chip are 1 |
+| `ranges-in-use` | Base, size and kind of each range that is not free. The first is the kernel's, from 0 to `topOfKernelData` |
+
+| Kind | Use of the memory | Free for the kernel |
+|---|---|---|
+| 1 | skiboot and its data | Never |
+| 2 | Payload and OpenBIOS, skiboot's device tree | After the start |
+| 3 | Driver package, frame buffer in RAM | After their last use |
+| 4 | Disk image, table for the DMA of the devices | While not in use |
+| 5 | Kernel, `boot_args`, device tree | – |
+
+The banks in `boot_args` also leave out these ranges, but they are at most 11. A 64-bit kernel takes its memory from
+`/chosen/powernv,memory`.
 
 A kernel that does not recognise the processor returns. OpenBIOS then reports "the kernel returned (PVR ...), halted".
 

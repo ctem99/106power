@@ -1,0 +1,1124 @@
+From: 106power <106power@local>
+Date: Wed, 23 Dec 2026 15:00:00 +0300
+Subject: [PATCH 110] ppc/powernv: hand over all memory to a 64-bit kernel
+
+boot_args has room for a few banks with 32-bit page numbers, and what is in
+use is cut out of them. A 64-bit kernel now also gets /chosen/powernv,memory
+(handover.h): the banks as skiboot has them, with their chips, and every range
+in use with its kind, lists of any length. Its driver package, its disk image
+and the frame buffer in RAM go to the highest free memory of the chip it
+starts on. A 32-bit kernel starts as before.
+
+The list of reserved ranges in the entry table, version 4, is the payload's
+and as long as it has to be, and /memory's reg is counted before it is made.
+---
+diff --git a/arch/ppc/build.xml b/arch/ppc/build.xml
+--- a/arch/ppc/build.xml
++++ b/arch/ppc/build.xml
+@@ -207,6 +207,7 @@
+   <object source="powernv/tree970.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/macosx.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/pci.c" flags="-I$(SRCDIR)/arch/ppc"/>
++  <object source="powernv/handover.c" flags="-I$(SRCDIR)/arch/ppc"/>
+  </library>
+ 
+  <executable name="openbios-briq.elf" target="target" condition="BRIQ">
+diff --git a/arch/ppc/powernv/fdt.c b/arch/ppc/powernv/fdt.c
+index 0aab6ad..e3e1099 100644
+--- a/arch/ppc/powernv/fdt.c
++++ b/arch/ppc/powernv/fdt.c
+@@ -272,6 +272,40 @@ pnv_fdt_u32(const void *fdt, int node, const char *name, uint32_t *val)
+     return 0;
+ }
+ 
++uint64_t
++pnv_fdt_cells(const unsigned char *p, uint32_t cells)
++{
++    uint64_t v = 0;
++
++    for (; cells--; p += 4)
++        v = (v << 32) | be32(p);
++    return v;
++}
++
++uint32_t
++pnv_fdt_size(const void *fdt)
++{
++    return hdr(fdt)->totalsize;
++}
++
++/* The block ends with an entry of size 0 */
++int
++pnv_fdt_reserved_n(const void *fdt, int n, uint64_t *base, uint64_t *size)
++{
++    uint32_t off = hdr(fdt)->off_mem_rsvmap, total = hdr(fdt)->totalsize;
++    const unsigned char *p = (const unsigned char *)fdt + off;
++
++    for (; off < total && total - off >= 16; off += 16, p += 16) {
++        *base = pnv_fdt_cells(p, 2);
++        *size = pnv_fdt_cells(p + 8, 2);
++        if (!*size)
++            return 0;
++        if (n-- == 0)
++            return 1;
++    }
++    return 0;
++}
++
+ int
+ pnv_fdt_streq(const void *fdt, int node, const char *name, const char *str)
+ {
+diff --git a/arch/ppc/powernv/fdt.h b/arch/ppc/powernv/fdt.h
+index 6d85569..079e687 100644
+--- a/arch/ppc/powernv/fdt.h
++++ b/arch/ppc/powernv/fdt.h
+@@ -42,6 +42,13 @@ extern const char *pnv_fdt_prop_n(const void *fdt, int node, int n,
+ /* 0 and the value when the property is one cell, -1 otherwise */
+ extern int pnv_fdt_u32(const void *fdt, int node, const char *name,
+                        uint32_t *val);
++/* a number of that many cells, 1 or 2 */
++extern uint64_t pnv_fdt_cells(const unsigned char *p, uint32_t cells);
++/* the tree's length in bytes */
++extern uint32_t pnv_fdt_size(const void *fdt);
++/* 1 and entry n of the memory reservation block, 0 past the last */
++extern int pnv_fdt_reserved_n(const void *fdt, int n, uint64_t *base,
++                              uint64_t *size);
+ /* 1 when the property is a string equal to str */
+ extern int pnv_fdt_streq(const void *fdt, int node, const char *name,
+                          const char *str);
+diff --git a/arch/ppc/powernv/handover.c b/arch/ppc/powernv/handover.c
+new file mode 100644
+index 0000000..e1fcc09
+--- /dev/null
++++ b/arch/ppc/powernv/handover.c
+@@ -0,0 +1,342 @@
++/*
++ *	<handover.c>
++ *
++ *	OpenBIOS for PowerNV: the memory as a 64-bit Mac OS X kernel is told
++ *	of it (handover.h)
++ *
++ *	boot_args has room for a few banks with 32-bit page numbers, and a
++ *	32-bit kernel gets those (macosx.c set_banks). Here nothing is left
++ *	out: the lists are as long as skiboot's tree makes them.
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libc/string.h"
++#include "powernv/powernv.h"
++#include "powernv/fdt.h"
++#include "powernv/pci.h"
++#include "powernv/macosx.h"
++#include "powernv/handover.h"
++
++#define PAGE_DOWN(x)	((x) & ~0xfffULL)
++#define PAGE_UP(x)	PAGE_DOWN((x) + 0xfff)
++
++/* in address order */
++struct list {
++    struct powernv_piece *p;
++    int n, room;
++};
++
++static struct list banks, uses;
++
++/************************************************************************/
++/*	the lists							*/
++/************************************************************************/
++
++/* room for `more` further pieces */
++static int
++make_room(struct list *l, int more)
++{
++    struct powernv_piece *p;
++
++    if (l->n + more <= l->room)
++        return 1;
++    p = malloc((l->n + more) * sizeof(*p));
++    if (!p) {
++        printk("handover: no room for a list of %d ranges\n", l->n + more);
++        return 0;
++    }
++    if (l->p) {
++        memcpy(p, l->p, l->n * sizeof(*p));
++        free(l->p);
++    }
++    l->p = p;
++    l->room = l->n + more;
++    return 1;
++}
++
++static int
++insert(struct list *l, uint64_t base, uint64_t size, uint64_t what)
++{
++    int i;
++
++    if (!size)
++        return 1;
++    if (l->n == l->room && !make_room(l, 16))
++        return 0;
++    for (i = l->n++; i > 0 && l->p[i - 1].base > base; i--)
++        l->p[i] = l->p[i - 1];
++    l->p[i].base = base;
++    l->p[i].size = size;
++    l->p[i].what = what;
++    return 1;
++}
++
++/* the first range in use that ends above base, or NULL */
++static const struct powernv_piece *
++use_above(uint64_t base)
++{
++    int i;
++
++    for (i = 0; i < uses.n; i++)
++        if (uses.p[i].base + uses.p[i].size > base)
++            return &uses.p[i];
++    return NULL;
++}
++
++/* enters what of [base, end) no earlier range holds */
++static int
++enter(uint64_t base, uint64_t end, uint64_t kind)
++{
++    while (base < end) {
++        const struct powernv_piece *u = use_above(base);
++        uint64_t next = end, stop = end;
++
++        if (u && u->base < end) {
++            stop = u->base;
++            next = u->base + u->size;
++        }
++        if (stop > base && !insert(&uses, base, stop - base, kind))
++            return 0;
++        base = next;
++    }
++    return 1;
++}
++
++int
++powernv_memory_use(uint64_t base, uint64_t size, uint64_t kind)
++{
++    return !size || enter(PAGE_DOWN(base), PAGE_UP(base + size), kind);
++}
++
++const struct powernv_piece *
++powernv_memory_uses(int *n)
++{
++    *n = uses.n;
++    return uses.p;
++}
++
++int
++powernv_memory_is_free(uint64_t base, uint64_t size)
++{
++    const struct powernv_piece *u = use_above(base);
++    uint64_t end = base + size;
++    int i;
++
++    if (!size)
++        return 1;
++    if (end < base || (u && u->base < end))
++        return 0;
++    /* over banks that touch, too */
++    for (i = 0; i < banks.n && base < end; i++)
++        if (base >= banks.p[i].base && base - banks.p[i].base < banks.p[i].size)
++            base = banks.p[i].base + banks.p[i].size;
++    return base >= end;
++}
++
++int
++powernv_memory_low_free(uint64_t top)
++{
++    int i;
++
++    for (i = 0; i < uses.n && uses.p[i].base < top; i++)
++        if (uses.p[i].what != KIND_WHILE_LOADING)
++            return 0;
++    return 1;
++}
++
++/************************************************************************/
++/*	skiboot's tree							*/
++/************************************************************************/
++
++/* the banks of skiboot's memory nodes: the root's children with device_type
++   "memory", as tree970.c takes them for /memory */
++static int
++read_banks(const void *fdt)
++{
++    uint32_t ac = 2, sc = 2, id;
++    int root = pnv_fdt_root(fdt), m, len, count, pass;
++    const unsigned char *p;
++
++    pnv_fdt_u32(fdt, root, "#address-cells", &ac);
++    pnv_fdt_u32(fdt, root, "#size-cells", &sc);
++    if (ac < 1 || ac > 2 || sc < 1 || sc > 2)
++        return 0;
++    /* pass 0 counts them */
++    for (pass = count = 0; pass < 2; pass++) {
++        if (pass && !make_room(&banks, count))
++            return 0;
++        for (m = pnv_fdt_first_child(fdt, root); m >= 0;
++             m = pnv_fdt_next_sibling(fdt, m)) {
++            if (!pnv_fdt_streq(fdt, m, "device_type", "memory") ||
++                !(p = pnv_fdt_prop(fdt, m, "reg", &len)))
++                continue;
++            if (!pass) {
++                count += len / (4 * (ac + sc));
++                continue;
++            }
++            for (; len >= (int)(4 * (ac + sc)); len -= 4 * (ac + sc),
++                 p += 4 * (ac + sc))
++                if (!insert(&banks, pnv_fdt_cells(p, ac),
++                            pnv_fdt_cells(p + 4 * ac, sc),
++                            pnv_fdt_u32(fdt, m, "ibm,chip-id", &id) ?
++                            NO_CHIP : id))
++                    return 0;
++        }
++    }
++    return banks.n > 0;
++}
++
++/*
++ * What OPAL keeps: the root's reserved-ranges, pairs of 64-bit base and size
++ * (skiboot core/mem_region.c), and the tree's memory reservation block, which
++ * has them again and, after a kexec, the initrd and the tree itself; those two
++ * are not OPAL's.
++ */
++static int
++read_reserved(const void *fdt)
++{
++    const unsigned char *p;
++    uint64_t base, size;
++    int len = 0, i;
++
++    p = pnv_fdt_prop(fdt, pnv_fdt_root(fdt), "reserved-ranges", &len);
++    for (i = 0; pnv_fdt_reserved_n(fdt, i, &base, &size); i++)
++        ;
++    /* and those of the layer and the kernel */
++    if (!make_room(&uses, (p ? len / 16 : 0) + i + 16))
++        return 0;
++    for (; p && len >= 16; p += 16, len -= 16) {
++        base = pnv_fdt_cells(p, 2);
++        if (!enter(base, base + pnv_fdt_cells(p + 8, 2), KIND_FIRMWARE))
++            return 0;
++    }
++    for (i = 0; pnv_fdt_reserved_n(fdt, i, &base, &size); i++) {
++        if (base == powernv_table.initrd_start || base == powernv_table.fdt)
++            continue;
++        if (!enter(base, base + size, KIND_FIRMWARE))
++            return 0;
++    }
++    return 1;
++}
++
++int
++powernv_memory_open(void)
++{
++    const void *fdt = powernv_fdt();
++
++    banks.n = uses.n = 0;
++    if (!fdt || !read_banks(fdt)) {
++        printk("handover: no memory in a skiboot tree\n");
++        return 0;
++    }
++    return read_reserved(fdt) &&
++           powernv_memory_use(POWERNV_PAYLOAD_BASE,
++                              POWERNV_OF_END - POWERNV_PAYLOAD_BASE,
++                              KIND_UNTIL_STARTED) &&
++           powernv_memory_use(powernv_table.fdt, pnv_fdt_size(fdt),
++                              KIND_UNTIL_STARTED) &&
++           (!powernv_io.window ||
++            powernv_memory_use(powernv_io.table, powernv_io.table_size,
++                               KIND_WHILE_USED)) &&
++           /* the kernel's parts are read from the one; the low segments,
++              boot_args and the tree go into the other */
++           powernv_memory_use(powernv_table.initrd_start,
++                              powernv_table.initrd_size,
++                              KIND_WHILE_LOADING) &&
++           powernv_memory_use(0, FB_BASE, KIND_WHILE_LOADING);
++}
++
++/************************************************************************/
++/*	places								*/
++/************************************************************************/
++
++uint64_t
++powernv_memory_place(uint64_t size)
++{
++    uint64_t chip = powernv_boot_chip(), best = 0;
++    int pass, i, j;
++
++    size = PAGE_UP(size);
++    if (!size)
++        return 0;
++    /* pass 0: this thread's chip; pass 1: any */
++    for (pass = 0; pass < 2 && !best; pass++) {
++        for (i = 0; i < banks.n; i++) {
++            const struct powernv_piece *b = &banks.p[i];
++            uint64_t top = PAGE_DOWN(b->base + b->size);
++
++            if (!pass && b->what != chip)
++                continue;
++            /* down from the bank's end, below each range that is in the way */
++            for (j = uses.n - 1; j >= 0; j--) {
++                const struct powernv_piece *u = &uses.p[j];
++
++                if (u->base >= top)
++                    continue;
++                if (top < size || u->base + u->size <= top - size)
++                    break;
++                top = PAGE_DOWN(u->base);
++            }
++            if (top >= size && top - size >= b->base && top - size > best)
++                best = top - size;
++        }
++    }
++    return best;
++}
++
++/************************************************************************/
++/*	the node							*/
++/************************************************************************/
++
++phandle_t
++powernv_chosen_node(const char *name)
++{
++    char path[48] = "/chosen/";
++    phandle_t ph;
++
++    strncpy(path + 8, name, sizeof(path) - 9);
++    ph = find_dev(path);
++    if (ph)
++        return ph;
++    push_str("/chosen");
++    fword("find-device");
++    fword("new-device");
++    push_str(name);
++    fword("device-name");
++    fword("active-package");
++    ph = POP();
++    fword("finish-device");
++    device_end();
++    return ph;
++}
++
++phandle_t
++powernv_memory_node(void)
++{
++    struct powernv_piece *held = malloc((uses.n + 1) * sizeof(*held));
++    phandle_t ph;
++    int n = 1, i;
++
++    if (!held) {
++        printk("handover: no room for %d ranges in use\n", uses.n + 1);
++        return 0;
++    }
++    held[0].base = held[0].size = 0;
++    held[0].what = KIND_KERNEL;
++    for (i = 0; i < uses.n; i++)
++        if (uses.p[i].what != KIND_WHILE_LOADING)
++            held[n++] = uses.p[i];
++    ph = powernv_chosen_node(MEMORY_NODE);
++    set_property(ph, MEMORY_BANKS, (char *)banks.p,
++                 banks.n * sizeof(*banks.p));
++    set_property(ph, MEMORY_IN_USE, (char *)held, n * sizeof(*held));
++    free(held);
++    printk("handover: %d bank(s), %d range(s) in use\n", banks.n, n);
++    return ph;
++}
+diff --git a/arch/ppc/powernv/handover.h b/arch/ppc/powernv/handover.h
+new file mode 100644
+index 0000000..1275e80
+--- /dev/null
++++ b/arch/ppc/powernv/handover.h
+@@ -0,0 +1,81 @@
++/*
++ *	<handover.h>
++ *
++ *	OpenBIOS for PowerNV: the memory as a 64-bit Mac OS X kernel is told
++ *	of it
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#ifndef _H_POWERNV_HANDOVER
++#define _H_POWERNV_HANDOVER
++
++#include "libopenbios/bindings.h"
++
++/*
++ * /chosen/powernv,memory, for a 64-bit kernel only. Its two properties are
++ * lists of any length of three 64-bit numbers, in address order:
++ *
++ *	banks		base, size, chip: skiboot's memory nodes as they are,
++ *			nothing cut out or joined; the chip is the node's
++ *			ibm,chip-id, all ones when it has none
++ *	ranges-in-use	base, size, kind (below): what is not free. No two
++ *			overlap. OPAL's may lie outside every bank and are as
++ *			skiboot gives them, the others are whole pages
++ *
++ * All memory in the banks and in none of the ranges is free. The first range
++ * is the kernel's, from 0 to topOfKernelData; its segments in higher memory
++ * have ranges of their own.
++ */
++#define MEMORY_NODE		"powernv,memory"
++#define MEMORY_BANKS		"banks"
++#define MEMORY_IN_USE		"ranges-in-use"
++
++struct powernv_piece {
++    uint64_t base, size;
++    uint64_t what;		/* a bank's chip, a range's kind */
++};
++
++#define NO_CHIP			(~0ULL)
++
++/* never handed over: what is still read or needed until the kernel starts */
++#define KIND_WHILE_LOADING	0
++/* held for ever: skiboot's reserved ranges */
++#define KIND_FIRMWARE		1
++/* the kernel's to take once it runs on its own: the payload and OpenBIOS,
++   skiboot's tree. The other threads wait in OPAL, not in here */
++#define KIND_UNTIL_STARTED	2
++/* to take when the kernel is done with it: the driver package, the frame
++   buffer in RAM */
++#define KIND_UNTIL_USED		3
++/* held for as long as it is used: the disk, the table for the devices' DMA */
++#define KIND_WHILE_USED		4
++/* the kernel, with boot_args and the device tree */
++#define KIND_KERNEL		5
++
++/* a child of /chosen, made when it is not there */
++extern phandle_t powernv_chosen_node(const char *name);
++
++/* reads the banks and skiboot's ranges and enters what the layer itself uses;
++   0 when there is no tree or no room for the lists */
++extern int powernv_memory_open(void);
++/* 1 when [base, base + size) is in the banks and in no range */
++extern int powernv_memory_is_free(uint64_t base, uint64_t size);
++/* enters a range, in whole pages, less what earlier ones hold; 0 without room
++   for the list */
++extern int powernv_memory_use(uint64_t base, uint64_t size, uint64_t kind);
++/* the highest free place of whole pages on the chip this thread is on, on any
++   chip when that one has none; 0 for none */
++extern uint64_t powernv_memory_place(uint64_t size);
++/* the ranges, those of KIND_WHILE_LOADING among them */
++extern const struct powernv_piece *powernv_memory_uses(int *n);
++/* makes the node; the kernel's range, the first, still has the size 0. 0
++   without room */
++extern phandle_t powernv_memory_node(void);
++/* 1 when nothing else lies in [0, top) */
++extern int powernv_memory_low_free(uint64_t top);
++
++#endif
+diff --git a/arch/ppc/powernv/macosx.c b/arch/ppc/powernv/macosx.c
+index 4eed5fc..dd360b5 100644
+--- a/arch/ppc/powernv/macosx.c
++++ b/arch/ppc/powernv/macosx.c
+@@ -23,7 +23,11 @@
+  *		0x20000000	the payload and OpenBIOS (powernv.h)
+  *
+  *	A 64-bit kernel may have segments in any other free memory as well,
+- *	above 4 GiB too; it is entered in 64-bit mode.
++ *	above 4 GiB too; it is entered in 64-bit mode. Its driver package, its
++ *	disk image and the frame buffer in RAM lie in the highest free memory
++ *	of the chip it starts on, in that order downwards, and
++ *	/chosen/powernv,memory lists all memory and what of it is in use
++ *	(handover.h).
+  *
+  *   This program is free software; you can redistribute it and/or
+  *   modify it under the terms of the GNU General Public License
+@@ -38,6 +42,7 @@
+ #include "powernv/powernv.h"
+ #include "powernv/pci.h"
+ #include "powernv/macosx.h"
++#include "powernv/handover.h"
+ #define NO_QEMU_PROTOS
+ #include "arch/ppc/processor.h"
+ 
+@@ -48,32 +53,13 @@ static uint8_t low_image[LOW_IMAGE_SIZE] __attribute__((aligned(16)));
+ static uint32_t low_start, low_end;
+ 
+ static phandle_t memory_map;
++static phandle_t memory_node;	/* /chosen/powernv,memory, or 0 */
+ static int kernel64;		/* the kernel is a 64-bit one */
+ 
+ /************************************************************************/
+ /*	/chosen/memory-map						*/
+ /************************************************************************/
+ 
+-/* the node, as BootX-81 makes it (main.c InitMemoryMap) */
+-static phandle_t
+-memory_map_node(void)
+-{
+-    phandle_t ph = find_dev("/chosen/memory-map");
+-
+-    if (ph)
+-        return ph;
+-    push_str("/chosen");
+-    fword("find-device");
+-    fword("new-device");
+-    push_str("memory-map");
+-    fword("device-name");
+-    fword("active-package");
+-    ph = POP();
+-    fword("finish-device");
+-    device_end();
+-    return ph;
+-}
+-
+ /* a range: base and size, for a 64-bit kernel of 64 bits each */
+ static void
+ memory_map_range(const char *name, uint64_t base, uint64_t size)
+@@ -193,6 +179,63 @@ place(const char *what, const struct part *part, uint32_t *top, uint32_t *base)
+     return 1;
+ }
+ 
++/*
++ * The same for a 64-bit kernel, which learns the place from the tree: to the
++ * highest free memory of this chip, entered as a range of that kind.
++ */
++static int
++place_high(const char *what, const struct part *part, uint64_t kind,
++           uint64_t *base)
++{
++    uint32_t size = part->size;
++
++    *base = powernv_memory_place(size);
++    if (!*base) {
++        printk("macosx: no room for the %s, 0x%x bytes\n", what, size);
++        return 0;
++    }
++    if (!powernv_memory_use(*base, size, kind))
++        return 0;
++    powernv_put_real(*base, size, part->data);	/* cleared without data */
++    powernv_put_real(*base + size, PAGE_ROUND(size) - size, NULL);
++    printk("macosx: %s at 0x%llx+0x%x\n", what, *base, size);
++    return 1;
++}
++
++/* driver package, disk image and frame buffer of a 64-bit kernel; the last is
++   the card's, when there is one */
++static int
++place_parts64(const struct part *part, uint64_t *fb)
++{
++    static const struct part ram_fb = { NULL, FB_SIZE };
++    uint64_t base;
++    char name[32];
++
++    if (part[BUNDLE_DRIVERS].size) {
++        if (!place_high("driver package", &part[BUNDLE_DRIVERS],
++                        KIND_UNTIL_USED, &base))
++            return 0;
++        snprintf(name, sizeof(name), "DriversPackage-%llx", base);
++        memory_map_range(name, base, part[BUNDLE_DRIVERS].size);
++    }
++    if (part[BUNDLE_DISK].size) {
++        if (!place_high("disk image", &part[BUNDLE_DISK], KIND_WHILE_USED,
++                        &base))
++            return 0;
++        memory_map_range("RAMDisk", base, part[BUNDLE_DISK].size);
++    }
++    if (powernv_display.rowbytes) {
++        *fb = powernv_display.base;
++        memory_map_range("FrameBuffer", *fb, (uint64_t)powernv_display.rowbytes *
++                         powernv_display.height);
++        return 1;
++    }
++    if (!place_high("frame buffer", &ram_fb, KIND_UNTIL_USED, fb))
++        return 0;
++    memory_map_range("FrameBuffer", *fb, FB_SIZE);
++    return 1;
++}
++
+ /************************************************************************/
+ /*	the kernel							*/
+ /************************************************************************/
+@@ -351,6 +394,7 @@ load_kernel(const uint8_t *img, uint32_t size, uint64_t *entry, uint32_t *top)
+  */
+ static uint32_t dt_cur, dt_limit;
+ static uint32_t *dt_own_range;		/* the DeviceTree range's value */
++static uint32_t *dt_in_use;		/* that of ranges-in-use */
+ 
+ static uint32_t *
+ dt_prop(const char *name, const char *val, uint32_t len)
+@@ -413,6 +457,8 @@ dt_node(phandle_t ph)
+         value = dt_prop(name, val, len > 0 ? len : 0);
+         if (ph == memory_map && !strcmp(name, "DeviceTree"))
+             dt_own_range = value;
++        if (memory_node && ph == memory_node && !strcmp(name, MEMORY_IN_USE))
++            dt_in_use = value;
+         nprops++;
+     }
+ 
+@@ -433,7 +479,7 @@ flatten_tree(uint32_t base, uint32_t limit)
+ {
+     dt_cur = base;
+     dt_limit = limit;
+-    dt_own_range = NULL;
++    dt_own_range = dt_in_use = NULL;
+     dt_node(find_dev("/"));
+     if (dt_cur > limit) {
+         printk("macosx: no room for the device tree at 0x%x\n", base);
+@@ -472,8 +518,11 @@ cut(struct bank *b, int n, uint64_t start, uint64_t end)
+             continue;
+         if (start > b[i].start && end < b[i].end) {
+             if (n == MAX_BANKS) {
+-                /* no room for a second piece: the smaller one goes */
+-                if (start - b[i].start >= b[i].end - end)
++                /* no room for a second piece: the smaller one goes, but a
++                   64-bit kernel, which any number of banks may stand beside,
++                   keeps the one it lies in */
++                if ((kernel64 && !b[i].start) ||
++                    start - b[i].start >= b[i].end - end)
+                     b[i].end = start;
+                 else
+                     b[i].start = end;
+@@ -574,11 +623,18 @@ free_ram(struct bank *b)
+             b[n++].end = start + reg[2];
+         }
+     }
+-    for (i = 0; i < powernv_table.nr_reserved && i < POWERNV_MAX_RESERVED; i++)
+-        n = cut(b, n, powernv_reserved[i].base,
+-                powernv_reserved[i].base + powernv_reserved[i].size);
++    for (i = 0; i < (int)powernv_table.nr_reserved; i++)
++        n = cut(b, n, powernv_reserved()[i].base,
++                powernv_reserved()[i].base + powernv_reserved()[i].size);
+     n = cut(b, n, POWERNV_PAYLOAD_BASE, POWERNV_OF_END);
+-    if (!powernv_io.window || !powernv_display.rowbytes)
++    if (kernel64) {
++        /* and what lies above the kernel in its hand-over (handover.h) */
++        const struct powernv_piece *u = powernv_memory_uses(&len);
++
++        for (i = 0; i < len; i++)
++            if (u[i].what != KIND_WHILE_LOADING && u[i].base >= FB_BASE)
++                n = cut(b, n, u[i].base, u[i].base + u[i].size);
++    } else if (!powernv_io.window || !powernv_display.rowbytes)
+         n = cut(b, n, FB_BASE, FB_BASE + FB_SIZE);
+     if (powernv_io.window)
+         n = cut(b, n, powernv_io.table,
+@@ -659,28 +715,26 @@ quad(const uint32_t *w)
+  * load_kernel for a thin ppc64 Mach-O: LC_SEGMENT_64, and srr0 of
+  * LC_UNIXTHREAD's PPC_THREAD_STATE64. A segment lies whole below the frame
+  * buffer, as those of a 32-bit kernel do, or whole in RAM above it that is
+- * free (free_ram) and does not hold the initrd, which is still read from.
++ * free (powernv_memory_is_free) and does not hold the initrd, which is still
++ * read from.
+  * OpenBIOS runs in 32-bit mode, so what lies above goes there in real mode
+  * (powernv_put_real). *top is the end of the highest segment below the frame
+- * buffer: driver package, disk, boot_args and tree follow it there.
++ * buffer: boot_args and tree follow it there.
+  */
+ static int
+ load_kernel64(const uint8_t *img, uint32_t size, uint64_t *entry,
+               uint32_t *top)
+ {
+-    static struct bank b[MAX_BANKS];
+     const uint32_t *mh = (const uint32_t *)img, *lc;
+     uint32_t off, i, have_entry = 0, inside = 0;
+-    int n, j;
+ 
+     if (size < MACH_HEADER_64_SIZE || mh[1] != CPU_TYPE_POWERPC64) {
+         printk("macosx: the 64-bit kernel is not a ppc64 one (cputype "
+                "0x1000012)\n");
+         return 0;
+     }
+-    n = cut(b, free_ram(b), 0, FB_BASE + FB_SIZE);
+-    n = cut(b, n, powernv_table.initrd_start,
+-            powernv_table.initrd_start + powernv_table.initrd_size);
++    if (!powernv_memory_open())
++        return 0;
+     low_start = LOW_IMAGE_SIZE;
+     low_end = 0;
+     memset(low_image, 0, sizeof(low_image));
+@@ -723,18 +777,15 @@ load_kernel64(const uint8_t *img, uint32_t size, uint64_t *entry,
+             if (vmsize && vmaddr + vmsize > *top)
+                 *top = vmaddr + vmsize;
+         } else {
+-            for (j = 0; j < n; j++) {
+-                if (vmaddr >= b[j].start && vmaddr < b[j].end &&
+-                    vmsize <= b[j].end - vmaddr)
+-                    break;
+-            }
+-            if (j == n) {
++            if (!powernv_memory_is_free(vmaddr, vmsize)) {
+                 printk("macosx: %s is neither below 0x%x nor in free "
+                        "memory\n", name, FB_BASE);
+                 return 0;
+             }
+             powernv_put_real(vmaddr, filesize, img + fileoff);
+             powernv_put_real(vmaddr + filesize, vmsize - filesize, NULL);
++            if (!powernv_memory_use(vmaddr, vmsize, KIND_KERNEL))
++                return 0;
+         }
+         memory_map_range(name, vmaddr, vmsize);
+         if (*entry >= vmaddr && *entry - vmaddr < vmsize)
+@@ -771,7 +822,7 @@ powernv_boot_macosx(void)
+     struct part part[BUNDLE_PARTS];
+     const uint8_t *img;
+     uint32_t top, tree_len, base;
+-    uint64_t entry = 0;
++    uint64_t entry = 0, fb = FB_BASE;
+     char name[32];
+     struct boot_args *args;
+     const char *line;
+@@ -788,7 +839,9 @@ powernv_boot_macosx(void)
+     printk("\n");
+     if (!open_parts((const uint8_t *)start, size, part))
+         return;
+-    memory_map = memory_map_node();
++    /* as BootX-81 makes it (main.c InitMemoryMap) */
++    memory_map = powernv_chosen_node("memory-map");
++    memory_node = 0;
+     img = part[BUNDLE_KERNEL].data;
+     size = part[BUNDLE_KERNEL].size;
+     if (!ppc_slice(&img, &size))
+@@ -801,13 +854,20 @@ powernv_boot_macosx(void)
+     /* named as BootX-81 names the package (sl.subproj/drivers.c line 239) and
+        as xnu looks for them (catalogue.cpp line 660, IOKitBSDInit.cpp line
+        568) */
+-    if (part[BUNDLE_DRIVERS].size) {
++    if (kernel64) {
++        if (!place_parts64(part, &fb))
++            return;
++        memory_node = powernv_memory_node();
++        if (!memory_node)
++            return;
++    }
++    if (!kernel64 && part[BUNDLE_DRIVERS].size) {
+         if (!place("driver package", &part[BUNDLE_DRIVERS], &top, &base))
+             return;
+         snprintf(name, sizeof(name), "DriversPackage-%x", base);
+         memory_map_range(name, base, part[BUNDLE_DRIVERS].size);
+     }
+-    if (part[BUNDLE_DISK].size) {
++    if (!kernel64 && part[BUNDLE_DISK].size) {
+         if (!place("disk image", &part[BUNDLE_DISK], &top, &base))
+             return;
+         memory_map_range("RAMDisk", base, part[BUNDLE_DISK].size);
+@@ -832,13 +892,15 @@ powernv_boot_macosx(void)
+         }
+         memcpy(args->CommandLine, line, len);
+     }
+-    args->Video.v_baseAddr = FB_BASE;
++    /* one above 4 GiB does not fit: 0, and the FrameBuffer range has it */
++    args->Video.v_baseAddr = fb >> 32 ? 0 : (uint32_t)fb;
+     args->Video.v_display = 0;		/* text, no boot picture */
+     args->Video.v_rowBytes = FB_ROWBYTES;
+     args->Video.v_width = FB_WIDTH;
+     args->Video.v_height = FB_HEIGHT;
+     args->Video.v_depth = FB_DEPTH;
+-    memset((void *)FB_BASE, 0, FB_SIZE);
++    if (!kernel64)
++        memset((void *)FB_BASE, 0, FB_SIZE);
+     if (powernv_display.rowbytes) {
+         /* the card's own frame buffer (pci.c); the one in RAM stays unused */
+         args->Video.v_baseAddr = powernv_display.base;
+@@ -849,7 +911,8 @@ powernv_boot_macosx(void)
+     }
+ 
+     memory_map_range("BootArgs", (uint32_t)args, sizeof(*args));
+-    memory_map_range("FrameBuffer", FB_BASE, FB_SIZE);
++    if (!kernel64)
++        memory_map_range("FrameBuffer", FB_BASE, FB_SIZE);
+     memory_map_range("DeviceTree", 0, 0);	/* flatten_tree fills it in */
+     args->deviceTreeP = (uint32_t)args + 0x1000;
+     tree_len = flatten_tree(args->deviceTreeP, FB_BASE);
+@@ -857,6 +920,14 @@ powernv_boot_macosx(void)
+         return;
+     args->deviceTreeLength = tree_len;
+     args->topOfKernelData = PAGE_ROUND(args->deviceTreeP + tree_len);
++    if (kernel64) {
++        if (!dt_in_use || !powernv_memory_low_free(args->topOfKernelData)) {
++            printk("macosx: the memory below 0x%x is not all the kernel's\n",
++                   args->topOfKernelData);
++            return;
++        }
++        dt_in_use[3] = args->topOfKernelData;	/* the first range's size */
++    }
+     if (!set_banks(args))
+         return;
+ 
+diff --git a/arch/ppc/powernv/ofmem.c b/arch/ppc/powernv/ofmem.c
+index 9aac3bf..ed1bf27 100644
+--- a/arch/ppc/powernv/ofmem.c
++++ b/arch/ppc/powernv/ofmem.c
+@@ -471,6 +471,12 @@ setup_mmu(void)
+ 	mtmsr(mfmsr() | MSR_IR | MSR_DR);
+ }
+ 
++const struct powernv_range *
++powernv_reserved(void)
++{
++    return (const struct powernv_range *)powernv_table.reserved;
++}
++
+ /* claim [base, base + size) where it lies below ramsize, page aligned */
+ static void
+ claim_range(uint64_t base, uint64_t size)
+@@ -511,8 +517,8 @@ ofmem_init(void)
+     ofmem_claim_virt((ucell)OF_CODE_START, FREE_BASE_2 - (ucell)OF_CODE_START, 0);
+ 
+     /* skiboot's memory, the payload and the initramfs: never handed out */
+-    for (unsigned int i = 0; i < powernv_table.nr_reserved && i < POWERNV_MAX_RESERVED; i++) {
+-        claim_range(powernv_reserved[i].base, powernv_reserved[i].size);
++    for (unsigned int i = 0; i < powernv_table.nr_reserved; i++) {
++        claim_range(powernv_reserved()[i].base, powernv_reserved()[i].size);
+     }
+     claim_range(powernv_table.initrd_start, powernv_table.initrd_size);
+ }
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index 66e5857..26573a1 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -53,8 +53,7 @@
+ 
+ /*
+  * The entry table: at POWERNV_OF_BASE + POWERNV_TABLE_OFFSET, big-endian.
+- * OpenBIOS sets magic, version, reserved and max_reserved; the payload fills
+- * the list at reserved, nr_reserved long, and the rest before it
++ * OpenBIOS sets magic and version; the payload fills the rest before it
+  * enters the image, at the ELF entry (_entry) or at the image base (a branch
+  * to _entry), in 32-bit big-endian mode with MSR[HV] set and MSR[IR,DR,EE]
+  * clear, as skiboot's start_kernel32 enters a 32-bit payload. No register
+@@ -75,17 +74,14 @@
+  * makes the OPAL call with that token and the seven 64-bit arguments and
+  * returns its return code; a pointer among them is a real address.
+  *
+- * The ranges in the list, powernv_reserved (skiboot's own memory, the
+- * payload's image), and the initramfs are claimed at start, so OpenBIOS never
+- * hands them out.
++ * The ranges at reserved, a list of nr_reserved in the payload's own memory
++ * (skiboot's memory, the payload's image with that list), and the initramfs
++ * are claimed at start, so OpenBIOS never hands them out.
+  */
+ #define POWERNV_TABLE_OFFSET	0x10
+ #define POWERNV_TABLE_SIZE	0x48
+ #define POWERNV_TABLE_MAGIC	0x504e4f46	/* "PNOF" */
+-#define POWERNV_TABLE_VERSION	3
+-/* skiboot alone reports a range per part of its own memory, per memory node
+-   and per chip, and kexec adds its own */
+-#define POWERNV_MAX_RESERVED	64
++#define POWERNV_TABLE_VERSION	4
+ 
+ #ifndef __ASSEMBLER__
+ struct powernv_range {
+@@ -104,8 +100,8 @@ struct powernv_table {
+     uint64_t fdt;			/* 0x28 skiboot's flattened tree */
+     uint32_t timebase_freq;		/* 0x30 Hz, 0: POWERNV_TIMEBASE_FREQ */
+     uint32_t nr_reserved;		/* 0x34 */
+-    uint32_t reserved;			/* 0x38 powernv_reserved, set here */
+-    uint32_t max_reserved;		/* 0x3c its room, set here */
++    uint32_t reserved;			/* 0x38 address of their list */
++    uint32_t pad2;			/* 0x3c */
+     uint32_t opal_call;			/* 0x40 */
+     uint32_t pad;			/* 0x44 */
+ };					/* 0x48 bytes */
+@@ -116,7 +112,6 @@ _Static_assert(__builtin_offsetof(struct powernv_table, reserved) == 0x38, "rese
+ 
+ /* start.S */
+ extern struct powernv_table powernv_table;
+-extern struct powernv_range powernv_reserved[POWERNV_MAX_RESERVED];
+ extern int powernv_call_hook(unsigned long fn, unsigned long a, unsigned long b);
+ extern void powernv_tlbie(unsigned long rb_hi, unsigned long rb_lo);
+ /* cache-inhibited access to a 64-bit real address, big-endian: 1, 2, 4 or 8
+@@ -127,7 +122,12 @@ extern void powernv_ci_write(unsigned long hi, unsigned long lo,
+                              unsigned long val_hi, unsigned long val_lo,
+                              int size);
+ 
+-/* tree970.c: the 970-class Apple device tree */
++/* ofmem.c: the entry table's list of reserved ranges */
++extern const struct powernv_range *powernv_reserved(void);
++
++/* tree970.c: skiboot's ibm,chip-id of the core this runs on, all ones when it
++   gives none; the 970-class Apple device tree */
++extern uint64_t powernv_boot_chip(void);
+ extern uint32_t powernv_bus_frequency(void);
+ extern void powernv_tree970_root(void);
+ extern void powernv_tree970_cpus(void);
+diff --git a/arch/ppc/powernv/start.S b/arch/ppc/powernv/start.S
+index 5c3ea14..a0da4e3 100644
+--- a/arch/ppc/powernv/start.S
++++ b/arch/ppc/powernv/start.S
+@@ -103,13 +103,6 @@ __exception_stack:
+ /*	vectors								*/
+ /************************************************************************/
+ 
+-    /* the table's list of reserved ranges: in the image, filled before entry,
+-       so not in .bss, which is cleared */
+-    .data
+-    .balign	8
+-GLOBL(powernv_reserved):
+-    .space	16 * POWERNV_MAX_RESERVED
+-
+     .section .text.vectors, "ax"
+ GLOBL(__vectors):
+ 	b	_entry	// the image base, the other way in
+@@ -119,9 +112,7 @@ GLOBL(__vectors):
+ GLOBL(powernv_table):
+ 	.long	POWERNV_TABLE_MAGIC
+ 	.long	POWERNV_TABLE_VERSION
+-	.space	0x38 - 8
+-	.long	powernv_reserved, POWERNV_MAX_RESERVED
+-	.space	POWERNV_TABLE_SIZE - 0x40
++	.space	POWERNV_TABLE_SIZE - 8
+ 
+ 	/* 0x0-0xff stay skiboot's: only 0x100 on is copied (start below) */
+ 
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index 5d54c55..ce48d64 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -69,6 +69,19 @@ fdt_boot_core(const void *fdt)
+     return -1;
+ }
+ 
++/* the chip of that core, all ones when the tree does not say */
++uint64_t
++powernv_boot_chip(void)
++{
++    const void *fdt = powernv_fdt();
++    int core = fdt ? fdt_boot_core(fdt) : -1;
++    uint32_t id;
++
++    if (core < 0 || pnv_fdt_u32(fdt, core, "ibm,chip-id", &id))
++        return ~0ULL;
++    return id;
++}
++
+ /*
+  * The bus frequency of the 970-class tree. A G5 gives its processor bus
+  * clock as the root's clock-frequency and the CPU's bus-frequency
+@@ -257,7 +270,8 @@ powernv_tree970_cpus(void)
+ }
+ 
+ /* append one bank of the 970-class /memory reg: two address cells, one
+-   size cell (Part2.of 112166-112211, encode-2ints and encode-int) */
++   size cell (Part2.of 112166-112211, encode-2ints and encode-int); only
++   count its pieces when reg is NULL */
+ static int
+ add_bank(uint32_t *reg, int n, int max, uint64_t base, uint64_t size)
+ {
+@@ -265,9 +279,11 @@ add_bank(uint32_t *reg, int n, int max, uint64_t base, uint64_t size)
+     while (size && n < max) {
+         uint64_t piece = size > 0x80000000ULL ? 0x80000000ULL : size;
+ 
+-        reg[3 * n] = base >> 32;
+-        reg[3 * n + 1] = (uint32_t)base;
+-        reg[3 * n + 2] = (uint32_t)piece;
++        if (reg) {
++            reg[3 * n] = base >> 32;
++            reg[3 * n + 1] = (uint32_t)base;
++            reg[3 * n + 2] = (uint32_t)piece;
++        }
+         n++;
+         base += piece;
+         size -= piece;
+@@ -279,36 +295,19 @@ add_bank(uint32_t *reg, int n, int max, uint64_t base, uint64_t size)
+     return n;
+ }
+ 
+-static uint64_t
+-fdt_cells(const unsigned char *p, uint32_t cells)
+-{
+-    uint64_t v = 0;
+-
+-    while (cells--) {
+-        v = (v << 32) | ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+-            ((uint32_t)p[2] << 8) | p[3];
+-        p += 4;
+-    }
+-    return v;
+-}
+-
+ /*
+  * /memory (Part2.of 35238-35250: name and device_type memory; reg made by
+  * make-memory-"reg" with two address cells and one size cell) with the
+  * RAM of skiboot's memory nodes: every (address, size) pair of the reg of
+  * each root child with device_type "memory", in skiboot's root cells, in
+- * address order. Without a tree, the entry table's ram_size from 0.
++ * address order. Without a tree, the entry table's ram_size from 0. This
++ * writes them to reg, or only counts them when reg is NULL.
+  */
+-/* 4 TiB in pieces of 2 GiB; what goes past them is named on the console */
+-#define TREE970_MAX_BANKS	2048
+-
+-void
+-powernv_tree970_memory(void)
++static int
++memory_pieces(const void *fdt, uint32_t *reg, int max)
+ {
+-    static uint32_t reg[3 * TREE970_MAX_BANKS];
+-    const void *fdt = powernv_fdt();
+-    uint32_t ac = 2, sc = 2, tmp[3];
+-    int root, m, len, n = 0, i, j;
++    uint32_t ac = 2, sc = 2;
++    int root, m, len, n = 0;
+     const unsigned char *p;
+ 
+     if (fdt) {
+@@ -322,14 +321,33 @@ powernv_tree970_memory(void)
+                 continue;
+             for (; len >= (int)(4 * (ac + sc)); len -= 4 * (ac + sc),
+                  p += 4 * (ac + sc))
+-                n = add_bank(reg, n, TREE970_MAX_BANKS, fdt_cells(p, ac),
+-                             fdt_cells(p + 4 * ac, sc));
++                n = add_bank(reg, n, max, pnv_fdt_cells(p, ac),
++                             pnv_fdt_cells(p + 4 * ac, sc));
+         }
+     }
+     if (!n) {
+-        printk("tree970: no memory in a skiboot tree, ram_size from 0\n");
+-        n = add_bank(reg, 0, TREE970_MAX_BANKS, 0, powernv_table.ram_size);
++        if (!reg)
++            printk("tree970: no memory in a skiboot tree, ram_size from 0\n");
++        n = add_bank(reg, 0, max, 0, powernv_table.ram_size);
++    }
++    return n;
++}
++
++void
++powernv_tree970_memory(void)
++{
++    const void *fdt = powernv_fdt();
++    uint32_t *reg, tmp[3];
++    int n, i, j;
++
++    /* counted first, then listed */
++    n = memory_pieces(fdt, NULL, 0x7fffffff);
++    reg = malloc(n * 12);
++    if (!reg) {
++        printk("tree970: no room for %d pieces of memory\n", n);
++        return;
+     }
++    memory_pieces(fdt, reg, n);
+ 
+     /* address order */
+     for (i = 1; i < n; i++) {
+@@ -343,6 +361,7 @@ powernv_tree970_memory(void)
+         }
+     }
+     set_property(find_dev("/memory"), "reg", (char *)reg, n * 12);
++    free(reg);
+     printk("tree970: /memory, %d bank(s)\n", n);
+ }
+ 
+@@ -368,7 +387,7 @@ copy_reg(const void *fdt, int node, phandle_t ph)
+         return;
+     for (; len >= (int)(4 * (ac + sc)); len -= 4 * (ac + sc),
+          p += 4 * (ac + sc)) {
+-        uint64_t base = fdt_cells(p, ac), size = fdt_cells(p + 4 * ac, sc);
++        uint64_t base = pnv_fdt_cells(p, ac), size = pnv_fdt_cells(p + 4 * ac, sc);
+ 
+         if (size) {
+             n = add_bank(reg, n, TREE970_MAX_REG, base, size);

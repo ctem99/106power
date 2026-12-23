@@ -1,0 +1,36 @@
+A program's 32-byte dcbz on a POWER8, the trap. dcbz clears 128 bytes there and nothing makes it clear 32 as HID5 of a 970 does.
+Patch 0402 puts another word in its place before a program executes it: primary opcode 5 for the 31, everything else as it was.
+Primary opcodes 1, 5 and 6 are illegal (Power ISA 2.07B, Appendix D of the Book Appendices, p. 1367), and an illegal instruction
+has no effect but the interrupt (Book I 1.7.2, p. 21); it comes at 0xE40 (Book III-S 6.5.18, p. 963), which patch 0301 brings to
+Emulate64. There the word becomes dcbz again and goes the way of one that took an alignment interrupt: the 32 bytes are stored
+through the program's own translation, and a page that refuses them gives the fault of the store.
+All of the change to the trap path is the piece before a64NotDcbz32.
+--- a/osfmk/ppc/Emulate64.s
++++ b/osfmk/ppc/Emulate64.s
+@@ -84,6 +84,26 @@ LEXT(Emulate64)
+ a64HandleProgramInt:
+         rlwinm.	r0,r29,0,SRR1_PRG_ILL_INS_BIT,SRR1_PRG_ILL_INS_BIT	// illegal opcode?
+         beq		a64PassAlong					// No, must have been trap or priv violation etc
++
++// A program's 32-byte dcbz, which this processor would do to 128 bytes: pmap.c has put primary opcode 5 for its 31.
++// The word read here may again be the true one, when the page was written since.
++
++        rlwinm	r5,r20,0,21,10					// all but the registers' two fields
++        rlwinm	r6,r29,0,MSR_PR_BIT,MSR_PR_BIT	// was it a program?
++        xoris	r3,r5,0x1400					// opcode 5 gone...
++        xoris	r4,r5,0x7C00					// ...or opcode 31
++        cmplwi	cr0,r3,0x07EC					// the replaced word?
++        cmplwi	cr1,r4,0x07EC					// the true one?
++        cmplwi	cr4,r6,0
++        cror	cr0_eq,cr0_eq,cr1_eq
++        crandc	cr0_eq,cr0_eq,cr4_eq			// only of a program
++        bne++	a64NotDcbz32
++        rlwinm	r20,r20,0,6,31					// make it dcbz again
++        oris	r20,r20,0x7C00
++        crset	kAlignment						// and do it as after an alignment exception
++        b		a64GotInstruction
++
++a64NotDcbz32:
+         rlwinm	r3,r20,6,26,31					// right justify opcode field (bits 0-5)
+         rlwinm	r4,r20,31,22,31					// right justify extended opcode field (bits 21-30)
+         cmpwi	cr0,r3,31						// X-form?

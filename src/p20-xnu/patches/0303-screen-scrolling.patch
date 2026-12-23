@@ -1,0 +1,98 @@
+The scrolling routine saves its registers in a 64-bit frame and takes 64-bit addresses.
+--- a/osfmk/console/ppc/video_scroll.s
++++ b/osfmk/console/ppc/video_scroll.s
+@@ -38,6 +38,10 @@
+ #include <ppc/asm.h>
+ #include <ppc/proc_reg.h>
+ 
++/* The 64-bit frame: back chain, CR, LR, two reserved, TOC (8 bytes each), room for 8 arguments */
++#define VS_FRAME	112
++#define VS_LR_SAVE	16
++
+ /*
+  * void video_scroll_up(unsigned long start,
+  *		        unsigned long end,
+@@ -49,15 +53,15 @@ ENTRY(video_scroll_up, TAG_NO_FRAME_USED)
+ 			mfmsr	r0									/* Get the MSR */
+ 			mflr	r6									/* Get the LR */
+ 			ori		r7,r0,1<<(31-MSR_FP_BIT)			/* Turn on floating point */
+-			stwu	r1,-(FM_SIZE+16)(r1)				/* Get space for a couple of registers on stack */
++			stdu	r1,-(VS_FRAME+16)(r1)				/* Get space for a couple of registers on stack */
+ 			rlwinm	r7,r7,0,MSR_EE_BIT+1,MSR_EE_BIT-1	/* Turn off interrupts */
+-			stw		r6,(FM_SIZE+16+FM_LR_SAVE)(r1)		/* Save the return */
++			std		r6,(VS_FRAME+16+VS_LR_SAVE)(r1)		/* Save the return */
+ 			
+ 			mtmsr	r7									/* Turn on FPU */
+ 			isync										/* Wait for it */
+ 			
+-vsufpuon1:	stfd	f0,(FM_SIZE+0)(r1)					/* Save one register */
+-			stfd	f1,(FM_SIZE+8)(r1)					/* and the second */
++vsufpuon1:	stfd	f0,(VS_FRAME+0)(r1)					/* Save one register */
++			stfd	f1,(VS_FRAME+8)(r1)					/* and the second */
+ 
+ /* ok, now we can use the FPU registers to do some fast copying
+  */
+@@ -70,7 +74,7 @@ vsufpuon1:	stfd	f0,(FM_SIZE+0)(r1)					/* Save one register */
+ 			
+ 			stfd	f0,	0(r5)
+ 		
+-			cmpl	cr0,	r3,	r4
++			cmpld	cr0,	r3,	r4
+ 		
+ 			stfd	f1,	8(r5)
+ 		
+@@ -78,9 +82,9 @@ vsufpuon1:	stfd	f0,(FM_SIZE+0)(r1)					/* Save one register */
+ 		
+ 			blt+	cr0,	.L_vscr_up_loop
+ 
+-			lfd		f0,(FM_SIZE+0)(r1)					/* Load back one register */
+-			lfd		f1,(FM_SIZE+8)(r1)					/* and the second */
+-			lwz		r1,0(r1)							/* Pop the stack */
++			lfd		f0,(VS_FRAME+0)(r1)					/* Load back one register */
++			lfd		f1,(VS_FRAME+8)(r1)					/* and the second */
++			ld		r1,0(r1)							/* Pop the stack */
+ 		
+ 			mtmsr	r0									/* Turn off FPU again */
+ 			isync										/* Wait for it */
+@@ -102,15 +106,15 @@ ENTRY(video_scroll_down, TAG_NO_FRAME_USED)
+ 			mfmsr	r0									/* Get the MSR */
+ 			mflr	r6									/* Get the LR */
+ 			ori		r7,r0,1<<(31-MSR_FP_BIT)			/* Turn on floating point */
+-			stwu	r1,-(FM_SIZE+16)(r1)				/* Get space for a couple of registers on stack */
++			stdu	r1,-(VS_FRAME+16)(r1)				/* Get space for a couple of registers on stack */
+ 			rlwinm	r7,r7,0,MSR_EE_BIT+1,MSR_EE_BIT-1	/* Turn off interrupts */
+-			stw		r6,(FM_SIZE+16+FM_LR_SAVE)(r1)		/* Save the return */
++			std		r6,(VS_FRAME+16+VS_LR_SAVE)(r1)		/* Save the return */
+ 			
+ 			mtmsr	r7									/* Turn on FPU */
+ 			isync										/* Wait for it */
+ 			
+-vsdfpuon1:	stfd	f0,(FM_SIZE+0)(r1)					/* Save one register */
+-			stfd	f1,(FM_SIZE+8)(r1)					/* and the second */
++vsdfpuon1:	stfd	f0,(VS_FRAME+0)(r1)					/* Save one register */
++			stfd	f1,(VS_FRAME+8)(r1)					/* and the second */
+ 
+ /* ok, now we can use the FPU registers to do some fast copying	 */
+ 
+@@ -122,7 +126,7 @@ vsdfpuon1:	stfd	f0,(FM_SIZE+0)(r1)					/* Save one register */
+ 			
+ 			stfd	f0,	-16(r5)
+ 		
+-			cmpl	cr0,	r3,	r4
++			cmpld	cr0,	r3,	r4
+ 		
+ 			stfd	f1,	-8(r5)
+ 		
+@@ -131,9 +135,9 @@ vsdfpuon1:	stfd	f0,(FM_SIZE+0)(r1)					/* Save one register */
+ 			bgt+	cr0,	.L_vscr_down_loop
+ 		
+ 
+-			lfd		f0,(FM_SIZE+0)(r1)					/* Load back one register */
+-			lfd		f1,(FM_SIZE+8)(r1)					/* and the second */
+-			lwz		r1,0(r1)							/* Pop the stack */
++			lfd		f0,(VS_FRAME+0)(r1)					/* Load back one register */
++			lfd		f1,(VS_FRAME+8)(r1)					/* and the second */
++			ld		r1,0(r1)							/* Pop the stack */
+ 		
+ 			mtmsr	r0									/* Turn off FPU again */
+ 			isync										/* Wait for it */

@@ -1,0 +1,312 @@
+What a POWER8 has more of a thread than a 970: PPR, AMR, PURR and the second halves of VSR 0 to 31. They get their places in the
+savearea at once, so that its layout and the entry and exit of the kernel change once. Nothing that was there moves and no size
+changes: closed kexts and the assembler count on both. The places were unused words:
+  save_ppr      0x1E0  the general savearea    the thread's priority, SPR 896
+  save_amr      0x1E8                          the storage keys it has closed, SPR 29, of which a program reaches its part as SPR 13
+  save_purr     0x1F0                          PURR, SPR 309, when the kernel was entered; its value when the kernel was last left is
+                                               in the processor's block, exitPurr, so that the difference is what ran outside
+  save_vsrvalid 0x07C  the floating-point one  not 0 when save_vsrlow holds a thread's registers. 0 wherever one is filled now:
+  save_vsrlow   0x180  (32 doublewords)        VSX is off for programs (0301), only the FPRs are saved
+A savearea is copied whole behind its header (machine_thread_dup for fork, act_thread_csave), so a child has its parent's. A signal's
+handler runs with what the program had and what it changes stays. thread_get_state and thread_set_state know nothing of them.
+exec, a new thread and a kernel stack start at medium priority with every key open; save_get gives out saveareas uncleared, so
+that is written.
+PPR and AMR are taken over at every interruption that gets a savearea, put back at every return through one, and by that at every
+switch of threads, which is both. The kernel itself runs at medium priority with all keys open: a key closed by a program would
+stop its copyin and copyout as well. Power ISA 2.07B: mtspr and mfspr of PPR are not privileged and set 001 to 100, very low to
+medium, for a program (Book II 3.1, p. 757; Book III-S 4.3.5, p. 872 f.); a value that is not allowed changes nothing. Two bits of AMR
+to a key, the first forbids stores, the second loads; with translation off no key counts (Book III-S 5.7.9, p. 908 ff.), and mtspr AMR
+asks for a context synchronizing instruction before and after (chapter 12, p. 1012): the interruption and the rfid are these.
+Of AMR a program changes what UAMOR has 1s for. All pages have key 0, so that one stays out of its reach: a program that closed it
+would fetch its next operand from nowhere for ever. start.s opens every key and sets UAMOR on each thread that starts or wakes.
+The 970 has none of the four. The pieces at the entry and exit are branched over until patch_table makes the branches no-ops for a
+POWER8 (PatchPower8, 1201). A POWER8 executes 10 instructions more at an entry and 8 at an exit, 12 and 9 for a program with a key
+closed; a 970 executes 1 and 3.
+vmm_fam_exc returns to the program without a savearea and touches none of these registers. The 32-bit entry and exit are as they were.
+--- a/osfmk/ppc/asm.h
++++ b/osfmk/ppc/asm.h
+@@ -187,10 +187,15 @@
+ #define hrmor		313
+ #define hsrr0		314
+ #define hsrr1		315
++#define amr			29
++#define iamr		61
++#define uamor		157
++#define purr		309
+ #define lpcr		318
+ #define lpidr		319
+ #define hmer		336
+ #define hmeer		337
++#define ppr			896
+ 
+ #define ummcra_gp	770
+ #define upmc1_gp	771
+--- a/osfmk/ppc/cswtch.s
++++ b/osfmk/ppc/cswtch.s
+@@ -1847,6 +1847,8 @@
+ //		r11.
+ 
+ fp_store:
++        li      r11,0
++        stw     r11,savevsrvalid(r3)    ; only the FPRs are saved, not the rest of VSR 0 to 31
+             mfsprg	r11,2					; get feature flags
+             mtcrf	0x02,r11				; put cache line size bits in cr6
+             la		r11,savefp0(r3)			; point to 1st line
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -532,7 +532,8 @@
+ 	uint64_t		hvHmer;					/* Every bit a hypervisor maintenance interruption found in HMER */
+ 	uint64_t		hvHmerOff;				/* Those that could not be cleared, turned off in HMEER */
+ 	addr64_t		hvMaintPC;				/* Where the last of them came */
+-	uint32_t		pprsvd0AB0[4];			/* Reserved */
++	uint64_t		exitPurr;				/* PURR when the kernel was last left, POWER8 */
++	uint32_t		pprsvd0AB8[2];		/* Reserved */
+ 	
+ 	unsigned int	pprsvd0AC0[336];		/* Reserved out to next page boundary */
+ /*								   - 1000 */
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -372,6 +372,7 @@
+ 	DECLARE("MAX_CPUS",				MAX_CPUS);
+ 	DECLARE("patcharea", 			offsetof(struct per_proc_info *, patcharea));
+ 	DECLARE("hvR11",				offsetof(struct per_proc_info *, hvR11));
++	DECLARE("exitPurr",	offsetof(struct per_proc_info *, exitPurr));
+ 	DECLARE("hvR12",				offsetof(struct per_proc_info *, hvR12));
+ 	DECLARE("hvCR",				offsetof(struct per_proc_info *, hvCR));
+ 	DECLARE("hvHmer",			offsetof(struct per_proc_info *, hvHmer));
+@@ -1236,6 +1237,9 @@
+ 	DECLARE("savepmc",		offsetof(struct savearea *, save_pmc));
+ 	
+ 	DECLARE("saveinstr",	offsetof(struct savearea *, save_instr));
++	DECLARE("saveppr",	offsetof(struct savearea *, save_ppr));
++	DECLARE("saveamr",	offsetof(struct savearea *, save_amr));
++	DECLARE("savepurr",	offsetof(struct savearea *, save_purr));
+ 
+ 	DECLARE("savexdat0",	offsetof(struct savearea *, save_xdat0));
+ 	DECLARE("savexdat1",	offsetof(struct savearea *, save_xdat1));
+@@ -1275,6 +1279,8 @@
+ 	DECLARE("saver30",		offsetof(struct savearea *, save_r30));
+ 	DECLARE("saver31",		offsetof(struct savearea *, save_r31));
+ 
++	DECLARE("savevsrvalid",	offsetof(struct savearea_fpu *, save_vsrvalid));
++	DECLARE("savevsrlow",	offsetof(struct savearea_fpu *, save_vsrlow));
+ 	DECLARE("savefp0",		offsetof(struct savearea_fpu *, save_fp0));
+ 	DECLARE("savefp1",		offsetof(struct savearea_fpu *, save_fp1));
+ 	DECLARE("savefp2",		offsetof(struct savearea_fpu *, save_fp2));
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -1865,6 +1865,29 @@
+ 			std		r7,saver7(r13)					; Save this one
+ 			mtcrf	0x80,r1							; Put the features flags (that we care about) in the CR
+ 			std		r8,saver8(r13)					; Save this one
++
++;
++;			What a program may have set of a POWER8. The kernel itself runs at medium priority with every key open.
++;			Translation is off, so AMR says nothing about the storage we touch here, and the rfid is what makes it count.
++;			CR5 is free until the trace.
++;
++			.globl	EXT(extPatchP8Entry)
++LEXT(extPatchP8Entry)								; This is patched to a no-op for POWER8
++			b		eEnoP8							; There is no such register...
++
++			mfspr	r8,ppr							; Get the priority we came with
++			or		r2,r2,r2						; We go on at medium
++			std		r8,saveppr(r13)					; Save it
++			mfspr	r8,purr							; Get this thread's share of the core so far
++			std		r8,savepurr(r13)				; Save it
++			mfspr	r8,amr							; Get the keys that are closed
++			cmpldi	cr5,r8,0						; Are there any?
++			std		r8,saveamr(r13)					; Save them
++			beq++	cr5,eEnoP8						; No, almost never...
++			li		r8,0							; Open...
++			mtspr	amr,r8							; ...all of them for us
++eEnoP8:
++
+ 			mtcrf	0x40,r1							; Put the features flags (that we care about) in the CR
+ 			mfsrr0	r6								; Get the interruption SRR0 
+ 			mtcrf	0x20,r1							; Put the features flags (that we care about) in the CR
+@@ -3739,6 +3762,18 @@
+ 
+ noPerfMonRestore64:		
+ 			mfsprg	r30,0							; Get per_proc
++
++			.globl	EXT(extPatchP8Exit)
++LEXT(extPatchP8Exit)								; This is patched to a no-op for POWER8
++			b		eExnoP8							; There is no such register...
++
++			ld		r28,saveamr(r31)				; Get the keys to close
++			mfspr	r29,purr						; Get this thread's share of the core so far
++			cmpldi	r28,0							; Are there any keys?
++			std		r29,exitPurr(r30)				; What the next entry has more is what ran outside the kernel
++			beq++	eExnoP8							; No, all are open already...
++			mtspr	amr,r28							; Close them, from the rfid on
++eExnoP8:
+ 			lwz		r28,savecr(r31)					; Get CR to restore
+ 			ld		r29,savexer(r31)				; Get XER to restore
+ 			mtcr	r28								; Restore the CR
+@@ -3750,6 +3785,10 @@
+ 			mtctr	r29								; Restore the CTR
+ 			ld		r29,saver31(r31)				; Get R31
+ 			mtspr	hsprg0,r28						; Save R30 for later
++			ld		r28,saveppr(r31)				; Get the priority to go back to
++			.globl	EXT(extPatchP8Ppr)
++LEXT(extPatchP8Ppr)									; This is patched to mtspr ppr,r28 for POWER8
++			nop										; There is no such register
+ 			ld		r28,saver28(r31)				; Restore R28			
+ 			mtsprg	3,r29							; Save R31 for later
+ 			ld		r29,saver29(r31)				; Restore R29
+--- a/osfmk/ppc/pcb.c
++++ b/osfmk/ppc/pcb.c
+@@ -251,6 +251,9 @@
+ 	sv->save_vscr[1] = 0x00000000;					
+ 	sv->save_vscr[2] = 0x00000000;					
+ 	sv->save_vscr[3] = 0x00010000;							/* Disable java mode and clear saturated */
++	sv->save_ppr = PPR_MEDIUM;							/* Medium priority */
++	sv->save_amr = 0;									/* No storage key closed */
++	sv->save_purr = 0;									/* Not entered yet */
+ 	
+     return(KERN_SUCCESS);
+ }
+@@ -552,6 +555,9 @@
+   sv->save_fpscr = 0;									/* Clear all floating point exceptions */
+   sv->save_vrsave = 0;								/* Set the vector save state */
+   sv->save_vscr[3] = 0x00010000;						/* Supress java mode */
++	sv->save_ppr = PPR_MEDIUM;							/* Medium priority */
++	sv->save_amr = 0;									/* No storage key closed */
++	sv->save_purr = 0;									/* Not entered yet */
+   *(CAST_DOWN(int *, sv->save_r1)) = 0;
+ 
+   thread->machine.ksp = 0;			      
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -86,6 +86,9 @@
+ extern unsigned int uft_nop_if_32bit;
+ extern unsigned int uft_uaw_nop_if_32bit;
+ extern unsigned int uft_cuttrace;
++extern unsigned int extPatchP8Entry;
++extern unsigned int extPatchP8Exit;
++extern unsigned int extPatchP8Ppr;
+ 
+ int forcenap = 0;
+ int wcte = 0;				/* Non-cache gather timer disabled */
+@@ -116,6 +119,9 @@
+ 	{&uft_nop_if_32bit,		0x60000000,	PATCH_FEATURE,		PatchExt32},
+ 	{&uft_uaw_nop_if_32bit,	0x60000000,	PATCH_FEATURE,		PatchExt32},
+ 	{&uft_cuttrace,			0x60000000,	PATCH_FEATURE,		PatchExt32},
++	{&extPatchP8Entry,		0x60000000, PATCH_FEATURE, PatchPower8},
++	{&extPatchP8Exit,		0x60000000, PATCH_FEATURE, PatchPower8},
++	{&extPatchP8Ppr,		0x7f80e3a6, PATCH_FEATURE, PatchPower8},	/* mtspr ppr,r28 */
+     {NULL,                  0x00000000, PATCH_END_OF_TABLE, 0}
+ 	};
+ 
+--- a/osfmk/ppc/savearea.h
++++ b/osfmk/ppc/savearea.h
+@@ -154,7 +154,10 @@
+ 	unsigned int	save_fpscr;
+     unsigned int	save_1d8[2];
+                                                 /* offset 0x1E0 */
+-	unsigned int	save_1E0[8];
++	uint64_t        save_ppr;                   /* 1E0 POWER8: PPR, the program's priority */
++	uint64_t        save_amr;                   /* 1E8 POWER8: AMR, the storage keys it has closed */
++	uint64_t        save_purr;                  /* 1F0 POWER8: PURR when the kernel was entered */
++	unsigned int    save_1F8[2];
+                                                 /* offset 0x200 - keep on 128 byte bndry */
+     uint32_t        save_pmc[8]; 
+     uint64_t        save_mmcr0;					/* offset 0x220 */
+@@ -178,7 +181,8 @@
+ 
+ 	savearea_comm	save_hdr;					/* Stuff common to all saveareas */
+ 
+-	unsigned int	save_060[8];				/* Fill 32 bytes */
++	unsigned int    save_060[7];                /* Fill 28 bytes */
++	unsigned int    save_vsrvalid;              /* 07C POWER8: not 0 when save_vsrlow holds the thread's; no one sets it yet */
+ 												/* offset 0x0080 */
+ 	double			save_fp0;
+ 	double			save_fp1;
+@@ -220,14 +224,7 @@
+ 	double			save_fp30;
+ 	double			save_fp31;
+ 												/* offset 0x180 */
+-	unsigned int	save_180[8];
+-	unsigned int	save_1A0[8];
+-	unsigned int	save_1C0[8];
+-	unsigned int	save_1E0[8];
+-	unsigned int	save_200[8];
+-	unsigned int	save_220[8];
+-	unsigned int	save_240[8];
+-	unsigned int	save_260[8];
++	uint64_t        save_vsrlow[32];            /* POWER8: doubleword 1 of VSR 0 to 31, whose doubleword 0 is the FPR above */
+ 
+ 												/* offset 0x280 */
+ } savearea_fpu;
+@@ -284,6 +281,8 @@
+ 												/* offset 0x280 */
+ } savearea_vec;
+ #pragma pack()
++
++#define PPR_MEDIUM  0x0010000000000000ULL     /* PPR with the priority a program starts with */
+ #endif /* MACH_KERNEL_PRIVATE || BSD_KERNEL_PRIVATE */
+ 
+ #ifdef	MACH_KERNEL_PRIVATE
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -426,7 +426,18 @@
+ 			mtmsr	r0
+ 			isync
+ 
+-noVector:
++noVector:	rlwinm.	r0,r17,0,pfPower8b,pfPower8b		; Has it storage keys and are we their master?
++			beq-	noKeys								; Only a POWER8...
++
++			li		r0,0								; Every key is open...
++			mtspr	amr,r0								; ...to loads and stores, whatever ran here before us
++			mtspr	iamr,r0								; ...and to instructions
++			li		r0,-1								; A program may close and open keys 1 to 31, but
++			rldicl	r0,r0,0,2							; not 0, which is that of every page we map
++			mtspr	uamor,r0
++			isync
++
++noKeys:
+ 			bl		EXT(cacheInit)						; Initializes all caches (including the TLB)
+ 
+ 			bt		bootCPU,run32					
+--- a/osfmk/ppc/status.c
++++ b/osfmk/ppc/status.c
+@@ -888,6 +888,7 @@
+ 				fsv->save_hdr.save_act = thread;
+ 				fsv->save_hdr.save_prev = 0;				/* Mark no more */
+ 				fsv->save_hdr.save_level = 0;				/* Mark user state */
++				fsv->save_vsrvalid = 0;									/* Only the FPRs come */
+ 				
+ 				if(!thread->machine.curctx->FPUsave) thread->machine.curctx->FPUsave = fsv;	/* If no floating point, chain us first */
+ 				else {
+@@ -1012,6 +1013,9 @@
+ 	sv->save_vscr[1] = 0x00000000;					
+ 	sv->save_vscr[2] = 0x00000000;					
+ 	sv->save_vscr[3] = 0x00010000;					/* Disable java mode and clear saturated */
++	sv->save_ppr = PPR_MEDIUM;							/* Medium priority */
++	sv->save_amr = 0;									/* No storage key closed */
++	sv->save_purr = 0;									/* Not entered yet */
+ 
+     return  KERN_SUCCESS;
+ }
+@@ -1148,6 +1152,9 @@
+ 	sv->save_vscr[1] = 0x00000000;					
+ 	sv->save_vscr[2] = 0x00000000;					
+ 	sv->save_vscr[3] = 0x00010000;					/* Disable java mode and clear saturated */
++	sv->save_ppr = PPR_MEDIUM;							/* Medium priority */
++	sv->save_amr = 0;									/* No storage key closed */
++	sv->save_purr = 0;									/* Not entered yet */
+ 	
+ 	return sv;										/* Bye bye... */
+ }
+--- a/osfmk/ppc/vmachmon_asm.s
++++ b/osfmk/ppc/vmachmon_asm.s
+@@ -579,6 +579,7 @@
+ 			stw		r26,SAVact(r3)				; Save our activation
+ 			li		r0,0						; Get a zero
+ 			stb		r7,SAVflags+2(r3)			; Set that this is floating point
++			stw		r0,savevsrvalid(r3)					; There are only the FPRs
+ 			stw		r0,SAVprev+4(r3)			; Clear the back chain
+ 			stw		r0,SAVlevel(r3)				; We are always at level 0 (user state)
+ 			

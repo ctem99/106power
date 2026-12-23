@@ -1,0 +1,91 @@
+Pointers that go through cpu_signal, cpu_broadcast and dbgTrace keep their 64 bits. Only the declarations and the callers
+outside osfmk/ppc are changed: the definitions in osfmk/ppc follow with the rest of that folder, which no longer compiles
+until they do.
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -1194,8 +1194,8 @@ ipc_kmsg_get(
+ 
+ #ifdef ppc
+ 	if(trcWork.traceMask) dbgTrace(0x1100, (unsigned int)kmsg->ikm_header->msgh_id, 
+-		(unsigned int)kmsg->ikm_header->msgh_remote_port, 
+-		(unsigned int)kmsg->ikm_header->msgh_local_port, 0); 
++		(uintptr_t)kmsg->ikm_header->msgh_remote_port, 
++		(uintptr_t)kmsg->ikm_header->msgh_local_port, 0); 
+ #endif
+ 
+ #if CONFIG_MACF_MACH
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -361,7 +361,7 @@ host_statistics(
+ 		if (original_count >= HOST_VM_INFO_REV1_COUNT) {
+ 			/* rev1 added "purgeable" info */
+ 			stat32->purgeable_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purgeable_count);
+-			stat32->purges = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purged_count);
++			stat32->purges = (natural_t) VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purged_count);
+ 			*count = HOST_VM_INFO_REV1_COUNT;
+ 		}
+ 
+@@ -502,7 +502,7 @@ host_statistics64(
+ 		
+ 			/* rev1 added "purgable" info */
+ 			stat->purgeable_count = vm_page_purgeable_count;
+-			stat->purges = vm_page_purged_count;
++			stat->purges = (natural_t) vm_page_purged_count;
+ 		
+ 			/* rev2 added "speculative" info */
+ 			stat->speculative_count = vm_page_speculative_count;
+--- a/osfmk/pmc/pmc.c
++++ b/osfmk/pmc/pmc.c
+@@ -1006,12 +1006,12 @@ static void pmc_internal_reservation_broadcast(pmc_reservation_t reservation, vo
+ 					if (cores[ii] == (uint32_t)cpu_number()) {
+ 						action_func(reservation);
+ 					} else {
+-						cpu_signal(cores[ii], SIGPcall, (uint32_t)action_func, (uint32_t)reservation);
++						cpu_signal(cores[ii], SIGPcall, (uintptr_t)action_func, (uintptr_t)reservation);
+ 					}
+ 				}
+ 			} else {
+ 				uint32_t sync;
+-				cpu_broadcast(&sync, (void (*)(uint32_t))action_func, (uint32_t)reservation);
++				cpu_broadcast(&sync, (void (*)(uintptr_t))action_func, (uintptr_t)reservation);
+ 				action_func(reservation);
+ 			}
+ #else
+--- a/osfmk/ppc/Firmware.h
++++ b/osfmk/ppc/Firmware.h
+@@ -61,7 +61,7 @@ void fwEmMck(unsigned int, unsigned int, unsigned int, unsigned int, unsigned in
+ void fwSCOM(scomcomm *);	/* Read/Write SCOM */ 
+ void setPmon(unsigned int, unsigned int);	/* Set perf mon stuff */ 
+ 
+-extern void dbgTrace(unsigned int id, unsigned int item1, unsigned int item2, unsigned int item3, unsigned int item4);
++extern void dbgTrace(unsigned int id, uintptr_t item1, uintptr_t item2, uintptr_t item3, uintptr_t item4);
+ #if 0		/* (TEST/DEBUG) - eliminate inline */
+ extern __inline__ void dbgTrace(unsigned int id, unsigned int item1, unsigned int item2, unsigned int item3, unsigned int item4) {
+  
+--- a/osfmk/ppc/cpu_internal.h
++++ b/osfmk/ppc/cpu_internal.h
+@@ -46,8 +46,8 @@ extern void						cpu_init(
+ extern kern_return_t			cpu_signal(
+ 										int				target,
+ 										int				signal,
+-										unsigned int	p1,
+-										unsigned int	p2);
++										uintptr_t		p1,
++										uintptr_t		p2);
+ 
+ #define SIGPast			0		/* Requests an ast on target processor */
+ #define SIGPcpureq		1		/* Requests CPU specific function */
+--- a/osfmk/ppc/machine_cpu.h
++++ b/osfmk/ppc/machine_cpu.h
+@@ -42,9 +42,9 @@ extern void	cpu_doshutdown(
+ extern void	cpu_signal_handler(
+ 	void);
+ 
+-typedef void (*broadcastFunc) (uint32_t);
++typedef void (*broadcastFunc) (uintptr_t);
+ 
+-int32_t cpu_broadcast(uint32_t *, broadcastFunc, uint32_t);
++int32_t cpu_broadcast(uint32_t *, broadcastFunc, uintptr_t);
+ 
+ #define cpu_pause()		/* Not for this architecture */
+ 

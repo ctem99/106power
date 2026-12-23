@@ -1,0 +1,11 @@
+/usr/local/bin/dcbz clear
+/usr/local/bin/dcbz fault
+/usr/local/bin/dcbz made
+/usr/local/bin/dcbz file
+/usr/local/bin/dcbz shared
+/usr/local/bin/dcbz64 clear
+/usr/local/bin/dcbz64 fault
+/usr/local/bin/dcbz64 made
+/usr/local/bin/dcbz64 file
+/usr/local/bin/dcbz64 shared
+/usr/local/bin/dcbz clear

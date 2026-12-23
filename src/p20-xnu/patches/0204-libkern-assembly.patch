@@ -1,0 +1,135 @@
+bcmp and memcmp compare lengths of 64 bits. strlen: cntlzw counts in the low word, and the high word is cleared before it is
+added to an address. OSAddAtomicLong was the 32-bit routine under another name; it and OSAddAtomic64 are ldarx and stdcx.
+A back trace follows frames of 64 bits.
+--- a/libkern/gen/OSAtomicOperations.c
++++ b/libkern/gen/OSAtomicOperations.c
+@@ -147,7 +147,7 @@ UInt32	OSBitXorAtomic(UInt32 mask, volatile UInt32 * value)
+ static Boolean OSCompareAndSwap8(UInt8 oldValue8, UInt8 newValue8, volatile UInt8 * value8)
+ {
+ 	UInt32				mask		= 0x000000ff;
+-	UInt32				alignment	= (UInt32)((unsigned long) value8) & (sizeof(UInt32) - 1);
++	UInt32				alignment	= (UInt32)((unsigned long) value8 & (sizeof(UInt32) - 1));
+ 	UInt32				shiftValues = (24 << 24) | (16 << 16) | (8 << 8);
+ 	int					shift		= (UInt32) *(((UInt8 *) &shiftValues) + alignment);
+ 	volatile UInt32 *	value32		= (volatile UInt32 *) ((uintptr_t)value8 - alignment);
+@@ -251,7 +251,7 @@ UInt8	OSBitXorAtomic8(UInt32 mask, volatile UInt8 * value)
+ static Boolean OSCompareAndSwap16(UInt16 oldValue16, UInt16 newValue16, volatile UInt16 * value16)
+ {
+ 	UInt32				mask		= 0x0000ffff;
+-	UInt32				alignment	= (UInt32)((unsigned long) value16) & (sizeof(UInt32) - 1);
++	UInt32				alignment	= (UInt32)((unsigned long) value16 & (sizeof(UInt32) - 1));
+ 	UInt32				shiftValues = (16 << 24) | (16 << 16);
+ 	UInt32				shift		= (UInt32) *(((UInt8 *) &shiftValues) + alignment);
+ 	volatile UInt32 *	value32		= (volatile UInt32 *) (((unsigned long) value16) - alignment);
+--- a/libkern/gen/OSDebug.cpp
++++ b/libkern/gen/OSDebug.cpp
+@@ -186,7 +186,6 @@ unsigned OSBacktrace(void **bt, unsigned maxAddrs)
+ 
+ #if __ppc__
+     vm_offset_t stackptr, stackptr_prev;
+-    const vm_offset_t * const mem = (vm_offset_t *) 0;
+     unsigned i = 0;
+ 
+     __asm__ volatile("mflr %0" : "=r" (stackptr)); 
+@@ -196,15 +195,16 @@ unsigned OSBacktrace(void **bt, unsigned maxAddrs)
+     for ( ; i < maxAddrs; i++) {
+ 	// Validate we have a reasonable stackptr
+ 	if ( !(minstackaddr <= stackptr && stackptr < maxstackaddr)
+-	|| (stackptr & 3))
++	|| (stackptr & (sizeof(vm_offset_t) - 1)))
+ 	    break;
+ 
+ 	stackptr_prev = stackptr;
+-	stackptr = mem[stackptr_prev >> 2];
++	stackptr = *(vm_offset_t *) stackptr_prev;
+ 	if ((stackptr - stackptr_prev) > 8 * 1024)	// Sanity check
+ 	    break;
+ 
+-	vm_offset_t addr = mem[(stackptr >> 2) + 2]; 
++	// The caller's LR is the third word of the frame, in both ABIs
++	vm_offset_t addr = ((vm_offset_t *) stackptr)[2];
+ 	if ((addr & 3) || (addr < 0x8000))	// More sanity checks
+ 	    break;
+ 	bt[i] = (void *) addr;
+--- a/libkern/ppc/OSAtomic.s
++++ b/libkern/ppc/OSAtomic.s
+@@ -93,7 +93,6 @@ SInt32	OSAddAtomic(SInt32 amount, SInt32 * value)
+ */
+ 
+     ENTRY	_OSAddAtomic
+-    ENTRY	_OSAddAtomicLong
+ 
+     mr		r5,r3		/* Save the increment */
+ .L_AAretry:
+@@ -102,3 +101,21 @@ SInt32	OSAddAtomic(SInt32 amount, SInt32 * value)
+     stwcx.	r6, 0, r4	/* Try to save the new value */
+     bne-	.L_AAretry	/* Didn't get it, try again... */
+     blr				/* Return the original value */
++
++/*
++long	OSAddAtomicLong(long amount, long * value)
++SInt64	OSAddAtomic64(SInt64 amount, SInt64 * value)
++*/
++
++    .align	5
++
++    ENTRY	_OSAddAtomicLong
++    ENTRY	_OSAddAtomic64
++
++    mr		r5,r3		/* Save the increment */
++.L_AALretry:
++    ldarx	r3, 0, r4	/* Grab the area value */
++    add		r6, r3, r5	/* Add the value */
++    stdcx.	r6, 0, r4	/* Try to save the new value */
++    bne-	.L_AALretry	/* Didn't get it, try again... */
++    blr				/* Return the original value */
+--- a/libkern/ppc/bcmp.s
++++ b/libkern/ppc/bcmp.s
+@@ -42,7 +42,7 @@
+ 	.globl	EXT(bcmp)
+ LEXT(bcmp)
+ 
+-	cmpwi	cr1,r5,6		; six chars long?
++	cmpldi	cr1,r5,6		; six chars long?
+ 	mr	r6,r3			; copy LHS ptr so we can use r3 as result
+ 	mr.	r3,r5			; test length and move to r3
+ 	bgt	cr1,Llong		; more than 6 chars long
+@@ -61,7 +61,7 @@ LEXT(bcmp)
+ 
+ 	; handle long strings
+ Llong:
+-	srwi	r0,r5,2			; r0 = word len
++	srdi	r0,r5,2			; r0 = word len
+ 	mtctr	r0			; set up for loop
+ Llongloop:
+ 	lwz	r8,0(r6)		; next 4 bytes from LHS
+--- a/libkern/ppc/memcmp.s
++++ b/libkern/ppc/memcmp.s
+@@ -43,7 +43,7 @@
+ 	.globl	EXT(memcmp)
+ LEXT(memcmp)
+ 
+-	cmpwi	cr1,r5,6		; six is the most common length
++	cmpldi	cr1,r5,6		; six is the most common length
+ 	mr	r6,r3			; we want to use r3 for compare result
+ 	mr.	r3,r5			; test length for 0
+ 	bgt	cr1,Llong		; handle long strings
+@@ -76,7 +76,7 @@ Ldifferent:
+ 
+ 	; handle long strings
+ Llong:
+-	srwi	r0,r5,2			; r0 = word length
++	srdi	r0,r5,2			; r0 = word length
+ 	mtctr	r0			; set up for loop
+ Llongloop:
+ 	lwz	r8,0(r6)		; next 4 bytes from LHS
+--- a/libkern/ppc/strlen.s
++++ b/libkern/ppc/strlen.s
+@@ -63,6 +63,7 @@ Llentry:
+ 	subi	r3,r3,0x04		; pre-decrement r3 for the lwzu
+ 	ori	r5,r5,lo16(0xFEFEFEFF)	; r5=0xFEFEFEFF
+ 	ori	r6,r6,lo16(0x80808080)	; r6=0x80808080
++	clrldi	r6,r6,32		; lis extended its sign: keep the test to the low word
+ 
+ LLoop:
+ 	lwzu	r8,4(r3)		; get the first 4 bytes and increment address
