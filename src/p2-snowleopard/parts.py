@@ -20,7 +20,8 @@ Architectures come from the fat header, never from lipo, which leaves the ppc sl
 
 link prints one finding per line and exits 1 when there is one, 0 when there is none, 2 on an error:
   undefined SYMBOL [-> METHOD]   neither the build's ppc kernel nor its kexts nor the kexts named beside KEXT define it. A
-         symbol that 10.5.8's kext of the same identifier leaves unresolved on 10.5.8 itself is left out. For a pad slot
+         symbol that 10.5.8's kext of the same identifier leaves unresolved on 10.5.8 itself is left out for a KEXT of one
+         of the four systems, not for one given by its path. For a pad slot
          (_RESERVED<Class><n>) of a kernel class, METHOD is what the build's kernel has in that slot of the class's vtable.
          The builds' linker, kxld, repoints a vtable entry that is undefined to the parent's method (xnu-1456.1.26
          libkern/kxld/kxld_vtable.c, kxld_vtable_patch, step 6), so a pad slot alone does not stop a load.
@@ -462,7 +463,8 @@ def link(media, kext, build, beside=()):
     kexts = dict(system.kexts)
     kexts.update({k.identifier: k for k in beside})
     twin = base.kexts.get(kext.identifier)
-    known = unresolved(twin, base) if twin and twin.object() else set()
+    shipped = os.path.abspath(kext.path).startswith(os.path.abspath(media.folder) + os.sep)
+    known = unresolved(twin, base) if shipped and twin and twin.object() else set()
     missing = unresolved(kext, system, beside) - known
     out = [("undefined", s, replacement(s, base, system)) for s in sorted(missing)]
     seen = set()

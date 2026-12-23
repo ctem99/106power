@@ -1,0 +1,57 @@
+# The drivers of a G4 Mac's mac-io chip, KeyLargo, and of what lies in it: interrupts, VIA, GPIOs and ATA; and of the NVRAM.
+# The keys are in the head of build.sh. IOPlatformFunction is of the set platform, which is built first.
+
+kext IOKeyLargo
+tag AppleKeyLargo AppleKeyLargo-172.3.1
+plist Info-IOKeyLargo.plist
+-D _BIG_ENDIAN
+-C -mno-string
+file KeyLargo.cpp
+file KeyLargoWatchDogTimer.cpp
+file USBKeyLargo.cpp
+file BusTimings.s
+
+kext AppleKeyLargo
+tag AppleKeyLargo AppleKeyLargo-172.3.1
+plist Info-AppleKeyLargo.plist
+beside IOPlatformFunction
+beside IOKeyLargo
+-D _BIG_ENDIAN
+-C -mno-string
+file AppleKeyLargo.cpp
+
+kext AppleMPIC
+tag AppleMPIC AppleMPIC-1.5.3
+plist AppleMPIC.pbproj/project.pbxproj:AppleMPIC
+-D _BIG_ENDIAN
+file AppleMPIC.cpp
+
+kext AppleVIA
+tag AppleVIA AppleVIA-151.0.1
+plist AppleVIA.pbproj/project.pbxproj:AppleVIA
+-D _BIG_ENDIAN
+file AppleVIA.cpp
+
+kext MacIOGPIO
+tag AppleGPIO AppleGPIO-131.0.0
+plist AppleGPIO.pbproj/project.pbxproj:MacIOGPIO
+-D _BIG_ENDIAN
+file MacIOGPIO.cpp
+
+kext AppleGPIO
+tag AppleGPIO AppleGPIO-131.0.0
+plist AppleGPIO.pbproj/project.pbxproj:AppleGPIO
+beside IOPlatformFunction
+-D _BIG_ENDIAN
+file AppleGPIO.cpp
+
+kext AppleCore99NVRAM
+tag AppleCore99NVRAM AppleCore99NVRAM-111.3.1
+plist AppleCore99NVRAM.xcodeproj/project.pbxproj:AppleCore99NVRAM
+-C -fpermissive
+file Core99NVRAM.cpp
+
+kext KeyLargoATA
+tag KeyLargoATA KeyLargoATA-111.3.1
+plist KeyLargoATA.xcodeproj/project.pbxproj:KeyLargoATA
+file KeyLargoATA.cpp
