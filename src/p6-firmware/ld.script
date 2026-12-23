@@ -11,7 +11,8 @@
  * p32.ld links it for; then the payload's .bss, its stacks among them; last OpenBIOS's bytes (ofw.S) at
  * OFW_BASE, the address openbios-powernv.elf is linked for, which the Makefile writes into ofw.ld with
  * its entry OFW_ENTRY. ld fills the gaps with zeros. Everything the payload keeps for itself lies below
- * p6_image_end, which main.c hands OpenBIOS as a reserved range; p6_load_end ends the segment.
+ * p6_image_end or in the lists main.c makes from there towards OFW_BASE (table_room); it hands OpenBIOS both
+ * as one reserved range. p6_load_end ends the segment.
  */
 OUTPUT_FORMAT("elf64-powerpc")
 OUTPUT_ARCH(powerpc:common64)

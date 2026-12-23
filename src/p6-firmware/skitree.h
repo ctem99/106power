@@ -4,8 +4,9 @@
  * reserved ranges. A header of static functions, so that main.c and treetest/, which runs the same code on
  * another machine's tree, take it as it is. Numbers in the tree's blocks are read byte by byte; the tree's
  * header is read as the running machine's words, which on POWER8 is the tree's own order (treetest turns
- * the header round on a little-endian machine). Whoever includes it has fail(). The tree's format stands
- * at the head of main.c.
+ * the header round on a little-endian machine). Whoever includes it has fail() and table_room(), cleared
+ * memory for the lists, which are as long as the tree makes them. The tree's format stands at the head of
+ * main.c.
  */
 #ifndef P6_SKITREE_H
 #define P6_SKITREE_H
@@ -15,6 +16,7 @@
 #include "payload.h"
 
 static void fail(const char *why);
+static void *table_room(size_t bytes);
 
 static size_t str_len(const char *s)
 {
@@ -69,11 +71,9 @@ struct fdt_hdr {
 		 last_comp_version, boot_cpuid_phys, size_dt_strings, size_dt_struct;
 };
 
-#define MAX_MEM		64
-
 struct fdt_info {
 	uint32_t addr_cells, size_cells;	/* the root's */
-	struct ofw_range mem[MAX_MEM];
+	struct ofw_range *mem;			/* every memory range */
 	unsigned int nmem;
 	uint64_t initrd_start, initrd_end;
 	uint8_t *initrd_start_at, *initrd_end_at;	/* the two values in the tree, NULL when not there */
@@ -84,10 +84,10 @@ struct fdt_info {
 };
 
 /*
- * One walk over the structure block. The root's #address-cells and #size-cells come before its child
+ * One walk over the structure block; the memory ranges are only counted when in->mem is NULL. The root's #address-cells and #size-cells come before its child
  * nodes (properties precede subnodes in the structure block), so a memory node's reg is read with them.
  */
-static void fdt_read(void *fdt, struct fdt_info *in)
+static void fdt_walk(void *fdt, struct fdt_info *in)
 {
 	const struct fdt_hdr *h = fdt;
 	const uint8_t *p = (const uint8_t *)fdt + h->off_dt_struct;
@@ -121,10 +121,10 @@ static void fdt_read(void *fdt, struct fdt_info *in)
 				uint32_t step = 4 * (in->addr_cells + in->size_cells), off;
 
 				for (off = 0; off + step <= reg_len; off += step) {
-					if (in->nmem == MAX_MEM)
-						fail("more than 64 memory ranges");
-					in->mem[in->nmem].base = cells(reg + off, in->addr_cells);
-					in->mem[in->nmem].size = cells(reg + off + 4 * in->addr_cells, in->size_cells);
+					if (in->mem) {
+						in->mem[in->nmem].base = cells(reg + off, in->addr_cells);
+						in->mem[in->nmem].size = cells(reg + off + 4 * in->addr_cells, in->size_cells);
+					}
 					in->nmem++;
 				}
 			}
@@ -177,6 +177,17 @@ static void fdt_read(void *fdt, struct fdt_info *in)
 		in->nmem = 0;
 }
 
+/* counts the memory ranges, then lists them; in is all zero before */
+static void fdt_read(void *fdt, struct fdt_info *in)
+{
+	fdt_walk(fdt, in);
+	if (!in->nmem)
+		return;
+	in->mem = table_room(in->nmem * sizeof(*in->mem));
+	in->nmem = 0;
+	fdt_walk(fdt, in);
+}
+
 /* The bytes of RAM from address 0: the memory ranges joined as far as they run on without a gap. */
 static uint64_t ram_from_zero(const struct fdt_info *in)
 {
@@ -201,11 +212,9 @@ static uint64_t ram_from_zero(const struct fdt_info *in)
 
 /* --- reserved ranges: sorted, overlapping or touching ones joined --- */
 
-#define MAX_RSV		OFW_MAX_RESERVED
-
 struct rsv_list {
-	struct ofw_range r[MAX_RSV];
-	unsigned int n;
+	struct ofw_range *r;
+	unsigned int n, room;
 };
 
 static void rsv_add(struct rsv_list *s, uint64_t base, uint64_t size)
@@ -214,8 +223,8 @@ static void rsv_add(struct rsv_list *s, uint64_t base, uint64_t size)
 
 	if (!size)
 		return;
-	if (s->n == MAX_RSV)
-		fail("more reserved ranges than the layer holds (64)");
+	if (s->n == s->room)
+		fail("more reserved ranges than were counted");
 	for (i = 0; i < s->n && s->r[i].base <= base; i++)
 		;
 	for (j = s->n; j > i; j--)
@@ -247,17 +256,29 @@ static uint64_t *rsvmap(void *fdt)
 	return (uint64_t *)((uint8_t *)fdt + ((const struct fdt_hdr *)fdt)->off_mem_rsvmap);
 }
 
+/* the entries of reserved-ranges and of the reservation block */
+static unsigned int rsv_count(void *fdt, const struct fdt_info *in)
+{
+	const uint8_t *e;
+	unsigned int n = in->rsv ? in->rsv_len / 16 : 0;
+
+	for (e = (const uint8_t *)rsvmap(fdt); be64(e + 8); e += 16)
+		n++;
+	return n;
+}
+
 /* --- the entry table --- */
 
 /*
  * The table's values out of the tree; fdt_at is the tree's real address, image_end the end of the layer's
- * own image, which starts at 0x20000000. The ranges go to list, room for OFW_MAX_RESERVED: the layer's
- * image, skiboot's reserved-ranges, the reservation block without the initrd, and the tree.
+ * own image and lists, which start at 0x20000000. The ranges go to list, room for rsv_count() + 2: the
+ * layer's image, skiboot's reserved-ranges, the reservation block without the initrd, and the tree. The
+ * caller enters the list's address.
  */
 static void table_fill(struct ofw_table *t, struct ofw_range *list, void *fdt, uint64_t fdt_at,
 		       const struct fdt_info *in, uint64_t image_end)
 {
-	static struct rsv_list rsv;
+	struct rsv_list rsv = { .r = list, .n = 0, .room = rsv_count(fdt, in) + 2 };
 	const uint8_t *e;
 	unsigned int i;
 
@@ -283,8 +304,6 @@ static void table_fill(struct ofw_table *t, struct ofw_range *list, void *fdt, u
 			rsv_add(&rsv, be64(e), be64(e + 8));
 	rsv_add(&rsv, fdt_at, ((const struct fdt_hdr *)fdt)->totalsize);
 	t->nr_reserved = rsv.n;
-	for (i = 0; i < rsv.n; i++)
-		list[i] = rsv.r[i];
 }
 
 #endif /* P6_SKITREE_H */

@@ -17,7 +17,7 @@ CFLAGS = -std=gnu11 -O1 -g -Wall -fsanitize=address,undefined -fno-sanitize-reco
 OFCFLAGS = $(CFLAGS) -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Wno-unused-function -Wno-pointer-sign -Wno-asm-operand-widths \
 	-I$(CURDIR)/shim -I$(CURDIR) -I$(o)/src/arch/ppc
 
-$(o)/treetest: $(o)/treetest.o $(o)/layer.o $(o)/banks.o $(o)/tree970.o $(o)/fdt.o
+$(o)/treetest: $(o)/treetest.o $(o)/layer.o $(o)/banks.o $(o)/tree970.o $(o)/handover.o $(o)/fdt.o
 	$(CC) $(CFLAGS) -o $@ $^
 
 $(o)/src/.applied: $(patches)
@@ -35,6 +35,8 @@ $(o)/banks.o: banks.c $(hdrs) $(o)/src/.applied
 	$(CC) $(OFCFLAGS) -c -o $@ $<
 $(o)/tree970.o: $(o)/src/.applied $(hdrs)
 	$(CC) $(OFCFLAGS) -c -o $@ $(pnv)/tree970.c
+$(o)/handover.o: $(o)/src/.applied $(hdrs)
+	$(CC) $(OFCFLAGS) -c -o $@ $(pnv)/handover.c
 # powernv_fdt is treetest.c's
 $(o)/fdt.o: $(o)/src/.applied $(hdrs)
 	$(CC) $(OFCFLAGS) -Dpowernv_fdt=treetest_unused_powernv_fdt -c -o $@ $(pnv)/fdt.c
