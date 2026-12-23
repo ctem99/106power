@@ -1,0 +1,3819 @@
+hw_vm.s in 64 bits: mappings, the hash table and the segment buffer of a kernel whose tables may lie anywhere in memory.
+An address and a pointer take one register, frames are those of the 64-bit ABI, and every saved register is kept whole. A page's
+bank is found in a sorted list by halving, however many there are; a page in no bank has no physent. No address says of itself that
+it is a device's: the hole at 2 to 4 GiB is gone, and what is uncached is so by its mapping.
+The hash works on a virtual segment number of 37 bits and a table of 2^18 to 2^46 bytes; the control
+words lie below the table, one of 4 bytes for a group, found by 64-bit offsets.
+From the 32-bit kernel's patches for a POWER8 (PowerISA 2.07, Book III-S): tlbie names the page by RB 0:51 and the partition by RS (5.9.3.3,
+pages 928 and 929), ptesync before it (5.10.1.2, page 936); slbmte's RB is ESID, V and an index with zeros between them, segments are of 256 MB
+(RS 0:1 and 55 zero; figure 35, page 921); 32 entries; the hash table and the mappings are cleared in lines of 128 bytes; 512 sets of the TLB
+(POWER8 User's Manual 1.3, 3.8.17). Pages are of 4 KiB; there are no large ones.
+Faults of the original that came to light and are mended here:
+  hw_protect     a mapping being removed, or permanent, was changed all the same (cror for crand)
+  hw_add_map     a new mapping that ends where none follows was compared with one at address 0; r7 was lost before its use;
+                 one that shared only its last page with the next was let in, when the flags below the next one's address were the greater
+  hwpSAtrMap     took the attributes from a register that did not hold them
+  hwpCRefCngMap  the mask was shifted to the wrong side, so no mapping lost its reference and change bits
+  hw_find_map    a bad lock's code was lost
+  handlePF       the limit of nested spaces was compared without a sign and so never met; the count of entries thrown out went through a wrong r2
+  hw_map_seg     the keys were made and not put in
+  the _gv calls  hw_rem_local_gv's place in the map, hw_find_map_gv's test, hw_gva_to_hva's frame, hw_protect_gv's pmap,
+                 hw_scrub_guest's way out
+The calls for guests of a virtual machine (hw_rem_all_gv, hw_rem_local_gv, hw_res_map_gv, hw_add_map_gv, hw_susp_map_gv, hw_test_rc_gv,
+hw_gva_to_hva, hw_find_map_gv, hw_protect_gv, hw_scrub_guest) are written for these layouts and compile; nothing has run them.
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -37,6 +37,61 @@
+ #include <ppc/Performance.h>
+ #include <ppc/exception.h>
+ #include <mach/ppc/vm_param.h>
++#define vsidBits 37 /* bits of a VSID that are used: the ESIDs of 2**51 bytes, and 14 bits below for the space */
++
++;
++;			tlbie as POWER8 has it: RB names the page, RS the partition (Power ISA 2.07 B,
++;			Book III-S, 5.9.3.3).  The assembler knows only the form with one register, so
++;			the instruction is put together here.  The operands are the numbers of the registers.
++;
++#define TLBIE_P8(rb,rs) .long 0x7C000264|((rs)<<21)|((rb)<<11)
++
++;
++;			FIND_BANK page,bank,left,index,label,miss
++;
++;			Finds the bank of memory that has the page by halving the list of banks.
++;			The list is sorted and may be of any length.  The list and the tables of
++;			physents it points to are where virtual equals real, so that this runs with
++;			translation on or off.  It gives a pointer to the bank and the index of the
++;			page in the bank; it goes to miss when the page is in no bank.  label makes
++;			the labels of each use unique.  Uses the registers named and r0 and cr0.
++;
++
++			.macro	FIND_BANK
++			lis		$1,hi16(EXT(pmap_mem_regions))	; Point to the anchor of the list of banks
++			lis		$2,hi16(EXT(pmap_mem_regions_count))	; Point to the number of banks
++			ori		$1,$1,lo16(EXT(pmap_mem_regions))	; Point to the anchor of the list of banks
++			ori		$2,$2,lo16(EXT(pmap_mem_regions_count))	; Point to the number of banks
++			ld		$1,0($1)					; Pointer: get the first bank
++			lwz		$2,0($2)					; Get how many there are
++			mr.		$2,$2						; Is there no list yet?
++			beq--	$5							; There is none...
++
++			$4Halve:	srwi. $3,$2,1			; Get the bank in the middle of those that are left
++			beq--	$4One						; Only one is left...
++			mulli	$3,$3,mrSize				; Get its place in the list
++			add		$3,$1,$3					; Point to it
++			ld		r0,mrStart($3)				; Get its first page
++			cmpld	$0,r0						; Are we before it?
++			srwi	r0,$2,1						; Get how many are before it
++			blt--	$4Lower						; We are before it...
++			mr		$1,$3						; Go on with it and those behind it
++			sub		$2,$2,r0					; That many are left
++			b		$4Halve						; Halve it again...
++
++			$4Lower:	mr $2,r0				; Go on with those before it
++			b		$4Halve						; Halve it again...
++
++			$4One:	ld r0,mrStart($1)			; Get the first page
++			ld		$3,mrEnd($1)				; Get the last page
++			cmpld	$0,r0						; Are we before the bank?
++			blt--	$5							; Yes, this is in no bank...
++			cmpld	$0,$3						; Are we behind the bank?
++			bgt--	$5							; Yes, this is in no bank...
++			sub		$3,$0,r0					; Get the index of the page in the bank
++			.endmacro
++
++
+ 	
+ 			.text
+ 
+@@ -137,26 +192,26 @@
+ 
+ LEXT(hw_add_map)
+  			
+- 			stwu	r1,-(FM_ALIGN((31-17+1)*4)+FM_SIZE)(r1)	; Make some space on the stack
++ 			stdu	r1,-(FM_ALIGN((31-17+1)*8)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r17,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r18,FM_ARG0+0x04(r1)		; Save a register
+-			stw		r19,FM_ARG0+0x08(r1)		; Save a register
++			std		r17,FM_ARG0+0x00(r1)		; Save a register
++			std		r18,FM_ARG0+0x08(r1)		; Save a register
++			std		r19,FM_ARG0+0x10(r1)		; Save a register
+  			mfsprg	r19,2						; Get feature flags 
+-			stw		r20,FM_ARG0+0x0C(r1)		; Save a register
+-			stw		r21,FM_ARG0+0x10(r1)		; Save a register
++			std		r20,FM_ARG0+0x18(r1)		; Save a register
++			std		r21,FM_ARG0+0x20(r1)		; Save a register
+ 			mtcrf	0x02,r19					; move pf64Bit cr6
+-			stw		r22,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r23,FM_ARG0+0x18(r1)		; Save a register
+-			stw		r24,FM_ARG0+0x1C(r1)		; Save a register
+-			stw		r25,FM_ARG0+0x20(r1)		; Save a register
+-			stw		r26,FM_ARG0+0x24(r1)		; Save a register
+-			stw		r27,FM_ARG0+0x28(r1)		; Save a register
+-			stw		r28,FM_ARG0+0x2C(r1)		; Save a register
+-			stw		r29,FM_ARG0+0x30(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x34(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x38(r1)		; Save a register
+-			stw		r0,(FM_ALIGN((31-17+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r22,FM_ARG0+0x28(r1)		; Save a register
++			std		r23,FM_ARG0+0x30(r1)		; Save a register
++			std		r24,FM_ARG0+0x38(r1)		; Save a register
++			std		r25,FM_ARG0+0x40(r1)		; Save a register
++			std		r26,FM_ARG0+0x48(r1)		; Save a register
++			std		r27,FM_ARG0+0x50(r1)		; Save a register
++			std		r28,FM_ARG0+0x58(r1)		; Save a register
++			std		r29,FM_ARG0+0x60(r1)		; Save a register
++			std		r30,FM_ARG0+0x68(r1)		; Save a register
++			std		r31,FM_ARG0+0x70(r1)		; Save a register
++			std		r0,(FM_ALIGN((31-17+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ #if DEBUG
+ 			lwz		r11,pmapFlags(r3)			; Get pmaps flags
+@@ -164,12 +219,12 @@ LEXT(hw_add_map)
+ 			bne		hamPanic					; Call not valid for guest shadow assist pmap
+ #endif
+ 			
+-			rlwinm	r11,r4,0,0,19				; Round down to get mapping block address
++			rldicr	r11,r4,0,51				; Round down to get mapping block address
+   			mr		r28,r3						; Save the pmap
+   			mr		r31,r4						; Save the mapping
+ 			bt++	pf64Bitb,hamSF1				; skip if 64-bit (only they take the hint)
+-			lwz		r20,pmapvr+4(r3)			; Get conversion mask for pmap
+-			lwz		r21,mbvrswap+4(r11)			; Get conversion mask for mapping
++			ld		r20,pmapvr(r3)			; Get conversion mask for pmap
++			ld		r21,mbvrswap(r11)			; Get conversion mask for mapping
+ 
+ 			b		hamSF1x						; Done...
+ 			
+@@ -196,41 +251,35 @@ hamSF1x:	bl		EXT(mapSetUp)				; Turn off interrupts, translation, and possibly e
+ ;			later.
+ ;
+ 
+-hamRescan:	lwz		r4,mpVAddr(r31)				; Get the new vaddr top half
+-			lwz		r5,mpVAddr+4(r31)			; Get the new vaddr bottom half
++hamRescan:	ld		r4,mpVAddr(r31)				; Get the new vaddr
+ 			mr		r3,r28						; Pass in pmap to search
+ 			lhz		r23,mpBSize(r31)			; Get the block size for later
+-			mr		r29,r4						; Save top half of vaddr for later
+-			mr		r30,r5						; Save bottom half of vaddr for later
+-			
++			mr		r30,r4						; Save the vaddr for later
++
+ 			bl		EXT(mapSearchFull)			; Go see if we can find it
+ 			
+ 			li		r22,lo16(0x800C)			; Get 0xFFFF800C
+ 			rlwinm	r0,r24,mpBSub+1,31,31		; Rotate to get 0 if 4K bsu or 1 if 32MB bsu
+ 			addi	r23,r23,1					; Get actual length
+ 			rlwnm	r22,r22,r0,27,31			; Rotate to get 12 or 25
+-			lis		r0,0x8000					; Get 0xFFFFFFFF80000000
+-			slw		r9,r23,r22					; Isolate the low part
+-			rlwnm	r22,r23,r22,22,31			; Extract the high order
+-			addic	r23,r9,-4096				; Get the length to the last page
+-			add		r0,r0,r0					; Get 0xFFFFFFFF00000000 for 64-bit or 0 for 32-bit
+-			addme	r22,r22						; Do high order as well...
++			sld		r9,r23,r22					; Get the length in bytes, which may pass 4 GiB
+ 			mr.		r3,r3						; Did we find a mapping here?
+-			or		r0,r30,r0					; Fill high word of 64-bit with 1s so we will properly carry
++			addi	r9,r9,-4096					; Get the length to the last page
+ 			bne--	hamOverlay					; We found a mapping, this is no good, can not double map...
+ 
+-			addc	r9,r0,r23					; Add size to get last page in new range
+-			or.		r0,r4,r5					; Are we beyond the end?
+-			adde	r8,r29,r22					; Add the rest of the length on
+-			rlwinm	r9,r9,0,0,31				; Clean top half of sum
++			mr.		r4,r4						; Are we beyond the end?
++			add		r9,r30,r9					; Add size to get last page in new range
+ 			beq++	hamFits						; We are at the end...
+ 
+-			cmplw	cr1,r9,r5					; Is the bottom part of our end less?
+-			cmplw	r8,r4						; Is our end before the next (top part)
+-			crand	cr0_eq,cr0_eq,cr1_lt		; Is the second half less and the first half equal?
+-			cror	cr0_eq,cr0_eq,cr0_lt		; Or is the top half less
+-			
+-			bf--	cr0_eq,hamOverlay			; No, we do fit, there is an overlay...
++			rldicr	r4,r4,0,51					; Only its page counts, not the flags below
++			cmpld	r9,r4						; Is our end before the next?
++			blt++	hamFits						; Yes, we do fit...
++
++			mr		r3,r28						; No, there is an overlay with the next one: pass in the pmap
++			bl		EXT(mapSearch)				; and get that mapping (r4 has its vaddr), so that we can name it
++			mr.		r3,r3						; We hold the lock, so it is there
++			bne++	hamOverlay					; Go tell about it...
++			b		hamPanic					; The lists are bad...
+ 			
+ ;
+ ;			Here we try to convert to an exclusive lock.  This will fail if someone else
+@@ -281,16 +330,17 @@ hamGotX:	mr		r3,r28						; Get the pmap to insert into
+ 			
+ hamSkipMax:		andi.	r0,r24,mpType				; Is this a normal mapping?
+ 
+-			rlwimi	r8,r8,14,4,17				; Double address space
++			rldicr	r10,r30,0,35				; Isolate the segment number
++			rldimi	r8,r8,14,36					; Make a second copy of the space ID
++			srdi	r10,r10,14					; Shift the segment number to its spot in the VSID
++			rldimi	r8,r8,28,22					; And a third
+ 			rlwinm	r9,r30,0,4,31				; Clear segment
+-			rlwinm	r10,r30,18,14,17			; Shift EA[32:35] down to correct spot in VSID (actually shift up 14)
+-			rlwimi	r8,r8,28,0,3				; Get the last nybble of the hash
+-			rlwimi	r10,r29,18,0,13				; Shift EA[18:31] down to VSID (31-bit math works because of max hash table size)			
+-			rlwinm	r7,r7,0,16,31				; Isolate length mask (or count)
++			rlwinm	r7,r7,0,27,31				; Isolate the size of the table
++			xor		r10,r10,r8					; Calculate the VSID
+ 			srw		r9,r9,r11					; Isolate just the page index
+-			xor		r10,r10,r8					; Calculate the low 32 bits of the VSID
++			rldicl	r10,r10,0,64-vsidBits		; Trim it to what we use
+ 
+-			xor		r9,r9,r10					; Get the hash to the PTEG
++			xor		r10,r9,r10					; Get the hash to the PTEG
+ 			
+ 			bne--	hamDoneNP					; Not a normal mapping, therefore, no physent...
+ 			
+@@ -300,12 +350,12 @@ hamSkipMax:		andi.	r0,r24,mpType				; Is this a normal mapping?
+ 			
+ 			lwz		r11,ppLink+4(r3)			; Get the alias chain pointer
+ 			rlwinm	r7,r7,16,0,15				; Get the PTEG wrap size
+-			slwi	r9,r9,6						; Make PTEG offset
++			slwi	r9,r10,6					; Make PTEG offset
+ 			ori		r7,r7,0xFFC0				; Stick in the bottom part
+ 			rlwinm	r12,r11,0,~ppFlags			; Clean it up
+ 			and		r9,r9,r7					; Wrap offset into table
+ 			mr		r4,r31						; Set the link to install
+-			stw		r9,mpPte(r31)				; Point the mapping at the PTEG (exact offset is invalid)
++			std		r9,mpPte(r31)				; Point the mapping at the PTEG (exact offset is invalid)
+ 			stw		r12,mpAlias+4(r31)			; Move to the mapping
+ 			bl		mapPhyCSet32				; Install the link
+ 			b		hamDone						; Go finish up...
+@@ -318,11 +368,11 @@ ham64:		li		r0,ppLFAmask				; Get mask to clean up alias pointer
+ 			ld		r11,ppLink(r3)				; Get the alias chain pointer
+ 			rotrdi	r0,r0,ppLFArrot				; Rotate clean up mask to get 0xF0000000000000000F
+ 			srd		r4,r4,r7					; Get the wrap mask
+-			sldi	r9,r9,7						; Change hash to PTEG offset
++			sldi	r9,r10,7					; Change hash to PTEG offset
+ 			andc	r11,r11,r0					; Clean out the lock and flags
+ 			and		r9,r9,r4					; Wrap to PTEG
+ 			mr		r4,r31
+-			stw		r9,mpPte(r31)				; Point the mapping at the PTEG (exact offset is invalid)
++			std		r9,mpPte(r31)				; Point the mapping at the PTEG (exact offset is invalid)
+ 			std		r11,mpAlias(r31)			; Set the alias pointer in the mapping
+ 
+ 			bl		mapPhyCSet64				; Install the link
+@@ -336,7 +386,7 @@ hamDoneNP:	la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bl		mapDropBusy					; Drop the busy count
+ 			
+ 			li		r3,0						; Set successful return
+-			li		r4,0						; Set successful return
++
+ 
+ hamReturn:	bt++	pf64Bitb,hamR64				; Yes...
+ 
+@@ -347,24 +397,24 @@ hamReturn:	bt++	pf64Bitb,hamR64				; Yes...
+ hamR64:		mtmsrd	r17							; Restore enables/translation/etc.
+ 			isync								
+ 			
+-hamReturnC:	lwz		r0,(FM_ALIGN((31-17+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Get the return
+-			lwz		r17,FM_ARG0+0x00(r1)		; Save a register
+-			lwz		r18,FM_ARG0+0x04(r1)		; Save a register
+-			lwz		r19,FM_ARG0+0x08(r1)		; Save a register
+-			lwz		r20,FM_ARG0+0x0C(r1)		; Save a register
++hamReturnC:	ld		r0,(FM_ALIGN((31-17+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Get the return
++			ld		r17,FM_ARG0+0x00(r1)		; Save a register
++			ld		r18,FM_ARG0+0x08(r1)		; Save a register
++			ld		r19,FM_ARG0+0x10(r1)		; Save a register
++			ld		r20,FM_ARG0+0x18(r1)		; Save a register
+ 			mtlr	r0							; Restore the return
+-			lwz		r21,FM_ARG0+0x10(r1)		; Save a register
+-			lwz		r22,FM_ARG0+0x14(r1)		; Save a register
+-			lwz		r23,FM_ARG0+0x18(r1)		; Save a register
+-			lwz		r24,FM_ARG0+0x1C(r1)		; Save a register
+-			lwz		r25,FM_ARG0+0x20(r1)		; Save a register
+-			lwz		r26,FM_ARG0+0x24(r1)		; Save a register
+-			lwz		r27,FM_ARG0+0x28(r1)		; Save a register
+-			lwz		r28,FM_ARG0+0x2C(r1)		; Save a register
+-			lwz		r29,FM_ARG0+0x30(r1)		; Save a register
+-			lwz		r30,FM_ARG0+0x34(r1)		; Save a register
+-			lwz		r31,FM_ARG0+0x38(r1)		; Save a register
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r21,FM_ARG0+0x20(r1)		; Save a register
++			ld		r22,FM_ARG0+0x28(r1)		; Save a register
++			ld		r23,FM_ARG0+0x30(r1)		; Save a register
++			ld		r24,FM_ARG0+0x38(r1)		; Save a register
++			ld		r25,FM_ARG0+0x40(r1)		; Save a register
++			ld		r26,FM_ARG0+0x48(r1)		; Save a register
++			ld		r27,FM_ARG0+0x50(r1)		; Save a register
++			ld		r28,FM_ARG0+0x58(r1)		; Save a register
++			ld		r29,FM_ARG0+0x60(r1)		; Save a register
++			ld		r30,FM_ARG0+0x68(r1)		; Save a register
++			ld		r31,FM_ARG0+0x70(r1)		; Save a register
++			ld		r1,0(r1)					; Pop the stack
+ 			
+ 			blr									; Leave...
+ 
+@@ -374,32 +424,27 @@ hamReturnC:	lwz		r0,(FM_ALIGN((31-17+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Get the ret
+ hamOverlay:	lwz		r22,mpFlags(r3)				; Get the overlay flags
+ 			li		r0,mpC|mpR					; Get a mask to turn off RC bits
+ 			lwz		r23,mpFlags(r31)			; Get the requested flags
+-			lwz		r20,mpVAddr(r3)				; Get the overlay address
+-			lwz		r8,mpVAddr(r31)				; Get the requested address
+-			lwz		r21,mpVAddr+4(r3)			; Get the overlay address
+-			lwz		r9,mpVAddr+4(r31)			; Get the requested address
++			ld		r20,mpVAddr(r3)				; Get the overlay address
++			ld		r8,mpVAddr(r31)				; Get the requested address
+ 			lhz		r10,mpBSize(r3)				; Get the overlay length
+ 			lhz		r11,mpBSize(r31)			; Get the requested length
+-			lwz		r24,mpPAddr(r3)				; Get the overlay physical address
+-			lwz		r25,mpPAddr(r31)			; Get the requested physical address
+-			andc	r21,r21,r0					; Clear RC bits
+-			andc	r9,r9,r0					; Clear RC bits
++			ld		r24,mpPAddr(r3)				; Get the overlay physical address
++			ld		r25,mpPAddr(r31)			; Get the requested physical address
++			andc	r21,r20,r0					; Clear RC bits
++			andc	r9,r8,r0					; Clear RC bits
+ 
+ 			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bl		sxlkUnlock					; Unlock the search list
+ 
+ 			rlwinm.	r0,r22,0,mpRIPb,mpRIPb		; Are we in the process of removing this one?
+-			mr		r3,r20						; Save the top of the colliding address
+-			rlwinm	r4,r21,0,0,19				; Save the bottom of the colliding address
++			rldicr	r3,r20,0,51					; Save the colliding address
+ 
+ 			bne++	hamRemv						; Removing, go say so so we help...
+-			
+-			cmplw	r20,r8						; High part of vaddr the same?
+-			cmplw	cr1,r21,r9					; Low part?
+-			crand	cr5_eq,cr0_eq,cr1_eq		; Remember if same
++
++			cmpld	cr5,r21,r9					; Is the vaddr the same?
+ 			
+ 			cmplw	r10,r11						; Size the same?
+-			cmplw	cr1,r24,r25					; Physical address?
++			cmpld	cr1,r24,r25					; Physical address?
+ 			crand	cr5_eq,cr5_eq,cr0_eq		; Remember
+ 			crand	cr5_eq,cr5_eq,cr1_eq		; Remember if same
+ 			
+@@ -408,19 +453,18 @@ hamOverlay:	lwz		r22,mpFlags(r3)				; Get the overlay flags
+ 			crand	cr5_eq,cr5_eq,cr0_eq		; Merge in final check
+ 			bf--	cr5_eq,hamSmash				; This is not the same, so we return a smash...
+ 			
+-			ori		r4,r4,mapRtMapDup			; Set duplicate
++			ori		r3,r3,mapRtMapDup			; Set duplicate
+ 			b		hamReturn					; And leave...
+ 			
+-hamRemv:	ori		r4,r4,mapRtRemove			; We are in the process of removing the collision
++hamRemv:	ori		r3,r3,mapRtRemove			; We are in the process of removing the collision
+ 			b		hamReturn					; Come back yall...
+ 			
+-hamSmash:	ori		r4,r4,mapRtSmash			; Tell caller that it has some clean up to do
++hamSmash:	ori		r3,r3,mapRtSmash			; Tell caller that it has some clean up to do
+ 			b		hamReturn					; Join common epilog code
+ 
+ 			.align	5
+ 			
+-hamBadLock:	li		r3,0						; Set lock time out error code
+-			li		r4,mapRtBadLk				; Set lock time out error code
++hamBadLock:	li		r3,mapRtBadLk				; Set lock time out error code
+ 			b		hamReturn					; Leave....
+ 
+ hamPanic:	lis		r0,hi16(Choke)				; System abend
+@@ -434,11 +478,11 @@ hamPanic:	lis		r0,hi16(Choke)				; System abend
+ /*
+  *			mapping *hw_rem_map(pmap, vaddr, addr64_t *next) - remove a mapping from the system.
+  *
+- *			Upon entry, R3 contains a pointer to a pmap.  Since vaddr is
+- *			a 64-bit quantity, it is a long long so it is in R4 and R5.
+- *			
+- *			We return the virtual address of the removed mapping as a 
+- *			R3.
++ *	Upon entry, R3 contains a pointer to a pmap, R4 vaddr and R5 where to put the
++ *	vaddr of the next mapping, or 0.
++ *
++ *	We return the virtual address of the removed mapping in R3, or a code (mapRt...).
++
+  *
+  *			Note that this is designed to be called from 32-bit mode with a stack.
+  *
+@@ -521,30 +565,30 @@ LEXT(hw_rem_map)
+ ;			THE HW_PURGE_* ROUTINES ALSO
+ ;
+ 
+-#define hrmStackSize ((31-15+1)*4)+4
+-			stwu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
++#define hrmStackSize ((31-15+1)*8)+8
++			stdu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r15,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r16,FM_ARG0+0x04(r1)		; Save a register
+-			stw		r17,FM_ARG0+0x08(r1)		; Save a register
+-			stw		r18,FM_ARG0+0x0C(r1)		; Save a register
+-			stw		r19,FM_ARG0+0x10(r1)		; Save a register
++			std		r15,FM_ARG0+0x00(r1)		; Save a register
++			std		r16,FM_ARG0+0x08(r1)		; Save a register
++			std		r17,FM_ARG0+0x10(r1)		; Save a register
++			std		r18,FM_ARG0+0x18(r1)		; Save a register
++			std		r19,FM_ARG0+0x20(r1)		; Save a register
+  			mfsprg	r19,2						; Get feature flags 
+-			stw		r20,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r21,FM_ARG0+0x18(r1)		; Save a register
++			std		r20,FM_ARG0+0x28(r1)		; Save a register
++			std		r21,FM_ARG0+0x30(r1)		; Save a register
+ 			mtcrf	0x02,r19					; move pf64Bit cr6
+-			stw		r22,FM_ARG0+0x1C(r1)		; Save a register
+-			stw		r23,FM_ARG0+0x20(r1)		; Save a register
+-			stw		r24,FM_ARG0+0x24(r1)		; Save a register
+-			stw		r25,FM_ARG0+0x28(r1)		; Save a register
+-			stw		r26,FM_ARG0+0x2C(r1)		; Save a register
+-			stw		r27,FM_ARG0+0x30(r1)		; Save a register
+-			stw		r28,FM_ARG0+0x34(r1)		; Save a register
+-			stw		r29,FM_ARG0+0x38(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x3C(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x40(r1)		; Save a register
+-			stw		r6,FM_ARG0+0x44(r1)			; Save address to save next mapped vaddr
+-			stw		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r22,FM_ARG0+0x38(r1)		; Save a register
++			std		r23,FM_ARG0+0x40(r1)		; Save a register
++			std		r24,FM_ARG0+0x48(r1)		; Save a register
++			std		r25,FM_ARG0+0x50(r1)		; Save a register
++			std		r26,FM_ARG0+0x58(r1)		; Save a register
++			std		r27,FM_ARG0+0x60(r1)		; Save a register
++			std		r28,FM_ARG0+0x68(r1)		; Save a register
++			std		r29,FM_ARG0+0x70(r1)		; Save a register
++			std		r30,FM_ARG0+0x78(r1)		; Save a register
++			std		r31,FM_ARG0+0x80(r1)		; Save a register
++			std		r5,FM_ARG0+0x88(r1)			; Save address to save next mapped vaddr
++			std		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ #if DEBUG
+ 			lwz		r11,pmapFlags(r3)			; Get pmaps flags
+@@ -553,7 +597,7 @@ LEXT(hw_rem_map)
+ #endif
+ 			
+  			bt++	pf64Bitb,hrmSF1				; skip if 64-bit (only they take the hint)
+-			lwz		r9,pmapvr+4(r3)				; Get conversion mask
++			ld		r9,pmapvr(r3)				; Get conversion mask
+ 			b		hrmSF1x						; Done...
+ 			
+ hrmSF1:		ld		r9,pmapvr(r3)				; Get conversion mask
+@@ -571,8 +615,7 @@ hrmJoin:	lwz		r3,pmapFlags(r28)			; Get pmap's flags
+ 			mfsprg	r19,2						; Get feature flags again (for alternate entries)
+ 
+ 			mr		r17,r11						; Save the MSR
+-			mr		r29,r4						; Top half of vaddr
+-			mr		r30,r5						; Bottom half of vaddr
++			mr		r30,r4						; The vaddr
+ 			
+ 			rlwinm.	r3,r3,0,pmapVMgsaa			; Is guest shadow assist active? 
+ 			bne--	hrmGuest					; Yes, handle specially
+@@ -589,16 +632,14 @@ hrmJoin:	lwz		r3,pmapFlags(r28)			; Get pmap's flags
+ ;
+ 
+ 			mr		r3,r28						; Pass in pmap to search
+-			mr		r4,r29						; High order of address
+-			mr		r5,r30						; Low order of address
++			mr		r4,r30						; Address
+ 			bl		EXT(mapSearchFull)			; Go see if we can find it
+ 
+ 			andi.	r0,r7,mpPerm				; Mapping marked permanent?
+ 			crmove	cr5_eq,cr0_eq				; Remember permanent marking
+ 			mr		r20,r7						; Remember mpFlags
+ 			mr.		r31,r3						; Did we? (And remember mapping address for later)
+-			mr		r15,r4						; Save top of next vaddr
+-			mr		r16,r5						; Save bottom of next vaddr
++			mr		r15,r4						; Save next vaddr
+ 			beq--	hrmNotFound					; Nope, not found...
+  			
+ 			bf--	cr5_eq,hrmPerm				; This one can't be removed...
+@@ -625,16 +666,14 @@ hrmJoin:	lwz		r3,pmapFlags(r28)			; Get pmap's flags
+ 			bne--	hrmBadLock					; Nope, we must have timed out...
+ 			
+ 			mr		r3,r28						; Pass in pmap to search
+-			mr		r4,r29						; High order of address
+-			mr		r5,r30						; Low order of address
++			mr		r4,r30						; Address
+ 			bl		EXT(mapSearchFull)			; Rescan the list
+ 			
+ 			andi.	r0,r7,mpPerm				; Mapping marked permanent?
+ 			crmove	cr5_eq,cr0_eq				; Remember permanent marking
+ 			mr.		r31,r3						; Did we lose it when we converted?
+ 			mr		r20,r7						; Remember mpFlags
+-			mr		r15,r4						; Save top of next vaddr
+-			mr		r16,r5						; Save bottom of next vaddr
++			mr		r15,r4						; Save next vaddr
+ 			beq--	hrmNotFound					; Yeah, we did, someone tossed it for us...
+ 		
+ 			bf--	cr5_eq,hrmPerm				; This one can't be removed...
+@@ -656,23 +695,23 @@ hrmGotX:	mr		r3,r31						; Get the mapping
+ ;			Here is also where we need to split 32- and 64-bit processing
+ ;
+ 
+-			lwz		r21,mpPte(r31)				; Grab the offset to the PTE
+-			rlwinm	r23,r29,0,1,0				; Copy high order vaddr to high if 64-bit machine
++			ld		r21,mpPte(r31)				; Grab the offset to the PTE
++
+ 			mfsdr1	r29							; Get the hash table base and size
+ 
+ 			rlwinm	r0,r20,0,mpType				; Isolate mapping type
+ 			cmplwi	cr5,r0,mpBlock				; Remember whether this is a block mapping
+ 			cmplwi	r0,mpMinSpecial				; cr0_lt <- not a special mapping type
+ 			
+-			rlwinm	r0,r21,0,mpHValidb,mpHValidb	; See if we actually have a PTE
+-			ori		r2,r2,0xFFFF				; Get mask to clean out hash table base (works for both 32- and 64-bit)
++			rldicl	r0,r21,0,63	; See if we actually have a PTE
++
+ 			cmpwi	cr1,r0,0					; Have we made a PTE for this yet? 
+-			rlwinm	r21,r21,0,~mpHValid			; Clear out valid bit
++			rldicr	r21,r21,0,62				; Clear out valid bit
+ 			crorc	cr0_eq,cr1_eq,cr0_lt		; No need to look at PTE if none or a special mapping
+-			rlwimi	r23,r30,0,0,31				; Insert low under high part of address
+-			andc	r29,r29,r2					; Clean up hash table base
++
++			rldicr	r29,r29,0,45				; Clean up hash table base
+ 			li		r22,0						; Clear this on out (also sets RC to 0 if we bail)
+-			mr		r30,r23						; Move the now merged vaddr to the correct register
++
+ 			add		r26,r29,r21					; Point to the PTEG slot
+ 			
+ 			bt++	pf64Bitb,hrmSplit64			; Go do 64-bit version...
+@@ -685,13 +724,13 @@ hrmGotX:	mr		r3,r31						; Get the mapping
+ 	
+ 			bl		mapLockPteg					; Go lock up the PTEG (Note: we need to save R6 to set PCA)
+ 	
+-			lwz		r21,mpPte(r31)				; Get the quick pointer again
++			ld		r21,mpPte(r31)				; Get the quick pointer again
+ 			lwz		r5,0(r26)					; Get the top of PTE
+ 			
+-			rlwinm.	r0,r21,0,mpHValidb,mpHValidb	; See if we actually have a PTE
++			andi.	r0,r21,mpHValid	; See if we actually have a PTE
+ 			rlwinm	r21,r21,0,~mpHValid			; Clear out valid bit
+ 			rlwinm	r5,r5,0,1,31				; Turn off valid bit in PTE
+-			stw		r21,mpPte(r31)				; Make sure we invalidate mpPte, still pointing to PTEG (keep walk_page from making a mistake)
++			std		r21,mpPte(r31)				; Make sure we invalidate mpPte, still pointing to PTEG (keep walk_page from making a mistake)
+ 			beq-	hrmUlckPCA32				; Pte is gone, no need to invalidate...
+ 			
+ 			stw		r5,0(r26)					; Invalidate the PTE
+@@ -777,7 +816,7 @@ hrmPysDQ32:	mr		r3,r31						; Point to the mapping
+ 			
+ hrmPerm:	li		r8,-4096					; Get the value we need to round down to a page
+ 			and		r8,r8,r31					; Get back to a page
+-			lwz		r8,mbvrswap+4(r8)			; Get last half of virtual to real swap
++			ld		r8,mbvrswap(r8)				; Get virtual to real swap
+ 			
+ 			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bl		sxlkUnlock					; Unlock the search list
+@@ -833,7 +872,7 @@ hrmPhyDQd:	bl		mapPhysUnlock				; Unlock the physent chain
+ 
+ hrmRetn32:	rlwinm	r8,r31,0,0,19				; Find start of page
+ 			mr		r3,r31						; Copy the pointer to the mapping
+-			lwz		r8,mbvrswap+4(r8)			; Get last half of virtual to real swap
++			ld		r8,mbvrswap(r8)			; Get virtual to real swap
+ 			bl		mapDrainBusy				; Go wait until mapping is unused
+ 
+ 			xor		r3,r31,r8					; Flip mapping address to virtual
+@@ -841,36 +880,35 @@ hrmRetn32:	rlwinm	r8,r31,0,0,19				; Find start of page
+ 			mtmsr	r17							; Restore enables/translation/etc.
+ 			isync
+ 
+-hrmRetnCmn:	lwz		r6,FM_ARG0+0x44(r1)			; Get address to save next mapped vaddr
+-			lwz		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
+-			lwz		r17,FM_ARG0+0x08(r1)		; Restore a register
+-			lwz		r18,FM_ARG0+0x0C(r1)		; Restore a register
++hrmRetnCmn:	ld		r6,FM_ARG0+0x88(r1)			; Get address to save next mapped vaddr
++			ld		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
++			ld		r17,FM_ARG0+0x10(r1)		; Restore a register
++			ld		r18,FM_ARG0+0x18(r1)		; Restore a register
+ 			mr.		r6,r6						; Should we pass back the "next" vaddr?
+-			lwz		r19,FM_ARG0+0x10(r1)		; Restore a register
+-			lwz		r20,FM_ARG0+0x14(r1)		; Restore a register
++			ld		r19,FM_ARG0+0x20(r1)		; Restore a register
++			ld		r20,FM_ARG0+0x28(r1)		; Restore a register
+ 			mtlr	r0							; Restore the return
+ 			
+-			rlwinm	r16,r16,0,0,19				; Clean to a page boundary
++			rldicr	r15,r15,0,51				; Clean to a page boundary
+ 			beq		hrmNoNextAdr				; Do not pass back the next vaddr...
+-			stw		r15,0(r6)					; Pass back the top of the next vaddr
+-			stw		r16,4(r6)					; Pass back the bottom of the next vaddr
++			std		r15,0(r6)					; Pass back the next vaddr
+ 
+ hrmNoNextAdr:
+-			lwz		r15,FM_ARG0+0x00(r1)		; Restore a register
+-			lwz		r16,FM_ARG0+0x04(r1)		; Restore a register
+-			lwz		r21,FM_ARG0+0x18(r1)		; Restore a register
+-			rlwinm	r3,r3,0,0,31				; Clear top of register if 64-bit
+-			lwz		r22,FM_ARG0+0x1C(r1)		; Restore a register
+-			lwz		r23,FM_ARG0+0x20(r1)		; Restore a register
+-			lwz		r24,FM_ARG0+0x24(r1)		; Restore a register
+-			lwz		r25,FM_ARG0+0x28(r1)		; Restore a register
+-			lwz		r26,FM_ARG0+0x2C(r1)		; Restore a register
+-			lwz		r27,FM_ARG0+0x30(r1)		; Restore a register
+-			lwz		r28,FM_ARG0+0x34(r1)		; Restore a register
+-			lwz		r29,FM_ARG0+0x38(r1)		; Restore a register
+-			lwz		r30,FM_ARG0+0x3C(r1)		; Restore a register
+-			lwz		r31,FM_ARG0+0x40(r1)		; Restore a register
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r15,FM_ARG0+0x00(r1)		; Restore a register
++			ld		r16,FM_ARG0+0x08(r1)		; Restore a register
++			ld		r21,FM_ARG0+0x30(r1)		; Restore a register
++
++			ld		r22,FM_ARG0+0x38(r1)		; Restore a register
++			ld		r23,FM_ARG0+0x40(r1)		; Restore a register
++			ld		r24,FM_ARG0+0x48(r1)		; Restore a register
++			ld		r25,FM_ARG0+0x50(r1)		; Restore a register
++			ld		r26,FM_ARG0+0x58(r1)		; Restore a register
++			ld		r27,FM_ARG0+0x60(r1)		; Restore a register
++			ld		r28,FM_ARG0+0x68(r1)		; Restore a register
++			ld		r29,FM_ARG0+0x70(r1)		; Restore a register
++			ld		r30,FM_ARG0+0x78(r1)		; Restore a register
++			ld		r31,FM_ARG0+0x80(r1)		; Restore a register
++			ld		r1,0(r1)					; Pop the stack
+ 			blr									; Leave...
+ 
+ ;
+@@ -1041,16 +1079,13 @@ hrmBNTlbs:	stw		r2,tlbieLock(0)				; Clear the tlbie lock
+ 			mr.		r3,r3						; Did we get the lock?
+ 			bne-	hrmPanic					; Nope...
+ 			
+-			lwz		r4,mpVAddr(r31)				; High order of address
+-			lwz		r5,mpVAddr+4(r31)			; Low order of address
++			ld		r4,mpVAddr(r31)				; Address
+ 			mr		r3,r28						; Pass in pmap to search
+-			mr		r29,r4						; Save this in case we need it (only promote fails)
+-			mr		r30,r5						; Save this in case we need it (only promote fails)
++			mr		r30,r4						; Save this in case we need it (only promote fails)
+ 			bl		EXT(mapSearchFull)			; Go see if we can find it
+ 			
+ 			mr.		r3,r3						; Did we? (And remember mapping address for later)
+-			mr		r15,r4						; Save top of next vaddr
+-			mr		r16,r5						; Save bottom of next vaddr
++			mr		r15,r4						; Save next vaddr
+ 			beq-	hrmPanic					; Nope, not found...
+ 			
+ 			cmplw	r3,r31						; Same mapping?
+@@ -1068,13 +1103,11 @@ hrmBNTlbs:	stw		r2,tlbieLock(0)				; Clear the tlbie lock
+ 			bne--	hrmPanic					; Nope, we must have timed out...
+ 			
+ 			mr		r3,r28						; Pass in pmap to search
+-			mr		r4,r29						; High order of address
+-			mr		r5,r30						; Low order of address
++			mr		r4,r30						; Address
+ 			bl		EXT(mapSearchFull)			; Rescan the list
+ 			
+ 			mr.		r3,r3						; Did we lose it when we converted?
+-			mr		r15,r4						; Save top of next vaddr
+-			mr		r16,r5						; Save bottom of next vaddr
++			mr		r15,r4						; Save next vaddr
+ 			beq--	hrmPanic					; Yeah, we did, someone tossed it for us...
+ 
+ hrmBDone1:	bl		mapDrainBusy				; Go wait until mapping is unused
+@@ -1097,7 +1130,8 @@ hrmBDone1:	bl		mapDrainBusy				; Go wait until mapping is unused
+ 		
+ 			.align	5
+ 		
+-hrmSplit64:	rlwinm	r9,r21,27,5,29				; Convert PTEG to PCA entry
++hrmSplit64:	srdi	r9,r21,5					; Convert PTEG to PCA entry
++			rldicr	r9,r9,0,61					; (the table may be larger than 4 GiB)
+ 			beq--	cr5,hrmBlock64				; Go treat block specially...
+ 			subfic	r9,r9,-4					; Get the PCA entry offset
+ 			bt--	cr0_eq,hrmPysDQ64			; Skip next if no possible PTE...
+@@ -1105,16 +1139,15 @@ hrmSplit64:	rlwinm	r9,r21,27,5,29				; Convert PTEG to PCA entry
+ 			
+ 			bl		mapLockPteg					; Go lock up the PTEG
+ 	
+-			lwz		r21,mpPte(r31)				; Get the quick pointer again
++			ld		r21,mpPte(r31)				; Get the quick pointer again
+ 			ld		r5,0(r26)					; Get the top of PTE
+ 			
+-			rlwinm.	r0,r21,0,mpHValidb,mpHValidb	; See if we actually have a PTE
+-			rlwinm	r21,r21,0,~mpHValid			; Clear out valid bit
++			andi.	r0,r21,mpHValid	; See if we actually have a PTE
++			rldicr	r21,r21,0,62				; Clear out valid bit
+ 			sldi	r23,r5,16					; Shift AVPN up to EA format
+-//			****	Need to adjust above shift based on the page size - large pages need to shift a bit more
+ 			rldicr	r5,r5,0,62					; Clear the valid bit
+ 			rldimi	r23,r30,0,36				; Insert the page portion of the VPN
+-			stw		r21,mpPte(r31)				; Make sure we invalidate mpPte but keep pointing to PTEG (keep walk_page from making a mistake)
++			std		r21,mpPte(r31)				; Make sure we invalidate mpPte but keep pointing to PTEG (keep walk_page from making a mistake)
+ 			beq--	hrmUlckPCA64				; Pte is gone, no need to invalidate...
+ 			
+ 			std		r5,0(r26)					; Invalidate the PTE
+@@ -1123,15 +1156,24 @@ hrmSplit64:	rlwinm	r9,r21,27,5,29				; Convert PTEG to PCA entry
+ 
+ 			sync								; Make sure the invalid PTE is actually in memory
+ 
+-hrmPtlb64:	lwarx	r5,0,r9						; Get the TLBIE lock 
+-			rldicl	r23,r23,0,16				; Clear bits 0:15 cause they say to
++hrmPtlb64:	lwarx	r5,0,r9						; Get the TLBIE lock
+ 			mr.		r5,r5						; Is it locked?
+ 			li		r5,1						; Get locked indicator
+ 			bne--	hrmPtlb64w					; It is locked, go spin...
+ 			stwcx.	r5,0,r9						; Try to get it
+-			bne--	hrmPtlb64					; We was beat... 
+-					
++			bne--	hrmPtlb64					; We was beat...
++
++			bf--	pfPower8b,hrmPtlb970		; Older machines have the simpler tlbie...
++			mfspr	r2,lpidr					; Name the partition we are in
++			rldicr	r23,r23,0,51				; RB is VA 14:65 and zeros for a 4 KB page in a 256 MB segment
++			ptesync								; The PTE must be seen invalid before the tlbie
++			TLBIE_P8(23,2)						; Invalidate all corresponding TLB entries
++			b		hrmPtlbDone
++
++hrmPtlb970:	rldicl	r23,r23,0,16				; Clear bits 0:15 cause they say to
+ 			tlbie	r23							; Invalidate all corresponding TLB entries
++
++hrmPtlbDone:
+ 			
+ 			eieio								; Make sure that the tlbie happens first
+ 			tlbsync								; Wait for everyone to catch up
+@@ -1219,7 +1261,7 @@ hrmPhyDQd64:
+ 
+ hrmRetn64:	rldicr	r8,r31,0,51					; Find start of page
+ 			mr		r3,r31						; Copy the pointer to the mapping
+-			lwz		r8,mbvrswap+4(r8)			; Get last half of virtual to real swap
++			ld		r8,mbvrswap(r8)			; Get virtual to real swap
+ 			bl		mapDrainBusy				; Go wait until mapping is unused
+ 
+ 			xor		r3,r31,r8					; Flip mapping address to virtual
+@@ -1268,10 +1310,10 @@ hrmBlock64:	lis		r29,0xD000					; Get shift to 32MB bsu
+ 			stw		r10,mpBlkRemCur(r31)		; Set next chunk to do (note: this may indicate after end)
+ 			bl		sxlkUnlock					; Unlock the search list while we are invalidating
+ 			
+-			rlwimi	r24,r24,14,4,17				; Insert a copy of space hash
++			rldimi	r24,r24,14,36				; Insert a copy of space hash
+ 			eqv		r26,r26,r26					; Get all foxes here
+-			rldimi	r24,r24,28,8				; Make a couple copies up higher
+-			rldicr	r29,r29,0,47				; Isolate just the hash table base
++			rldimi	r24,r24,28,22				; Make another copy up higher
++			rldicr	r29,r29,0,45				; Isolate just the hash table base
+ 			subfic	r5,r5,46					; Get number of leading zeros
+ 			srd		r26,r26,r5					; Shift the size bits over		
+ 			mr		r30,r27						; Get start of chunk to invalidate
+@@ -1282,14 +1324,16 @@ hrmBInv64:	srdi	r0,r30,2					; Shift page index over to form ESID
+ 			rldicr	r0,r0,0,49					; Clean all but segment portion
+ 			rlwinm	r2,r30,0,16,31				; Get the current page index
+ 			xor		r0,r0,r24					; Form VSID
++			rldicl	r0,r0,0,64-vsidBits			; Trim it to what we use
+ 			xor		r8,r2,r0					; Hash the vaddr
+ 			sldi	r8,r8,7						; Make into PTEG offset
+ 			and		r23,r8,r26					; Wrap into the hash table
+-			rlwinm	r3,r23,27,5,29				; Change to PCA offset (table is always 2GB or less so 32-bit instructions work here)
++			srdi	r3,r23,5					; Change to PCA offset (the table may be larger than 4 GiB)
++			rldicr	r3,r3,0,61					; Clean up the slot number
+ 			subfic	r3,r3,-4					; Get the PCA entry offset
+ 			add		r7,r3,r29					; Point to the PCA slot
+ 			
+-			cmplw	cr5,r30,r22					; Have we reached the end of the range?
++			cmpld	cr5,r30,r22					; Have we reached the end of the range?
+ 								
+ 			bl		mapLockPteg					; Lock the PTEG
+ 						
+@@ -1350,7 +1394,9 @@ hrmBNone64:	eieio								; Make sure all updates come first
+ 			sldi	r24,r24,28					; Get the full XOR value over to segment position
+ 			ld		r27,mpVAddr(r31)			; Get the base vaddr
+ 			li		r7,tlbieLock				; Get the TLBIE lock
+-			or		r5,r5,r6					; Get number of TLBIEs needed		
++			or		r5,r5,r6					; Get number of TLBIEs needed
++			bf--	pfPower8b,hrmBTLBlcl		; Older machines need no more than that...
++			mr		r5,r25						; A POWER8 has more TLB entries and a tlbie names one page: do all pages
+ 			
+ hrmBTLBlcl:	lwarx	r2,0,r7						; Get the TLBIE lock
+ 			mr.		r2,r2						; Is it locked?
+@@ -1358,7 +1404,21 @@ hrmBTLBlcl:	lwarx	r2,0,r7						; Get the TLBIE lock
+ 			bne--	hrmBTLBlcm					; It is locked, go wait...
+ 			stwcx.	r2,0,r7						; Try to get it
+ 			bne--	hrmBTLBlcl					; We was beat...
+-	
++			bf--	pfPower8b,hrmBTLBj			; Older machines have the simpler tlbie...
++
++			mfspr	r4,lpidr					; Name the partition we are in
++			ptesync								; The PTEs must be seen invalid before the tlbie
++hrmBTLBp8:	rldicr	r2,r27,0,35					; Isolate the segment number
++			addic.	r5,r5,-1					; See if we did them all
++			sldi	r2,r2,maxAdrSpb				; Move to make room for address space ID
++			xor		r2,r2,r24					; Make the VSID
++			rldimi	r2,r27,0,36					; Insert the page portion of the VPN
++			rldicr	r2,r2,0,51					; RB is VA 14:65 and zeros for a 4 KB page in a 256 MB segment
++			TLBIE_P8(2,4)						; Invalidate it everywhere
++			addi	r27,r27,0x1000				; Up to the next page
++			bge++	hrmBTLBp8					; Make sure we have done it all...
++			b		hrmBTLBdn
++
+ hrmBTLBj:	sldi	r2,r27,maxAdrSpb			; Move to make room for address space ID
+ 			rldicr	r2,r2,0,35-maxAdrSpb		; Clear out the extra
+ 			addic.	r5,r5,-1					; See if we did them all
+@@ -1370,7 +1430,7 @@ hrmBTLBj:	sldi	r2,r27,maxAdrSpb			; Move to make room for address space ID
+ 			addi	r27,r27,0x1000				; Up to the next page
+ 			bge++	hrmBTLBj					; Make sure we have done it all...
+ 			
+-			eieio								; Make sure that the tlbie happens first
++hrmBTLBdn:	eieio								; Make sure that the tlbie happens first
+ 			tlbsync								; wait for everyone to catch up
+ 
+ 			li		r2,0						; Lock clear value
+@@ -1384,16 +1444,13 @@ hrmBTLBj:	sldi	r2,r27,maxAdrSpb			; Move to make room for address space ID
+ 			mr.		r3,r3						; Did we get the lock?
+ 			bne-	hrmPanic					; Nope...
+ 			
+-			lwz		r4,mpVAddr(r31)				; High order of address
+-			lwz		r5,mpVAddr+4(r31)			; Low order of address
++			ld		r4,mpVAddr(r31)				; Address
+ 			mr		r3,r28						; Pass in pmap to search
+-			mr		r29,r4						; Save this in case we need it (only promote fails)
+-			mr		r30,r5						; Save this in case we need it (only promote fails)
++			mr		r30,r4						; Save this in case we need it (only promote fails)
+ 			bl		EXT(mapSearchFull)			; Go see if we can find it
+ 			
+ 			mr.		r3,r3						; Did we? (And remember mapping address for later)
+-			mr		r15,r4						; Save top of next vaddr
+-			mr		r16,r5						; Save bottom of next vaddr
++			mr		r15,r4						; Save next vaddr
+ 			beq-	hrmPanic					; Nope, not found...
+ 			
+ 			cmpld	r3,r31						; Same mapping?
+@@ -1411,13 +1468,11 @@ hrmBTLBj:	sldi	r2,r27,maxAdrSpb			; Move to make room for address space ID
+ 			bne--	hrmPanic					; Nope, we must have timed out...
+ 			
+ 			mr		r3,r28						; Pass in pmap to search
+-			mr		r4,r29						; High order of address
+-			mr		r5,r30						; Low order of address
++			mr		r4,r30						; Address
+ 			bl		EXT(mapSearchFull)			; Rescan the list
+ 			
+ 			mr.		r3,r3						; Did we lose it when we converted?
+-			mr		r15,r4						; Save top of next vaddr
+-			mr		r16,r5						; Save bottom of next vaddr
++			mr		r15,r4						; Save next vaddr
+ 			beq--	hrmPanic					; Yeah, we did, someone tossed it for us...
+ 
+ hrmBDone2:	bl		mapDrainBusy				; Go wait until mapping is unused
+@@ -1460,8 +1515,7 @@ hrmBTLBlcn:	lwz		r2,0(r7)					; Get the TLBIE lock
+ ;				r17: caller's msr image
+ ;				r19: sprg2 (feature flags)
+ ;				r28: guest pmap's physical address
+-;				r29: high-order 32 bits of guest virtual address
+-;				r30: low-order 32 bits of guest virtual address
++;			r30:	guest virtual address
+ ;
+ ;			Non-volatile register usage:
+ ;				r26: VMM extension block's physical address
+@@ -1473,7 +1527,7 @@ hrmBTLBlcn:	lwz		r2,0(r7)					; Get the TLBIE lock
+ ;
+ 			.align	5			
+ hrmGuest:
+-			rlwinm	r30,r30,0,0xFFFFF000		; Clean up low-order bits of 32-bit guest vaddr
++			rldicr	r30,r30,0,51				; Clean up low-order bits of guest vaddr
+ 			bt++	pf64Bitb,hrmG64				; Test for 64-bit machine
+ 			lwz		r26,pmapVmmExtPhys+4(r28)	; r26 <- VMM pmap extension block paddr
+ 			lwz		r27,vmxHostPmapPhys+4(r26)	; r27 <- host pmap's paddr
+@@ -1481,7 +1535,7 @@ hrmGuest:
+ 
+ hrmG64:		ld		r26,pmapVmmExtPhys(r28)		; r26 <- VMM pmap extension block paddr
+ 			ld		r27,vmxHostPmapPhys(r26)	; r27 <- host pmap's paddr
+-			rldimi	r30,r29,32,0				; Insert high-order 32 bits of 64-bit guest vaddr			
++
+ 
+ hrmGStart:	la		r3,pmapSXlk(r27)			; r3 <- host pmap's search lock address
+ 			bl		sxlkExclusive				; Get lock exclusive
+@@ -1608,14 +1662,14 @@ hrmGFreePTE:
+ 			lis		r0,0x8000					; Prepare free bit for this slot
+ 			srw		r0,r0,r2					; Position free bit
+ 			or		r6,r6,r0					; Set it in our PCA image
+-			lwz		r8,mpPte(r31)				; Get PTE offset
+-			rlwinm	r8,r8,0,~mpHValid			; Make the offset invalid
+-			stw		r8,mpPte(r31)				; Save invalidated PTE offset
++			ld		r8,mpPte(r31)				; Get PTE offset
++			rldicr	r8,r8,0,62			; Make the offset invalid
++			std		r8,mpPte(r31)				; Save invalidated PTE offset
+ 			eieio								; Synchronize all previous updates (mapInvPtexx didn't)
+ 			stw		r6,0(r7)					; Update PCA and unlock the PTEG
+ 
+ hrmGDormant:
+-			lwz		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
++			ld		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
+ 			bl		mapFindLockPN				; Find 'n' lock this page's physent
+ 			mr.		r29,r3						; Got lock on our physent?
+ 			beq--	hrmGBadPLock				; No, time to bail out
+@@ -1742,28 +1796,28 @@ hrmGPEMissMiss:
+ 			.globl	EXT(hw_purge_phys)
+ 
+ LEXT(hw_purge_phys)
+-			stwu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
++			stdu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r15,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r16,FM_ARG0+0x04(r1)		; Save a register
+-			stw		r17,FM_ARG0+0x08(r1)		; Save a register
+-			stw		r18,FM_ARG0+0x0C(r1)		; Save a register
+-			stw		r19,FM_ARG0+0x10(r1)		; Save a register
+-			stw		r20,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r21,FM_ARG0+0x18(r1)		; Save a register
+-			stw		r22,FM_ARG0+0x1C(r1)		; Save a register
+-			stw		r23,FM_ARG0+0x20(r1)		; Save a register
+-			stw		r24,FM_ARG0+0x24(r1)		; Save a register
+-			stw		r25,FM_ARG0+0x28(r1)		; Save a register
+-			li		r6,0						; Set no next address return
+-			stw		r26,FM_ARG0+0x2C(r1)		; Save a register
+-			stw		r27,FM_ARG0+0x30(r1)		; Save a register
+-			stw		r28,FM_ARG0+0x34(r1)		; Save a register
+-			stw		r29,FM_ARG0+0x38(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x3C(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x40(r1)		; Save a register
+-			stw		r6,FM_ARG0+0x44(r1)			; Save address to save next mapped vaddr
+-			stw		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r15,FM_ARG0+0x00(r1)		; Save a register
++			std		r16,FM_ARG0+0x08(r1)		; Save a register
++			std		r17,FM_ARG0+0x10(r1)		; Save a register
++			std		r18,FM_ARG0+0x18(r1)		; Save a register
++			std		r19,FM_ARG0+0x20(r1)		; Save a register
++			std		r20,FM_ARG0+0x28(r1)		; Save a register
++			std		r21,FM_ARG0+0x30(r1)		; Save a register
++			std		r22,FM_ARG0+0x38(r1)		; Save a register
++			std		r23,FM_ARG0+0x40(r1)		; Save a register
++			std		r24,FM_ARG0+0x48(r1)		; Save a register
++			std		r25,FM_ARG0+0x50(r1)		; Save a register
++			li		r5,0						; Set no next address return
++			std		r26,FM_ARG0+0x58(r1)		; Save a register
++			std		r27,FM_ARG0+0x60(r1)		; Save a register
++			std		r28,FM_ARG0+0x68(r1)		; Save a register
++			std		r29,FM_ARG0+0x70(r1)		; Save a register
++			std		r30,FM_ARG0+0x78(r1)		; Save a register
++			std		r31,FM_ARG0+0x80(r1)		; Save a register
++			std		r5,FM_ARG0+0x88(r1)			; Save address to save next mapped vaddr
++			std		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ 			bl		EXT(mapSetUp)				; Turn off interrupts, translation, and possibly enter 64-bit
+ 
+@@ -1785,13 +1839,10 @@ hppJoin:	andc.	r12,r12,r0					; Clean and test link
+ 			lis		r28,hi16(EXT(pmapTrans))	; Get the top of the start of the pmap hash to pmap translate table
+ 			lhz		r7,mpSpace(r12)			; Get the address space hash
+ 			ori		r28,r28,lo16(EXT(pmapTrans))	; Get the top of the start of the pmap hash to pmap translate table
+-			slwi	r0,r7,2						; Multiply space by 4
+-			lwz		r4,mpVAddr(r12)				; Get the top of the vaddr
+-			slwi	r7,r7,3						; Multiply space by 8
+-			lwz		r5,mpVAddr+4(r12)			; and the bottom
+-			add		r7,r7,r0					; Get correct displacement into translate table
+-			lwz		r28,0(r28)					; Get the actual translation map
+-	
++			ld		r4,mpVAddr(r12)				; Get the vaddr
++			sldi	r7,r7,pmapTransShift		; Get displacement into translate table
++			ld		r28,0(r28)					; Pointer: get the actual translation map
++
+ 			add		r28,r28,r7					; Point to the pmap translation
+ 					
+ 			bl		mapPhysUnlock				; Time to unlock the physical entry
+@@ -1821,21 +1872,20 @@ hppSF3:		mtmsrd	r11							; Restore enables/translation/etc.
+ ;			NOTE: we have not used any registers other than the volatiles to this point
+ ;
+ 
+-hppRetnCmn:	lwz		r12,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
++hppRetnCmn:	ld		r12,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
+ 
+ 			li		r3,mapRtEmpty				; Physent chain is empty
+ 			mtlr	r12							; Restore the return
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r1,0(r1)					; Pop the stack
+ 			blr									; Leave...
+ 
+ /*
+  *			mapping *hw_purge_map(pmap, vaddr, addr64_t *next) - remove a mapping from the system.
+  *
+- *			Upon entry, R3 contains a pointer to a pmap.  Since vaddr is
+- *			a 64-bit quantity, it is a long long so it is in R4 and R5.
+- *			
+- *			We return the virtual address of the removed mapping as a 
+- *			R3.
++ *	Upon entry, R3 contains a pointer to a pmap, R4 vaddr and R5 where to put the
++ *	vaddr of the next mapping, or 0.
++ *
++ *	We return the virtual address of the removed mapping in R3, or a code (mapRt...).
+  *
+  *			Note that this is designed to be called from 32-bit mode with a stack.
+  *
+@@ -1853,29 +1903,29 @@ hppRetnCmn:	lwz		r12,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore t
+ 			.globl	EXT(hw_purge_map)
+ 
+ LEXT(hw_purge_map)
+-			stwu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
++			stdu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r15,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r16,FM_ARG0+0x04(r1)		; Save a register
+-			stw		r17,FM_ARG0+0x08(r1)		; Save a register
+-			stw		r18,FM_ARG0+0x0C(r1)		; Save a register
+-			stw		r19,FM_ARG0+0x10(r1)		; Save a register
++			std		r15,FM_ARG0+0x00(r1)		; Save a register
++			std		r16,FM_ARG0+0x08(r1)		; Save a register
++			std		r17,FM_ARG0+0x10(r1)		; Save a register
++			std		r18,FM_ARG0+0x18(r1)		; Save a register
++			std		r19,FM_ARG0+0x20(r1)		; Save a register
+  			mfsprg	r19,2						; Get feature flags 
+-			stw		r20,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r21,FM_ARG0+0x18(r1)		; Save a register
++			std		r20,FM_ARG0+0x28(r1)		; Save a register
++			std		r21,FM_ARG0+0x30(r1)		; Save a register
+ 			mtcrf	0x02,r19					; move pf64Bit cr6
+-			stw		r22,FM_ARG0+0x1C(r1)		; Save a register
+-			stw		r23,FM_ARG0+0x20(r1)		; Save a register
+-			stw		r24,FM_ARG0+0x24(r1)		; Save a register
+-			stw		r25,FM_ARG0+0x28(r1)		; Save a register
+-			stw		r26,FM_ARG0+0x2C(r1)		; Save a register
+-			stw		r27,FM_ARG0+0x30(r1)		; Save a register
+-			stw		r28,FM_ARG0+0x34(r1)		; Save a register
+-			stw		r29,FM_ARG0+0x38(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x3C(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x40(r1)		; Save a register
+-			stw		r6,FM_ARG0+0x44(r1)			; Save address to save next mapped vaddr
+-			stw		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r22,FM_ARG0+0x38(r1)		; Save a register
++			std		r23,FM_ARG0+0x40(r1)		; Save a register
++			std		r24,FM_ARG0+0x48(r1)		; Save a register
++			std		r25,FM_ARG0+0x50(r1)		; Save a register
++			std		r26,FM_ARG0+0x58(r1)		; Save a register
++			std		r27,FM_ARG0+0x60(r1)		; Save a register
++			std		r28,FM_ARG0+0x68(r1)		; Save a register
++			std		r29,FM_ARG0+0x70(r1)		; Save a register
++			std		r30,FM_ARG0+0x78(r1)		; Save a register
++			std		r31,FM_ARG0+0x80(r1)		; Save a register
++			std		r5,FM_ARG0+0x88(r1)			; Save address to save next mapped vaddr
++			std		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ #if DEBUG
+ 			lwz		r11,pmapFlags(r3)			; Get pmaps flags
+@@ -1884,7 +1934,7 @@ LEXT(hw_purge_map)
+ #endif
+ 			
+  			bt++	pf64Bitb,hpmSF1				; skip if 64-bit (only they take the hint)
+-			lwz		r9,pmapvr+4(r3)				; Get conversion mask
++			ld		r9,pmapvr(r3)				; Get conversion mask
+ 			b		hpmSF1x						; Done...
+ 			
+ hpmSF1:		ld		r9,pmapvr(r3)				; Get conversion mask
+@@ -1907,14 +1957,11 @@ hpmSF1x:
+ ;
+ hpmSearch:
+ 			mr		r3,r28						; Pass in pmap to search
+-			mr		r29,r4						; Top half of vaddr
+-			mr		r30,r5						; Bottom half of vaddr
++			mr		r30,r4						; The vaddr
+ 			bl		EXT(mapSearchFull)			; Rescan the list
+ 			mr.		r31,r3						; Did we? (And remember mapping address for later)
+-			or		r0,r4,r5					; Are we beyond the end?
+-			mr		r15,r4						; Save top of next vaddr
+-			cmplwi	cr1,r0,0					; See if there is another
+-			mr		r16,r5						; Save bottom of next vaddr
++			mr		r15,r4						; Save next vaddr
++			cmpldi	cr1,r4,0					; See if there is another (0 is beyond the end)
+ 			bne--	hpmGotOne					; We found one, go check it out...
+ 
+ hpmCNext:	bne++	cr1,hpmSearch				; There is another to check...
+@@ -1972,30 +2019,30 @@ hpmPanic:	lis		r0,hi16(Choke)				; System abend
+ 			.globl	EXT(hw_purge_space)
+ 
+ LEXT(hw_purge_space)
+-			stwu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
++			stdu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r15,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r16,FM_ARG0+0x04(r1)		; Save a register
+-			stw		r17,FM_ARG0+0x08(r1)		; Save a register
++			std		r15,FM_ARG0+0x00(r1)		; Save a register
++			std		r16,FM_ARG0+0x08(r1)		; Save a register
++			std		r17,FM_ARG0+0x10(r1)		; Save a register
+  			mfsprg	r2,2						; Get feature flags 
+-			stw		r18,FM_ARG0+0x0C(r1)		; Save a register
+-			stw		r19,FM_ARG0+0x10(r1)		; Save a register
+-			stw		r20,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r21,FM_ARG0+0x18(r1)		; Save a register
+-			stw		r22,FM_ARG0+0x1C(r1)		; Save a register
++			std		r18,FM_ARG0+0x18(r1)		; Save a register
++			std		r19,FM_ARG0+0x20(r1)		; Save a register
++			std		r20,FM_ARG0+0x28(r1)		; Save a register
++			std		r21,FM_ARG0+0x30(r1)		; Save a register
++			std		r22,FM_ARG0+0x38(r1)		; Save a register
+ 			mtcrf	0x02,r2						; move pf64Bit cr6
+-			stw		r23,FM_ARG0+0x20(r1)		; Save a register
+-			stw		r24,FM_ARG0+0x24(r1)		; Save a register
+-			stw		r25,FM_ARG0+0x28(r1)		; Save a register
+-			stw		r26,FM_ARG0+0x2C(r1)		; Save a register
+-			stw		r27,FM_ARG0+0x30(r1)		; Save a register
+-			li		r6,0						; Set no next address return
+-			stw		r28,FM_ARG0+0x34(r1)		; Save a register
+-			stw		r29,FM_ARG0+0x38(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x3C(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x40(r1)		; Save a register
+-			stw		r6,FM_ARG0+0x44(r1)			; Save address to save next mapped vaddr
+-			stw		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r23,FM_ARG0+0x40(r1)		; Save a register
++			std		r24,FM_ARG0+0x48(r1)		; Save a register
++			std		r25,FM_ARG0+0x50(r1)		; Save a register
++			std		r26,FM_ARG0+0x58(r1)		; Save a register
++			std		r27,FM_ARG0+0x60(r1)		; Save a register
++			li		r5,0						; Set no next address return
++			std		r28,FM_ARG0+0x68(r1)		; Save a register
++			std		r29,FM_ARG0+0x70(r1)		; Save a register
++			std		r30,FM_ARG0+0x78(r1)		; Save a register
++			std		r31,FM_ARG0+0x80(r1)		; Save a register
++			std		r5,FM_ARG0+0x88(r1)			; Save address to save next mapped vaddr
++			std		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ #if DEBUG
+ 			lwz		r11,pmapFlags(r4)			; Get pmaps flags
+@@ -2005,7 +2052,7 @@ LEXT(hw_purge_space)
+ 			
+ 			bt++	pf64Bitb,hpsSF1				; skip if 64-bit (only they take the hint)
+ 
+-			lwz		r9,pmapvr+4(r4)				; Get conversion mask for pmap
++			ld		r9,pmapvr(r4)				; Get conversion mask for pmap
+ 
+ 			b		hpsSF1x						; Done...
+ 			
+@@ -2054,8 +2101,7 @@ hpsSrc64:	andc.	r12,r12,r0					; Clean and test mapping address
+ 			.align	5
+ 			
+ hpsFnd:		mr		r28,r4						; Set the pmap physical address
+-			lwz		r4,mpVAddr(r12)				; Get the top of the vaddr
+-			lwz		r5,mpVAddr+4(r12)			; and the bottom
++			ld		r4,mpVAddr(r12)				; Get the vaddr
+ 			
+ 			bl		mapPhysUnlock				; Time to unlock the physical entry
+ 			b		hrmJoin						; Go remove the mapping...
+@@ -2077,11 +2123,11 @@ hpsSF3:		mtmsrd	r11							; Restore enables/translation/etc.
+ ;			NOTE: we have not used any registers other than the volatiles to this point
+ ;
+ 
+-hpsRetnCmn:	lwz		r12,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
++hpsRetnCmn:	ld		r12,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
+ 
+ 			li		r3,mapRtEmpty				; No mappings for specified pmap on physent chain
+ 			mtlr	r12							; Restore the return
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r1,0(r1)					; Pop the stack
+ 			blr									; Leave...
+ 
+ hpsPanic:	lis		r0,hi16(Choke)				; System abend
+@@ -2101,12 +2147,11 @@ hpsPanic:	lis		r0,hi16(Choke)				; System abend
+  *			Because this entry point exits through hw_rem_map, our prolog pushes its frame.
+  *
+  *			Parameters:
+- *				r3 : physent, 32-bit kernel virtual address
+- *				r4 : host pmap, 32-bit kernel virtual address
++ *		r3 : physent, kernel virtual address
++ *		r4 : host pmap, kernel virtual address
+  *
+- *			Volatile register usage (for linkage through hrmJoin):
+- *				r4 : high-order 32 bits of guest virtual address
+- *				r5 : low-order 32 bits of guest virtual address
++ *	Volatile register usage (for linkage through hrmJoin):
++ *		r4 : guest virtual address
+  *				r11: saved MSR image
+  *
+  *			Non-volatile register usage:
+@@ -2120,40 +2165,40 @@ hpsPanic:	lis		r0,hi16(Choke)				; System abend
+ 			.globl	EXT(hw_scrub_guest)
+ 
+ LEXT(hw_scrub_guest)
+-			stwu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
++			stdu	r1,-(FM_ALIGN(hrmStackSize)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r15,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r16,FM_ARG0+0x04(r1)		; Save a register
+-			stw		r17,FM_ARG0+0x08(r1)		; Save a register
++			std		r15,FM_ARG0+0x00(r1)		; Save a register
++			std		r16,FM_ARG0+0x08(r1)		; Save a register
++			std		r17,FM_ARG0+0x10(r1)		; Save a register
+  			mfsprg	r2,2						; Get feature flags 
+-			stw		r18,FM_ARG0+0x0C(r1)		; Save a register
+-			stw		r19,FM_ARG0+0x10(r1)		; Save a register
+-			stw		r20,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r21,FM_ARG0+0x18(r1)		; Save a register
+-			stw		r22,FM_ARG0+0x1C(r1)		; Save a register
++			std		r18,FM_ARG0+0x18(r1)		; Save a register
++			std		r19,FM_ARG0+0x20(r1)		; Save a register
++			std		r20,FM_ARG0+0x28(r1)		; Save a register
++			std		r21,FM_ARG0+0x30(r1)		; Save a register
++			std		r22,FM_ARG0+0x38(r1)		; Save a register
+ 			mtcrf	0x02,r2						; move pf64Bit cr6
+-			stw		r23,FM_ARG0+0x20(r1)		; Save a register
+-			stw		r24,FM_ARG0+0x24(r1)		; Save a register
+-			stw		r25,FM_ARG0+0x28(r1)		; Save a register
+-			stw		r26,FM_ARG0+0x2C(r1)		; Save a register
+-			stw		r27,FM_ARG0+0x30(r1)		; Save a register
+-			li		r6,0						; Set no next address return
+-			stw		r28,FM_ARG0+0x34(r1)		; Save a register
+-			stw		r29,FM_ARG0+0x38(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x3C(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x40(r1)		; Save a register
+-			stw		r6,FM_ARG0+0x44(r1)			; Save address to save next mapped vaddr
+-			stw		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+-
+-			lwz		r11,pmapVmmExt(r4)			; get VMM pmap extension block vaddr
++			std		r23,FM_ARG0+0x40(r1)		; Save a register
++			std		r24,FM_ARG0+0x48(r1)		; Save a register
++			std		r25,FM_ARG0+0x50(r1)		; Save a register
++			std		r26,FM_ARG0+0x58(r1)		; Save a register
++			std		r27,FM_ARG0+0x60(r1)		; Save a register
++			li		r5,0						; Set no next address return
++			std		r28,FM_ARG0+0x68(r1)		; Save a register
++			std		r29,FM_ARG0+0x70(r1)		; Save a register
++			std		r30,FM_ARG0+0x78(r1)		; Save a register
++			std		r31,FM_ARG0+0x80(r1)		; Save a register
++			std		r5,FM_ARG0+0x88(r1)			; Save address to save next mapped vaddr
++			std		r0,(FM_ALIGN(hrmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++
++			ld		r11,pmapVmmExt(r4)			; get VMM pmap extension block vaddr
+ 
+ 			bt++	pf64Bitb,hsg64Salt			; Test for 64-bit machine
+ 			lwz		r26,pmapVmmExtPhys+4(r4)	; Get VMM pmap extension block paddr
+-			lwz		r9,pmapvr+4(r4)				; Get 32-bit virt<->real conversion salt
++			ld		r9,pmapvr(r4)				; Get 32-bit virt<->real conversion salt
+ 			b		hsgStart					; Get to work
+ 
+ hsg64Salt:	ld		r26,pmapVmmExtPhys(r4)		; Get VMM pmap extension block paddr
+-			ld		r9,pmapvr+4(r4)				; Get 64-bit virt<->real conversion salt
++			ld		r9,pmapvr(r4)				; Get 64-bit virt<->real conversion salt
+ 			
+ hsgStart:	bl		EXT(mapSetUp)				; Disable 'rupts, translation, enter 64-bit mode
+ 			xor		r27,r4,r9					; Convert host pmap_t virt->real
+@@ -2206,12 +2251,9 @@ hsg64Loop:	andc.	r12,r12,r6					; Clean and test mapping address
+ 			lis		r28,hi16(EXT(pmapTrans))	; Get the top of the start of the pmap hash to pmap translate table
+ 			xori	r8,r8,mpGuest				; Is it a guest mapping?
+ 			ori		r28,r28,lo16(EXT(pmapTrans))	; Get the top of the start of the pmap hash to pmap translate table
+-			slwi	r9,r7,2						; Multiply space by 4
+-			lwz		r28,0(r28)					; Get the actual translation map
+-			lwz		r4,mpVAddr(r12)				; Get the top of the vaddr
+-			slwi	r7,r7,3						; Multiply space by 8
+-			lwz		r5,mpVAddr+4(r12)			; Get the bottom of the vaddr
+-			add		r7,r7,r9					; Get correct displacement into translate table
++			ld		r28,0(r28)					; Pointer: get the actual translation map
++			ld		r4,mpVAddr(r12)				; Get the vaddr
++			sldi	r7,r7,pmapTransShift		; Get displacement into translate table
+ 			add		r28,r28,r7					; Point to the pmap translation
+ 			ld		r28,pmapPAddr(r28)			; Get guest pmap paddr
+ 			ld		r7,pmapVmmExtPhys(r28)		; Get VMM extension block paddr
+@@ -2225,9 +2267,9 @@ hsg64Hit:	bl		mapPhysUnlock				; Unlock physent chain
+ 			
+ 			.align	5
+ hsg64Miss:	bl		mapPhysUnlock				; Unlock physent chain
+-			mtmsrd	r11							; Restore 'rupts, translation
++			mr		r17,r11						; hrmErRtn restores the MSR from here
+ 			li		r3,mapRtEmpty				; No mappings found matching specified criteria
+-			b		hrmRetnCmn					; Exit through common epilog
++			b		hrmErRtn					; Exit through common epilog
+ 
+ 
+ /*
+@@ -2251,10 +2293,10 @@ hsg64Miss:	bl		mapPhysUnlock				; Unlock physent chain
+ 			.globl	EXT(hw_find_space)
+ 
+ LEXT(hw_find_space)
+-			stwu	r1,-(FM_SIZE)(r1)			; Make some space on the stack
++			stdu	r1,-(FM_SIZE)(r1)			; Make some space on the stack
+ 			mflr	r0							; Save the link register
+ 			mr		r8,r4						; Remember the space
+-			stw		r0,(FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r0,(FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ 			bl		EXT(mapSetUp)				; Turn off interrupts, translation, and possibly enter 64-bit
+ 
+@@ -2302,8 +2344,8 @@ hfsFnd:		mr		r8,r3						; Save the physent
+ 			li		r7,0xFFF					; Get a page size mask
+ 			bl		mapPhysUnlock				; Time to unlock the physical entry
+ 		
+-			andc	r3,r12,r7					; Move the mapping back down to a page	
+-			lwz		r3,mbvrswap+4(r3)			; Get last half of virtual to real swap
++			andc	r3,r12,r7					; Move the mapping back down to a page
++			ld		r3,mbvrswap(r3)				; Get virtual to real swap
+ 			xor		r12,r3,r12					; Convert to virtual
+ 			b		hfsRet						; Time to return
+ 			
+@@ -2336,10 +2378,10 @@ hfsRetnCmn:	mr		r3,r12						; Get the mapping or a 0 if we failed
+ hfsRetnNull:
+ #endif
+ 
+-			lwz		r12,(FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
++			ld		r12,(FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
+ 
+ 			mtlr	r12							; Restore the return
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r1,0(r1)					; Pop the stack
+ 			blr									; Leave...
+ 
+ hfsPanic:	lis		r0,hi16(Choke)				; System abend
+@@ -2356,17 +2398,17 @@ hfsPanic:	lis		r0,hi16(Choke)				; System abend
+ 			.globl	EXT(hw_find_map)
+ 
+ LEXT(hw_find_map)
+- 			stwu	r1,-(FM_ALIGN((31-25+1)*4)+FM_SIZE)(r1)	; Make some space on the stack
++ 			stdu	r1,-(FM_ALIGN((31-25+1)*8)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r25,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r26,FM_ARG0+0x04(r1)		; Save a register
+-			mr		r25,r6						; Remember address of next va
+-			stw		r27,FM_ARG0+0x08(r1)		; Save a register
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save a register
+-			stw		r29,FM_ARG0+0x10(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x18(r1)		; Save a register
+-			stw		r0,(FM_ALIGN((31-26+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r25,FM_ARG0+0x00(r1)		; Save a register
++			std		r26,FM_ARG0+0x08(r1)		; Save a register
++			mr		r25,r5						; Remember address of next va
++			std		r27,FM_ARG0+0x10(r1)		; Save a register
++			std		r28,FM_ARG0+0x18(r1)		; Save a register
++			std		r29,FM_ARG0+0x20(r1)		; Save a register
++			std		r30,FM_ARG0+0x28(r1)		; Save a register
++			std		r31,FM_ARG0+0x30(r1)		; Save a register
++			std		r0,(FM_ALIGN((31-25+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ #if DEBUG
+ 			lwz		r11,pmapFlags(r3)			; Get pmaps flags
+@@ -2374,8 +2416,7 @@ LEXT(hw_find_map)
+ 			bne		hfmPanic					; Call not valid for guest shadow assist pmap
+ #endif
+ 			
+-			lwz		r6,pmapvr(r3)				; Get the first part of the VR translation for pmap
+-			lwz		r7,pmapvr+4(r3)				; Get the second part
++			ld		r7,pmapvr(r3)				; Get the VR translation for pmap
+ 
+ 
+ 			bl		EXT(mapSetUp)				; Turn off interrupts, translation, and possibly enter 64-bit
+@@ -2383,14 +2424,8 @@ LEXT(hw_find_map)
+ 			mr		r27,r11						; Remember the old MSR
+ 			mr		r26,r12						; Remember the feature bits
+ 
+-			xor		r28,r3,r7					; Change the common 32- and 64-bit half
+-
+-			bf--	pf64Bitb,hfmSF1				; skip if 32-bit...
+-			
+-			rldimi	r28,r6,32,0					; Shift the fixed upper part of the physical over and cram in top
+-
+-hfmSF1:		mr		r29,r4						; Save top half of vaddr
+-			mr		r30,r5						; Save the bottom half
++			xor		r28,r3,r7					; Convert the pmap to physical addressing
++			mr		r30,r4						; Save the vaddr
+ 						
+ 			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bl		sxlkShared					; Go get a shared lock on the mapping lists
+@@ -2398,17 +2433,16 @@ hfmSF1:		mr		r29,r4						; Save top half of vaddr
+ 			bne--	hfmBadLock					; Nope...
+ 
+ 			mr		r3,r28						; get the pmap address
+-			mr		r4,r29						; Get bits 0:31 to look for
+-			mr		r5,r30						; Get bits 32:64
++			mr		r4,r30						; Get the vaddr to look for
+ 			
+ 			bl		EXT(mapSearch)				; Go see if we can find it (note: R7 comes back with mpFlags)
+ 
+ 			rlwinm	r0,r7,0,mpRIPb,mpRIPb		; Find remove in progress bit
+ 			mr.		r31,r3						; Save the mapping if we found it
+ 			cmplwi	cr1,r0,0					; Are we removing?
+-			mr		r29,r4						; Save next va high half
++
+ 			crorc	cr0_eq,cr0_eq,cr1_eq		; Not found or removing
+-			mr		r30,r5						; Save next va low half
++			mr		r30,r4						; Save next va
+ 			li		r6,0						; Assume we did not find it
+ 			li		r26,0xFFF					; Get a mask to relocate to start of mapping page
+ 
+@@ -2418,18 +2452,14 @@ hfmSF1:		mr		r29,r4						; Save top half of vaddr
+ 
+ 			andc	r4,r31,r26					; Get back to the mapping page start
+ 
+-;			Note: we can treat 32- and 64-bit the same here. Because we are going from
+-;			physical to virtual and we only do 32-bit virtual, we only need the low order
+-;			word of the xor.
+-
+-			lwz		r4,mbvrswap+4(r4)			; Get last half of virtual to real swap
++			ld		r4,mbvrswap(r4)				; Get virtual to real swap
+ 			li		r6,-1						; Indicate we found it and it is not being removed
+ 			xor		r31,r31,r4					; Flip to virtual
+ 
+ hfmNotFnd:	la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bl		sxlkUnlock					; Unlock the search list
+ 
+-			rlwinm	r3,r31,0,0,31				; Move mapping to return register and clear top of register if 64-bit
++			mr		r3,r31						; Move mapping to return register
+ 			and		r3,r3,r6					; Clear if not found or removing
+ 
+ hfmReturn:	bt++	pf64Bitb,hfmR64				; Yes...
+@@ -2441,24 +2471,24 @@ hfmReturn:	bt++	pf64Bitb,hfmR64				; Yes...
+ hfmR64:		mtmsrd	r27							; Restore enables/translation/etc.
+ 			isync								
+ 			
+-hfmReturnC:	stw		r29,0(r25)					; Save the top of the next va
+-			stw		r30,4(r25)					; Save the bottom of the next va
+-			lwz		r0,(FM_ALIGN((31-25+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+-			lwz		r25,FM_ARG0+0x00(r1)		; Restore a register
+-			lwz		r26,FM_ARG0+0x04(r1)		; Restore a register
++hfmReturnC:	std		r30,0(r25)					; Save the next va
++			ld		r0,(FM_ALIGN((31-25+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			ld		r25,FM_ARG0+0x00(r1)		; Restore a register
++			ld		r26,FM_ARG0+0x08(r1)		; Restore a register
+ 			and		r3,r3,r6					; Clear return if the mapping is being removed
+-			lwz		r27,FM_ARG0+0x08(r1)		; Restore a register
++			ld		r27,FM_ARG0+0x10(r1)		; Restore a register
+ 			mtlr	r0							; Restore the return
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore a register
+-			lwz		r29,FM_ARG0+0x10(r1)		; Restore a register
+-			lwz		r30,FM_ARG0+0x14(r1)		; Restore a register
+-			lwz		r31,FM_ARG0+0x18(r1)		; Restore a register
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r28,FM_ARG0+0x18(r1)		; Restore a register
++			ld		r29,FM_ARG0+0x20(r1)		; Restore a register
++			ld		r30,FM_ARG0+0x28(r1)		; Restore a register
++			ld		r31,FM_ARG0+0x30(r1)		; Restore a register
++			ld		r1,0(r1)					; Pop the stack
+ 			blr									; Leave...
+ 			
+ 			.align	5
+ 			
+ hfmBadLock:	li		r3,1						; Set lock time out error code
++			li		r6,-1						; This is no mapping, let it through
+ 			b		hfmReturn					; Leave....
+ 
+ hfmPanic:	lis		r0,hi16(Choke)				; System abend
+@@ -2483,21 +2513,26 @@ LEXT(hw_clear_maps)
+             mfcr	r9							; Save the condition register
+ 			bl		EXT(mapSetUp)				; Turn off interrupts, translation, and possibly enter 64-bit
+ 
+-			lis		r5,hi16(EXT(pmap_mem_regions))		; Point to the start of the region table
+-			ori		r5,r5,lo16(EXT(pmap_mem_regions))	; Point to the start of the region table			
++			lis		r5,hi16(EXT(pmap_mem_regions))	; Point to the anchor of the list of banks
++			lis		r6,hi16(EXT(pmap_mem_regions_count))	; Point to the number of banks
++			ori		r5,r5,lo16(EXT(pmap_mem_regions))	; Point to the anchor of the list of banks
++			ori		r6,r6,lo16(EXT(pmap_mem_regions_count))	; Point to the number of banks
++			ld		r5,0(r5)					; Pointer: get the list, virtual equals real
++			lwz		r6,0(r6)					; Get the number of banks
+ 
+ hcmNextRegion:
+-			lwz		r3,mrPhysTab(r5)			; Get the actual table address
+-			lwz		r0,mrStart(r5)				; Get start of table entry
+-			lwz		r4,mrEnd(r5)				; Get end of table entry
+-			addi	r5,r5,mrSize				; Point to the next regions
+-
+-			cmplwi	r3,0						; No more regions?
++			mr.		r6,r6						; No more regions?
+ 			beq--	hcmDone						; Leave...
++			subi	r6,r6,1						; Count this one
++
++			ld		r3,mrPhysTab(r5)			; Pointer: get the actual table address
++			ld		r0,mrStart(r5)				; Get start of table entry
++			ld		r4,mrEnd(r5)				; Get end of table entry
++			addi	r5,r5,mrSize				; Point to the next regions
+ 
+ 			sub		r4,r4,r0					; Calculate physical entry count
+-            addi	r4,r4,1
+-            mtctr	r4
++			addi	r4,r4,1
++			mtctr	r4
+ 
+ 			bt++	pf64Bitb,hcmNextPhys64		; 64-bit version
+ 
+@@ -2510,9 +2545,9 @@ hcmNextMap32:
+ 			rlwinm.	r4,r4,0,~ppFlags			; Clean and test mapping address
+ 			beq		hcmNoMap32					; Did not find one...
+ 
+-			lwz		r0,mpPte(r4)				; Grab the offset to the PTE
++			ld		r0,mpPte(r4)				; Grab the offset to the PTE
+ 			rlwinm	r0,r0,0,~mpHValid			; Clear out valid bit
+-			stw		r0,mpPte(r4)				; Get the quick pointer again
++			std		r0,mpPte(r4)				; Get the quick pointer again
+ 
+ 			lwz		r4,mpAlias+4(r4)			; Chain on to the next
+ 			b		hcmNextMap32				; Check it out...
+@@ -2532,9 +2567,10 @@ hcmNextMap64:
+ 			andc.	r4,r4,r0					; Clean and test mapping address
+ 			beq		hcmNoMap64					; Did not find one...
+ 
+-			lwz		r0,mpPte(r4)				; Grab the offset to the PTE
+-			rlwinm	r0,r0,0,~mpHValid			; Clear out valid bit
+-			stw		r0,mpPte(r4)				; Get the quick pointer again
++			ld		r0,mpPte(r4)				; Grab the offset to the PTE
++			rldicr	r0,r0,0,62					; Clear out valid bit
++
++			std		r0,mpPte(r4)				; Get the quick pointer again
+ 
+ 			ld		r4,mpAlias(r4)				; Chain on to the next
+ 			li		r0,ppLFAmask				; Get mask to clean up mapping pointer
+@@ -2598,19 +2634,19 @@ hcmDone64:
+ 			.globl	EXT(hw_walk_phys)
+ 
+ LEXT(hw_walk_phys)
+-			stwu	r1,-(FM_ALIGN((31-24+1)*4)+FM_SIZE)(r1)	; Make some space on the stack
++			stdu	r1,-(FM_ALIGN((31-24+1)*8)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r24,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r25,FM_ARG0+0x04(r1)		; Save a register
+-			stw		r26,FM_ARG0+0x08(r1)		; Save a register
+-			stw		r27,FM_ARG0+0x0C(r1)		; Save a register
++			std		r24,FM_ARG0+0x00(r1)		; Save a register
++			std		r25,FM_ARG0+0x08(r1)		; Save a register
++			std		r26,FM_ARG0+0x10(r1)		; Save a register
++			std		r27,FM_ARG0+0x18(r1)		; Save a register
+ 			mr		r24,r8						; Save the parm
+ 			mr		r25,r7						; Save the parm
+-			stw		r28,FM_ARG0+0x10(r1)		; Save a register
+-			stw		r29,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x18(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x1C(r1)		; Save a register
+-			stw		r0,(FM_ALIGN((31-24+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r28,FM_ARG0+0x20(r1)		; Save a register
++			std		r29,FM_ARG0+0x28(r1)		; Save a register
++			std		r30,FM_ARG0+0x30(r1)		; Save a register
++			std		r31,FM_ARG0+0x38(r1)		; Save a register
++			std		r0,(FM_ALIGN((31-24+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ 			bl		EXT(mapSetUp)				; Turn off interrupts, translation, and possibly enter 64-bit
+ 			
+@@ -2809,18 +2845,18 @@ hwpEarly64:	lwz		r30,ppLink+4(r29)			; Save the old RC
+ 			mtmsrd	r26							; Restore translation/mode/etc.
+ 			isync			
+ 
+-hwpReturn:	lwz		r0,(FM_ALIGN((31-24+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
+-			lwz		r24,FM_ARG0+0x00(r1)		; Restore a register
+-			lwz		r25,FM_ARG0+0x04(r1)		; Restore a register
+-			lwz		r26,FM_ARG0+0x08(r1)		; Restore a register
++hwpReturn:	ld		r0,(FM_ALIGN((31-24+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
++			ld		r24,FM_ARG0+0x00(r1)		; Restore a register
++			ld		r25,FM_ARG0+0x08(r1)		; Restore a register
++			ld		r26,FM_ARG0+0x10(r1)		; Restore a register
+ 			mr		r3,r30						; Pass back the RC
+-			lwz		r27,FM_ARG0+0x0C(r1)		; Restore a register
+-			lwz		r28,FM_ARG0+0x10(r1)		; Restore a register
++			ld		r27,FM_ARG0+0x18(r1)		; Restore a register
++			ld		r28,FM_ARG0+0x20(r1)		; Restore a register
+ 			mtlr	r0							; Restore the return
+-			lwz		r29,FM_ARG0+0x14(r1)		; Restore a register
+-			lwz		r30,FM_ARG0+0x18(r1)		; Restore a register
+-			lwz		r31,FM_ARG0+0x1C(r1)		; Restore a register
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r29,FM_ARG0+0x28(r1)		; Restore a register
++			ld		r30,FM_ARG0+0x30(r1)		; Restore a register
++			ld		r31,FM_ARG0+0x38(r1)		; Restore a register
++			ld		r1,0(r1)					; Pop the stack
+ 			blr									; Leave...
+ 
+ 
+@@ -2853,7 +2889,7 @@ hwpNoop:	cmplw	r0,r0						; Make sure CR0_EQ is set
+ hwpSAM:		li		r11,4096					; Get page size
+ 			
+ hwpSAMinvd:	sub.	r11,r11,r9					; Back off a line
+-			dcbf	r11,r5						; Flush the line in the data cache
++			dcbf	r11,r2						; Flush the line in the data cache
+ 			bgt++	hwpSAMinvd					; Go do the rest of it...
+ 			
+ 			sync								; Make sure it is done
+@@ -2861,7 +2897,7 @@ hwpSAMinvd:	sub.	r11,r11,r9					; Back off a line
+ 			li		r11,4096					; Get page size
+ 			
+ hwpSAMinvi:	sub.	r11,r11,r9					; Back off a line
+-			icbi	r11,r5						; Flush the line in the icache
++			icbi	r11,r2						; Flush the line in the icache
+ 			bgt++	hwpSAMinvi					; Go do the rest of it...
+ 			
+ 			sync								; Make sure it is done
+@@ -2930,15 +2966,10 @@ hwpSAtrMap:	lwz		r9,mpFlags(r31)				; Get the mapping flags
+ 			mfsprg	r9,2						; Feature flags
+ 			or		r5,r5,r2					; Move in the new wimg
+ 			rlwimi	r8,r5,0,20,31				; Copy into the mapping copy
+-			lwz		r2,mpPAddr(r31)				; Get the physical address
+-			li		r0,0xFFF					; Start a mask
++			ld		r2,mpPAddr(r31)				; Get the physical address
+ 			andi.	r9,r9,pf32Byte+pf128Byte	; Get cache line size
+-			rlwinm	r5,r0,0,1,0					; Copy to top half
+ 			stw		r8,mpVAddr+4(r31)			; Set the flag part of mapping
+-			rlwinm	r2,r2,12,1,0				; Copy to top and rotate to make physical address with junk left
+-			and		r5,r5,r2					; Clean stuff in top 32 bits
+-			andc	r2,r2,r0					; Clean bottom too
+-			rlwimi	r5,r2,0,0,31				; Insert low 23 to make full physical address
++			sldi	r2,r2,12					; Make the physical address, R5 stays the PTE
+ 			b		hwpSAM						; Join common
+ 			
+ ;			NOTE: we moved the remainder of the code out of here because it
+@@ -3124,7 +3155,7 @@ hwpCRefCngPhX:
+ 
+ 			.set	.,hwpOpBase+(20*128)		; Generate error if previous function too long
+ hwpCRefCngMap:
+-			srwi	r0,r25,(ppRb - mpRb)		; Align reference/change clear mask (phys->map)
++			slwi	r0,r25,(ppRb - mpRb)		; Align reference/change clear mask (phys->map)
+ 			lwz		r8,mpVAddr+4(r31)			; Get the flag part of mapping
+ 			andc	r5,r5,r0					; Clear in PTE copy
+ 			andc	r8,r8,r0					; and in the mapping
+@@ -3149,19 +3180,19 @@ hwpCRefCngMap:
+ 			.globl	EXT(hw_protect)
+ 
+ LEXT(hw_protect)
+- 			stwu	r1,-(FM_ALIGN((31-24+1)*4)+FM_SIZE)(r1)	; Make some space on the stack
++ 			stdu	r1,-(FM_ALIGN((31-24+1)*8)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r24,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r25,FM_ARG0+0x04(r1)		; Save a register
+-			mr		r25,r7						; Remember address of next va
+-			stw		r26,FM_ARG0+0x08(r1)		; Save a register
+-			stw		r27,FM_ARG0+0x0C(r1)		; Save a register
+-			stw		r28,FM_ARG0+0x10(r1)		; Save a register
+-			mr		r24,r6						; Save the new protection flags
+-			stw		r29,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x18(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x1C(r1)		; Save a register
+-			stw		r0,(FM_ALIGN((31-24+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r24,FM_ARG0+0x00(r1)		; Save a register
++			std		r25,FM_ARG0+0x08(r1)		; Save a register
++			mr		r25,r6						; Remember address of next va
++			std		r26,FM_ARG0+0x10(r1)		; Save a register
++			std		r27,FM_ARG0+0x18(r1)		; Save a register
++			std		r28,FM_ARG0+0x20(r1)		; Save a register
++			mr		r24,r5						; Save the new protection flags
++			std		r29,FM_ARG0+0x28(r1)		; Save a register
++			std		r30,FM_ARG0+0x30(r1)		; Save a register
++			std		r31,FM_ARG0+0x38(r1)		; Save a register
++			std		r0,(FM_ALIGN((31-24+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ #if DEBUG
+ 			lwz		r11,pmapFlags(r3)			; Get pmaps flags
+@@ -3169,8 +3200,7 @@ LEXT(hw_protect)
+ 			bne		hpPanic						; Call not valid for guest shadow assist pmap
+ #endif
+ 			
+-			lwz		r6,pmapvr(r3)				; Get the first part of the VR translation for pmap
+-			lwz		r7,pmapvr+4(r3)				; Get the second part
++			ld		r7,pmapvr(r3)				; Get the VR translation for pmap
+ 
+ 
+ 			bl		EXT(mapSetUp)				; Turn off interrupts, translation, and possibly enter 64-bit
+@@ -3178,14 +3208,8 @@ LEXT(hw_protect)
+ 			mr		r27,r11						; Remember the old MSR
+ 			mr		r26,r12						; Remember the feature bits
+ 
+-			xor		r28,r3,r7					; Change the common 32- and 64-bit half
+-
+-			bf--	pf64Bitb,hpSF1				; skip if 32-bit...
+-			
+-			rldimi	r28,r6,32,0					; Shift the fixed upper part of the physical over and cram in top
+-
+-hpSF1:		mr		r29,r4						; Save top half of vaddr
+-			mr		r30,r5						; Save the bottom half
++			xor		r28,r3,r7					; Convert the pmap to physical addressing
++			mr		r30,r4						; Save the vaddr
+ 						
+ 			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bl		sxlkShared					; Go get a shared lock on the mapping lists
+@@ -3193,18 +3217,16 @@ hpSF1:		mr		r29,r4						; Save top half of vaddr
+ 			bne--	hpBadLock					; Nope...
+ 
+ 			mr		r3,r28						; get the pmap address
+-			mr		r4,r29						; Get bits 0:31 to look for
+-			mr		r5,r30						; Get bits 32:64
++			mr		r4,r30						; Get the vaddr to look for
+ 			
+ 			bl		EXT(mapSearch)				; Go see if we can find it (note: R7 comes back with mpFlags)
+ 
+ 			rlwinm.	r0,r7,0,mpType				; Is this a normal mapping?
+ 			crmove	cr1_eq,cr0_eq				; cr1_eq <- this is a normal mapping
+ 			andi.	r0,r7,mpPerm|mpRIP			; Is it permanent or being removed?
+-			cror	cr1_eq,cr0_eq,cr1_eq        ; cr1_eq <- normal mapping and not permanent and not being removed
++			crand	cr1_eq,cr0_eq,cr1_eq        ; cr1_eq <- normal mapping and not permanent and not being removed
+ 			mr.		r31,r3						; Save the mapping if we found it
+-			mr		r29,r4						; Save next va high half
+-			mr		r30,r5						; Save next va low half
++			mr		r30,r4						; Save next va
+ 			
+ 			beq--	hpNotFound					; Not found...
+ 
+@@ -3270,19 +3292,18 @@ hpR32:		mtmsr	r27							; Restore enables/translation/etc.
+ hpR64:		mtmsrd	r27							; Restore enables/translation/etc.
+ 			isync								
+ 			
+-hpReturnC:	stw		r29,0(r25)					; Save the top of the next va
+-			stw		r30,4(r25)					; Save the bottom of the next va
+-			lwz		r0,(FM_ALIGN((31-24+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+-			lwz		r24,FM_ARG0+0x00(r1)		; Save a register
+-			lwz		r25,FM_ARG0+0x04(r1)		; Save a register
+-			lwz		r26,FM_ARG0+0x08(r1)		; Save a register
++hpReturnC:	std		r30,0(r25)					; Save the next va
++			ld		r0,(FM_ALIGN((31-24+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			ld		r24,FM_ARG0+0x00(r1)		; Save a register
++			ld		r25,FM_ARG0+0x08(r1)		; Save a register
++			ld		r26,FM_ARG0+0x10(r1)		; Save a register
+ 			mtlr	r0							; Restore the return
+-			lwz		r27,FM_ARG0+0x0C(r1)		; Save a register
+-			lwz		r28,FM_ARG0+0x10(r1)		; Save a register
+-			lwz		r29,FM_ARG0+0x14(r1)		; Save a register
+-			lwz		r30,FM_ARG0+0x18(r1)		; Save a register
+-			lwz		r31,FM_ARG0+0x1C(r1)		; Save a register
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r27,FM_ARG0+0x18(r1)		; Save a register
++			ld		r28,FM_ARG0+0x20(r1)		; Save a register
++			ld		r29,FM_ARG0+0x28(r1)		; Save a register
++			ld		r30,FM_ARG0+0x30(r1)		; Save a register
++			ld		r31,FM_ARG0+0x38(r1)		; Save a register
++			ld		r1,0(r1)					; Pop the stack
+ 			blr									; Leave...
+ 			
+ 			.align	5
+@@ -3328,18 +3349,18 @@ hpPanic:	lis		r0,hi16(Choke)				; System abend
+ 			.globl	EXT(hw_test_rc)
+ 
+ LEXT(hw_test_rc)
+- 			stwu	r1,-(FM_ALIGN((31-24+1)*4)+FM_SIZE)(r1)	; Make some space on the stack
++ 			stdu	r1,-(FM_ALIGN((31-24+1)*8)+FM_SIZE)(r1)	; Make some space on the stack
+ 			mflr	r0							; Save the link register
+-			stw		r24,FM_ARG0+0x00(r1)		; Save a register
+-			stw		r25,FM_ARG0+0x04(r1)		; Save a register
+-			stw		r26,FM_ARG0+0x08(r1)		; Save a register
+-			stw		r27,FM_ARG0+0x0C(r1)		; Save a register
+-			stw		r28,FM_ARG0+0x10(r1)		; Save a register
+-			mr		r24,r6						; Save the reset request
+-			stw		r29,FM_ARG0+0x14(r1)		; Save a register
+-			stw		r30,FM_ARG0+0x18(r1)		; Save a register
+-			stw		r31,FM_ARG0+0x1C(r1)		; Save a register
+-			stw		r0,(FM_ALIGN((31-24+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++			std		r24,FM_ARG0+0x00(r1)		; Save a register
++			std		r25,FM_ARG0+0x08(r1)		; Save a register
++			std		r26,FM_ARG0+0x10(r1)		; Save a register
++			std		r27,FM_ARG0+0x18(r1)		; Save a register
++			std		r28,FM_ARG0+0x20(r1)		; Save a register
++			mr		r24,r5						; Save the reset request
++			std		r29,FM_ARG0+0x28(r1)		; Save a register
++			std		r30,FM_ARG0+0x30(r1)		; Save a register
++			std		r31,FM_ARG0+0x38(r1)		; Save a register
++			std		r0,(FM_ALIGN((31-24+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 
+ #if DEBUG
+ 			lwz		r11,pmapFlags(r3)			; Get pmaps flags
+@@ -3347,8 +3368,7 @@ LEXT(hw_test_rc)
+ 			bne		htrPanic					; Call not valid for guest shadow assist pmap
+ #endif
+ 			
+-			lwz		r6,pmapvr(r3)				; Get the first part of the VR translation for pmap
+-			lwz		r7,pmapvr+4(r3)				; Get the second part
++			ld		r7,pmapvr(r3)				; Get the VR translation for pmap
+ 
+ 
+ 			bl		EXT(mapSetUp)				; Turn off interrupts, translation, and possibly enter 64-bit
+@@ -3356,14 +3376,8 @@ LEXT(hw_test_rc)
+ 			mr		r27,r11						; Remember the old MSR
+ 			mr		r26,r12						; Remember the feature bits
+ 
+-			xor		r28,r3,r7					; Change the common 32- and 64-bit half
+-
+-			bf--	pf64Bitb,htrSF1				; skip if 32-bit...
+-			
+-			rldimi	r28,r6,32,0					; Shift the fixed upper part of the physical over and cram in top
+-
+-htrSF1:		mr		r29,r4						; Save top half of vaddr
+-			mr		r30,r5						; Save the bottom half
++			xor		r28,r3,r7					; Convert the pmap to physical addressing
++			mr		r30,r4						; Save the vaddr
+ 						
+ 			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bl		sxlkShared					; Go get a shared lock on the mapping lists
+@@ -3372,8 +3386,7 @@ htrSF1:		mr		r29,r4						; Save top half of vaddr
+ 			bne--	htrBadLock					; Nope...
+ 
+ 			mr		r3,r28						; get the pmap address
+-			mr		r4,r29						; Get bits 0:31 to look for
+-			mr		r5,r30						; Get bits 32:64
++			mr		r4,r30						; Get the vaddr to look for
+ 			
+ 			bl		EXT(mapSearch)				; Go see if we can find it (R7 comes back with mpFlags)
+ 
+@@ -3458,18 +3471,18 @@ htrR32:		mtmsr	r27							; Restore enables/translation/etc.
+ htrR64:		mtmsrd	r27							; Restore enables/translation/etc.
+ 			isync								
+ 			
+-htrReturnC:	lwz		r0,(FM_ALIGN((31-24+1)*4)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++htrReturnC:	ld		r0,(FM_ALIGN((31-24+1)*8)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
+ 			or		r3,r3,r25					; Send the RC bits back
+-			lwz		r24,FM_ARG0+0x00(r1)		; Save a register
+-			lwz		r25,FM_ARG0+0x04(r1)		; Save a register
+-			lwz		r26,FM_ARG0+0x08(r1)		; Save a register
++			ld		r24,FM_ARG0+0x00(r1)		; Save a register
++			ld		r25,FM_ARG0+0x08(r1)		; Save a register
++			ld		r26,FM_ARG0+0x10(r1)		; Save a register
+ 			mtlr	r0							; Restore the return
+-			lwz		r27,FM_ARG0+0x0C(r1)		; Save a register
+-			lwz		r28,FM_ARG0+0x10(r1)		; Save a register
+-			lwz		r29,FM_ARG0+0x14(r1)		; Save a register
+-			lwz		r30,FM_ARG0+0x18(r1)		; Save a register
+-			lwz		r31,FM_ARG0+0x1C(r1)		; Save a register
+-			lwz		r1,0(r1)					; Pop the stack
++			ld		r27,FM_ARG0+0x18(r1)		; Save a register
++			ld		r28,FM_ARG0+0x20(r1)		; Save a register
++			ld		r29,FM_ARG0+0x28(r1)		; Save a register
++			ld		r30,FM_ARG0+0x30(r1)		; Save a register
++			ld		r31,FM_ARG0+0x38(r1)		; Save a register
++			ld		r1,0(r1)					; Pop the stack
+ 			blr									; Leave...
+ 			
+ 			.align	5
+@@ -3494,54 +3507,33 @@ htrPanic:	lis		r0,hi16(Choke)				; System abend
+ ;
+ ;			mapFindLockPN - find and lock physent for a given page number
+ ;
++;			R3 has the page number, it comes back with the physent or 0 when the
++;			page is in no bank.  Uses r0, r4, r5, r9 and cr0.
+ ;
++
+ 			.align	5
+ mapFindLockPN:
+-			lis		r9,hi16(EXT(pmap_mem_regions))		; Point to the start of the region table
+-			mr		r2,r3						; Save our target
+-			ori		r9,r9,lo16(EXT(pmap_mem_regions))	; Point to the start of the region table			
+-
+-mapFLPNitr:	lwz		r3,mrPhysTab(r9)			; Get the actual table address
+-			lwz		r5,mrStart(r9)				; Get start of table entry
+-			lwz		r0,mrEnd(r9)				; Get end of table entry
+-			addi	r9,r9,mrSize				; Point to the next slot
+-			cmplwi	cr7,r3,0					; Are we at the end of the table?
+-			cmplw	r2,r5						; See if we are in this table
+-			cmplw	cr1,r2,r0					; Check end also
+-			sub		r4,r2,r5					; Calculate index to physical entry
+-			beq--	cr7,mapFLPNmiss				; Leave if we did not find an entry...
+-			cror	cr0_lt,cr0_lt,cr1_gt		; Set CR0_LT if it is NOT this entry
+-			slwi	r4,r4,3						; Get offset to physical entry
+-
+-			blt--	mapFLPNitr					; Did not find it...
+-			
++			FIND_BANK	r3,r9,r5,r4,mapFLPN,mapFLPNmiss	; Find the bank of the page
++			ld		r3,mrPhysTab(r9)			; Pointer: get its table of physents
++			sldi	r4,r4,physEntryShift		; Get offset to physical entry
+ 			add		r3,r3,r4					; Point right to the slot
+ 			b		mapPhysLock					; Join common lock code
+ 
+ mapFLPNmiss:
+ 			li		r3,0						; Show that we did not find it
+-			blr									; Leave...			
++			blr									; Leave...
+ 			
+ 
+ ;
+ ;			mapPhysFindLock - find physent list and lock it
+-;			R31 points to mapping
++;			R31 points to mapping.  Uses what mapFindLockPN uses.
+ ;
+ 			.align	5
+ 			
+ mapPhysFindLock:	
+-			lbz		r4,mpFlags+1(r31)			; Get the index into the physent bank table
+-			lis		r3,ha16(EXT(pmap_mem_regions))	; Get high order of physent table (note use of ha16 to get value appropriate for an addi of low part)
+-			rlwinm	r4,r4,2,24,29				; Mask index bits and convert to byte offset
+-			addi	r4,r4,lo16(EXT(pmap_mem_regions))	; Get low part of address of entry
+-			add		r3,r3,r4					; Point to table entry
+-			lwz		r5,mpPAddr(r31)				; Get physical page number
+-			lwz		r7,mrStart(r3)				; Get the start of range
+-			lwz		r3,mrPhysTab(r3)			; Get the start of the entries for this bank
+-			sub		r6,r5,r7					; Get index to physent
+-			rlwinm	r6,r6,3,0,28				; Get offset to physent
+-			add		r3,r3,r6					; Point right to the physent
+-			b		mapPhysLock					; Join in the lock...
++			ld		r3,mpPAddr(r31)				; Get physical page number
++			b		mapFindLockPN				; Find it and lock it...
++
+ 
+ ;
+ ;			mapPhysLock - lock a physent list
+@@ -3750,14 +3742,12 @@ LEXT(handlePF)
+ 			beq--	gotIfetch					; We have an IFETCH here...
+ 			
+ 			lwz		r27,savedsisr(r13)			; Get the DSISR
+-			lwz		r29,savedar(r13)			; Get the first half of the DAR
+-			lwz		r30,savedar+4(r13)			; And second half
++			ld		r30,savedar(r13)			; Get the DAR
+ 
+ 			b		ckIfProt					; Go check if this is a protection fault...
+ 
+ gotIfetch:	andis.	r27,r8,hi16(dsiValid)		; Clean this up to construct a DSISR value
+-			lwz		r29,savesrr0(r13)			; Get the first half of the instruction address
+-			lwz		r30,savesrr0+4(r13)			; And second half
++			ld		r30,savesrr0(r13)			; Get the instruction address
+ 			stw		r27,savedsisr(r13)			; Save the "constructed" DSISR
+ 
+ ckIfProt:	and.	r4,r27,r0					; Is this a non-handlable exception?
+@@ -3773,11 +3763,11 @@ ckIfProt:	and.	r4,r27,r0					; Is this a non-handlable exception?
+ 			lis		r8,hi16(EXT(kernel_pmap_phys))	; Assume kernel
+ 			mr		r19,r2						; Remember the per_proc
+ 			ori		r8,r8,lo16(EXT(kernel_pmap_phys))	; Assume kernel (bottom of address)
+-			mr		r23,r30						; Save the low part of faulting address
++			mr		r23,r30						; Save the faulting address
+ 			beq--	hpfInKern					; Skip if we are in the kernel
+ 			la		r8,ppUserPmap(r19)			; Point to the current user pmap
+ 			
+-hpfInKern:	mr		r22,r29						; Save the high part of faulting address
++hpfInKern:
+ 			
+ 			bt--	pf64Bitb,hpf64a				; If 64-bit, skip the next bit...
+ 
+@@ -3824,8 +3814,7 @@ hpfNest:	la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bne--	hpfBadLock					; Nope...
+ 
+ 			mr		r3,r28						; Get the pmap pointer
+-			mr		r4,r22						; Get top of faulting vaddr
+-			mr		r5,r23						; Get bottom of faulting vaddr
++			mr		r4,r23						; Get the faulting vaddr
+ 			bl		EXT(mapSearch)				; Go see if we can find it (R7 gets mpFlags)
+ 
+ 			rlwinm	r0,r7,0,mpRIPb,mpRIPb		; Are we removing this one?
+@@ -3846,31 +3835,23 @@ hpfNest:	la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bne++	hpfFoundIt					; No, we found our guy...
+ 			
+ 
+-#if pmapTransSize != 12
+-#error pmapTrans entry size is not 12 bytes!!!!!!!!!!!! It is pmapTransSize
++#if pmapTransSize != 16
++#error pmapTrans entry size is not 16 bytes!!!!!!!!!!!! It is pmapTransSize
+ #endif
+ 			cmplwi	r0,mpLinkage				; Linkage mapping?
+-			cmplwi	cr1,r20,0					; Too many nestings?
++			cmpwi	cr1,r20,0					; Too many nestings?
+ 			beq--	hpfSpclNest					; Do we need to do special handling?
+ 
+ hpfCSrch:	lhz		r21,mpSpace(r31)			; Get the space
+-			lwz		r8,mpNestReloc(r31)			; Get the vaddr relocation
+-			lwz		r9,mpNestReloc+4(r31)		; Get the vaddr relocation bottom half
++			ld		r8,mpNestReloc(r31)			; Get the vaddr relocation
+ 			la		r3,pmapSXlk(r28)			; Point to the old pmap search lock
+-			lis		r0,0x8000					; Get 0xFFFFFFFF80000000
+ 			lis		r10,hi16(EXT(pmapTrans))	; Get the translate table
+-			add		r0,r0,r0					; Get 0xFFFFFFFF00000000 for 64-bit or 0 for 32-bit
+ 			blt--	cr1,hpfNestTooMuch			; Too many nestings, must be a loop...
+-			or		r23,r23,r0					; Make sure a carry will propagate all the way in 64-bit
+-			slwi	r11,r21,3					; Multiply space by 8
++			add		r23,r23,r8					; Relocate the vaddr
++			sldi	r11,r21,pmapTransShift		; Get the place of the space in the table
+ 			ori		r10,r10,lo16(EXT(pmapTrans))	; Get the translate table low part
+-			addc	r23,r23,r9					; Relocate bottom half of vaddr
+-			lwz		r10,0(r10)					; Get the actual translation map
+-			slwi	r12,r21,2					; Multiply space by 4
+-			add		r10,r10,r11					; Add in the higher part of the index
+-			rlwinm	r23,r23,0,0,31				; Clean up the relocated address (does nothing in 32-bit)
+-			adde	r22,r22,r8					; Relocate the top half of the vaddr
+-			add		r12,r12,r10					; Now we are pointing at the space to pmap translation entry
++			ld		r10,0(r10)					; Pointer: get the actual translation map
++			add		r12,r10,r11					; Now we are pointing at the space to pmap translation entry
+ 			bl		sxlkUnlock					; Unlock the search list
+ 			
+ 			bt++	pf64Bitb,hpfGetPmap64		; Separate handling for 64-bit machines
+@@ -3982,37 +3963,30 @@ hpfSpclNest:
+ ;			Important non-volatile registers at this point ('home' means the final pmap/mapping found
+ ;   		when a multi-level mapping has been successfully searched):
+ ;				r21: home space id number
+-;				r22: relocated high-order 32 bits of vaddr
+-;				r23: relocated low-order 32 bits of vaddr 	
++; r23: relocated vaddr, whole
+ ;				r25: pmap physical address
+ ;				r27: dsisr
+ ;				r28: home pmap physical address
+-;				r29: high-order 32 bits of faulting vaddr
+-;				r30: low-order 32 bits of faulting vaddr
++; r30: faulting vaddr, whole
+ ;				r31: mapping's physical address
+ 
+ 			.align	5
+ 			
+ hpfFoundIt:	lwz		r12,pmapFlags(r28)			; Get the pmap flags so we can find the keys for this segment
+ hpfGVfound:	rlwinm.	r0,r27,0,dsiMissb,dsiMissb	; Did we actually miss the segment?
+-			rlwinm	r15,r23,18,14,17			; Shift 32:35 (0:3) of vaddr just above space ID
+-			rlwinm	r20,r21,28,22,31			; Shift upper 10 bits of space into high order
+-			rlwinm	r14,r22,18,14,31			; Shift 0:17 of vaddr over
++			rldicr	r15,r23,0,35				; Get the ESID of the relocated vaddr
++			rldimi	r21,r21,14,36				; Make a second copy of space above first
+ 			rlwinm	r0,r27,0,dsiLinkageb,dsiLinkageb	; Isolate linkage mapping flag
+-			rlwimi	r21,r21,14,4,17				; Make a second copy of space above first
++			rldimi	r21,r21,28,22				; Make a third copy above those
++			srdi	r15,r15,14					; Slide the ESID to just above the lowest copy of the space
+ 			cmplwi	cr5,r0,0					; Did we just do a special nesting?
+-			rlwimi	r15,r22,18,0,13				; Shift 18:31 of vaddr just above shifted 32:35	
++			xor		r15,r15,r21					; Calculate the VSID
+ 			crorc	cr0_eq,cr0_eq,cr5_eq		; Force outselves through the seg load code if special nest
+-			rlwimi	r21,r21,28,0,3				; Get low order of 3rd copy of space at top of register
+-			xor		r14,r14,r20					; Calculate the top half of VSID
+-			xor		r15,r15,r21					; Calculate the bottom half of the VSID
+-			rlwinm	r14,r14,12,15,19			; Slide the top of the VSID over to correct position (trim for 65 bit addressing)
+ 			rlwinm	r12,r12,9,20,22				; Isolate and position key for cache entry
+-			rlwimi	r14,r15,12,20,31			; Slide top of bottom of VSID over into the top
+-			rlwinm	r15,r15,12,0,19				; Slide the last nybble into the low order segment position
++			rldic	r15,r15,12,64-vsidBits-12	; Slide the VSID to where the SLB has it, trimmed to what we use
+ 			or		r12,r12,r15					; Add key into the bottom of VSID
+ ;
+-;			Note: ESID is in R22:R23 pair; VSID is in R14:R15; cache form VSID is R14:R12
++; Note: ESID is in R23; VSID is in R15, shifted 12; cache form VSID is R12
+ 			
+ 			bne++	hpfPteMiss					; Nope, normal PTE miss...
+ 
+@@ -4054,8 +4028,7 @@ hpfGVfound:	rlwinm.	r0,r27,0,dsiMissb,dsiMissb	; Did we actually miss the segmen
+ 			bne--	cr5,hpfNoCacheEnt2			; Skip the cache entry if this is a "special nest" fault....
+ 			
+ 			mr		r3,r25						; Point to the pmap
+-			mr		r4,r29						; ESID high half
+-			mr		r5,r30						; ESID low half
++			mr		r4,r30						; The faulting vaddr
+ 			bl		pmapCacheLookup				; Go see if this is in the cache already
+ 			
+ 			mr.		r3,r3						; Did we find it?
+@@ -4069,7 +4042,7 @@ hpfGVfound:	rlwinm.	r0,r27,0,dsiMissb,dsiMissb	; Did we actually miss the segmen
+ 			cntlzw	r7,r4						; Find a free slot
+ 
+ 			subi	r6,r7,pmapSegCacheUse		; We end up with a negative if we find one
+-			rlwinm	r30,r30,0,0,3				; Clean up the ESID
++			rldicr	r30,r30,0,35				; Clean up the ESID
+ 			srawi	r6,r6,31					; Get 0xFFFFFFFF if we have one, 0 if not
+ 			addi	r5,r4,1						; Bump the generation number
+ 			and		r7,r7,r6					; Clear bit number if none empty
+@@ -4091,15 +4064,13 @@ hpfGVfound:	rlwinm.	r0,r27,0,dsiMissb,dsiMissb	; Did we actually miss the segmen
+ 			srw		r0,r0,r2					; Slide sub-tag mask to right slot (shift work for either half)
+ 			srw		r5,r30,r2					; Slide sub-tag to right slot (shift work for either half)
+ 			
+-			stw		r29,sgcESID(r9)				; Save the top of the ESID
++			std		r30,sgcESID(r9)				; Save the ESID
+ 			andc	r10,r10,r0					; Clear sub-tag slot in case we are in top
+ 			andc	r11,r11,r0					; Clear sub-tag slot in case we are in bottom
+-			stw		r30,sgcESID+4(r9)			; Save the bottom of the ESID
+ 			or		r10,r10,r5					; Stick in subtag in case top half
+ 			or		r11,r11,r5					; Stick in subtag in case bottom half
+-			stw		r14,sgcVSID(r9)				; Save the top of the VSID
+ 			andc	r4,r4,r8					; Clear the invalid bit for the slot we just allocated
+-			stw		r12,sgcVSID+4(r9)			; Save the bottom of the VSID and the key
++			std		r12,sgcVSID(r9)				; Save the VSID and the key
+ 			bge		hpfSCSTbottom				; Go save the bottom part of sub-tag
+ 			
+ 			stw		r10,pmapSCSubTag(r25)		; Save the top of the sub-tag
+@@ -4149,19 +4120,16 @@ hpfNoCacheEnt2:
+ 			
+ hpfLoadSeg64:
+ 			ld		r16,validSegs(r19)			; Get the valid SLB entry flags
+-			sldi	r8,r29,32					; Move high order address over
+-			sldi	r10,r14,32					; Move high part of VSID over
+ 			
+ 			not		r3,r16						; Make valids be 0s
+ 			li		r0,1						; Prepare to set bit 0
+ 			
+ 			cntlzd	r17,r3						; Find a free SLB	
+ 			xor		r12,r12,r4					; Alter the storage key before loading segment table entry
+-			or		r9,r8,r30					; Form full 64-bit address
+ 			cmplwi	r17,31						; Did we find a free SLB entry?		
+-			rldicr	r9,r9,0,35					; Keep the ESID, clear the page and byte
++			rldicr	r9,r30,0,35					; Keep the ESID, clear the page and byte
+ 			sldi	r0,r0,63					; Get bit 0 set
+-			or		r10,r10,r12					; Move in low part and keys
++			mr		r10,r12						; Get the VSID and keys
+ 			addi	r17,r17,1					; Skip SLB 0 always
+ 			blt++	hpfFreeSeg					; Yes, go load it...
+ 
+@@ -4229,7 +4197,7 @@ hpfNoBlow:	slbmte	r10,r9						; Make that SLB entry
+ 			.align	5
+ 			
+ hpfPteMiss:	lwarx	r0,0,r31					; Load the mapping flag field
+-			lwz		r12,mpPte(r31)				; Get the quick pointer to PTE
++			ld		r12,mpPte(r31)				; Get the quick pointer to PTE
+ 			li		r3,mpHValid					; Get the PTE valid bit
+ 			andi.	r2,r0,lo16(mpFIP)			; Are we handling a fault on the other side?
+ 			ori		r2,r0,lo16(mpFIP)			; Set the fault in progress flag
+@@ -4268,7 +4236,7 @@ hpfPteMiss:	lwarx	r0,0,r31					; Load the mapping flag field
+ 
+ hpfBldPTE32:
+ 			lwz		r25,mpVAddr+4(r31)			; Grab the base virtual address for the mapping (32-bit portion)	
+-			lwz		r24,mpPAddr(r31)			; Grab the base physical page number for the mapping	
++			ld		r24,mpPAddr(r31)			; Grab the base physical page number for the mapping	
+ 
+ 			mfsdr1	r27							; Get the hash table base address
+ 
+@@ -4308,7 +4276,7 @@ hpfBldPTE32:
+ 			mr		r7,r20						; Copy the PCA pointer
+ 			bl		mapLockPteg					; Lock the PTEG
+ 	
+-			lwz		r12,mpPte(r31)				; Get the offset to the PTE
++			ld		r12,mpPte(r31)				; Get the offset to the PTE
+ 			mr		r17,r6						; Remember the PCA image
+ 			mr		r16,r6						; Prime the post-select PCA image
+ 			andi.	r0,r12,mpHValid				; Is there a PTE here already?
+@@ -4422,7 +4390,7 @@ hpfFPnch:	rlwinm.	r7,r7,0,~ppFlags			; Clean and test mapping address
+ 			b		hpfFPnch					; Check it out...
+ 
+ hpfFPnch2:	sub		r0,r19,r27					; Get offset to the PTEG
+-			stw		r0,mpPte(r7)				; Invalidate the quick pointer (keep quick pointer pointing to PTEG)
++			std		r0,mpPte(r7)				; Invalidate the quick pointer (keep quick pointer pointing to PTEG)
+ 			bl		mapPhysUnlock				; Unlock the physent now
+ 			
+ hpfInser32:	oris	r18,r18,lo16(0x8000)		; Make sure the valid bit is on
+@@ -4452,19 +4420,16 @@ hpfInser32:	oris	r18,r18,lo16(0x8000)		; Make sure the valid bit is on
+ 
+ hpfBldPTE64:
+ 			ld		r10,mpVAddr(r31)			; Grab the base virtual address for the mapping 
+-			lwz		r24,mpPAddr(r31)			; Grab the base physical page number for the mapping	
++			ld		r24,mpPAddr(r31)			; Grab the base physical page number for the mapping	
+ 
+ 			mfsdr1	r27							; Get the hash table base address
+ 
+-			sldi	r11,r22,32					; Slide top of adjusted EA over
+-			sldi	r14,r14,32					; Slide top of VSID over
+ 			rlwinm	r5,r27,0,27,31				; Isolate the size
+ 			eqv		r16,r16,r16					; Get all foxes here
+ 			rlwimi	r15,r23,16,20,24			; Stick in EA[36:40] to make AVPN	
+ 			mr		r2,r10						; Save the flag part of the mapping
+-			or		r11,r11,r23					; Stick in bottom of adjusted EA for full 64-bit value	
++			mr		r11,r23						; Copy the adjusted EA
+ 			rldicr	r27,r27,0,45				; Clean up the hash table base
+-			or		r15,r15,r14					; Stick in bottom of AVPN for full 64-bit value	
+ 			rlwinm	r0,r11,0,4,19				; Clear out everything but the page
+ 			subfic	r5,r5,46					; Get number of leading zeros
+ 			xor		r19,r0,r15					; Calculate hash
+@@ -4497,7 +4462,7 @@ hpfBldPTE64:
+ 			mr		r7,r20						; Copy the PCA pointer
+ 			bl		mapLockPteg					; Lock the PTEG
+ 	
+-			lwz		r12,mpPte(r31)				; Get the offset to the PTE
++			ld		r12,mpPte(r31)				; Get the offset to the PTE
+ 			mr		r17,r6						; Remember the PCA image
+ 			mr		r18,r6						; Prime post-selection PCA image
+ 			andi.	r0,r12,mpHValid				; See if we have a PTE now
+@@ -4526,14 +4491,13 @@ hpfNoPte64:	subic.	r21,r21,1					; See if we have tried all slots
+ 			cmplwi	cr5,r3,1					; Did we steal a slot?			
+ 			mr		r18,r6						; Remember the PCA image after selection
+ 			insrdi	r19,r4,3,57					; Insert slot index into PTEG address bits 57:59, forming the PTE address
+-			lwz		r10,hwSteals(r2)			; Get the steal count
+ 			blt++	cr5,hpfInser64				; Nope, no steal...
+ 
+ 			ld		r6,0(r19)					; Get the old PTE
+ 			ld		r7,8(r19)					; Get the real part of the stealee
+ 			rldicr	r6,r6,0,62					; Clear the valid bit
+ 			bgt		cr5,hpfNipBMx				; Do not try to lock a non-existant physent for a block mapping...
+-			srdi	r3,r7,12					; Change page address to a page address
++			rldicl	r3,r7,52,16					; Change the real address to a page number
+ 			bl		mapFindPhyTry				; Go find and try to lock physent (note: if R3 is 0, there is no physent for this page)
+ 			cmplwi	cr1,r3,0					; Check if this is in RAM
+ 			bne--	hpfNoPte64					; Could not get it, try for another...
+@@ -4545,6 +4509,7 @@ hpfNipBMx:	std		r6,0(r19)					; Set the invalid PTE
+ 
+ 			srdi	r11,r6,5					; Shift VSID over for back hash
+ 			mfsprg	r4,0						; Get the per_proc
++			lwz		r10,hwSteals(r4)			; Get the steal count
+ 			xor		r11,r11,r19					; Hash backwards to get low bits of VPN
+ 			sync								; Make sure the invalid is stored
+ 			
+@@ -4562,10 +4527,19 @@ hpfTLBIE64:	lwarx	r0,0,r9						; Get the TLBIE lock
+ 			bne--	hpfTLBIE64					; We was beat...
+ 			addi	r10,r10,1					; Bump the steal count
+ 			
+-			rldicl	r11,r12,0,16				; Clear cause the book says so
+-			li		r0,0						; Lock clear value 
++			bf--	pfPower8b,hpfTLB970			; Not a POWER8, go the old way...
++			mfspr	r7,lpidr					; The partition is named by a register
++			rldicr	r11,r12,0,51				; The page, and what says that it is one of 4 KB in 256 MB
++			li		r0,0						; Lock clear value
++			ptesync								; The invalid PTE has to be seen first
++			TLBIE_P8(11,7)						; Invalidate it everywhere
++			b		hpfTLBdn					; Done with it...
++
++hpfTLB970:	rldicl	r11,r12,0,16				; Clear cause the book says so
++			li		r0,0						; Lock clear value
++			tlbie	r11							; Invalidate it everywhere
+ 
+-			tlbie	r11							; Invalidate it everywhere 
++hpfTLBdn:
+ 
+ 			mr		r7,r8						; Get a copy of the space ID
+ 			eieio								; Make sure that the tlbie happens first
+@@ -4624,7 +4598,7 @@ hpfTLBIE63: lwz		r0,0(r9)					; Get the TLBIE lock
+ 
+ 
+ hpfFPnch2x:	sub		r0,r19,r27					; Get offset to PTEG
+-			stw		r0,mpPte(r7)				; Invalidate the quick pointer (keep pointing at PTEG though)
++			std		r0,mpPte(r7)				; Invalidate the quick pointer (keep pointing at PTEG though)
+ 			bl		mapPhysUnlock				; Unlock the physent now
+ 			
+ 
+@@ -4648,7 +4622,7 @@ hpfLostPhys:
+ hpfFinish:	sub		r4,r19,r27					; Get offset of PTE
+ 			ori		r4,r4,lo16(mpHValid)		; Add valid bit to PTE offset
+ 			bne		cr7,hpfBailOut				; Do not set the PTE pointer for a block map
+-			stw		r4,mpPte(r31)				; Remember our PTE
++			std		r4,mpPte(r31)				; Remember our PTE
+ 			
+ hpfBailOut:	eieio								; Make sure all updates come first
+ 			stw		r17,0(r20)					; Unlock and set the final PCA
+@@ -4780,8 +4754,7 @@ hpfGV64:
+ 			lwz		r21,pmapSpace(r28)			; r21 <- guest space ID number
+ 			ld		r28,vmxHostPmapPhys(r11)	; r28 <- host pmap's paddr
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+-			rlwinm	r10,r30,0,0xFFFFF000		; Form 64-bit guest vaddr
+-			rldimi	r10,r29,32,0				;  cleaning up low-order 12 bits			
++			rldicr	r10,r30,0,51				; Get the guest vaddr without the low-order 12 bits
+ 			lwz		r6,vxsGpf(r11)				; Get guest fault count
+ 
+ 			srwi	r3,r10,12					; Form shadow hash:
+@@ -4867,18 +4840,16 @@ LEXT(hw_set_user_space)
+ 			mtmsr	r9							; Disable them 
+  			isync								; Make sure FP and vec are off
+ 			mfsprg	r6,1						; Get the current activation
+-			lwz		r6,ACT_PER_PROC(r6)			; Get the per_proc block
+-			lwz		r2,ppUserPmapVirt(r6)		; Get our virtual pmap address
++			ld		r6,ACT_PER_PROC(r6)			; Get the per_proc block
++			ld		r2,ppUserPmapVirt(r6)		; Get our virtual pmap address
+ 			mfsprg	r4,2						; The the feature flags
+-			lwz		r7,pmapvr(r3)				; Get the v to r translation
+- 			lwz		r8,pmapvr+4(r3)				; Get the v to r translation
++			ld		r7,pmapvr(r3)				; Get the v to r translation
+  			mtcrf	0x80,r4						; Get the Altivec flag
+-			xor		r4,r3,r8					; Get bottom of the real address of bmap anchor
+-			cmplw	cr1,r3,r2					; Same address space as before?
+-			stw		r7,ppUserPmap(r6)			; Show our real pmap address
++			xor		r4,r3,r7					; Get the real address of the pmap
++			cmpld	cr1,r3,r2					; Same address space as before?
+ 			crorc	cr1_eq,cr1_eq,pfAltivecb	; See if same address space or not altivec machine
+-			stw		r4,ppUserPmap+4(r6)			; Show our real pmap address
+-			stw		r3,ppUserPmapVirt(r6)		; Show our virtual pmap address
++			std		r4,ppUserPmap(r6)			; Show our real pmap address
++			std		r3,ppUserPmapVirt(r6)		; Show our virtual pmap address
+ 			mtmsr	r10							; Restore interruptions 
+ 			beqlr--	cr1							; Leave if the same address space or not Altivec
+ 
+@@ -4891,19 +4862,17 @@ LEXT(hw_set_user_space)
+ 
+ LEXT(hw_set_user_space_dis)
+ 
+- 			lwz		r7,pmapvr(r3)				; Get the v to r translation
++ 			ld		r7,pmapvr(r3)				; Get the v to r translation
+  			mfsprg	r4,2						; The the feature flags
+-			lwz		r8,pmapvr+4(r3)				; Get the v to r translation
+ 			mfsprg	r6,1						; Get the current activation
+-			lwz		r6,ACT_PER_PROC(r6)			; Get the per_proc block
+-			lwz		r2,ppUserPmapVirt(r6)		; Get our virtual pmap address
++			ld		r6,ACT_PER_PROC(r6)			; Get the per_proc block
++			ld		r2,ppUserPmapVirt(r6)		; Get our virtual pmap address
+  			mtcrf	0x80,r4						; Get the Altivec flag
+-			xor		r4,r3,r8					; Get bottom of the real address of bmap anchor
+-			cmplw	cr1,r3,r2					; Same address space as before?
+-			stw		r7,ppUserPmap(r6)			; Show our real pmap address
++			xor		r4,r3,r7					; Get the real address of the pmap
++			cmpld	cr1,r3,r2					; Same address space as before?
+ 			crorc	cr1_eq,cr1_eq,pfAltivecb	; See if same address space or not altivec machine
+-			stw		r4,ppUserPmap+4(r6)			; Show our real pmap address
+-			stw		r3,ppUserPmapVirt(r6)		; Show our virtual pmap address
++			std		r4,ppUserPmap(r6)			; Show our real pmap address
++			std		r3,ppUserPmapVirt(r6)		; Show our virtual pmap address
+ 			beqlr--	cr1							; Leave if the same
+ 
+ 			dssall								; Need to kill all data streams if adrsp changed
+@@ -4947,9 +4916,16 @@ mapalc1f:
+             stw		r5,mbfree+4(r12)
+             
+             slwi	r6,r3,6						; get (n * mpBasicSize), ie offset of mapping in block
+-            addi	r7,r6,32
+-            dcbz	r6,r12						; clear the 64-byte mapping
+-            dcbz	r7,r12
++			li		r0,0						; Get a zero
++			add		r6,r6,r12					; Point to the mapping
++			std		r0,0(r6)					; Clear the 64-byte mapping (dcbz clears 128 bytes on a POWER8)
++			std		r0,8(r6)
++			std		r0,16(r6)
++			std		r0,24(r6)
++			std		r0,32(r6)
++			std		r0,40(r6)
++			std		r0,48(r6)
++			std		r0,56(r6)
+             
+             bnelr++								; return if another bit remains set
+             
+@@ -5000,13 +4976,24 @@ mapalc2a:
+             stw		r4,mbfree(r12)				; update bitmasks
+             stw		r5,mbfree+4(r12)
+             slwi	r6,r3,6						; get (n * mpBasicSize), ie offset of mapping in block
+-            addi	r7,r6,32
+-            addi	r8,r6,64
+-            addi	r9,r6,96
+-            dcbz	r6,r12						; zero out the 128-byte mapping
+-            dcbz	r7,r12						; we use the slow 32-byte dcbz even on 64-bit machines
+-            dcbz	r8,r12						; because the mapping may not be 128-byte aligned
+-            dcbz	r9,r12
++			li		r0,0						; Get a zero
++			add		r6,r6,r12					; Point to the mapping
++			std		r0,0(r6)					; Clear the 128-byte mapping, which may not be 128-byte aligned
++			std		r0,8(r6)
++			std		r0,16(r6)
++			std		r0,24(r6)
++			std		r0,32(r6)
++			std		r0,40(r6)
++			std		r0,48(r6)
++			std		r0,56(r6)
++			std		r0,64(r6)
++			std		r0,72(r6)
++			std		r0,80(r6)
++			std		r0,88(r6)
++			std		r0,96(r6)
++			std		r0,104(r6)
++			std		r0,112(r6)
++			std		r0,120(r6)
+             
+             bnelr++								; return if another bit remains set
+             
+@@ -5041,7 +5028,7 @@ LEXT(hw_hash_init)
+ 			ori		r12,r12,lo16(EXT(hash_table_size))	; Get hash table size address
+ 			ori		r11,r11,lo16(EXT(hash_table_base))	; Get hash table base address
+ 
+-			lwz		r12,0(r12)					; Get hash table size
++			ld		r12,0(r12)					; Get hash table size
+ 			li		r3,0						; Get start
+ 			bt++	pf64Bitb,hhiSF				; skip if 64-bit (only they take the hint)
+ 
+@@ -5078,7 +5065,7 @@ hhiNext64:	cmpld	r3,r12						; Have we reached the end?
+ 			addi	r3,r3,128					; Next one...
+ 			b		hhiNext64					; Go on...
+ 
+-hhiCPCA64:	rlwinm	r12,r12,27,5,29				; Get number of slots * 4
++hhiCPCA64:	srdi	r12,r12,5					; Get number of slots * 4
+ 			li		r3,-4						; Displacement to first PCA entry
+ 			neg		r12,r12						; Get negative end of PCA	
+ 		
+@@ -5166,9 +5153,9 @@ hstSF:		lis		r11,hi16(EXT(hash_table_base))		; Get hash table base address
+ 			ori		r11,r11,lo16(EXT(hash_table_base))	; Get hash table base address
+ 			ori		r12,r12,lo16(EXT(hash_table_size))	; Get hash table size address
+ 			ld		r11,0(r11)					; Get hash table base
+-			lwz		r12,0(r12)					; Get hash table size
+-			cntlzw	r10,r12						; Get the number of bits
+-			subfic	r10,r10,13					; Get the extra bits we need
++			ld		r12,0(r12)					; Get hash table size
++			cntlzd	r10,r12						; Get the number of bits
++			subfic	r10,r10,45					; Get the extra bits we need, 2**18 bytes have none
+ 			or		r11,r11,r10					; Add the size field to SDR1
+ 			
+ 			mtsdr1	r11							; Ok, we now have the hash table set up
+@@ -5233,60 +5220,20 @@ LEXT(hw_map_seg)
+ ;			machines combined.
+ ;
+ 			
++; Here we enter with the space in r0, the segment (ESID) in r4 and the
++; vaddr that the VSID is made from in r5.
+ ;
+-;			Here we enter with va[0:31] in r6[0:31] (or r6[32:63] on 64-bit machines)
+-;			and va[32:63] in r7[0:31] (or r7[32:63] on 64-bit machines)
+-
+-			rlwinm	r4,r4,0,1,0					; Copy seg[0:31] into r4[0;31] - no-op for 32-bit
+-			rlwinm	r7,r7,18,14,17				; Slide va[32:35] east to just west of space ID
+-			mtcrf	0x02,r10					; Move pf64Bit and pfNoMSRirb to cr5 and 6
+-			srwi	r8,r6,14					; Slide va[0:17] east to just west of the rest
+-			rlwimi	r7,r6,18,0,13				; Slide va[18:31] east to just west of slid va[32:25]
+-			rlwimi	r0,r0,14,4,17				; Dup address space ID above itself
+-			rlwinm	r8,r8,0,1,0					; Dup low part into high (does nothing on 32-bit machines)
+-			rlwinm	r2,r0,28,0,31				; Rotate rotate low nybble to top of low half
+-			rlwimi	r2,r2,0,1,0					; Replicate bottom 32 into top 32
+-			rlwimi	r8,r7,0,0,31				; Join va[0:17] with va[18:35] (just like mr on 32-bit machines)			
+-
+-			rlwimi	r2,r0,0,4,31				; We should now have 4 copies of the space
+-												; concatenated together.   There is garbage
+-												; at the top for 64-bit but we will clean
+-												; that out later.
+-			rlwimi	r4,r5,0,0,31				; Copy seg[32:63] into r4[32:63] - just like mr for 32-bit
+-
+-			
++; The VSID is the ESID, shifted to just above one copy of the space ID (14 bits),
++; exclusive-ored with three copies of the space ID, and trimmed to vsidBits
++; when it is put into the entry.  handlePF makes it in the same way.
+ ;
+-;			Here we exit with va[0:35] shifted into r8[14:51], zeros elsewhere, or
+-;			va[18:35] shifted into r8[0:17], zeros elsewhere on 32-bit machines
+-;			
+-												
+-;
+-;			What we have now is:
+-;
+-;					 0        0        1        2        3        4        4        5      6
+-;					 0        8        6        4        2        0        8        6      3	- for 64-bit machines
+-;					+--------+--------+--------+--------+--------+--------+--------+--------+
+-;			r2 =	|xxxx0000|AAAAAAAA|AAAAAABB|BBBBBBBB|BBBBCCCC|CCCCCCCC|CCDDDDDD|DDDDDDDD|	- hash value
+-;					+--------+--------+--------+--------+--------+--------+--------+--------+
+-;														 0        0        1        2      3	- for 32-bit machines
+-;														 0        8        6        4      1
+-;
+-;					 0        0        1        2        3        4        4        5      6
+-;					 0        8        6        4        2        0        8        6      3	- for 64-bit machines
+-;					+--------+--------+--------+--------+--------+--------+--------+--------+
+-;			r8 =	|00000000|000000SS|SSSSSSSS|SSSSSSSS|SSSSSSSS|SSSSSSSS|SS000000|00000000|	- shifted and cleaned EA
+-;					+--------+--------+--------+--------+--------+--------+--------+--------+
+-;														 0        0        1        2      3	- for 32-bit machines
+-;														 0        8        6        4      1
+-;
+-;					 0        0        1        2        3        4        4        5      6
+-;					 0        8        6        4        2        0        8        6      3	- for 64-bit machines
+-;					+--------+--------+--------+--------+--------+--------+--------+--------+
+-;			r4 =	|SSSSSSSS|SSSSSSSS|SSSSSSSS|SSSSSSSS|SSSS0000|00000000|00000000|00000000|	- Segment
+-;					+--------+--------+--------+--------+--------+--------+--------+--------+
+-;														 0        0        1        2      3	- for 32-bit machines
+-;														 0        8        6        4      1
+-
++			mtcrf	0x02,r10					; Move pf64Bit and pfNoMSRirb to cr5 and 6
++			rldicr	r8,r5,0,35					; Get the ESID of the vaddr
++			mr		r2,r0						; Copy the space ID
++			srdi	r8,r8,14					; Slide it to just above one space ID
++			rldimi	r2,r2,14,36					; Make a second copy of the space above the first
++			rldicr	r4,r4,0,35					; Clean up the segment
++			rldimi	r2,r2,28,22					; Make a third copy above those
+ 
+ 			xor		r8,r8,r2					; Calculate VSID
+ 			
+@@ -5305,7 +5252,7 @@ LEXT(hw_map_seg)
+ 			isync								; Hang out a bit
+ 						
+ 			ld		r6,validSegs(r12)			; Get the valid SLB entry flags
+-			sldi	r9,r9,9						; Position the key and noex bit
++			rlwinm	r5,r9,9,20,22				; Position the key and noex bit
+ 			
+ 			rldimi	r5,r8,12,0					; Form the VSID/key
+ 			
+@@ -5356,7 +5303,7 @@ hmsFreeSeg:	subi	r2,r7,1						; Adjust for skipped slb 0
+ 
+ hms32bit:
+ 			mfsprg	r12,1						; Get the current activation
+-			lwz		r12,ACT_PER_PROC(r12)		; Get the per_proc block
++			ld		r12,ACT_PER_PROC(r12)		; Get the per_proc block
+ 			rlwinm	r8,r8,0,8,31				; Clean up the VSID
+ 			rlwinm	r2,r4,4,28,31				; Isolate the segment we are setting
+ 			lis		r0,0x8000					; Set bit 0
+@@ -5387,7 +5334,7 @@ LEXT(hw_blow_seg)
+  			mfsprg	r10,2						; Get feature flags 
+ 			mtcrf	0x02,r10					; move pf64Bit and pfNoMSRirb to cr5 and 6
+ 		
+-			rlwinm	r9,r4,0,0,3					; Save low segment address and make sure it is clean
++			rldicr	r9,r3,0,35					; Save segment address and make sure it is clean
+ 			
+ 			bf--	pf64Bitb,hbs32bit			; Skip out if 32-bit...
+ 			
+@@ -5403,7 +5350,6 @@ LEXT(hw_blow_seg)
+ 			mtmsrd	r2							; Make sure translation and EE are off and 64-bit is on
+ 			isync								; Hang out a bit
+ 
+-			rldimi	r9,r3,32,0					; Insert the top part of the ESID
+ 			
+ 			slbie	r9							; Invalidate the associated SLB entry
+ 			
+@@ -5415,7 +5361,7 @@ LEXT(hw_blow_seg)
+ 
+ hbs32bit:
+ 			mfsprg	r12,1						; Get the current activation
+-			lwz		r12,ACT_PER_PROC(r12)		; Get the per_proc block
++			ld		r12,ACT_PER_PROC(r12)		; Get the per_proc block
+ 			addi	r7,r12,validSegs			; Point to the valid segment flags directly
+ 			lwarx	r4,0,r7						; Get and reserve the valid segment flags
+ 			rlwinm	r6,r9,4,28,31				; Convert segment to number
+@@ -5510,13 +5456,11 @@ LEXT(switchSegs)
+ 
+ 			beqlr								; We are staying in the same mode, do not touch segs...
+ 
+-			lwz		r28,0(r8)					; Get top half of pmap address
+-			lwz		r10,4(r8)					; Get bottom half
++			ld		r28,0(r8)					; Pointer: get the pmap address
+ 
+ 			stw		r2,ppInvSeg(r29)			; Clear request for invalidate and save ppCurSeg
+-			rlwinm	r28,r28,0,1,0				; Copy top to top
+ 			stw		r30,ppMapFlags(r29)			; Set the key modifier
+-			rlwimi	r28,r10,0,0,31				; Insert bottom
++
+ 			
+ 			la		r10,pmapCCtl(r28)			; Point to the segment cache control
+ 			la		r9,pmapSegCache(r28)		; Point to the segment cache
+@@ -5732,28 +5676,28 @@ msuNoMSR:	mr		r2,r3						; Save R3 across call
+ 			
+ LEXT(hw_rem_all_gv)
+ 
+-#define graStackSize ((31-24+1)*4)+4
+-			stwu	r1,-(FM_ALIGN(graStackSize)+FM_SIZE)(r1)
++#define graStackSize ((31-24+1)*8)+8
++			stdu	r1,-(FM_ALIGN(graStackSize)+FM_SIZE)(r1)
+ 												; Mint a new stack frame
+ 			mflr	r0							; Get caller's return address
+ 			mfsprg	r11,2						; Get feature flags
+ 			mtcrf	0x02,r11					; Insert feature flags into cr6
+-			stw		r0,(FM_ALIGN(graStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			std		r0,(FM_ALIGN(graStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Save caller's return address
+-			stw		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
+-			stw		r30,FM_ARG0+0x04(r1)		; Save non-volatile r30
+-			stw		r29,FM_ARG0+0x08(r1)		; Save non-volatile r29
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save non-volatile r28
+-			stw		r27,FM_ARG0+0x10(r1)		; Save non-volatile r27
+-			stw		r26,FM_ARG0+0x14(r1)		; Save non-volatile r26
+-			stw		r25,FM_ARG0+0x18(r1)		; Save non-volatile r25
+-			stw		r24,FM_ARG0+0x1C(r1)		; Save non-volatile r24
++			std		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
++			std		r30,FM_ARG0+0x08(r1)		; Save non-volatile r30
++			std		r29,FM_ARG0+0x10(r1)		; Save non-volatile r29
++			std		r28,FM_ARG0+0x18(r1)		; Save non-volatile r28
++			std		r27,FM_ARG0+0x20(r1)		; Save non-volatile r27
++			std		r26,FM_ARG0+0x28(r1)		; Save non-volatile r26
++			std		r25,FM_ARG0+0x30(r1)		; Save non-volatile r25
++			std		r24,FM_ARG0+0x38(r1)		; Save non-volatile r24
+ 												
+-			lwz		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
++			ld		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
+ 
+ 			bt++	pf64Bitb,gra64Salt			; Test for 64-bit machine
+ 			lwz		r25,pmapVmmExtPhys+4(r3)	; r25 <- VMM pmap extension block paddr
+-			lwz		r9,pmapvr+4(r3)				; Get 32-bit virt<->real conversion salt
++			ld		r9,pmapvr(r3)				; Get 32-bit virt<->real conversion salt
+ 			lwz		r24,vmxHostPmapPhys+4(r11)	; r24 <- host pmap's paddr
+ 			b		graStart					; Get to it			
+ gra64Salt:	ld		r25,pmapVmmExtPhys(r3)		; r25 <- VMM pmap extension block paddr
+@@ -5819,14 +5763,14 @@ graFreePTE: mr.		r3,r3						; Was there a valid PTE?
+ 			lis		r0,0x8000					; Prepare free bit for this slot
+ 			srw		r0,r0,r2					; Position free bit
+ 			or		r6,r6,r0					; Set it in our PCA image
+-			lwz		r8,mpPte(r31)				; Get PTE pointer
+-			rlwinm	r8,r8,0,~mpHValid			; Make the pointer invalid
+-			stw		r8,mpPte(r31)				; Save invalidated PTE pointer
++			ld		r8,mpPte(r31)				; Get PTE pointer
++			clrrdi	r8,r8,1						; Make the pointer invalid
++			std		r8,mpPte(r31)				; Save invalidated PTE pointer
+ 			eieio								; Synchronize all previous updates (mapInvPtexx doesn't)
+ 			stw		r6,0(r7)					; Update PCA and unlock the PTEG
+ 			
+ graRemPhys:
+-			lwz		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
++			ld		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
+ 			bl		mapFindLockPN				; Find 'n' lock this page's physent
+ 			mr.		r26,r3						; Got lock on our physent?
+ 			beq--	graBadPLock					; No, time to bail out
+@@ -5907,18 +5851,18 @@ graMiss:	addi	r31,r31,GV_SLOT_SZ			; r31 <- next mapping
+ 			b		graPopFrame					; Nothing to do now but pop a frame and return
+ graRtn64:	mtmsrd	r30							; Restore 'rupts, translation, 32-bit mode
+ graPopFrame:		
+-			lwz		r0,(FM_ALIGN(graStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			ld		r0,(FM_ALIGN(graStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Get caller's return address
+-			lwz		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
+-			lwz		r30,FM_ARG0+0x04(r1)		; Restore non-volatile r30
+-			lwz		r29,FM_ARG0+0x08(r1)		; Restore non-volatile r29
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore non-volatile r28
++			ld		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
++			ld		r30,FM_ARG0+0x08(r1)		; Restore non-volatile r30
++			ld		r29,FM_ARG0+0x10(r1)		; Restore non-volatile r29
++			ld		r28,FM_ARG0+0x18(r1)		; Restore non-volatile r28
+ 			mtlr	r0							; Prepare return address
+-			lwz		r27,FM_ARG0+0x10(r1)		; Restore non-volatile r27
+-			lwz		r26,FM_ARG0+0x14(r1)		; Restore non-volatile r26
+-			lwz		r25,FM_ARG0+0x18(r1)		; Restore non-volatile r25
+-			lwz		r24,FM_ARG0+0x1C(r1)		; Restore non-volatile r24
+-			lwz		r1,0(r1)					; Pop stack frame
++			ld		r27,FM_ARG0+0x20(r1)		; Restore non-volatile r27
++			ld		r26,FM_ARG0+0x28(r1)		; Restore non-volatile r26
++			ld		r25,FM_ARG0+0x30(r1)		; Restore non-volatile r25
++			ld		r24,FM_ARG0+0x38(r1)		; Restore non-volatile r24
++			ld		r1,0(r1)					; Pop stack frame
+ 			blr									; Return to caller
+ 
+ graBadPLock:
+@@ -5956,32 +5900,32 @@ graRemoveMiss:
+ 			
+ LEXT(hw_rem_local_gv)
+ 
+-#define grlStackSize ((31-20+1)*4)+4
+-			stwu	r1,-(FM_ALIGN(grlStackSize)+FM_SIZE)(r1)
++#define grlStackSize ((31-20+1)*8)+8
++			stdu	r1,-(FM_ALIGN(grlStackSize)+FM_SIZE)(r1)
+ 												; Mint a new stack frame
+ 			mflr	r0							; Get caller's return address
+ 			mfsprg	r11,2						; Get feature flags
+ 			mtcrf	0x02,r11					; Insert feature flags into cr6
+-			stw		r0,(FM_ALIGN(grlStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			std		r0,(FM_ALIGN(grlStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Save caller's return address
+-			stw		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
+-			stw		r30,FM_ARG0+0x04(r1)		; Save non-volatile r30
+-			stw		r29,FM_ARG0+0x08(r1)		; Save non-volatile r29
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save non-volatile r28
+-			stw		r27,FM_ARG0+0x10(r1)		; Save non-volatile r27
+-			stw		r26,FM_ARG0+0x14(r1)		; Save non-volatile r26
+-			stw		r25,FM_ARG0+0x18(r1)		; Save non-volatile r25
+-			stw		r24,FM_ARG0+0x1C(r1)		; Save non-volatile r24
+-			stw		r23,FM_ARG0+0x20(r1)		; Save non-volatile r23
+-			stw		r22,FM_ARG0+0x24(r1)		; Save non-volatile r22
+-			stw		r21,FM_ARG0+0x28(r1)		; Save non-volatile r21
+-			stw		r20,FM_ARG0+0x2C(r1)		; Save non-volatile r20
++			std		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
++			std		r30,FM_ARG0+0x08(r1)		; Save non-volatile r30
++			std		r29,FM_ARG0+0x10(r1)		; Save non-volatile r29
++			std		r28,FM_ARG0+0x18(r1)		; Save non-volatile r28
++			std		r27,FM_ARG0+0x20(r1)		; Save non-volatile r27
++			std		r26,FM_ARG0+0x28(r1)		; Save non-volatile r26
++			std		r25,FM_ARG0+0x30(r1)		; Save non-volatile r25
++			std		r24,FM_ARG0+0x38(r1)		; Save non-volatile r24
++			std		r23,FM_ARG0+0x40(r1)		; Save non-volatile r23
++			std		r22,FM_ARG0+0x48(r1)		; Save non-volatile r22
++			std		r21,FM_ARG0+0x50(r1)		; Save non-volatile r21
++			std		r20,FM_ARG0+0x58(r1)		; Save non-volatile r20
+ 												
+-			lwz		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
++			ld		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
+ 
+ 			bt++	pf64Bitb,grl64Salt			; Test for 64-bit machine
+ 			lwz		r25,pmapVmmExtPhys+4(r3)	; r25 <- VMM pmap extension block paddr
+-			lwz		r9,pmapvr+4(r3)				; Get 32-bit virt<->real conversion salt
++			ld		r9,pmapvr(r3)				; Get 32-bit virt<->real conversion salt
+ 			lwz		r24,vmxHostPmapPhys+4(r11)	; r24 <- host pmap's paddr
+ 			b		grlStart					; Get to it			
+ grl64Salt:	ld		r25,pmapVmmExtPhys(r3)		; r25 <- VMM pmap extension block paddr
+@@ -6000,7 +5944,7 @@ grlStart:	bl		EXT(mapSetUp)				; Disable 'rupts, translation, enter 64-bit mode
+ 			b		grlMap1st					; Examine first map word
+ 
+ 			.align	5
+-grlNextMap:	stw		r22,0(r21)					; Save updated map word
++grlNextMap:	stw		r22,0(r20)					; Save updated map word
+ 			addi	r28,r28,1					; Increment map word index
+ 			cmplwi	r28,GV_MAP_WORDS			; See if we're done
+ 			beq		grlDone						; Yup, let's get outta here
+@@ -6033,7 +5977,7 @@ grlLoop:	cntlzw	r11,r23						; Get next active bit lit in map word
+ 			beq		grlNextMap					; No bits lit, examine next map word						
+ 
+ 			slwi	r31,r11,GV_SLOT_SZ_LG2		; Get slot offset in slot band from lit bit number
+-			rlwinm	r31,r28,GV_BAND_SHIFT,GV_BAND_MASK
++			rlwimi	r31,r28,GV_BAND_SHIFT,GV_BAND_MASK
+ 												; Extract slot band number from index and insert
+ 			add		r31,r31,r21					; Add hash page address yielding mapping slot address
+ 
+@@ -6064,9 +6008,9 @@ grlFreePTE: mr.		r3,r3						; Was there a valid PTE?
+ 			lis		r0,0x8000					; Prepare free bit for this slot
+ 			srw		r0,r0,r2					; Position free bit
+ 			or		r6,r6,r0					; Set it in our PCA image
+-			lwz		r8,mpPte(r31)				; Get PTE pointer
+-			rlwinm	r8,r8,0,~mpHValid			; Make the pointer invalid
+-			stw		r8,mpPte(r31)				; Save invalidated PTE pointer
++			ld		r8,mpPte(r31)				; Get PTE pointer
++			clrrdi	r8,r8,1						; Make the pointer invalid
++			std		r8,mpPte(r31)				; Save invalidated PTE pointer
+ 			eieio								; Synchronize all previous updates (mapInvPtexx doesn't)
+ 			stw		r6,0(r7)					; Update PCA and unlock the PTEG
+ 			b		grlLoop						; On to next active mapping in this map word
+@@ -6080,22 +6024,22 @@ grlDone:	la		r3,pmapSXlk(r24)			; r3 <- host pmap's search lock
+ 			b		grlPopFrame					; Nothing to do now but pop a frame and return
+ grlRtn64:	mtmsrd	r30							; Restore 'rupts, translation, 32-bit mode
+ grlPopFrame:		
+-			lwz		r0,(FM_ALIGN(grlStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			ld		r0,(FM_ALIGN(grlStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Get caller's return address
+-			lwz		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
+-			lwz		r30,FM_ARG0+0x04(r1)		; Restore non-volatile r30
+-			lwz		r29,FM_ARG0+0x08(r1)		; Restore non-volatile r29
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore non-volatile r28
++			ld		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
++			ld		r30,FM_ARG0+0x08(r1)		; Restore non-volatile r30
++			ld		r29,FM_ARG0+0x10(r1)		; Restore non-volatile r29
++			ld		r28,FM_ARG0+0x18(r1)		; Restore non-volatile r28
+ 			mtlr	r0							; Prepare return address
+-			lwz		r27,FM_ARG0+0x10(r1)		; Restore non-volatile r27
+-			lwz		r26,FM_ARG0+0x14(r1)		; Restore non-volatile r26
+-			lwz		r25,FM_ARG0+0x18(r1)		; Restore non-volatile r25
+-			lwz		r24,FM_ARG0+0x1C(r1)		; Restore non-volatile r24
+-			lwz		r23,FM_ARG0+0x20(r1)		; Restore non-volatile r23
+-			lwz		r22,FM_ARG0+0x24(r1)		; Restore non-volatile r22
+-			lwz		r21,FM_ARG0+0x28(r1)		; Restore non-volatile r21
+-			lwz		r20,FM_ARG0+0x2C(r1)		; Restore non-volatile r20
+-			lwz		r1,0(r1)					; Pop stack frame
++			ld		r27,FM_ARG0+0x20(r1)		; Restore non-volatile r27
++			ld		r26,FM_ARG0+0x28(r1)		; Restore non-volatile r26
++			ld		r25,FM_ARG0+0x30(r1)		; Restore non-volatile r25
++			ld		r24,FM_ARG0+0x38(r1)		; Restore non-volatile r24
++			ld		r23,FM_ARG0+0x40(r1)		; Restore non-volatile r23
++			ld		r22,FM_ARG0+0x48(r1)		; Restore non-volatile r22
++			ld		r21,FM_ARG0+0x50(r1)		; Restore non-volatile r21
++			ld		r20,FM_ARG0+0x58(r1)		; Restore non-volatile r20
++			ld		r1,0(r1)					; Pop stack frame
+ 			blr									; Return to caller
+ 
+ 
+@@ -6109,10 +6053,9 @@ grlPopFrame:
+ ;				r3 : address of host pmap, 32-bit kernel virtual address
+ ;				r4 : address of guest pmap, 32-bit kernel virtual address
+ ;				r5 : host virtual address, high-order 32 bits
+-;				r6 : host virtual address,  low-order 32 bits
+-;				r7 : guest virtual address, high-order 32 bits
+-;				r8 : guest virtual address,  low-order 32 bits
+-;				r9 : guest mapping protection code
++; r5 : host virtual address
++; r6 : guest virtual address
++; r7 : guest mapping protection code
+ ;
+ ;			Non-volatile register usage:
+ ;				r23 : VMM extension block's physical address
+@@ -6130,35 +6073,35 @@ grlPopFrame:
+ 			
+ LEXT(hw_res_map_gv)
+ 
+-#define grsStackSize ((31-23+1)*4)+4
++#define grsStackSize ((31-23+1)*8)+8
+ 
+-			stwu	r1,-(FM_ALIGN(grsStackSize)+FM_SIZE)(r1)
++			stdu	r1,-(FM_ALIGN(grsStackSize)+FM_SIZE)(r1)
+ 												; Mint a new stack frame
+ 			mflr	r0							; Get caller's return address
+ 			mfsprg	r11,2						; Get feature flags
+ 			mtcrf	0x02,r11					; Insert feature flags into cr6
+-			stw		r0,(FM_ALIGN(grsStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			std		r0,(FM_ALIGN(grsStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Save caller's return address
+-			stw		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
+-			stw		r30,FM_ARG0+0x04(r1)		; Save non-volatile r30
+-			stw		r29,FM_ARG0+0x08(r1)		; Save non-volatile r29
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save non-volatile r28
+-			stw		r27,FM_ARG0+0x10(r1)		; Save non-volatile r27
+-			stw		r26,FM_ARG0+0x14(r1)		; Save non-volatile r26
+-			stw		r25,FM_ARG0+0x18(r1)		; Save non-volatile r25
+-			stw		r24,FM_ARG0+0x1C(r1)		; Save non-volatile r24
+-			stw		r23,FM_ARG0+0x20(r1)		; Save non-volatile r23
+-
+-			rlwinm	r29,r6,0,0xFFFFF000			; Clean up low-order 32 bits of host vaddr
+-			rlwinm	r30,r8,0,0xFFFFF000			; Clean up low-order 32 bits of guest vaddr
+-			mr		r26,r9						; Copy guest mapping protection code
+-
+-			lwz		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
++			std		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
++			std		r30,FM_ARG0+0x08(r1)		; Save non-volatile r30
++			std		r29,FM_ARG0+0x10(r1)		; Save non-volatile r29
++			std		r28,FM_ARG0+0x18(r1)		; Save non-volatile r28
++			std		r27,FM_ARG0+0x20(r1)		; Save non-volatile r27
++			std		r26,FM_ARG0+0x28(r1)		; Save non-volatile r26
++			std		r25,FM_ARG0+0x30(r1)		; Save non-volatile r25
++			std		r24,FM_ARG0+0x38(r1)		; Save non-volatile r24
++			std		r23,FM_ARG0+0x40(r1)		; Save non-volatile r23
++
++			rldicr	r29,r5,0,51					; Clean up the host vaddr
++			rldicr	r30,r6,0,51					; Clean up the guest vaddr
++			mr		r26,r7						; Copy guest mapping protection code
++
++			ld		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
+ 			lwz		r9,pmapSpace(r4)			; r9 <- guest space ID number
+ 			bt++	pf64Bitb,grs64Salt			; Handle 64-bit machine separately
+ 			lwz		r23,pmapVmmExtPhys+4(r3)	; r23 <- VMM pmap extension block paddr
+-			lwz		r27,pmapvr+4(r3)			; Get 32-bit virt<->real host pmap conversion salt
+-			lwz		r28,pmapvr+4(r4)			; Get 32-bit virt<->real guest pmap conversion salt
++			ld		r27,pmapvr(r3)			; Get 32-bit virt<->real host pmap conversion salt
++			ld		r28,pmapvr(r4)			; Get 32-bit virt<->real guest pmap conversion salt
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+ 			srwi	r11,r30,12					; Form shadow hash:
+ 			xor		r11,r11,r9					; 	spaceID ^ (vaddr >> 12) 
+@@ -6170,9 +6113,7 @@ LEXT(hw_res_map_gv)
+ 												; r31 <- hash group paddr
+ 			b		grsStart					; Get to it			
+ 
+-grs64Salt:	rldimi	r29,r5,32,0					; Insert high-order 32 bits of 64-bit host vaddr			
+-			rldimi	r30,r7,32,0					; Insert high-order 32 bits of 64-bit guest vaddr			
+-			ld		r23,pmapVmmExtPhys(r3)		; r23 <- VMM pmap extension block paddr
++grs64Salt:	ld		r23,pmapVmmExtPhys(r3)		; r23 <- VMM pmap extension block paddr
+ 			ld		r27,pmapvr(r3)				; Get 64-bit virt<->real host pmap conversion salt
+ 			ld		r28,pmapvr(r4)				; Get 64-bit virt<->real guest pmap conversion salt
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+@@ -6284,9 +6225,9 @@ grsFreePTE: mr.		r3,r3						; Was there a valid PTE?
+ 			lis		r0,0x8000					; Prepare free bit for this slot
+ 			srw		r0,r0,r2					; Position free bit
+ 			or		r6,r6,r0					; Set it in our PCA image
+-			lwz		r8,mpPte(r31)				; Get PTE pointer
+-			rlwinm	r8,r8,0,~mpHValid			; Make the pointer invalid
+-			stw		r8,mpPte(r31)				; Save invalidated PTE pointer
++			ld		r8,mpPte(r31)				; Get PTE pointer
++			clrrdi	r8,r8,1						; Make the pointer invalid
++			std		r8,mpPte(r31)				; Save invalidated PTE pointer
+ 			eieio								; Synchronize all previous updates (mapInvPtexx didn't)
+ 			stw		r6,0(r7)					; Update PCA and unlock the PTEG
+ 
+@@ -6304,7 +6245,7 @@ grsFindHost:
+ // our caller that it will have to take its long path, translating the host virtual address
+ // through the host's skiplist and installing a new guest mapping.
+ 
+-			lwz		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
++			ld		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
+ 			bl		mapFindLockPN				; Find 'n' lock this page's physent
+ 			mr.		r24,r3						; Got lock on our physent?
+ 			beq--	grsBadPLock					; No, time to bail out
+@@ -6437,19 +6378,19 @@ grsRtn:		mr		r3,r31						; r3 <- result code
+ 			b		grsPopFrame					; Nothing to do now but pop a frame and return
+ grsRtn64:	mtmsrd	r25							; Restore 'rupts, translation, 32-bit mode
+ grsPopFrame:		
+-			lwz		r0,(FM_ALIGN(grsStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			ld		r0,(FM_ALIGN(grsStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Get caller's return address
+-			lwz		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
+-			lwz		r30,FM_ARG0+0x04(r1)		; Restore non-volatile r30
+-			lwz		r29,FM_ARG0+0x08(r1)		; Restore non-volatile r29
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore non-volatile r28
++			ld		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
++			ld		r30,FM_ARG0+0x08(r1)		; Restore non-volatile r30
++			ld		r29,FM_ARG0+0x10(r1)		; Restore non-volatile r29
++			ld		r28,FM_ARG0+0x18(r1)		; Restore non-volatile r28
+ 			mtlr	r0							; Prepare return address
+-			lwz		r27,FM_ARG0+0x10(r1)		; Restore non-volatile r27
+-			lwz		r26,FM_ARG0+0x14(r1)		; Restore non-volatile r26
+-			lwz		r25,FM_ARG0+0x18(r1)		; Restore non-volatile r25
+-			lwz		r24,FM_ARG0+0x1C(r1)		; Restore non-volatile r24
+-			lwz		r23,FM_ARG0+0x20(r1)		; Restore non-volatile r23
+-			lwz		r1,0(r1)					; Pop stack frame
++			ld		r27,FM_ARG0+0x20(r1)		; Restore non-volatile r27
++			ld		r26,FM_ARG0+0x28(r1)		; Restore non-volatile r26
++			ld		r25,FM_ARG0+0x30(r1)		; Restore non-volatile r25
++			ld		r24,FM_ARG0+0x38(r1)		; Restore non-volatile r24
++			ld		r23,FM_ARG0+0x40(r1)		; Restore non-volatile r23
++			ld		r1,0(r1)					; Pop stack frame
+ 			blr									; Return to caller
+ 
+ 			.align	5
+@@ -6473,10 +6414,9 @@ grsPEMissMiss:
+ ;			Parameters:
+ ;				r3 : address of host pmap, 32-bit kernel virtual address
+ ;				r4 : address of guest pmap, 32-bit kernel virtual address
+-;				r5 : guest virtual address, high-order 32 bits
+-;				r6 : guest virtual address,  low-order 32 bits (with mpHWFlags)
+-;				r7 : new mapping's flags
+-;				r8 : physical address, 32-bit page number
++; r5 : guest virtual address (with mpHWFlags)
++; r6 : new mapping's flags
++; r7 : physical address, a page number of 64 bits
+ ;
+ ;			Non-volatile register usage:
+ ;				r22 : hash group's physical address
+@@ -6497,37 +6437,36 @@ grsPEMissMiss:
+ 			
+ LEXT(hw_add_map_gv)
+ 
+-#define gadStackSize ((31-22+1)*4)+4
++#define gadStackSize ((31-22+1)*8)+8
+ 
+-			stwu	r1,-(FM_ALIGN(gadStackSize)+FM_SIZE)(r1)
++			stdu	r1,-(FM_ALIGN(gadStackSize)+FM_SIZE)(r1)
+ 												; Mint a new stack frame
+ 			mflr	r0							; Get caller's return address
+ 			mfsprg	r11,2						; Get feature flags
+ 			mtcrf	0x02,r11					; Insert feature flags into cr6
+-			stw		r0,(FM_ALIGN(gadStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			std		r0,(FM_ALIGN(gadStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Save caller's return address
+-			stw		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
+-			stw		r30,FM_ARG0+0x04(r1)		; Save non-volatile r30
+-			stw		r29,FM_ARG0+0x08(r1)		; Save non-volatile r29
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save non-volatile r28
+-			stw		r27,FM_ARG0+0x10(r1)		; Save non-volatile r27
+-			stw		r26,FM_ARG0+0x14(r1)		; Save non-volatile r26
+-			stw		r25,FM_ARG0+0x18(r1)		; Save non-volatile r25
+-			stw		r24,FM_ARG0+0x1C(r1)		; Save non-volatile r24
+-			stw		r23,FM_ARG0+0x20(r1)		; Save non-volatile r23
+-			stw		r22,FM_ARG0+0x24(r1)		; Save non-volatile r22
+-
+-			rlwinm	r30,r5,0,1,0				; Get high-order 32 bits of guest vaddr
+-			rlwimi	r30,r6,0,0,31				; Get  low-order 32 bits of guest vaddr
+-			mr		r24,r7						; Copy guest mapping's flags
+-			mr		r29,r8						; Copy target frame's physical address
+-
+-			lwz		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
++			std		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
++			std		r30,FM_ARG0+0x08(r1)		; Save non-volatile r30
++			std		r29,FM_ARG0+0x10(r1)		; Save non-volatile r29
++			std		r28,FM_ARG0+0x18(r1)		; Save non-volatile r28
++			std		r27,FM_ARG0+0x20(r1)		; Save non-volatile r27
++			std		r26,FM_ARG0+0x28(r1)		; Save non-volatile r26
++			std		r25,FM_ARG0+0x30(r1)		; Save non-volatile r25
++			std		r24,FM_ARG0+0x38(r1)		; Save non-volatile r24
++			std		r23,FM_ARG0+0x40(r1)		; Save non-volatile r23
++			std		r22,FM_ARG0+0x48(r1)		; Save non-volatile r22
++
++			mr		r30,r5						; Get the guest vaddr with its flags
++			mr		r24,r6						; Copy guest mapping's flags
++			mr		r29,r7						; Copy target frame's page number
++
++			ld		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
+ 			lwz		r9,pmapSpace(r4)			; r9 <- guest space ID number
+ 			bt++	pf64Bitb,gad64Salt			; Test for 64-bit machine
+ 			lwz		r23,pmapVmmExtPhys+4(r3)	; r23 <- VMM pmap extension block paddr
+-			lwz		r27,pmapvr+4(r3)			; Get 32-bit virt<->real host pmap conversion salt
+-			lwz		r28,pmapvr+4(r4)			; Get 32-bit virt<->real guest pmap conversion salt
++			ld		r27,pmapvr(r3)			; Get 32-bit virt<->real host pmap conversion salt
++			ld		r28,pmapvr(r4)			; Get 32-bit virt<->real guest pmap conversion salt
+ 			la		r22,VMX_HPIDX_OFFSET(r11)	; r22 <- base of hash page physical index
+ 			srwi	r11,r30,12					; Form shadow hash:
+ 			xor		r11,r11,r9					; 	spaceID ^ (vaddr >> 12) 
+@@ -6698,9 +6637,9 @@ gadFreePTE: mr.		r3,r3						; Was there a valid PTE?
+ 			lis		r0,0x8000					; Prepare free bit for this slot
+ 			srw		r0,r0,r2					; Position free bit
+ 			or		r6,r6,r0					; Set it in our PCA image
+-			lwz		r8,mpPte(r31)				; Get PTE pointer
+-			rlwinm	r8,r8,0,~mpHValid			; Make the pointer invalid
+-			stw		r8,mpPte(r31)				; Save invalidated PTE pointer
++			ld		r8,mpPte(r31)				; Get PTE pointer
++			clrrdi	r8,r8,1						; Make the pointer invalid
++			std		r8,mpPte(r31)				; Save invalidated PTE pointer
+ 			eieio								; Synchronize all previous updates (mapInvPtexx didn't)
+ 			stw		r6,0(r7)					; Update PCA and unlock the PTEG
+ 
+@@ -6711,7 +6650,7 @@ gadUpCursor:
+ 			rlwinm	r12,r12,0,GV_SLOT_MASK		; Clip to slot number range
+ 			stb		r12,mpgCursor(r22)			; Update group's cursor
+ 
+-			lwz		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
++			ld		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
+ 			bl		mapFindLockPN				; Find 'n' lock this page's physent
+ 			mr.		r26,r3						; Got lock on our physent?
+ 			beq--	gadBadPLock					; No, time to bail out
+@@ -6776,8 +6715,8 @@ gadFillMap:
+ 			li		r2,0						; Get a zero
+ 			stw		r24,mpFlags(r31)			; Set mapping's flags
+ 			sth		r12,mpSpace(r31)			; Set mapping's space id number
+-			stw		r2,mpPte(r31)				; Set mapping's pte pointer invalid
+-			stw		r29,mpPAddr(r31)			; Set mapping's physical address
++			std		r2,mpPte(r31)				; Set mapping's pte pointer invalid
++			std		r29,mpPAddr(r31)			; Set mapping's physical address
+ 			bt++	pf64Bitb,gadVA64			; Use 64-bit version on 64-bit machine
+ 			stw		r30,mpVAddr+4(r31)			; Set mapping's virtual address (w/flags)
+ 			b		gadChain					; Continue with chaining mapping to physent
+@@ -6819,20 +6758,20 @@ gadRelPmap:	la		r3,pmapSXlk(r27)			; r3 <- host pmap search lock phys addr
+ 			b		gadPopFrame					; Nothing to do now but pop a frame and return
+ gadRtn64:	mtmsrd	r25							; Restore 'rupts, translation, 32-bit mode
+ gadPopFrame:		
+-			lwz		r0,(FM_ALIGN(gadStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			ld		r0,(FM_ALIGN(gadStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Get caller's return address
+-			lwz		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
+-			lwz		r30,FM_ARG0+0x04(r1)		; Restore non-volatile r30
+-			lwz		r29,FM_ARG0+0x08(r1)		; Restore non-volatile r29
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore non-volatile r28
++			ld		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
++			ld		r30,FM_ARG0+0x08(r1)		; Restore non-volatile r30
++			ld		r29,FM_ARG0+0x10(r1)		; Restore non-volatile r29
++			ld		r28,FM_ARG0+0x18(r1)		; Restore non-volatile r28
+ 			mtlr	r0							; Prepare return address
+-			lwz		r27,FM_ARG0+0x10(r1)		; Restore non-volatile r27
+-			lwz		r26,FM_ARG0+0x14(r1)		; Restore non-volatile r26
+-			lwz		r25,FM_ARG0+0x18(r1)		; Restore non-volatile r25
+-			lwz		r24,FM_ARG0+0x1C(r1)		; Restore non-volatile r24
+-			lwz		r23,FM_ARG0+0x20(r1)		; Restore non-volatile r23
+-			lwz		r22,FM_ARG0+0x24(r1)		; Restore non-volatile r22
+-			lwz		r1,0(r1)					; Pop stack frame
++			ld		r27,FM_ARG0+0x20(r1)		; Restore non-volatile r27
++			ld		r26,FM_ARG0+0x28(r1)		; Restore non-volatile r26
++			ld		r25,FM_ARG0+0x30(r1)		; Restore non-volatile r25
++			ld		r24,FM_ARG0+0x38(r1)		; Restore non-volatile r24
++			ld		r23,FM_ARG0+0x40(r1)		; Restore non-volatile r23
++			ld		r22,FM_ARG0+0x48(r1)		; Restore non-volatile r22
++			ld		r1,0(r1)					; Pop stack frame
+ 			blr									; Return to caller
+ 
+ gadPEMissMiss:
+@@ -6851,8 +6790,7 @@ gadBadPLock:
+ ;			Parameters:
+ ;				r3 : address of host pmap, 32-bit kernel virtual address
+ ;				r4 : address of guest pmap, 32-bit kernel virtual address
+-;				r5 : guest virtual address, high-order 32 bits
+-;				r6 : guest virtual address,  low-order 32 bits
++; r5 : guest virtual address
+ ;
+ ;			Non-volatile register usage:
+ ;				r26 : VMM extension block's physical address
+@@ -6868,31 +6806,31 @@ gadBadPLock:
+ 
+ LEXT(hw_susp_map_gv)
+ 
+-#define gsuStackSize ((31-26+1)*4)+4
++#define gsuStackSize ((31-26+1)*8)+8
+ 
+-			stwu	r1,-(FM_ALIGN(gsuStackSize)+FM_SIZE)(r1)
++			stdu	r1,-(FM_ALIGN(gsuStackSize)+FM_SIZE)(r1)
+ 												; Mint a new stack frame
+ 			mflr	r0							; Get caller's return address
+ 			mfsprg	r11,2						; Get feature flags
+ 			mtcrf	0x02,r11					; Insert feature flags into cr6
+-			stw		r0,(FM_ALIGN(gsuStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			std		r0,(FM_ALIGN(gsuStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Save caller's return address
+-			stw		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
+-			stw		r30,FM_ARG0+0x04(r1)		; Save non-volatile r30
+-			stw		r29,FM_ARG0+0x08(r1)		; Save non-volatile r29
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save non-volatile r28
+-			stw		r27,FM_ARG0+0x10(r1)		; Save non-volatile r27
+-			stw		r26,FM_ARG0+0x14(r1)		; Save non-volatile r26
++			std		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
++			std		r30,FM_ARG0+0x08(r1)		; Save non-volatile r30
++			std		r29,FM_ARG0+0x10(r1)		; Save non-volatile r29
++			std		r28,FM_ARG0+0x18(r1)		; Save non-volatile r28
++			std		r27,FM_ARG0+0x20(r1)		; Save non-volatile r27
++			std		r26,FM_ARG0+0x28(r1)		; Save non-volatile r26
+ 
+-			rlwinm	r30,r6,0,0xFFFFF000			; Clean up low-order 32 bits of guest vaddr
++			rldicr	r30,r5,0,51					; Clean up the guest vaddr
+ 
+-			lwz		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
++			ld		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
+ 			lwz		r9,pmapSpace(r4)			; r9 <- guest space ID number
+ 			bt++	pf64Bitb,gsu64Salt			; Test for 64-bit machine
+ 
+ 			lwz		r26,pmapVmmExtPhys+4(r3)	; r26 <- VMM pmap extension block paddr
+-			lwz		r27,pmapvr+4(r3)			; Get 32-bit virt<->real host pmap conversion salt
+-			lwz		r28,pmapvr+4(r4)			; Get 32-bit virt<->real guest pmap conversion salt
++			ld		r27,pmapvr(r3)			; Get 32-bit virt<->real host pmap conversion salt
++			ld		r28,pmapvr(r4)			; Get 32-bit virt<->real guest pmap conversion salt
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+ 			srwi	r11,r30,12					; Form shadow hash:
+ 			xor		r11,r11,r9					; 	spaceID ^ (vaddr >> 12) 
+@@ -6903,8 +6841,7 @@ LEXT(hw_susp_map_gv)
+ 			rlwimi	r31,r11,GV_HGRP_SHIFT,GV_HGRP_MASK
+ 												; r31 <- hash group paddr
+ 			b		gsuStart					; Get to it			
+-gsu64Salt:	rldimi	r30,r5,32,0					; Insert high-order 32 bits of 64-bit guest vaddr
+-			ld		r26,pmapVmmExtPhys(r3)		; r26 <- VMM pmap extension block paddr
++gsu64Salt:	ld		r26,pmapVmmExtPhys(r3)		; r26 <- VMM pmap extension block paddr
+ 			ld		r27,pmapvr(r3)				; Get 64-bit virt<->real host pmap conversion salt
+ 			ld		r28,pmapvr(r4)				; Get 64-bit virt<->real guest pmap conversion salt
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+@@ -7013,9 +6950,9 @@ gsuFreePTE: mr.		r3,r3						; Was there a valid PTE?
+ 			lis		r0,0x8000					; Prepare free bit for this slot
+ 			srw		r0,r0,r2					; Position free bit
+ 			or		r6,r6,r0					; Set it in our PCA image
+-			lwz		r8,mpPte(r31)				; Get PTE pointer
+-			rlwinm	r8,r8,0,~mpHValid			; Make the pointer invalid
+-			stw		r8,mpPte(r31)				; Save invalidated PTE pointer
++			ld		r8,mpPte(r31)				; Get PTE pointer
++			clrrdi	r8,r8,1						; Make the pointer invalid
++			std		r8,mpPte(r31)				; Save invalidated PTE pointer
+ 			eieio								; Synchronize all previous updates (mapInvPtexx didn't)
+ 			stw		r6,0(r7)					; Update PCA and unlock the PTEG
+ 			
+@@ -7034,16 +6971,16 @@ gsuSrchMiss:
+ 			b		gsuPopFrame					; Nothing to do now but pop a frame and return
+ gsuRtn64:	mtmsrd	r29							; Restore 'rupts, translation, 32-bit mode
+ gsuPopFrame:		
+-			lwz		r0,(FM_ALIGN(gsuStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			ld		r0,(FM_ALIGN(gsuStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Get caller's return address
+-			lwz		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
+-			lwz		r30,FM_ARG0+0x04(r1)		; Restore non-volatile r30
+-			lwz		r29,FM_ARG0+0x08(r1)		; Restore non-volatile r29
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore non-volatile r28
++			ld		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
++			ld		r30,FM_ARG0+0x08(r1)		; Restore non-volatile r30
++			ld		r29,FM_ARG0+0x10(r1)		; Restore non-volatile r29
++			ld		r28,FM_ARG0+0x18(r1)		; Restore non-volatile r28
+ 			mtlr	r0							; Prepare return address
+-			lwz		r27,FM_ARG0+0x10(r1)		; Restore non-volatile r27
+-			lwz		r26,FM_ARG0+0x14(r1)		; Restore non-volatile r26
+-			lwz		r1,0(r1)					; Pop stack frame
++			ld		r27,FM_ARG0+0x20(r1)		; Restore non-volatile r27
++			ld		r26,FM_ARG0+0x28(r1)		; Restore non-volatile r26
++			ld		r1,0(r1)					; Pop stack frame
+ 			blr									; Return to caller
+ 
+ ;
+@@ -7055,9 +6992,8 @@ gsuPopFrame:
+ ;			Parameters:
+ ;				r3 : address of host pmap, 32-bit kernel virtual address
+ ;				r4 : address of guest pmap, 32-bit kernel virtual address
+-;				r5 : guest virtual address, high-order 32 bits
+-;				r6 : guest virtual address,  low-order 32 bits
+-;				r7 : reset boolean
++; r5 : guest virtual address
++; r6 : reset boolean
+ ;
+ ;			Non-volatile register usage:
+ ;				r24 : VMM extension block's physical address
+@@ -7075,34 +7011,34 @@ gsuPopFrame:
+ 
+ LEXT(hw_test_rc_gv)
+ 
+-#define gtdStackSize ((31-24+1)*4)+4
++#define gtdStackSize ((31-24+1)*8)+8
+ 
+-			stwu	r1,-(FM_ALIGN(gtdStackSize)+FM_SIZE)(r1)
++			stdu	r1,-(FM_ALIGN(gtdStackSize)+FM_SIZE)(r1)
+ 												; Mint a new stack frame
+ 			mflr	r0							; Get caller's return address
+ 			mfsprg	r11,2						; Get feature flags
+ 			mtcrf	0x02,r11					; Insert feature flags into cr6
+-			stw		r0,(FM_ALIGN(gtdStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			std		r0,(FM_ALIGN(gtdStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Save caller's return address
+-			stw		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
+-			stw		r30,FM_ARG0+0x04(r1)		; Save non-volatile r30
+-			stw		r29,FM_ARG0+0x08(r1)		; Save non-volatile r29
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save non-volatile r28
+-			stw		r27,FM_ARG0+0x10(r1)		; Save non-volatile r27
+-			stw		r26,FM_ARG0+0x14(r1)		; Save non-volatile r26
+-			stw		r25,FM_ARG0+0x18(r1)		; Save non-volatile r25
+-			stw		r24,FM_ARG0+0x1C(r1)		; Save non-volatile r24
+-
+-			rlwinm	r30,r6,0,0xFFFFF000			; Clean up low-order 20 bits of guest vaddr
+-
+-			lwz		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
++			std		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
++			std		r30,FM_ARG0+0x08(r1)		; Save non-volatile r30
++			std		r29,FM_ARG0+0x10(r1)		; Save non-volatile r29
++			std		r28,FM_ARG0+0x18(r1)		; Save non-volatile r28
++			std		r27,FM_ARG0+0x20(r1)		; Save non-volatile r27
++			std		r26,FM_ARG0+0x28(r1)		; Save non-volatile r26
++			std		r25,FM_ARG0+0x30(r1)		; Save non-volatile r25
++			std		r24,FM_ARG0+0x38(r1)		; Save non-volatile r24
++
++			rldicr	r30,r5,0,51					; Clean up the guest vaddr
++
++			ld		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
+ 			lwz		r9,pmapSpace(r4)			; r9 <- guest space ID number
+ 
+ 			bt++	pf64Bitb,gtd64Salt			; Test for 64-bit machine
+ 
+ 			lwz		r24,pmapVmmExtPhys+4(r3)	; r24 <- VMM pmap extension block paddr
+-			lwz		r27,pmapvr+4(r3)			; Get 32-bit virt<->real host pmap conversion salt
+-			lwz		r28,pmapvr+4(r4)			; Get 32-bit virt<->real guest pmap conversion salt
++			ld		r27,pmapvr(r3)			; Get 32-bit virt<->real host pmap conversion salt
++			ld		r28,pmapvr(r4)			; Get 32-bit virt<->real guest pmap conversion salt
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+ 			srwi	r11,r30,12					; Form shadow hash:
+ 			xor		r11,r11,r9					; 	spaceID ^ (vaddr >> 12) 
+@@ -7114,8 +7050,7 @@ LEXT(hw_test_rc_gv)
+ 												; r31 <- hash group paddr
+ 			b		gtdStart					; Get to it			
+ 
+-gtd64Salt:	rldimi	r30,r5,32,0					; Insert high-order 32 bits of 64-bit guest vaddr
+-			ld		r24,pmapVmmExtPhys(r3)		; r24 <- VMM pmap extension block paddr
++gtd64Salt:	ld		r24,pmapVmmExtPhys(r3)		; r24 <- VMM pmap extension block paddr
+ 			ld		r27,pmapvr(r3)				; Get 64-bit virt<->real host pmap conversion salt
+ 			ld		r28,pmapvr(r4)				; Get 64-bit virt<->real guest pmap conversion salt
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+@@ -7130,7 +7065,7 @@ gtd64Salt:	rldimi	r30,r5,32,0					; Insert high-order 32 bits of 64-bit guest va
+ 
+ gtdStart:	xor		r27,r3,r27					; Convert host pmap_t virt->real
+ 			xor		r28,r4,r28					; Convert guest pmap_t virt->real
+-			mr		r26,r7						; Save reset boolean
++			mr		r26,r6						; Save reset boolean
+ 			bl		EXT(mapSetUp)				; Disable 'rupts, translation, maybe enter 64-bit mode
+ 			mr		r29,r11						; Save caller's msr image
+ 
+@@ -7279,19 +7214,19 @@ gtdR32:		mtmsr	r29							; Restore caller's msr image
+ 			
+ gtdR64:		mtmsrd	r29							; Restore caller's msr image
+ 
+-gtdEpilog:	lwz		r0,(FM_ALIGN(gtdStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++gtdEpilog:	ld		r0,(FM_ALIGN(gtdStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Get caller's return address
+ 			mr		r3,r25						; Get return code
+-			lwz		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
+-			lwz		r30,FM_ARG0+0x04(r1)		; Restore non-volatile r30
+-			lwz		r29,FM_ARG0+0x08(r1)		; Restore non-volatile r29
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore non-volatile r28
++			ld		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
++			ld		r30,FM_ARG0+0x08(r1)		; Restore non-volatile r30
++			ld		r29,FM_ARG0+0x10(r1)		; Restore non-volatile r29
++			ld		r28,FM_ARG0+0x18(r1)		; Restore non-volatile r28
+ 			mtlr	r0							; Prepare return address
+-			lwz		r27,FM_ARG0+0x10(r1)		; Restore non-volatile r27
+-			lwz		r26,FM_ARG0+0x14(r1)		; Restore non-volatile r26
+-			lwz		r25,FM_ARG0+0x18(r1)		; Restore non-volatile r25
+-			lwz		r24,FM_ARG0+0x1C(r1)		; Restore non-volatile r24
+-			lwz		r1,0(r1)					; Pop stack frame
++			ld		r27,FM_ARG0+0x20(r1)		; Restore non-volatile r27
++			ld		r26,FM_ARG0+0x28(r1)		; Restore non-volatile r26
++			ld		r25,FM_ARG0+0x30(r1)		; Restore non-volatile r25
++			ld		r24,FM_ARG0+0x38(r1)		; Restore non-volatile r24
++			ld		r1,0(r1)					; Pop stack frame
+ 			blr									; Return to caller
+ 
+ ;
+@@ -7310,8 +7245,7 @@ gtdEpilog:	lwz		r0,(FM_ALIGN(gtdStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ ;
+ ;			Parameters:
+ ;				r3 : address of guest pmap, 32-bit kernel virtual address
+-;				r4 : guest virtual address, high-order 32 bits
+-;				r5 : guest virtual address,  low-order 32 bits
++; r4 : guest virtual address
+ ;
+ ;			Non-volatile register usage:
+ ;				r24 : physent physical address
+@@ -7329,33 +7263,33 @@ gtdEpilog:	lwz		r0,(FM_ALIGN(gtdStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 
+ LEXT(hw_gva_to_hva)
+ 
+-#define gthStackSize ((31-24+1)*4)+4
++#define gthStackSize ((31-24+1)*8)+8
+ 
+-			stwu	r1,-(FM_ALIGN(gtdStackSize)+FM_SIZE)(r1)
++			stdu	r1,-(FM_ALIGN(gthStackSize)+FM_SIZE)(r1)
+ 												; Mint a new stack frame
+ 			mflr	r0							; Get caller's return address
+ 			mfsprg	r11,2						; Get feature flags
+ 			mtcrf	0x02,r11					; Insert feature flags into cr6
+-			stw		r0,(FM_ALIGN(gtdStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			std		r0,(FM_ALIGN(gthStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Save caller's return address
+-			stw		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
+-			stw		r30,FM_ARG0+0x04(r1)		; Save non-volatile r30
+-			stw		r29,FM_ARG0+0x08(r1)		; Save non-volatile r29
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save non-volatile r28
+-			stw		r27,FM_ARG0+0x10(r1)		; Save non-volatile r27
+-			stw		r26,FM_ARG0+0x14(r1)		; Save non-volatile r26
+-			stw		r25,FM_ARG0+0x18(r1)		; Save non-volatile r25
+-			stw		r24,FM_ARG0+0x1C(r1)		; Save non-volatile r24
+-
+-			rlwinm	r30,r5,0,0xFFFFF000			; Clean up low-order 32 bits of guest vaddr
+-
+-			lwz		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
++			std		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
++			std		r30,FM_ARG0+0x08(r1)		; Save non-volatile r30
++			std		r29,FM_ARG0+0x10(r1)		; Save non-volatile r29
++			std		r28,FM_ARG0+0x18(r1)		; Save non-volatile r28
++			std		r27,FM_ARG0+0x20(r1)		; Save non-volatile r27
++			std		r26,FM_ARG0+0x28(r1)		; Save non-volatile r26
++			std		r25,FM_ARG0+0x30(r1)		; Save non-volatile r25
++			std		r24,FM_ARG0+0x38(r1)		; Save non-volatile r24
++
++			rldicr	r30,r4,0,51					; Clean up the guest vaddr
++
++			ld		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
+ 			lwz		r9,pmapSpace(r3)			; r9 <- guest space ID number
+ 
+ 			bt++	pf64Bitb,gth64Salt			; Test for 64-bit machine
+ 
+ 			lwz		r25,pmapVmmExtPhys+4(r3)	; r25 <- VMM pmap extension block paddr
+-			lwz		r28,pmapvr+4(r3)			; Get 32-bit virt<->real guest pmap conversion salt
++			ld		r28,pmapvr(r3)			; Get 32-bit virt<->real guest pmap conversion salt
+ 			lwz		r27,vmxHostPmapPhys+4(r11)	; Get host pmap physical address
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+ 			srwi	r11,r30,12					; Form shadow hash:
+@@ -7368,8 +7302,7 @@ LEXT(hw_gva_to_hva)
+ 												; r31 <- hash group paddr
+ 			b		gthStart					; Get to it			
+ 
+-gth64Salt:	rldimi	r30,r4,32,0					; Insert high-order 32 bits of 64-bit guest vaddr
+-			ld		r25,pmapVmmExtPhys(r3)		; r24 <- VMM pmap extension block paddr
++gth64Salt:	ld		r25,pmapVmmExtPhys(r3)		; r24 <- VMM pmap extension block paddr
+ 			ld		r28,pmapvr(r3)				; Get 64-bit virt<->real guest pmap conversion salt
+ 			ld		r27,vmxHostPmapPhys(r11)	; Get host pmap physical address
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+@@ -7459,7 +7392,7 @@ gth64SrchLp:
+ 			or.		r0,r0,r5					; cr0_eq <- !free && !dormant && space match && virtual addr match
+ 			bne		gthSrchMiss					; No joy in our hash group
+ 			
+-gthSrchHit:	lwz		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
++gthSrchHit:	ld		r3,mpPAddr(r31)				; r3 <- physical 4K-page number
+ 			bl		mapFindLockPN				; Find 'n' lock this page's physent
+ 			mr.		r24,r3						; Got lock on our physent?
+ 			beq--	gthBadPLock					; No, time to bail out
+@@ -7510,7 +7443,6 @@ gthSrchMiss:
+ 			la		r3,pmapSXlk(r27)			; Get host pmap search lock address
+ 			bl		sxlkUnlock					; Release host pmap search lock
+ 			li		r3,-1						; Return 64-bit -1
+-			li		r4,-1
+ 			bt++	pf64Bitb,gthEpi64			; Take 64-bit exit
+ 			b		gthEpi32					; Take 32-bit exit
+ 
+@@ -7522,29 +7454,27 @@ gthPEHit:	mr		r3,r24						; Get physent's address
+ 
+ 			bt++	pf64Bitb,gthR64				; Test for 64-bit machine
+ 			
+-gthR32:		li		r3,0						; High-order 32 bits host virtual address
+-			mr		r4,r26						; Low-order  32 bits host virtual address
++gthR32:		mr		r3,r26						; Host virtual address
+ gthEpi32:	mtmsr	r29							; Restore caller's msr image
+ 			isync
+ 			b		gthEpilog
+ 
+ 			.align	5			
+-gthR64:		srdi	r3,r26,32					; High-order 32 bits host virtual address
+-			clrldi	r4,r26,32					; Low-order  32 bits host virtual address
++gthR64:		mr		r3,r26						; Host virtual address
+ gthEpi64:	mtmsrd	r29							; Restore caller's msr image
+ 
+-gthEpilog:	lwz		r0,(FM_ALIGN(gthStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++gthEpilog:	ld		r0,(FM_ALIGN(gthStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Get caller's return address
+-			lwz		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
+-			lwz		r30,FM_ARG0+0x04(r1)		; Restore non-volatile r30
+-			lwz		r29,FM_ARG0+0x08(r1)		; Restore non-volatile r29
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore non-volatile r28
++			ld		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
++			ld		r30,FM_ARG0+0x08(r1)		; Restore non-volatile r30
++			ld		r29,FM_ARG0+0x10(r1)		; Restore non-volatile r29
++			ld		r28,FM_ARG0+0x18(r1)		; Restore non-volatile r28
+ 			mtlr	r0							; Prepare return address
+-			lwz		r27,FM_ARG0+0x10(r1)		; Restore non-volatile r27
+-			lwz		r26,FM_ARG0+0x14(r1)		; Restore non-volatile r26
+-			lwz		r25,FM_ARG0+0x18(r1)		; Restore non-volatile r25
+-			lwz		r24,FM_ARG0+0x1C(r1)		; Restore non-volatile r24
+-			lwz		r1,0(r1)					; Pop stack frame
++			ld		r27,FM_ARG0+0x20(r1)		; Restore non-volatile r27
++			ld		r26,FM_ARG0+0x28(r1)		; Restore non-volatile r26
++			ld		r25,FM_ARG0+0x30(r1)		; Restore non-volatile r25
++			ld		r24,FM_ARG0+0x38(r1)		; Restore non-volatile r24
++			ld		r1,0(r1)					; Pop stack frame
+ 			blr									; Return to caller
+ 
+ gthBadPLock:
+@@ -7565,9 +7495,8 @@ gthBadPLock:
+ ;				r4 : guest virtual address, high-order 32 bits
+ ;				r5 : guest virtual address,  low-order 32 bits
+ ;				r6 : 32 byte copy area, 32-bit kernel virtual address
+-;
+-;			Non-volatile register usage:
+-;				r25 : VMM extension block's physical address
++; r4 : guest virtual address
++; r5 : 32 byte copy area
+ ;				r26 : copy area virtual address
+ ;				r27 : host pmap physical address
+ ;				r28 : guest pmap physical address
+@@ -7581,33 +7510,33 @@ gthBadPLock:
+ 
+ LEXT(hw_find_map_gv)
+ 
+-#define gfmStackSize ((31-25+1)*4)+4
++#define gfmStackSize ((31-25+1)*8)+8
+ 
+-			stwu	r1,-(FM_ALIGN(gfmStackSize)+FM_SIZE)(r1)
++			stdu	r1,-(FM_ALIGN(gfmStackSize)+FM_SIZE)(r1)
+ 												; Mint a new stack frame
+ 			mflr	r0							; Get caller's return address
+ 			mfsprg	r11,2						; Get feature flags
+ 			mtcrf	0x02,r11					; Insert feature flags into cr6
+-			stw		r0,(FM_ALIGN(gfmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			std		r0,(FM_ALIGN(gfmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Save caller's return address
+-			stw		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
+-			stw		r30,FM_ARG0+0x04(r1)		; Save non-volatile r30
+-			stw		r29,FM_ARG0+0x08(r1)		; Save non-volatile r29
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save non-volatile r28
+-			stw		r27,FM_ARG0+0x10(r1)		; Save non-volatile r27
+-			stw		r26,FM_ARG0+0x14(r1)		; Save non-volatile r26
+-			stw		r25,FM_ARG0+0x18(r1)		; Save non-volatile r25
+-
+-			rlwinm	r30,r5,0,0xFFFFF000			; Clean up low-order 32 bits of guest vaddr
+-			mr		r26,r6						; Copy copy buffer vaddr
+-
+-			lwz		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
++			std		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
++			std		r30,FM_ARG0+0x08(r1)		; Save non-volatile r30
++			std		r29,FM_ARG0+0x10(r1)		; Save non-volatile r29
++			std		r28,FM_ARG0+0x18(r1)		; Save non-volatile r28
++			std		r27,FM_ARG0+0x20(r1)		; Save non-volatile r27
++			std		r26,FM_ARG0+0x28(r1)		; Save non-volatile r26
++			std		r25,FM_ARG0+0x30(r1)		; Save non-volatile r25
++
++			rldicr	r30,r4,0,51					; Clean up the guest vaddr
++			mr		r26,r5						; Copy copy buffer vaddr
++
++			ld		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
+ 			lwz		r9,pmapSpace(r3)			; r9 <- guest space ID number
+ 
+ 			bt++	pf64Bitb,gfm64Salt			; Test for 64-bit machine
+ 
+ 			lwz		r25,pmapVmmExtPhys+4(r3)	; r25 <- VMM pmap extension block paddr
+-			lwz		r28,pmapvr+4(r3)			; Get 32-bit virt<->real guest pmap conversion salt
++			ld		r28,pmapvr(r3)			; Get 32-bit virt<->real guest pmap conversion salt
+ 			lwz		r27,vmxHostPmapPhys+4(r11)	; Get host pmap physical address
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+ 			srwi	r11,r30,12					; Form shadow hash:
+@@ -7620,8 +7549,7 @@ LEXT(hw_find_map_gv)
+ 												; r31 <- hash group paddr
+ 			b		gfmStart					; Get to it			
+ 
+-gfm64Salt:	rldimi	r30,r4,32,0					; Insert high-order 32 bits of 64-bit guest vaddr
+-			ld		r25,pmapVmmExtPhys(r3)		; r24 <- VMM pmap extension block paddr
++gfm64Salt:	ld		r25,pmapVmmExtPhys(r3)		; r24 <- VMM pmap extension block paddr
+ 			ld		r28,pmapvr(r3)				; Get 64-bit virt<->real guest pmap conversion salt
+ 			ld		r27,vmxHostPmapPhys(r11)	; Get host pmap physical address
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+@@ -7711,14 +7639,10 @@ gfm64SrchLp:
+ 			or.		r0,r0,r5					; cr0_eq <- !free && !dormant && space match && virtual addr match
+ 			bne		gfmSrchMiss					; No joy in our hash group
+ 			
+-gfmSrchHit:	lwz		r5,0(r31)					; Fetch 32 bytes of mapping from physical
+-			lwz		r6,4(r31)					;  +4
+-			lwz		r7,8(r31)					;  +8
+-			lwz		r8,12(r31)					;  +12
+-			lwz		r9,16(r31)					;  +16
+-			lwz		r10,20(r31)					;  +20
+-			lwz		r11,24(r31)					;  +24
+-			lwz		r12,28(r31)					;  +28
++gfmSrchHit:	ld		r5,0(r31)					; Fetch 32 bytes of mapping from physical
++			ld		r6,8(r31)					; +8
++			ld		r7,16(r31)					; +16
++			ld		r8,24(r31)					; +24
+ 			
+ 			li		r31,mapRtOK					; Return found mapping
+ 
+@@ -7735,29 +7659,25 @@ gfmEpi32:	mtmsr	r29							; Restore caller's msr image
+ gfmEpi64:	mtmsrd	r29							; Restore caller's msr image
+ 
+ gfmEpilog:	mr.		r3,r31						; Copy/test mapping address
+-			beq		gfmNotFound					; Skip copy if no mapping found
++			bne		gfmNotFound					; Skip copy if no mapping found
+ 			
+-			stw		r5,0(r26)					; Store 32 bytes of mapping into virtual
+-			stw		r6,4(r26)					;  +4
+-			stw		r7,8(r26)					;  +8
+-			stw		r8,12(r26)					;  +12
+-			stw		r9,16(r26)					;  +16
+-			stw		r10,20(r26)					;  +20
+-			stw		r11,24(r26)					;  +24
+-			stw		r12,28(r26)					;  +28
++			std		r5,0(r26)					; Store 32 bytes of mapping into virtual
++			std		r6,8(r26)					; +8
++			std		r7,16(r26)					; +16
++			std		r8,24(r26)					; +24
+ 			
+ gfmNotFound:
+-			lwz		r0,(FM_ALIGN(gfmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			ld		r0,(FM_ALIGN(gfmStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Get caller's return address
+-			lwz		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
+-			lwz		r30,FM_ARG0+0x04(r1)		; Restore non-volatile r30
+-			lwz		r29,FM_ARG0+0x08(r1)		; Restore non-volatile r29
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore non-volatile r28
++			ld		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
++			ld		r30,FM_ARG0+0x08(r1)		; Restore non-volatile r30
++			ld		r29,FM_ARG0+0x10(r1)		; Restore non-volatile r29
++			ld		r28,FM_ARG0+0x18(r1)		; Restore non-volatile r28
+ 			mtlr	r0							; Prepare return address
+-			lwz		r27,FM_ARG0+0x10(r1)		; Restore non-volatile r27
+-			lwz		r26,FM_ARG0+0x14(r1)		; Restore non-volatile r26
+-			lwz		r25,FM_ARG0+0x18(r1)		; Restore non-volatile r25
+-			lwz		r1,0(r1)					; Pop stack frame
++			ld		r27,FM_ARG0+0x20(r1)		; Restore non-volatile r27
++			ld		r26,FM_ARG0+0x28(r1)		; Restore non-volatile r26
++			ld		r25,FM_ARG0+0x30(r1)		; Restore non-volatile r25
++			ld		r1,0(r1)					; Pop stack frame
+ 			blr									; Return to caller
+ 
+ 			.align	5			
+@@ -7777,9 +7697,8 @@ gfmSrchMiss:
+ ;
+ ;			Parameters:
+ ;				r3 : address of guest pmap, 32-bit kernel virtual address
+-;				r4 : guest virtual address, high-order 32 bits
+-;				r5 : guest virtual address,  low-order 32 bits
+-;				r6 : guest mapping protection code
++; r4 : guest virtual address
++; r5 : guest mapping protection code
+ ;
+ ;			Non-volatile register usage:
+ ;				r25 : caller's msr image from mapSetUp
+@@ -7795,32 +7714,32 @@ gfmSrchMiss:
+ 			
+ LEXT(hw_protect_gv)
+ 
+-#define gcpStackSize ((31-24+1)*4)+4
++#define gcpStackSize ((31-24+1)*8)+8
+ 
+-			stwu	r1,-(FM_ALIGN(gcpStackSize)+FM_SIZE)(r1)
++			stdu	r1,-(FM_ALIGN(gcpStackSize)+FM_SIZE)(r1)
+ 												; Mint a new stack frame
+ 			mflr	r0							; Get caller's return address
+ 			mfsprg	r11,2						; Get feature flags
+ 			mtcrf	0x02,r11					; Insert feature flags into cr6
+-			stw		r0,(FM_ALIGN(gcpStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			std		r0,(FM_ALIGN(gcpStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Save caller's return address
+-			stw		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
+-			stw		r30,FM_ARG0+0x04(r1)		; Save non-volatile r30
+-			stw		r29,FM_ARG0+0x08(r1)		; Save non-volatile r29
+-			stw		r28,FM_ARG0+0x0C(r1)		; Save non-volatile r28
+-			stw		r27,FM_ARG0+0x10(r1)		; Save non-volatile r27
+-			stw		r26,FM_ARG0+0x14(r1)		; Save non-volatile r26
+-			stw		r25,FM_ARG0+0x18(r1)		; Save non-volatile r25
+-
+-			rlwinm	r30,r5,0,0xFFFFF000			; Clean up low-order 32 bits of guest vaddr
+-			mr		r26,r6						; Copy guest mapping protection code
+-
+-			lwz		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
++			std		r31,FM_ARG0+0x00(r1)		; Save non-volatile r31
++			std		r30,FM_ARG0+0x08(r1)		; Save non-volatile r30
++			std		r29,FM_ARG0+0x10(r1)		; Save non-volatile r29
++			std		r28,FM_ARG0+0x18(r1)		; Save non-volatile r28
++			std		r27,FM_ARG0+0x20(r1)		; Save non-volatile r27
++			std		r26,FM_ARG0+0x28(r1)		; Save non-volatile r26
++			std		r25,FM_ARG0+0x30(r1)		; Save non-volatile r25
++
++			rldicr	r30,r4,0,51					; Clean up the guest vaddr
++			mr		r26,r5						; Copy guest mapping protection code
++
++			ld		r11,pmapVmmExt(r3)			; r11 <- VMM pmap extension block vaddr
+ 			lwz		r9,pmapSpace(r3)			; r9 <- guest space ID number
+ 			bt++	pf64Bitb,gcp64Salt			; Handle 64-bit machine separately
+ 			lwz		r29,pmapVmmExtPhys+4(r3)	; r29 <- VMM pmap extension block paddr
+ 			lwz		r27,vmxHostPmapPhys+4(r11)	; r27 <- host pmap paddr
+-			lwz		r28,pmapvr+4(r3)			; Get 32-bit virt<->real guest pmap conversion salt
++			ld		r28,pmapvr(r3)			; Get 32-bit virt<->real guest pmap conversion salt
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+ 			srwi	r11,r30,12					; Form shadow hash:
+ 			xor		r11,r11,r9					; 	spaceID ^ (vaddr >> 12) 
+@@ -7832,8 +7751,7 @@ LEXT(hw_protect_gv)
+ 												; r31 <- hash group paddr
+ 			b		gcpStart					; Get to it			
+ 
+-gcp64Salt:	rldimi	r30,r4,32,0					; Insert high-order 32 bits of 64-bit guest vaddr			
+-			ld		r29,pmapVmmExtPhys(r3)		; r29 <- VMM pmap extension block paddr
++gcp64Salt:	ld		r29,pmapVmmExtPhys(r3)		; r29 <- VMM pmap extension block paddr
+ 			ld		r27,vmxHostPmapPhys(r11)	; r27 <- host pmap paddr
+ 			ld		r28,pmapvr(r3)				; Get 64-bit virt<->real guest pmap conversion salt
+ 			la		r31,VMX_HPIDX_OFFSET(r11)	; r31 <- base of hash page physical index
+@@ -7846,7 +7764,8 @@ gcp64Salt:	rldimi	r30,r4,32,0					; Insert high-order 32 bits of 64-bit guest va
+ 			insrdi	r31,r11,GV_GRPS_PPG_LG2,64-(GV_HGRP_SHIFT+GV_GRPS_PPG_LG2)
+ 												; r31 <- hash group paddr
+ 
+-gcpStart:	xor		r28,r4,r28					; Convert guest pmap_t virt->real
++gcpStart:	xor		r28,r3,r28					; Convert guest pmap_t virt->real
++
+ 			bl		EXT(mapSetUp)				; Disable 'rupts, translation, maybe enter 64-bit mode
+ 			mr		r25,r11						; Save caller's msr image
+ 
+@@ -7941,9 +7860,9 @@ gcpFreePTE: mr.		r3,r3						; Was there a valid PTE?
+ 			lis		r0,0x8000					; Prepare free bit for this slot
+ 			srw		r0,r0,r2					; Position free bit
+ 			or		r6,r6,r0					; Set it in our PCA image
+-			lwz		r8,mpPte(r31)				; Get PTE pointer
+-			rlwinm	r8,r8,0,~mpHValid			; Make the pointer invalid
+-			stw		r8,mpPte(r31)				; Save invalidated PTE pointer
++			ld		r8,mpPte(r31)				; Get PTE pointer
++			clrrdi	r8,r8,1						; Make the pointer invalid
++			std		r8,mpPte(r31)				; Save invalidated PTE pointer
+ 			eieio								; Synchronize all previous updates (mapInvPtexx didn't)
+ 			stw		r6,0(r7)					; Update PCA and unlock the PTEG
+ 			
+@@ -7963,17 +7882,17 @@ gcpRelPmap:	la		r3,pmapSXlk(r27)			; r3 <- host pmap search lock phys addr
+ 			b		gcpPopFrame					; Nothing to do now but pop a frame and return
+ gcpRtn64:	mtmsrd	r25							; Restore 'rupts, translation, 32-bit mode
+ gcpPopFrame:		
+-			lwz		r0,(FM_ALIGN(gcpStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
++			ld		r0,(FM_ALIGN(gcpStackSize)+FM_SIZE+FM_LR_SAVE)(r1)
+ 												; Get caller's return address
+-			lwz		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
+-			lwz		r30,FM_ARG0+0x04(r1)		; Restore non-volatile r30
+-			lwz		r29,FM_ARG0+0x08(r1)		; Restore non-volatile r29
+-			lwz		r28,FM_ARG0+0x0C(r1)		; Restore non-volatile r28
++			ld		r31,FM_ARG0+0x00(r1)		; Restore non-volatile r31
++			ld		r30,FM_ARG0+0x08(r1)		; Restore non-volatile r30
++			ld		r29,FM_ARG0+0x10(r1)		; Restore non-volatile r29
++			ld		r28,FM_ARG0+0x18(r1)		; Restore non-volatile r28
+ 			mtlr	r0							; Prepare return address
+-			lwz		r27,FM_ARG0+0x10(r1)		; Restore non-volatile r27
+-			lwz		r26,FM_ARG0+0x14(r1)		; Restore non-volatile r26
+-			lwz		r25,FM_ARG0+0x18(r1)		; Restore non-volatile r25
+-			lwz		r1,0(r1)					; Pop stack frame
++			ld		r27,FM_ARG0+0x20(r1)		; Restore non-volatile r27
++			ld		r26,FM_ARG0+0x28(r1)		; Restore non-volatile r26
++			ld		r25,FM_ARG0+0x30(r1)		; Restore non-volatile r25
++			ld		r1,0(r1)					; Pop stack frame
+ 			blr									; Return to caller
+ 
+ 			.align	5
+@@ -7996,24 +7915,9 @@ gcpSrchMiss:
+ 			.align	5
+ 			
+ mapFindPhyTry:	
+-			lis		r9,hi16(EXT(pmap_mem_regions))		; Point to the start of the region table
+-			mr		r2,r3						; Save our target
+-			ori		r9,r9,lo16(EXT(pmap_mem_regions))	; Point to the start of the region table			
+-
+-mapFindPhz:	lwz		r3,mrPhysTab(r9)			; Get the actual table address
+-			lwz		r5,mrStart(r9)				; Get start of table entry
+-			lwz		r0,mrEnd(r9)				; Get end of table entry
+-			addi	r9,r9,mrSize				; Point to the next slot
+-			cmplwi	cr2,r3,0					; Are we at the end of the table?
+-			cmplw	r2,r5						; See if we are in this table
+-			cmplw	cr1,r2,r0					; Check end also
+-			sub		r4,r2,r5					; Calculate index to physical entry
+-			beq--	cr2,mapFindNo				; Leave if we did not find an entry...
+-			cror	cr0_lt,cr0_lt,cr1_gt		; Set CR0_LT if it is NOT this entry
+-			slwi	r4,r4,3						; Get offset to physical entry
+-
+-			blt--	mapFindPhz					; Did not find it...
+-			
++			FIND_BANK	r3,r9,r5,r4,mapFPT,mapFindNo	; Find the bank of the page
++			ld		r3,mrPhysTab(r9)			; Pointer: get its table of physents
++			sldi	r4,r4,physEntryShift		; Get offset to physical entry
+ 			add		r3,r3,r4					; Point right to the slot
+ 	
+ mapFindOv:	lwz		r2,0(r3)					; Get the lock contents right now
+@@ -8057,8 +7961,7 @@ mapFindNo:	crset	cr0_eq						; Make sure that we set this
+ ;		
+ ;			Inputs:
+ ;				R3 = pmap
+-;				R4 = ESID high half
+-;				R5 = ESID low half
++; R4 = the ESID, or any address in the segment
+ ;
+ ;			Outputs:
+ ;				R3 = pmap cache slot if found, 0 if not
+@@ -8081,6 +7984,8 @@ pmapCacheLookuq:
+ 			bne--	pmapCacheLookuq				; Someone else just stuffed it, try again...
+ 
+ 			isync								; Make sure we get reservation first
++			rldicr	r4,r4,0,35					; Clean up the ESID
++			rlwinm	r5,r4,0,0,3					; Get its last 4 bits, the sub-tag
+ 			lwz		r9,pmapSCSubTag(r3)			; Get the high part of the sub-tag
+ 			rlwimi	r5,r5,28,4,7				; Copy sub-tag just to right of itself (XX------)
+ 			lwz		r10,pmapSCSubTag+4(r3)		; And the bottom half
+@@ -8132,9 +8037,9 @@ pclNextEnt:	cntlzw	r5,r6						; Find an in use one
+ 			andc	r6,r6,r2					; Clear the validity bit we just tried
+ 			bgelr--	cr1							; Leave if there are no more to check...
+ 			
+-			lwz		r5,sgcESID(r7)				; Get the top half
++			ld		r5,sgcESID(r7)				; Get the ESID
+ 			
+-			cmplw	r5,r4						; Only need to check top because sub-tag is the entire other half
++			cmpld	r5,r4						; Is it the one we want?
+ 			
+ 			bne++	pclNextEnt					; Nope, try again...
+ 
+@@ -8163,7 +8068,7 @@ pmapCacheLookus:
+ 			.align	5
+ 			
+ mapMergeRC32:
+-			lwz		r0,mpPte(r31)				; Grab the PTE offset
++			ld		r0,mpPte(r31)				; Grab the PTE offset
+ 			mfsdr1	r7							; Get the pointer to the hash table
+ 			lwz		r5,mpVAddr+4(r31)			; Grab the virtual address
+ 			rlwinm	r10,r7,0,0,15				; Clean up the hash table base
+@@ -8177,7 +8082,7 @@ mapMergeRC32:
+ 			
+ 			bl		mapLockPteg					; Lock the PTEG
+ 
+-			lwz		r0,mpPte(r31)				; Grab the PTE offset
++			ld		r0,mpPte(r31)				; Grab the PTE offset
+ 			mtlr	r2							; Restore the LR
+ 			andi.	r3,r0,mpHValid				; Is there a possible PTE?
+ 			beq-	mMPUnlock					; There is no PTE, someone took it so just unlock and leave...
+@@ -8187,19 +8092,13 @@ mapMergeRC32:
+ 			lwz		r5,4(r3)					; Get the real part of the PTE
+ 			srwi	r10,r5,12					; Change physical address to a ppnum
+ 
+-mMNmerge:	lbz		r11,mpFlags+1(r31)			; Get the offset to the physical entry table
+-			lwz		r0,mpVAddr+4(r31)			; Get the flags part of the field
+-			lis		r8,hi16(EXT(pmap_mem_regions))	; Get the top of the region table
+-			ori		r8,r8,lo16(EXT(pmap_mem_regions))	; Get the bottom of the region table
+-			rlwinm	r11,r11,2,24,29				; Mask index bits and convert to byte offset
+-			add		r11,r11,r8					; Point to the bank table
+-			lwz		r2,mrPhysTab(r11)			; Get the physical table bank pointer
+-			lwz		r11,mrStart(r11)			; Get the start of bank
++mMNmerge:	lwz		r0,mpVAddr+4(r31)			; Get the flags part of the field
+ 			rlwimi	r0,r5,0,mpRb-32,mpCb-32		; Copy in the RC
+-			addi	r2,r2,4						; Offset to last half of field
+ 			stw		r0,mpVAddr+4(r31)			; Set the new RC into the field
+-			sub		r11,r10,r11					; Get the index into the table
+-			rlwinm	r11,r11,3,0,28				; Get offset to the physent
++			FIND_BANK	r10,r2,r8,r11,mMN,mMPUnlock	; Find the bank of the page
++			ld		r2,mrPhysTab(r2)			; Pointer: get its table of physents
++			sldi	r11,r11,physEntryShift		; Get offset to the physent
++			addi	r2,r2,ppLink+4				; Offset to last half of field
+ 
+ mMmrgRC:	lwarx	r10,r11,r2					; Get the master RC
+ 			rlwinm	r0,r5,27,ppRb-32,ppCb-32	; Position the new RC
+@@ -8218,7 +8117,7 @@ mMPUnlock:
+ 			.align	5
+ 
+ mapMergeRC64:
+-			lwz		r0,mpPte(r31)				; Grab the PTE offset
++			ld		r0,mpPte(r31)				; Grab the PTE offset
+ 			ld		r5,mpVAddr(r31)				; Grab the virtual address
+ 			mfsdr1	r7							; Get the pointer to the hash table
+ 			rldicr	r10,r7,0,45					; Clean up the hash table base
+@@ -8232,15 +8131,15 @@ mapMergeRC64:
+ 			
+ 			bl		mapLockPteg					; Lock the PTEG
+ 			
+-			lwz		r0,mpPte(r31)				; Grab the PTE offset again
++			ld		r0,mpPte(r31)				; Grab the PTE offset again
+ 			mtlr	r2							; Restore the LR
+ 			andi.	r3,r0,mpHValid				; Is there a possible PTE?
+ 			beq--	mMPUnlock					; There is no PTE, someone took it so just unlock and leave...
+ 
+-			rlwinm	r3,r0,0,0,30				; Clear the valid bit
++			rldicr	r3,r0,0,62					; Clear the valid bit
+ 			add		r3,r3,r10					; Point to the actual PTE
+ 			ld		r5,8(r3)					; Get the real part
+-			srdi	r10,r5,12					; Change physical address to a ppnum
++			rldicl	r10,r5,52,16				; Change physical address to a ppnum
+ 			b		mMNmerge					; Join the common 32-64-bit code...
+ 
+ 
+@@ -8264,7 +8163,7 @@ mapMergeRC64:
+ 			.align	5
+ 
+ mapInvPte32:
+-			lwz		r0,mpPte(r31)				; Grab the PTE offset
++			ld		r0,mpPte(r31)				; Grab the PTE offset
+ 			mfsdr1	r7							; Get the pointer to the hash table
+ 			lwz		r5,mpVAddr+4(r31)			; Grab the virtual address
+ 			rlwinm	r10,r7,0,0,15				; Clean up the hash table base
+@@ -8278,7 +8177,7 @@ mapInvPte32:
+ 			
+ 			bl		mapLockPteg					; Lock the PTEG
+ 
+-			lwz		r0,mpPte(r31)				; Grab the PTE offset
++			ld		r0,mpPte(r31)				; Grab the PTE offset
+ 			mtlr	r2							; Restore the LR
+ 			andi.	r3,r0,mpHValid				; Is there a possible PTE?
+ 			beq-	mIPUnlock					; There is no PTE, someone took it so just unlock and leave...
+@@ -8317,20 +8216,13 @@ mINoTS32:	stw		r0,tlbieLock(0)				; Clear the tlbie lock
+ 			lwz		r5,4(r3)					; Get the real part
+ 			srwi	r10,r5,12					; Change physical address to a ppnum
+ 
+-mINmerge:	lbz		r11,mpFlags+1(r31)			; Get the offset to the physical entry table
+-			lwz		r0,mpVAddr+4(r31)			; Get the flags part of the field
+-			lis		r8,hi16(EXT(pmap_mem_regions))	; Get the top of the region table
+-			ori		r8,r8,lo16(EXT(pmap_mem_regions))	; Get the bottom of the region table
+-			rlwinm	r11,r11,2,24,29				; Mask index bits and convert to byte offset
+-			add		r11,r11,r8					; Point to the bank table
+-			lwz		r2,mrPhysTab(r11)			; Get the physical table bank pointer
+-			lwz		r11,mrStart(r11)			; Get the start of bank
++mINmerge:	lwz		r0,mpVAddr+4(r31)			; Get the flags part of the field
+ 			rlwimi	r0,r5,0,mpRb-32,mpCb-32		; Copy in the RC
+-			addi	r2,r2,4						; Offset to last half of field
+ 			stw		r0,mpVAddr+4(r31)			; Set the new RC into the field
+-			sub		r11,r10,r11					; Get the index into the table
+-			rlwinm	r11,r11,3,0,28				; Get offset to the physent
+-
++			FIND_BANK	r10,r2,r8,r11,mIN,mINnoPP	; Find the bank of the page
++			ld		r2,mrPhysTab(r2)			; Pointer: get its table of physents
++			sldi	r11,r11,physEntryShift		; Get offset to the physent
++			addi	r2,r2,ppLink+4				; Offset to last half of field
+ 
+ mImrgRC:	lwarx	r10,r11,r2					; Get the master RC
+ 			rlwinm	r0,r5,27,ppRb-32,ppCb-32	; Position the new RC
+@@ -8338,7 +8230,7 @@ mImrgRC:	lwarx	r10,r11,r2					; Get the master RC
+ 			stwcx.	r0,r11,r2					; Try to stick it back
+ 			bne--	mImrgRC						; Try again if we collided...
+ 			
+-			blr									; Leave with the PCA still locked up...
++mINnoPP:	blr									; Leave with the PCA still locked up...
+ 
+ mIPUnlock:	eieio								; Make sure all updates come first
+ 				
+@@ -8351,7 +8243,7 @@ mIPUnlock:	eieio								; Make sure all updates come first
+ 			.align	5
+ 
+ mapInvPte64:
+-			lwz		r0,mpPte(r31)				; Grab the PTE offset
++			ld		r0,mpPte(r31)				; Grab the PTE offset
+ 			ld		r5,mpVAddr(r31)				; Grab the virtual address
+ 			mfsdr1	r7							; Get the pointer to the hash table
+ 			rldicr	r10,r7,0,45					; Clean up the hash table base
+@@ -8365,12 +8257,12 @@ mapInvPte64:
+ 			
+ 			bl		mapLockPteg					; Lock the PTEG
+ 			
+-			lwz		r0,mpPte(r31)				; Grab the PTE offset again
++			ld		r0,mpPte(r31)				; Grab the PTE offset again
+ 			mtlr	r2							; Restore the LR
+ 			andi.	r3,r0,mpHValid				; Is there a possible PTE?
+ 			beq--	mIPUnlock					; There is no PTE, someone took it so just unlock and leave...
+ 
+-			rlwinm	r3,r0,0,0,30				; Clear the valid bit
++			rldicr	r3,r0,0,62					; Clear the valid bit
+ 			add		r3,r3,r10					; Point to the actual PTE
+ 			ld		r4,0(r3)					; Get the top of the PTE
+ 
+@@ -8390,11 +8282,19 @@ mITLBIE64:	lwarx	r0,0,r8						; Get the TLBIE lock
+ 			stwcx.	r0,0,r8						; Try to get it
+ 			bne--	mITLBIE64					; We was beat...
+ 
+-			rldicl	r2,r2,0,16					; Clear bits 0:15 because we are under orders
+-			
+-			li		r0,0						; Lock clear value 
++			li		r0,0						; Lock clear value
++			bf--	pfPower8b,mITLB970			; Not a POWER8, go the old way...
++			mfspr	r10,lpidr					; The partition is named by a register
++			rldicr	r2,r2,0,51					; The page, and what says that it is one of 4 KB in 256 MB
++			ptesync								; The invalid PTE has to be seen first
++			TLBIE_P8(2,10)						; Invalidate it everywhere
++			b		mITLBdn						; Done with it...
+ 
+-			tlbie	r2							; Invalidate it everywhere 
++mITLB970:	rldicl	r2,r2,0,16					; Clear bits 0:15 because we are under orders
++
++			tlbie	r2							; Invalidate it everywhere
++
++mITLBdn:
+ 
+ 			eieio								; Make sure that the tlbie happens first 
+ 			tlbsync								; Wait for everyone to catch up 
+@@ -8403,7 +8303,7 @@ mITLBIE64:	lwarx	r0,0,r8						; Get the TLBIE lock
+ 			stw		r0,tlbieLock(0)				; Clear the tlbie lock
+ 
+ 			ld		r5,8(r3)					; Get the real part
+-			srdi	r10,r5,12					; Change physical address to a ppnum
++			rldicl	r10,r5,52,16				; Change physical address to a ppnum
+ 			b		mINmerge					; Join the common 32-64-bit code...
+ 
+ mITLBIE64a:	li		r5,lgKillResv				; Killing field
+@@ -8764,7 +8664,7 @@ LEXT(mapLog)
+ 			mfmsr	r12
+ 			lis		r11,hi16(EXT(mapdebug))
+ 			ori		r11,r11,lo16(EXT(mapdebug))
+-			lwz		r10,0(r11)
++			ld		r10,0(r11)					; Pointer: where the next entry goes
+ 			mr.		r10,r10
+ 			bne++	mLxx
+ 			mr		r10,r3
+@@ -8773,12 +8673,12 @@ mLxx:		rlwinm	r0,r12,0,MSR_DR_BIT+1,MSR_DR_BIT-1
+ 			isync
+ 			stw		r4,0(r10)
+ 			stw		r4,4(r10)
+-			stw		r5,8(r10)
+-			stw		r6,12(r10)
++			std		r5,8(r10)					; The vaddr, whole
+ 			mtmsr	r12
+ 			isync
+ 			addi	r10,r10,16
+-			stw		r10,0(r11)
++			std		r10,0(r11)					; Pointer: where the next entry goes
++
+ 			blr
+ 			
+ #if 1
