@@ -19,6 +19,8 @@
 #   -K HEADERS  for ppc64, the kernel it is for: the EXPORT_HDRS folder of a build of src/p20-xnu/build.sh. They come before those
 #               of -H, which is 10A190 where it is not given
 #   -j N        compile jobs at once (default 4)
+#   -S          nothing is compiled: OUT gets NAME.parts/ with Info.plist, kmod_info.c and, a line each, options and files: what
+#               Apple's compiler driver is given to build the same kext elsewhere. What the driver adds by itself is not among them
 #   FILE        .c, .cpp, .cc, .cxx, .s or .S; the objects are linked in the order given
 # Exits 0 with the path of the kext, 1 when a step fails (then OUT has no NAME.kext), 2 on usage.
 #
@@ -51,13 +53,14 @@ tools=${KEXTBUILD_DIR:-$main/work/p2-kextbuild}
 usage() { echo "kext: $*" >&2; sed -n '4s/^# //p' "$0" >&2; exit 2; }
 fail() { echo "kext: $*" >&2; exit 1; }
 
-source='' plist='' headers='' out='' build='' start='' stop='' jobs=4 arch=ppc of_kernel=''
+source='' plist='' headers='' out='' build='' start='' stop='' jobs=4 arch=ppc of_kernel='' elsewhere=''
 beside=() includes=() options=() resources=()
-while getopts :s:p:H:o:b:k:I:D:C:r:M:j:a:K: o; do
+while getopts :s:p:H:o:b:k:I:D:C:r:M:j:a:K:S o; do
   case $o in
     s) source=$OPTARG ;; p) plist=$OPTARG ;; H) headers=$OPTARG ;; o) out=$OPTARG ;; b) build=$OPTARG ;;
     k) beside+=("$OPTARG") ;; I) includes+=(-I "$OPTARG") ;; D) options+=("-D$OPTARG") ;; C) options+=("$OPTARG") ;;
     r) resources+=("$OPTARG") ;; j) jobs=$OPTARG ;; a) arch=$OPTARG ;; K) of_kernel=$OPTARG ;;
+    S) elsewhere=yes ;;
     M) case $OPTARG in *:*) start=${OPTARG%%:*} stop=${OPTARG#*:} ;; *) usage "-M takes START:STOP" ;; esac ;;
     *) usage "option -$OPTARG" ;;
   esac
@@ -75,6 +78,7 @@ fi
 [ $# -gt 0 ] || usage "no source file"
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || usage "-j $jobs"
 case $arch in ppc|ppc64) ;; *) usage "-a $arch" ;; esac
+[ -z "$elsewhere" ] || [ "$arch${resources[*]+r}" = ppc ] || usage "-S is for ppc and takes no -r"
 [ "$arch" = ppc ] || [ -z "$build" ] || usage "-b is for ppc: no system has libraries for ppc64 kexts"
 [ -d "$source" ] || usage "no folder $source"
 source=$(cd "$source" && pwd)
@@ -162,18 +166,17 @@ print("\n".join(fields))
 PY
 { read -r name; read -r executable; read -r identifier; read -r version; } < "$tmp/fields"
 
+kmod_info() {
+  echo '#include <mach/mach_types.h>'
+  for f in _start _stop $start $stop; do echo "extern kern_return_t $f(kmod_info_t *ki, void *data);"; done
+  echo "__attribute__((visibility(\"default\"))) KMOD_EXPLICIT_DECL($identifier, \"$version\", _start, _stop)"
+  echo "__private_extern__ kmod_start_func_t *_realmain = ${start:-0};"
+  echo "__private_extern__ kmod_stop_func_t *_antimain = ${stop:-0};"
+  echo '__private_extern__ int _kext_apple_cc = __APPLE_CC__;'
+}
+
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-work=$out/$name.build
-# only what an earlier build left is replaced
-for d in "$work" "$out/$name.kext"; do
-  if [ -e "$d" ] && [ ! -f "$work/commands.txt" ]; then fail "$d is not from kext.sh"; fi
-done
-rm -rf "${out:?}/${name:?}.build" "${out:?}/${name:?}.kext"
-mkdir "$work"
-: > "$work/commands.txt"
-: > "$work/messages.txt"
-
 common=(-quiet -nostdinc ${includes[@]+"${includes[@]}"} -isystem "$kernel" "-I$kernel/IOKit"
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -D__MACH__ -D__APPLE__ -D__STATIC__
   -Os "-mmacosx-version-min=$minimum")
@@ -190,6 +193,29 @@ else
   # position-independent code calls through stubs, a section -static refuses; of them `ld64 -r` leaves branches to the functions alone
   as_static=()
 fi
+
+if [ -n "$elsewhere" ]; then
+  to=$out/$name.parts
+  mkdir "$to"
+  cp "$tmp/Info.plist" "$to/"
+  kmod_info > "$to/kmod_info.c"
+  for x in "${common[@]}" ${options[@]+"${options[@]}"}; do
+    case $x in -quiet|-D__MACH__|-D__APPLE__|-D__STATIC__) ;; *) printf '%s\n' "$x" ;; esac
+  done > "$to/options"
+  printf '%s\n' "$@" > "$to/files"
+  echo "$to"
+  exit 0
+fi
+
+work=$out/$name.build
+# only what an earlier build left is replaced
+for d in "$work" "$out/$name.kext"; do
+  if [ -e "$d" ] && [ ! -f "$work/commands.txt" ]; then fail "$d is not from kext.sh"; fi
+done
+rm -rf "${out:?}/${name:?}.build" "${out:?}/${name:?}.kext"
+mkdir "$work"
+: > "$work/commands.txt"
+: > "$work/messages.txt"
 
 run() { printf '%q ' "$@" >> "$command"; echo >> "$command"; "$@"; }
 # compile FOLDER FILE OBJECT: run in the folder, so that __FILE__ does not depend on where it lies
@@ -236,14 +262,7 @@ nm -u "${objects[@]}" > "$tmp/undefined"
 begin=c_start end=c_stop
 if grep -qxF .constructors_used "$tmp/undefined"; then begin=cplus_start; fi
 if grep -qxF .destructors_used "$tmp/undefined"; then end=cplus_stop; fi
-{
-  echo '#include <mach/mach_types.h>'
-  for f in _start _stop $start $stop; do echo "extern kern_return_t $f(kmod_info_t *ki, void *data);"; done
-  echo "__attribute__((visibility(\"default\"))) KMOD_EXPLICIT_DECL($identifier, \"$version\", _start, _stop)"
-  echo "__private_extern__ kmod_start_func_t *_realmain = ${start:-0};"
-  echo "__private_extern__ kmod_stop_func_t *_antimain = ${stop:-0};"
-  echo '__private_extern__ int _kext_apple_cc = __APPLE_CC__;'
-} > "$work/kmod_info.c"
+kmod_info > "$work/kmod_info.c"
 options=()
 for f in "$tools/kmod/$begin.c" "$tools/kmod/$end.c" "$work/kmod_info.c"; do
   object=$work/$(basename "$f" .c).o
