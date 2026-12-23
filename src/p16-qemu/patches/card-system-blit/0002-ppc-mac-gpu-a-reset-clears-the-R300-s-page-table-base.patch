@@ -1,0 +1,37 @@
+From: 106power
+Subject: [PATCH] ppc-mac-gpu: a reset clears the R300's page table base
+
+Origin: 106power P36
+
+The base of the page table that Mac OS X's driver for the Radeon 9700 writes
+to 0x0AB0 is kept outside the register file and goes before AIC_PT_BASE. The
+reset of the machine left it: after a restart, a driver that writes only
+AIC_PT_BASE had the card read its ring through the table of the system before,
+and no fence came back. Linux's driver for the R300 is such a driver:
+r100_pci_gart_enable (drivers/gpu/drm/radeon/r100.c) writes AIC_PT_BASE and no
+register at 0x0AB0, whatever ran before it.
+
+The reset now clears it, with the other state the R300 has outside the
+register file: the swap of a 2D source, the surface registers, the mark of a
+depth buffer in the layout of the processor's view, and the cache of
+translated pages.
+---
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -13174,6 +13174,16 @@
+     memset(s->tiled_surfaces, 0, sizeof(s->tiled_surfaces));
+     s->metal_rt_count = 0;
+     s->vb_count = 0;
++    /*
++     * The R300's page table base is among it: it goes before AIC_PT_BASE,
++     * so a system that programs only the latter would have its fences and
++     * its ring read through the table of the system before it.
++     */
++    s->r300_aic_pt_base = 0;
++    s->r300_src_swap = 2;
++    memset(s->r300_surf, 0, sizeof(s->r300_surf));
++    s->r3_zconv = false;
++    r200_agp_tc_flush();
+     card_unlock();
+ 
+     timer_del(&s->vblank_timer);
