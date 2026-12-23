@@ -1,0 +1,365 @@
+Device access with translation off, by the POWER8's cache-inhibited loads and stores: lbzcix, lhzcix, lwzcix, ldcix, stbcix, sthcix,
+stwcix and stdcix (Power ISA 2.07B, Book III-S, 4.4.1, pages 875 to 877), to be used in hypervisor state with MSR[DR] = 0, naturally
+aligned, at places that are not in a cache. The assembler does not know them, so they are .long. The 970 set a bit of HID4 for the
+same; a POWER8 has no such bit.
+What is a device's is told by the banks of memory: an address in none of them is one. hw_bank_test (hw_vm.s) answers for a page and
+is asked by
+  ml_probe_read(_64)   memory by an ordinary load, since it may be in the cache; both loads stand where the machine check handler
+                       looks for a probe that failed
+  ml_phys_*, ml_io_*   a doubleword is one access now
+  bcopy_phys           each side for itself
+--- a/osfmk/ppc/bcopy.s
++++ b/osfmk/ppc/bcopy.s
+@@ -209,8 +209,8 @@ bcopy_phys64:									; r9 = MSR with DP, VEC, and FP off
+ 			cmpldi	cr7,r10,1					; Is sink in I/O memory?
+             mtmsrd	r9							; turn data translation off
+             isync								; wait for it to happen
++			bt++	pfPower8b,bcopy_phys_bank	; A POWER8 has no I/O hole (and no HID4), ask the banks of memory...
+ 			cror	cr7_eq,cr0_eq,cr7_eq		; See if either source or sink is in I/O area
+-			crandc	cr7_eq,cr7_eq,pfPower8b		; Not on a POWER8, that has memory there (and no HID4)
+             beq--   cr7,io_space_real_mode_copy ; an operand is in I/O space
+             
+             bl      EXT(bcopy)                  ; do copy with DR off and SF on, cache enabled
+@@ -233,6 +233,7 @@ bcopy_phys64x:
+ ;   This can only be done by setting bits in HID4.  We cannot lose control and execute random code in
+ ;   this state, so we have to disable interrupts as well.  This is an unpleasant hack.
+ 
++
+ io_space_real_mode_copy:                        ; r0=1, r9=MSR we want to copy with
+ 			sldi	r11,r0,31-MSR_EE_BIT		; Get a mask for the EE bit
+ 			sldi	r0,r0,32+8					; Get the right bit to turn off caching
+@@ -266,6 +267,110 @@ io_space_real_mode_copy:                        ; r0=1, r9=MSR we want to copy w
+ 			slbie	r12							; Make sure the ERAT is cleared
+             b       bcopy_phys64x
+ 
++;
++;   A POWER8 has no such bits in HID4, but loads and stores that are cache-inhibited by themselves.  What is in no bank of
++;   memory is a device's.  DR is off and SF on here; r3-r5 are the arguments.
++;
++
++            .align  5
++bcopy_phys_bank:
++			srdi	r7,r3,12					; Get the page of the source
++			bl		EXT(hw_bank_test)			; Is it a device's?
++			crmove	cr1_lt,cr7_eq				; Source is in I/O memory
++			srdi	r7,r4,12					; Get the page of the sink
++			bl		EXT(hw_bank_test)			; Is it a device's?
++			crmove	cr1_eq,cr7_eq				; Sink is in I/O memory
++			cror	cr7_eq,cr1_lt,cr1_eq		; See if either is
++			beq--	cr7,bcopy_phys_ci			; An operand is in I/O space...
++			bl		EXT(bcopy)					; Do copy with DR off and SF on, cache enabled
++			b		bcopy_phys64x
++
++;
++;   Copy with an operand in I/O space, which is reached with the cache-inhibited loads and stores alone.
++;   They want their natural alignment, so each step moves the largest of 8, 4, 2 and 1 bytes both operands are aligned to and
++;   that is left.  Memory is reached through the cache as ever.  Nothing else changes, so interrupts may stay on.
++;           cr1_lt = source is in I/O space
++;           cr1_eq = sink is in I/O space
++;           r3 = source, r4 = destination, r5 = length
++;
++
++            .align  5
++bcopy_phys_ci:
++            sub     r12,r4,r3                   ; Get the distance
++			cmpldi	cr0,r5,0					; Nothing to move?
++			cmpld	cr5,r12,r5					; cr5_lt <- must move reverse, sink starts inside source
++			cmpldi	cr7,r12,0					; Same place?
++            sync                                ; Order us after what came before
++			cror	cr0_eq,cr0_eq,cr7_eq
++			beq--	bpciDone					; Nothing to do...
++			bge++	cr5,bpciNext				; Go forward...
++            add     r3,r3,r5                    ; Point one past the end of operands in reverse moves
++            add     r4,r4,r5
++
++bpciNext:	or		r8,r3,r4					; Get the alignment of the two together
++			ori		r8,r8,8						; 8 bytes is all we can do
++			neg		r7,r8
++			and		r8,r8,r7					; Isolate lowest bit, it is the size of this step
++bpciFit:	cmpld	r8,r5						; Is as much left?
++			ble++	bpciSized					; Yes...
++			srdi	r8,r8,1						; Try half of it
++			b		bpciFit
++
++bpciSized:	mtcrf	0x01,r8						; cr7_lt, gt, eq, so <- 8, 4, 2, 1 bytes
++			sub		r5,r5,r8					; Count them
++			bge++	cr5,bpciLoad				; Skip if forward...
++			sub		r3,r3,r8					; Back up
++			sub		r4,r4,r8
++
++bpciLoad:	bt		cr1_lt,bpciLoadCI			; Source is in I/O memory...
++			bf		cr7_lt,bpciL4
++			ld		r0,0(r3)
++bpciL4:		bf		cr7_gt,bpciL2
++			lwz		r0,0(r3)
++bpciL2:		bf		cr7_eq,bpciL1
++			lhz		r0,0(r3)
++bpciL1:		bf		cr7_so,bpciStore
++			lbz		r0,0(r3)
++			b		bpciStore
++
++bpciLoadCI:	bf		cr7_lt,bpciLC4
++			.long	0x7C000000|(0<<21)|(3<<11)|(885<<1)	; ldcix r0,0,r3
++bpciLC4:	bf		cr7_gt,bpciLC2
++			.long	0x7C000000|(0<<21)|(3<<11)|(789<<1)	; lwzcix r0,0,r3
++bpciLC2:	bf		cr7_eq,bpciLC1
++			.long	0x7C000000|(0<<21)|(3<<11)|(821<<1)	; lhzcix r0,0,r3
++bpciLC1:	bf		cr7_so,bpciStore
++			.long	0x7C000000|(0<<21)|(3<<11)|(853<<1)	; lbzcix r0,0,r3
++
++bpciStore:	bt		cr1_eq,bpciStorCI			; Sink is in I/O memory...
++			bf		cr7_lt,bpciS4
++			std		r0,0(r4)
++bpciS4:		bf		cr7_gt,bpciS2
++			stw		r0,0(r4)
++bpciS2:		bf		cr7_eq,bpciS1
++			sth		r0,0(r4)
++bpciS1:		bf		cr7_so,bpciStep
++			stb		r0,0(r4)
++			b		bpciStep
++
++bpciStorCI:	bf		cr7_lt,bpciSC4
++			.long	0x7C000000|(0<<21)|(4<<11)|(1013<<1)	; stdcix r0,0,r4
++bpciSC4:	bf		cr7_gt,bpciSC2
++			.long	0x7C000000|(0<<21)|(4<<11)|(917<<1)	; stwcix r0,0,r4
++bpciSC2:	bf		cr7_eq,bpciSC1
++			.long	0x7C000000|(0<<21)|(4<<11)|(949<<1)	; sthcix r0,0,r4
++bpciSC1:	bf		cr7_so,bpciStep
++			.long	0x7C000000|(0<<21)|(4<<11)|(981<<1)	; stbcix r0,0,r4
++
++bpciStep:	cmpldi	cr0,r5,0					; Is there more?
++			blt--	cr5,bpciStep1				; Skip if reverse...
++			add		r3,r3,r8					; Step up
++			add		r4,r4,r8
++bpciStep1:	bne++	bpciNext					; Go move the rest...
++
++bpciDone:   sync                                ; Have it all out before anything else
++            b       bcopy_phys64x
++
+ 
+ ;
+ ; shortcopy
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -2497,6 +2497,25 @@ hfmPanic:	lis		r0,hi16(Choke)				; System abend
+ 			sc
+ 
+ 
++/*
++ *			hw_bank_test - tells a device's page from memory
++ *
++ *			r7 is the number of a real page.  cr7_eq is set on return if it is in no bank of memory.
++ *			Runs with translation on or off, in 64-bit mode.  Uses r0, r2, r8, r9 and cr0 only.
++ */
++
++			.align	5
++			.globl	EXT(hw_bank_test)
++
++LEXT(hw_bank_test)
++			FIND_BANK r7,r8,r2,r9,hbt,hbtNone
++			crclr	cr7_eq						; It is memory
++			blr
++			
++hbtNone:	crset	cr7_eq						; It is a device's
++			blr
++
++
+ /*
+  *			void hw_clear_maps(void) 
+  *
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -309,7 +309,36 @@ mpr64bit:	andi.	r0,r3,3							; Check if we are on a word boundary
+ 			mtmsrd	r10								; Translation and EE off, 64-bit on
+ 			isync			
+ 			
+-			sldi	r0,r0,32+8						; Get the right bit to inhibit caching
++			mtcrf	0x02,r9							; Get the feature flags
++			bf--	pfPower8b,mprHID4				; Not a POWER8, inhibit caching by HID4...
++
++			mflr	r11								; Save the return
++			srdi	r7,r3,12						; Get the page number
++			bl		EXT(hw_bank_test)				; In no bank, so it is a device (cr7_eq is set)?
++			mtlr	r11								; Restore the return
++			
++mprSync:	sync									; Get caught up
++			isync									; Toss prefetches
++			eieio									; Make sure of all previous accesses
++			
++			beq--	cr7,mprCI						; Not by way of the cache from a device...
++			lwz		r11,0(r3)						; Memory may be in the cache, so get it from there
++			b		mprGot
++			
++mprCI:		.long	0x7C000000|(11<<21)|(3<<11)|(789<<1)	; lwzcix r11,0,r3 - Get it and maybe machine check here
++			
++mprGot:		eieio									; Make sure of ordering again
++			sync									; Get caught up yet again
++			isync									; Do not go further till we are here
++
++			mtmsrd	r12								; Restore entry MSR
++			isync
++			
++			stw		r11,0(r4)						; Pass back the result
++			li		r3,1							; Indicate success
++			blr										; Leave...
++
++mprHID4:	sldi	r0,r0,32+8						; Get the right bit to inhibit caching
+ 
+ 			rlwinm.	r9,r9,0,pfPower8b,pfPower8b	; A POWER8 has no HID4 to set for this
+ 			bne--	mprP8							; Take the plain load...
+@@ -393,9 +422,13 @@ ml_phys_read_byte_join:								; r3 = address to read (reg64_t)
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
++			bt--	cr5_eq,mprbCI					; I/O memory on a POWER8...
+ 			lbz		r3,0(r3)						; Get the byte
+ 			b		rdwrpost						; Clean up and leave...
+ 
++mprbCI:	.long	0x7C000000|(3<<21)|(0<<16)|(3<<11)|(853<<1)	; lbzcix r3,0,r3
++			b		rdwrpost						; Clean up and leave...
++
+ 
+ /* Read physical address half word
+  *
+@@ -421,9 +454,13 @@ ml_phys_read_half_join:								; r3 = address to read (reg64_t)
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
++			bt--	cr5_eq,mprhCI					; I/O memory on a POWER8...
+ 			lhz		r3,0(r3)						; Get the half word
+ 			b		rdwrpost						; Clean up and leave...
+ 
++mprhCI:	.long	0x7C000000|(3<<21)|(0<<16)|(3<<11)|(821<<1)	; lhzcix r3,0,r3
++			b		rdwrpost						; Clean up and leave...
++
+ 
+ /* Read physical address word
+  *
+@@ -455,9 +492,13 @@ ml_phys_read_word_join:								; r3 = address to read (reg64_t)
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
++			bt--	cr5_eq,mprwCI					; I/O memory on a POWER8...
+ 			lwz		r3,0(r3)						; Get the word
+ 			b		rdwrpost						; Clean up and leave...
+ 
++mprwCI:	.long	0x7C000000|(3<<21)|(0<<16)|(3<<11)|(789<<1)	; lwzcix r3,0,r3
++			b		rdwrpost						; Clean up and leave...
++
+ 
+ /* Read physical address double word
+  *
+@@ -483,8 +524,12 @@ ml_phys_read_double_join:							; r3 = address to read (reg64_t)
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
++			bt--	cr5_eq,mprdCI					; I/O memory on a POWER8...
+ 			ld		r3,0(r3)						; Get the low word
+ 			b		rdwrpost						; Clean up and leave...
++			
++mprdCI:	.long	0x7C000000|(3<<21)|(0<<16)|(3<<11)|(885<<1)	; ldcix r3,0,r3
++			b		rdwrpost						; Clean up and leave...
+ 
+ 
+ /* Write physical address byte
+@@ -509,9 +554,13 @@ ml_phys_write_byte_join:							; r3 = address to write (reg64_t), r4 = data
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
++			bt--	cr5_eq,mpwbCI					; I/O memory on a POWER8...
+ 			stb		r4,0(r3)						; Set the byte
+ 			b		rdwrpost						; Clean up and leave...
+ 
++mpwbCI:	.long	0x7C000000|(4<<21)|(0<<16)|(3<<11)|(981<<1)	; stbcix r4,0,r3
++			b		rdwrpost						; Clean up and leave...
++
+ 
+ /* Write physical address half word
+  *
+@@ -535,9 +584,13 @@ ml_phys_write_half_join:							; r3 = address to write (reg64_t), r4 = data
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
++			bt--	cr5_eq,mpwhCI					; I/O memory on a POWER8...
+ 			sth		r4,0(r3)						; Set the half word
+ 			b		rdwrpost						; Clean up and leave...
+ 
++mpwhCI:	.long	0x7C000000|(4<<21)|(0<<16)|(3<<11)|(949<<1)	; sthcix r4,0,r3
++			b		rdwrpost						; Clean up and leave...
++
+ 
+ /* Write physical address word
+  *
+@@ -567,9 +620,13 @@ ml_phys_write_word_join:							; r3 = address to write (reg64_t), r4 = data
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
++			bt--	cr5_eq,mpwwCI					; I/O memory on a POWER8...
+ 			stw		r4,0(r3)						; Set the word
+ 			b		rdwrpost						; Clean up and leave...
+ 
++mpwwCI:	.long	0x7C000000|(4<<21)|(0<<16)|(3<<11)|(917<<1)	; stwcix r4,0,r3
++			b		rdwrpost						; Clean up and leave...
++
+ 
+ /* Write physical address double word
+  *
+@@ -593,8 +650,12 @@ ml_phys_write_double_join:							; r3 = address to write (reg64_t), r4,r5 = data
+ 			mflr	r11								; Save the return
+ 			bl		rdwrpre							; Get set up, translation/interrupts off, 64-bit on, etc.
+ 			
++			bt--	cr5_eq,mpwdCI					; I/O memory on a POWER8...
+ 			std		r4,0(r3)						; Set the high word
+ 			b		rdwrpost						; Clean up and leave...
++			
++mpwdCI:	.long	0x7C000000|(4<<21)|(0<<16)|(3<<11)|(1013<<1)	; stdcix r4,0,r3
++			b		rdwrpost						; Clean up and leave...
+ 
+ 
+ 			.align	5
+@@ -604,6 +665,7 @@ rdwrpre:	mfsprg	r12,2							; Get feature flags
+ 			mfmsr	r10								; Save the MSR 
+ 			ori		r8,r8,lo16(MASK(MSR_FP))		; Add the FP flag
+ 			mtcrf	0x02,r12						; move pf64Bit
++			crclr	cr5_eq							; Assume ordinary loads and stores will do
+ 			andc	r10,r10,r8						; Clear VEC and FP
+ 			ori		r9,r8,lo16(MASK(MSR_EE)|MASK(MSR_IR)|MASK(MSR_DR))		; Drop EE, DR, and IR
+ 			li		r2,1							; Prepare for 64 bit
+@@ -613,15 +675,26 @@ rdwrpre:	mfsprg	r12,2							; Get feature flags
+ 			srdi	r7,r3,31						; Get a 1 if address is in I/O memory
+ 			rldimi	r9,r2,63,MSR_SF_BIT				; set SF bit (bit 0)
+ 			cmpldi	cr7,r7,1						; Is source in I/O memory? 
+-			crandc	cr7_eq,cr7_eq,pfPower8b			; Not on a POWER8, that has memory there
+ 			mtmsrd	r9								; set 64-bit mode, turn off EE, DR, and IR
+ 			isync									; synchronize
+ 
+ 			sldi	r0,r2,32+8						; Get the right bit to turn off caching
+ 			
+-			bnelr++	cr7								; We are not in the I/O area, all ready...
++			bt++	pfPower8b,rdwrbank				; A POWER8 has no I/O hole, ask the banks of memory...
+ 			
+-			mfspr	r8,hid4							; Get HID4
++			bnelr++	cr7								; We are not in the I/O area, all ready...
++			b		rdwrhid4						; Inhibit caching by HID4...
++
++rdwrbank:	mflr	r6								; Save the return
++			srdi	r7,r3,12						; Get the page number
++			bl		EXT(hw_bank_test)				; Set cr7_eq if it is in no bank
++			mtlr	r6								; Restore the return
++			bnelr++	cr7								; It is memory, all ready...
++			crset	cr5_eq							; Have our caller use the cache-inhibited instructions
++			sync									; Sync up
++			blr										; Finally,  all ready...
++
++rdwrhid4:	mfspr	r8,hid4							; Get HID4
+ 			or		r2,r8,r0						; Set bit to make real accesses cache-inhibited
+ 			sync									; Sync up
+ 			mtspr	hid4,r2							; Make real accesses cache-inhibited
+@@ -654,6 +727,7 @@ rdwrpost:	mtlr	r11								; Restore the return
+ rdwrpost64:	bne++	cr7,rdwrpcok					; Skip enabling real mode caching if we did not change it...
+ 
+ 			sync									; Sync up
++			bt++	pfPower8b,rdwrpcok				; HID4 was not touched on a POWER8...
+ 			mtspr	hid4,r8							; Make real accesses not cache-inhibited
+ 			isync									; Toss prefetches
+ 

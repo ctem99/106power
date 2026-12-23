@@ -1,0 +1,100 @@
+The kernel's own part of the common page in 64 bits: commpage_set_timestamp takes the time base, the seconds and the ticks in one
+register each and reaches both pages by pointers of 64 bits; the routine that times dcba keeps its frame by the 64-bit ABI. The
+routines that programs run there are of 32 and of 64 bits already and stay as they are.
+--- a/osfmk/ppc/commpage/commpage_asm.s
++++ b/osfmk/ppc/commpage/commpage_asm.s
+@@ -36,7 +36,7 @@
+ // commpage_time_dcba() uses a stack frame as follows:
+ 
+ #define	kBufSiz		1024				// Size of the buffer we use to do DCBA timing on G4
+-#define	kSFSize		(kBufSiz+128+16)	// Stack frame size, which contains the 128-byte-aligned buffer
++#define	kSFSize		(kBufSiz+128+48)	// Stack frame size, which contains the 128-byte-aligned buffer
+ #define	kLoopCnt	5					// Iterations of the timing loop
+ #define	kDCBA		22					// Bit in cr5 used as a flag in timing loop
+ 
+@@ -98,11 +98,9 @@ Ldata:
+  *	isn't necessary because this routine shouldn't be called very often.
+  *
+  *	When called:
+- *		r3 = upper half of timebase (timebase is disabled if 0)
+- *		r4 = lower half of timebase
+- *		r5 = upper half of timestamp
+- *		r6 = lower half of timestamp
+- *		r7 = divisor (ie, timebase ticks per sec)
++ *		r3 = timebase (timebase is disabled if 0)
++ *		r4 = timestamp
++ *		r5 = divisor (ie, timebase ticks per sec)
+  *	We set up:
+  *		r8 = ptr to our static data (kkBinary0, kkDouble1, kkTicksPerSec)
+  *		r9 = ptr to 32-bit commpage in kernel map
+@@ -118,18 +116,18 @@ LEXT(commpage_set_timestamp)				// void commpage_set_timestamp(tbr,secs,divisor)
+         mtmsr	r2
+         isync								// wait until MSR changes take effect
+         
+-        or.		r0,r3,r4					// is timebase 0? (thus disabled)
++        mr.		r0,r3						// is timebase 0? (thus disabled)
+         lis		r8,hi16(Ldata)				// point to our data
+         lis		r9,ha16(EXT(commPagePtr32))	// get ptrs to address of commpages in kernel map
+ 		lis		r10,ha16(EXT(commPagePtr64))
+         stfd	f1,rzSaveF1(r1)				// save a FPR in the red zone
+         ori		r8,r8,lo16(Ldata)
+-        lwz		r9,lo16(EXT(commPagePtr32))(r9)	// r9 <- 32-bit commpage ptr
+-		lwz		r10,lo16(EXT(commPagePtr64))(r10) // r10 <- 64-bit commpage ptr
++        ld		r9,lo16(EXT(commPagePtr32))(r9)	// r9 <- 32-bit commpage ptr
++		ld		r10,lo16(EXT(commPagePtr64))(r10) // r10 <- 64-bit commpage ptr
+         lfd		f1,kkBinary0(r8)			// get fixed 0s
+         li		r0,_COMM_PAGE_BASE_ADDRESS	// get va in user space of commpage
+-        cmpwi	cr1,r9,0					// is 32-bit commpage allocated yet?
+-		cmpwi   cr6,r10,0					// is 64-bit commpage allocated yet?
++        cmpdi	cr1,r9,0					// is 32-bit commpage allocated yet?
++		cmpdi   cr6,r10,0					// is 64-bit commpage allocated yet?
+         sub		r9,r9,r0					// r9 <- 32-bit commpage address, biased by user va
+ 		sub		r10,r10,r0					// r10<- 64-bit commpage address
+         beq--	cr1,3f						// skip if 32-bit commpage not allocated (64-bit won't be either)
+@@ -142,17 +140,14 @@ LEXT(commpage_set_timestamp)				// void commpage_set_timestamp(tbr,secs,divisor)
+         beq		3f							// all we had to do is turn off timestamp
+         
+         lwz		r0,kkTicksPerSec+4(r8)		// get last ticks_per_sec (or 0 if first)
+-        stw		r3,rzNewTimeBase(r1)		// store new timebase so we can lfd
+-        stw		r4,rzNewTimeBase+4(r1)
+-        cmpw	r0,r7						// do we need to recompute _COMM_PAGE_SEC_PER_TICK?
+-        stw		r5,_COMM_PAGE_TIMESTAMP(r9)	// store the new timestamp in the 32-bit page
+-        stw		r6,_COMM_PAGE_TIMESTAMP+4(r9)
+-        stw		r5,_COMM_PAGE_TIMESTAMP(r10)// and the 64-bit commpage
+-        stw		r6,_COMM_PAGE_TIMESTAMP+4(r10)
++        std		r3,rzNewTimeBase(r1)		// store new timebase so we can lfd
++        cmpw	r0,r5						// do we need to recompute _COMM_PAGE_SEC_PER_TICK?
++        std		r4,_COMM_PAGE_TIMESTAMP(r9)	// store the new timestamp in the 32-bit page
++        std		r4,_COMM_PAGE_TIMESTAMP(r10)// and the 64-bit commpage
+         lfd		f1,rzNewTimeBase(r1)		// get timebase in a FPR so we can store atomically
+         beq++	2f							// same ticks_per_sec, no need to recompute
+         
+-        stw		r7,kkTicksPerSec+4(r8)		// must recompute SEC_PER_TICK
++        stw		r5,kkTicksPerSec+4(r8)		// must recompute SEC_PER_TICK
+         stfd	f2,rzSaveF2(r1)				// we'll need a few more temp FPRs
+         stfd	f3,rzSaveF3(r1)
+         stfd	f4,rzSaveF4(r1)
+@@ -201,10 +196,10 @@ LEXT(commpage_set_timestamp)				// void commpage_set_timestamp(tbr,secs,divisor)
+  
+ LEXT(commpage_time_dcba)
+         mflr	r12					// get return
+-        stw		r12,8(r1)			// save
+-        stwu	r1,-kSFSize(r1)		// carve our temp buffer from the stack
+-        addi	r11,r1,127+16		// get base address...
+-        rlwinm	r11,r11,0,0,24		// ...of our buffer, 128-byte aligned
++        std		r12,16(r1)			// save
++        stdu	r1,-kSFSize(r1)		// carve our temp buffer from the stack
++        addi	r11,r1,127+48		// get base address...
++        rldicr	r11,r11,0,56		// ...of our buffer, 128-byte aligned
+         crset	kDCBA				// first, use DCBA
+         bl		LTest				// time it with DCBA
+         srwi	r0,r3,3				// bias 12 pct in favor of not using DCBA...
+@@ -213,7 +208,7 @@ LEXT(commpage_time_dcba)
+         bl		LTest				// time without DCBA
+         cmplw	r10,r3				// which is better?
+         mtlr	r12					// restore return
+-        lwz		r1,0(r1)			// pop off our stack frame
++        ld		r1,0(r1)			// pop off our stack frame
+         li		r3,kDcbaRecommended		// assume using DCBA is faster
+         bltlr
+         li		r3,0			// no DCBA is faster

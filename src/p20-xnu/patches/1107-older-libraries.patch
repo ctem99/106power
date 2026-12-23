@@ -1,0 +1,158 @@
+Three system calls as the C libraries of PowerPC call them (libSystem of 10.5.8, and of the 10.6 builds 10A96 and 10A190, disassembled).
+  __semwait_signal        the seconds are a time_t, of 32 bits for a 32-bit program and so in one register: xnu-1228.15.4 has it so.
+                          As an int64_t they took two, and sleep, nanosleep and a timed wait for a condition read the wrong ones.
+  bsdthread_register      is called with three arguments. The other three were whatever the registers held, and a target concurrency
+                          or a queue's offset made of that would be written to and read.
+  workq_kernreturn        has one argument more than 10.5's workq_ops, before the priority. A program of 10.5 is told by its dyld, which
+                          has no section that names its images; that of both 10.6 builds has.
+The calls 10.5 had and 1504 has not are named kqueue_portset_np and kqueue_from_portset_np, which always failed, and the
+process-shared mutexes and conditions of 301 to 309, 312 and 321, whose numbers psynch has now.
+--- a/bsd/dev/ppc/munge.s
++++ b/bsd/dev/ppc/munge.s
+@@ -329,6 +329,34 @@ _munge_wwwwlw:
+         blr
+ 
+ 
++        .align  5
++        .globl  _munge_wwwwsw	// 4 'w's, a sign-extended word and a w
++_munge_wwwwsw:
++        li      r0,0
++        lwz     r5,0*8+4(r3)
++        lwz     r6,1*8+4(r3)
++        lwz     r7,2*8+4(r3)
++        lwz     r8,3*8+4(r3)
++        lwz     r9,4*8+4(r3)
++        lwz     r10,5*8+4(r3)
++
++        stw     r0,0*8+0(r4)
++        stw     r5,0*8+4(r4)
++        stw     r0,1*8+0(r4)
++        stw     r6,1*8+4(r4)
++        srawi   r11,r9,31
++        stw     r0,2*8+0(r4)
++        stw     r7,2*8+4(r4)
++        stw     r0,3*8+0(r4)
++        stw     r8,3*8+4(r4)
++        stw     r11,4*8+0(r4)
++        stw     r9,4*8+4(r4)
++        stw     r0,5*8+0(r4)
++        stw     r10,5*8+4(r4)
++
++        blr
++
++
+         .align  5
+         .globl  _munge_wwwwl	// 4 'w's and an l
+ _munge_wwwwl:
+--- a/bsd/kern/makesyscalls.sh
++++ b/bsd/kern/makesyscalls.sh
+@@ -223,6 +223,7 @@ s/\$//g
+ 		printf "void munge_wwwlww(const void *, void *);  \n" > sysarg
+ 		printf "void munge_wwlwww(const void *, void *);  \n" > sysarg
+ 		printf "void munge_wwwwlw(const void *, void *);  \n" > sysarg
++		printf "void munge_wwwwsw(const void *, void *);  \n" > sysarg
+ 		printf "void munge_wwwwl(const void *, void *);  \n" > sysarg
+ 		printf "void munge_wwwwwl(const void *, void *);  \n" > sysarg
+ 		printf "void munge_wwwwwwll(const void *, void *);  \n" > sysarg
+@@ -248,6 +249,7 @@ s/\$//g
+ 		printf "#define munge_wwlwww  NULL \n" > sysarg
+ 		printf "#define munge_wwwwl  NULL \n" > sysarg
+ 		printf "#define munge_wwwwlw  NULL \n" > sysarg
++		printf "#define munge_wwwwsw  NULL \n" > sysarg
+ 		printf "#define munge_wwwwwl  NULL \n" > sysarg
+ 		printf "#define munge_wwwwwwlw  NULL \n" > sysarg
+ 		printf "#define munge_wsw  NULL \n" > sysarg
+--- a/bsd/kern/pthread_synch.c
++++ b/bsd/kern/pthread_synch.c
+@@ -440,8 +440,18 @@ bsdthread_register(struct proc *p, struct bsdthread_register_args  *uap, __unuse
+ 	p->p_threadstart = uap->threadstart;
+ 	p->p_wqthread = uap->wqthread;
+ 	p->p_pthsize = uap->pthsize;
++#if defined(__ppc__)
++	/*
++	 * The C libraries of 10.5 and of the PowerPC builds of 10.6 pass the
++	 * first three arguments only; the registers of the others hold
++	 * whatever the caller left there.
++	 */
++	p->p_targconc = 0;
++	p->p_dispatchqueue_offset = 0;
++#else
+ 	p->p_targconc = uap->targetconc_ptr;
+ 	p->p_dispatchqueue_offset = uap->dispatchqueue_offset;
++#endif
+ 	proc_setregister(p);
+ 
+ 	return(0);
+@@ -1195,6 +1205,21 @@ workq_kernreturn(struct proc *p, struct workq_kernreturn_args  *uap, __unused in
+ 	if ((p->p_lflag & P_LREGISTER) == 0)
+ 		return(EINVAL);
+ 
++#if defined(__ppc__)
++	/*
++	 * The C library of 10.5 passes three arguments: the priority, from -2
++	 * to 2, is the third.  Its five levels, the lowest number first,
++	 * go onto the three there are.
++	 */
++	if (!task_has_dyld_info(p->task)) {
++		prio = uap->affinity;
++		if ((options == WQOPS_QUEUE_ADD || options == WQOPS_QUEUE_REMOVE) &&
++		    (prio < -2 || prio > 2))
++			return(EINVAL);
++		prio = (prio < 0) ? 0 : (prio == 0) ? 1 : 2;
++	}
++#endif
++
+ 	/*
+ 	 * affinity not yet hooked up on this path
+ 	 */
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -503,7 +503,7 @@
+ ;#if OLD_SEMWAIT_SIGNAL
+ ;334	AUE_NULL	ALL	{ int nosys(void); }   { old __semwait_signal }
+ ;#else
+-334     AUE_SEMWAITSIGNAL       ALL     { int __semwait_signal(int cond_sem, int mutex_sem, int timeout, int relative, int64_t tv_sec, int32_t tv_nsec); }
++334     AUE_SEMWAITSIGNAL       ALL     { int __semwait_signal(int cond_sem, int mutex_sem, int timeout, int relative, user_long_t tv_sec, int32_t tv_nsec); }
+ ;#endif
+ 
+ 335	AUE_NULL	ALL	{ int nosys(void); }   { old utrace }
+@@ -637,7 +637,7 @@
+ ;#if OLD_SEMWAIT_SIGNAL 
+ ;423	AUE_NULL	ALL	{ int nosys(void); }   { old __semwait_signal_nocancel }
+ ;#else
+-423     AUE_SEMWAITSIGNAL       ALL     { int __semwait_signal_nocancel(int cond_sem, int mutex_sem, int timeout, int relative, int64_t tv_sec, int32_t tv_nsec) NO_SYSCALL_STUB;}
++423     AUE_SEMWAITSIGNAL       ALL     { int __semwait_signal_nocancel(int cond_sem, int mutex_sem, int timeout, int relative, user_long_t tv_sec, int32_t tv_nsec) NO_SYSCALL_STUB;}
+ ;#endif
+ 424	AUE_MAC_MOUNT	ALL	{ int __mac_mount(char *type, char *path, int flags, caddr_t data, struct mac *mac_p); } 
+ 425	AUE_MAC_GET_MOUNT	ALL	{ int __mac_get_mount(char *path, struct mac *mac_p); } 
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -271,6 +271,16 @@ task_set_dyld_info(task_t task, mach_vm_address_t addr, mach_vm_size_t size)
+ 	task_unlock(task);
+ }
+ 
++/*
++ * Whether the task's dyld names its list of images to the kernel, which the
++ * dyld of 10.6 does and that of 10.5 does not.
++ */
++boolean_t
++task_has_dyld_info(task_t task)
++{
++	return (task->all_image_info_size != 0);
++}
++
+ void
+ task_init(void)
+ {
+--- a/osfmk/kern/task.h
++++ b/osfmk/kern/task.h
+@@ -338,6 +338,9 @@ extern void		task_set_64bit(
+ extern void		task_backing_store_privileged(
+ 					task_t		task);
+ 
++extern boolean_t	task_has_dyld_info(
++					task_t		task);
++
+ extern void		task_set_dyld_info(
+     					task_t		task,
+ 					mach_vm_address_t addr,

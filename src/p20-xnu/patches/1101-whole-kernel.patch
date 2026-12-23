@@ -1,0 +1,555 @@
+What a whole mach_kernel for ppc64 needs besides what its parts have by the patches before.
+The virtual machines of the 970's kernel (vmachmon.c, the special messages 0x6001 to 0x6004 and 0x6008, the traps cpu_special and
+fast assists in the exception vectors) are left out: they run a guest on the program state of a 970 and nothing here starts one.
+A program that asks gets what an unused number gets. Left as layouts, for the offsets of what stands behind them: the vmm fields of
+the thread and of per_proc, their DECLAREs in genassym.c, vmachmon.h, pmapVmmExt and the guest mappings of hw_vm.s (_gv), which
+nothing calls.
+__TEXT begins at 0x100000: the vectors and the kernel's low memory lie below it.
+status.c's FloatInit writes its double by its bits, since the compiler's helper for that conversion is not in a kernel.
+The common page's descriptors have their two masks of processor features as 32-bit words, as commpage_asm.s writes them.
+vm_resident.c does not ask for the tables above a page before it steals one: the hashed page table has none.
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -361,7 +361,7 @@ export LDFLAGS_KERNEL_PPC      = \
+ 	-Wl,-pagezero_size,0x0 \
+ 	-Wl,-segaddr,__VECTORS,0x0 \
+ 	-Wl,-segaddr,__HIB,0x7000  \
+-	-Wl,-segaddr,__TEXT,0xe000
++	-Wl,-segaddr,__TEXT,0x100000
+  
+ export LDFLAGS_KERNEL_RELEASEI386     = \
+ 	-Wl,-new_linker \
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -68,8 +68,6 @@ osfmk/ppc/etimer.c		standard
+ osfmk/ppc/rtclock.c			standard
+ osfmk/ppc/Diagnostics.c		standard
+ osfmk/ppc/PPCcalls.c		standard
+-osfmk/ppc/vmachmon.c		standard
+-osfmk/ppc/vmachmon_asm.s	standard
+ osfmk/ppc/pms.c			standard
+ osfmk/ppc/pmsCPU.c		standard
+ 
+--- a/osfmk/mach/ppc/syscall_sw.h
++++ b/osfmk/mach/ppc/syscall_sw.h
+@@ -59,14 +59,9 @@ ENTRY(trap_name, TAG_NO_FRAME_USED) @\
+ #ifdef _MACH_SYSCALL_SW_H_	
+ 
+ ppc_trap(diagCall,0x6000)	
+-ppc_trap(vmm_get_version,0x6001)
+-ppc_trap(vmm_get_features,0x6002)
+-ppc_trap(vmm_init_context,0x6003)	
+-ppc_trap(vmm_dispatch,0x6004)	
+ ppc_trap(bb_enable_bluebox,0x6005)	
+ ppc_trap(bb_disable_bluebox,0x6006)	
+ ppc_trap(bb_settaskenv,0x6007)	
+-ppc_trap(vmm_stop_vm,0x6008)	
+ ppc_trap(CHUDCall,0x6009)	
+ ppc_trap(ppcNull,0x600A)	
+ ppc_trap(perfmon_control,0x600B)	
+--- a/osfmk/ppc/Emulate.s
++++ b/osfmk/ppc/Emulate.s
+@@ -229,10 +229,8 @@ aan64:		lwz		r20,savedsisr(r13)				; Get the DSISR
+ 			lwz		r21,spcFlags(r31)				; Grab the special flags
+ 			stw		r0,savemisc3(r13)				; Assume that we emulate ok
+ 			mtcrf	0x08,r20						; Put instruction ID in CR for later
+-			rlwinm.	r0,r21,0,runningVMbit,runningVMbit	; Are we running a VM?
+ 			mtcrf	0x04,r20						; Put instruction ID in CR for later
+ 			lwz		r22,savesrr1+4(r13)				; Get the SRR1
+-			bne-	aaPassAlong						; We are in a VM, no emulation for alignment exceptions...
+ 			lwz		r19,dgFlags(0)					; Get the diagnostics flags
+ 			crxor	iFloat,iOptype1,iOptype2		; Set this to 0 if both bits are either 0 or 1
+ 			mr		r26,r20							; Save the DSISR
+--- a/osfmk/ppc/Emulate64.s
++++ b/osfmk/ppc/Emulate64.s
+@@ -231,9 +231,7 @@ a64AlignAssistJoin:										// join here from program interrupt handler
+         ld		r28,savesrr0(r13)						// get the EA of faulting instruction
+        	stw		r0,savemisc3(r13)						// Assume we will handle this ok
+         mfmsr	r26										// save MSR at entry
+-        rlwinm.	r0,r21,0,runningVMbit,runningVMbit		// Are we running a VM?
+         lwz		r19,dgFlags(0)							// Get the diagnostics flags
+-        bne--	a64PassAlong							// yes, let the virtual machine monitor handle
+ 
+ 
+ // Set up the MSR shadow regs.  We turn on FP in this routine, and usually set DR and RI
+--- a/osfmk/ppc/PPCcalls.c
++++ b/osfmk/ppc/PPCcalls.c
+@@ -32,7 +32,6 @@
+ #include <ppc/pmap.h>
+ #include <ppc/exception.h>
+ #include <ppc/Diagnostics.h>
+-#include <ppc/vmachmon.h>
+ #include <ppc/PseudoKernel.h>
+ #include <ppc/misc_protos.h>
+ #include <ppc/hw_perfmon.h>
+--- a/osfmk/ppc/PPCcalls.h
++++ b/osfmk/ppc/PPCcalls.h
+@@ -46,14 +46,14 @@ typedef	int (*PPCcallEnt)(struct savearea *save);
+ PPCcallEnt	PPCcalls[] = {
+ 
+ 	PPCcall(diagCall),				/* 0x6000 Call diagnostics routines */
+-	PPCcall(vmm_get_version),		/* 0x6001 Get Virtual Machine Monitor version */
+-	PPCcall(vmm_get_features),		/* 0x6002 Get Virtual Machine Monitor supported features */
+-	PPCcall(vmm_init_context),		/* 0x6003 Initialize a VMM context */
+-	PPCcall(vmm_dispatch),			/* 0x6004 Dispatch a Virtual Machine Monitor call */	
++	PPCcall(dis),					/* 0x6001 disabled: no virtual machine monitor */
++	PPCcall(dis),					/* 0x6002 disabled: no virtual machine monitor */
++	PPCcall(dis),					/* 0x6003 disabled: no virtual machine monitor */
++	PPCcall(dis),					/* 0x6004 disabled: no virtual machine monitor */
+ 	PPCcall(bb_enable_bluebox),		/* 0x6005 Enable this thread for use in the blue box virtual machine */
+ 	PPCcall(bb_disable_bluebox),	/* 0x6006 Disable this thread for use in the blue box virtual machine */
+ 	PPCcall(bb_settaskenv),			/* 0x6007 Set the BlueBox per thread task environment data */
+-	PPCcall(vmm_stop_vm),			/* 0x6008 Stop a running VM */
++	PPCcall(dis),					/* 0x6008 disabled: no virtual machine monitor */
+ 
+ 	PPCcall(dis),					/* 0x6009 disabled */
+ 	
+--- a/osfmk/ppc/commpage/commpage.h
++++ b/osfmk/ppc/commpage/commpage.h
+@@ -72,8 +72,8 @@ typedef	struct	commpage_descriptor	{
+     short	code_length;					// length in bytes
+     short	commpage_address;				// put at this address (_COMM_PAGE_BCOPY etc)
+     short	special;						// special handling bits for DCBA and SYNC etc
+-    long	musthave;						// _cpu_capability bits we must have
+-    long	canthave;						// _cpu_capability bits we can't have
++    uint32_t	musthave;					// _cpu_capability bits we must have
++    uint32_t	canthave;					// _cpu_capability bits we can't have
+ } commpage_descriptor;
+ 
+ 
+--- a/osfmk/ppc/hw_exception.s
++++ b/osfmk/ppc/hw_exception.s
+@@ -190,15 +190,12 @@ tvecoff:	std		r26,FM_BACKPTR(r1)				; Link back to the previous frame
+ 
+ 			mr		r4,r30
+ 			lwz		r3,saveexception(r30)			; Get the exception code 
+-			lwz		r0,ACT_MACT_SPF(r13)			; Get the special flags
+ 			
+ 			addi	r5,r3,-T_DATA_ACCESS			; Adjust to start of range
+-			rlwinm.	r0,r0,0,runningVMbit,runningVMbit	; Are we in VM state? (cr0_eq == 0 if yes)
+ 			cmplwi	cr2,r5,T_TRACE-T_DATA_ACCESS	; Are we still in range? (cr_gt if not)
+ 			
+ 			lwz		r5,savedsisr(r4)				; Get the saved DSISR
+ 			
+-			crnor	cr7_eq,cr0_eq,cr2_gt			; We should intercept if in VM and is a true trap (cr7_eq == 1 if yes)
+ 			rlwinm.	r0,r31,0,MSR_PR_BIT,MSR_PR_BIT	; Are we trapping from supervisor state? (cr0_eq == 1 if yes)
+ 
+ 			cmpi	cr2,r3,T_PREEMPT				; Is this a preemption?
+@@ -207,12 +204,9 @@ tvecoff:	std		r26,FM_BACKPTR(r1)				; Link back to the previous frame
+ 			std		r4,ACT_MACT_UPCB(r13)			; Store user savearea
+ .L_check_VM:
+ 			
+-			crandc	cr0_eq,cr7_eq,cr0_eq			; Do not intercept if we are in the kernel (cr0_eq == 1 if yes)
+-			
+ 			ld		r6,savedar(r4)					; Get the DAR (top)
+ 	
+ 			beq-	cr2,.L_call_trap				; Do not turn on interrupts for T_PREEMPT
+-			beq-	exitFromVM						; Any true trap but T_MACHINE_CHECK exits us from the VM...
+ 
+ /* syscall exception might warp here if there's nothing left
+  * to do except generate a trap
+@@ -333,22 +327,12 @@ LEXT(shandler)										; System call handler
+ 			beq++	svecoff							; Vector off, do not save vrsave...
+ 			stw		r9,liveVRS(r25)					; Set the live value
+ ;
+-; 			Check if SCs are being redirected for the BlueBox or to VMM
++; 			Check if SCs are being redirected for the BlueBox
+ ;
+ 
+ svecoff:	lwz		r6,ACT_MACT_SPF(r13)			; Pick up activation special flags
+ 			mtcrf	0x40,r6							; Check special flags
+ 			mtcrf	0x01,r6							; Check special flags
+-			crmove	cr6_eq,runningVMbit				; Remember if we are in VMM
+-			bne++	cr6,sVMchecked					; Not running VM
+-			lwz		r18,spcFlags(r25)				; Load per_proc special flags
+-			rlwinm. r18,r18,0,FamVMmodebit,FamVMmodebit	; Is FamVMmodebit set?
+-			beq		sVMchecked						; Not in FAM
+-			cmpwi	r0,0x6004						; Is it vmm_dispatch syscall:
+-			bne		sVMchecked
+-			ld		r26,saver3(r4)				; Get the original syscall number
+-			cmpwi	cr6,r26,kvmmExitToHost			; vmm_exit_to_host request
+-sVMchecked:
+ 			bf++	bbNoMachSCbit,noassist			; Take branch if SCs are not redirected
+ 			ld		r26,ACT_MACT_BEDA(r13)			; Pick up the pointer to the blue box exception area
+ 			b		EXT(atomic_switch_syscall)		; Go to the assist...
+@@ -420,8 +404,6 @@ noassist:	cmplwi	r15,0x7000						; Do we have a fast path trap?
+ 			oris	r15,r15,SAVsyscall >> 16 		; Mark that it this is a syscall
+ 			cmplwi	r10,0x6000						; Is it the special ppc-only guy?
+ 			stw		r15,SAVflags(r30)				; Save syscall marker
+-			beq--	cr6,exitFromVM					; It is time to exit from alternate context...
+-			
+ 			beq--	ppcscall						; Call the ppc-only system call handler...
+ 
+ 			mr.		r0,r0							; What kind is it?
+@@ -1588,21 +1570,6 @@ checkassist:
+ 			btlr-	cr0_eq						; No assist if AST or not trap or not user state or trap not in range
+ 			b		EXT(atomic_switch_trap)		; Go to the assist...
+ 			
+-;
+-;			Virtual Machine Monitor 
+-;			Here is where we exit from the emulated context
+-;			Note that most registers get trashed here
+-;			R3 and R30 are preserved across the call and hold the activation
+-;			and savearea respectivily.
+-;			
+-
+-			.align	5
+-
+-exitFromVM:	mr		r30,r4						; Get the savearea
+-			mr		r3,r13						; Get the activation
+-			
+-			b		EXT(vmm_exit)				; Do it to it
+-			
+ 			.align	5
+ 			.globl	EXT(retFromVM)
+ 
+@@ -1749,30 +1716,7 @@ fckgo:		subi	r27,r27,1						; (TEST/DEBUG) Decrement thread count
+ 			li		r21,SAVvector					; (TEST/DEBUG) Make sure this is all vector
+ 			bl		versavetype						; (TEST/DEBUG) Check the chain			
+ 			
+-			lwz		r29,vmmControl(r24)				; (TEST/DEBUG) Get the virtual machine control blocks
+-			mr.		r29,r29							; (TEST/DEBUG) Are there any?
+-			beq+	fcknext							; (TEST/DEBUG) Nope, next thread...
+-			
+-			li		r22,kVmmMaxContextsPerThread	; (TEST/DEBUG) Get the number of control blocks	
+-			subi	r29,r29,vmmCEntrySize			; (TEST/DEBUG) Get running start	
+-			
+-fcknvmm:	subi	r22,r22,1						; (TEST/DEBUG) Do all of them
+-			mr.		r22,r22							; (TEST/DEBUG) Are we all done?
+-			addi	r29,r29,vmmCEntrySize			; (TEST/DEBUG) Get the next entry
+-			blt-	fcknext							; (TEST/DEBUG) Yes, check next thread...
+-			
+-			lwz		r23,vmmFlags(r29)				; (TEST/DEBUG) Get entry flags
+-			rlwinm.	r23,r23,0,0,0					; (TEST/DEBUG) Is this in use?
+-			beq+	fcknvmm							; (TEST/DEBUG) Not in use...
+-			
+-			lwz		r20,vmmFacCtx+FPUsave(r29)		; (TEST/DEBUG) Get regular floating point
+-			li		r21,SAVfloat					; (TEST/DEBUG) Make sure this is all floating point
+-			bl		versavetype						; (TEST/DEBUG) Check the chain			
+-			
+-			lwz		r20,vmmFacCtx+VMXsave(r29)		; (TEST/DEBUG) Get regular vector point
+-			li		r21,SAVvector					; (TEST/DEBUG) Make sure this is all vector
+-			bl		versavetype						; (TEST/DEBUG) Check the chain			
+-			b		fcknvmm							; (TEST/DEBUG) Get then vmm block...
++			b		fcknext							; (TEST/DEBUG) Check next thread...
+ 			
+ versavetype:
+ 			mr.		r20,r20							; (TEST/DEBUG) Chain done?
+--- a/osfmk/ppc/interrupt.c
++++ b/osfmk/ppc/interrupt.c
+@@ -126,9 +126,6 @@ struct savearea * interrupt(
+ 			if(thread->machine.qactTimer != 0) {	/* Is the timer set? */
+ 				if (thread->machine.qactTimer <= now) {	/* It is set, has it popped? */
+ 					thread->machine.qactTimer = 0;		/* Clear single shot timer */
+-					if((uintptr_t)thread->machine.vmmControl & ~1UL) {	/* Are there any virtual machines? */
+-						vmm_timer_pop(thread);			/* Yes, check out them out... */
+-					}
+ 				}
+ 			}
+ 
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -297,7 +297,7 @@ notDCache:	mtcrf	255,r13							; Restore CRs
+ .L_handler600:
+ 			mtsprg	2,r13							/* Save R13 */
+ 			mtsprg	3,r11							/* Save R11 */
+-			li		r11,T_ALIGNMENT|T_FAM			/* Set 'rupt code */
++			li		r11,T_ALIGNMENT				/* Set 'rupt code */
+ 			b		.L_exception_entry				/* Join common... */
+ 
+ /*
+@@ -308,7 +308,7 @@ notDCache:	mtcrf	255,r13							; Restore CRs
+ .L_handler700:
+ 			mtsprg	2,r13							; Save R13
+ 			mtsprg	3,r11							; Save R11			
+-			li		r11,T_PROGRAM|T_FAM				; Set program interruption code
++			li		r11,T_PROGRAM					; Set program interruption code
+ 			b		.L_exception_entry				; Join common...
+ 
+ /*
+@@ -426,7 +426,7 @@ notDCache:	mtcrf	255,r13							; Restore CRs
+ 			mfsprg	r11,2							; Get the feature flags
+ 			mtsprg	2,r13							; Save R13
+ 
+-			li		r11,T_TRACE|T_FAM				; Set interrupt code
++			li		r11,T_TRACE					; Set interrupt code
+ 			b		.L_exception_entry				; Join common...
+ 
+ /*
+@@ -507,7 +507,7 @@ VMXhandler:
+ 			mfsrr1	r11								; Get the interrupted MSR
+ 			oris	r11,r11,hi16(MASK(SRR1_PRG_ILL_INS))	; Say that the instruction is illegal
+ 			mtsrr1	r11								; Where a program interruption has it
+-			li		r11,T_PROGRAM|T_FAM				; Set program interruption code
++			li		r11,T_PROGRAM					; Set program interruption code
+ 			b		.L_exception_entry				; Join common...
+ 
+ 	
+@@ -637,7 +637,7 @@ hvIllegal:	mfspr	r13,hsrr0						; Get the address of the instruction
+ 			mtsrr0	r13								; Hand on the address
+ 			oris	r11,r11,hi16(MASK(SRR1_PRG_ILL_INS))	; Say that the instruction is illegal
+ 			mtsrr1	r11								; Hand on the MSR
+-			li		r11,T_PROGRAM|T_FAM				; Set program interruption code
++			li		r11,T_PROGRAM					; Set program interruption code
+ 			b		.L_exception_entry				; Join common...
+ 
+ ;
+@@ -816,7 +816,6 @@ EXT(exception_entry):
+  *      0x00007FF2 - User state only - thread info (32-bit mode)
+  *      0x00007FF3 - User state only - floating point / vector facility status
+  *      0x00007FF4 - Kernel only - loadMSR - not used on 64-bit machines
+- *      0x00006004 - vmm_dispatch (only some of which are UFTs)
+  *
+  * "scTable" is an array of 2-byte addresses, accessed using a 7-bit index derived from the syscall
+  * number as follows:
+@@ -871,10 +870,10 @@ scTable:                                            ; ABCD E
+ 			.short	WhoaBaby-baseR					; 0011 7  impossible combination
+ 
+ 			.short	WhoaBaby-baseR					; 0100 0  0x6000 is an impossible index (diagCall)
+-			.short	WhoaBaby-baseR					; 0100 1  0x6001 is an impossible index (vmm_get_version)
+-			.short	WhoaBaby-baseR					; 0100 2  0x6002 is an impossible index (vmm_get_features)
+-			.short	WhoaBaby-baseR					; 0100 3  0x6003 is an impossible index (vmm_init_context)
+-			.short	uftVMM-baseR					; 0100 4  0x6004 is vmm_dispatch (only some of which are UFTs)
++			.short	WhoaBaby-baseR					; 0100 1  0x6001 is an impossible index
++			.short	WhoaBaby-baseR					; 0100 2  0x6002 is an impossible index
++			.short	WhoaBaby-baseR					; 0100 3  0x6003 is an impossible index
++			.short	WhoaBaby-baseR					; 0100 4  0x6004 is an impossible index
+ 			.short	WhoaBaby-baseR					; 0100 5  0x6005 is an impossible index (bb_enable_bluebox)
+ 			.short	WhoaBaby-baseR					; 0100 6  0x6006 is an impossible index (bb_disable_bluebox)
+ 			.short	WhoaBaby-baseR					; 0100 7  0x6007 is an impossible index (bb_settaskenv)
+@@ -993,22 +992,6 @@ scTable:                                            ; ABCD E
+  *      sprg3 = holds caller's r11
+  */
+ 
+-;			Handle "vmm_dispatch" (0x6004), of which only some selectors are UFTs.
+-
+-uftVMM:
+-			mtctr	r13								; restore callers ctr
+-			lwz		r11,spcFlags(r11)				; get the special flags word from per_proc
+-			mfcr	r13								; save callers entire cr (we use all fields below)
+-			rlwinm	r11,r11,16,16,31				; Extract spcFlags upper bits
+-			andi.	r11,r11,hi16(runningVM|FamVMena|FamVMmode)
+-			cmpwi	cr0,r11,hi16(runningVM|FamVMena|FamVMmode)	; Test in VM FAM
+-			bne--	uftNormal80						; not eligible for FAM UFTs
+-			cmpwi	cr5,r3,kvmmResumeGuest			; Compare r3 with kvmmResumeGuest
+-			cmpwi	cr2,r3,kvmmSetGuestRegister		; Compare r3 with kvmmSetGuestRegister
+-			cror	cr1_eq,cr5_lt,cr2_gt			; Set true if out of VMM Fast syscall range
+-			bt--	cr1_eq,uftNormalFF				; Exit if out of range (the others are not UFTs)
+-			b		EXT(vmm_ufp)					; handle UFT range of vmm_dispatch syscall
+-
+ 			
+ ;			Handle blue box UFTs (syscalls -1 and -2).
+ 
+@@ -1355,7 +1338,7 @@ ctbail64:	mtcrf	0x80,r25						; Restore the used condition register field
+ 			mtctr	r13								; Restore the callers CTR
+ 			ld		r22,tempr3(r11)					; Restore work register
+ 			ld		r23,tempr4(r11)					; Restore work register
+-			li		r11,T_SYSTEM_CALL|T_FAM			; Set system code call
++			li		r11,T_SYSTEM_CALL				; Set system code call
+ 			b		extEntry64						; Go straight to the 64-bit code...
+ 
+ 
+@@ -1373,7 +1356,7 @@ uftNormal80:										; here with callers cr0 in r13
+ uftNormalSyscall:									; r13 = callers ctr
+ 			mtctr	r13								; restore ctr
+ uftNormalSyscall1:
+-			li		r11,T_SYSTEM_CALL|T_FAM			; this is a system call (and fall through)
++			li		r11,T_SYSTEM_CALL				; this is a system call (and fall through)
+ 
+ 
+ /*<><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><><>*/
+@@ -1462,27 +1445,10 @@ notspdo:
+ ;
+ ;			Remember, we are setting up CR6 with feature flags
+ ;
+-			andi.	r1,r11,T_FAM					; Check FAM bit
+ 	
+ 			stw		r3,saver3+4(r13)				; Save this one
+ 			stw		r4,saver4+4(r13)				; Save this one
+-			andc	r11,r11,r1						; Clear FAM bit
+-			beq+	noFAM							; Is it FAM intercept
+-			mfsrr1	r3								; Load srr1
+-			rlwinm.	r3,r3,0,MSR_PR_BIT,MSR_PR_BIT	; Are we trapping from supervisor state?
+-			beq+	noFAM							; From supervisor state
+-			lwz		r1,spcFlags(r2)					; Load spcFlags 
+-			rlwinm	r1,r1,1+FamVMmodebit,30,31		; Extract FamVMenabit and FamVMmodebit
+-			cmpwi	cr0,r1,2						; Check FamVMena set without FamVMmode
+-			bne+	noFAM							; Can this context be FAM intercept
+-			lwz		r4,FAMintercept(r2)				; Load exceptions mask to intercept
+-			srwi	r1,r11,2						; Divide r11 by 4
+-			lis		r3,0x8000						; Set r3 to 0x80000000
+-			srw		r1,r3,r1						; Set bit for current exception
+-			and.	r1,r1,r4						; And current exception with the intercept mask
+-			beq+	noFAM							; Is it FAM intercept
+-			b		EXT(vmm_fam_exc)
+-noFAM:
++
+ 			lwz		r1,pfAvailable(r2)				; Get the CPU features flags			
+ 			la		r3,saver8(r13)					; Point to line with r8-r11
+ 			mtcrf	0xE2,r1							; Put the features flags (that we care about) in the CR
+@@ -1885,24 +1851,6 @@ LEXT(extPatchP8Nap)									; This is patched to li r1,0 for POWER8, whose HID0
+ 			mfspr	r1,hid0							; Yes, this is a duplicate, keep it here
+ 			
+ eE64NoNap:	crnot	wasNapping,cr0_eq				; Remember if we were napping
+-			andi.	r1,r11,T_FAM					; Check FAM bit
+-			beq++	eEnoFAM							; Is it FAM intercept
+-			mfsrr1	r3								; Load srr1
+-			andc	r11,r11,r1						; Clear FAM bit
+-			rlwinm.	r3,r3,0,MSR_PR_BIT,MSR_PR_BIT	; Are we trapping from supervisor state?
+-			beq++	eEnoFAM							; From supervisor state
+-			lwz		r1,spcFlags(r2)					; Load spcFlags 
+-			rlwinm	r1,r1,1+FamVMmodebit,30,31		; Extract FamVMenabit and FamVMmodebit
+-			cmpwi	cr0,r1,2						; Check FamVMena set without FamVMmode
+-			bne++	eEnoFAM							; Can this context be FAM intercept
+-			lwz		r4,FAMintercept(r2)				; Load exceptions mask to intercept
+-			li		r3,0							; Clear
+-			srwi	r1,r11,2						; divide r11 by 4
+-			oris	r3,r3,0x8000					; Set r3 to 0x80000000
+-			srw		r1,r3,r1						; Set bit for current exception
+-			and.	r1,r1,r4						; And current exception with the intercept mask
+-			beq++	eEnoFAM							; Is it FAM intercept
+-			b		EXT(vmm_fam_exc)
+ 
+ 			.align	5
+ 
+@@ -2546,23 +2494,8 @@ opopop:
+ 			cmplwi	cr1,r11,T_IN_VAIN				; Was it handled?
+ 			rlwinm.	r4,r0,0,MSR_PR_BIT,MSR_PR_BIT	; Are we trapping from supervisor state?
+ 			beq++	cr1,EatRupt						; Yeah, just blast back to the user... 
+-			beq--	NoFamPf
+-			mfsprg	r2,0							; Get back per_proc
+-			lwz		r1,spcFlags(r2)					; Load spcFlags
+-            rlwinm	r1,r1,1+FamVMmodebit,30,31		; Extract FamVMenabit and FamVMmodebit
+-            cmpi	cr0,r1,2						; Check FamVMena set without FamVMmode
+-			bne--	cr0,NoFamPf
+-            lwz		r6,FAMintercept(r2)				; Load exceptions mask to intercept
+-			li		r5,0							; Clear
+-			srwi	r1,r11,2						; divide r11 by 4
+-            oris	r5,r5,0x8000					; Set r5 to 0x80000000
+-            srw		r1,r5,r1						; Set bit for current exception
+-            and.	r1,r1,r6						; And current exception with the intercept mask
+-            beq++	NoFamPf							; Is it FAM intercept
+-			bl		EXT(vmm_fam_pf)
+-			b		EatRupt
+-
+-NoFamPf:	andi.	r4,r0,lo16(MASK(MSR_RI))		; See if the recover bit is on
++
++			andi.	r4,r0,lo16(MASK(MSR_RI))		; See if the recover bit is on
+ 			beq++	PassUpTrap						; Not on, normal case...
+ ;
+ ;			Here is where we handle the "recovery mode" stuff.
+--- a/osfmk/ppc/pcb.c
++++ b/osfmk/ppc/pcb.c
+@@ -80,7 +80,6 @@
+ #include <ppc/Firmware.h>
+ #include <ppc/asm.h>
+ #include <ppc/thread.h>
+-#include <ppc/vmachmon.h>
+ #include <ppc/low_trace.h>
+ #include <ppc/lowglobals.h>
+ #include <ppc/fpu_protos.h>
+@@ -161,14 +160,6 @@ machine_switch_context(
+ 		}
+ 	}
+ 
+-	/*
+-	 * If old thread is running VM, save per proc userProtKey and FamVMmode spcFlags bits in the thread spcFlags
+- 	 * This bits can be modified in the per proc without updating the thread spcFlags
+-	 */
+-	if(old->machine.specFlags & runningVM) {
+-		old->machine.specFlags &=  ~(userProtKey|FamVMmode);
+-		old->machine.specFlags |= (ppinfo->spcFlags) & (userProtKey|FamVMmode);
+-	}
+ 	old->machine.specFlags &= ~OnProc;
+ 	new->machine.specFlags |= OnProc;
+ 
+@@ -179,17 +170,9 @@ machine_switch_context(
+ 	 * task map, but the map being used for a klcopyin/out.
+ 	 */
+ 
+-	if(new->machine.specFlags & runningVM) {			/* Is the new guy running a VM? */
+-		pmap_switch(new->machine.vmmCEntry->vmmPmap);	/* Switch to the VM's pmap */
+-		ppinfo->VMMareaPhys = new->machine.vmmCEntry->vmmContextPhys;
+-		ppinfo->VMMXAFlgs = new->machine.vmmCEntry->vmmXAFlgs;
+-		ppinfo->FAMintercept = new->machine.vmmCEntry->vmmFAMintercept;
+-	}
+-	else {												/* otherwise, we use the task's pmap */
+-		new_pmap = new->task->map->pmap;
+-		if ((old->task->map->pmap != new_pmap) || (old->machine.specFlags & runningVM)) {
+-			pmap_switch(new_pmap);						/* Switch if there is a change */
+-		}
++	new_pmap = new->task->map->pmap;
++	if (old->task->map->pmap != new_pmap) {
++		pmap_switch(new_pmap);						/* Switch if there is a change */
+ 	}
+ 
+ 	if(old->machine.umwSpace != invalSpace) {			/* Does our old guy have an active window? */
+@@ -455,10 +438,6 @@ machine_act_terminate(
+ 	if(act->machine.bbDescAddr) {							/* Check if the Blue box assist is active */
+ 		disable_bluebox_internal(act);						/* Kill off bluebox */
+ 	}
+-	
+-	if(act->machine.vmmControl) {							/* Check if VMM is active */
+-		vmm_tear_down_all(act);								/* Kill off all VMM contexts */
+-	}
+ }
+ 
+ void
+@@ -613,28 +592,12 @@ machine_stack_handoff(
+ 		}
+ 	}
+ 
+-	/*
+-	 * If old thread is running VM, save per proc userProtKey and FamVMmode spcFlags bits in the thread spcFlags
+- 	 * This bits can be modified in the per proc without updating the thread spcFlags
+-	 */
+-	if(old->machine.specFlags & runningVM) {			/* Is the current thread running a VM? */
+-		old->machine.specFlags &= ~(userProtKey|FamVMmode);
+-		old->machine.specFlags |= (ppinfo->spcFlags) & (userProtKey|FamVMmode);
+-	}
+ 	old->machine.specFlags &= ~OnProc;
+ 	new->machine.specFlags |= OnProc;
+ 
+-	if(new->machine.specFlags & runningVM) {	/* Is the new guy running a VM? */
+-		pmap_switch(new->machine.vmmCEntry->vmmPmap);	/* Switch to the VM's pmap */
+-		ppinfo->VMMareaPhys = new->machine.vmmCEntry->vmmContextPhys;
+-		ppinfo->VMMXAFlgs = new->machine.vmmCEntry->vmmXAFlgs;
+-		ppinfo->FAMintercept = new->machine.vmmCEntry->vmmFAMintercept;
+-	}
+-	else {											/* otherwise, we use the task's pmap */
+-		new_pmap = new->task->map->pmap;
+-		if ((old->task->map->pmap != new_pmap) || (old->machine.specFlags & runningVM)) {
+-			pmap_switch(new_pmap);
+-		}
++	new_pmap = new->task->map->pmap;
++	if (old->task->map->pmap != new_pmap) {
++		pmap_switch(new_pmap);
+ 	}
+ 
+ 	machine_set_current_thread(new);
+--- a/osfmk/ppc/status.c
++++ b/osfmk/ppc/status.c
+@@ -1138,9 +1138,9 @@ get_user_regs(
+ 	}
+ 	sv->save_cr	= 0;
+ 	sv->save_xer	= 0;
+-	sv->save_lr	= (uint64_t)FloatInit;
+-	sv->save_ctr	= (uint64_t)FloatInit;
+-	sv->save_srr0	= (uint64_t)FloatInit;
++	sv->save_lr	= ((unsigned long long *)&FloatInit)[0];
++	sv->save_ctr	= ((unsigned long long *)&FloatInit)[0];
++	sv->save_srr0	= ((unsigned long long *)&FloatInit)[0];
+ 	sv->save_srr1 = (uint64_t)MSR_EXPORT_MASK_SET;
+ 	if(task_has_64BitAddr(thread->task)) 
+ 		sv->save_srr1 |= (uint64_t)MASK32(MSR_SF) << 32;	/* If 64-bit task, force 64-bit mode */
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -776,7 +776,7 @@ pmap_steal_memory(
+ 		 *	XXX Logically, these mappings should be wired,
+ 		 *	but some pmap modules barf if they are.
+ 		 */
+-#if defined(__LP64__)
++#if defined(__LP64__) && !defined(__ppc__)	/* a hashed page table has no levels to make first */
+ 		pmap_pre_expand(kernel_pmap, vaddr);
+ #endif
+ 

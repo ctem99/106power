@@ -1,0 +1,55 @@
+The diagnostic calls, the performance counters and chud in 64 bits: addresses handed to another processor or up to a program are whole,
+and the kernel's own frames are walked by their width.
+--- a/osfmk/chud/ppc/chud_osfmk_callback_ppc.c
++++ b/osfmk/chud/ppc/chud_osfmk_callback_ppc.c
+@@ -526,7 +526,7 @@ kern_return_t chudxnu_cpusig_send(int otherCPU, uint32_t request)
+         __asm__ volatile("sync");	/* force to memory */
+ 
+         do {
+-            retval=cpu_signal(otherCPU, SIGPcpureq, CPRQchud, (uint32_t)&temp);
++            retval=cpu_signal(otherCPU, SIGPcpureq, CPRQchud, (uintptr_t)&temp);
+         } while(retval!=KERN_SUCCESS && (retries++)<16);
+     
+         if(retries>=16) {
+--- a/osfmk/chud/ppc/chud_thread_ppc.c
++++ b/osfmk/chud/ppc/chud_thread_ppc.c
+@@ -477,7 +477,7 @@ kern_return_t chudxnu_thread_get_callstack64(	thread_t thread,
+ 
+     supervisor = SUPERVISOR_MODE(sv->save_srr1);
+     if(supervisor) {
+-		is64Bit = FALSE; /* XXX assuming task is always 32-bit */
++		is64Bit = (sizeof(long) == sizeof(uint64_t));
+     } else {
+ 		is64Bit = chudxnu_is_64bit_task(task);
+     }
+--- a/osfmk/ppc/Diagnostics.c
++++ b/osfmk/ppc/Diagnostics.c
+@@ -238,7 +238,7 @@ int diagCall(struct savearea *save) {
+ 		case dgtest:
+ 		
+ 			kprintf("Trying to hang\n");
+-			baddr = (unsigned *)((unsigned)&baddr | 1); /* Make an odd address */
++			baddr = (unsigned *)((uintptr_t)&baddr | 1); /* Make an odd address */
+ 			__asm__ volatile("lwarx r2,0,%0" : : "r" (baddr));
+ 			kprintf("Didn't hang\n");
+ 
+@@ -387,7 +387,7 @@ int diagCall(struct savearea *save) {
+ 					}
+ 				}
+ 				else {									/* Otherwise, tell the other processor */
+-					(void)cpu_signal(sarea.scomcpu, SIGPcpureq, CPRQscom ,(unsigned int)&sarea);	/* Ask him to do this */
++					(void)cpu_signal(sarea.scomcpu, SIGPcpureq, CPRQscom ,(uintptr_t)&sarea);	/* Ask him to do this */
+ 					(void)hw_cpu_sync((unsigned int*)&sarea.scomstat, LockTimeOut);	/* Wait for the other processor to get its temperature */
+ 				}
+ 			}
+--- a/osfmk/ppc/hw_perfmon.c
++++ b/osfmk/ppc/hw_perfmon.c
+@@ -916,7 +916,7 @@ int perfmon_handle_pmi(struct savearea *ssp)
+ 	for(curPMC=0; curPMC<MAX_CPUPMC_COUNT; curPMC++) {
+ 		if(thread->machine.pcb->save_pmc[curPMC] & 0x80000000) {
+ 			if(thread->machine.pmcovfl[curPMC]==0xFFFFFFFF && (thread->machine.perfmonFlags & PERFMONFLAG_BREAKPOINT_FOR_PMI)) {
+-				doexception(EXC_BREAKPOINT, EXC_PPC_PERFMON, (unsigned int)ssp->save_srr0); // pass up a breakpoint exception
++				doexception(EXC_BREAKPOINT, EXC_PPC_PERFMON, ssp->save_srr0); // pass up a breakpoint exception
+ 				return KERN_SUCCESS;
+ 			} else {
+ 				thread->machine.pmcovfl[curPMC]++;
