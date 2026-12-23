@@ -1,0 +1,20 @@
+From: 106power
+Subject: [PATCH] gallium: the r300-model target
+
+Origin: 106power P36
+Applies to: Mesa 26.2.4 (https://archive.mesa3d.org/mesa-26.2.4.tar.xz), MIT licence, after Firebrand's patches
+
+The test program of targets/r300-model, r300 without a window system.
+---
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -270,6 +270,9 @@
+ # made by that project's scripts/build-mesa.sh.
+ if get_option('rdn')
+   subdir('winsys/rdn')
+   subdir('frontends/rdn')
+   subdir('targets/rdn')
++  if with_gallium_r300
++    subdir('targets/r300-model')
++  endif
+ endif

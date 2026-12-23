@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Wed, 23 Dec 2026 12:33:01 +0300
+Subject: [PATCH 1/2] BootX: boot arguments of revision 2
+
+The boot_args of the kernel's own header (pexpert/pexpert/ppc/boot.h) are
+of revision 2 and end with exdata and exdatalen: in xnu-1456.1.26, and in
+xnu-1228.15.4 of 10.5.8 before it. BootX-81 passes revision 1, whose
+structure ends at topOfKernelData, so a kernel that looks at the two fields
+reads what lies behind it. BootX has no such data: both are 0.
+
+No kernel tried tells the revisions apart: _ppc_vm_init of 10A190's
+(xnu-1346.7) reads Version alone, and Apple's BootX of 10A96 passes
+revision 1 too. The change makes the structure the one the header declares.
+---
+ bootx.tproj/include.subproj/boot_args.h | 4 +++-
+ bootx.tproj/sl.subproj/main.c           | 2 ++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/bootx.tproj/include.subproj/boot_args.h b/bootx.tproj/include.subproj/boot_args.h
+index 5bc4f3b..8faa3a8 100644
+--- a/bootx.tproj/include.subproj/boot_args.h
++++ b/bootx.tproj/include.subproj/boot_args.h
+@@ -55,7 +55,7 @@ typedef struct DRAMBank DRAMBank, *DRAMBankPtr;
+ 
+ // Boot argument structure - passed into kernel at boot time.
+ 
+-#define kBootArgsRevision (1)
++#define kBootArgsRevision (2)
+ #define kBootArgsVersion1 (1)
+ #define kBootArgsVersion2 (2)
+ 
+@@ -71,6 +71,8 @@ struct boot_args {
+   void           *deviceTreeP;            /* Base of flattened device tree */
+   unsigned long  deviceTreeLength;        /* Length of flattened tree */
+   unsigned long  topOfKernelData;         /* Last address of kernel data area*/
++  void           *exdata;                 /* Not used by BootX: 0 */
++  unsigned long  exdatalen;               /* Not used by BootX: 0 */
+ };
+ typedef struct boot_args boot_args, *boot_args_ptr;
+ 
+diff --git a/bootx.tproj/sl.subproj/main.c b/bootx.tproj/sl.subproj/main.c
+index 4ad9b72..ee8319d 100644
+--- a/bootx.tproj/sl.subproj/main.c
++++ b/bootx.tproj/sl.subproj/main.c
+@@ -854,6 +854,8 @@ static long SetUpBootArgs(void)
+   args->Revision = kBootArgsRevision;
+   args->Version = kBootArgsVersion1;
+   args->machineType = 0;
++  args->exdata = 0;
++  args->exdatalen = 0;
+   
+   // Check the Keyboard for 'cmd-s' and 'cmd-v'
+   UpdateKeyMap();

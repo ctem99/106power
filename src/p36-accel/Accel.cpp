@@ -166,9 +166,10 @@ bool org_106power_Accel::displayFound(void *target, void *, IOService *service)
 		return true;
 	framebuffer->retain();
 	me->fFramebuffer = framebuffer;
-	me->readScreen();
 	me->announce(true);
+	/* first told of changes, then read: the window server may be opening the display now */
 	me->fModeNotifier = framebuffer->addFramebufferNotification(&org_106power_Accel::displayChanged, me, 0);
+	me->readScreen();
 	return true;
 }
 
@@ -250,6 +251,9 @@ void org_106power_Accel::readScreen()
 
 bool org_106power_Accel::screen(AccelPixels *pixels, UInt32 *width, UInt32 *height)
 {
+	/* a display that had no mode yet when it was found */
+	if (!fScreenWidth && fFramebuffer && !fStopping)
+		readScreen();
 	IOLockLock(fScreenLock);
 	*pixels = fScreen;
 	*width = fScreenWidth;
