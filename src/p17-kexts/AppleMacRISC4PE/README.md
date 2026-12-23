@@ -11,7 +11,7 @@ The kext keeps the identifier of Apple's kext and replaces it in the driver pack
 | Command | Result |
 |---|---|
 | `build.sh -H <headers> -o <folder> [-j <jobs>]` | `AppleMacRISC4PE.kext` for ppc. `<headers>` is the folder of the Kernel.framework headers |
-| `build.sh -6 -o <folder>` | Objects of a trial compile for ppc64 against the headers of xnu-1504.15.3. This mode makes no kext |
+| `build.sh -K <headers> -o <folder> [-j <jobs>]` | `AppleMacRISC4PE.kext` for ppc64. `<headers>` is the folder `EXPORT_HDRS` of the 64-bit kernel, which `src/p20-xnu/build.sh` builds |
 
 `build.sh` exports the source from Apple's repository at each build and applies the patches in the order of their names.
 
