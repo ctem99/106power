@@ -1,0 +1,259 @@
+From: 106power
+Subject: [PATCH] ppc-mac-gpu: no endian swap on the card's own memory
+
+Origin: 106power P36
+
+RB3D_COLORPITCH's COLORENDIAN (bits 20:19) and TX_OFFSET's ENDIAN_SWAP (bits
+1:0) name a swap within each dword: none, the bytes of its halfwords, all its
+bytes, its halfwords (AMD, Radeon R3xx 3D Register Reference Guide, revision
+1.0, pages 13 and 56). The model applied them to every buffer. The Guide does
+not say where the swap takes place; what Leopard's driver writes does. It
+renders a buffer of four 16-bit channels in the card's memory with
+COLORENDIAN 1, and samples the same bytes with ENDIAN_SWAP 0 when it draws
+into the card's memory, with 1 when it draws into the guest's. All three are
+right only when neither field acts on the card's own memory.
+
+With COLORENDIAN 1 applied, the two halfwords of each dword of a 64-bit pixel
+lay exchanged for the pass that reads them: red with green, blue with alpha.
+Core Image's blur has such an intermediate buffer. 32-bit pixels were right by
+chance: their COLORENDIAN 2 equals the order in which the model keeps VRAM,
+dwords byte-reversed, as the CPU sees them through the swapping aperture.
+
+Colour buffers in VRAM are now always written in that order: dwords for pixels
+of 32 bits and more, halfwords for 16 bits. The same holds for the CMASK clear
+and the multisample resolve, and textures in VRAM are read without a swap.
+Textures in the guest's memory are brought into VRAM's order when they are
+copied, by the swap ENDIAN_SWAP names; for 32-bit texels that lay the wrong
+way round before.
+---
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -2650,6 +2650,30 @@
+ }
+ 
+ /*
++ * Reorder n bytes between the guest's memory and VRAM's order, in place (it
++ * is its own inverse).  COLORENDIAN (RB3D_COLORPITCH 20:19) and ENDIAN_SWAP
++ * (TX_OFFSET 1:0) say how the card swaps each dword of a colour buffer or
++ * texture it reaches over the bus: 0 not, 1 the bytes of each halfword,
++ * 2 the bytes of the dword, 3 its halfwords (AMD, R3xx 3D Register Reference
++ * Guide, pages 13 and 56).  They have no effect on the card's own memory:
++ * Apple's driver renders a 64-bit buffer in VRAM with COLORENDIAN 1 and
++ * samples the same bytes with ENDIAN_SWAP 0, and with 1 only when it draws
++ * into the guest's memory.
++ *
++ * VRAM keeps elements of 32 bits and more as byte-reversed dwords (the CPU's
++ * view through the swapping aperture), of 16 bits as big-endian halfwords,
++ * of 8 bits as they are.  unit is the element's size, 4 for anything larger.
++ */
++static void r300_ram_order(uint8_t *p, size_t n, unsigned unit, unsigned swap)
++{
++    unsigned mode = (swap & 3) ^ (unit >= 4 ? 2 : unit == 2 ? 1 : 0);
++
++    for (size_t i = 0; mode && i + 4 <= n; i += 4) {
++        stl_le_p(p + i, r300_swap_mode(ldl_le_p(p + i), mode));
++    }
++}
++
++/*
+  * ZB_ZPASS_DATA / ZB_ZPASS_ADDR (occlusion queries).  Writing DATA sets
+  * the Z-pass counter; writing ADDR stores it at that GPU address, in the
+  * depth buffer's endian mode, for the pipes SU_REG_DEST selects.  The
+@@ -2745,7 +2769,7 @@
+  * colour buffer's CMASK tiles cleared and fills them with
+  * RB3D_COLOR_CLEAR_VALUE (ARGB) as it next reads them.  No CMASK is kept
+  * here, so the clear goes straight into colour buffer 0, over the scissor
+- * height (all of its samples), in the buffer's COLOR_ENDIAN order.  Apple's GL driver clears a
++ * height (all of its samples), in VRAM's order.  Apple's GL driver clears a
+  * window's back buffer this way each frame (Chess).
+  */
+ static void r300_cmask_clear(PPCMacGPUState *s)
+@@ -2753,7 +2777,7 @@
+     uint32_t fb_base = (s->regs.mc_fb_location & 0xFFFF) << 16;
+     uint32_t off = r300_reg(s->r3, 0x4E28) & ~0x1Fu;
+     uint32_t pitch = r300_reg(s->r3, 0x4E38);
+-    uint32_t cf = (pitch >> 21) & 0xF, endian = (pitch >> 19) & 3;
++    uint32_t cf = (pitch >> 21) & 0xF;
+     uint32_t rows = (r300_reg(s->r3, 0x43E4) >> 13) & 0x1FFF;
+     uint32_t v = r300_reg(s->r3, 0x4E14);
+     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+@@ -2784,10 +2808,9 @@
+     }
+     r200_vram_access(s, off, off + bpr * rows, true, 8);
+     if (bpp == 4) {
+-        r200_pattern_fill(vram + off, bpr * rows, r300_swap_mode(v, endian), 4);
++        r200_pattern_fill(vram + off, bpr * rows, bswap32(v), 4);
+     } else {
+-        r200_pattern_fill(vram + off, bpr * rows,
+-                          endian == 1 || endian == 2 ? bswap16(v) : v, 2);
++        r200_pattern_fill(vram + off, bpr * rows, bswap16(v), 2);
+     }
+     memory_region_set_dirty(&s->vram, off, bpr * rows);
+     static int logged;
+@@ -3051,11 +3074,7 @@
+         static float degamma[256];
+         static uint8_t regamma[4096];
+         bool gamma = ctl & 2, alpha_avg = ctl & 4;
+-        /* The byte alpha lands in: the ARGB dword in COLOR_ENDIAN order,
+-         * stored little-endian (as 3D_CLEAR_CMASK writes it). */
+-        uint32_t amask = r300_swap_mode(0xFF000000u,
+-                                        (r300_reg(s->r3, 0x4E38) >> 19) & 3);
+-        int ab = ctz32(amask) / 8;
++        const int ab = 0;       /* alpha's byte: VRAM holds ARGB big-endian */
+ 
+         if (gamma && degamma[255] == 0.0f) {
+             for (int i = 0; i < 256; i++) {
+@@ -3283,6 +3302,9 @@
+             pkt.uniforms.tex_info[t][0] = 0;
+             continue;
+         }
++        r300_ram_order(td->host_data, tlen, td->kind == R300_TEXK_R8 ? 1 :
++                       td->kind == R300_TEXK_RG8 || td->kind == R300_TEXK_CONVERT16 ? 2 : 4,
++                       td->endian);
+         static bool said;
+         if (!said) {
+             said = true;
+--- a/hw/display/r300/r300_draw.c
++++ b/hw/display/r300/r300_draw.c
+@@ -493,8 +493,10 @@
+     for (int n = 0; n < 4; n++) {
+         u->out_sel[n] = (outfmt >> (8 + 2 * n)) & 3;
+     }
+-    u->rt_swap32 = ((r300_reg(st, RB3D_COLORPITCH0) >> 19) & 3) == 2;
+-    u->rt_endian = (r300_reg(st, RB3D_COLORPITCH0) >> 19) & 3;
++    /* Always the order of VRAM's pixels: COLORENDIAN is for buffers in the
++     * guest's memory, which the device reorders (r300_ram_order). */
++    u->rt_swap32 = 1;
++    u->rt_endian = 2;
+     u->clip_rule = r300_reg(st, SC_CLIP_RULE) & 0xFFFF;
+     for (int i = 0; i < 4; i++) {
+         uint32_t tl = r300_reg(st, SC_CLIPRECT_TL_0 + 8 * i);
+@@ -676,7 +678,7 @@
+             break;
+         case 0xC:                       /* W8Z8Y8X8 */
+             /* VRAM holds the guest CPU's big-endian words (see r300_tex). */
+-            t->kind = R300_TEXK_RGBA8; bpp = 4; decode = (off & 3) == 0;
++            t->kind = R300_TEXK_RGBA8; bpp = 4; decode = 1;
+             break;
+         /* The card hands the shader DXT1 texels as B,G,R,A and DXT3/5 as
+          * A,B,G,R (Tiger's swizzles R=Z,G=Y,B=X and R=W,G=Z,B=Y,A=X);
+@@ -1549,10 +1551,6 @@
+     pkt->rt_format = (pitch_reg >> 21) & 0xF;
+     pkt->rt_view = r300_cb_view(pkt->rt_format, r300_reg(st, US_OUT_FMT_0),
+                                 &pkt->rt_bpp);
+-    if ((pkt->rt_bpp == 1 && (pitch_reg >> 19) & 3) ||
+-        (pkt->rt_bpp == 2 && ((pitch_reg >> 19) & 3) >= 2)) {
+-        pkt->warn |= R300_WARN_RTFMT;   /* swap across pixels: not done */
+-    }
+     if (pkt->rt_view == R300_RTV_NONE) {
+         pkt->warn |= R300_WARN_RTFMT;
+         *err = "colour buffer format not supported";
+@@ -2104,25 +2102,16 @@
+         }
+         /*
+          * Blocks are little-endian words to the card.  VRAM holds the
+-         * big-endian CPU's view (GART copies the other side of the
+-         * aperture), and the card's dword is the TX_OFFSET endian swap of
+-         * that, as r300_texel does for shader-decoded formats: with no
+-         * swap, every word is byte-reversed.  (Doom 3 on Tiger: untouched
+-         * blocks decode to coloured speckle, reversed ones to the art.)
++         * big-endian CPU's view (the device brings copies of the guest's
++         * memory into the same order), so every word is byte-reversed, as
++         * r300_texel does for shader-decoded formats.  (Doom 3 on Tiger:
++         * untouched blocks decode to coloured speckle, reversed ones to
++         * the art.)
+          */
+         for (size_t i = 0; i < (size_t)bw * bh * bs; i += 4) {
+-            uint32_t l, v;
+-            memcpy(&l, out + i, 4);
+-            if (td->host_data) {
+-                l = __builtin_bswap32(l);
+-            }
+-            v = __builtin_bswap32(l);                       /* the BE value */
+-            switch (td->endian & 3) {
+-            case 1: v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu); break;
+-            case 2: v = __builtin_bswap32(v); break;
+-            case 3: v = (v << 16) | (v >> 16); break;
+-            default: break;
+-            }
++            uint32_t v;
++            memcpy(&v, out + i, 4);
++            v = __builtin_bswap32(v);
+             memcpy(out + i, &v, 4);
+         }
+         return out;
+--- a/hw/display/r300/r300_us.c
++++ b/hw/display/r300/r300_us.c
+@@ -290,8 +290,9 @@
+     if (!tex_is_float(fmt)) {
+         filt |= (((f0 >> 9) & 3) != 1 ? 1 : 0) | (((f0 >> 11) & 3) != 1 ? 2 : 0);
+     }
+-    snprintf(buf, len, "0x%xu, %uu, %uu, 0x%xu, %s", fmt, r300_tex_raw_bpp(fmt),
+-             r300_reg(st, TX_OFFSET_0 + 4 * unit) & 3, filt,
++    /* No swap: VRAM is read in the card's own order whatever ENDIAN_SWAP
++     * says, and the device reorders copies of the guest's memory. */
++    snprintf(buf, len, "0x%xu, %uu, 0u, 0x%xu, %s", fmt, r300_tex_raw_bpp(fmt), filt,
+              (f1 >> 22) & 1 ? "true" : "false");
+ }
+ 
+@@ -1131,12 +1132,15 @@
+  * Colour buffer k's pixel type (r300_cbK_t) and its conversions to and
+  * from the blender's colour (r300_cb_view).  Target A reads its channel
+  * selects and swap from the uniforms; B-D have them folded into the text.
++ * The swap is VRAM's: pixels of 32 bits and more lie there as byte-reversed
++ * dwords, pixels of 16 bits as big-endian halfwords, whatever COLORENDIAN
++ * says (it orders a buffer in the guest's memory, see r300_ram_order).
+  * fbinK is the buffer as it was (a framebuffer-fetch input attachment).
+  */
+ static void us_emit_cb(R300Sb *sb, const R300State *st, unsigned k)
+ {
+     uint32_t pitch = r300_reg(st, RB3D_COLORPITCH0 + 4 * k);
+-    uint32_t cf = (pitch >> 21) & 0xF, e = (pitch >> 19) & 3;
++    uint32_t cf = (pitch >> 21) & 0xF, e = 2;
+     uint32_t ofr = r300_us_out_fmt(st, k), of = ofr & 0x1F;
+     uint32_t bpp, view = r300_cb_view(cf, of, &bpp);
+     bool sg[4];
+@@ -1153,7 +1157,7 @@
+     } else {
+         snprintf(sel, sizeof(sel), "uvec4(%uu, %uu, %uu, %uu)", (ofr >> 8) & 3,
+                  (ofr >> 10) & 3, (ofr >> 12) & 3, (ofr >> 14) & 3);
+-        snprintf(swap, sizeof(swap), "%uu", e == 2);
++        snprintf(swap, sizeof(swap), "1u");
+     }
+     for (int n = 0; n < 4; n++) {
+         sg[n] = (ofr >> (16 + n)) & 1;
+@@ -1175,12 +1179,12 @@
+      * attachment's input and output types to agree. */
+     pad = view == R300_RTV_RG32U ? "uvec4(x, 0u, 0u)" : view == R300_RTV_RGBA32U ? "(x)"
+                                  : "uvec4(x, 0u, 0u, 0u)";
+-    r300_sb_printf(sb, "// colour buffer %u: format %u, US_OUT_FMT %08x, endian %u, %u bytes\n"
++    r300_sb_printf(sb, "// colour buffer %u: format %u, US_OUT_FMT %08x, %u bytes\n"
+                    "#define r300_cb%u_t %s\n#define r300_cb%u_o uvec4\n#define R300_CB%u_OUT(x) %s\n"
+                    "#define R300_CB%u_CLAMP %s\n#define R300_CB%u_BLEND %s\n"
+                    "layout(input_attachment_index = %u, set = 0, binding = %u) uniform usubpassInput fbin%u;\n"
+                    "#define R300_FB%u_LOAD subpassLoad(fbin%u)%s\n",
+-                   k, cf, ofr, e, bpp, k, type, k, k, pad, k, fp ? "false" : "true",
++                   k, cf, ofr, bpp, k, type, k, k, pad, k, fp ? "false" : "true",
+                    k, blend ? "true" : "false", k, R300_BIND_FB0 + k, k, k, k, load);
+ 
+     /* The card's word(s): swaps are their own inverse. */
+@@ -1188,8 +1192,7 @@
+     if (bpp == 1) {
+         snprintf(swb, sizeof(swb), "uint w = fb;");
+     } else if (bpp == 2) {
+-        snprintf(swb, sizeof(swb), "%s", e == 1 || e == 2 ?
+-                 "uint w = ((fb >> 8) & 0xffu) | ((fb & 0xffu) << 8);" : "uint w = fb & 0xffffu;");
++        snprintf(swb, sizeof(swb), "uint w = ((fb >> 8) & 0xffu) | ((fb & 0xffu) << 8);");
+     } else if (bpp == 4) {
+         snprintf(swb, sizeof(swb), "uint w = r300_cswap(fb, %uu);", e);
+     } else if (bpp == 8) {
+@@ -1285,8 +1288,7 @@
+     if (bpp == 1) {
+         snprintf(back, sizeof(back), "return w & 0xffu;");
+     } else if (bpp == 2) {
+-        snprintf(back, sizeof(back), "%s", e == 1 || e == 2 ?
+-                 "return ((w >> 8) & 0xffu) | ((w & 0xffu) << 8);" : "return w & 0xffffu;");
++        snprintf(back, sizeof(back), "return ((w >> 8) & 0xffu) | ((w & 0xffu) << 8);");
+     } else if (bpp == 4) {
+         snprintf(back, sizeof(back), "return r300_cswap(w, %uu);", e);
+     } else if (bpp == 8) {

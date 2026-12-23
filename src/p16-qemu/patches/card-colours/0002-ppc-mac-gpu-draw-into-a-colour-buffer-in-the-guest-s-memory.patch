@@ -1,0 +1,313 @@
+From: 106power
+Subject: [PATCH] ppc-mac-gpu: draw into a colour buffer in the guest's memory
+
+Origin: 106power P36
+
+Leopard's OpenGL reads pixels back (glReadPixels, glGetTexImage) by drawing
+the buffer or texture into a colour buffer in the guest's memory, which
+RB3D_COLOROFFSET0 names by an address in the GART aperture. The model dropped
+such a draw, "colour buffer outside VRAM", and the program found zeros.
+
+The renderers draw into the buffer that holds VRAM. It gets room behind VRAM,
+which the guest does not see. The rows the scissor leaves are copied there
+from the guest's pages, the draw is made and waited for, and the dwords it
+changed go back to the guest's pages before the ring goes on. On the way
+COLORENDIAN acts: this memory is reached over the bus, and the driver sets the
+field to the byte order of the format the program asked for.
+
+Colour buffer A alone is handled, without multisampling; others are dropped
+with the message, as before.
+---
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -3118,9 +3118,117 @@
+     }
+ }
+ 
++/*
++ * A colour buffer in the guest's memory, reached through the GART.  Apple's
++ * GL driver reads pixels back (glReadPixels, glGetTexImage) by drawing the
++ * buffer or texture into such a one.  The renderers draw into VRAM's buffer
++ * only, so the rows the scissor leaves are copied into the room behind VRAM,
++ * drawn on there, and what the draw changed is written back.
++ */
++/* The largest: 2560 x 2560 pixels (the scissor's limit) of 128 bits. */
++#define R300_RAM_ROOM (2560ull * 2560 * 16)
++
++typedef struct R300RamTarget {
++    uint32_t addr;              /* GPU address of the buffer */
++    uint32_t bpr, unit, swap;   /* bytes per row, element size, COLORENDIAN */
++    uint32_t x0, x1, y0, y1;    /* the part drawn on: bytes in a row, rows */
++    uint8_t *before;            /* that part as loaded */
++} R300RamTarget;
++
++static bool r300_ram_target(PPCMacGPUState *s, R300DrawPacket *pkt,
++                            R300RamTarget *rt)
++{
++    uint8_t *room = (uint8_t *)memory_region_get_ram_ptr(&s->vram) + s->vram_size;
++    uint32_t len;
++    bool any = false;
++
++    rt->addr = pkt->rt_gpu_addr;
++    rt->bpr = pkt->rt_pitch * pkt->rt_bpp;
++    rt->unit = MIN(pkt->rt_bpp, 4);
++    rt->swap = (r300_reg(s->r3, 0x4E38) >> 19) & 3;
++    rt->x0 = ROUND_DOWN(pkt->scissor[0] * pkt->rt_bpp, 4);
++    rt->x1 = MIN(ROUND_UP(pkt->scissor[2] * pkt->rt_bpp, 4), rt->bpr);
++    rt->y0 = pkt->scissor[1];
++    rt->y1 = pkt->rt_height;
++    if (!s->metal_vram_ptr || !s->renderer || !s->renderer->draw_r300 ||
++        !s->renderer->flush_r200 || pkt->aa_samples > 1 || pkt->num_cb > 1 ||
++        (uint64_t)rt->bpr * rt->y1 > R300_RAM_ROOM ||
++        rt->x0 >= rt->x1 || rt->y0 >= rt->y1) {
++        return false;
++    }
++    len = rt->x1 - rt->x0;
++    rt->before = g_malloc0((size_t)len * (rt->y1 - rt->y0));
++    for (uint32_t y = rt->y0; y < rt->y1; y++) {
++        uint8_t *b = rt->before + (size_t)(y - rt->y0) * len;
++        /* Rows beyond the buffer's end may have no memory: nothing is
++         * drawn there, or it is lost, as on the card. */
++        if (r300_read_raw(s, rt->addr + y * rt->bpr + rt->x0, b, len)) {
++            any = true;
++            r300_ram_order(b, len, rt->unit, rt->swap);
++        }
++        memcpy(room + (size_t)y * rt->bpr + rt->x0, b, len);
++    }
++    if (!any) {
++        g_free(rt->before);
++        return false;
++    }
++    s->r3_room_loaded = (uint64_t)rt->bpr * rt->y1;
++    pkt->rt_gpu_addr = s->vram_size;
++    return true;
++}
++
++/* Bytes to the guest's memory at a GPU address, as given. */
++static void r300_ram_write(PPCMacGPUState *s, uint32_t gpu_addr,
++                           const uint8_t *p, uint32_t len)
++{
++    while (len) {
++        uint32_t n = MIN(len, 0x1000 - (gpu_addr & 0xFFF));
++        hwaddr phys;
++
++        if (ppc_mac_gpu_agp_translate(s, gpu_addr, &phys) ||
++            ppc_mac_gpu_gart_translate(s, gpu_addr, &phys)) {
++            address_space_write(pci_get_address_space(&s->pci), phys,
++                                MEMTXATTRS_UNSPECIFIED, p, n);
++        }
++        gpu_addr += n;
++        p += n;
++        len -= n;
++    }
++}
++
++/* After the draw: the changed dwords of each row go back to the guest. */
++static void r300_ram_target_done(PPCMacGPUState *s, R300RamTarget *rt, bool drawn)
++{
++    uint8_t *room = (uint8_t *)memory_region_get_ram_ptr(&s->vram) + s->vram_size;
++    uint32_t len = rt->x1 - rt->x0;
++
++    if (drawn) {
++        s->renderer->flush_r200(s->renderer_opaque);
++    }
++    for (uint32_t y = rt->y0; drawn && y < rt->y1; y++) {
++        uint8_t *p = room + (size_t)y * rt->bpr + rt->x0;
++        const uint8_t *b = rt->before + (size_t)(y - rt->y0) * len;
++        uint32_t lo = 0, hi = len;
++
++        while (lo < hi && !memcmp(p + lo, b + lo, 4)) {
++            lo += 4;
++        }
++        while (hi > lo && !memcmp(p + hi - 4, b + hi - 4, 4)) {
++            hi -= 4;
++        }
++        if (lo < hi) {
++            r300_ram_order(p + lo, hi - lo, rt->unit, rt->swap);
++            r300_ram_write(s, rt->addr + y * rt->bpr + rt->x0 + lo, p + lo, hi - lo);
++        }
++    }
++    g_free(rt->before);
++}
++
+ static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+                         uint32_t body_dw, const R300Indices *idx)
+ {
++    R300RamTarget ram;
++    bool in_ram = false;
+     R300DrawPacket pkt;
+     const char *err;
+     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+@@ -3267,9 +3375,12 @@
+     uint32_t ns = pkt.aa_samples;
+     if (!r300_to_vram(s, &pkt.rt_gpu_addr,
+                       (uint64_t)pkt.rt_pitch * pkt.rt_bpp * pkt.rt_height * ns)) {
+-        r300_warn_once("colour buffer outside VRAM", NULL);
+-        r300_draw_free(&pkt);
+-        return;
++        in_ram = !(r300_reg(s->r3, 0x4E88) & 1) && r300_ram_target(s, &pkt, &ram);
++        if (!in_ram) {
++            r300_warn_once("colour buffer outside VRAM", NULL);
++            r300_draw_free(&pkt);
++            return;
++        }
+     }
+     /* Render targets B-D (multiple render targets / multiwrites) */
+     for (uint32_t k = 1; k < pkt.num_cb; k++) {
+@@ -3418,7 +3529,7 @@
+         }
+         s->r3_cb_aa_off = pkt.rt_gpu_addr;
+         s->r3_cb_aa_ns = ns;
+-    } else if (s->r3_cb_aa_off == pkt.rt_gpu_addr) {
++    } else if (!in_ram && s->r3_cb_aa_off == pkt.rt_gpu_addr) {
+         s->r3_cb_aa_ns = 1;
+     }
+     if (s->renderer && s->renderer->draw_r300) {
+@@ -3436,12 +3547,19 @@
+             sync_each = getenv("R300_SYNC") != NULL;   /* debug: no batching */
+         }
+         r200_rate.gpu_vs += pkt.vs_glsl != NULL;
+-        int rr = s->renderer->draw_r300(s->renderer_opaque, vram, s->vram_size, &pkt);
++        int rr = s->renderer->draw_r300(s->renderer_opaque, vram, s->vram_size +
++                                        (in_ram ? R300_RAM_ROOM : 0), &pkt);
++        if (in_ram) {
++            r300_ram_target_done(s, &ram, rr >= 0);
++        }
+         if (s->r3_dump && g_r300_arm_rt && pkt.rt_gpu_addr == g_r300_arm_rt) {
+             fprintf(s->r3_dump, "   renderer -> %d\n", rr);
+         }
+         if (rr < 0) {
+             r300_warn_once("renderer rejected a draw", NULL);
++        } else if (in_ram) {
++            r200_rate.draws++;          /* nothing of VRAM changed */
++            r200_perf.draws++;
+         } else {
+             if (sync_each && s->renderer->flush_r200) {
+                 s->renderer->flush_r200(s->renderer_opaque);
+@@ -12397,6 +12515,12 @@
+         }
+     }
+     g_free(snap);
++    /* What r300_ram_target loaded behind VRAM is a CPU write as well. */
++    for (uint64_t p = s->vram_size / pg; s->r3_room_loaded && p < npages &&
++         p * pg < s->vram_size + s->r3_room_loaded; p++) {
++        set_bit(p, bitmap);
++    }
++    s->r3_room_loaded = 0;
+ }
+ 
+ static void ppc_mac_gpu_realize(PCIDevice *dev, Error **errp)
+@@ -12479,7 +12603,7 @@
+ #ifdef CONFIG_PPC_MAC_GPU_VULKAN
+     if (want_vulkan) {
+         s->metal_vram_ptr = ppc_mac_gpu_vulkan_alloc_vram(
+-            s->vram_size, &s->metal_vram_opaque);
++            s->vram_size, s->r300 ? R300_RAM_ROOM : 0, &s->metal_vram_opaque);
+         if (!s->metal_vram_ptr) {
+             error_setg(errp, "%s: renderer=vulkan unavailable: %s",
+                        object_get_typename(obj), ppc_mac_gpu_vulkan_error());
+@@ -12490,7 +12614,7 @@
+ #ifdef CONFIG_DARWIN
+     if (!want_vulkan) {
+         s->metal_vram_ptr = ppc_mac_gpu_metal_alloc_vram(
+-            s->vram_size, &s->metal_vram_opaque);
++            s->vram_size, s->r300 ? R300_RAM_ROOM : 0, &s->metal_vram_opaque);
+         if (!s->metal_vram_ptr && rname) {
+             error_setg(errp, "%s: renderer=metal unavailable: it needs an "
+                        "Apple GPU (on an Intel Mac, use renderer=vulkan)",
+--- a/hw/display/ppc_mac_gpu_metal.m
++++ b/hw/display/ppc_mac_gpu_metal.m
+@@ -64,7 +64,9 @@
+ /* Global handle — set by alloc_vram, consumed by metal_init */
+ static MetalVRAMAlloc *g_metal_vram_alloc = NULL;
+ 
+-void *ppc_mac_gpu_metal_alloc_vram(uint64_t vram_size, void **opaque_out)
++/* room: bytes behind VRAM that only the device and the renderer use (see
++ * r300_ram_target in ppc_mac_gpu.c) */
++void *ppc_mac_gpu_metal_alloc_vram(uint64_t vram_size, uint64_t room, void **opaque_out)
+ {
+     @autoreleasepool {
+         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+@@ -89,7 +91,7 @@
+         /* Shared storage: CPU and GPU access the same physical memory.
+          * This is the key to zero-copy — guest CPU writes are instantly
+          * visible to Metal render passes, and vice versa. */
+-        id<MTLBuffer> buf = [dev newBufferWithLength:vram_size
++        id<MTLBuffer> buf = [dev newBufferWithLength:vram_size + room
+                                              options:MTLResourceStorageModeShared];
+         if (!buf) {
+             qemu_log("ppc-mac-gpu-metal: MTLBuffer alloc failed (%llu bytes)\n",
+@@ -7176,7 +7178,8 @@
+         } else if (job->kind == RQ_R200) {
+             r200_draw_encode(st, st->vram_ptr, st->vram_size, &job->r200);
+         } else {
+-            r300_draw_encode(st, st->vram_ptr, st->vram_size, &job->r300);
++            /* with the room behind VRAM: the device checked the packet */
++            r300_draw_encode(st, st->vram_ptr, st->vramBuffer.length, &job->r300);
+         }
+         pthread_mutex_unlock(&g_render_lock);
+         pthread_mutex_lock(&g_rq_mtx);
+--- a/hw/display/ppc_mac_gpu_renderer.h
++++ b/hw/display/ppc_mac_gpu_renderer.h
+@@ -491,7 +491,7 @@
+  * Returns NULL if the shared allocation is unavailable; the caller then
+  * falls back to ordinary QEMU-managed RAM.
+  */
+-void *ppc_mac_gpu_metal_alloc_vram(uint64_t vram_size, void **opaque_out);
++void *ppc_mac_gpu_metal_alloc_vram(uint64_t vram_size, uint64_t room, void **opaque_out);
+ void ppc_mac_gpu_metal_free_vram(void *opaque);
+ #endif
+ 
+@@ -504,7 +504,7 @@
+  * the reason in ppc_mac_gpu_vulkan_error().
+  */
+ PPCMacGPURenderer *ppc_mac_gpu_renderer_vulkan(void);
+-void *ppc_mac_gpu_vulkan_alloc_vram(uint64_t vram_size, void **opaque_out);
++void *ppc_mac_gpu_vulkan_alloc_vram(uint64_t vram_size, uint64_t room, void **opaque_out);
+ void ppc_mac_gpu_vulkan_free_vram(void *opaque);
+ const char *ppc_mac_gpu_vulkan_error(void);
+ #endif
+--- a/hw/display/ppc_mac_gpu_vulkan.c
++++ b/hw/display/ppc_mac_gpu_vulkan.c
+@@ -672,7 +672,9 @@
+ 
+ /* ---- VRAM ------------------------------------------------------------- */
+ 
+-void *ppc_mac_gpu_vulkan_alloc_vram(uint64_t vram_size, void **opaque_out)
++/* room: bytes behind VRAM that only the device and the renderer use; the
++ * renderer treats them as VRAM (see r300_ram_target in ppc_mac_gpu.c) */
++void *ppc_mac_gpu_vulkan_alloc_vram(uint64_t vram_size, uint64_t room, void **opaque_out)
+ {
+     void *map = NULL;
+ 
+@@ -689,7 +691,7 @@
+      * GPU only copies from and to it (and reads shader-decoded textures),
+      * so it does not need to be device-local.
+      */
+-    if (!vk_buffer(vram_size,
++    if (!vk_buffer(vram_size + room,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+@@ -707,8 +709,8 @@
+     }
+     memset(map, 0, vram_size);
+     V.vram = map;
+-    V.vram_size = vram_size;
+-    V.npages = DIV_ROUND_UP(vram_size, VK_PAGE);
++    V.vram_size = vram_size + room;
++    V.npages = DIV_ROUND_UP(V.vram_size, VK_PAGE);
+     V.page_gen = g_new0(uint64_t, V.npages);
+     V.page_wseq = g_new0(uint32_t, V.npages);
+     V.page_rseq = g_new0(uint32_t, V.npages);
+--- a/include/hw/display/ppc_mac_gpu.h
++++ b/include/hw/display/ppc_mac_gpu.h
+@@ -694,6 +694,8 @@
+     uint32_t r3_zb_offset, r3_zb_height;   /* depth buffer extent seen at draws */
+     uint32_t r3_zb_ns;          /* GB_AA_CONFIG samples at the last depth draw */
+     uint32_t r3_cb_aa_off, r3_cb_aa_ns; /* last multisampled colour buffer, samples */
++    uint64_t r3_room_loaded;    /* bytes behind VRAM filled from the guest's memory
++                                 * and not yet reported by ppc_mac_gpu_vram_dirty */
+     bool r3_zconv;              /* depth buffer currently in the card's MSAA layout */
+     bool r3_zconv_rows_ns;      /* ... converted from one row per sample (else
+                                    from one sample, which all samples copy) */
