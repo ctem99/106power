@@ -1,0 +1,415 @@
+The kernel debugger over OPAL's console
+
+xnu has a debugger of its own (osfmk/kdp): a stopped kernel that answers requests for its registers and memory, sets
+breakpoints and goes on. It speaks over an Ethernet card a driver lends it, or over a serial line; the second was left out
+of the ppc configuration, and what it needs of the line (serial_init, serial_getc) exists for Intel only. An IBM Power
+machine has one line that works from the first instruction to the last, OPAL's console, so the serial way is configured for
+ppc and carried by it.
+
+What stays is Apple's: the requests and their answers (kdp.c, kdp_machdep.c, kdp_vm.c), the state machine that connects,
+waits and repeats (kdp_udp.c), and the boot-args. What is new:
+
+  - the framing (kdp_serial.c). Apple's marks a packet with the bytes FA and FB and trusts the line. This one runs through a
+    service processor and a network, with text of the kernel and the firmware in between: a packet is printable text with a
+    checksum, a damaged one is dropped, and the kernel's text reads as before.
+  - a stopped kernel that hears nothing says every two seconds that it is stopped, and what it waits for. A client needs no
+    clock and types nothing into a kernel that runs; one that comes late, or for a second time, finds its place.
+  - sending (opal.c): for the debugger a full console is waited for up to 4 s, where the kernel's own text gives up after a
+    tenth of one, or at once when the last wait was in vain. Both polls run with interrupts off.
+  - a client that does not acknowledge an exception does not make the kernel run on, as it does over Ethernet: it removes the
+    breakpoints and waits for a client again.
+  - the answer to a request is repeated also where the sequence number, which has 8 bits, goes from 255 to 0.
+
+Boot-args, all of them Apple's: kdp_match_name=serial puts the debugger on the line; debug=0x4 makes a panic wait for it, and
+debug=0x5 stops the kernel at its start too, as soon as the debugger is there. Without kdp_match_name=serial nothing of this
+runs. The client is src/p6-gdb/kdp.py.
+
+--- a/osfmk/conf/MASTER.ppc
++++ b/osfmk/conf/MASTER.ppc
+@@ -9,7 +9,7 @@
+ #  Standard Apple MacOS X Configurations:
+ #  -------- ---- -------- ---------------
+ #
+-#  RELEASE       = [ medium mach_bsd mach_kdp iokit mach_pe ppc mach hibernation crypto config_dtrace ]
++#  RELEASE       = [ medium mach_bsd mach_kdp iokit mach_pe ppc mach hibernation crypto config_dtrace config_serial_kdp ]
+ #  DEVELOPMENT	 = [ RELEASE ]
+ #  RELEASE_TRACE = [ RELEASE kdebug ]
+ #  DEBUG         = [ RELEASE mach_kdb debug mach_assert ]
+@@ -47,6 +47,7 @@
+ #options	SERIAL_CONSOLE_DEFAULT
+ 
+ options		MACH_KDP	#		# <mach_kdp>
++options		CONFIG_SERIAL_KDP	# KDP over the serial line	# <config_serial_kdp>
+ options		MACH_KDB	#		# <mach_kdb>
+ options		MACH_BSD	#		# <mach_bsd>
+ options		IOKIT		#		# <iokit>
+--- a/osfmk/kdp/kdp_serial.c
++++ b/osfmk/kdp/kdp_serial.c
+@@ -27,6 +27,107 @@
+  */
+ #include "kdp_serial.h"
+ 
++#ifdef __ppc__
++
++/*
++ * The line is OPAL's console.  On a machine with a service processor it runs through that processor and the network to a program
++ * that takes some characters for itself, it can lose or alter others, and the text of the kernel and of the firmware is on it
++ * too.  So a packet goes as printable text with a checksum:
++ *
++ *		{k <base64 of the packet and of its CRC-32, high byte first, without '='> }		(without the blanks)
++ *
++ * Neither brace is a character of base64: a '{' begins a frame wherever it stands, any other character that does not belong there
++ * ends it, and what is left over is text.  A frame whose checksum is wrong is dropped; the sender asks or answers again.
++ */
++#define FRAME_PACKET	1518
++#define FRAME_CRC		4
++
++static const char	frame_digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++
++static unsigned int
++frame_crc(unsigned int crc, unsigned char byte)
++{
++	int	bit;
++
++	crc ^= byte;
++	for (bit = 0; bit < 8; bit++)
++		crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320 : 0);
++	return crc;
++}
++
++void
++kdp_serialize_packet(unsigned char *packet, unsigned int len, void (*outFunc)(char))
++{
++	unsigned int	crc = 0xFFFFFFFF, held = 0, index;
++	int				bits = 0;
++	unsigned char	byte;
++
++	outFunc('{');
++	outFunc('k');
++	for (index = 0; index < len + FRAME_CRC; index++) {
++		if (index < len) {
++			byte = packet[index];
++			crc = frame_crc(crc, byte);
++		} else
++			byte = ~crc >> (8 * (len + FRAME_CRC - 1 - index));
++		held = (held << 8) | byte;
++		for (bits += 8; bits >= 6; bits -= 6)
++			outFunc(frame_digits[(held >> (bits - 6)) & 0x3F]);
++	}
++	if (bits)
++		outFunc(frame_digits[(held << (6 - bits)) & 0x3F]);
++	outFunc('}');
++}
++
++unsigned char *
++kdp_unserialize_packet(unsigned char byte, unsigned int *len)
++{
++	static enum { FRAME_NONE, FRAME_BEGUN, FRAME_READING } state;
++	static unsigned char	buffer[FRAME_PACKET + FRAME_CRC];
++	static unsigned int		held, count;
++	static int				bits;
++	unsigned int			crc, index, digit;
++
++	*len = SERIALIZE_WAIT_START;
++
++	if (byte == '{') {
++		state = FRAME_BEGUN;
++		held = count = bits = 0;
++	} else if (state == FRAME_BEGUN)
++		state = byte == 'k' ? FRAME_READING : FRAME_NONE;
++	else if (state == FRAME_READING && byte == '}') {
++		state = FRAME_NONE;
++		if (count <= FRAME_CRC)
++			return 0;
++		count -= FRAME_CRC;
++		for (crc = 0xFFFFFFFF, index = 0; index < count; index++)
++			crc = frame_crc(crc, buffer[index]);
++		crc = ~crc;
++		for (index = 0; index < FRAME_CRC; index++)
++			if (buffer[count + index] != ((crc >> (24 - 8 * index)) & 0xFF))
++				return 0;
++		*len = count;
++		return buffer;
++	} else if (state == FRAME_READING) {
++		for (digit = 0; digit < 64 && frame_digits[digit] != byte; digit++)
++			continue;
++		held = (held << 6) | digit;
++		bits += 6;
++		if (digit == 64 || (bits >= 8 && count == sizeof (buffer)))
++			state = FRAME_NONE;
++		else if (bits >= 8) {
++			bits -= 8;
++			buffer[count++] = held >> bits;
++		}
++	}
++
++	if (state != FRAME_NONE)
++		*len = SERIALIZE_READING;
++	return 0;
++}
++
++#else /* !__ppc__ */
++
+ #define SKDP_START_CHAR 0xFA
+ #define SKDP_END_CHAR 0xFB
+ #define SKDP_ESC_CHAR 0xFE
+@@ -106,3 +207,5 @@
+ 	
+ 	return 0;
+ }
++
++#endif /* __ppc__ */
+--- a/osfmk/kdp/kdp_udp.c
++++ b/osfmk/kdp/kdp_udp.c
+@@ -65,9 +65,16 @@
+ extern int kdp_getc(void);
+ extern int reattach_wait;
+ 
++#ifdef __ppc__
++#include <ppc/opal.h>
++#else
+ extern int serial_getc(void);
+ extern void serial_putc(char);
+ extern int serial_init(void);
++#endif
++
++/* Set when the debugger's line is the serial console */
++int kdp_serial_line = 0;
+ 
+ static u_short ip_id;                          /* ip packet ctr, for ids */
+ 
+@@ -852,7 +859,7 @@
+ 	  exception_seq = hdr->seq;
+ 
+ 	// check for retransmitted request
+-	if (hdr->seq == (exception_seq - 1)) {
++	if (hdr->seq == (unsigned char)(exception_seq - 1)) {
+ 	    /* retransmit last reply */
+ 	    (*kdp_en_send_pkt)(&saved_reply.data[saved_reply.off],
+ 			    saved_reply.len);
+@@ -1002,6 +1009,9 @@
+     unsigned short		remote_port;
+     unsigned int		timeout_count = 100;
+     unsigned int                poll_timeout;
++
++    if (kdp_serial_line)
++	timeout_count = 20;
+ 
+     do {
+ 	pkt.off = sizeof (struct ether_header) + sizeof (struct udpiphdr);
+@@ -1014,7 +1024,8 @@
+ 
+ 	kdp_send(remote_port);
+     
+-	poll_timeout = 50;
++	/* An answer over a serial line that runs through a network takes longer than one on an Ethernet */
++	poll_timeout = kdp_serial_line ? 500 : 50;
+ 	while(!pkt.input && poll_timeout)
+ 	  {
+ 	    kdp_poll();
+@@ -1114,6 +1125,9 @@
+ 	    kdp.exception_ack_needed = FALSE;
+ 	    kdp_remove_all_breakpoints();
+ 	    printf("Remote debugger disconnected.\n");
++	    /* On the serial line the client may only have been cut off: the kernel stays where it is until one is there again */
++	    if (kdp_serial_line)
++		reattach_wait = 1;
+ 	  }
+       }
+ 
+@@ -1569,6 +1583,77 @@
+ 
+ #if CONFIG_SERIAL_KDP
+ 
++#ifdef __ppc__
++
++/*
++ * The serial line is OPAL's console.  A frame is put together first and goes out in as few calls as OPAL takes it in.
++ *
++ * While the kernel is stopped and hears nothing it says every two seconds that it is: whether a client is connected and which
++ * sequence number it waits for.  A client needs no clock of its own for that: it sends nothing before it has heard one of these,
++ * so that nothing of it is typed to a kernel that runs, and it learns from them that a request or its answer was lost.  Each
++ * begins with a carriage return: where a person reads the line they stay on one line of the screen.
++ */
++#define KDP_SERIAL_SAY		2000		/* ms */
++
++static char			frame_text[2 * KDP_MAXPACKET + 16];
++static unsigned int	frame_length;
++static uint64_t		serial_quiet_from;
++
++static void
++frame_putc(char c)
++{
++	if (frame_length < sizeof (frame_text))
++		frame_text[frame_length++] = c;
++}
++
++static void
++kdp_serial_send(void *rpkt, unsigned int rpkt_len)
++{
++	frame_length = 0;
++	kdp_serialize_packet((unsigned char *)rpkt, rpkt_len, frame_putc);
++	opal_console_write_patiently(frame_text, frame_length);
++	clock_get_uptime(&serial_quiet_from);
++}
++
++static void
++kdp_serial_say_stopped(void)
++{
++	unsigned char	said[6] = { 'S', 'T', 'O', 'P', kdp.is_conn, exception_seq };
++
++	frame_length = 0;
++	frame_putc('\r');
++	kdp_serialize_packet(said, sizeof (said), frame_putc);
++	opal_console_write_patiently(frame_text, frame_length);
++	clock_get_uptime(&serial_quiet_from);
++}
++
++static void
++kdp_serial_receive(void *rpkt, unsigned int *rpkt_len, unsigned int timeout)
++{
++	uint64_t		now, deadline, quiet;
++	unsigned char	*packet;
++	int				c;
++
++	clock_interval_to_deadline(timeout, 1000 * 1000 /* milliseconds */, &deadline);
++	clock_interval_to_absolutetime_interval(KDP_SERIAL_SAY, 1000 * 1000, &quiet);
++
++	for (clock_get_uptime(&now); now < deadline; clock_get_uptime(&now)) {
++		c = opal_console_getc(FALSE);
++		if (c >= 0) {
++			serial_quiet_from = now;
++			packet = kdp_unserialize_packet(c, rpkt_len);
++			if (packet && *rpkt_len <= KDP_MAXPACKET) {
++				memcpy(rpkt, packet, *rpkt_len);
++				return;
++			}
++		} else if (now - serial_quiet_from > quiet)
++			kdp_serial_say_stopped();
++	}
++	*rpkt_len = 0;
++}
++
++#else /* !__ppc__ */
++
+ static boolean_t needs_serial_init = TRUE;
+ 
+ static void
+@@ -1638,6 +1723,8 @@
+     }
+ }
+ 
++#endif /* __ppc__ */
++
+ #endif /* CONFIG_SERIAL_KDP */
+ 
+ void
+@@ -1658,9 +1745,17 @@
+ 		return;
+ #endif
+ 	
++#ifdef __ppc__
++	if (!opal_console)
++		return;
++#endif
++	kdp_serial_line = 1;
++
+ 	kprintf("Intializing serial KDP\n");
+ 
++#ifndef __ppc__
+ 	kdp_register_callout(kdp_serial_callout, NULL);
++#endif
+ 	kdp_register_send_receive(kdp_serial_send, kdp_serial_receive);
+ 	
+ 	/* fake up an ip and mac for early serial debugging */
+--- a/osfmk/ppc/opal.c
++++ b/osfmk/ppc/opal.c
+@@ -30,6 +30,7 @@
+ } opal_text[MAX_CPUS] __attribute__((aligned(128)));
+ 
+ #define OPAL_CONSOLE_WAIT	51200000				/* 100 ms of a POWER8's time base, 512 MHz */
++#define OPAL_CONSOLE_PATIENCE	2048000000U		/* 4 s of it, for the debugger: half of what 32 bits hold */
+ 
+ static long long
+ opal_call(unsigned int token, unsigned long long a0, unsigned long long a1, unsigned long long a2)
+@@ -62,8 +63,9 @@
+  * service processor's console has no flush; its text goes out as OPAL polls.
+  */
+ static void
+-opal_console_drain(struct opal_text *t)
++opal_console_drain(struct opal_text *t, boolean_t patient)
+ {
++	unsigned int	wait = patient ? OPAL_CONSOLE_PATIENCE : OPAL_CONSOLE_WAIT;
+ 	unsigned int	start = mftb();
+ 	long long		rc;
+ 
+@@ -83,16 +85,17 @@
+ 			opal_stuck = 0;
+ 			return;
+ 		}
+-		if (opal_stuck || mftb() - start > OPAL_CONSOLE_WAIT) {
++		if ((opal_stuck && !patient) || mftb() - start > wait) {
+ 			opal_stuck = 1;								/* Nobody reads it: from now on without a wait */
+ 			return;
+ 		}
+ 	}
+ }
+ 
+-void
+-opal_console_write(const char *text, unsigned int length)
++static void
++opal_console_send(const char *text, unsigned int length, boolean_t patient)
+ {
++	unsigned int		wait = patient ? OPAL_CONSOLE_PATIENCE : OPAL_CONSOLE_WAIT;
+ 	struct opal_text	*t;
+ 	unsigned int		start, i, n;
+ 	long long			rc;
+@@ -120,18 +123,34 @@
+ 			start = mftb();
+ 			continue;
+ 		}
+-		if (opal_stuck || mftb() - start > OPAL_CONSOLE_WAIT) {
++		if ((opal_stuck && !patient) || mftb() - start > wait) {
+ 			opal_stuck = 1;
+ 			break;
+ 		}
+ 		(void)opal_call(OPAL_POLL_EVENTS, 0, 0, 0);		/* Full: make it send */
+ 	}
+-	opal_console_drain(t);
++	opal_console_drain(t, patient);
+ 
+ 	(void)ml_set_interrupts_enabled(state);
+ }
+ 
++void
++opal_console_write(const char *text, unsigned int length)
++{
++	opal_console_send(text, length, FALSE);
++}
++
+ /*
++ * What the debugger sends is of use only as a whole, and while it sends nothing else of the kernel runs that would have to wait.
++ * So a full console is waited for, also when the text before it had been given up.
++ */
++void
++opal_console_write_patiently(const char *text, unsigned int length)
++{
++	opal_console_send(text, length, TRUE);
++}
++
++/*
+  * One character for each call of OPAL's: nothing is left over here, so nothing has to be locked or kept for the next caller, and
+  * what is not asked for yet waits in OPAL.  OPAL takes the characters from the serial chip when it polls.
+  */
+--- a/osfmk/ppc/opal.h
++++ b/osfmk/ppc/opal.h
+@@ -58,6 +58,9 @@
+ /* Sends text to OPAL's terminal 0 and sees it out.  From any place, a panic included */
+ extern void		opal_console_write(const char *text, unsigned int length);
+ 
++/* The same for the debugger, which has the machine to itself: waits seconds, not a tenth of one, for a console that is full */
++extern void		opal_console_write_patiently(const char *text, unsigned int length);
++
+ /* The next character typed on OPAL's terminal 0, or -1 when there is none; with wait it stays until one comes */
+ extern int		opal_console_getc(boolean_t wait);
+ 

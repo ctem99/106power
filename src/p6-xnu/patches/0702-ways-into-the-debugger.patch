@@ -1,0 +1,73 @@
+Two more ways into the debugger
+
+A kernel that runs stops when control-_ (1F) comes three times in a row on the serial line, if the debugger is on it
+(kdp_match_name=serial) and the kernel reads its keyboard there (serial=2 or 3). The thread that reads the line does it, so
+a kernel in which no thread runs any more does not hear it. Without the debugger the characters go to the programs as ever.
+
+The boot-arg panic=1 makes the kernel panic at the end of its start, with the first process begun: to see what becomes
+of a panic, on the console and in the debugger. Its name is short because the firmware's prompt takes 80 characters.
+
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -38,6 +38,7 @@
+ #include <mach/std_types.h>
+ #include <types.h>
+ #include <kern/thread.h>
++#include <kern/misc_protos.h>
+ #include <console/serial_protos.h>
+ 
+ extern void cons_cinput(char ch);		/* The BSD routine that gets characters */
+@@ -77,9 +78,17 @@
+ 	panic("serial_keyboard_start: we can't get back here\n");
+ }
+ 
++#ifdef __ppc__
++#define SERIAL_BREAK	0x1F			/* control-_, which neither the service processor's tools nor a shell use */
++extern int	kdp_serial_line;			/* The debugger waits on this line: see kdp_udp.c */
++#endif
++
+ void
+ serial_keyboard_poll(void)
+ {
++#ifdef __ppc__
++	static int breaks;
++#endif
+ 	int chr;
+ 	uint64_t next;
+ 
+@@ -92,6 +101,16 @@
+ 		chr = _serial_getc(0, 1, 0, 1);	/* Get a character if there is one */
+ 		if(chr < 0) /* The serial buffer is empty */
+ 			break;
++#ifdef __ppc__
++		if (kdp_serial_line && chr == SERIAL_BREAK) {	/* Three of them stop the kernel; programs see none of them */
++			if (++breaks == 3) {
++				breaks = 0;
++				Debugger("asked for on the serial line");
++			}
++			continue;
++		}
++		breaks = 0;
++#endif
+ 		cons_cinput((char)chr);			/* Buffer up the character */
+ 	}
+ 
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -322,6 +322,16 @@
+ #endif
+ 
+ 	serial_keyboard_init();		/* Start serial keyboard if wanted */
++
++#ifdef __ppc__
++	{
++		unsigned int	asked = 0;
++
++		/* A panic on purpose, to see what becomes of one */
++		if (PE_parse_boot_argn("panic", &asked, sizeof (asked)) && asked)
++			panic("asked for by the boot-arg panic");
++	}
++#endif
+ 
+ 	thread_bind(PROCESSOR_NULL);
+ 
