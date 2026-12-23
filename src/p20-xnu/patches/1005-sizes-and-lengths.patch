@@ -6,6 +6,7 @@ below them keeps a residual count in an int.
 getattrlist() compares the size of the program's buffer in 64 bits.
 HFS makes a size or a place on the disk out of a count of blocks and the block's size in 64 bits: the size of a fork with blocks not yet
 on the disk, the journal's place, the copy of a file that is moved for a smaller volume, the zone for metadata.
+min() and max() take 32 bits: the read ahead of a cluster and the valid part of an NFS block compare in 64.
 A UPL's size in the vnode pager is at most MAX_UPL_SIZE pages and is an int by an explicit cast.
 --- a/bsd/dev/dtrace/fasttrap.c
 +++ b/bsd/dev/dtrace/fasttrap.c
@@ -233,6 +234,26 @@ A UPL's size in the vnode pager is at most MAX_UPL_SIZE pages and is an int by a
  
  	error = recvit(p, uap->s, &user_msg, auio, 0, retval);
  	if (!error) {
+--- a/bsd/nfs/nfs_vnops.c
++++ b/bsd/nfs/nfs_vnops.c
+@@ -2340,7 +2340,7 @@ again:
+ 						if ((bp->nb_validend < 0) || (bp->nb_validend < on))
+ 							bp->nb_validend = on;
+ 						if ((off_t)np->n_size > boff + bp->nb_validend)
+-							bp->nb_validend = min(np->n_size - (boff + start), biosize);
++							bp->nb_validend = MIN(np->n_size - (boff + start), (u_quad_t)biosize);
+ 						/* validate any pages before the write offset */
+ 						for (; start < on/PAGE_SIZE; start+=PAGE_SIZE)
+ 							NBPGVALID_SET(bp, start/PAGE_SIZE);
+@@ -2389,7 +2389,7 @@ again:
+ 					if ((bp->nb_validend < 0) || (bp->nb_validend < end))
+ 						bp->nb_validend = end;
+ 					if ((off_t)np->n_size > boff + bp->nb_validend)
+-						bp->nb_validend = min(np->n_size - (boff + start), biosize);
++						bp->nb_validend = MIN(np->n_size - (boff + start), (u_quad_t)biosize);
+ 					/* validate any pages before the write offset's page */
+ 					for (; start < (off_t)trunc_page_32(on); start+=PAGE_SIZE)
+ 						NBPGVALID_SET(bp, start/PAGE_SIZE);
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
 @@ -845,7 +845,7 @@ getvolattrlist(vnode_t vp, struct getattrlist_args *uap, struct attrlist *alp,
@@ -253,6 +274,17 @@ A UPL's size in the vnode pager is at most MAX_UPL_SIZE pages and is an int by a
  	
  out:
  	if (va.va_name)
+--- a/bsd/vfs/vfs_cluster.c
++++ b/bsd/vfs/vfs_cluster.c
+@@ -1614,7 +1614,7 @@ cluster_read_ahead(vnode_t vp, struct cl_extent *extent, off_t filesize, struct
+ 			return;
+ 		}
+ 	}
+-	r_addr = max(extent->e_addr, rap->cl_maxra) + 1;
++	r_addr = MAX(extent->e_addr, rap->cl_maxra) + 1;
+ 	f_offset = (off_t)(r_addr * PAGE_SIZE_64);
+ 
+         size_of_prefetch = 0;
 --- a/bsd/vfs/vfs_journal.c
 +++ b/bsd/vfs/vfs_journal.c
 @@ -1409,7 +1409,8 @@ size_up_tbuffer(journal *jnl, int tbuffer_size, int phys_blksz)
