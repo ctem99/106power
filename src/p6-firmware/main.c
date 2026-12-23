@@ -208,6 +208,24 @@ static void fail(const char *why)
 	power_down();
 }
 
+/*
+ * Cleared memory for a list whose length comes from the tree: from the image's end up to OpenBIOS's bytes, in
+ * the part of the load segment ld fills with zeros. A move of the image starts it again and gives it all back.
+ */
+static char *table_next = p6_image_end;
+
+static void *table_room(size_t bytes)
+{
+	char *p = table_next;
+
+	bytes = (bytes + 15) & ~15UL;
+	if (bytes > (size_t)(p6_ofw_image - p))
+		fail("no room for the lists of memory below OpenBIOS");
+	table_next = p + bytes;
+	memset(p, 0, bytes);
+	return p;
+}
+
 /* dcbst, sync, icbi, isync over [a, a + len) in 32-byte steps (any block size of 32 bytes or more) */
 static void cache_sync(uint64_t a, uint64_t len)
 {
@@ -396,8 +414,8 @@ struct span {
 	uint64_t base, size;
 };
 
-static struct span taken[128];
-static unsigned int ntaken;
+static struct span *taken;
+static unsigned int ntaken, taken_room;
 
 static int overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn)
 {
@@ -406,7 +424,7 @@ static int overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn)
 
 static void take(uint64_t base, uint64_t size)
 {
-	if (ntaken == sizeof(taken) / sizeof(taken[0]))
+	if (ntaken == taken_room)
 		fail("too many ranges to keep clear of");
 	taken[ntaken].base = base;
 	taken[ntaken++].size = size;
@@ -522,6 +540,10 @@ static void put_in_place(void *fdt, struct fdt_info *in, uint64_t here, uint64_t
 	    (!file_size || well_placed(file, file_size, ram)))
 		return;
 
+	/* the reserved ranges and the five below */
+	taken_room = rsv_count(fdt, in) + 5;
+	taken = table_room(taken_room * sizeof(*taken));
+
 	/* kept clear of: the reserved ranges, and what is to be moved until it has been */
 	for (i = 0; in->rsv && i + 16 <= in->rsv_len; i += 16)
 		take(be64(in->rsv + i), be64(in->rsv + i + 8));
@@ -635,16 +657,14 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry, uint64_t here)
 	line_end(&l);
 	if (ofw_len < OFW_TABLE_OFFSET + sizeof(*t) || t->magic != OFW_TABLE_MAGIC ||
 	    t->version != OFW_TABLE_VERSION)
-		fail("no entry table PNOF version 3 at OpenBIOS's base + 0x10");
+		fail("no entry table PNOF version 4 at OpenBIOS's base + 0x10");
 
 	/* memory */
 	for (i = 0; i < in.nmem; i++)
 		range_line("memory", in.mem[i].base, in.mem[i].size);
-	list = (struct ofw_range *)(uint64_t)t->reserved;
-	if (t->max_reserved < OFW_MAX_RESERVED || (uint64_t)list < ofw_base ||
-	    (uint64_t)(list + OFW_MAX_RESERVED) > ofw_base + ofw_len)
-		fail("OpenBIOS's list for the reserved ranges is too short or outside its image");
-	table_fill(t, list, fdt, (uint64_t)fdt, &in, (uint64_t)p6_image_end);
+	list = table_room((rsv_count(fdt, &in) + 2) * sizeof(*list));
+	t->reserved = (uint32_t)(uint64_t)list;
+	table_fill(t, list, fdt, (uint64_t)fdt, &in, ((uint64_t)table_next + 4095) & ~4095UL);
 	for (i = 0; i < t->nr_reserved; i++)
 		range_line("reserved", list[i].base, list[i].size);
 

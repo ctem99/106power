@@ -111,18 +111,16 @@ name:						\
 #endif /* __ASSEMBLER__ && __powerpc64__ */
 
 /*
- * The entry table of OpenBIOS for PowerNV (build/openbios-mini/patches/powernv/0001 and, for version 3,
- * 0040: arch/ppc/powernv/powernv.h): at the image base + 0x10, big-endian. OpenBIOS sets magic, version and
- * the address and room of its list of reserved ranges, which lies in its image; the payload fills that list
- * and the rest before it enters the image in 32-bit big-endian mode with MSR[HV] set. The console hooks are
+ * The entry table of OpenBIOS for PowerNV (build/openbios-mini/patches/powernv/0001 and, for version 4,
+ * 0110: arch/ppc/powernv/powernv.h): at the image base + 0x10, big-endian. OpenBIOS sets magic and version;
+ * the payload fills the rest, with the address of its own list of reserved ranges, before it enters the image in 32-bit big-endian mode with MSR[HV] set. The console hooks are
  * 32-bit SysV-ABI functions int f(char *buf, int len) returning the bytes moved, 0 for none now, a
  * negative value on an error; opal_call is int f(const uint64_t args[7], uint32_t token), any OPAL call.
  * The same layout under -m64 and -m32 (each 64-bit field 8-aligned).
  */
 #define OFW_TABLE_OFFSET	0x10
 #define OFW_TABLE_MAGIC		0x504e4f46	/* "PNOF" */
-#define OFW_TABLE_VERSION	3
-#define OFW_MAX_RESERVED	64
+#define OFW_TABLE_VERSION	4
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -143,8 +141,8 @@ struct ofw_table {
 	uint64_t fdt;			/* 0x28 skiboot's flattened tree */
 	uint32_t timebase_freq;		/* 0x30 Hz, 0: OpenBIOS's default */
 	uint32_t nr_reserved;		/* 0x34 */
-	uint32_t reserved;		/* 0x38 address of the list of reserved ranges, in OpenBIOS's image */
-	uint32_t max_reserved;		/* 0x3c its room */
+	uint32_t reserved;		/* 0x38 address of the list of reserved ranges, in the payload's memory */
+	uint32_t pad2;			/* 0x3c */
 	uint32_t opal_call;		/* 0x40 */
 	uint32_t pad;			/* 0x44 */
 };

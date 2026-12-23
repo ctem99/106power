@@ -1,18 +1,21 @@
 /*
  * treetest: the firmware layer's own code that reads skiboot's flattened device tree and makes the kernel's,
  * as an ordinary program on the build machine, fed the tree of any machine:
- *	treetest <tree.dtb> <boot PIR> <tree's address> <end of the layer's image> <topOfKernelData>
+ *	treetest <tree.dtb> <boot PIR> <tree's address> <end of the layer's image> <topOfKernelData> [64]
  * It runs skitree.h (the 64-bit part), then of OpenBIOS for PowerNV fdt.c, tree970.c and macosx.c's set_banks,
  * in the order init.c calls them, and prints the lines these print, then
  *	bank <n> <first page> <pages>
  *	node <path>
  *	prop <name> <bytes in hex, "-" for none>
- * for every bank of the kernel's boot_args and every node and property the code made.
+ * for every bank of the kernel's boot_args and every node and property the code made. With "64" the kernel is
+ * a 64-bit one with a segment at 4 GiB, a driver package, a disk image and the frame buffer in RAM: handover.c
+ * and macosx.c's place_parts64 run instead of set_banks, for /chosen/powernv,memory and /chosen/memory-map.
+ * The kernel's own range, the first of ranges-in-use, still has the size 0 there, as before the flattening.
  *
  * What is not the layer's here: the Forth words that make nodes (below), and powernv_fdt(), which on the
  * machine only checks that the tree lies below 4 GiB. On a little-endian machine the tree's header, the one
  * part the code reads as whole words, is turned round first; "reg", which tree970.c builds as an array of
- * words, is turned round in the output. pci.c, which needs the machine, is left out.
+ * words, and handover.c's lists, of 64-bit numbers, are turned round in the output. pci.c, which needs the machine, is left out.
  * Exits 0 when all ran, 3 when the layer stops, 4 when it gives the kernel no banks.
  */
 #include <stdlib.h>
@@ -22,7 +25,7 @@
 #include "treetest.h"
 
 struct powernv_table powernv_table;
-struct powernv_range powernv_reserved[POWERNV_MAX_RESERVED];
+const struct powernv_range *powernv_reserved(void) { return treetest_reserved; }
 
 static unsigned char *blob;
 static uint32_t boot_pir;
@@ -42,7 +45,7 @@ static void die(const char *what, const char *arg)
 struct prop {
 	struct prop *next;
 	char *name, *val;
-	int len, words;
+	int len, words;		/* words: bytes of each number of an array the code built, 0 for bytes */
 };
 
 struct node {
@@ -74,14 +77,20 @@ static int new_node(int parent, const char *name)
 
 phandle_t find_dev(const char *path)
 {
-	int i;
+	int i, at = 1;
 
-	if (!strcmp(path, "/"))
-		return 1;
-	for (i = 2; i <= nnodes; i++)
-		if (nodes[i]->parent == 1 && !strcmp(nodes[i]->name, path + 1))
-			return i;
-	return 0;
+	while (*path == '/' && path[1]) {
+		size_t len = strcspn(++path, "/");
+
+		for (i = 2; i <= nnodes; i++)
+			if (nodes[i]->parent == at && strlen(nodes[i]->name) == len && !memcmp(nodes[i]->name, path, len))
+				break;
+		if (i > nnodes)
+			return 0;
+		at = i;
+		path += len;
+	}
+	return at;
 }
 
 static struct prop *find_prop(phandle_t ph, const char *name)
@@ -114,7 +123,8 @@ static struct prop *put_prop(phandle_t ph, const char *name, const void *val, in
 
 void set_property(phandle_t ph, const char *name, const char *val, int len)
 {
-	put_prop(ph, name, val, len)->words = !strcmp(name, "reg");
+	put_prop(ph, name, val, len)->words = !strcmp(name, "reg") ? 4 :
+		ph == find_dev("/chosen/powernv,memory") || ph == find_dev("/chosen/memory-map") ? 8 : 0;
 }
 
 void set_int_property(phandle_t ph, const char *name, uint32_t val)
@@ -200,6 +210,7 @@ static void path(int ph)
 static void dump(void)
 {
 	struct prop *p;
+	uint32_t one = 1;
 	int i, j;
 
 	for (i = 1; i <= nnodes; i++) {
@@ -207,10 +218,9 @@ static void dump(void)
 		for (p = nodes[i]->props; p; p = p->next) {
 			printf("prop %s ", p->name);
 			for (j = 0; j < p->len; j++) {
-				if (p->words)
-					printf("%02x", word(p->val + (j & ~3)) >> (24 - 8 * (j & 3)) & 0xff);
-				else
-					printf("%02x", (unsigned char)p->val[j]);
+				int at = p->words && *(unsigned char *)&one ? j ^ (p->words - 1) : j;
+
+				printf("%02x", (unsigned char)p->val[at < p->len ? at : j]);
 			}
 			printf(p->len ? "\n" : "-\n");
 		}
@@ -227,8 +237,8 @@ int main(int argc, char **argv)
 	FILE *f;
 	int n;
 
-	if (argc != 6)
-		die("usage: treetest <tree.dtb> <boot PIR> <tree's address> <end of the layer's image>", "<topOfKernelData>");
+	if (argc != 6 && (argc != 7 || strcmp(argv[6], "64")))
+		die("usage: treetest <tree.dtb> <boot PIR> <tree's address> <end of the layer's image>", "<topOfKernelData> [64]");
 	if (!(f = fopen(argv[1], "rb")) || fseek(f, 0, SEEK_END) || (size = ftell(f)) < 40)
 		die("cannot read", argv[1]);
 	rewind(f);
@@ -262,6 +272,11 @@ int main(int argc, char **argv)
 	powernv_tree970_opal();
 	powernv_tree970_chosen();
 
+	if (argc == 7) {
+		n = treetest_memory(top);
+		dump();
+		return n ? 0 : 4;
+	}
 	n = treetest_banks(top, bank);
 	for (i = 0; (int)i < n; i++)
 		printf("bank %u 0x%x 0x%x\n", i, bank[i][0], bank[i][1]);
