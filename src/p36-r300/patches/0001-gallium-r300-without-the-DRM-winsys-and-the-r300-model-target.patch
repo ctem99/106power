@@ -1,0 +1,40 @@
+From: 106power
+Subject: [PATCH] gallium: r300 without the DRM winsys, and the r300-model target
+
+Origin: 106power P36
+Applies to: Mesa 26.1.8 (https://archive.mesa3d.org/mesa-26.1.8.tar.xz), MIT licence
+
+The winsys of the Linux kernel's radeon driver needs libdrm, which a Mac does
+not have. r300 itself takes any radeon_winsys; targets/r300-model brings one.
+---
+--- a/src/gallium/drivers/r300/meson.build
++++ b/src/gallium/drivers/r300/meson.build
+@@ -123,5 +123,5 @@
+ 
+ driver_r300 = declare_dependency(
+   compile_args : '-DGALLIUM_R300',
+-  link_with : [libr300, libradeonwinsys],
++  link_with : [libr300],
+ )
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -76,7 +76,7 @@
+ else
+   driver_asahi = declare_dependency()
+ endif
+-if with_gallium_r300 or with_gallium_radeonsi or with_gallium_r600
++if with_gallium_radeonsi or with_gallium_r600
+   subdir('winsys/radeon/drm')
+ endif
+ if with_gallium_r300
+@@ -259,4 +259,10 @@
+ if with_teflon
+   subdir('frontends/teflon')
+   subdir('targets/teflon')
++endif
++
++# r300 on the card model of QEMU: its winsys, a front end without a window
++# system and the test program.
++if with_gallium_r300
++  subdir('targets/r300-model')
+ endif

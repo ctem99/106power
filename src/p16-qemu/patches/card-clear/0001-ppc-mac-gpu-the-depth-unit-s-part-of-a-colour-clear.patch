@@ -1,0 +1,133 @@
+From: 106power
+Subject: [PATCH] ppc-mac-gpu: the depth unit's part of a colour clear
+
+Origin: 106power P36
+
+ZB_BW_CNTL.ZB_CB_CLEAR (bit 5) "is set when the Z buffer is used to help the
+CB in clearing a region. Part of the region is cleared by the color buffer and
+part will be cleared by the Z buffer. [...] The color value is supplied through
+the ZB_DEPTHCLEARVALUE register" (AMD, Radeon R3xx 3D Register Reference Guide,
+revision 1.0, ZB_BW_CNTL). Mesa's r300 driver clears this way whenever only a
+macrotiled colour buffer is cleared (r300_clear, src/gallium/drivers/r300/
+r300_blit.c, 26.1.8): it draws over the upper half and has ZB_DEPTHOFFSET name
+the lower one, with ZB_CNTL zero. The model ignored the bit, and the lower half
+kept what it held before.
+
+A draw with the bit set is now made a second time, into the memory
+ZB_DEPTHOFFSET and ZB_DEPTHPITCH name, every pixel ZB_DEPTHCLEARVALUE. The
+generated fragment programs take that value from blend_color when the new field
+zb_clear is set.
+---
+--- a/hw/display/ppc_mac_gpu.c
++++ b/hw/display/ppc_mac_gpu.c
+@@ -3589,8 +3589,9 @@
+     g_free(rt->before);
+ }
+ 
+-static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
+-                        uint32_t body_dw, const R300Indices *idx)
++static void r300_render_pass(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
++                             uint32_t body_dw, const R300Indices *idx,
++                             bool zb_clear)
+ {
+     R300RamTarget ram;
+     bool in_ram = false;
+@@ -3876,7 +3877,8 @@
+             s->r3_zb_ns = ns;
+         }
+     }
+-    pkt.uniforms.zpass_count = s->r3_zpass_active;
++    pkt.uniforms.zpass_count = s->r3_zpass_active && !zb_clear;
++    pkt.uniforms.zb_clear = zb_clear;
+     if (r300_reg(s->r3, 0x4E88) & 1) {         /* RB3D_AARESOLVE_CTL */
+         r300_aa_resolve(s, &pkt);
+         r300_draw_free(&pkt);
+@@ -4033,8 +4035,56 @@
+     }
+     r300_draw_free(&pkt);
+     s->regs.stall_draws++;
++}
++
++/*
++ * ZB_BW_CNTL.ZB_CB_CLEAR: the depth unit helps the colour unit to clear.  What
++ * the draw covers in the colour buffer, the depth unit covers in the memory
++ * ZB_DEPTHOFFSET and ZB_DEPTHPITCH name, with ZB_DEPTHCLEARVALUE, whatever
++ * ZB_CNTL enables.  That memory is the other part of the colour buffer, so the
++ * draw is made once more, into it, in the one colour.
++ */
++static void r300_zb_cb_clear(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
++                             uint32_t body_dw, const R300Indices *idx)
++{
++    static const uint32_t changed[] = {
++        0x46A4, 0x4BC0, 0x4BD4, 0x4E00, 0x4E04, 0x4E08, 0x4E0C, 0x4E10, 0x4E18,
++        0x4E28, 0x4E38, 0x4F00,
++    };
++    uint32_t kept[ARRAY_SIZE(changed)];
++    uint32_t v = r300_reg(s->r3, 0x4F28);
++    bool z16 = (r300_reg(s->r3, 0x4F10) & 0xF) != 2;    /* else 24-bit Z, stencil */
++
++    for (int i = 0; i < ARRAY_SIZE(changed); i++) {
++        kept[i] = r300_reg(s->r3, changed[i]);
++        r300_state_write(s->r3, changed[i], 0);
++    }
++    if (z16) {                          /* the bits of an RGB565 pixel */
++        uint32_t r = (v >> 11) & 0x1F, g = (v >> 5) & 0x3F, b = v & 0x1F;
++
++        v = (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
++    }
++    r300_state_write(s->r3, 0x46A4, 0x1B00);            /* US_OUT_FMT_0: C4_8, BGRA */
++    r300_state_write(s->r3, 0x4E0C, 0xF);               /* every channel */
++    r300_state_write(s->r3, 0x4E10, v);                 /* RB3D_BLEND_COLOR */
++    r300_state_write(s->r3, 0x4E28, r300_reg(s->r3, 0x4F20));
++    r300_state_write(s->r3, 0x4E38, (r300_reg(s->r3, 0x4F24) & 0x1FFFFF) |
++                     (z16 ? 4u : 6u) << 21);            /* RGB565 or ARGB8888 */
++    r300_render_pass(s, opcode, d, body_dw, idx, true);
++    for (int i = 0; i < ARRAY_SIZE(changed); i++) {
++        r300_state_write(s->r3, changed[i], kept[i]);
++    }
+ }
+ 
++static void r300_render(PPCMacGPUState *s, uint32_t opcode, const uint32_t *d,
++                        uint32_t body_dw, const R300Indices *idx)
++{
++    r300_render_pass(s, opcode, d, body_dw, idx, false);
++    if (r300_reg(s->r3, 0x4F1C) & (1u << 5)) {
++        r300_zb_cb_clear(s, opcode, d, body_dw, idx);
++    }
++}
++
+ /* Returns true when the packet was consumed by the R300 path. */
+ static bool ppc_mac_gpu_r300_packet3(PPCMacGPUState *s, uint32_t opcode,
+                                      const uint32_t *d, uint32_t body_dw)
+--- a/hw/display/r300/r300_us.c
++++ b/hw/display/r300/r300_us.c
+@@ -568,7 +568,7 @@
+ "    vec4 tex_lod[16];\n"
+ "    uvec4 tex_dim[16];\n"
+ "    vec4 fog_color;\n"
+-"    uint fog_blend, depth_src, pad6, pad7;\n"
++"    uint fog_blend, depth_src, zb_clear, pad7;\n"
+ "    vec4 poly_offset;\n"
+ "    uvec4 tex_addr[16];\n"
+ "} u;\n"
+@@ -1481,6 +1481,8 @@
+         "        for (int k = 0; k < 4; k++) oc[k].rgb = mix(u.fog_color.rgb, oc[k].rgb, f);\n"
+         "    }\n"
+         "    if (!r300_alpha_pass(u.alpha_func, clamp(oc[0].a, 0.0, 1.0))) discard;\n"
++        "    /* the depth unit's part of a colour clear: one value for every pixel */\n"
++        "    if (u.zb_clear != 0u) oc[0] = u.blend_color;\n"
+         "    bool keep = r300_discard_src(u.cblend, clamp(oc[0], 0.0, 1.0));\n"
+         "    R300FOut o;\n");
+     for (unsigned k = 0; k < nt; k++) {
+--- a/hw/display/r300/r300_us.h
++++ b/hw/display/r300/r300_us.h
+@@ -66,7 +66,8 @@
+     uint32_t tex_dim[R300_NUM_TEX_UNITS][4];  /* R300_TEXDIM_*, level-0 depth, level-0
+                                                  pitch in bytes, R300_TEXF_* */
+     float fog_color[4];                       /* FG_FOG_COLOR_*, w: FG_FOG_FACTOR */
+-    uint32_t fog_blend, depth_src, pad3[2];   /* FG_FOG_BLEND, FG_DEPTH_SRC */
++    uint32_t fog_blend, depth_src;            /* FG_FOG_BLEND, FG_DEPTH_SRC */
++    uint32_t zb_clear, pad3;                  /* 1: every pixel is blend_color */
+     float poly_offset[4];                     /* front scale, offset, back scale, offset,
+                                                  in units of the [0,1] depth range */
+     uint32_t tex_addr[R300_NUM_TEX_UNITS][4]; /* x: byte address of a raw unit's texels,
