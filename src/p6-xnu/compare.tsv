@@ -1,0 +1,18 @@
+aspect	pattern	check	reason
+symbol	_.*	hidden	linker: ld -static -r is ld_classic in Mac OS X 10.5, which makes a private external common external when an object before the one that defines it refers to it; ld64 of this Mac's build keeps it private as the source says
+export	(mach_kernel|allsymbols):_.*	hidden	the same names in the list of what is external; no symbol set for extensions has one of them
+symbol	Load[DI]BATsCall	label	linker: an absolute label for firmware calls that starts with L; ld64 drops it; osfmk/ppc/Firmware.s alone uses the two, in the object that defines them
+export	(mach_kernel|allsymbols):Load[DI]BATsCall	label	the same two names in the list of what is external
+symbol	_hotfiles_(adopt|evict)|_hfs_recording_stop	inlined	compiler: static functions of bsd/hfs/hfs_hotfiles.c each called in one place; gcc 4.0 and 4.2 choose differently which of them go into the caller
+symbol	_.*	folded	compiler: static data that is never written; gcc 4.2 uses its value, or drops what is not used
+size	_.*	folded	the same objects
+symbol	_(deflate_window_out|filt_timerfloor|hard_throttle_maxelapsed|kauth_cred_primes|minsize)	unwritten	compiler: the same; the reference's code loads them by their address, and the source only reads them (ipcomp_core.c, kern_event.c, vfs_cluster.c, kern_credential.c, ether_inet_pr_module.c)
+size	_(deflate_window_out|filt_timerfloor|hard_throttle_maxelapsed|kauth_cred_primes|minsize)	unwritten	the same objects
+symbol	_C|__ZZ.*C	temporary	compiler: which local initializers are copied from a constant and which are stored by code
+size	_C|__ZZ.*C	temporary	the same constants
+symbol	_.*	moved	compiler: gcc 4.2 puts static data that is never written into __const, gcc 4.0 leaves it in __data or __bss and puts constants of 4 bytes into __literal4
+size	_.*	gap	compiler: data without debugging entries in one kernel: here that of libkld, in the reference's the static data of some functions
+size	___func__|_arch_multiple|_empty_symtab|_link_edit_common_section|_section_flags	room	compiler: the same, and constants without a symbol follow in one of the kernels
+size	_osbuilder|_version|_security_version(_variant)?	stamp	date, builder's name and folder of the build
+struct	.*	kld	debugging entries: ld64 leaves in libkld.a only the paths of the objects it was joined from, which tools.sh deletes, so dsymutil finds nothing there; the code is the same
+struct	struct IO(DeviceMemory|PCIDevice)|union IOPCIAddressSpace	unemitted	compiler: gcc 4.0 gives no entries for classes of which the sources, all in iokit/Drivers/platform, use only pointers
