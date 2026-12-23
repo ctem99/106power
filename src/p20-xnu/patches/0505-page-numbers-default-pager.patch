@@ -1,0 +1,127 @@
+The default pager's own offsets and sizes have 32 bits, an object of its below 4 GiB: each narrowing is written where it is made.
+--- a/osfmk/default_pager/default_pager_internal.h
++++ b/osfmk/default_pager/default_pager_internal.h
+@@ -743,8 +743,8 @@ extern kern_return_t	pvs_cluster_read(vstruct_t,
+ 					 void *);
+ extern kern_return_t	vs_cluster_write(vstruct_t,
+ 					 upl_t,
+-					 upl_offset_t,
+-					 upl_size_t,
++					 dp_offset_t,
++					 dp_size_t,
+ 					 boolean_t,
+ 					 int);
+ extern dp_offset_t	ps_clmap(vstruct_t,
+--- a/osfmk/default_pager/dp_backing_store.c
++++ b/osfmk/default_pager/dp_backing_store.c
+@@ -206,8 +206,8 @@ unsigned  int	dp_pages_reserve = 0;
+ unsigned  int	cluster_transfer_minimum = 100;
+ 
+ /* forward declarations */
+-kern_return_t ps_write_file(paging_segment_t, upl_t, upl_offset_t, dp_offset_t, unsigned int, int);	/* forward */
+-kern_return_t ps_read_file (paging_segment_t, upl_t, upl_offset_t, dp_offset_t, unsigned int, unsigned int *, int);	/* forward */
++kern_return_t ps_write_file(paging_segment_t, upl_t, upl_offset_t, dp_offset_t, dp_size_t, int);	/* forward */
++kern_return_t ps_read_file (paging_segment_t, upl_t, upl_offset_t, dp_offset_t, dp_size_t, unsigned int *, int);	/* forward */
+ default_pager_thread_t *get_read_buffer( void );
+ kern_return_t ps_vstruct_transfer_from_segment(
+ 	vstruct_t	 vs,
+@@ -3064,12 +3064,12 @@ kern_return_t
+ vs_cluster_write(
+ 	vstruct_t	vs,
+ 	upl_t		internal_upl,
+-	upl_offset_t	offset,
+-	upl_size_t	cnt,
++	dp_offset_t	offset,
++	dp_size_t	cnt,
+ 	boolean_t	dp_internal,
+ 	int 		flags)
+ {
+-	upl_size_t	transfer_size;
++	dp_size_t	transfer_size;
+ 	int		error = 0;
+ 	struct clmap	clmap;
+ 
+@@ -3108,8 +3108,8 @@ vs_cluster_write(
+ 		int          num_dirty;
+ 		int          num_of_pages;
+ 		int          seg_index;
+-		upl_offset_t  upl_offset;
+-		upl_offset_t  upl_offset_aligned;
++		dp_offset_t  upl_offset;
++		dp_offset_t  upl_offset_aligned;
+ 		dp_offset_t  seg_offset;
+ 		dp_offset_t  ps_offset[((VM_SUPER_CLUSTER / PAGE_SIZE) >> VSTRUCT_MIN_CLSHIFT) + 1];
+ 		paging_segment_t   psp[((VM_SUPER_CLUSTER / PAGE_SIZE) >> VSTRUCT_MIN_CLSHIFT) + 1];
+@@ -3164,10 +3164,10 @@ vs_cluster_write(
+ 		seg_size = cl_size - (upl_offset_in_object % cl_size);
+ 		upl_offset_aligned = upl_offset_in_object & ~(cl_size - 1);
+ 		page_index = 0;
+-		page_max_index = upl->size / PAGE_SIZE;
++		page_max_index = (unsigned int) (upl->size / PAGE_SIZE);
+ 		found_dirty = TRUE;
+ 
+-		for (seg_index = 0, transfer_size = upl->size; transfer_size > 0; ) {
++		for (seg_index = 0, transfer_size = (dp_size_t) upl->size; transfer_size > 0; ) {
+ 			unsigned int	seg_pgcnt;
+ 
+ 			seg_pgcnt = seg_size / PAGE_SIZE;
+@@ -3217,7 +3217,7 @@ vs_cluster_write(
+ 		 * Ignore any non-present pages at the end of the
+ 		 * UPL.
+ 		 */
+-		for (page_index = upl->size / vm_page_size; page_index > 0;) 
++		for (page_index = (int) (upl->size / vm_page_size); page_index > 0;) 
+ 			if (UPL_PAGE_PRESENT(pl, --page_index))
+ 				break;
+ 		num_of_pages = page_index + 1;
+@@ -3375,7 +3375,7 @@ vs_cluster_write(
+ 				break;
+ 			}
+ 			cnt = MIN(transfer_size, 
+-				  (unsigned) CLMAP_NPGS(clmap) * vm_page_size);
++				  (dp_size_t) (CLMAP_NPGS(clmap) * vm_page_size));
+ 			ps = CLMAP_PS(clmap);
+ 			/* Assume that the caller has given us contiguous */
+ 			/* pages */
+@@ -4053,7 +4053,7 @@ ps_read_file(
+ 	upl_t			upl,
+ 	upl_offset_t		upl_offset,
+ 	dp_offset_t		offset,
+-	upl_size_t		size,
++	dp_size_t		size,
+ 	unsigned int		*residualp,
+ 	int			flags)
+ {
+@@ -4095,7 +4095,7 @@ ps_write_file(
+ 	upl_t                   upl,
+ 	upl_offset_t		upl_offset,
+ 	dp_offset_t		offset,
+-	unsigned int		size,
++	dp_size_t		size,
+ 	int			flags)
+ {
+ 	vm_object_offset_t	f_offset;
+--- a/osfmk/default_pager/dp_memory_object.c
++++ b/osfmk/default_pager/dp_memory_object.c
+@@ -698,8 +698,8 @@ dp_memory_object_data_initialize(
+ 	 * loop if the address range specified crosses cluster
+ 	 * boundaries.
+ 	 */
+-	assert((upl_offset_t) offset == offset);
+-	vs_cluster_write(vs, 0, (upl_offset_t)offset, size, FALSE, 0);
++	assert((dp_offset_t) offset == offset);
++	vs_cluster_write(vs, 0, (dp_offset_t)offset, size, FALSE, 0);
+ 
+ 	vs_finish_write(vs);
+ 
+@@ -802,8 +802,8 @@ dp_memory_object_data_return(
+ 	 * loop if the address range specified crosses cluster
+ 	 * boundaries.
+ 	 */
+-	assert((upl_offset_t) offset == offset);
+-	vs_cluster_write(vs, 0, (upl_offset_t) offset, size, FALSE, 0);
++	assert((dp_offset_t) offset == offset);
++	vs_cluster_write(vs, 0, (dp_offset_t) offset, size, FALSE, 0);
+ 
+ 	vs_finish_write(vs);
+ 

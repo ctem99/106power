@@ -1,0 +1,135 @@
+bsd reads the counters of pages in their 64 bits. Programs that ask for them as an int get the largest one when there are more.
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -37,17 +37,18 @@
+ #include <libkern/libkern.h>
+ #include <mach/task.h>
+ #include <mach/task_info.h>
++#include <mach/vm_statistics.h>
+ #include <sys/proc.h>
+ #include <sys/signal.h>
+ #include <sys/signalvar.h>
+ #include <sys/sysctl.h>
+ #include <sys/wait.h>
+ 
+-extern unsigned int    vm_page_free_count;
+-extern unsigned int    vm_page_active_count;
+-extern unsigned int    vm_page_inactive_count;
+-extern unsigned int    vm_page_purgeable_count;
+-extern unsigned int    vm_page_wire_count;
++extern uint64_t        vm_page_free_count;
++extern uint64_t        vm_page_active_count;
++extern uint64_t        vm_page_inactive_count;
++extern uint64_t        vm_page_purgeable_count;
++extern uint64_t        vm_page_wire_count;
+ 
+ static void kern_memorystatus_thread(void);
+ 
+@@ -124,11 +125,11 @@ jetsam_snapshot_procs(void)
+ 	proc_t p;
+ 	int i = 0;
+ 
+-	jetsam_snapshot.stats.free_pages = vm_page_free_count;
+-	jetsam_snapshot.stats.active_pages = vm_page_active_count;
+-	jetsam_snapshot.stats.inactive_pages = vm_page_inactive_count;
+-	jetsam_snapshot.stats.purgeable_pages = vm_page_purgeable_count;
+-	jetsam_snapshot.stats.wired_pages = vm_page_wire_count;
++	jetsam_snapshot.stats.free_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_free_count);
++	jetsam_snapshot.stats.active_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_active_count);
++	jetsam_snapshot.stats.inactive_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_inactive_count);
++	jetsam_snapshot.stats.purgeable_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purgeable_count);
++	jetsam_snapshot.stats.wired_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_wire_count);
+ 	proc_list_lock();
+ 	LIST_FOREACH(p, &allproc, p_list) {
+ 		task_t task = p->task;
+@@ -283,11 +284,11 @@ kern_memorystatus_thread(void)
+ 		ev_msg.dv[1].data_ptr = &data;
+ 		ev_msg.dv[2].data_length = 0;
+ 
+-		data.free_pages = vm_page_free_count;
+-		data.active_pages = vm_page_active_count;
+-		data.inactive_pages = vm_page_inactive_count;
+-		data.purgeable_pages = vm_page_purgeable_count;
+-		data.wired_pages = vm_page_wire_count;
++		data.free_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_free_count);
++		data.active_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_active_count);
++		data.inactive_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_inactive_count);
++		data.purgeable_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purgeable_count);
++		data.wired_pages = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_wire_count);
+ 
+ 		ret = kev_post_msg(&ev_msg);
+ 		if (ret) {
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -124,7 +124,7 @@ extern vm_map_t bsd_pageable_map;
+ #endif
+ 
+ /* XXX This should be in a BSD accessible Mach header, but isn't. */
+-extern unsigned int vm_page_wire_count;
++extern uint64_t vm_page_wire_count;
+ 
+ static int	cputype, cpusubtype, cputhreadtype, cpufamily, cpu64bit;
+ static uint64_t	cacheconfig[10], cachesize[10];
+@@ -280,7 +280,9 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, __unused void *arg1,
+ 		return(SYSCTL_OUT(req, dummy, strlen(dummy) + 1));
+ 	case HW_USERMEM:
+ 		{
+-		int usermem = mem_size - vm_page_wire_count * page_size;
++		/* what does not fit shows as the most an int holds */
++		uint64_t unwired = max_mem - vm_page_wire_count * page_size;
++		int usermem = unwired > INT32_MAX ? INT32_MAX : (int)unwired;
+ 
+ 			return(SYSCTL_RETURN(req, usermem));
+ 		}
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1255,9 +1255,21 @@ done:
+ /* vm_page_free_target is provided as a makeshift solution for applications that want to
+ 	allocate buffer space, possibly purgeable memory, but not cause inactive pages to be
+ 	reclaimed. It allows the app to calculate how much memory is free outside the free target. */
+-extern unsigned int	vm_page_free_target;
+-SYSCTL_INT(_vm, OID_AUTO, vm_page_free_target, CTLFLAG_RD, 
+-		   &vm_page_free_target, 0, "Pageout daemon free target");
++
++/* the kernel counts pages in 64 bits; programs read an int, which shows the most it holds when there are more */
++static int
++vm_page_count_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg2)
++	uint64_t pages = *(uint64_t *)arg1;
++	int shown = pages > INT32_MAX ? INT32_MAX : (int)pages;
++
++	return SYSCTL_OUT(req, &shown, sizeof (shown));
++}
++
++extern uint64_t	vm_page_free_target;
++SYSCTL_PROC(_vm, OID_AUTO, vm_page_free_target, CTLTYPE_INT | CTLFLAG_RD,
++	    &vm_page_free_target, 0, vm_page_count_sysctl, "I", "Pageout daemon free target");
+ 
+ extern unsigned int	vm_memory_pressure;
+ SYSCTL_INT(_vm, OID_AUTO, memory_pressure, CTLFLAG_RD,
+@@ -1276,16 +1288,16 @@ SYSCTL_PROC(_vm, OID_AUTO, page_free_wanted,
+ 	    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+ 	    0, 0, vm_ctl_page_free_wanted, "I", "");
+ 
+-extern unsigned int	vm_page_purgeable_count;
+-SYSCTL_INT(_vm, OID_AUTO, page_purgeable_count, CTLFLAG_RD,
+-	   &vm_page_purgeable_count, 0, "Purgeable page count");
++extern uint64_t	vm_page_purgeable_count;
++SYSCTL_PROC(_vm, OID_AUTO, page_purgeable_count, CTLTYPE_INT | CTLFLAG_RD,
++	    &vm_page_purgeable_count, 0, vm_page_count_sysctl, "I", "Purgeable page count");
+ 
+-extern unsigned int	vm_page_purgeable_wired_count;
+-SYSCTL_INT(_vm, OID_AUTO, page_purgeable_wired_count, CTLFLAG_RD,
+-	   &vm_page_purgeable_wired_count, 0, "Wired purgeable page count");
++extern uint64_t	vm_page_purgeable_wired_count;
++SYSCTL_PROC(_vm, OID_AUTO, page_purgeable_wired_count, CTLTYPE_INT | CTLFLAG_RD,
++	    &vm_page_purgeable_wired_count, 0, vm_page_count_sysctl, "I", "Wired purgeable page count");
+ 
+-SYSCTL_INT(_vm, OID_AUTO, page_reusable_count, CTLFLAG_RD,
+-	   &vm_page_stats_reusable.reusable_count, 0, "Reusable page count");
++SYSCTL_PROC(_vm, OID_AUTO, page_reusable_count, CTLTYPE_INT | CTLFLAG_RD,
++	    &vm_page_stats_reusable.reusable_count, 0, vm_page_count_sysctl, "I", "Reusable page count");
+ SYSCTL_QUAD(_vm, OID_AUTO, reusable_success, CTLFLAG_RD,
+ 	   &vm_page_stats_reusable.reusable_pages_success, "");
+ SYSCTL_QUAD(_vm, OID_AUTO, reusable_failure, CTLFLAG_RD,
