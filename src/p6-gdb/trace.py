@@ -7,7 +7,7 @@ usage: trace.py plan <kernel> [<until>]            prints "<entry> <from> <to> <
                                                    writes last.txt, instructions.txt and coverage.txt there
        trace.py timed <file> <command> ...         runs a command and writes the time it took, with all it started, to a file
 
-<kernel>: a ppc mach_kernel, thin or fat. Where <kernel>.sys lies beside it and has the same code, the names are taken from
+<kernel>: a ppc mach_kernel, 32-bit or 64-bit, thin or fat. Where <kernel>.sys lies beside it and has the same code, the names are from
 there: that file, which the makefiles of xnu leave, has the static functions and, in its debugger entries, the source files.
 A place is the named symbol at or before it; a kernel without its local symbols (Apple's release kernels) gives a static
 function or a label of the assembly files as an offset from the named function before it.
@@ -31,7 +31,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))          # python3 -I leaves it out
 import names                                                            # noqa: E402
 
-N_FUN, N_SO = 0x24, 0x64
+N_FUN = 0x24
 KEPT = 1000                     # instructions in instructions.txt
 LONGEST_LOOP = 12               # functions of a loop that is written once
 
@@ -39,8 +39,7 @@ LONGEST_LOOP = 12               # functions of a loop that is written once
 class Kernel(names.Kernel):
     def __init__(self, path):
         with open(path, 'rb') as f:
-            self.image = self.slice(f.read())
-        super().__init__(self.image)
+            super().__init__(f.read())
         code = [s for s in self.sections if s[3] and s[2]]
         if not code or not self.symbols:
             raise names.NotAKernel('no code or no symbols')
@@ -56,19 +55,14 @@ class Kernel(names.Kernel):
 
     def sources(self):
         """address of a function: its source file"""
-        found, current, off = {}, '', 28
-        for _ in range(struct.unpack_from('>I', self.image, 16)[0]):
-            cmd, size = struct.unpack_from('>II', self.image, off)
-            if cmd == names.LC_SYMTAB:
-                symoff, nsyms, stroff, _ = struct.unpack_from('>4I', self.image, off + 8)
-                for strx, kind, _, _, value in struct.iter_unpack('>IBBHI', self.image[symoff:symoff + 12 * nsyms]):
-                    if kind in (N_FUN, N_SO):
-                        text = self.image[stroff + strx:self.image.index(b'\0', stroff + strx)].decode('latin-1')
-                        if kind == N_SO:
-                            current = re.sub(r'^.*/xnu-[0-9.]+(\.obj)?/', '', text)
-                        elif text:
-                            found[value] = current
-            off += size
+        found, current = {}, ''
+        for strx, kind, _, value in self.entries():
+            if kind in (N_FUN, names.N_SO):
+                text = self.string(strx)
+                if kind == names.N_SO:
+                    current = re.sub(r'^.*/xnu-[0-9.]+(\.obj)?/', '', text)
+                elif text:
+                    found[value] = current
         return found
 
     def index(self, address):
