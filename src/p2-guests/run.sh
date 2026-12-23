@@ -14,8 +14,10 @@
 #     --ssh PORT           the port of 127.0.0.1 forwarded to the guest's ssh (default: a free one)
 #     --isolated           the guest reaches no other machine, only its ssh is reached from here (QEMU's restrict=on)
 #     --nvram FILE         a copy of FILE is the run's nvram.img (g5)
+#     --record FOLDER      the record, a folder that is not there yet, in place of the one below
 #     --keep               the overlays stay in work/p2-guests/overlays/ (disks.txt names them) and are not removed
 #   A FILE without a slash is looked for in work/p2-guests/. More qemu args: -no-reboot, -prom-env boot-args=-v, ...
+#   FAST_INSTALL=<folder>  the install folder of another QEMU than work/p16-qemu/$(uname -m)/install; it is taken as it is
 # The first line printed is "record: <folder>"; the folder is runs/P2/<guest>/<UTC time>/ and holds
 #   version.txt   the binary's --version, its path and sha256
 #   machine.txt   the machine, the accelerator, the ssh forward
@@ -40,7 +42,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 main=$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)")
 fork=$main/work/p16-qemu/$(uname -m)
-install=$fork/install
+install=${FAST_INSTALL:-$fork/install}
 images=$main/work/p2-guests
 tools=/Volumes/osport/common/tools/qemu
 
@@ -51,14 +53,14 @@ image() { case $1 in */*) f=$1 ;; *) f=$images/$1 ;; esac
   [ -f "$f" ] && [ -r "$f" ] || refuse "cannot read $f"
   echo "$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"; }
 
-machine=mac99 steps= secs=600 every=0 boot= ssh= nvram= keep=0 restrict= guest=
+machine=mac99 steps= secs=600 every=0 boot= ssh= nvram= keep=0 restrict= guest= run=
 disks=() cds=()
 while [ $# -gt 0 ]; do
   case $1 in
     --keep) keep=1; shift; continue ;;
     --isolated) restrict=restrict=on,; shift; continue ;;
     --) shift; break ;;
-    --machine|--steps|--secs|--every|--disk|--cd|--boot|--ssh|--nvram) [ $# -ge 2 ] || usage ;;
+    --machine|--steps|--secs|--every|--disk|--cd|--boot|--ssh|--nvram|--record) [ $# -ge 2 ] || usage ;;
     -*) usage ;;
     *) [ -z "$guest" ] || usage; guest=$1; shift; continue ;;
   esac
@@ -72,6 +74,7 @@ while [ $# -gt 0 ]; do
     --boot) boot=$2 ;;
     --ssh) ssh=$2 ;;
     --nvram) nvram=$(image "$2") ;;
+    --record) case $2 in /*) run=$2 ;; *) run=$PWD/$2 ;; esac ;;
   esac
   shift 2
 done
@@ -91,6 +94,7 @@ if [ -n "$steps" ]; then
 fi
 
 if [ ! -f "$install/BUILD.txt" ]; then
+  [ -z "${FAST_INSTALL:-}" ] || refuse "no QEMU built by src/p16-qemu/build.sh in $install"
   echo "run: no fork at $install; building it" >&2
   P16_WORK=$fork "$here/../p16-qemu/build.sh" >&2
 fi
@@ -113,7 +117,7 @@ for f in ${cds[@]+"${cds[@]}"}; do
   i=$((i + 1))
 done
 
-run=$main/runs/P2/$guest/$(date -u +%Y%m%dT%H%M%SZ)
+[ -n "$run" ] || run=$main/runs/P2/$guest/$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$(dirname "$run")"
 mkdir "$run" || refuse "the record $run is there already"
 echo "record: $run"
@@ -138,7 +142,7 @@ trap finish EXIT
 i=0
 for f in ${disks[@]+"${disks[@]}"}; do
   mkdir -p "$images/overlays"
-  o=$images/overlays/$guest-$(basename "$run")-$i.qcow2
+  o=$images/overlays/$guest-$(date -u +%Y%m%dT%H%M%SZ)-$$-$i.qcow2
   fmt=$("$install/bin/qemu-img" info --output=json "$f" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["format"])')
   overlays+=("$o")
   "$install/bin/qemu-img" create -q -f qcow2 -F "$fmt" -b "$f" "$o"
