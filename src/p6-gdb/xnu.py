@@ -183,7 +183,8 @@ own and have no names here."""
                     return
                 print('back chain ends; the thread has an exception that it does not lead to')
             if area and frame in (0, area.r1):          # the handler's frame points to the stack it came from
-                print('exception 0x%02x, %s: DAR 0x%x, DSISR 0x%08x, MSR 0x%x' % (area.exception, area.kind(), area.dar, area.dsisr, area.msr))
+                print('exception 0x%02x, %s: DAR 0x%x, DSISR 0x%08x, MSR 0x%x'
+                      % (area.exception, area.kind(), area.dar, area.dsisr, area.msr))
                 if in_program(area.msr):
                     self.program(area.pc, area.msr)
                     return

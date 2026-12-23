@@ -197,12 +197,12 @@ def elf(kernel):
 
 
 def fits(kernel, fields):
-    """whether thandler of the kernel puts a savearea (register 4) on its thread (13) with these offsets"""
+    """whether thandler of the kernel puts a savearea (register 4) on its thread (13), before the older one (8), with these offsets"""
     start = [value for value, _, name, _ in kernel.symbols if name == '_thandler']
     code = kernel.code_at(start[0], 0x100) if start else b''
     words = {code[i:i + 4] for i in range(0, len(code), 4)}
-    want = ((62, 4, 13, 'ACT_MACT_PCB', 0), (62, 8, 4, 'SAVprev', 0), (62, 13, 4, 'SAVact', 0), (58, 26, 4, 'saver1', 0),
-            (32, 31, 4, 'savesrr1', 4))         # std, ld, lwz: opcode, register, base, field, offset in it
+    want = ((58, 8, 13, 'ACT_MACT_PCB', 0), (62, 4, 13, 'ACT_MACT_PCB', 0), (62, 8, 4, 'SAVprev', 0), (62, 13, 4, 'SAVact', 0),
+            (58, 26, 4, 'saver1', 0), (32, 31, 4, 'savesrr1', 4))         # std, ld, lwz: opcode, register, base, field, offset in it
     return all(struct.pack('>IH', op << 10 | reg << 5 | base, fields[field] + more)[2:] in words
                for op, reg, base, field, more in want)
 
