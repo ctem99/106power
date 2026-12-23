@@ -1,0 +1,86 @@
+What the common code calls of the machine's part takes page numbers and counts of pages in 64 bits.
+--- a/osfmk/ppc/mappings.c
++++ b/osfmk/ppc/mappings.c
+@@ -1352,7 +1352,7 @@ void mapping_free_init(vm_offset_t mbl, int perm, boolean_t locked) {
+ 
+ 
+ /*
+- *		void mapping_prealloc(unsigned int) - Preallocates mapppings for large request
++ *		void mapping_prealloc(vm_map_size_t) - Preallocates mapppings for large request
+  *	
+  *		No locks can be held, because we allocate memory here.
+  *		This routine needs a corresponding mapping_relpre call to remove the
+@@ -1362,9 +1362,9 @@ void mapping_free_init(vm_offset_t mbl, int perm, boolean_t locked) {
+  *
+  */
+ 
+-void mapping_prealloc(unsigned int size) {					/* Preallocates mapppings for large request */
++void mapping_prealloc(vm_map_size_t size) {					/* Preallocates mapppings for large request */
+ 
+-	int	nmapb, i;
++	int64_t	nmapb, i;
+ 	kern_return_t	retr;
+ 	mappingblok_t	*mbn;
+ 	spl_t		s;
+--- a/osfmk/ppc/mappings.h
++++ b/osfmk/ppc/mappings.h
+@@ -377,7 +377,7 @@ vm_prot_t getProtPPC(int, boolean_t);
+ extern addr64_t 	mapping_remove(pmap_t pmap, addr64_t va);	/* Remove a single mapping for this VADDR */
+ extern mapping_t 	*mapping_find(pmap_t pmap, addr64_t va, addr64_t *nextva, int full);	/* Finds a mapping */
+ extern void 		mapping_free_init(vm_offset_t mbl, int perm, boolean_t locked);	/* Sets start and end of a block of mappings */
+-extern void 		mapping_prealloc(unsigned int);				/* Preallocate mappings for large use */
++extern void 		mapping_prealloc(vm_map_size_t);				/* Preallocate mappings for large use */
+ extern void 		mapping_relpre(void);						/* Releases preallocate request */
+ extern void 		mapping_init(void);							/* Do initial stuff */
+ extern mapping_t    *mapping_alloc(int lists);					/* Obtain a mapping */
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -130,7 +130,7 @@
+ #include <vm/vm_protos.h> /* must be last */
+ 
+ 
+-extern unsigned int	avail_remaining;
++extern ppnum_t	avail_remaining;
+ unsigned int 	debugbackpocket;							/* (TEST/DEBUG) */
+ 
+ vm_offset_t		first_free_virt;
+@@ -600,7 +600,7 @@ pmap_init(void)
+ 	
+ }
+ 
+-unsigned int pmap_free_pages(void)
++ppnum_t pmap_free_pages(void)
+ {
+ 	return avail_remaining;
+ }
+@@ -1170,7 +1170,7 @@ pmap_enter(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm_prot_t prot,
+  *
+  */
+  
+-void pmap_map_block(pmap_t pmap, addr64_t va, ppnum_t pa, uint32_t size, vm_prot_t prot, int attr, unsigned int flags) {	/* Map an autogenned block */
++void pmap_map_block(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, vm_prot_t prot, int attr, unsigned int flags) {	/* Map an autogenned block */
+ 
+ 	unsigned int		mflags;
+ 	addr64_t			colva;
+@@ -1195,7 +1195,7 @@ void pmap_map_block(pmap_t pmap, addr64_t va, ppnum_t pa, uint32_t size, vm_prot
+ 	return;											/* Return */
+ }
+ 
+-int pmap_map_block_rc(pmap_t pmap, addr64_t va, ppnum_t pa, uint32_t size, vm_prot_t prot, int attr, unsigned int flags) {	/* Map an autogenned block */
++int pmap_map_block_rc(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, vm_prot_t prot, int attr, unsigned int flags) {	/* Map an autogenned block */
+ 
+ 	unsigned int		mflags;
+ 	addr64_t			colva;
+--- a/osfmk/ppc/pmap.h
++++ b/osfmk/ppc/pmap.h
+@@ -313,8 +313,8 @@ extern void invalidate_dcache(vm_offset_t va, unsigned length, boolean_t phys);
+ extern void invalidate_dcache64(addr64_t va, unsigned length, boolean_t phys);
+ extern void invalidate_icache(vm_offset_t va, unsigned length, boolean_t phys);
+ extern void invalidate_icache64(addr64_t va, unsigned length, boolean_t phys);
+-extern void pmap_map_block(pmap_t pmap, addr64_t va, ppnum_t pa, uint32_t size, vm_prot_t prot, int attr, unsigned int flags);
+-extern int pmap_map_block_rc(pmap_t pmap, addr64_t va, ppnum_t pa, uint32_t size, vm_prot_t prot, int attr, unsigned int flags);
++extern void pmap_map_block(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, vm_prot_t prot, int attr, unsigned int flags);
++extern int pmap_map_block_rc(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, vm_prot_t prot, int attr, unsigned int flags);
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void MapUserMemoryWindowInit(void);

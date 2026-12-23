@@ -1,0 +1,352 @@
+The rest of osfmk that numbers or counts pages. A machine with a page number beyond 32 bits is not put to sleep on disk: the
+image names pages with 32 bits.
+--- a/osfmk/chud/chud_memory.c
++++ b/osfmk/chud/chud_memory.c
+@@ -31,8 +31,8 @@
+ #include <machine/machine_routines.h>
+ 
+ extern unsigned int IODefaultCacheBits(addr64_t pa);
+-extern unsigned int vm_page_free_count;
+-extern unsigned int vm_page_inactive_count;
++extern uint64_t vm_page_free_count;
++extern uint64_t vm_page_inactive_count;
+ 
+ __private_extern__ uint64_t 
+ chudxnu_avail_memory_size(void)
+--- a/osfmk/device/iokit_rpc.c
++++ b/osfmk/device/iokit_rpc.c
+@@ -481,7 +481,7 @@ kern_return_t IOMapPages(vm_map_t map, mach_vm_address_t va, mach_vm_address_t p
+     }
+ 
+     // Set up a block mapped area
+-    pmap_map_block(pmap, va, (ppnum_t)atop_64(pa), (uint32_t) atop_64(round_page_64(length)), prot, flags, 0);
++    pmap_map_block(pmap, va, (ppnum_t)atop_64(pa), (ppnum_t) atop_64(round_page_64(length)), prot, flags, 0);
+ 
+     return( KERN_SUCCESS );
+ }
+--- a/osfmk/kern/hibernate.c
++++ b/osfmk/kern/hibernate.c
+@@ -60,6 +60,13 @@ hibernate_setup(IOHibernateImageHeader * header,
+     *page_list_ret       = NULL;
+     *page_list_wired_ret = NULL;
+     
++    /*
++     * The image names each page with 32 bits.  A machine with a page number
++     * beyond them is not put to sleep on disk rather than woken with wrong memory.
++     */
++    if (vm_page_highest > UINT32_MAX)
++        return (KERN_NOT_SUPPORTED);
++
+     if (vmflush)
+         hibernate_flush_memory();
+ 
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -294,6 +294,7 @@ host_statistics(
+ 		register vm_statistics64_t	stat;
+ 		vm_statistics64_data_t		host_vm_stat;
+ 		vm_statistics_t			stat32;
++		uint64_t			active_count;
+ 		mach_msg_type_number_t		original_count;
+                 
+ 		if (*count < HOST_VM_INFO_REV0_COUNT)
+@@ -325,7 +326,7 @@ host_statistics(
+ 		stat32 = (vm_statistics_t) info;
+ 
+ 		stat32->free_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_free_count + vm_page_speculative_count);
+-		stat32->active_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_active_count);
++		active_count = vm_page_active_count;
+ 		
+ 		if (vm_page_local_q) {
+ 			for (i = 0; i < vm_page_local_q_count; i++) {
+@@ -333,9 +334,10 @@ host_statistics(
+ 
+ 				lq = &vm_page_local_q[i].vpl_un.vpl;
+ 
+-				stat32->active_count += VM_STATISTICS_TRUNCATE_TO_32_BIT(lq->vpl_count);
++				active_count += lq->vpl_count;
+ 			}
+ 		}
++		stat32->active_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(active_count);
+ 		stat32->inactive_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_inactive_count);
+ #if CONFIG_EMBEDDED
+ 		stat32->wire_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_wire_count);
+@@ -361,7 +363,7 @@ host_statistics(
+ 		if (original_count >= HOST_VM_INFO_REV1_COUNT) {
+ 			/* rev1 added "purgeable" info */
+ 			stat32->purgeable_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purgeable_count);
+-			stat32->purges = (natural_t) VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purged_count);
++			stat32->purges = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purged_count);
+ 			*count = HOST_VM_INFO_REV1_COUNT;
+ 		}
+ 
+@@ -444,6 +446,7 @@ host_statistics64(
+ 			register processor_t		processor;
+ 			register vm_statistics64_t	stat;
+ 			vm_statistics64_data_t		host_vm_stat;
++			uint64_t			active_count;
+ 
+ 			if (*count < HOST_VM_INFO64_COUNT)
+ 				return (KERN_FAILURE);
+@@ -473,8 +476,8 @@ host_statistics64(
+ 
+ 			stat = (vm_statistics64_t) info;
+ 
+-			stat->free_count = vm_page_free_count + vm_page_speculative_count;
+-			stat->active_count = vm_page_active_count;
++			stat->free_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_free_count + vm_page_speculative_count);
++			active_count = vm_page_active_count;
+ 
+ 			if (vm_page_local_q) {
+ 				for (i = 0; i < vm_page_local_q_count; i++) {
+@@ -482,14 +485,15 @@ host_statistics64(
+ 				
+ 					lq = &vm_page_local_q[i].vpl_un.vpl;
+ 
+-					stat->active_count += lq->vpl_count;
++					active_count += lq->vpl_count;
+ 				}
+ 			}
+-			stat->inactive_count = vm_page_inactive_count;
++			stat->active_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(active_count);
++			stat->inactive_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_inactive_count);
+ #if CONFIG_EMBEDDED
+-			stat->wire_count = vm_page_wire_count;
++			stat->wire_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_wire_count);
+ #else
+-			stat->wire_count = vm_page_wire_count + vm_page_throttled_count + vm_lopage_free_count;
++			stat->wire_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_wire_count + vm_page_throttled_count + vm_lopage_free_count);
+ #endif
+ 			stat->zero_fill_count = host_vm_stat.zero_fill_count;
+ 			stat->reactivations = host_vm_stat.reactivations;
+@@ -501,11 +505,11 @@ host_statistics64(
+ 			stat->hits = host_vm_stat.hits;
+ 		
+ 			/* rev1 added "purgable" info */
+-			stat->purgeable_count = vm_page_purgeable_count;
+-			stat->purges = (natural_t) vm_page_purged_count;
++			stat->purgeable_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purgeable_count);
++			stat->purges = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purged_count);
+ 		
+ 			/* rev2 added "speculative" info */
+-			stat->speculative_count = vm_page_speculative_count;
++			stat->speculative_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_speculative_count);
+ 
+ 			*count = HOST_VM_INFO64_COUNT;	
+ 
+--- a/osfmk/kern/thread.h
++++ b/osfmk/kern/thread.h
+@@ -362,7 +362,7 @@ struct thread {
+ #define T_CHUD_MARKED		0x1		/* this thread is marked by CHUD */
+ #define T_IN_CHUD			0x2		/* this thread is already in a CHUD handler */
+ #define THREAD_PMC_FLAG		0x4		/* Bit in "t_chud" signifying PMC interest */
+-	        uint32_t    t_page_creation_count;
++	        uint64_t    t_page_creation_count;
+ 	        clock_sec_t t_page_creation_time;
+ 
+ 		uint32_t t_chud;	/* CHUD flags, used for Shark */
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -281,7 +281,7 @@ vm_size_t	zalloc_wasted_space;
+ struct zone_page_table_entry *	zone_page_table;
+ vm_offset_t			zone_map_min_address;
+ vm_offset_t			zone_map_max_address;
+-unsigned int			zone_pages;
++vm_size_t			zone_pages;
+ 
+ /*
+  *	Exclude more than one concurrent garbage collection
+@@ -866,7 +866,7 @@ zone_init(
+ 			     zone_table_size) != KERN_SUCCESS)
+ 		panic("zone_init");
+ 	zone_min = (vm_offset_t)zone_page_table + round_page(zone_table_size);
+-	zone_pages = (unsigned int)atop_kernel(zone_max - zone_min);
++	zone_pages = atop_kernel(zone_max - zone_min);
+ 	zone_map_min_address = zone_min;
+ 	zone_map_max_address = zone_max;
+ 	
+@@ -989,7 +989,7 @@ zalloc_canblock(
+ 						}
+ 					        if (retry == 3) {
+ 						  panic_include_zprint = TRUE;
+-						  panic("zalloc: \"%s\" (%d elements) retry fail %d, kfree_nop_count: %d", zone->zone_name, zone->count, retval, (int)kfree_nop_count);
++						  panic("zalloc: \"%s\" (%lld elements) retry fail %d, kfree_nop_count: %d", zone->zone_name, zone->count, retval, (int)kfree_nop_count);
+ 						}
+ 					} else {
+ 					        break;
+@@ -1042,7 +1042,7 @@ zalloc_canblock(
+ 					VM_PAGE_WAIT();
+ 					lock_zone(zone);
+ 				} else {
+-					panic("zalloc: \"%s\" (%d elements) zget_space returned %d", zone->zone_name, zone->count, retval);
++					panic("zalloc: \"%s\" (%lld elements) zget_space returned %d", zone->zone_name, zone->count, retval);
+ 				}
+ 			}
+ 		}
+@@ -1403,7 +1403,7 @@ zone_free_count(zone_t zone)
+ 	integer_t free_count;
+ 
+ 	lock_zone(zone);
+-	free_count = (integer_t)(zone->cur_size/zone->elem_size - zone->count);
++	free_count = (integer_t)MIN((int64_t)(zone->cur_size/zone->elem_size) - zone->count, INT32_MAX);
+ 	unlock_zone(zone);
+ 
+ 	assert(free_count >= 0);
+@@ -1440,7 +1440,7 @@ zone_page_collectable(
+ 	vm_size_t	size)
+ {
+ 	struct zone_page_table_entry	*zp;
+-	natural_t i, j;
++	vm_size_t i, j;
+ 
+ #if	ZONE_ALIAS_ADDR
+ 	addr = zone_virtual_addr(addr);
+@@ -1450,8 +1450,8 @@ zone_page_collectable(
+ 		panic("zone_page_collectable");
+ #endif
+ 
+-	i = (natural_t)atop_kernel(addr-zone_map_min_address);
+-	j = (natural_t)atop_kernel((addr+size-1) - zone_map_min_address);
++	i = atop_kernel(addr-zone_map_min_address);
++	j = atop_kernel((addr+size-1) - zone_map_min_address);
+ 
+ 	for (zp = zone_page_table + i; i <= j; zp++, i++)
+ 		if (zp->collect_count == zp->alloc_count)
+@@ -1466,7 +1466,7 @@ zone_page_keep(
+ 	vm_size_t	size)
+ {
+ 	struct zone_page_table_entry	*zp;
+-	natural_t i, j;
++	vm_size_t i, j;
+ 
+ #if	ZONE_ALIAS_ADDR
+ 	addr = zone_virtual_addr(addr);
+@@ -1476,8 +1476,8 @@ zone_page_keep(
+ 		panic("zone_page_keep");
+ #endif
+ 
+-	i = (natural_t)atop_kernel(addr-zone_map_min_address);
+-	j = (natural_t)atop_kernel((addr+size-1) - zone_map_min_address);
++	i = atop_kernel(addr-zone_map_min_address);
++	j = atop_kernel((addr+size-1) - zone_map_min_address);
+ 
+ 	for (zp = zone_page_table + i; i <= j; zp++, i++)
+ 		zp->collect_count = 0;
+@@ -1489,7 +1489,7 @@ zone_page_collect(
+ 	vm_size_t	size)
+ {
+ 	struct zone_page_table_entry	*zp;
+-	natural_t i, j;
++	vm_size_t i, j;
+ 
+ #if	ZONE_ALIAS_ADDR
+ 	addr = zone_virtual_addr(addr);
+@@ -1499,8 +1499,8 @@ zone_page_collect(
+ 		panic("zone_page_collect");
+ #endif
+ 
+-	i = (natural_t)atop_kernel(addr-zone_map_min_address);
+-	j = (natural_t)atop_kernel((addr+size-1) - zone_map_min_address);
++	i = atop_kernel(addr-zone_map_min_address);
++	j = atop_kernel((addr+size-1) - zone_map_min_address);
+ 
+ 	for (zp = zone_page_table + i; i <= j; zp++, i++)
+ 		++zp->collect_count;
+@@ -1513,7 +1513,7 @@ zone_page_init(
+ 	int		value)
+ {
+ 	struct zone_page_table_entry	*zp;
+-	natural_t i, j;
++	vm_size_t i, j;
+ 
+ #if	ZONE_ALIAS_ADDR
+ 	addr = zone_virtual_addr(addr);
+@@ -1523,8 +1523,8 @@ zone_page_init(
+ 		panic("zone_page_init");
+ #endif
+ 
+-	i = (natural_t)atop_kernel(addr-zone_map_min_address);
+-	j = (natural_t)atop_kernel((addr+size-1) - zone_map_min_address);
++	i = atop_kernel(addr-zone_map_min_address);
++	j = atop_kernel((addr+size-1) - zone_map_min_address);
+ 
+ 	for (zp = zone_page_table + i; i <= j; zp++, i++) {
+ 		zp->alloc_count = value;
+@@ -1538,7 +1538,7 @@ zone_page_alloc(
+ 	vm_size_t	size)
+ {
+ 	struct zone_page_table_entry	*zp;
+-	natural_t i, j;
++	vm_size_t i, j;
+ 
+ #if	ZONE_ALIAS_ADDR
+ 	addr = zone_virtual_addr(addr);
+@@ -1548,8 +1548,8 @@ zone_page_alloc(
+ 		panic("zone_page_alloc");
+ #endif
+ 
+-	i = (natural_t)atop_kernel(addr-zone_map_min_address);
+-	j = (natural_t)atop_kernel((addr+size-1) - zone_map_min_address);
++	i = atop_kernel(addr-zone_map_min_address);
++	j = atop_kernel((addr+size-1) - zone_map_min_address);
+ 
+ 	for (zp = zone_page_table + i; i <= j; zp++, i++) {
+ 		/*
+@@ -1570,7 +1570,7 @@ zone_page_free_element(
+ 	vm_size_t	size)
+ {
+ 	struct zone_page_table_entry	*zp;
+-	natural_t i, j;
++	vm_size_t i, j;
+ 
+ #if	ZONE_ALIAS_ADDR
+ 	addr = zone_virtual_addr(addr);
+@@ -1580,8 +1580,8 @@ zone_page_free_element(
+ 		panic("zone_page_free_element");
+ #endif
+ 
+-	i = (natural_t)atop_kernel(addr-zone_map_min_address);
+-	j = (natural_t)atop_kernel((addr+size-1) - zone_map_min_address);
++	i = atop_kernel(addr-zone_map_min_address);
++	j = atop_kernel((addr+size-1) - zone_map_min_address);
+ 
+ 	for (zp = zone_page_table + i; i <= j; zp++, i++) {
+ 		if (zp->collect_count > 0)
+@@ -1653,7 +1653,7 @@ zone_gc(void)
+ {
+ 	unsigned int	max_zones;
+ 	zone_t			z;
+-	unsigned int	i;
++	vm_size_t	i;
+ 	struct zone_page_table_entry	*zp, *zone_free_pages;
+ 
+ 	lck_mtx_lock(&zone_gc_lock);
+@@ -2052,7 +2052,7 @@ host_zone_info(
+ 			       sizeof zn->zn_name);
+ 		zn->zn_name[sizeof zn->zn_name - 1] = '\0';
+ 
+-		zi->zi_count = zcopy.count;
++		zi->zi_count = (integer_t) MIN(zcopy.count, INT32_MAX);	/* the most a program's structure can show */
+ 		zi->zi_cur_size = zcopy.cur_size;
+ 		zi->zi_max_size = zcopy.max_size;
+ 		zi->zi_elem_size = zcopy.elem_size;
+@@ -2298,7 +2298,7 @@ db_zone_print_active(
+ 		return;
+ 	}
+ 
+-	printf("zone %p, active elements %d\n", zone, zone->count);
++	printf("zone %p, active elements %lld\n", zone, zone->count);
+ 	printf("active list:\n");
+ 	tmp_elem = queue_first(&zone->active_zones);
+ 	while (count < zone->count) {
+--- a/osfmk/kern/zalloc.h
++++ b/osfmk/kern/zalloc.h
+@@ -89,7 +89,7 @@
+  */
+ 
+ struct zone {
+-	int		count;		/* Number of elements used now */
++	int64_t		count;		/* Number of elements used now */
+ 	vm_offset_t	free_elements;
+ 	decl_lck_mtx_data(,lock)	/* zone lock */
+ 	lck_mtx_ext_t   lock_ext;	/* placeholder for indirect mutex */
