@@ -1,0 +1,386 @@
+The start in 64 bits: MSR[SF] stays on, and what is loaded as a pointer is loaded with ld. The two boot stacks may lie anywhere: their
+addresses come from memory. The table of processors has POWER8 (PVR 004B, 004D), whose start writes none of the HID registers
+of a 970, neither here nor where CHUD and the diagnostics write them; the 32-bit processors are left out.
+--- a/osfmk/chud/ppc/chud_cpu_ppc.c
++++ b/osfmk/chud/ppc/chud_cpu_ppc.c
+@@ -288,7 +288,10 @@ kern_return_t chudxnu_set_shadowed_spr64(int cpu, int spr, uint64_t val)
+     per_proc = PerProcTable[cpu].ppe_vaddr;
+     target_cpu_subtype = per_proc->cpu_subtype;
+ 
+-    if(spr==chud_970_hid0) {
++    if(per_proc->pf.Available & pfPower8) { // the HIDs of a POWER8 are firmware's, it goes by the subtype of a 970
++        retval = KERN_FAILURE;
++    }
++    else if(spr==chud_970_hid0) {
+         switch(target_cpu_subtype) {
+         case CPU_SUBTYPE_POWERPC_970:
+             mtspr64(chud_970_hid0, &val);
+@@ -1020,6 +1023,11 @@ kern_return_t chudxnu_write_spr64(int cpu, int spr, uint64_t val)
+         if(spr==chud_ppc64_ctrl) { retval = mtspr64(chud_ppc64_ctrl, val_p); break; }
+         
+         /* Implementation Specific SPRs */
++        if((PerProcTable[0].ppe_vaddr->pf.Available & pfPower8) && // the HIDs of a POWER8 are firmware's, it goes by the subtype of a 970
++           (spr==chud_970_hid0 || spr==chud_970_hid1 || spr==chud_970_hid4 || spr==chud_970_hid5)) {
++            retval = KERN_FAILURE;
++            break;
++        }
+         if(cpu_subtype()==CPU_SUBTYPE_POWERPC_970) {
+             if(spr==chud_970_hid0) { retval = mtspr64(chud_970_hid0, val_p); break; }
+             if(spr==chud_970_hid1) { retval = mtspr64(chud_970_hid1, val_p); break; }
+--- a/osfmk/ppc/Diagnostics.c
++++ b/osfmk/ppc/Diagnostics.c
+@@ -311,6 +311,7 @@ int diagCall(struct savearea *save) {
+  */
+ 		case dgmck:
+ 			if(!(PerProcTable[0].ppe_vaddr->pf.Available & pf64Bit)) return 0;	/* Leave if not correct machine */
++			if(PerProcTable[0].ppe_vaddr->pf.Available & pfPower8) return 0;	/* HID1 and HID4 inject nothing on a POWER8 */
+ 
+ 			fwEmMck(save->save_r4, save->save_r5, save->save_r6, save->save_r7, save->save_r8, save->save_r9);	/* Start injecting */ 
+ 
+--- a/osfmk/ppc/aligned_data.s
++++ b/osfmk/ppc/aligned_data.s
+@@ -105,7 +105,7 @@ fwdisplock:
+ 		.align	7
+ 	
+ EXT(free_mappings):
+-		.long	0
++		.quad	0									; A pointer
+ 
+ 		.globl	EXT(NMIss)
+ 		.align	7
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -52,15 +52,15 @@
+ #define ptCPUCap	12
+ #define ptPwrModes	16
+ #define ptPatch		20
+-#define ptInitRout	24
+-#define ptRptdProc	28
+-#define ptLineSize	32
+-#define ptl1iSize	36
+-#define ptl1dSize	40
+-#define ptPTEG		44
+-#define ptMaxVAddr	48
+-#define ptMaxPAddr	52
+-#define ptSize		56
++#define ptInitRout	24							/* a pointer, 8 bytes */
++#define ptRptdProc	32
++#define ptLineSize	36
++#define ptl1iSize	40
++#define ptl1dSize	44
++#define ptPTEG		48
++#define ptMaxVAddr	52
++#define ptMaxPAddr	56
++#define ptSize		60
+ 
+ 
+ ; We use cr2 for flags:
+@@ -88,20 +88,19 @@
+ ENTRY(resetPOR,TAG_NO_FRAME_USED)
+ 
+ 			li		r12,0								; Get a 0
+-			stw		r12,0xF0(0)							; Make sure the special flag is clear
+-			mtmsrd	r12									; Make sure we are in 32-bit mode
++			stw		r12,RESET_HANDLER_REAL+RESETHANDLER_TYPE(0)	; Make sure the special flag is clear
++			li		r12,1
++			sldi	r12,r12,63-MSR_SF_BIT
++			mtmsrd	r12									; Make sure we are in 64-bit mode
+ 			isync										; Really make sure
+-			lwz		r3,0xF4(0)							; Get the boot_args pointer
++			ld		r3,RESET_HANDLER_REAL+RESETHANDLER_CALL(0)	; Get the boot_args pointer
+ 			b		startJoin							; Join up...
+ 
+ 
+ ENTRY(_start_cpu,TAG_NO_FRAME_USED)
+ 			crclr	bootCPU								; Set non-boot processor
+ 			crclr	firstInit							; Set not first time init
+-			lwz		r30,ppe_paddr(r3)					; Set current per_proc
+-			lwz		r28,ppe_paddr+4(r3)					; Set current per_proc
+-			rlwinm	r30,r30,0,1,0						; Copy low 32 bits to top 32 
+-			rlwimi	r30,r28,0,0,31						; Insert low part of 64-bit address in bottom 32 bits
++			ld		r30,ppe_paddr(r3)					; Set current per_proc
+ 			subi	r29,r3,(ACT_PER_PROC-ppe_vaddr)		; Substract mact.PerProc offset
+ 			mr		r3,r30								; Set current per_proc
+ 			
+@@ -129,8 +128,8 @@ startJoin:
+ 			lis		r30,hi16(EXT(BootProcInfo))			; Set current per_proc
+ 			ori		r28,r28,lo16(EXT(PerProcTable))		; Set PerProcTable
+ 			ori		r30,r30,lo16(EXT(BootProcInfo))		; Set current per_proc
+-			stw		r30,ppe_paddr+4(r28)				; Set per_proc_entry
+-			stw		r30,ppe_vaddr(r28)					; Set per_proc_entry
++			std		r30,ppe_paddr(r28)					; Set per_proc_entry
++			std		r30,ppe_vaddr(r28)					; Set per_proc_entry
+ 			subi	r29,r28,(ACT_PER_PROC-ppe_vaddr)	; Substract mact.PerProc offset
+ 			crset	bootCPU								; Set boot processor
+ 			
+@@ -146,6 +145,15 @@ startJoin:
+ 			li		r19,0								; Zorch a register
+ 			ori		r20,r20,LOW_ADDR(fwdisplock)		; Get address of the firmware display lock
+ 			stw		r19,0(r20)							; Make sure the lock is free
++
++;			The stacks may lie anywhere, so their addresses come from memory.  ppc_init finds them in the per_proc
++
++			lis		r20,hi16(bootStacks)
++			ori		r20,r20,lo16(bootStacks)
++			ld		r19,0(r20)							; Pointer: top of the interrupt stack
++			ld		r18,8(r20)							; Pointer: top of the debugger stack
++			std		r19,PP_INTSTACK_TOP_SS(r30)
++			std		r18,PP_DEBSTACK_TOP_SS(r30)
+ 			
+ allstart:
+ 			mr		r31,r3								; Save away arguments
+@@ -175,7 +183,7 @@ nextPVR:	lwz		r28,ptFilter(r26)					; Get the filter
+ 			addi	r26,r26,ptSize						; Point to the next type
+ 			b		nextPVR								; Check it out...
+ 			
+-donePVR:	lwz		r20,ptInitRout(r26)					; Grab the special init routine
++donePVR:	ld		r20,ptInitRout(r26)					; Grab the special init routine
+ 			mtlr	r20									; Setup to call the init
+ 
+ 			bf		firstBoot,notFirst					; Not first boot, go...
+@@ -236,7 +244,7 @@ patch_loop:
+ 			crand	cr0_eq,cr1_eq,cr0_eq				; Do we have a match
+ 			bne		patch_skip							; No, skip patch memory
+ patch_apply:
+-			lwz		r13,patchAddr(r11)					; Load the address to patch
++			ld		r13,patchAddr(r11)					; Load the address to patch
+ 			lwz		r14,patchData(r11)					; Load the patch data
+ 			stw		r14,0(r13)							; Patch the location
+ 			dcbf	0,r13								; Flush the old one
+@@ -298,6 +306,7 @@ doOurInit:	mr.		r20,r20								; See if initialization routine
+ 			b		startcommon							; Go join up the common start routine
+ 			
+ start64:	lis		r5,hi16(startcommon)				; Get top of address of continue point
++			rlwinm.	r0,r17,0,pfPower8b,pfPower8b		; Is this a POWER8?
+ 			mfspr	r6,hid0								; Get the HID0
+ 			ori		r5,r5,lo16(startcommon)				; Get low of address of continue point
+ 			lis		r9,hi16(MASK(MSR_HV)|MASK(MSR_SF))	; ?
+@@ -308,6 +317,7 @@ start64:	lis		r5,hi16(startcommon)				; Get top of address of continue point
+ 			sldi	r20,r20,32							; Slide power stuff into position
+ 			or		r9,r9,r7							; Form initial MSR
+ 			andc	r6,r6,r20							; Remove any vestiges of sleep
++			bne--	st64NoHID							; POWER8: 8 to 10 are reserved there, firmware has the attn bit, 31, off
+ 			isync
+ 			mtspr	hid0,r6								; Set the insominac HID0
+ 			mfspr	r6,hid0								; Get it
+@@ -316,7 +326,7 @@ start64:	lis		r5,hi16(startcommon)				; Get top of address of continue point
+ 			mfspr	r6,hid0								; Get it
+ 			mfspr	r6,hid0								; Get it
+ 			mfspr	r6,hid0								; Get it
+-			isync
++st64NoHID:	isync
+ 			mtsrr0	r5									; Set the continue point
+ 			mtsrr1	r9									; Set our normal disabled MSR				
+ 			rfid										; Tally ho...
+@@ -443,22 +453,12 @@ noHashTableInit:
+ 			bl	EXT(hw_start_trans)						; Start translating 
+ 
+ run32:
+-			rlwinm.	r0,r17,0,pf64Bitb,pf64Bitb			; Is this a 64-bit machine?
+-			beq++	isnot64								; Skip following if not 64-bit...
+-			
+-			mfmsr	r29									; Get the MSR
+-			rldicl	r29,r29,0,MSR_SF_BIT+1				; turn 64-bit mode off
+-			mtmsrd	r29									; Set it
+-			isync										; Make sure
+-			
+-isnot64:	bf		bootCPU,callcpu					
++			bf		bootCPU,callcpu						; 64-bit mode stays on
+ 
+-			lis		r29,HIGH_ADDR(EXT(intstack))		; move onto interrupt stack
+-			ori		r29,r29,LOW_ADDR(EXT(intstack))
+-			addi	r29,r29,INTSTACK_SIZE-FM_SIZE
++			ld		r29,PP_INTSTACK_TOP_SS(r30)			; move onto interrupt stack
+ 
+ 			li		r28,0
+-			stw		r28,FM_BACKPTR(r29) 				; store a null frame backpointer
++			std		r28,FM_BACKPTR(r29) 				; store a null frame backpointer
+ 	
+ 			mr		r1,r29
+ 			mr		r3,r31								; Restore any arguments we may have trashed
+@@ -470,11 +470,11 @@ isnot64:	bf		bootCPU,callcpu
+ 
+ callcpu:
+ 			mfsprg	r31,1								; Fake activation pointer
+-			lwz		r31,ACT_PER_PROC(r31)				; Load per_proc
+-			lwz		r29,PP_INTSTACK_TOP_SS(r31)			; move onto interrupt stack
++			ld		r31,ACT_PER_PROC(r31)				; Load per_proc
++			ld		r29,PP_INTSTACK_TOP_SS(r31)			; move onto interrupt stack
+ 
+ 			li		r28,0
+-			stw		r28,FM_BACKPTR(r29) 				; store a null frame backpointer
++			std		r28,FM_BACKPTR(r29) 				; store a null frame backpointer
+ 
+ 			mr		r1,r29								; move onto new stack
+ 			mr		r3,r31								; Restore any arguments we may have trashed
+@@ -488,6 +488,7 @@ callcpu:
+ ;			Specific processor initialization routines
+ ;
+ 
++#ifndef __ppc64__									/* No processor of 32 bits runs a kernel of 64 */
+ ;			750
+ 
+ init750:
+@@ -773,6 +774,7 @@ init7450:
+ 			
+ init7450done:
+ 			b	init745X							; Continue with standard init
++#endif	/* __ppc64__ */
+ 
+ 
+ init970:
+@@ -888,12 +890,50 @@ inin970ki:	icbi	0,r11								; Kill I$
+ 
+ 
+ 
++;
++;			POWER8.  Every start, first, second or wake up, comes here.  HID0, 1, 4 and 5 stay as firmware set them: their
++;			reserved bits are not to be written, and what init970 and init970nb set has no use here.  There is no dnap bit, dcbz
++;			always clears 128 bytes, and the L2 keeps the instruction cache coherent.  0 is the interrupt prefix, there is no HIOR.
++;
++
++initPower8:
++			bflr	firstBoot							; HIDs are not ours, so a wakeup or second processor has nothing to restore
++
++			lis		r20,8								; Set up for 512K L2
++			lis		r0,0x8000							; Synthesize a "valid" but non-existant L2CR
++			stw		r0,pfl2crOriginal(r30)				; Set a dummy L2CR
++			stw		r0,pfl2cr(r30)						; Set a dummy L2CR
++			stw		r20,pfl2Size(r30)					; Set the L2 size
++
++			mfspr	r11,hid0							; Remember what firmware set, for those who show it
++			std		r11,pfHID0(r30)						;
++			mfspr	r11,hid1							;
++			std		r11,pfHID1(r30)						;
++			mfspr	r11,hid4							;
++			std		r11,pfHID4(r30)						;
++			mfspr	r11,hid5							;
++			std		r11,pfHID5(r30)						;
++
++			lis		r0,(pcfValid|pcfLarge|pcfDedSeg)<<8	; Set the valid bit, dedicated segment, and large page flags
++			ori		r0,r0,(24<<8)|24					; Add in the 16M page size
++			stw		r0,lgpPcfg+(pcfSize*pcfLargePcfg)(0)	; Set the 16M primary large page configuration entry
++
++			blr
++
++
+ ;			Unsupported Processors
+ initUnsupported:
+ 			mtlr	r2					; Restore the return address
+ 			blr						; Return to the booter
+ 
+ 
++;	Where the boot processor's stacks start, a frame below their ends
++
++			.align	3
++bootStacks:
++			.quad	EXT(intstack)+INTSTACK_SIZE-FM_SIZE
++			.quad	EXT(debstack)+KERNEL_STACK_SIZE-FM_SIZE
++
+ ;
+ ;	Processor to feature table
+ 
+@@ -906,7 +946,7 @@ initUnsupported:
+ ;	.long	ptCPUCap		- Default value for _cpu_capabilities
+ ;	.long	ptPwrModes		- Available power management features
+ ;	.long	ptPatch			- Patch features
+-;	.long	ptInitRout		- Initilization routine.  Can modify any of the other attributes.
++;	.quad	ptInitRout		- Initilization routine.  Can modify any of the other attributes.
+ ;	.long	ptRptdProc		- Processor type reported
+ ;	.long	ptLineSize		- Level 1 cache line size
+ ;	.long	ptl1iSize		- Level 1 instruction cache size
+@@ -919,6 +959,8 @@ initUnsupported:
+ 	.align	2
+ processor_types:
+ 
++#ifndef __ppc64__									/* No processor of 32 bits runs a kernel of 64 */
++
+ ;       750CX (ver 2.x)
+ 
+ 			.align  2
+@@ -1223,6 +1265,8 @@ processor_types:
+ 			.long	52
+ 			.long	36
+ 
++#endif	/* __ppc64__ */
++
+ ;	970
+ 
+ 			.align	2
+@@ -1233,7 +1277,7 @@ processor_types:
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+ 			.long	PatchLwsync
+-			.long	init970
++			.quad	init970
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+ 			.long	64*1024
+@@ -1252,7 +1296,7 @@ processor_types:
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	pmPowerTune
+ 			.long	PatchLwsync
+-			.long	init970
++			.quad	init970
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+ 			.long	64*1024
+@@ -1262,6 +1306,44 @@ processor_types:
+ 			.long	42
+ 
+ 
++;	POWER8 (Murano)
++
++			.align	2
++			.long	0xFFFF0000		; All revisions
++			.short	PROCESSOR_VERSION_POWER8E
++			.short	0
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pf64Bit | pfL2
++			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
++			.long	0
++			.long	PatchLwsync | PatchPower8
++			.quad	initPower8
++			.long	CPU_SUBTYPE_POWERPC_970
++			.long	128
++			.long	32*1024
++			.long	64*1024
++			.long	128
++			.long	65				; What the VSIDs made here are trimmed to, the processor has 68
++			.long	50
++
++;	POWER8 (Venice)
++
++			.align	2
++			.long	0xFFFF0000		; All revisions
++			.short	PROCESSOR_VERSION_POWER8
++			.short	0
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pf64Bit | pfL2
++			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
++			.long	0
++			.long	PatchLwsync | PatchPower8
++			.quad	initPower8
++			.long	CPU_SUBTYPE_POWERPC_970
++			.long	128
++			.long	32*1024
++			.long	64*1024
++			.long	128
++			.long	65				; What the VSIDs made here are trimmed to, the processor has 68
++			.long	50
++
+ ;	All other processors are not supported
+ 
+ 			.align	2
+@@ -1272,7 +1354,7 @@ processor_types:
+ 			.long   kCache32 | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+ 			.long	PatchExt32
+-			.long	initUnsupported
++			.quad	initUnsupported
+ 			.long	CPU_SUBTYPE_POWERPC_ALL
+ 			.long	32
+ 			.long	32*1024
+@@ -1280,4 +1362,3 @@ processor_types:
+ 			.long	64
+ 			.long	52
+ 			.long	32
+-
