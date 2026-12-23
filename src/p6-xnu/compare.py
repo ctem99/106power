@@ -222,6 +222,11 @@ class Kernel:
         self.obj = f'{folder}/{TAG}.obj/RELEASE_PPC'
         self.full, self.stripped = MachO(f'{folder}/mach_kernel.sys'), MachO(f'{folder}/mach_kernel')
         self.dwarf = dies(MachO(f'{self.obj}/mach_kernel.sys.dSYM/Contents/Resources/DWARF/mach_kernel.sys'))
+        self.names()
+        self.entries_of_types()
+        self.found = {a: getattr(self, a)() for a in ASPECTS}
+
+    def names(self):
         self.named = collections.defaultdict(list)       # address -> names there
         self.symbols = collections.defaultdict(list)     # name -> (section, kind, address)
         for name, kind, sect, _, value in self.full.symbols:
@@ -231,8 +236,10 @@ class Kernel:
             self.symbols[plain(name)].append((place, scope, value))
             if place not in ('absolute', 'undefined'):
                 self.named[value].append(name)
-        self.children = collections.defaultdict(list)
         self.order = sorted(self.named)
+
+    def entries_of_types(self):
+        self.children = collections.defaultdict(list)
         self.sizes = {a[NAME]: a[SIZE] for tag, _, a in self.dwarf.values() if tag in TAGS and NAME in a and SIZE in a}
         self.functions = {}                              # name -> 1 it has code, 2 it was put into its callers, 4 neither
         for tag, parent, a in self.dwarf.values():
@@ -246,7 +253,6 @@ class Kernel:
                 if n and not a.get(DECL):
                     n = plain('_' + n)
                     self.functions[n] = self.functions.get(n, 0) | (1 if LOW in a else 2 if a.get(INLINE) in (1, 3) else 4)
-        self.found = {a: getattr(self, a)() for a in ASPECTS}
 
     def symbol(self):
         return {n: ' '.join(sorted(f'{p}:{s}' for p, s, _ in v)) for n, v in self.symbols.items()}
@@ -351,7 +357,8 @@ class Kernel:
                 found.add(a.get(NAME))
         return found
 
-    def meaning(self, word):
+    def meaning(self, word, at=None):
+        """what a word of data, which stands at `at`, is: the names or the string at the address, or a number"""
         if word in self.named and word > 0x1000:
             return '/'.join(sorted(plain(x) for x in self.named[word]))
         place = next((s for s in self.full.sections if s[2] <= word < s[2] + s[3] and word > 0x1000), None)
@@ -476,9 +483,9 @@ def same(ours, at, theirs, other, size):
     a, b = ours.full.bytes(at, size), theirs.full.bytes(other, size)
     if at % 4 or other % 4:
         return a == b
+    words = zip(struct.iter_unpack('>I', a[:size // 4 * 4]), struct.iter_unpack('>I', b[:size // 4 * 4]))
     return a[size // 4 * 4:] == b[size // 4 * 4:] and all(
-        x == y or ours.meaning(x) == theirs.meaning(y) for (x,), (y,) in
-        zip(struct.iter_unpack('>I', a[:size // 4 * 4]), struct.iter_unpack('>I', b[:size // 4 * 4])))
+        x == y or ours.meaning(x, at + 4 * i) == theirs.meaning(y, other + 4 * i) for i, ((x,), (y,)) in enumerate(words))
 
 
 @check
@@ -527,32 +534,23 @@ def unemitted(name, ours, theirs, a, b):
     return b is None and not theirs.units(name) and theirs.sizes.get(name.split(' ', 1)[1]) is None
 
 
-def main():
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument('--table', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'compare.tsv'))
-    parser.add_argument('--all', action='store_true')
-    parser.add_argument('folders', nargs=2)
-    try:
-        args = parser.parse_args()
-    except SystemExit:
-        return 2
-    try:
-        rows = []
-        with open(args.table) as f:
-            for number, line in enumerate(f, 1):
-                if number > 1 and line.strip():
-                    aspect, pattern, name, reason = line.rstrip('\n').split('\t')
-                    if aspect not in ASPECTS or name not in CHECKS or not reason:
-                        raise ValueError(f'{args.table}:{number}: no such aspect or check, or no reason')
-                    rows.append((number, aspect, re.compile(pattern), CHECKS[name], f'{name}, {pattern}'))
-        with multiprocessing.get_context('fork').Pool(2) as pool:
-            ours, theirs = pool.map(Kernel, args.folders)
-    except (OSError, ValueError, IndexError, KeyError, struct.error) as e:
-        print(f'compare: {e}', file=sys.stderr)
-        return 2
+def read_table(path, aspects=ASPECTS):
+    """the lines of a table: (number, aspect, pattern, check, text)"""
+    rows = []
+    with open(path) as f:
+        for number, line in enumerate(f, 1):
+            if number > 1 and line.strip():
+                aspect, pattern, name, reason = line.rstrip('\n').split('\t')
+                if aspect not in aspects or name not in CHECKS or not reason:
+                    raise ValueError(f'{path}:{number}: no such aspect or check, or no reason')
+                rows.append((number, aspect, re.compile(pattern), CHECKS[name], f'{name}, {pattern}'))
+    return rows
+
+
+def compared(ours, theirs, rows, used, everything, aspects=ASPECTS, least=100):
+    """prints the differences; whether each has a reason and there are more than `least` names in each aspect"""
     good = True
-    used = collections.Counter()
-    for aspect in ASPECTS:
+    for aspect in aspects:
         a, b = ours.found[aspect], theirs.found[aspect]
         differ = [n for n in sorted(a.keys() | b.keys()) if a.get(n) != b.get(n)]
         explained, bare = collections.Counter(), []
@@ -564,18 +562,47 @@ def main():
             else:
                 bare.append(n)
         used += explained
-        good &= not bare and len(a) > 100 and len(b) > 100
+        good &= not bare and len(a) > least and len(b) > least
         print(f'{aspect}: {len(a)} and {len(b)}, {len(differ)} differ, {len(bare)} without a reason')
         for number, of, _, _, text in rows:
             if explained[number]:
                 print(f'  {explained[number]:5} {text}')
-        for n in bare if args.all else bare[:20]:
+        for n in bare if everything else bare[:20]:
             print(f'  ? {n}: {a.get(n, "none")} <> {b.get(n, "none")}')
-        if len(bare) > 20 and not args.all:
+        if len(bare) > 20 and not everything:
             print(f'  ? and {len(bare) - 20} more')
+    return good
+
+
+def tell_idle(rows, used):
     idle = [text for number, _, _, _, text in rows if not used[number]]
     if idle:
         print('lines of the table that explain nothing here: ' + '; '.join(idle))
+
+
+def arguments(table):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--table', default=table)
+    parser.add_argument('--all', action='store_true')
+    parser.add_argument('folders', nargs=2)
+    return parser.parse_args()
+
+
+def main():
+    try:
+        args = arguments(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'compare.tsv'))
+    except SystemExit:
+        return 2
+    try:
+        rows = read_table(args.table)
+        with multiprocessing.get_context('fork').Pool(2) as pool:
+            ours, theirs = pool.map(Kernel, args.folders)
+    except (OSError, ValueError, IndexError, KeyError, struct.error) as e:
+        print(f'compare: {e}', file=sys.stderr)
+        return 2
+    used = collections.Counter()
+    good = compared(ours, theirs, rows, used, args.all)
+    tell_idle(rows, used)
     return 0 if good else 1
 
 

@@ -1,0 +1,5 @@
+aspect	pattern	check	reason
+symbol	__ZN15AppleMacRiscPCI14setConfigSpaceE17IOPCIAddressSpaceh	within	compiler: declared inline (AppleMacRiscPCI.cpp line 290); gcc 4.2 puts it into each of its callers, gcc 4.0 calls a static copy
+symbol	_gCommandArray	moved	compiler: a static array of pointers that is never written (IOPlatformFunction.cpp lines 111 and 550); gcc 4.2 puts it into __const, gcc 4.0 leaves it in __data
+symbol	__ZZN11KeyLargoATA18selectIOTimerValueEP14IOATADevConfigmE(17UltraDMACycleTime|18AllowUltraDMACycle)	unused	compiler: static tables of KeyLargoATA.cpp (lines 700 and 725) that no code uses, the second only in a DLOG that makes none; gcc 4.2 drops them, gcc 4.0 keeps them
+size	__ZZN11KeyLargoATA18selectIOTimerValueEP14IOATADevConfigmE(17UltraDMACycleTime|18AllowUltraDMACycle)	unused	the same tables
