@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Wed, 23 Dec 2026 12:13:25 +0300
+Subject: [PATCH] AppleKeyLargo: two methods are KeyLargo's
+
+AppleKeyLargo.h declares syncTimeBase and recalibrateBusSpeeds, which no
+file of the project defines for the class AppleKeyLargo. The binary is left
+with two undefined symbols in its vtable, and loads only when the linker of
+the kernel puts the parent's methods there. Without the declarations the
+compiler puts them there itself: KeyLargo::syncTimeBase and
+KeyLargo::recalibrateBusSpeeds, in the same slots.
+---
+ AppleKeyLargo.h | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/AppleKeyLargo.h b/AppleKeyLargo.h
+index 6e143e1..3a6ed67 100644
+--- a/AppleKeyLargo.h
++++ b/AppleKeyLargo.h
+@@ -230,8 +230,6 @@ public:
+ 					
+ 	bool			gPreserveIODeviceTree;
+ 	
+-	virtual long long syncTimeBase(void);
+-	virtual void	  recalibrateBusSpeeds(void);
+ 
+ 	virtual void      turnOffKeyLargoIO(bool restart);
+ 	virtual void      turnOffPangeaIO(bool restart);
