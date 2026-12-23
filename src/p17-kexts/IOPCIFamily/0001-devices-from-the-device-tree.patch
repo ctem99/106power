@@ -1,0 +1,182 @@
+IOPCIFamily on a PowerPC whose firmware sets up PCI.
+
+The tag's configurator hands out bus numbers and addresses to the devices of all host bridges together: it keeps one list of
+address ranges and reads every configuration space through the first bridge. That is a PC. A POWER8 has several host bridges, each
+with buses 0 to 255 and PCI addresses of its own, the same ones as its neighbour's, and its firmware has given every device its
+place and described it in the device tree. So on PowerPC, where the tag's IOPCIPrivate.h leaves USE_IOPCICONFIGURATOR undefined
+already, the configurator is not there: a host bridge publishes what the device tree has, and a capability is looked for through the
+bridge its device is behind. Its devices' memory is given at the address the processor has for it, by the
+"ranges" of the bridges above, as IOPCIFamily-110 did; and what a host bridge's node names as its mapper ("iommu-parent") goes
+on to the devices behind it, for IOMapper::copyMapperForDevice().
+
+--- a/IOKit/pci/IOPCIBridge.h
++++ b/IOKit/pci/IOPCIBridge.h
+@@ -32,6 +32,7 @@
+ 
+ #include <IOKit/IOService.h>
+ #include <IOKit/IODeviceMemory.h>
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOFilterInterruptEventSource.h>
+ #include <IOKit/pci/IOAGPDevice.h>
+ 
+@@ -74,7 +75,7 @@
+ protected:
+     static void nvLocation( IORegistryEntry * entry,
+                             UInt8 * busNum, UInt8 * deviceNum, UInt8 * functionNum );
+-    static SInt32 compareAddressCell( UInt32 cellCount, UInt32 cleft[], UInt32 cright[] );
++    static IODTCompareResult compareAddressCell( UInt32 cellCount, UInt32 cleft[], UInt32 cright[] );
+     IOReturn setDeviceASPMBits(IOPCIDevice * device, IOOptionBits state);
+     static IOReturn configOp(IOService * device, uintptr_t op, void * result);
+ 
+--- a/IOPCIBridge.cpp
++++ b/IOPCIBridge.cpp
+@@ -104,7 +104,9 @@
+ static IOLock *            gIOPCIMessagedInterruptControllerLock;
+ 
+ static IOWorkLoop *        gIOPCIConfigWorkLoop;
++#if USE_IOPCICONFIGURATOR
+ static IOPCIConfigurator * gIOPCIConfigurator;
++#endif
+ 
+ uint32_t gIOPCIFlags = 0
+              | kIOPCIConfiguratorAllocate
+@@ -729,6 +731,13 @@
+ 
+ IOReturn IOPCIBridge::configOp(IOService * device, uintptr_t op, void * result)
+ {
++#if !USE_IOPCICONFIGURATOR
++    // the firmware gave each device its addresses and described it in the
++    // device tree; there is nothing to assign, a host bridge is ready
++    if (kConfigOpAddHostBridge == op)
++        return (kIOReturnSuccess);
++    return (kIOReturnUnsupported);
++#else
+     IOReturn ret;
+ 
+     if (!gIOPCIConfigWorkLoop->inGate())
+@@ -749,6 +758,7 @@
+     ret = gIOPCIConfigurator->configOp(device, op, result);
+ 
+     return (ret);
++#endif /* USE_IOPCICONFIGURATOR */
+ }
+ 
+ bool IOPCIBridge::start( IOService * provider )
+@@ -1319,7 +1329,7 @@
+     return (true);
+ }
+ 
+-SInt32 IOPCIBridge::compareAddressCell( UInt32 /* cellCount */, UInt32 cleft[], UInt32 cright[] )
++IODTCompareResult IOPCIBridge::compareAddressCell( UInt32 /* cellCount */, UInt32 cleft[], UInt32 cright[] )
+ {
+     IOPCIPhysicalAddress *  left        = (IOPCIPhysicalAddress *) cleft;
+     IOPCIPhysicalAddress *  right       = (IOPCIPhysicalAddress *) cright;
+@@ -1328,7 +1338,8 @@
+     if (spacesEq[ left->physHi.s.space ] != spacesEq[ right->physHi.s.space ])
+         return (-1);
+ 
+-    return (left->physLo - right->physLo);
++    return ((IODTCompareResult) (((uint64_t) left->physMid << 32) | left->physLo)
++            - (IODTCompareResult) (((uint64_t) right->physMid << 32) | right->physLo));
+ }
+ 
+ void IOPCIBridge::nvLocation( IORegistryEntry * entry,
+@@ -1888,6 +1899,16 @@
+             {
+                 IOByteCount capa;
+ 
++#if !USE_IOPCICONFIGURATOR
++                // the host bridge's own mapper, for IOMapper::copyMapperForDevice()
++                OSObject * mapper = provider->copyProperty("iommu-parent");
++                if (mapper)
++                {
++                    nub->setProperty("iommu-parent", mapper);
++                    mapper->release();
++                }
++#endif
++
+                 nubs->setObject(index++, nub);
+ 
+                 capa = 0;
+@@ -2056,9 +2077,21 @@
+ 
+     for (i = 0; i < num; i++)
+     {
++#if USE_IOPCICONFIGURATOR
+ 		phys = ((IOPhysicalAddress64) reg[1] << 32) | reg[2];
+ 		len = ((IOPhysicalLength64) reg[3] << 32) | reg[4];
+ 		constructRange( (IOPCIAddressSpace *) reg, phys, len, array );
++#else
++		// where the bridges' "ranges" put it
++		IOPhysicalAddress cpuPhys;
++		IOPhysicalLength  cpuLen;
++		if (IODTResolveAddressCell( parentEntry, reg, &cpuPhys, &cpuLen ))
++		{
++			phys = cpuPhys;
++			len = cpuLen;
++			constructRange( (IOPCIAddressSpace *) reg, phys, len, array );
++		}
++#endif
+         reg += cells;
+     }
+ 
+@@ -2283,6 +2316,42 @@
+ UInt32 IOPCIBridge::extendedFindPCICapability( IOPCIAddressSpace space,
+                                                 UInt32 capabilityID, IOByteCount * found )
+ {
++#if !USE_IOPCICONFIGURATOR
++    // read by the bridge the device is behind: each host bridge has a
++    // configuration space of its own
++    bool     extended = (capabilityID >= 0x100);
++    uint32_t id       = extended ? -capabilityID : capabilityID;
++    uint32_t first    = found ? *found : 0;
++    uint32_t offset, data = 0;
++
++    if (found)
++        *found = 0;
++
++    space.es.registerNumExtended = 0;
++    if (0 == ((kIOPCIStatusCapabilities << 16)
++              & (configRead32(space, kIOPCIConfigCommand))))
++        return (0);
++
++    offset = extended ? 0x100 : (0xff & configRead32(space, kIOPCIConfigCapabilitiesPtr));
++    // no list is longer than its space holds entries
++    for (uint32_t left = 0x400; left && offset && !(offset & 3); left--)
++    {
++        space.es.registerNumExtended = (offset >> 8);
++        data = configRead32(space, offset & 0xff);
++        if (0xffffffff == data)
++            break;
++        if ((offset > first) && (id == (data & (extended ? 0xffff : 0xff))))
++        {
++            if (found)
++                *found = offset;
++            return (data);
++        }
++        offset = extended ? (data >> 20) : ((data >> 8) & 0xff);
++        if (extended && (offset < 0x100))
++            offset = 0;
++    }
++    return (0);
++#else
+ 	uint32_t result;
+ 	uint32_t firstOffset = 0;
+ 
+@@ -2293,6 +2362,7 @@
+ 		*found = firstOffset;
+ 
+ 	return ((UInt32) result);
++#endif /* USE_IOPCICONFIGURATOR */
+ }
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+@@ -2663,7 +2733,7 @@
+         if (!fBridgeInterruptSource)
+             break;
+ 
+-        fWorkLoop = gIOPCIConfigurator->getWorkLoop();
++        fWorkLoop = gIOPCIConfigWorkLoop;
+ 		fTimerProbeES = IOTimerEventSource::timerEventSource(this, 
+ 										OSMemberFunctionCast(IOTimerEventSource::Action,
+ 															this, &IOPCI2PCIBridge::timerProbe));

@@ -1,0 +1,210 @@
+DMA through a mapper of the device's own. IODMACommand knows such "local" mappers beside the system's, for a bridge that has its own
+table of DMA addresses; every PCI host bridge of a POWER8 has one. Here they are made to work:
+  a local mapper is used by commands that ask for mapped addresses (kMapped); one that goes around the table (kBypassed) has the
+    physical address with the mapper's mask, and no table entries are made for it
+  the kernel enters the pages in the mapper's table (iovmInsert) after iovmAllocDMACommand has given the addresses. Before, nobody
+    did, unless the mapper walked the memory itself, and then it did not see the copy a misaligned buffer is given
+  no addresses left is kIOReturnNoResources and not a transfer to address 0
+  the address begins where the memory begins in its first page. That comes from the walk: the descriptor's own word for it is empty
+    before it is prepared and when it is of several pieces
+  memory whose inner pages are not whole goes through the copy, for in the device's addresses it is one piece
+  the copy holds the prepared part alone, so it is read from its beginning, also when that part does not begin at 0
+  readBytes and writeBytes take the mask off a bypassed address, and go on by the piece they copied when the address is not mapped
+  prepareWithSpecification keeps the mask it has asked for, and takes a command without a mapper
+--- a/iokit/IOKit/IODMACommand.h
++++ b/iokit/IOKit/IODMACommand.h
+@@ -395,6 +395,13 @@
+ 			Segment64     segment,
+ 			void         *segments,
+ 			UInt32        segmentIndex);
++    // Enters the pages of a segment in the table of the device's own mapper
++    static IOReturn mapSegment(
++			void         *reference,
++			IODMACommand *target,
++			Segment64     segment,
++			void         *segments,
++			UInt32        segmentIndex);
+     IOReturn walkAll(UInt8 op);
+ 
+ public:
+--- a/iokit/Kernel/IODMACommand.cpp
++++ b/iokit/Kernel/IODMACommand.cpp
+@@ -327,6 +327,16 @@
+     assert(address);
+     assert(length);
+ 
++    if (state->fLocalMapper && (kWalkPreflight & op))
++    {
++	// In the device's addresses the memory is one piece: inside it every page must be a whole one
++	if (!state->fLocalMapperLength)
++	    state->fLocalMapperAlign = (UInt32) (address & page_mask);
++	else if (page_mask & (address ^ (state->fLocalMapperAlign + state->fLocalMapperLength)))
++	    state->fMisaligned = true;
++	state->fLocalMapperLength += length;
++    }
++
+     if (!state->fMisaligned)
+     {
+ 	state->fMisaligned |= (0 != (state->fSourceAlignMask & address));
+@@ -420,6 +430,34 @@
+ }
+ 
+ IOReturn
++IODMACommand::mapSegment(
++			void         *reference,
++			IODMACommand *target,
++			Segment64     segment,
++			void         *segments,
++			UInt32        segmentIndex)
++{
++    enum { kBatch = 64 };
++    IODMACommandInternal * state = target->reserved;
++    ppnum_t                pages[kBatch];
++    ppnum_t                page  = (ppnum_t) atop_64(segment.fIOVMAddr);
++    ppnum_t                last  = (ppnum_t) atop_64(segment.fIOVMAddr + segment.fLength - 1);
++    IOItemCount            index = (IOItemCount) atop_64(state->fLocalMapperAlign + state->fLocalMapperLength);
++    IOItemCount            count;
++
++    while (page <= last)
++    {
++	for (count = 0; (count < kBatch) && (page <= last); count++)
++	    pages[count] = page++;
++	target->fMapper->iovmInsert(state->fLocalMapperPageAlloc, index, pages, count);
++	index += count;
++    }
++    state->fLocalMapperLength += segment.fLength;
++
++    return (kIOReturnSuccess);
++}
++
++IOReturn
+ IODMACommand::walkAll(UInt8 op)
+ {
+     IODMACommandInternal * state = fInternalState;
+@@ -437,6 +475,8 @@
+ 	state->fCopyNext       = NULL;
+ 	state->fCopyPageAlloc  = 0;
+ 	state->fLocalMapperPageAlloc = 0;
++	state->fLocalMapperLength = 0;
++	state->fLocalMapperAlign = 0;
+ 	state->fCopyPageCount  = 0;
+ 	state->fNextRemapPage  = NULL;
+ 	state->fCopyMD	       = 0;
+@@ -505,9 +545,19 @@
+ 
+ 	if (state->fLocalMapper)
+ 	{
++	    if (state->fDoubleBuffer)
++		state->fLocalMapperAlign = 0;		// the copy begins at a page
+ 	    state->fLocalMapperPageCount = atop_64(round_page(
+-	    	    state->fPreparedLength + ((state->fPreparedOffset + fMDSummary.fPageAlign) & page_mask)));
++	    	    state->fPreparedLength + state->fLocalMapperAlign));
+ 	    state->fLocalMapperPageAlloc = fMapper->iovmAllocDMACommand(this, (IOItemCount) state->fLocalMapperPageCount);
++	    if (!state->fLocalMapperPageAlloc)
++		return (kIOReturnNoResources);
++	    state->fLocalMapperLength = 0;
++	    offset = 0;
++	    numSegments = 0-1;
++	    ret = genIOVMSegments(kWalkPrepare, mapSegment, NULL, &offset, state, &numSegments);
++	    if (kIOReturnSuccess != ret)
++		return (ret);
+ 	    state->fMapContig = true;
+ 	}
+     }
+@@ -632,10 +682,11 @@
+ 	mapper = IOMapper::gSystem;
+     }
+ 
++    fBypassMask      = 0;
+     switch (MAPTYPE(mappingOptions))
+     {
+     case kMapped:                   break;
+-    case kNonCoherent: fMapper = 0; break;
++    case kNonCoherent: mapper = 0;  break;
+     case kBypassed:
+ 	if (mapper && !mapper->getBypassMask(&fBypassMask))
+ 	    return kIOReturnBadArgument;
+@@ -645,7 +696,6 @@
+     };
+ 
+     fNumSegments     = 0;
+-    fBypassMask      = 0;
+     fOutSeg	     = outSegFunc;
+     fNumAddressBits  = numAddressBits;
+     fMaxSegmentSize  = maxSegmentSize;
+@@ -656,8 +706,10 @@
+     fAlignMask	     = alignment - 1;
+     if (mapper != fMapper)
+     {
+-	mapper->retain();
+-	fMapper->release();
++	if (mapper)
++	    mapper->retain();
++	if (fMapper)
++	    fMapper->release();
+ 	fMapper = mapper;
+     }
+ 
+@@ -708,7 +760,7 @@
+ 	state->fLocalMapperPageAlloc = 0;
+ 	state->fLocalMapperPageCount = 0;
+ 
+-	state->fLocalMapper    = (fMapper && (fMapper != IOMapper::gSystem));
++	state->fLocalMapper    = (IS_MAPPED(fMappingOptions) && fMapper && (fMapper != IOMapper::gSystem));
+ 
+ 	state->fSourceAlignMask = fAlignMask;
+ 	if (state->fLocalMapper)
+@@ -847,12 +899,12 @@
+     while (length)
+     {
+ 	UInt64 copyLen = length;
++	cpuAddr = ioAddr & ~target->fBypassMask;
+ 	if ((kMapped == MAPTYPE(target->fMappingOptions))
+ 	    && target->fMapper)
+ 	{
+ 	    cpuAddr = target->fMapper->mapAddr(ioAddr);
+ 	    copyLen = min(copyLen, page_size - (ioAddr & (page_size - 1)));
+-	    ioAddr += copyLen;
+ 	}
+ 
+ 	// copypv() takes its size in 32 bits; the loop comes back for the rest
+@@ -871,6 +923,7 @@
+ 		break;
+ 	}
+ 	length                -= copyLen;
++	ioAddr                += copyLen;
+ 	context->bufferOffset += copyLen;
+     }
+     
+@@ -983,7 +1036,7 @@
+ 	    if (internalState->fMapContig && (kWalkClient & op))
+ 	    {
+ 		ppnum_t pageNum = internalState->fLocalMapperPageAlloc;
+-		state->fIOVMAddr = ptoa_64(pageNum) 
++		state->fIOVMAddr = ptoa_64(pageNum) + internalState->fLocalMapperAlign
+ 					    + offset - internalState->fPreparedOffset;
+ 		rtn = kIOReturnSuccess;
+ 	    }
+@@ -991,7 +1044,11 @@
+ 	    {
+ 		const IOMemoryDescriptor * memory =
+ 		    internalState->fCopyMD ? internalState->fCopyMD : fMemory;
++		// The copy holds the prepared part alone
++		if (internalState->fCopyMD)
++		    state->fOffset = offset - internalState->fPreparedOffset;
+ 		rtn = memory->dmaCommandOperation(mdOp, fState, sizeof(fState));
++		state->fOffset = offset;
+ 		mdOp = kIOMDWalkSegments;
+ 	    }
+ 
+--- a/iokit/Kernel/IOKitKernelInternal.h
++++ b/iokit/Kernel/IOKitKernelInternal.h
+@@ -133,6 +133,8 @@
+ 
+     ppnum_t  fLocalMapperPageAlloc;
+     ppnum_t  fLocalMapperPageCount;
++    UInt64   fLocalMapperLength;	// bytes walked so far
++    UInt32   fLocalMapperAlign;		// where in its first page the memory begins
+ 
+     class IOBufferMemoryDescriptor * fCopyMD;
+ 
