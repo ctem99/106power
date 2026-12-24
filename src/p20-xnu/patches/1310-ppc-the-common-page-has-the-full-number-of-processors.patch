@@ -1,0 +1,59 @@
+The common page has the full number of processors.
+Its byte for the number, which is also in _cpu_capabilities, holds 255 at most and keeps that largest value. The full number is a word
+at 0x028, _COMM_PAGE_CPU_COUNT; sysctl hw.ncpu gives it as before.
+
+diff --git a/osfmk/ppc/commpage/commpage.c b/osfmk/ppc/commpage/commpage.c
+index 6b02273..92538bf 100644
+--- a/osfmk/ppc/commpage/commpage.c
++++ b/osfmk/ppc/commpage/commpage.c
+@@ -271,9 +271,6 @@ commpage_cpus( void )
+     
+     if (cpus == 0)
+         panic("commpage cpus==0");
+-    if (cpus > 0xFF)
+-        cpus = 0xFF;
+-    
+     return	cpus;
+ }
+ 
+@@ -301,7 +298,7 @@ commpage_init_cpu_capabilities( void )
+ 
+     cpus = commpage_cpus();                         // how many CPUs do we have
+     if (cpus == 1) _cpu_capabilities |= kUP;
+-    _cpu_capabilities |= (cpus << kNumCPUsShift);
++    _cpu_capabilities |= ((cpus > 0xFF ? 0xFF : cpus) << kNumCPUsShift);	// a byte, which old programs read
+ 
+     if (_cpu_capabilities & k64Bit)                 // 64-bit processors use SPRG3 for TLS
+         _cpu_capabilities |= kFastThreadLocalStorage;
+@@ -589,6 +586,7 @@ commpage_populate_one(
+ {
+     char	c1;
+     short	c2;
++    int		c4;
+     addr64_t c8;
+     static double	two52 = 1048576.0 * 1048576.0 * 4096.0;	// 2**52
+     static double	ten6 = 1000000.0;						// 10**6
+@@ -627,6 +625,9 @@ commpage_populate_one(
+         c2 = 128;
+     commpage_stuff(_COMM_PAGE_CACHE_LINESIZE,&c2,2);
+     
++    c4 = commpage_cpus();
++    commpage_stuff(_COMM_PAGE_CPU_COUNT,&c4,4);
++    
+     commpage_stuff(_COMM_PAGE_2_TO_52,&two52,8);    
+     commpage_stuff(_COMM_PAGE_10_TO_6,&ten6,8);
+     commpage_stuff(_COMM_PAGE_MAGIC_FE,&magicFE,8);
+diff --git a/osfmk/ppc/cpu_capabilities.h b/osfmk/ppc/cpu_capabilities.h
+index 268666c..592466f 100644
+--- a/osfmk/ppc/cpu_capabilities.h
++++ b/osfmk/ppc/cpu_capabilities.h
+@@ -154,7 +154,8 @@ static __inline__ int _NumCPUs( void ) { return (_cpu_capabilities & kNumCPUs) >
+ #define _COMM_PAGE_64_BIT				(_COMM_PAGE_BASE_ADDRESS+0x025)	// nonzero if 64-bit processor
+ #define _COMM_PAGE_CACHE_LINESIZE		(_COMM_PAGE_BASE_ADDRESS+0x026)	// cache line size (16-bit field)
+  
+-#define _COMM_PAGE_UNUSED1				(_COMM_PAGE_BASE_ADDRESS+0x028)	// 24 unused bytes
++#define _COMM_PAGE_CPU_COUNT			(_COMM_PAGE_BASE_ADDRESS+0x028)	// number of configured CPUs, where _COMM_PAGE_NCPUS cannot show it (32 bits)
++#define _COMM_PAGE_UNUSED1				(_COMM_PAGE_BASE_ADDRESS+0x02C)	// 20 unused bytes
+  
+ #define _COMM_PAGE_2_TO_52				(_COMM_PAGE_BASE_ADDRESS+0x040)	// double float constant 2**52
+ #define _COMM_PAGE_10_TO_6				(_COMM_PAGE_BASE_ADDRESS+0x048)	// double float constant 10**6

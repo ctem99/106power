@@ -1,0 +1,29 @@
+The version line names no user.
+The version of the kernel, which every start shows, had the login name of whoever built it. It says root, as in Apple's kernels.
+
+diff --git a/config/newvers.pl b/config/newvers.pl
+index 31decca..5dd1308 100755
+--- a/config/newvers.pl
++++ b/config/newvers.pl
+@@ -47,7 +47,7 @@ if($ENV{'MACHINE_CONFIG'} ne "DEFAULT") {
+ }
+ my $BUILD_DATE = `date`;
+ $BUILD_DATE =~ s/[\n\t]//g;
+-my $BUILDER=`whoami`;
++my $BUILDER="root";	# not the name of whoever builds it: this line is shown to everybody
+ $BUILDER =~ s/[\n\t]//g;
+ $BUILD_OBJROOT =~ s|.*(xnu.*)|$1|;
+ 
+diff --git a/security/conf/tools/newvers/newvers.csh b/security/conf/tools/newvers/newvers.csh
+index a1035e2..690e3b4 100644
+--- a/security/conf/tools/newvers/newvers.csh
++++ b/security/conf/tools/newvers/newvers.csh
+@@ -12,7 +12,7 @@
+ #
+ 
+ major="$1"; minor="$2"; variant="$3"
+-v="${major}.${minor}" d=`pwd` h="rcbuilder" t=`date` w=`whoami`
++v="${major}.${minor}" d=`pwd` h="rcbuilder" t=`date` w="root"
+ if [ -z "$d" -o -z "$h" -o -z "$t" ]; then
+     exit 1
+ fi

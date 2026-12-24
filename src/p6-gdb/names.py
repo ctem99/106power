@@ -47,8 +47,8 @@ N_SO = 0x64                                     # a source file: mach-o/stab.h
 # of a section, address with size and offset in the file of one, its flags, a symbol, flavor of the registers and srr0
 FORMATS = {(0xFEEDFACE, CPU_TYPE_POWERPC): (32, 28, LC_SEGMENT, 48, 56, 68, '>III', 56, '>IBBHI', 1, '>I'),
            (0xFEEDFACF, CPU_TYPE_POWERPC64): (64, 32, LC_SEGMENT_64, 64, 72, 80, '>QQI', 64, '>IBBHQ', 5, '>Q')}
-# the names in assym.s of the fields xnu.py reads: of a thread, then of a savearea
-LAYOUT = ('ACT_MACT_PCB', 'SAVprev', 'SAVact', 'savesrr0', 'savesrr1', 'savelr', 'saver1', 'savedar', 'savedsisr', 'saveexception')
+# the names in assym.s of the fields xnu.py reads: of a processor, a thread, then a savearea
+LAYOUT = ('PP_CPU_NUMBER', 'ACT_MACT_PCB', 'SAVprev', 'SAVact', 'savesrr0', 'savesrr1', 'savelr', 'saver1', 'savedar', 'savedsisr', 'saveexception')
 N_STAB, N_TYPE, N_EXT, N_ABS, N_SECT = 0xE0, 0x0E, 0x01, 0x02, 0x0E
 SOME_INSTRUCTIONS = 0x80000400                  # S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS
 CODE_SECTIONS = ('__text', '__interrupts', 'initcode')      # code whose section does not always carry the flag

@@ -1,0 +1,172 @@
+A thread of a POWER8 starts from firmware, with its PIR.
+There is no reset vector to share and patch: OPAL's start call gives each thread its own address, and enters it with the PIR in r3
+(skiboot asm/head.S, start_kernel_secondary). _start_thread finds the per_proc by the PIR in the map and goes on as every start does.
+So threads can start side by side. The time bases of a POWER8 are in step when the kernel gets the machine (skiboot
+hw/chiptod.c); the exchange of time stamps between two processors stays for the older ones.
+ml_processor_info has a new last field, pir, and ml_processor_register takes one processor at a time.
+
+diff --git a/osfmk/ppc/cpu.c b/osfmk/ppc/cpu.c
+index 912e41d..97db52d 100644
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -205,7 +205,10 @@ cpu_machine_init(
+ 	if (proc_info != mproc_info) {
+ 	while (!((mproc_info->cpu_flags) & SignalReady)) 
+ 			continue;
+-		cpu_sync_timebase();
++		if (!(proc_info->pf.Available & pfPower8))		/* Firmware has a POWER8's in step */
++			cpu_sync_timebase();
++		else
++			etimer_resync_deadlines();
+ 	}
+ 
+ 	ml_init_interrupt();
+@@ -404,6 +407,7 @@ cpu_start(
+ 		mp->mpFlags = 0x01000000 | mpLinkage | mpPerm | 1;
+ 		mp->mpSpace = invalSpace;
+ 
++		/* A POWER8's threads start at an address of their own (ml_processor_register), as many at a time as are asked for */
+ 		if (proc_info->start_paddr == EXCEPTION_VECTOR(T_RESET)) {
+ 
+ 			simple_lock(&rht_lock);
+diff --git a/osfmk/ppc/cpu_internal.h b/osfmk/ppc/cpu_internal.h
+index 0993ac7..0c39145 100644
+--- a/osfmk/ppc/cpu_internal.h
++++ b/osfmk/ppc/cpu_internal.h
+@@ -37,6 +37,9 @@
+ extern void						_start_cpu(
+ 										void);
+ 
++extern void						_start_thread(
++										void);
++
+ extern void						cpu_bootstrap(
+ 										void);
+ 
+diff --git a/osfmk/ppc/machine_routines.c b/osfmk/ppc/machine_routines.c
+index ed486a5..3540c91 100644
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -384,8 +384,8 @@ machine_signal_idle(
+  *	Routine:        ml_processor_register
+  *	Function:
+  */
+-kern_return_t
+-ml_processor_register(
++static kern_return_t
++processor_register(
+ 	ml_processor_info_t 	*in_processor_info,
+ 	processor_t				*processor_out,
+ 	ipi_handler_t			*ipi_handler)
+@@ -416,12 +416,17 @@ ml_processor_register(
+ 	if (proc_info->pp_chud == (void *)NULL)
+ 		goto	processor_register_error;
+ 
++	if (!boot_processor)
++		proc_info->ppPIR = in_processor_info->pir;
++
+ 	if (!boot_processor)
+ 		if (cpu_per_proc_register(proc_info) != KERN_SUCCESS)
+ 			goto	processor_register_error;
+ 
+ 	proc_info->cpu_id = in_processor_info->cpu_id;
+ 	proc_info->start_paddr = in_processor_info->start_paddr;
++	if (proc_info->pf.Available & pfPower8)				/* Firmware starts each thread where we say, there is no shared reset vector */
++		proc_info->start_paddr = (vm_offset_t)_start_thread;
+ 	if(in_processor_info->time_base_enable !=  (void(*)(cpu_id_t, boolean_t ))NULL)
+ 		proc_info->time_base_enable = in_processor_info->time_base_enable;
+ 	else
+@@ -465,6 +470,29 @@ processor_register_error:
+ 	return KERN_FAILURE;
+ }
+ 
++/* One processor at a time: the table, and the sets of the scheduler */
++static lck_mtx_t	processor_register_lock;
++
++void
++ml_processor_register_init(void)
++{
++	lck_mtx_init(&processor_register_lock, lck_grp_alloc_init("processors", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
++}
++
++kern_return_t
++ml_processor_register(
++	ml_processor_info_t 	*in_processor_info,
++	processor_t				*processor_out,
++	ipi_handler_t			*ipi_handler)
++{
++	kern_return_t			result;
++
++	lck_mtx_lock(&processor_register_lock);
++	result = processor_register(in_processor_info, processor_out, ipi_handler);
++	lck_mtx_unlock(&processor_register_lock);
++	return result;
++}
++
+ /*
+  *	Routine:        ml_enable_nap
+  *	Function:
+diff --git a/osfmk/ppc/machine_routines.h b/osfmk/ppc/machine_routines.h
+index 2c7836b..5a56846 100644
+--- a/osfmk/ppc/machine_routines.h
++++ b/osfmk/ppc/machine_routines.h
+@@ -201,6 +201,7 @@ struct ml_processor_info {
+ 	time_base_enable_t		time_base_enable;
+ 	uint32_t			power_mode_0;
+ 	uint32_t			power_mode_1;
++	uint32_t			pir;					/* POWER8: what firmware calls the thread; the kernel chooses start_paddr and puts it here */
+ };
+ 
+ typedef struct ml_processor_info ml_processor_info_t;
+@@ -256,6 +257,8 @@ extern void				cacheInit(
+ extern void				cacheDisable(
+ 							void);
+ 
++extern void				ml_processor_register_init(void);
++
+ extern void				ml_init_lock_timeout(
+ 							void);
+ 
+diff --git a/osfmk/ppc/model_dep.c b/osfmk/ppc/model_dep.c
+index b912eca..f57247d 100644
+--- a/osfmk/ppc/model_dep.c
++++ b/osfmk/ppc/model_dep.c
+@@ -328,6 +328,7 @@ machine_init(void)
+ void
+ slave_machine_init(__unused void *param)
+ {
++	ml_processor_register_init();
+ 	cpu_machine_init();			/* Initialize the processor */
+ 	clock_init();				/* Init the clock */
+ }                               
+diff --git a/osfmk/ppc/start.s b/osfmk/ppc/start.s
+index 91a1473..2411182 100644
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -119,6 +119,26 @@ ENTRY(_start_cpu,TAG_NO_FRAME_USED)
+ 			mtspr	tbu,r15								; Set top
+ 			mtspr	tbl,r16								; Then bottom again
+ 			b		allstart
++
++;
++;			A thread of a POWER8 comes here from firmware, in real mode, with its PIR in R3 and nothing else of ours.  The time bases
++;			of all threads run in step since before the kernel, so ours stays as it is.
++;
++ENTRY(_start_thread,TAG_NO_FRAME_USED)
++			crclr	bootCPU								; Set non-boot processor
++			crclr	firstInit							; Set not first time init
++			lis		r28,hi16(EXT(cpu_pir_map))			; The numbers by PIR
++			slwi	r27,r3,1							; A half word each
++			ori		r28,r28,lo16(EXT(cpu_pir_map))
++			ld		r28,0(r28)
++			lhzx	r27,r28,r27							; Our number
++			ld		r28,lgPPStart(0)					; The processor table
++			slwi	r27,r27,4							; An entry has 16 bytes, hw_exception.s makes sure of it
++			add		r3,r28,r27							; Our entry
++			ld		r30,ppe_paddr(r3)					; Set current per_proc
++			subi	r29,r3,(ACT_PER_PROC-ppe_vaddr)		; Substract mact.PerProc offset
++			mr		r3,r30								; Set current per_proc
++			b		allstart
+ 			
+ ENTRY(_start,TAG_NO_FRAME_USED)
+ 
