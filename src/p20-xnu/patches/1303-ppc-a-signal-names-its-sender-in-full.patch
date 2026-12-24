@@ -1,0 +1,69 @@
+A signal names its sender in full.
+The message of cpu_signal had eight bits for the sender's number, so an answer to a processor above 255 went to another one. The
+number has a word of its own in the target's per_proc, written while the sender holds the target's MPsigpBusy.
+
+diff --git a/osfmk/ppc/cpu.c b/osfmk/ppc/cpu.c
+index 97db52d..1a7ace7 100644
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -629,7 +629,8 @@ cpu_signal(
+ 		return KERN_FAILURE;						/* Timed out, take your ball and go home... */
+ 	}
+ 
+-	holdStat = MPsigpBusy | MPsigpPass | (MPsigpSigp << 8) | mpproc->cpu_number;	/* Set up the signal status word */
++	holdStat = MPsigpBusy | MPsigpPass | (MPsigpSigp << 8);	/* Set up the signal status word */
++	tpproc->ppSigSrc = mpproc->cpu_number;			/* Who asks */
+ 	tpproc->MPsigpParm0 = signal;					/* Set message order */
+ 	tpproc->MPsigpParm1 = p1;						/* Set additional parm */
+ 	tpproc->MPsigpParm2 = p2;						/* Set additional parm */
+@@ -668,10 +669,11 @@ cpu_signal_handler(void)
+ 	proc_info = getPerProc();
+ 
+ /*
+- *	Since we've been signaled, wait about 31 ms for the signal lock to pass
++ *	Since we've been signaled, wait for the signal lock to pass.  Its holder only fills in a message, but it can be a thread of a
++ *	machine that shares its processors, so it has as long as the holder of any other lock.
+  */
+ 	if(!hw_lock_mbits(&proc_info->MPsigpStat, (MPsigpMsgp | MPsigpAck), (MPsigpBusy | MPsigpPass),
+-	  (MPsigpBusy | MPsigpPass | MPsigpAck), (unsigned int)(gPEClockFrequencyInfo.timebase_frequency_hz >> 5))) {
++	  (MPsigpBusy | MPsigpPass | MPsigpAck), LockTimeOut)) {
+ 		panic("cpu_signal_handler: Lock pass timed out\n");
+ 	}
+ 	
+diff --git a/osfmk/ppc/exception.h b/osfmk/ppc/exception.h
+index d86b801..6514ff6 100644
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -334,9 +334,7 @@ struct per_proc_info {
+ #define MPsigpBusy		0x80000000		/* Processor area busy, i.e., locked */
+ #define MPsigpPass		0x40000000		/* Busy lock passed to receiving processor */
+ #define MPsigpAck		0x20000000		/* Ack Busy lock passed to receiving processor */
+-#define MPsigpSrc		0x000000FF		/* Processor that owns busy, i.e., the ID of */
+-										/*   whomever set busy. When a busy is passed, */
+-										/*   this is the requestor of the function. */
++										/* The requestor of the function is in ppSigSrc: its number has no room here */
+ #define MPsigpFunc		0x0000FF00		/* Current function */
+ #define MPsigpIdle		0x00			/* No function pending */
+ #define MPsigpSigp		0x04			/* Signal a processor */
+@@ -548,7 +546,8 @@ struct per_proc_info {
+ 	uint32_t		pprsvd0B38[2];			/* Reserved */
+ 	
+ 	unsigned int	ppPIR;					/* What firmware and the interrupt presenters call the thread */
+-	unsigned int	pprsvd0B44[303];		/* Reserved out to next page boundary */
++	unsigned int	ppSigSrc;				/* Number of the processor that sent the last signal, written while it holds MPsigpBusy */
++	unsigned int	pprsvd0B48[302];		/* Reserved out to next page boundary */
+ /*								   - 1000 */
+ 
+ /*
+diff --git a/osfmk/ppc/genassym.c b/osfmk/ppc/genassym.c
+index 919eb56..87191c2 100644
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -205,6 +205,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("OnProcbit",		OnProcbit);
+ 
+ 	/* Per Proc info structure */
++	DECLARE("ppSigSrc",				offsetof(struct per_proc_info *, ppSigSrc));
+ 	DECLARE("PP_CPU_NUMBER",		offsetof(struct per_proc_info *, cpu_number));
+ 	DECLARE("PP_CPU_FLAGS",			offsetof(struct per_proc_info *, cpu_flags));
+ 	DECLARE("PP_ISTACKPTR",			offsetof(struct per_proc_info *, istackptr));

@@ -1,0 +1,26 @@
+The time limit of a lock and a signal can be given at start.
+A processor that waits 250 ms for a lock, or for another to see its signal, stops the kernel. Where the processors share fewer real
+ones, as in an emulator, one can be off for longer than that. slto_us=<microseconds> sets the limit, as in this kernel's
+osfmk/i386/machine_routines.c; without it nothing changes.
+
+diff --git a/osfmk/ppc/machine_routines.c b/osfmk/ppc/machine_routines.c
+index af79cc5..5e0fe00 100644
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -788,10 +788,13 @@ void
+ ml_init_lock_timeout(void)
+ {
+ 	uint64_t	abstime;
+-	uint32_t	mtxspin; 
++	uint32_t	mtxspin, slto;
+ 
+-	nanoseconds_to_absolutetime(NSEC_PER_SEC>>2, &abstime);
+-	LockTimeOut = (unsigned int)abstime;
++	if (PE_parse_boot_argn("slto_us", &slto, sizeof (slto)))
++		nanoseconds_to_absolutetime((uint64_t)slto * NSEC_PER_USEC, &abstime);
++	else
++		nanoseconds_to_absolutetime(NSEC_PER_SEC>>2, &abstime);
++	LockTimeOut = (abstime > 0x7FFFFFFF)? 0x7FFFFFFF: (unsigned int)abstime;	/* wait_queue.h takes it twice, in 32 bits */
+ 
+ 	if (PE_parse_boot_argn("mtxspin", &mtxspin, sizeof (mtxspin))) {
+ 		if (mtxspin > USEC_PER_SEC>>4)

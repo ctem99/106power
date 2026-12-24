@@ -61,7 +61,8 @@ for name in IOCDStorageFamily IODVDStorageFamily IOSCSIArchitectureModelFamily I
 done
 # the network: its family and the driver of a card
 rm -rf "$out/IONetworkingFamily.source"
-"$kexts/IONetworkingFamily/build.sh" -K "$headers" -o "$out" -s "$out/IONetworkingFamily.source"
+"$kexts/IONetworkingFamily/build.sh" -K "$headers" -o "$out" -s "$out/IONetworkingFamily.source" > "$out/IONetworkingFamily.txt" 2>&1 ||
+  { tail -20 "$out/IONetworkingFamily.txt" >&2; echo 'drivers: IONetworkingFamily does not build' >&2; exit 1; }
 kext PowerNVE1000e -I "$out/IONetworkingFamily.source" PowerNVE1000e.cpp
 packed+=("$out/IONetworkingFamily.kext" "$out/PowerNVE1000e.kext")
 python3 -I "$root/src/p6-firmware/mkext.py" -o "$out/drivers.mkext" --arch ppc64 "${packed[@]}" "$out"/System.kext/PlugIns/*.kext > "$out/package.txt"
