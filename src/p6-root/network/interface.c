@@ -88,6 +88,15 @@ int main(int argc, char **argv)
     if ((s = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
         return perror("\ninterface: socket"), 1;
     if (argc == 3) {
+        /* Up first: an address on an interface that is down brings it up before ARP has the address, and the route to
+         * the network is then made without ARP (bsd/net/ether_inet_pr_module.c, rip_ctlinput in bsd/netinet/raw_ip.c). */
+        memset(&flags, 0, sizeof(flags));
+        strlcpy(flags.ifr_name, bsd, sizeof(flags.ifr_name));
+        if (ioctl(s, SIOCGIFFLAGS, &flags))
+            return perror("\ninterface: SIOCGIFFLAGS"), 1;
+        flags.ifr_flags |= IFF_UP;
+        if (ioctl(s, SIOCSIFFLAGS, &flags))
+            return perror("\ninterface: SIOCSIFFLAGS"), 1;
         memset(&address, 0, sizeof(address));
         strlcpy(address.ifra_name, bsd, sizeof(address.ifra_name));
         for (i = 0; i < 2; i++) {
@@ -99,13 +108,6 @@ int main(int argc, char **argv)
         }
         if (ioctl(s, SIOCAIFADDR, &address))
             return perror("\ninterface: SIOCAIFADDR"), 1;
-        memset(&flags, 0, sizeof(flags));
-        strlcpy(flags.ifr_name, bsd, sizeof(flags.ifr_name));
-        if (ioctl(s, SIOCGIFFLAGS, &flags))
-            return perror("\ninterface: SIOCGIFFLAGS"), 1;
-        flags.ifr_flags |= IFF_UP;
-        if (ioctl(s, SIOCSIFFLAGS, &flags))
-            return perror("\ninterface: SIOCSIFFLAGS"), 1;
         printf(", %s", argv[1]);
     }
     for (i = 0;; i++) {
