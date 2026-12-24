@@ -31,8 +31,8 @@
  *
  * Signals between threads. A thread writes a priority into the MFRR of another's presenter, which then has the interrupt 2.
  * The driver of the processors, which starts the threads and which the kernel asks for a signal, gets from "xics_signals"
- * the presenter of a thread and two functions for it: open, which the new thread itself calls, and send. In exchange it
- * gives the kernel's handler of signals.
+ * the presenter of a thread and three functions for it: open, which the thread itself calls when it is started, send, and
+ * close, which it calls before it goes back to the firmware. In exchange it gives the kernel's handler of signals.
  *
  * Messages. On the 64-bit kernel PCI devices may send their interrupts as messages (PowerNVPCI.cpp). The handlers are then with
  * IOPCIFamily's IOPCIMessagedInterruptController, whose vector n is the n-th number of the bridge's "ibm,opal-msi-ranges"; so such
@@ -56,6 +56,7 @@ OSDefineMetaClassAndStructors(org_106power_PowerNVXICS, IOInterruptController)
 #define CPPR(xirr)		((xirr) >> 24)
 #define XISR_SIGNAL		2
 #define PRIORITY_ALL		0xff
+#define PRIORITY_NONE		0	/* nothing is below it */
 #define PRIORITY_SIGNAL		4	/* any below PRIORITY_ALL comes through */
 
 extern "C" {
@@ -390,6 +391,15 @@ void org_106power_PowerNVXICS::openPresenter(void *presenter)
     powernv_ci_write(at->high, at->low + ICP_XIRR, 0, PRIORITY_ALL, 1);
 }
 
+/* on the thread the presenter is of, with interrupts off, before it stops: nothing gets through, and no signal is left */
+void org_106power_PowerNVXICS::closePresenter(void *presenter)
+{
+    const Presenter *at = (const Presenter *)presenter;
+
+    powernv_ci_write(at->high, at->low + ICP_XIRR, 0, PRIORITY_NONE, 1);
+    powernv_ci_write(at->high, at->low + ICP_MFRR, 0, PRIORITY_ALL, 1);
+}
+
 /* on any thread. What was stored before is seen by the one that gets it: powernv_ci_write begins with a sync */
 void org_106power_PowerNVXICS::sendSignal(void *presenter)
 {
@@ -398,7 +408,8 @@ void org_106power_PowerNVXICS::sendSignal(void *presenter)
     powernv_ci_write(at->high, at->low + ICP_MFRR, 0, PRIORITY_SIGNAL, 1);
 }
 
-/* "xics_signals": the thread's PIR, the kernel's handler of signals, void *[3] for the presenter, openPresenter, sendSignal */
+/* "xics_signals": the thread's PIR, the kernel's handler of signals, void *[4] for the presenter, openPresenter, sendSignal,
+ * closePresenter */
 IOReturn org_106power_PowerNVXICS::callPlatformFunction(const OSSymbol *name, bool wait, void *pir, void *handler, void *result,
                                                         void *p4)
 {
@@ -414,6 +425,7 @@ IOReturn org_106power_PowerNVXICS::callPlatformFunction(const OSSymbol *name, bo
     out[0] = &presenters[thread];
     out[1] = (void *)openPresenter;
     out[2] = (void *)sendSignal;
+    out[3] = (void *)closePresenter;
     return kIOReturnSuccess;
 }
 

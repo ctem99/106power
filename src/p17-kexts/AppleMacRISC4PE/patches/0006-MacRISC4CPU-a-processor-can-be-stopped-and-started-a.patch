@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Thu, 24 Dec 2026 22:10:00 +0300
+Subject: [PATCH] MacRISC4CPU: a processor can be stopped and started again
+
+quiesceCPU panicked, so that processor_exit from a program brought the kernel
+down.  Built for ppc64 it now closes the thread's interrupt presenter, which
+PowerNVXICS gives a function for, and calls ml_ppc_sleep(): the kernel gives
+the thread back to firmware (OPAL_RETURN_CPU, 69, skiboot
+include/opal-api.h), where it waits for the next OPAL_START_CPU.  The boot
+processor stays: it stops only for a sleep of the whole machine, which the
+platform refuses.
+
+A thread that is started again runs initCPU with boot false, as its per_proc
+says that it was up before.  So the presenter is opened at every start and
+not only at the first.
+
+startCPU tries again while firmware answers OPAL_WRONG_STATE: the kernel says
+that a processor sleeps a few instructions before firmware has its thread.
+
+Built for ppc nothing changes: the 32-bit kernel runs the boot processor only.
+---
+ MacRISC4CPU.cpp | 41 ++++++++++++++++++++++++++++++-----------
+ MacRISC4CPU.h   |  3 ++-
+ 2 files changed, 32 insertions(+), 12 deletions(-)
+
+diff --git a/MacRISC4CPU.cpp b/MacRISC4CPU.cpp
+index efef34c..58257c9 100644
+--- a/MacRISC4CPU.cpp
++++ b/MacRISC4CPU.cpp
+@@ -55,6 +55,7 @@ static IOCPUInterruptController *gCPUIC;
+  * the first signal, would never get its turn.
+  */
+ #define OPAL_START_CPU	41		/* skiboot include/opal-api.h */
++#define OPAL_WRONG_STATE	-14
+ 
+ static MacRISC4CPU * volatile gArrived;	/* a list, the last one first */
+ #endif
+@@ -238,7 +239,7 @@ bool MacRISC4CPU::registerAndStart(void)
+ bool MacRISC4CPU::findSignals(void)
+ {
+ 	IOService *xics = waitForService(serviceMatching("org_106power_PowerNVXICS"));
+-	void *found[3] = { 0, 0, 0 };
++	void *found[4] = { 0, 0, 0, 0 };
+ 
+ 	if (!xics || xics->callPlatformFunction("xics_signals", false, (void *)(uintptr_t)pir, (void *)ipi_handler, found, 0)
+ 			!= kIOReturnSuccess) {
+@@ -247,6 +248,7 @@ bool MacRISC4CPU::findSignals(void)
+ 	}
+ 	openPresenter = (void (*)(void *))found[1];
+ 	sendSignal = (void (*)(void *))found[2];
++	closePresenter = (void (*)(void *))found[3];
+ 	presenter = found[0];
+ 	return true;
+ }
+@@ -300,14 +302,15 @@ void MacRISC4CPU::initCPU(bool boot)
+         	gCPUIC->enableCPUInterrupt(this);
+ 		else
+ 			panic ("MacRISC4CPU: gCPUIC uninitialized for CPU %lu\n", (unsigned long)getCPUNumber());
+-    
+-        // The driver of the presenters has opened the boot processor's.  Its signals: findSignals, before another starts
++    } 
++
+ #if __LP64__
+-		// Any other runs this itself, with interrupts off: its handler is there now, so its presenter may let them through
+-		if (!bootCPU)
+-			openPresenter(presenter);
++	// The driver of the presenters has opened the boot processor's.  Its signals: findSignals, before another starts.
++	// Any other runs this itself, with interrupts off, each time it is started: its handler is there now, so its presenter
++	// may let them through
++	if (!bootCPU)
++		openPresenter(presenter);
+ #endif
+-    } 
+ 	
+     setCPUState(kIOCPUStateRunning);
+ 	return;
+@@ -316,7 +319,16 @@ void MacRISC4CPU::initCPU(bool boot)
+ /* quiesceCPU - may be called at interrupt context */
+ void MacRISC4CPU::quiesceCPU(void)
+ {
+-	// Called with the processor already taken out of use, to put it to sleep; haltCPU lets nothing come this far
++#if __LP64__
++	// The processor runs this itself, taken out of use and with interrupts off.  Its thread goes back to firmware, which
++	// startCPU gets it from again
++	if (!bootCPU) {
++		setCPUState(kIOCPUStateStopped);
++		closePresenter(presenter);
++		ml_ppc_sleep();
++	}
++#endif
++	// The boot processor stops only for a sleep of the whole machine, which haltCPU does not let come this far
+ 	panic ("MacRISC4CPU: no way to put CPU %lu to sleep\n", (unsigned long)getCPUNumber());
+ }
+ 
+@@ -326,9 +338,16 @@ kern_return_t MacRISC4CPU::startCPU(vm_offset_t start_paddr, vm_offset_t /*arg_p
+ {
+ 	UInt64 arguments[8] = { pir, start_paddr, 0, 0, 0, 0, 0, 0 };
+ 	SInt64 result = -1;
+-
+-	if (getPlatform()->IOService::callPlatformFunction("ml_opal_call", false, (void *)OPAL_START_CPU, arguments, &result, 0) != kIOReturnSuccess
+-			|| result != 0) {
++	IOReturn called;
++	int tries = 0;
++
++	// A thread that has just been stopped can still be on its way into firmware, a matter of microseconds
++	do {
++		if (tries)
++			IOSleep(1);
++		called = getPlatform()->IOService::callPlatformFunction("ml_opal_call", false, (void *)OPAL_START_CPU, arguments, &result, 0);
++	} while (called == kIOReturnSuccess && result == OPAL_WRONG_STATE && ++tries < 1000);
++	if (called != kIOReturnSuccess || result != 0) {
+ 		IOLog("MacRISC4CPU: firmware does not start PIR 0x%lx: %ld\n", (unsigned long)pir, (long)result);
+ 		return KERN_FAILURE;
+ 	}
+diff --git a/MacRISC4CPU.h b/MacRISC4CPU.h
+index 40d6cff..47896fe 100644
+--- a/MacRISC4CPU.h
++++ b/MacRISC4CPU.h
+@@ -44,8 +44,9 @@ private:
+ #if __LP64__
+     UInt32				all;			// the boot processor's: how many the tree has
+     MacRISC4CPU			*next;			// in the list of those that are not started yet
+-    void				*presenter;		// what sendSignal and openPresenter take
++    void				*presenter;		// what these three take
+     void				(*openPresenter)(void *presenter);
++    void				(*closePresenter)(void *presenter);
+     void				(*sendSignal)(void *presenter);
+ 
+     bool				registerAndStart(void);
+-- 
+106power
+

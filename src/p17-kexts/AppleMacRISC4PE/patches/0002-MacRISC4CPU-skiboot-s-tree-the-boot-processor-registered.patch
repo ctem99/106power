@@ -518,7 +518,7 @@ index 4df47fd..6f14645 100644
 -	
 -	kprintf ("MacRISC4CPU::start(%ld) - done\n", getCPUNumber());
 +	if (bootCPU)
-+		IOLog("MacRISC4CPU: processor %lu, PIR 0x%lx, runs; the tree has %lu\n", (unsigned long)physCPU, (unsigned long)pir,
++		IOLog("MacRISC4CPU: processor %lu, PIR 0x%lx, runs; the tree has %lu threads\n", (unsigned long)physCPU, (unsigned long)pir,
 +			  (unsigned long)treeCPUs);
      return true;
  }
