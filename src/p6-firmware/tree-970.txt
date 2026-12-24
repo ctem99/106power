@@ -13,8 +13,8 @@
 #         skiboot's console line "INIT: Starting kernel at ..., fdt at <address> <size> bytes" gives
 #   skiboot R/tools/ibmpower/skiboot (0c32c70b9), how it reads its CPU nodes
 #
-# The tree is made by build/openbios-mini/patches/powernv/0007-0011, for the interrupt controllers 0014
-# (arch/ppc/powernv/fdt.c, tree970.c, tree.fs) and for PCI 0030 (pci.c).
+# The tree is made by build/openbios-mini/patches/powernv/0007-0011, for the interrupt controllers 0014,
+# for sizes in two cells and the memory slots 0150 (arch/ppc/powernv/fdt.c, tree970.c, tree.fs) and for PCI 0030 (pci.c).
 # The "check" lines at the end are for a program that compares; everything else is for the reader.
 
 ## 1. What xnu-1228.15.4 reads from the device tree on its 970 path up to StartIOKit
@@ -95,7 +95,7 @@
 #                   of the model property is PowerMac7,2"
 #   compatible      "PowerMac7,2", "MacRISC4", "Power Macintosh"   ROM 32586-32595 (platform, then the two)
 #   #address-cells  2                                    ROM 32626-32629
-#   #size-cells     1                                    ROM 32630-32633
+#   #size-cells     2, for sizes of 4 GiB and more; a G5 has 1 (ROM 32630-32633)
 #   clock-frequency the bus clock (>busclock)            ROM 32634-32639; G5: 800, 900 or 1000 MHz with
 #                   cores of 1.6, 1.8 and 2.0 GHz (Q37 Q37_intro.html "Hardware Features Summary": "single
 #                   1.6 GHz, single 1.8 GHz, and dual 2.0 GHz"; 2Architecture/Q37_archi.html "PowerPC G5
@@ -148,11 +148,24 @@
 #
 # /memory  (ROM 35238-35252; reg by make-memory-"reg" 112166-112211, encode-2ints and encode-int)
 #   name, device_type "memory"
-#   reg             (address hi, address lo, size): the FDT memory nodes' reg pairs (FDT root #address-cells
-#                   2, #size-cells 2), in address order, each cut into pieces of at most 2 GiB (one size cell).
-#                   On qemu powernv8 -m 2G: 00000000 00000000 80000000. A tree with more than 26 pieces
-#                   passes BootX's kMaxDRAMBanks (section 2); the layer's own loader (patches/powernv/0013,
-#                   macosx.c set_banks) joins them first and gives xnu at most its 11 regions.
+#   reg             (address hi, address lo, size hi, size lo): the FDT memory nodes' reg pairs (FDT root
+#                   #address-cells 2, #size-cells 2), in address order, uncut and any number of them. On qemu
+#                   powernv8 -m 2G: 00000000 00000000 00000000 80000000. BootX takes the
+#                   root's cells too, and its kMaxDRAMBanks is 26 (section 2); the layer's own loader
+#                   (patches/powernv/0013, macosx.c set_banks) joins ranges that touch and gives xnu at most its
+#                   11 regions.
+#   ram-layout-architecture   2: the slots are in bank-sizes and not in reg. This and the next are what System
+#                   Profiler's SPMemoryReporter reads (Leopard 10.5.8); without them it takes every second word of
+#                   reg for the size of a slot
+#   bank-sizes      two banks for each slot, each in the root's #size-cells: the slot's size, then 0
+#   slot-names      a mask of the slots (4 bytes), then a string for each
+#   dimm-types, dimm-part-number, dimm-serial-number   a string for each slot, "" where the FDT has none; the
+#                   whole property is left out when it has none at all, and System Profiler shows "unknown"
+#                   The slots are the FDT's memory modules, the nodes ms-dimm@* below /vpd (skiboot hdata/memory.c
+#                   vpd_add_ram_area 298, hdata/vpd.c 135): size from size (a string, MB), name from the end of
+#                   ibm,loc-code (P1-C16), the others from description, part-number and serial-number. Where there
+#                   is no such node, as on qemu powernv8, or one without a size, each memory node is a slot, with
+#                   its own name and size and no dimm-*. No comma goes in: the reporter splits at them
 #   available       OpenBIOS's, one address and one size cell, as on a G5 (cat7-openbios c08b8e4); its ranges
 #                   follow the image's own memory use, so only their form is checked
 #
@@ -178,7 +191,7 @@
 # /psi@<hi>,<lo>, the PSI host bridge of each chip (skiboot hw/psi.c psi_create_mm_dtnode 921), through which the
 # service processor, the LPC bus and with it the serial port interrupt
 #   every property as in the FDT: compatible, interrupts (source 0x10, level, on qemu powernv8), ibm,chip-id; reg
-#   in this root's cells, its 4 GiB in two pieces; interrupt-parent: the phandle /interrupt-controller@0 has in
+#   in this root's cells; interrupt-parent: the phandle /interrupt-controller@0 has in
 #   this tree
 #   phandle, a number of skiboot's tree, is left out of all of these.
 #
@@ -248,8 +261,8 @@
 #   thread's own core on a cpu node, else the boot thread's), fdt-or <a>|<b> (property a of that node, or b
 #   when it has no a), fdt-half <property> (half that cell of the boot thread's core), thread-reg,
 #   thread-pir, thread-server, thread-state (the thread's CPU number as 4 bytes, PIR, server number,
-#   "running" for CPU 0 and "stopped" else), memory-reg (the FDT memory banks as above), ranges (one or more
-#   pairs of cells), node <property> (that property, whole, of the FDT node the node is made from), node-reg
+#   "running" for CPU 0 and "stopped" else), memory-reg (the FDT memory banks as above), slot-sizes and
+#   slot-names (the FDT's modules or memory nodes as above), ranges (one or more pairs of cells), node <property> (that property, whole, of the FDT node the node is made from), node-reg
 #   (that node's reg in this root's cells), phandle <path> (the phandle show-devs gives for that path),
 #   qemu-only (empty where the FDT's root is compatible with qemu,powernv, and absent on any other machine).
 # Every node named here must also appear in show-devs; the cpu nodes exactly one per FDT thread, the
@@ -260,7 +273,7 @@ check / device_type str bootrom
 check / model str PowerMac7,2
 check / compatible strs PowerMac7,2|MacRISC4|Power Macintosh
 check / #address-cells int 2
-check / #size-cells int 1
+check / #size-cells int 2
 check / clock-frequency fdt-half clock-frequency
 check /cpus name str cpus
 check /cpus #address-cells int 1
@@ -289,6 +302,9 @@ check /cpus/PowerPC,970@* ibm,ppc-interrupt-server#s thread-server
 check /memory@0 name str memory
 check /memory@0 device_type str memory
 check /memory@0 reg memory-reg
+check /memory@0 ram-layout-architecture int 2
+check /memory@0 bank-sizes slot-sizes
+check /memory@0 slot-names slot-names
 check /memory@0 available ranges
 check /interrupt-controller@0 name str interrupt-controller
 check /interrupt-controller@0 reg node-reg
