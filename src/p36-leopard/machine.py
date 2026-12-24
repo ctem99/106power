@@ -20,7 +20,9 @@ import subprocess
 import sys
 import time
 
-ANSWERS = (b'setenv boot-args rd=disk0s3 -v\r', b'boot\r')
+# no rd=: the kernel then takes the volume of type Apple_HFS (iokit/bsddev/IOKitBSDInit.cpp, IOFindBSDRoot). disk0 is whichever disk
+# answers first, so with a second one rd=disk0s3 waits for ever in some starts
+ANSWERS = (b'setenv boot-args -v\r', b'boot\r')
 PROMPT = re.compile(rb'^0 > ', re.M)
 STARTED = b'macosx: starting the kernel'
 BEGIN = 600                                             # s until the firmware starts the kernel, on a busy Mac

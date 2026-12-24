@@ -74,7 +74,7 @@ kext PowerNVATAPI -I "$out/IOSCSIArchitectureModelFamily.source/include" PowerNV
   { tail -20 "$out/autofs.txt" >&2; echo 'drivers: autofs does not build' >&2; exit 1; }
 "$kexts/msdosfs/build.sh" -K "$headers" -o "$out" > "$out/msdosfs.txt" 2>&1 ||
   { tail -20 "$out/msdosfs.txt" >&2; echo 'drivers: msdosfs does not build' >&2; exit 1; }
-"$kexts/cddafs/build.sh" -K "$headers" -o "$out" > "$out/cddafs.txt" 2>&1 ||
+"$kexts/cddafs/build.sh" -K "$headers" -S "$out/IOSCSIArchitectureModelFamily.source/include" -o "$out" > "$out/cddafs.txt" 2>&1 ||
   { tail -20 "$out/cddafs.txt" >&2; echo 'drivers: cddafs does not build' >&2; exit 1; }
 python3 -I "$root/src/p20-xnu/system_kext.py" -o "$out" "$source" "$kernel" > "$out/System.txt"
 packed=("$out"/System.kext)
