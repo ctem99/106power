@@ -25,7 +25,7 @@ struct x87_value {
 
 struct state {
     // the engine's own
-    u64 lookup;           // the table of regions
+    u64 lookup;           // the thread's table of regions: lookup_entry[lookup_entries]
     u64 poll_page;
     u64 host_stack_limit;
     u64 scratch[5];       // the runtime's; no region touches them
@@ -44,5 +44,18 @@ static_assert(sizeof(state) == 0x40 + 28 * 8 + 128 + 256 && __builtin_offsetof(s
 
 // A region: runs from its entry until control leaves it, and returns the guest address to go on at.
 using region = u64 (*)(state *);
+
+// The table of regions, by the low 16 bits of the guest address. An empty entry has an address of another place.
+struct lookup_entry {
+    u64 address;
+    region code;
+};
+constexpr u64 lookup_entries = 65536;
+
+// What regions ask of the runtime about calls; the whole guest state is in the block.
+extern "C" {
+region p18_find(state *, u64 address);                    // the region there, of which the table has none; enters it
+[[noreturn]] void p18_drop_stack(state *, u64 address);   // starts the host's stack again and goes on at the address
+}
 
 }  // namespace p18

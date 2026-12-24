@@ -23,14 +23,15 @@
 //      instruction itself decides on (alignment, division) is trap_if() before anything is written; it ends with every
 //      register as it was.
 //
-// lift/moves.cpp is an example for numbers, bench/probe.cpp for flags, conditions, control, XMM registers and
-// x87 fields. A family is held against captured processor states by tools/p18-engine/family.sh; it needs
-// nothing of another family. Cases that jump or mix families run through p18-probe or once those families are there.
+// lift/moves.cpp is an example for numbers, bench/probe.cpp for flags, conditions, XMM registers and x87 fields,
+// lift/control.cpp for control. A family is held against captured processor states by tools/p18-engine/family.sh; it needs
+// nothing of another family.
 #pragma once
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Module.h>
 
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -47,6 +48,7 @@ struct options {
     mode guest = mode_64;
     u32 lifted = ~0u;                        // a bit for each family; those not set are "not translated"
     outcome (*first)(class frame &, const insn &) = nullptr;     // asked before the family: for tests of the frame
+    std::function<std::string(u64)> region;  // the name of the region at a guest address, "" when none is known: call_region
 };
 
 enum class flag { cf, pf, af, zf, sf, of };
@@ -121,9 +123,18 @@ public:
     void jump(u64 target);
     void branch(value taken, u64 target);    // else to the next instruction
     void leave(value target);                // an address known only when it runs, or outside
+    void jump(value target, llvm::ArrayRef<u64> known);            // the same; `known`: addresses, each once, that stay in the region
+    // A call whose return address, `next`, is on the guest's stack, set_sp done; `sp`: the pointer before that. Runs the
+    // region at `target` by a host call and goes on at `next` when the guest comes back there.
+    void call_region(value target, value sp);
     void trap(u32 vector, u64 error = 0, bool after = false);      // an x86 exception; after: RIP is the next instruction's
     void trap_if(value when, u32 vector, u64 error = 0);           // goes on in a new block when it is not so
     llvm::BasicBlock *new_block() { return llvm::BasicBlock::Create(ir.getContext(), "", function); }
+
+    // What lies before an instruction, on the first way the frame came to it: the instruction and its address; false at the
+    // entry. Good for guesses only: there may be other ways.
+    bool before(u64 at, u64 *from, insn *i) const;
+    const u8 *guest_bytes(u64 at, u64 count) const;      // of the program's file as far as the frame has it, else null
 
     value call(const char *routine, llvm::Type *type, values arguments);
     value call_with_state(const char *routine, llvm::Type *type, values arguments, bool changes_state);
@@ -153,6 +164,7 @@ private:
     llvm::AllocaInst *slot[slots] = {};      // gpr 0-15; flag_kind, _result, _operand, _bits, other_flags 16-20; xmm 32-47
     llvm::AllocaInst *one_flag[6], *less, *less_equal, *below_equal;
     std::map<u64, llvm::BasicBlock *> blocks;
+    std::map<u64, u64> came_from;            // for each instruction the one before it: before()
     std::vector<u64> waiting;
     std::vector<pending_access> accesses;
     std::vector<llvm::CallInst *> boundaries, reloads;
@@ -169,6 +181,7 @@ private:
     void set_record(u64 kind, u32 bits, value result, value operand, value word);
     value wide(value v);
     llvm::BasicBlock *block(u64 at);
+    value region_at(value at);
     void boundary() { boundaries.push_back(ir.CreateCall(boundary_mark)); }
     void fill();
     void finish();
