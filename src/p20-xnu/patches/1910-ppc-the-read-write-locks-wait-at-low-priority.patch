@@ -1,0 +1,113 @@
+The read-write locks wait at low priority.
+lck_rw_lock_exclusive, lck_rw_lock_shared and lck_rw_lock_shared_to_exclusive, each in its plain form and in the one that keeps
+statistics, try for a while to see the lock free before they put the thread to sleep: eight loops in C.  They now run at low priority
+(or 1,1,1), like the wait loops of hw_lock.s, and go back to medium (or 2,2,2) before the interlock is taken again, so that neither the
+interlock's own wait nor assert_wait and thread_block are reached at low priority.
+
+The loops turn lock_wait_time[1] times, which is 0 in Apple's source: then a thread sleeps at once and never comes to them.
+diff --git a/osfmk/ppc/locks_ppc.c b/osfmk/ppc/locks_ppc.c
+index 9cc8eae..d0593ed 100644
+--- a/osfmk/ppc/locks_ppc.c
++++ b/osfmk/ppc/locks_ppc.c
+@@ -85,6 +85,7 @@
+ #ifdef __ppc__
+ #include <ppc/Firmware.h>
+ #endif
++#include <ppc/machine_cpu.h>
+ 
+ #include <sys/kdebug.h>
+ 
+@@ -1010,8 +1011,10 @@ lck_rw_lock_exclusive_gen(
+ 		i = lock_wait_time[1];
+ 		if (i != 0) {
+ 			lck_rw_ilk_unlock(lck);
++			cpu_wait_begin();
+ 			while (--i != 0 && lck->lck_rw_want_excl)
+ 				continue;
++			cpu_wait_end();
+ 			lck_rw_ilk_lock(lck);
+ 		}
+ 
+@@ -1049,9 +1052,11 @@ lck_rw_lock_exclusive_gen(
+ 
+ 		if (i != 0) {
+ 			lck_rw_ilk_unlock(lck);
++			cpu_wait_begin();
+ 			while (--i != 0 && (lck->lck_rw_shared_cnt != 0 ||
+ 					    lck->lck_rw_want_upgrade))
+ 				continue;
++			cpu_wait_end();
+ 			lck_rw_ilk_lock(lck);
+ 		}
+ 
+@@ -1184,10 +1189,12 @@ lck_rw_lock_shared_gen(
+ 
+ 		if (i != 0) {
+ 			lck_rw_ilk_unlock(lck);
++			cpu_wait_begin();
+ 			while (--i != 0 && 
+ 			       (lck->lck_rw_want_excl || lck->lck_rw_want_upgrade) &&
+ 			       ((lck->lck_rw_shared_cnt == 0) || (lck->lck_rw_priv_excl)))
+ 				continue;
++			cpu_wait_end();
+ 			lck_rw_ilk_lock(lck);
+ 		}
+ 
+@@ -1297,8 +1304,10 @@ lck_rw_lock_shared_to_exclusive_gen(
+ #endif
+ 		if (i != 0) {
+ 			lck_rw_ilk_unlock(lck);
++			cpu_wait_begin();
+ 			while (--i != 0 && lck->lck_rw_shared_cnt != 0)
+ 				continue;
++			cpu_wait_end();
+ 			lck_rw_ilk_lock(lck);
+ 		}
+ 
+@@ -1517,8 +1526,10 @@ lck_rw_lock_exclusive_ext(
+ 		i = lock_wait_time[1];
+ 		if (i != 0) {
+ 			lck_rw_ilk_unlock(&lck->lck_rw);
++			cpu_wait_begin();
+ 			while (--i != 0 && lck->lck_rw.lck_rw_want_excl)
+ 				continue;
++			cpu_wait_end();
+ 			lck_rw_ilk_lock(&lck->lck_rw);
+ 		}
+ 
+@@ -1564,9 +1575,11 @@ lck_rw_lock_exclusive_ext(
+ 
+ 		if (i != 0) {
+ 			lck_rw_ilk_unlock(&lck->lck_rw);
++			cpu_wait_begin();
+ 			while (--i != 0 && (lck->lck_rw.lck_rw_shared_cnt != 0 ||
+ 					    lck->lck_rw.lck_rw_want_upgrade))
+ 				continue;
++			cpu_wait_end();
+ 			lck_rw_ilk_lock(&lck->lck_rw);
+ 		}
+ 
+@@ -1741,10 +1754,12 @@ lck_rw_lock_shared_ext(
+ 
+ 		if (i != 0) {
+ 			lck_rw_ilk_unlock(&lck->lck_rw);
++			cpu_wait_begin();
+ 			while (--i != 0 && 
+ 			       (lck->lck_rw.lck_rw_want_excl || lck->lck_rw.lck_rw_want_upgrade) &&
+ 	       		       ((lck->lck_rw.lck_rw_shared_cnt == 0) || (lck->lck_rw.lck_rw_priv_excl)))
+ 				continue;
++			cpu_wait_end();
+ 			lck_rw_ilk_lock(&lck->lck_rw);
+ 		}
+ 
+@@ -1875,8 +1890,10 @@ lck_rw_lock_shared_to_exclusive_ext(
+ 
+ 		if (i != 0) {
+ 			lck_rw_ilk_unlock(&lck->lck_rw);
++			cpu_wait_begin();
+ 			while (--i != 0 && lck->lck_rw.lck_rw_shared_cnt != 0)
+ 				continue;
++			cpu_wait_end();
+ 			lck_rw_ilk_lock(&lck->lck_rw);
+ 		}
+ 
