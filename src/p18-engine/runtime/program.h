@@ -9,6 +9,7 @@ namespace p18 {
 // stack ends at guest_end, and its program has to end below the stack. Linux with pages of 4 KB gives a program 64 TB, up to
 // 0x400000000000 (Linux arch/powerpc/include/asm/task_size_64.h:9).
 constexpr u64 engine_base = 0x300000000000, guest_end = 0x2FFFFFFF0000, guest_program_end = 0x2FFF00000000;
+constexpr u64 kept_base = 0x310000000000;             // a kept file (cache/format.h) is mapped here
 
 enum guest_rights : u64 { guest_write = 1 };          // all of it can be read
 
@@ -29,6 +30,7 @@ struct guest_program {
     const lookup_entry *region;                       // by address
 };
 
-extern "C" const guest_program p18_program;
+// Of a program with its regions linked in. The runtime linked alone has none and takes both from a kept file (cache/open.cpp).
+extern "C" [[gnu::weak]] const guest_program p18_program;
 
 }  // namespace p18

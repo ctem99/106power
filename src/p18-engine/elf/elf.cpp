@@ -48,6 +48,7 @@ std::string read_elf(const std::string &file, elf_program *out) {
         elf_segment s;
         s.address = field(offsetof(Elf64_Phdr, p_vaddr), 8);
         s.size = field(offsetof(Elf64_Phdr, p_memsz), 8);
+        s.from = offset;
         s.write = flags & PF_W;
         s.run = flags & PF_X;
         if (type == PT_INTERP)

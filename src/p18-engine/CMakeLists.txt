@@ -1,6 +1,7 @@
 # The translation engine: the decoder, a library that needs nothing, and with P18_TRANSLATOR the translator, which needs LLVM.
 #   cmake -G Ninja -S src/p18-engine -B <dir> [-DP18_TRANSLATOR=ON [-DP18_BENCH=<directory of the bench's state.h>]]
 #   cmake --build <dir> -j ${P18_JOBS:-4}
+# The translator links a kept file (cache/) with -DP18_LINKER=<GNU ld with elf64ppc and elf64lppc>, with which p18-run is linked too.
 # LLVM's directory: -DCMAKE_PREFIX_PATH=<Homebrew>/opt/llvm
 # Languages: Homebrew's LLVM 23.1.7 CMake files need both C and CXX.
 cmake_minimum_required(VERSION 3.24)
@@ -28,7 +29,29 @@ if(P18_TRANSLATOR)
   if(NOT LLVM_ENABLE_RTTI)
     target_compile_options(p18_translate PUBLIC -fno-rtti)
   endif()
-  target_link_libraries(p18_translate PUBLIC p18_decode LLVM)
+  if(TARGET LLVM)                                     # LLVM as one shared library, or as static ones
+    set(llvm LLVM)
+  else()
+    llvm_map_components_to_libnames(llvm PowerPC Passes Linker IRReader)
+  endif()
+  target_link_libraries(p18_translate PUBLIC p18_decode ${llvm})
+
+  # The engine's version, by which it knows the kept files it made: the sum of its sources and of LLVM's version
+  file(GLOB versioned RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS CMakeLists.txt *.h *.cpp decode/*.* lift/*.* routines/*.*
+    runtime/*.* elf/*.* cache/*.*)
+  set(version "LLVM ${LLVM_PACKAGE_VERSION}\n")
+  foreach(source ${versioned})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${source})
+    file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/${source} sum)
+    string(APPEND version "${source} ${sum}\n")
+  endforeach()
+  string(SHA256 version "${version}")
+  string(REGEX REPLACE "(..)" "0x\\1," version ${version})
+  file(CONFIGURE OUTPUT version/p18-version.h CONTENT "#pragma once
+namespace p18 {
+constexpr unsigned char engine_version[32] = {@version@};
+}
+" @ONLY)
 
   # C++ for the POWER8 side as bitcode, one file for each byte order of the host: <name>-big.bc, <name>-little.bc
   function(p18_bitcode name flags)
@@ -44,7 +67,7 @@ if(P18_TRANSLATOR)
         add_custom_command(OUTPUT ${part} VERBATIM DEPFILE ${part}.d DEPENDS ${source}
           COMMAND ${LLVM_TOOLS_BINARY_DIR}/clang++ --target=${triple} -mcpu=pwr8 -std=c++20 -O2 -Wall -Wextra -ffreestanding
                   -fno-exceptions -fno-rtti -fno-ident -fno-asynchronous-unwind-tables -I ${CMAKE_CURRENT_SOURCE_DIR}
-                  -I ${CMAKE_CURRENT_SOURCE_DIR}/decode ${flags} -MD -MF ${part}.d -MT ${part} -emit-llvm -c ${source} -o ${part})
+                  -I ${CMAKE_CURRENT_SOURCE_DIR}/decode -I ${CMAKE_CURRENT_BINARY_DIR}/version ${flags} -MD -MF ${part}.d -MT ${part} -emit-llvm -c ${source} -o ${part})
         list(APPEND parts ${part})
       endforeach()
       set(whole ${CMAKE_CURRENT_BINARY_DIR}/${name}-${order}.bc)
@@ -55,13 +78,19 @@ if(P18_TRANSLATOR)
   file(GLOB routines CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/routines/*.cpp)
   p18_bitcode(routines "" ${routines})
 
-  # The runtime as an object for each byte order, with what it uses of the routines: runtime-big.o, runtime-little.o
+  # The runtime as an object for each byte order, with what it uses of the routines: runtime-big.o, runtime-little.o. Linked
+  # without a program it is p18-run-big and p18-run-little (cache/open.cpp).
   file(GLOB runtimes CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.cpp)
-  p18_bitcode(runtime "" ${runtimes})
+  p18_bitcode(runtime "" ${runtimes} ${CMAKE_CURRENT_SOURCE_DIR}/cache/open.cpp ${CMAKE_CURRENT_SOURCE_DIR}/cache/sha256.cpp)
+  find_program(P18_LINKER NAMES powerpc64-linux-gnu-ld powerpc64le-linux-gnu-ld DOC "GNU ld with elf64ppc and elf64lppc")
+  file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/program.h base REGEX "engine_base = 0x")
+  string(REGEX REPLACE ".*engine_base = (0x[0-9A-Fa-f]+).*" "\\1" base "${base}")
   foreach(order big little)
     set(triple powerpc64-linux-gnu)
+    set(emulation elf64ppc)
     if(order STREQUAL little)
       set(triple powerpc64le-linux-gnu)
+      set(emulation elf64lppc)
     endif()
     set(part ${CMAKE_CURRENT_BINARY_DIR}/runtime-${order})
     add_custom_command(OUTPUT ${part}.o VERBATIM DEPENDS ${part}.bc ${CMAKE_CURRENT_BINARY_DIR}/routines-${order}.bc
@@ -69,12 +98,20 @@ if(P18_TRANSLATOR)
       COMMAND ${LLVM_TOOLS_BINARY_DIR}/clang++ --target=${triple} -mcpu=pwr8 -O2 -Wall -Wextra -c ${part}.whole.bc -o ${part}.o)
     add_custom_target(runtime-object-${order} ALL DEPENDS ${part}.o)
     add_dependencies(runtime-object-${order} runtime-${order} routines-${order})
+    if(P18_LINKER)
+      set(run ${CMAKE_CURRENT_BINARY_DIR}/p18-run-${order})
+      add_custom_command(OUTPUT ${run} VERBATIM DEPENDS ${part}.o
+        COMMAND ${P18_LINKER} -m ${emulation} -static -Ttext-segment=${base} -z noexecstack -o ${run} ${part}.o)
+      add_custom_target(p18-run-file-${order} ALL DEPENDS ${run})
+      add_dependencies(p18-run-file-${order} runtime-object-${order})
+    endif()
   endforeach()
 
-  add_executable(p18-program elf/main.cpp elf/elf.cpp elf/translate.cpp)
+  add_executable(p18-program elf/main.cpp elf/elf.cpp elf/translate.cpp cache/write.cpp)
+  target_include_directories(p18-program PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/version)
   target_compile_options(p18-program PRIVATE -Wall -Wextra)
   target_link_libraries(p18-program PRIVATE p18_translate)
-  target_compile_definitions(p18-program PRIVATE P18_ROUTINES_BIG="${CMAKE_CURRENT_BINARY_DIR}/routines-big.bc"
+  target_compile_definitions(p18-program PRIVATE P18_LINKER="${P18_LINKER}" P18_ROUTINES_BIG="${CMAKE_CURRENT_BINARY_DIR}/routines-big.bc"
     P18_ROUTINES_LITTLE="${CMAKE_CURRENT_BINARY_DIR}/routines-little.bc")
   add_dependencies(p18-program routines-big routines-little)
 

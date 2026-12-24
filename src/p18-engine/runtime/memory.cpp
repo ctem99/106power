@@ -15,7 +15,7 @@ enum : u64 { private_memory = 2, fixed = 0x10, anonymous = 0x20, below_2_gb = 0x
 enum : u64 { move_fixed = 2 };                        // linux/mman.h: MREMAP_FIXED
 
 static u64 page_up(u64 at) { return (at + guest_page - 1) & -guest_page; }
-static u64 strong() { return p18_program.order == u64(order::sao) ? strong_memory : 0; }
+static u64 strong() { return program.order == u64(order::sao) ? strong_memory : 0; }
 
 void start_memory(u64 host_page, u64 program_end) {
     page = host_page;
@@ -23,20 +23,14 @@ void start_memory(u64 host_page, u64 program_end) {
 }
 
 static bool of_the_engine(u64 at, u64 size) {
-    return at + size < at || (at < reinterpret_cast<u64>(_end) && reinterpret_cast<u64>(__executable_start) < at + size);
+    return at + size < at || (at < reinterpret_cast<u64>(_end) && reinterpret_cast<u64>(__executable_start) < at + size) ||
+           (at < kept_end && kept_base < at + size);
 }
 
 // The regions were made of the program's code as it lies in its file.
 static void keep_code(u64 at, u64 size) {
-    u64 low = 0, high = p18_program.regions;
-    while (low < high) {
-        u64 middle = (low + high) / 2;
-        if (p18_program.region[middle].address < at)
-            low = middle + 1;
-        else
-            high = middle;
-    }
-    if (low < p18_program.regions && p18_program.region[low].address - at < size)
+    const u64 found = first_region(at);
+    if (found < program.regions && region_address(found) - at < size)
         refuse("to change its own code");
 }
 

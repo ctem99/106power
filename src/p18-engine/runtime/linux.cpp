@@ -12,7 +12,7 @@ enum call : u64 {
 };
 
 // asm-generic/mman-common.h, but for strong and no_reserve, which are powerpc's own (arch/powerpc/include/uapi/asm/mman.h:14, 17)
-enum protection : u64 { readable = 1, writable = 2, strong_access = 0x10 };
+enum protection : u64 { readable = 1, writable = 2, runnable = 4, strong_access = 0x10 };
 enum mapping : u64 { map_private = 2, map_anonymous = 0x20, map_no_reserve = 0x40, map_fixed_no_replace = 0x100000 };
 
 // "cr0.SO is the error condition, and r3 is the return value", the error number when it is set
@@ -235,6 +235,8 @@ u64 system_memory(u64 size) {
 
 bool system_protect(u64 at, u64 size, bool write, bool strong) { return ask_linux(call_mprotect, at, size, rights(write, strong)) == 0; }
 
+bool system_run(u64 at, u64 size) { return ask_linux(call_mprotect, at, size, readable | runnable) == 0; }
+
 s64 system_write(u64 file, u64 at, u64 count) { return ask_linux(call_write, file, at, count); }
 
 void system_exit_thread(u64 status) {
@@ -280,13 +282,14 @@ extern "C" void p18_host_threads(host_threads *h) {
 
 // linux/auxvec.h
 enum given : u64 {
-    given_page = 6, given_user = 11, given_effective_user = 12, given_group = 13, given_effective_group = 14,
+    given_file = 2, given_page = 6, given_user = 11, given_effective_user = 12, given_group = 13, given_effective_group = 14,
     given_clock_ticks = 17, given_secure = 23, given_random = 25, given_path = 31,
 };
 
 // `stack`: the count, the arguments, 0, the variables, 0, and the pairs of the auxiliary vector.
 extern "C" [[noreturn, gnu::used]] void p18_linux_start(const u64 *stack) {
     start_values v{};
+    v.file = no_file;
     v.arguments = *stack++;
     v.argument = reinterpret_cast<const u8 *const *>(stack);
     stack += v.arguments + 1;
@@ -295,6 +298,7 @@ extern "C" [[noreturn, gnu::used]] void p18_linux_start(const u64 *stack) {
         v.variables++;
     for (; stack[0]; stack += 2)
         switch (stack[0]) {
+        case given_file: v.file = stack[1]; break;
         case given_page: v.page = stack[1]; break;
         case given_user: v.user = stack[1]; break;
         case given_effective_user: v.effective_user = stack[1]; break;

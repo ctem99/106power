@@ -13,7 +13,10 @@ struct start_values {
     u64 user, effective_user, group, effective_group, secure, clock_ticks;
     const u8 *random;                                 // 16 bytes, or 0
     const u8 *path;                                   // the file that was started, or 0
+    u64 file;                                         // the program's file, opened by the system for the engine, or no_file
 };
+
+constexpr u64 no_file = ~u64{0};
 
 [[noreturn]] void start(const start_values &);        // runtime.cpp; called once, by the system's file
 
@@ -22,6 +25,7 @@ struct start_values {
 bool system_map(u64 at, u64 size, bool lazy, bool strong);
 u64 system_memory(u64 size);                          // the same, for the engine itself, at a place the system picks; 0: none
 bool system_protect(u64 at, u64 size, bool write, bool strong);
+bool system_run(u64 at, u64 size);                    // makes it memory to be read and run, by the host
 
 // What x86-64 Linux's system call `number` asks for, asked of this system. Numbers, flags, structures and results are those
 // of x86-64 Linux, but what lies in memory is in the host's byte order. Signal handlers are the host's functions.

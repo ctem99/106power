@@ -1,6 +1,7 @@
 // p18-program: translates a static x86-64 Linux program, all of it, into an object for ppc64 Linux.
 //
 //   p18-program [--little] [--order barrier|barrier-strict|sao] [--part K/N] PROGRAM OBJECT
+//   p18-program --kept [--little] [--order barrier|barrier-strict|sao] [--jobs N] PROGRAM FILE
 //
 // Linked at engine_base (runtime/program.h) with runtime-big.o or runtime-little.o, which the build makes beside this tool,
 // the object is a program that does what PROGRAM does; tools/p18-engine/static.sh does both. --little: for a little-endian
@@ -8,10 +9,15 @@
 // K-th of N parts of the program, 1 to N, and all N are linked together, so that they can be made at the same time.
 // Part 1 prints how many regions were made, each instruction that is not translated, where a program that comes to one ends,
 // and each indirect jump with no target known, which finds its target only if a region begins there.
+//
+// --kept: makes the file with which p18-run (cache/open.cpp) starts the program without translating it, in N parts at the
+// same time, 4 when not given, each a process with --entries: its object then has no copy of the program.
 #include <llvm/ADT/StringExtras.h>
+#include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include "../cache/write.h"
 #include "translate.h"
 
 using namespace p18;
@@ -25,6 +31,8 @@ int main(int argc, char **argv) {
     options opt;
     program_part part;
     std::vector<std::string> files;
+    bool kept = false;
+    unsigned jobs = 4;
     for (int k = 1; k < argc; k++) {
         const std::string a = argv[k];
         if (a == "--little") {
@@ -39,6 +47,13 @@ int main(int argc, char **argv) {
             if (number.getAsInteger(10, part.number) || count.getAsInteger(10, part.count) || part.number < 1 || part.number > part.count)
                 stop(std::string("no part ") + argv[k]);
             part.number--;
+        } else if (a == "--entries") {
+            part.entries = true;
+        } else if (a == "--kept") {
+            kept = true;
+        } else if (a == "--jobs" && k + 1 < argc) {
+            if (llvm::StringRef(argv[++k]).getAsInteger(10, jobs) || !jobs)
+                stop(std::string("no number of parts: ") + argv[k]);
         } else if (a.rfind("--", 0) != 0) {
             files.push_back(a);
         } else {
@@ -46,7 +61,14 @@ int main(int argc, char **argv) {
         }
     }
     if (files.size() != 2)
-        stop("usage: p18-program [--little] [--order barrier|barrier-strict|sao] [--part K/N] PROGRAM OBJECT");
+        stop("usage: p18-program [--little] [--order barrier|barrier-strict|sao] [--part K/N] PROGRAM OBJECT\n"
+             "       p18-program --kept [--little] [--order barrier|barrier-strict|sao] [--jobs N] PROGRAM FILE");
+    if (kept) {
+        const std::string self = llvm::sys::fs::getMainExecutable(argv[0], reinterpret_cast<void *>(&main));
+        if (const std::string wrong = make_kept(opt, files[0], files[1], self, jobs); !wrong.empty())
+            stop(wrong);
+        return 0;
+    }
     llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> file = llvm::MemoryBuffer::getFile(files[0]);
     if (!file)
         stop(files[0] + " cannot be read: " + file.getError().message());
