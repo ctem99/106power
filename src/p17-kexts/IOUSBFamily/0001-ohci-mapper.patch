@@ -1,0 +1,721 @@
+OHCI behind a PCI host bridge with its own DMA mapper, and 64-bit PowerPC.
+
+What the controller reads and writes by itself (HCCA, endpoint and transfer descriptors) and the buffers of the transfers are mapped by
+the mapper of the bridge the controller is on. A mapping lives as long as its IODMACommand is prepared, so the HCCA and each block of
+descriptors keep theirs. Two bridges can give the same address, and such an address is no memory address: a descriptor is found by the
+address the controller has for it in the blocks of this controller, not by reading the start of the page at that address.
+
+IOSync is a sync: the descriptors are cached memory and the registers are not, and eieio does not order the one against the other.
+
+The published source lacks a brace in AppleUSBOHCI::message and the hub's SetPortPower, which is written here from its callers.
+IOUSBControllerUserClient::GatedMessage is declared nowhere and called nowhere, so it is left out.
+
+--- a/AppleUSBEHCI/Headers/AppleUSBEHCI.h
++++ b/AppleUSBEHCI/Headers/AppleUSBEHCI.h
+@@ -57,7 +57,7 @@
+ #endif
+ 
+ #ifdef __ppc__
+-#define IOSync eieio
++#define IOSync() __asm__ __volatile__ ( "sync" : : : "memory" )
+ #else
+ #define IOSync() __asm__ __volatile__ ( "mfence" : : : "memory" )
+ #endif
+--- a/AppleUSBHub/Classes/AppleUSBHub.cpp
++++ b/AppleUSBHub/Classes/AppleUSBHub.cpp
+@@ -2713,6 +2713,14 @@
+     return err;
+ }
+ 
++
++
++IOReturn
++AppleUSBHub::SetPortPower(UInt16 port, UInt32 power)
++{
++	return power == kHubPortPowerOff ? ClearPortFeature(kUSBHubPortPowerFeature, port) : SetPortFeature(kUSBHubPortPowerFeature, port);
++}
++
+ IOReturn		
+ AppleUSBHub::GetDeviceStatus(USBStatus *status)
+ {
+--- a/AppleUSBHub/Headers/AppleUSBHub.h
++++ b/AppleUSBHub/Headers/AppleUSBHub.h
+@@ -219,6 +219,7 @@
+     IOReturn		GetPortState(UInt8 *state, UInt16 port);
+     IOReturn		SetPortFeature(UInt16 feature, UInt16 port);
+     IOReturn		ClearPortFeature(UInt16 feature, UInt16 port);
++    IOReturn		SetPortPower(UInt16 port, UInt32 power);			// kHubPortPowerOff or kHubPortPowerOn
+     IOReturn		GetDeviceStatus(USBStatus *status);
+ 
+     void			PrintHubDescriptor(IOUSBHubDescriptor *desc);
+--- a/AppleUSBOHCI/Classes/AppleUSBOHCI.cpp
++++ b/AppleUSBOHCI/Classes/AppleUSBOHCI.cpp
+@@ -23,6 +23,7 @@
+  */
+ 
+ 
++#include <IOKit/IOMapper.h>
+ #include <TargetConditionals.h>
+ #include <libkern/OSByteOrder.h>
+ 
+@@ -267,6 +268,8 @@
+ 				err = kIOReturnBadArgument;
+ 				break;
+ 			}
++			if (!_mapper)
++				_mapper = IOMapper::copyMapperForDevice(_device);
+ 			
+ 			SetVendorInfo();
+ 			
+@@ -344,7 +347,7 @@
+ 			// Set up HCCA.
+ 			
+ 			// Use IODMACommand to get the physical address
+-			dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, PAGE_SIZE, (IODMACommand::MappingOptions)(IODMACommand::kMapped | IODMACommand::kIterateOnly));
++			dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, PAGE_SIZE, IODMACommand::kMapped, 0, 1, _mapper);
+ 			if (!dmaCommand)
+ 			{
+ 				USBError(1, "AppleUSBOHCI[%p]::UIMInitialize - could not create IODMACommand", this);
+@@ -397,20 +400,9 @@
+ 			
+ 			USBLog(5, "AppleUSBOHCI[%p]::UIMInitialize - HCCA Buffer pPhysical[%p] logical[%p]", this, (void*)_hccaPhysAddr, _pHCCA);
+ 			
+-			dmaCommand->clearMemoryDescriptor();
++			// the command keeps the buffer mapped for the controller
++			_hccaCommand = dmaCommand;
+ 			
+-			// Release the DMA Command
+-			if (dmaCommand)
+-			{
+-				if (dmaCommand->getMemoryDescriptor())
+-				{
+-					USBError(1, "AppleUSBOHCI[%p]::UIMInitialize - dmaCommand still has memory descriptor (%p)", this, dmaCommand->getMemoryDescriptor());
+-					dmaCommand->clearMemoryDescriptor();
+-				}
+-				dmaCommand->release();
+-				dmaCommand = NULL;
+-			}
+-			
+ 			_rootHubFuncAddress = 1;
+ 			
+ 			// set up Interrupt transfer tree
+@@ -454,6 +446,12 @@
+ 
+ 	if ( kIOReturnSuccess != err )
+ 	{
++		if (_hccaCommand)
++		{
++			_hccaCommand->clearMemoryDescriptor();
++			_hccaCommand->release();
++			_hccaCommand = NULL;
++		}
+ 		if (_hccaBuffer)
+ 		{
+ 			if (hccaBufferPrepared)
+@@ -563,6 +561,12 @@
+     
+     // Free the HCCA memory
+     //
++	if (_hccaCommand)
++	{
++		_hccaCommand->clearMemoryDescriptor();
++		_hccaCommand->release();
++		_hccaCommand = NULL;
++	}
+ 	if (_hccaBuffer)
+ 	{
+ 		_hccaBuffer->complete();
+@@ -606,7 +610,7 @@
+     pED = nextTD->pEndpoint;
+     pED->pShared->flags |= HostToUSBLong(kOHCIEDControl_K);				// mark endpoint as skipped
+     PhysAddr = (IOPhysicalAddress) USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask;
+-    nextTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(PhysAddr);
++    nextTD = GetGTDFromPhysical(PhysAddr);
+ 	
+     pCurrentTD = nextTD;
+     if (pCurrentTD == NULL) 
+@@ -881,7 +885,7 @@
+ 		AppleUSBOHCIitdMemoryBlock 	*memBlock;
+ 		UInt32				numTDs, i;
+ 		
+-		memBlock = AppleUSBOHCIitdMemoryBlock::NewMemoryBlock();
++		memBlock = AppleUSBOHCIitdMemoryBlock::NewMemoryBlock(_mapper);
+ 		if (!memBlock)
+ 		{
+ 			USBLog(1, "AppleUSBOHCI[%p]::AllocateTD - unable to allocate a new memory block!", this);
+@@ -890,6 +894,7 @@
+ 		}
+ 		// link it in to my list of ED memory blocks
+ 		memBlock->SetNextBlock(_itdMBHead);
++		IOSync();
+ 		_itdMBHead = memBlock;
+ 		numTDs = memBlock->NumITDs();
+ 		_pLastFreeITD = memBlock->GetITD(0);
+@@ -897,7 +902,7 @@
+ 		_pFreeITD->pPhysical = memBlock->GetSharedPhysicalPtr(0);
+ 		_pFreeITD->pShared = memBlock->GetSharedLogicalPtr(0);
+ 		USBLog(7, "AppleUSBOHCI[%p]::AllocateITD - _pFreeITD (%p), _pFreeITD->pPhysical(0x%x), _pFreeITD->pShared (%p), GetITDFromPhysical(%p)", 
+-			   this, _pFreeITD, (uint32_t) _pFreeITD->pPhysical, _pFreeITD->pShared, AppleUSBOHCIitdMemoryBlock::GetITDFromPhysical(_pFreeITD->pPhysical));
++			   this, _pFreeITD, (uint32_t) _pFreeITD->pPhysical, _pFreeITD->pShared, GetITDFromPhysical(_pFreeITD->pPhysical));
+ 		for (i=1; i < numTDs; i++)
+ 		{
+ 			freeITD = memBlock->GetITD(i);
+@@ -946,7 +951,7 @@
+ 		AppleUSBOHCIgtdMemoryBlock 	*memBlock;
+ 		UInt32				numTDs, i;
+ 		
+-		memBlock = AppleUSBOHCIgtdMemoryBlock::NewMemoryBlock();
++		memBlock = AppleUSBOHCIgtdMemoryBlock::NewMemoryBlock(_mapper);
+ 		if (!memBlock)
+ 		{
+ 			USBLog(1, "AppleUSBOHCI[%p]::AllocateTD - unable to allocate a new memory block!", this);
+@@ -955,6 +960,7 @@
+ 		}
+ 		// link it in to my list of ED memory blocks
+ 		memBlock->SetNextBlock(_gtdMBHead);
++		IOSync();
+ 		_gtdMBHead = memBlock;
+ 		numTDs = memBlock->NumGTDs();
+ 		_pLastFreeTD = memBlock->GetGTD(0);
+@@ -962,7 +968,7 @@
+ 		_pFreeTD->pPhysical = memBlock->GetSharedPhysicalPtr(0);
+ 		_pFreeTD->pShared = memBlock->GetSharedLogicalPtr(0);
+ 		USBLog(7, "AppleUSBOHCI[%p]::AllocateTD - _pFreeTD (%p), _pFreeTD->pPhysical(0x%x), _pFreeTD->pShared (%p), GetGTDFromPhysical(%p)", 
+-			   this, _pFreeTD, (uint32_t) _pFreeTD->pPhysical, _pFreeTD->pShared, AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(_pFreeTD->pPhysical));
++			   this, _pFreeTD, (uint32_t) _pFreeTD->pPhysical, _pFreeTD->pShared, GetGTDFromPhysical(_pFreeTD->pPhysical));
+ 		for (i=1; i < numTDs; i++)
+ 		{
+ 			freeTD = memBlock->GetGTD(i);
+@@ -1007,7 +1013,7 @@
+ 		AppleUSBOHCIedMemoryBlock 	*memBlock;
+ 		UInt32				numEDs, i;
+ 		
+-		memBlock = AppleUSBOHCIedMemoryBlock::NewMemoryBlock();
++		memBlock = AppleUSBOHCIedMemoryBlock::NewMemoryBlock(_mapper);
+ 		if (!memBlock)
+ 		{
+ 			USBLog(1, "AppleUSBOHCI[%p]::AllocateED - unable to allocate a new memory block!", this);
+@@ -1166,7 +1172,7 @@
+     {
+         //process and deallocate GTD's
+         pCurrentTD = (AppleOHCIGeneralTransferDescriptorPtr) (USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
+-        pCurrentTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical((IOPhysicalAddress) pCurrentTD);
++        pCurrentTD = GetGTDFromPhysical((IOPhysicalAddress) pCurrentTD);
+ 		
+         lastTD = (AppleOHCIGeneralTransferDescriptorPtr) pED->pLogicalTailP;
+         pED->pLogicalHeadP = pED->pLogicalTailP;
+@@ -1213,7 +1219,7 @@
+     {
+         UInt32 phys;
+         phys = (USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
+-        pITD = AppleUSBOHCIitdMemoryBlock::GetITDFromPhysical(phys);
++        pITD = GetITDFromPhysical(phys);
+         pITDLast = (AppleOHCIIsochTransferDescriptorPtr)pED->pLogicalTailP;
+ 		
+         while (pITD != pITDLast)
+@@ -1466,7 +1472,7 @@
+     
+     // Get the logical address for our cachedQueueHead
+     //
+-    pHCDoneTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(cachedWriteDoneQueueHead);
++    pHCDoneTD = GetGTDFromPhysical(cachedWriteDoneQueueHead);
+     
+ 	if ( pHCDoneTD == NULL )
+ 		return kIOReturnSuccess;
+@@ -1492,7 +1498,7 @@
+             break;
+ 		
+         physicalAddress = USBToHostLong(pHCDoneTD->pShared->nextTD) & kOHCIHeadPMask;
+-        nextTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(physicalAddress);
++        nextTD = GetGTDFromPhysical(physicalAddress);
+         if ( nextTD == NULL )
+         {
+             USBLog(5, "AppleUSBOHCI[%p]::DoDoneQueueProcessing nextTD = NULL.  (0x%x, %d, %d, %d)", this, (uint32_t)physicalAddress, (uint32_t)_filterInterruptCount, (uint32_t)cachedProducer, (uint32_t)cachedConsumer);
+@@ -1545,7 +1551,7 @@
+             tempED = (AppleOHCIEndpointDescriptorPtr) pHCDoneTD->pEndpoint;
+             pHCDoneTD->pShared->ohciFlags = pHCDoneTD->pShared->ohciFlags & HostToUSBLong(kOHCIGTDClearErrorMask);
+             pHCDoneTD->pShared->nextTD = tempED->pShared->tdQueueHeadPtr & HostToUSBLong(kOHCIHeadPMask);
+-            pHCDoneTD->pLogicalNext = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(USBToHostLong(tempED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
++            pHCDoneTD->pLogicalNext = GetGTDFromPhysical(USBToHostLong(tempED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
+ 			
+             tempED->pShared->tdQueueHeadPtr = HostToUSBLong(pHCDoneTD->pPhysical) | (tempED->pShared->tdQueueHeadPtr & HostToUSBLong( kOHCIEDToggleBitMask));
+             _pOHCIRegisters->hcCommandStatus = HostToUSBLong(kOHCIHcCommandStatus_BLF);
+@@ -1760,7 +1766,7 @@
+             }
+             /* walk the physically-addressed list */
+             physicalAddress = USBToHostLong(isochTransaction->pShared->nextTD) & kOHCIHeadPMask;
+-            nextIsochTransaction = AppleUSBOHCIitdMemoryBlock::GetITDFromPhysical (physicalAddress);
++            nextIsochTransaction = GetITDFromPhysical (physicalAddress);
+             DeallocateITD(isochTransaction);
+             isochTransaction = nextIsochTransaction;
+             if (isochTransaction == NULL)
+@@ -1786,7 +1792,7 @@
+             }
+             /* walk the physically-addressed list */
+             physicalAddress = USBToHostLong(transaction->pShared->nextTD) & kOHCIHeadPMask;
+-            nextTransaction = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(physicalAddress);
++            nextTransaction = GetGTDFromPhysical(physicalAddress);
+             DeallocateTD(transaction);
+             transaction = nextTransaction;
+             if (transaction == NULL)
+@@ -1829,7 +1835,7 @@
+ 		{
+ 			// walk the physically-addressed list
+ 			physicalAddress = HostToUSBLong(transaction->pShared->nextTD) & kOHCIHeadPMask;
+-			nextTransaction = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(physicalAddress);
++			nextTransaction = GetGTDFromPhysical(physicalAddress);
+             
+             // take out TD from list
+ 			pED->pShared->tdQueueHeadPtr = transaction->pShared->nextTD;
+@@ -1917,6 +1923,8 @@
+ 			returnValue = kIOReturnSuccess;  // this message was handled
+ 			break;
+ 			
++	}
++	
+ 	return returnValue;
+     
+ }
+@@ -1939,6 +1947,8 @@
+     //
+ 	if (_wdhLock) 
+ 		IOSimpleLockFree(_wdhLock);
++	if (_mapper)
++		_mapper->release();
+     
+     super::free();
+ }
+@@ -1948,7 +1958,7 @@
+ IODMACommand*
+ AppleUSBOHCI::GetNewDMACommand()
+ {
+-	return IODMACommand::withSpecification(kIODMACommandOutputHost64, 32, PAGE_SIZE);
++	return IODMACommand::withSpecification(kIODMACommandOutputHost64, 32, PAGE_SIZE, IODMACommand::kMapped, 0, 1, _mapper);
+ }
+ 
+ 
+@@ -2005,3 +2015,24 @@
+ 
+ 
+ 
++// The descriptors by the addresses the controller has for them. The interrupt filter calls these too: a new block is linked in whole.
++AppleOHCIGeneralTransferDescriptorPtr
++AppleUSBOHCI::GetGTDFromPhysical(IOPhysicalAddress addr)
++{
++	AppleOHCIGeneralTransferDescriptorPtr	gtd = NULL;
++	AppleOHCIIsochTransferDescriptorPtr		itd = NULL;
++	
++	for (AppleUSBOHCIgtdMemoryBlock *block = _gtdMBHead; addr && block && !gtd; block = block->GetNextBlock())
++		gtd = block->GetGTDFromPhysical(addr);
++	for (AppleUSBOHCIitdMemoryBlock *block = _itdMBHead; addr && block && !gtd && !itd; block = block->GetNextBlock())
++		itd = block->GetITDFromPhysical(addr);
++	return gtd ? gtd : (AppleOHCIGeneralTransferDescriptorPtr)itd;
++}
++
++
++
++AppleOHCIIsochTransferDescriptorPtr
++AppleUSBOHCI::GetITDFromPhysical(IOPhysicalAddress addr)
++{
++	return (AppleOHCIIsochTransferDescriptorPtr)GetGTDFromPhysical(addr);
++}
+--- a/AppleUSBOHCI/Classes/AppleUSBOHCIMemoryBlocks.cpp
++++ b/AppleUSBOHCI/Classes/AppleUSBOHCIMemoryBlocks.cpp
+@@ -30,7 +30,7 @@
+ OSDefineMetaClassAndStructors(AppleUSBOHCIedMemoryBlock, OSObject);
+ 
+ AppleUSBOHCIedMemoryBlock*
+-AppleUSBOHCIedMemoryBlock::NewMemoryBlock(void)
++AppleUSBOHCIedMemoryBlock::NewMemoryBlock(IOMapper *mapper)
+ {
+     AppleUSBOHCIedMemoryBlock 	*me = new AppleUSBOHCIedMemoryBlock;
+     IOByteCount					len;
+@@ -43,7 +43,7 @@
+     if (me)
+ 	{
+ 		// Use IODMACommand to get the physical address
+-		dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, PAGE_SIZE, (IODMACommand::MappingOptions)(IODMACommand::kMapped | IODMACommand::kIterateOnly));
++		dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, PAGE_SIZE, IODMACommand::kMapped, 0, 1, mapper);
+ 		if (!dmaCommand)
+ 		{
+ 			USBError(1, "AppleUSBOHCIedMemoryBlock::NewMemoryBlock - could not create IODMACommand");
+@@ -81,8 +81,7 @@
+ 				return NULL;
+ 			}
+ 			status = dmaCommand->gen32IOVMSegments(&offset, &segments, &numSegments);
+-			dmaCommand->clearMemoryDescriptor();
+-			dmaCommand->release();
++			me->_dmaCommand = dmaCommand;
+ 			if (status || (numSegments != 1) || (segments.fLength != kOHCIPageSize))
+ 			{
+ 				USBError(1, "AppleUSBOHCIedMemoryBlock::NewMemoryBlock - could not get physical segment");
+@@ -171,6 +170,11 @@
+ AppleUSBOHCIedMemoryBlock::free()
+ {
+     // IOKit calls this when we are going away
++	if (_dmaCommand)
++	{
++		_dmaCommand->clearMemoryDescriptor();
++		_dmaCommand->release();
++	}
+      if (_buffer)
+ 	 {
+ 		 _buffer->complete();						// we need to unmap our buffer
+@@ -184,7 +188,7 @@
+ OSDefineMetaClassAndStructors(AppleUSBOHCIgtdMemoryBlock, OSObject);
+ 
+ AppleUSBOHCIgtdMemoryBlock*
+-AppleUSBOHCIgtdMemoryBlock::NewMemoryBlock(void)
++AppleUSBOHCIgtdMemoryBlock::NewMemoryBlock(IOMapper *mapper)
+ {
+     AppleUSBOHCIgtdMemoryBlock 	*me = new AppleUSBOHCIgtdMemoryBlock;
+     IOByteCount					len;
+@@ -198,7 +202,7 @@
+     if (me)
+ 	{
+ 		// Use IODMACommand to get the physical address
+-		dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, PAGE_SIZE, (IODMACommand::MappingOptions)(IODMACommand::kMapped | IODMACommand::kIterateOnly));
++		dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, PAGE_SIZE, IODMACommand::kMapped, 0, 1, mapper);
+ 		if (!dmaCommand)
+ 		{
+ 			USBError(1, "AppleUSBOHCIedMemoryBlock::NewMemoryBlock - could not create IODMACommand");
+@@ -236,8 +240,7 @@
+ 				return NULL;
+ 			}
+ 			status = dmaCommand->gen32IOVMSegments(&offset, &segments, &numSegments);
+-			dmaCommand->clearMemoryDescriptor();
+-			dmaCommand->release();
++			me->_dmaCommand = dmaCommand;
+ 			if (status || (numSegments != 1) || (segments.fLength != kOHCIPageSize))
+ 			{
+ 				USBError(1, "AppleUSBOHCIedMemoryBlock::NewMemoryBlock - could not get physical segment");
+@@ -313,48 +316,14 @@
+ 
+ 
+ AppleOHCIGeneralTransferDescriptorPtr	
+-AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(IOPhysicalAddress addr, UInt32 blockType)
++AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(IOPhysicalAddress addr)
+ {
+     // NOTE:  Don't use any USBLogs here, as this is called at primary interrupt time
+     //
+-    IOPhysicalAddress		blockStart;
+-    AppleUSBOHCIgtdMemoryBlock	*me;
+-    UInt32			index;
+-	
+-    if (!addr)
++    if ((addr & ~(IOPhysicalAddress)(kOHCIPageSize-1)) != _sharedPhysical)
+ 		return NULL;
+-	
+-    blockStart = addr & ~(kOHCIPageSize-1);
+-    
+-    if (!blockType)
+-	{
+-#if defined (__x86_64__)
+-		blockType = IOMappedRead64(blockStart + sizeof(uintptr_t));
+-#else
+-		blockType = IOMappedRead32(blockStart + sizeof(uintptr_t));
+-#endif
+-    }
+ 
+-    if (blockType == kAppleUSBOHCIMemBlockGTD)
+-    {
+-#if defined (__x86_64__)
+-		me = (AppleUSBOHCIgtdMemoryBlock*)IOMappedRead64(blockStart);
+-#else
+-		me = (AppleUSBOHCIgtdMemoryBlock*)IOMappedRead32(blockStart);
+-#endif
+-		index = ((addr & (kOHCIPageSize-1)) / sizeof(OHCIGeneralTransferDescriptorShared))-1;
+-
+-		return &me->_gtds[index];
+-    }
+-    else if (blockType == kAppleUSBOHCIMemBlockITD)
+-    {
+-		return (AppleOHCIGeneralTransferDescriptorPtr)AppleUSBOHCIitdMemoryBlock::GetITDFromPhysical(addr, blockType);
+-    }
+-    else
+-    {
+-		return NULL;
+-    }
+-    
++    return GetGTD(((addr & (kOHCIPageSize-1)) / sizeof(OHCIGeneralTransferDescriptorShared))-1);
+ }
+ 
+ 
+@@ -377,6 +346,11 @@
+ AppleUSBOHCIgtdMemoryBlock::free()
+ {
+     // IOKit calls this when we are going away
++	if (_dmaCommand)
++	{
++		_dmaCommand->clearMemoryDescriptor();
++		_dmaCommand->release();
++	}
+     if (_buffer)
+ 	{
+ 		_buffer->complete();				// we need to unmap our buffer
+@@ -390,7 +364,7 @@
+ OSDefineMetaClassAndStructors(AppleUSBOHCIitdMemoryBlock, OSObject);
+ 
+ AppleUSBOHCIitdMemoryBlock*
+-AppleUSBOHCIitdMemoryBlock::NewMemoryBlock(void)
++AppleUSBOHCIitdMemoryBlock::NewMemoryBlock(IOMapper *mapper)
+ {
+     AppleUSBOHCIitdMemoryBlock 	*me = new AppleUSBOHCIitdMemoryBlock;
+     IOByteCount					len;
+@@ -404,7 +378,7 @@
+     if (me)
+ 	{
+ 		// Use IODMACommand to get the physical address
+-		dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, PAGE_SIZE, (IODMACommand::MappingOptions)(IODMACommand::kMapped | IODMACommand::kIterateOnly));
++		dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost32, 32, PAGE_SIZE, IODMACommand::kMapped, 0, 1, mapper);
+ 		if (!dmaCommand)
+ 		{
+ 			USBError(1, "AppleUSBOHCIitdMemoryBlock::NewMemoryBlock - could not create IODMACommand");
+@@ -442,8 +416,7 @@
+ 				return NULL;
+ 			}
+ 			status = dmaCommand->gen32IOVMSegments(&offset, &segments, &numSegments);
+-			dmaCommand->clearMemoryDescriptor();
+-			dmaCommand->release();
++			me->_dmaCommand = dmaCommand;
+ 			if (status || (numSegments != 1) || (segments.fLength != kOHCIPageSize))
+ 			{
+ 				USBError(1, "AppleUSBOHCIitdMemoryBlock::NewMemoryBlock - could not get physical segment");
+@@ -520,45 +493,14 @@
+ 
+ 
+ AppleOHCIIsochTransferDescriptorPtr	
+-AppleUSBOHCIitdMemoryBlock::GetITDFromPhysical(IOPhysicalAddress addr, UInt32 blockType)
++AppleUSBOHCIitdMemoryBlock::GetITDFromPhysical(IOPhysicalAddress addr)
+ {
+-    IOPhysicalAddress		blockStart;
+-    AppleUSBOHCIitdMemoryBlock	*me;
+-    UInt32			index;
+-    
+-    if (!addr)
++    // NOTE:  Don't use any USBLogs here, as this is called at primary interrupt time
++    //
++    if ((addr & ~(IOPhysicalAddress)(kOHCIPageSize-1)) != _sharedPhysical)
+ 		return NULL;
+-	
+-    blockStart = addr & ~(kOHCIPageSize-1);
+-	
+-    if (!blockType)
+-	{
+-#if defined (__x86_64__)
+-		blockType = IOMappedRead64(blockStart + sizeof(uintptr_t));
+-#else
+-		blockType = IOMappedRead32(blockStart + sizeof(uintptr_t));
+-#endif
+-	}
+-	
+-    if (blockType == kAppleUSBOHCIMemBlockITD)
+-    {
+-#if defined (__x86_64__)
+-		me = (AppleUSBOHCIitdMemoryBlock*)IOMappedRead64(blockStart);
+-#else
+-		me = (AppleUSBOHCIitdMemoryBlock*)IOMappedRead32(blockStart);
+-#endif
+-		index = ((addr & (kOHCIPageSize-1)) / sizeof(OHCIIsochTransferDescriptorShared))-1;
+-		return &me->_itds[index];
+-    }
+-    else if (blockType == kAppleUSBOHCIMemBlockGTD)
+-    {
+-		return (AppleOHCIIsochTransferDescriptorPtr)AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(addr, blockType);
+-    }
+-    else
+-    {
+-		return NULL;
+-    }
+-    
++
++    return GetITD(((addr & (kOHCIPageSize-1)) / sizeof(OHCIIsochTransferDescriptorShared))-1);
+ }
+ 
+ 
+@@ -581,6 +523,11 @@
+ AppleUSBOHCIitdMemoryBlock::free()
+ {
+     // IOKit calls this when we are going away
++	if (_dmaCommand)
++	{
++		_dmaCommand->clearMemoryDescriptor();
++		_dmaCommand->release();
++	}
+     if (_buffer)
+ 	{
+ 		_buffer->complete();				// we need to unmap our buffer
+--- a/AppleUSBOHCI/Classes/AppleUSBOHCI_Interrupts.cpp
++++ b/AppleUSBOHCI/Classes/AppleUSBOHCI_Interrupts.cpp
+@@ -527,7 +527,7 @@
+ 			{
+ 				// Now get the logical address from the physical one
+ 				//
+-				pHCDoneTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(physicalAddress);
++				pHCDoneTD = GetGTDFromPhysical(physicalAddress);
+ 			}
+ 			
+ 			
+@@ -565,7 +565,7 @@
+ 					nextTD = NULL;
+ 				else
+ 				{
+-					nextTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(physicalAddress);
++					nextTD = GetGTDFromPhysical(physicalAddress);
+ 				}
+ 				
+ 				if ( (pHCDoneTD->pType == kOHCIIsochronousInLowLatencyType) || 
+--- a/AppleUSBOHCI/Classes/AppleUSBOHCI_UIM.cpp
++++ b/AppleUSBOHCI/Classes/AppleUSBOHCI_UIM.cpp
+@@ -1110,7 +1110,7 @@
+ 	}
+ 	pED->pAborting = true;
+ 	tail = USBToHostLong(pED->pShared->tdQueueTailPtr);
+-	transaction = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
++	transaction = GetGTDFromPhysical(USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
+ 	
+ 	// Unlink all transactions at once (this also clears the halted bit AND resets the data toggle)
+ 	pED->pShared->tdQueueHeadPtr = pED->pShared->tdQueueTailPtr;
+@@ -1629,7 +1629,7 @@
+               USBToHostLong(pED->pShared->nextED));
+ 
+         //pTD = (AppleOHCIGeneralTransferDescriptorPtr) pED->pVirtualHeadP;
+-       pTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical(USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCINextEndpointDescriptor_nextED);
++       pTD = GetGTDFromPhysical(USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCINextEndpointDescriptor_nextED);
+        while (pTD != 0)
+         {
+             // DEBUGLOG("\t");
+@@ -1710,7 +1710,7 @@
+ 			// get the top TD
+ 			pTD = (AppleOHCIGeneralTransferDescriptorPtr) (USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
+ 			// convert physical to logical
+-			pTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical((IOPhysicalAddress)pTD);
++			pTD = GetGTDFromPhysical((IOPhysicalAddress)pTD);
+ 			if ( pTD && !(pTD == pED->pLogicalTailP) )
+ 			{
+ 				printTD(pTD, level);
+@@ -1774,7 +1774,7 @@
+ 				// get the top TD
+ 				pTD = (AppleOHCIGeneralTransferDescriptorPtr) (USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
+ 				// convert physical to logical
+-				pTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical((IOPhysicalAddress)pTD);
++				pTD = GetGTDFromPhysical((IOPhysicalAddress)pTD);
+ 				if ( pTD && !(pTD == pED->pLogicalTailP) )
+ 				{
+ 					printTD(pTD, level);
+@@ -1812,7 +1812,7 @@
+         // get the top TD
+         pTD = (AppleOHCIGeneralTransferDescriptorPtr) (USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
+         // convert physical to logical
+-        pTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical((IOPhysicalAddress)pTD);
++        pTD = GetGTDFromPhysical((IOPhysicalAddress)pTD);
+         if (!pTD)
+             continue;
+         if (pTD == pED->pLogicalTailP)
+@@ -1887,7 +1887,7 @@
+         // get the top TD
+         pTD = (AppleOHCIGeneralTransferDescriptorPtr) (USBToHostLong(pED->pShared->tdQueueHeadPtr) & kOHCIHeadPMask);
+         // convert physical to logical
+-        pTD = AppleUSBOHCIgtdMemoryBlock::GetGTDFromPhysical((IOPhysicalAddress)pTD);
++        pTD = GetGTDFromPhysical((IOPhysicalAddress)pTD);
+         if (!pTD)
+             continue;
+         if (pTD == pED->pLogicalTailP)
+--- a/AppleUSBOHCI/Headers/AppleUSBOHCI.h
++++ b/AppleUSBOHCI/Headers/AppleUSBOHCI.h
+@@ -56,7 +56,7 @@
+ #endif
+ 
+ #ifdef __ppc__
+-#define IOSync eieio
++#define IOSync() __asm__ __volatile__ ( "sync" : : : "memory" )
+ #else
+ #define IOSync() __asm__ __volatile__ ( "mfence" : : : "memory" )
+ #endif
+@@ -162,6 +162,8 @@
+     OHCIRegistersPtr								_pOHCIRegisters;		// Pointer to base address of OHCI registers.
+ 	Ptr												_pHCCA;					// Pointer to HCCA.
+ 	IOBufferMemoryDescriptor *						_hccaBuffer;			// Buffer memory descriptor for the HCCA registers
++	IODMACommand *									_hccaCommand;			// holds the mapping of _hccaPhysAddr
++	IOMapper *										_mapper;				// of the bridge the controller is on, or NULL
+     AppleOHCIIntHead								_pInterruptHead[63];	// ptr to private list of all interrupts heads 			
+     volatile AppleOHCIEndpointDescriptorPtr			_pIsochHead;			// ptr to Isochronous list head
+     volatile AppleOHCIEndpointDescriptorPtr			_pIsochTail;			// ptr to Isochronous list tail
+@@ -569,6 +571,8 @@
+                                         void *param3, void *param4);
+     virtual void UIMCheckForTimeouts(void);
+ 	virtual IODMACommand					*GetNewDMACommand();
++	AppleOHCIGeneralTransferDescriptorPtr	GetGTDFromPhysical(IOPhysicalAddress addr);
++	AppleOHCIIsochTransferDescriptorPtr		GetITDFromPhysical(IOPhysicalAddress addr);
+ 	
+ 	// this call is not gated, so we need to gate it ourselves
+ 	virtual IOReturn								GetFrameNumberWithTime(UInt64* frameNumber, AbsoluteTime *theTime);
+--- a/AppleUSBOHCI/Headers/AppleUSBOHCIMemoryBlocks.h
++++ b/AppleUSBOHCI/Headers/AppleUSBOHCIMemoryBlocks.h
+@@ -50,11 +50,12 @@
+     AppleUSBOHCIedMemoryBlock			*_nextBlock;
+     AppleOHCIEndpointDescriptor			_eds[EDsPerBlock];	// the non shared data
+ 	IOBufferMemoryDescriptor			*_buffer;
++	IODMACommand						*_dmaCommand;	// holds the mapping of _sharedPhysical
+     
+ public:
+ 
+     virtual void						free();
+-    static AppleUSBOHCIedMemoryBlock 	*NewMemoryBlock(void);
++    static AppleUSBOHCIedMemoryBlock 	*NewMemoryBlock(IOMapper *mapper);
+     void								SetNextBlock(AppleUSBOHCIedMemoryBlock *next);
+     AppleUSBOHCIedMemoryBlock			*GetNextBlock(void);
+     UInt32								NumEDs(void);
+@@ -77,12 +78,13 @@
+     AppleUSBOHCIgtdMemoryBlock					*_nextBlock;
+     AppleOHCIGeneralTransferDescriptor			_gtds[GTDsPerBlock];	// the non shared data
+ 	IOBufferMemoryDescriptor					*_buffer;
++	IODMACommand								*_dmaCommand;	// holds the mapping of _sharedPhysical
+     
+ public:
+ 
+     virtual void									free();
+-    static AppleUSBOHCIgtdMemoryBlock				*NewMemoryBlock(void);
+-    static AppleOHCIGeneralTransferDescriptorPtr	GetGTDFromPhysical(IOPhysicalAddress addr, UInt32 blockType = 0);
++    static AppleUSBOHCIgtdMemoryBlock				*NewMemoryBlock(IOMapper *mapper);
++    AppleOHCIGeneralTransferDescriptorPtr			GetGTDFromPhysical(IOPhysicalAddress addr);	// NULL when it is not in this block
+     void											SetNextBlock(AppleUSBOHCIgtdMemoryBlock *next);
+     AppleUSBOHCIgtdMemoryBlock						*GetNextBlock(void);
+     UInt32											NumGTDs(void);
+@@ -105,12 +107,13 @@
+     AppleUSBOHCIitdMemoryBlock						*_nextBlock;
+     AppleOHCIIsochTransferDescriptor				_itds[ITDsPerBlock];	// the non shared data
+ 	IOBufferMemoryDescriptor						*_buffer;
++	IODMACommand									*_dmaCommand;	// holds the mapping of _sharedPhysical
+     
+ public:
+ 
+     virtual void									free();
+-    static AppleUSBOHCIitdMemoryBlock				*NewMemoryBlock(void);
+-    static AppleOHCIIsochTransferDescriptorPtr		GetITDFromPhysical(IOPhysicalAddress addr, UInt32 blockType = 0);
++    static AppleUSBOHCIitdMemoryBlock				*NewMemoryBlock(IOMapper *mapper);
++    AppleOHCIIsochTransferDescriptorPtr				GetITDFromPhysical(IOPhysicalAddress addr);	// NULL when it is not in this block
+     void											SetNextBlock(AppleUSBOHCIitdMemoryBlock *next);
+     AppleUSBOHCIitdMemoryBlock						*GetNextBlock(void);
+     UInt32											NumITDs(void);
+--- a/IOUSBFamily/Classes/IOUSBControllerUserClient.cpp
++++ b/IOUSBFamily/Classes/IOUSBControllerUserClient.cpp
+@@ -344,18 +344,6 @@
+ 
+ 
+ 
+-IOReturn
+-IOUSBControllerUserClient::GatedMessage(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3 )
+-{
+-#pragma unused (arg1, arg2, arg3)
+-    IOUSBControllerUserClient *me = (IOUSBControllerUserClient *)owner;
+-	
+-	USBLog(6, "IOUSBControllerUserClient[%p]::GatedMessage: %p", me, arg0);
+-	return me->fOwner->message(kIOUSBMessageController, me, arg0);
+-}
+-
+-
+-
+ void
+ IOUSBControllerUserClient::stop( IOService * provider )
+ {

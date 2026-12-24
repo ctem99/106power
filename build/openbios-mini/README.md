@@ -59,6 +59,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0090` | OPAL's NVRAM, `/ibm,opal/nvram`, as skiboot describes it, and under QEMU with the empty property `os-may-write`. `src/p17-kexts/PowerNVNVRAM` keeps Mac OS X's variables in a partition of its own there, and writes only where the node has that property |
 | `patches/powernv/0100` | Start of a 64-bit kernel (`load_kernel64` in `macosx.c`, `powernv_put_real` in `start.S`); see [Start of a kernel](#start-of-a-kernel) |
 | `patches/powernv/0110` | A 64-bit kernel gets all memory: its banks and the ranges in use in `/chosen/powernv,memory` (`handover.c`, `handover.h`), driver package, disk image and frame buffer at the top of memory; see [Start of a kernel](#start-of-a-kernel). The list of reserved ranges has no fixed length: the entry table, version 4, gives the address of a list that the payload makes |
+| `patches/powernv/0120` | A 64-bit kernel gets the whole address of the display's frame buffer, also where the window of its bridge lies above 4 GiB; see [Start of a kernel](#start-of-a-kernel) |
 
 Not taken from the branches for the G5:
 
@@ -114,8 +115,8 @@ The memory layout of a ppc64 kernel differs in these points:
 - `boot_args` and the device tree follow the last segment below the frame buffer's usual address, 0x1e000000. `topOfKernelData` is
   the end of the device tree.
 - The driver package, the disk image and a frame buffer in RAM are in the highest free memory of the chip that starts the kernel, in
-  this order from the top. `/chosen/memory-map` gives their addresses, the frame buffer as `FrameBuffer`. If the frame buffer is
-  above 4 GiB, its address in `boot_args` is 0.
+  this order from the top. `/chosen/memory-map` gives their addresses, the frame buffer as `FrameBuffer`. If the frame buffer, in
+  RAM or of a display, is above 4 GiB, its address in `boot_args` is 0.
 - `/chosen/powernv,memory` describes all memory. Each of its two properties is a list, of any length, of three 64-bit numbers:
 
 | Property | Content |

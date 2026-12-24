@@ -1,0 +1,31 @@
+A window server of 10.5 on this family.
+
+A program maps a display's pixels from IOFramebuffer's userAccessRanges, which setupForCurrentConfig() fills. Until 10.5.8's tag
+(IOGraphics-305.14) open() called it for a display that is on; here it is called only when a mode is set. 10.5.8's IOKit library sets
+one in IOFramebufferOpen() only when the display is not in the wanted mode already, so its map call found no range, and the user
+client used the missing one and stopped the kernel. open() sets the current mode up again, and a range that is not there is an
+error for the program.
+
+--- a/IOGraphicsFamily/IOFramebuffer.cpp
++++ b/IOGraphicsFamily/IOFramebuffer.cpp
+@@ -5718,7 +5718,7 @@
+ 
+         if (nowOnline)
+         {
+-            deliverDisplayModeDidChangeNotification();
++            setupForCurrentConfig();
+             err = kIOReturnSuccess;
+         }
+         else
+--- a/IOGraphicsFamily/IOFramebufferUserClient.cpp
++++ b/IOGraphicsFamily/IOFramebufferUserClient.cpp
+@@ -126,7 +126,8 @@
+ 
+         default:
+             mem = (IOMemoryDescriptor *) owner->userAccessRanges->getObject( type );
+-            mem->retain();
++            if (mem)
++                mem->retain();
+             break;
+     }
+ 
