@@ -105,6 +105,9 @@ public:
     // The order between several accesses of one text is the family's to keep; `what` orders the whole against others.
     value access(const std::string &text, const std::string &constraints, const std::string &clobbers, llvm::Type *type,
                  values operands, u32 labels = 1, effect what = effect::both);
+    // Before a loop with accesses: what has changed and gets no register in the fault map goes into the state block here, once,
+    // and not at the accesses. `writes`: the general registers the loop writes, a bit for each.
+    void settle(u32 writes);
     value reversed(value v);                 // a number as it lies in guest memory: turned on a big host, itself on a little one
     value test_aligned(value at, u32 bytes); // i1: `at` is a multiple of `bytes`
 
@@ -193,7 +196,8 @@ private:
     std::vector<pending_access> accesses;
     std::map<const llvm::Instruction *, effect> effects;      // calls of routines that are more than `both`
     std::vector<llvm::CallInst *> boundaries, reloads;
-    llvm::FunctionCallee boundary_mark, reload_mark;
+    std::map<const llvm::Instruction *, u32> settles;         // with what settle() was told
+    llvm::FunctionCallee boundary_mark, reload_mark, settle_mark;
     bool ended = false;
     u32 address_bits = 64;                   // of the instruction being lifted
 

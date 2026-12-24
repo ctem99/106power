@@ -192,7 +192,8 @@ void frame::put_barriers() {
     // the state after an instruction; `barrier` becomes what has to stand before it
     auto step = [&](const llvm::Instruction &i, u32 open, const char *&barrier) -> u32 {
         const auto *c = llvm::dyn_cast<llvm::CallInst>(&i);
-        if (!c || c->getCalledOperand() == boundary_mark.getCallee() || c->getCalledOperand() == reload_mark.getCallee())
+        if (!c || c->getCalledOperand() == boundary_mark.getCallee() || c->getCalledOperand() == reload_mark.getCallee() ||
+            c->getCalledOperand() == settle_mark.getCallee())
             return open;
         auto access = access_of.find(c);
         auto known = effects.find(c);

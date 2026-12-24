@@ -88,6 +88,7 @@ frame::frame(llvm::Module &m, const options &o, const std::string &name, const c
     llvm::FunctionType *mark = llvm::FunctionType::get(ir.getVoidTy(), false);
     boundary_mark = m.getOrInsertFunction("p18.boundary", mark);
     reload_mark = m.getOrInsertFunction("p18.reload", mark);
+    settle_mark = m.getOrInsertFunction("p18.settle", mark);
 
     ir.SetInsertPoint(new_block());
     for (u32 n = 0; n < slots; n++)
@@ -174,6 +175,8 @@ bool frame::before(u64 at, u64 *from, insn *i) const {
     return true;
 }
 
+void frame::settle(u32 writes) { settles[ir.CreateCall(settle_mark)] = writes; }
+
 void frame::finish() {
     put_barriers();
     using set = std::bitset<slots>;
@@ -188,27 +191,49 @@ void frame::finish() {
         const auto *c = llvm::dyn_cast<llvm::CallInst>(&i);
         return c && (c->getCalledOperand() == boundary_mark.getCallee() || c->getCalledOperand() == reload_mark.getCallee());
     };
+    std::map<const llvm::Instruction *, set> settled;    // what a call of settle_mark puts into the block, if it has changed
     auto step = [&](const llvm::Instruction &i, set &changed) {
         if (const auto *s = llvm::dyn_cast<llvm::StoreInst>(&i)) {
             if (auto n = number_of.find(s->getPointerOperand()); n != number_of.end())
                 changed.set(n->second);
         } else if (is_mark(i)) {
             changed.reset();
+        } else if (auto s = settled.find(&i); s != settled.end()) {
+            changed &= ~s->second;
         }
     };
     std::map<const llvm::BasicBlock *, set> at_start;
-    for (bool again = true; again;) {
-        again = false;
-        for (llvm::BasicBlock &b : *function) {
-            set changed = at_start[&b];
-            for (const llvm::Instruction &i : b)
-                step(i, changed);
-            for (const llvm::BasicBlock *s : llvm::successors(&b)) {
-                set joined = at_start[s] | changed;
-                if (joined != at_start[s])
-                    at_start[s] = joined, again = true;
+    auto look = [&] {
+        for (bool again = true; again;) {
+            again = false;
+            for (llvm::BasicBlock &b : *function) {
+                set changed = at_start[&b];
+                for (const llvm::Instruction &i : b)
+                    step(i, changed);
+                for (const llvm::BasicBlock *s : llvm::successors(&b)) {
+                    set joined = at_start[s] | changed;
+                    if (joined != at_start[s])
+                        at_start[s] = joined, again = true;
+                }
             }
         }
+    };
+    look();
+    if (!settles.empty()) {                              // once more, since what they put away has not changed behind them
+        for (llvm::BasicBlock &b : *function) {
+            set changed = at_start[&b];
+            for (const llvm::Instruction &i : b) {
+                if (auto s = settles.find(&i); s != settles.end()) {
+                    const set in_loop = changed | set(s->second);
+                    for (u32 n = 0, numbers = 0; n < slot_xmm; n++)
+                        if (in_loop[n] && numbers++ >= mapped_numbers)
+                            settled[&i].set(n);
+                }
+                step(i, changed);
+            }
+        }
+        at_start.clear();
+        look();
     }
 
     for (llvm::BasicBlock &b : *function) {
@@ -220,6 +245,11 @@ void frame::finish() {
                     ir.SetInsertPoint(&i);
                     for (u32 n = 0; n < slots; n++)
                         if (changed[n])
+                            slot_to_state(n);
+                } else if (auto s = settled.find(&i); s != settled.end()) {
+                    ir.SetInsertPoint(&i);
+                    for (u32 n = 0; n < slot_xmm; n++)
+                        if (changed[n] && s->second[n])
                             slot_to_state(n);
                 }
                 step(i, changed);
@@ -260,6 +290,8 @@ void frame::finish() {
     for (auto *list : {&boundaries, &reloads})
         for (llvm::CallInst *c : *list)
             c->eraseFromParent();
+    for (auto &s : settles)
+        const_cast<llvm::Instruction *>(s.first)->eraseFromParent();
 }
 
 // operands
