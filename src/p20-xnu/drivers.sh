@@ -48,5 +48,10 @@ packed=("$out"/System.kext)
 for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM IOPCIFamily PowerNVPCI IOStorageFamily PowerNVAHCI; do
   packed+=("$out/$name.kext")
 done
+# the network: its family and the driver of a card
+rm -rf "$out/IONetworkingFamily.source"
+"$kexts/IONetworkingFamily/build.sh" -K "$headers" -o "$out" -s "$out/IONetworkingFamily.source"
+kext PowerNVE1000e -I "$out/IONetworkingFamily.source" PowerNVE1000e.cpp
+packed+=("$out/IONetworkingFamily.kext" "$out/PowerNVE1000e.kext")
 python3 -I "$root/src/p6-firmware/mkext.py" -o "$out/drivers.mkext" --arch ppc64 "${packed[@]}" "$out"/System.kext/PlugIns/*.kext > "$out/package.txt"
 echo "$out/drivers.mkext"

@@ -21,8 +21,11 @@
  * PowerNVXICS's.
  *
  * Built for the 64-bit kernel the window may lie anywhere, IOPCIFamily gives the devices' memory at its real address, and
- * every bridge has a mapper of its own for DMA, PowerNVDMA.
- * Not here: MSI, error (EEH) handling.
+ * every bridge has a mapper of its own for DMA, PowerNVDMA. IOPCIFamily then also gives every device that can send its
+ * interrupts as messages a vector for that, and asks here for the message (message()): the bridge has an entry for each
+ * message it takes, and entry n, which is vector n's, is the machine's interrupt "ibm,opal-msi-ranges" + n. A vector is one
+ * device's in the whole machine, so of two bridges' entries n only one is in use. PowerNVXICS takes them from there.
+ * Not here: messages on the 32-bit kernel, more than one for a device, error (EEH) handling.
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMapper.h>
@@ -47,6 +50,17 @@ extern "C" {
 UInt32 powernv_ci_read(UInt32 high, UInt32 low, int size);
 void powernv_ci_write(UInt32 high, UInt32 low, UInt32 dataHigh, UInt32 data, int size);
 }
+
+#ifdef __LP64__
+/* skiboot include/opal-api.h */
+#define OPAL_SET_XIVE			19
+#define OPAL_GET_XIVE			20
+#define OPAL_PCI_SET_XIVE_PE		37
+#define OPAL_GET_MSI_32			39
+#define OPAL_GET_MSI_64			40
+
+#define MSI_CONTROL_64			0x0080	/* in the capability's control word: takes an address of 64 bits */
+#endif
 
 static const UInt32 *cells(IOService *provider, const char *name, unsigned int count)
 {
@@ -101,6 +115,13 @@ bool org_106power_PowerNVPCI::start(IOService *provider)
           (unsigned long)regsHigh, (unsigned long)regsLow, firstBus, lastBus, (unsigned long)windowStart,
           (unsigned long)windowLength, (unsigned long)ranges[3], (unsigned long)ranges[4]);
 #ifdef __LP64__
+    const UInt32 *id = cells(provider, "ibm,opal-phbid", 2), *range = cells(provider, "ibm,opal-msi-ranges", 2);
+
+    if (id && range) {
+        number = (UInt64)id[0] << 32 | id[1];
+        firstMessage = range[0];
+        messages = range[1];
+    }
     if (!org_106power_PowerNVDMA::startForBridge(this, provider, (UInt64)regsHigh << 32 | regsLow)) {
         IOLog("PowerNVPCI: no DMA, the bridge is left alone\n");
         return false;
@@ -217,3 +238,60 @@ UInt8 org_106power_PowerNVPCI::lastBusNum(void)
 {
     return lastBus;
 }
+
+#ifdef __LP64__
+/* the message with which the device raises the vector: its address, low and high word, and its data. It goes to the thread to
+   which the layer has given the bridge's four lines, whose interrupts follow those of the messages */
+IOReturn org_106power_PowerNVPCI::message(IOPCIDevice *device, UInt32 vector, UInt32 *words)
+{
+    typedef org_106power_PowerNVDMA DMA;
+    struct Answer { UInt64 address; UInt32 address32, data; UInt16 server; UInt8 priority; };
+    IOBufferMemoryDescriptor *memory;
+    IOByteCount length;
+    IOReturn result = kIOReturnNoResources;
+    volatile Answer *answer;
+    UInt64 at;
+    UInt8 offset = 0;
+    bool wide;
+
+    if (vector >= messages)
+        return kIOReturnNoResources;
+    wide = !device->findPCICapability(kIOPCIMSICapability, &offset) || (device->configRead16(offset + 2) & MSI_CONTROL_64);
+    /* the firmware writes to real addresses */
+    memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionOutIn | kIOMemoryPhysicallyContiguous,
+                                                              sizeof(Answer), 0x0000fffffffffff8ULL);
+    if (!memory)
+        return kIOReturnNoMemory;
+    answer = (volatile Answer *)memory->getBytesNoCopy();
+    at = memory->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+
+    UInt64 endpoint[8] = { number, DMA::ENDPOINT, vector };
+    UInt64 ask[8] = { number, DMA::ENDPOINT, vector, 1, at + (wide ? offsetof(Answer, address) : offsetof(Answer, address32)),
+                      at + offsetof(Answer, data) };
+    UInt64 line[8] = { firstMessage + messages, at + offsetof(Answer, server), at + offsetof(Answer, priority) };
+
+    if (DMA::opal(OPAL_PCI_SET_XIVE_PE, endpoint) && DMA::opal(wide ? OPAL_GET_MSI_64 : OPAL_GET_MSI_32, ask) &&
+        DMA::opal(OPAL_GET_XIVE, line)) {
+        UInt64 route[8] = { firstMessage + vector, answer->server, answer->priority };
+        UInt64 address = wide ? answer->address : answer->address32;
+
+        words[0] = (UInt32)address;
+        words[1] = (UInt32)(address >> 32);
+        words[2] = answer->data;
+        if (DMA::opal(OPAL_SET_XIVE, route)) {
+            IOLog("PowerNVPCI: %s: message 0x%x at 0x%llx is interrupt 0x%x, for thread 0x%x\n", device->getName(),
+                  (unsigned)words[2], address, (unsigned)route[0], (unsigned)route[1] >> 2);
+            result = kIOReturnSuccess;
+        }
+    }
+    memory->release();
+    return result;
+}
+
+IOReturn org_106power_PowerNVPCI::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+    if (name && name->isEqualTo("GetMessagedInterruptAddress"))
+        return message((IOPCIDevice *)p1, (UInt32)(uintptr_t)p3, (UInt32 *)p4);
+    return super::callPlatformFunction(name, wait, p1, p2, p3, p4);
+}
+#endif

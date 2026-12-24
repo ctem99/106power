@@ -1,0 +1,12 @@
+The name of IODBDMAMemoryCursor::outputSegment for the kexts of the 64-bit kernel. The 32-bit list has it with a UInt32 that is an
+unsigned long; IONetworkingFamily, whose IOMbufDBDMAMemoryCursor calls it, needs the one with an unsigned int.
+
+--- a/config/Unsupported.ppc64.exports
++++ b/config/Unsupported.ppc64.exports
+@@ -1,4 +1,6 @@
+ # iokit/Families and iokit/Kernel/IOCPU.cpp: what the drivers of a machine's interrupts, NVRAM and clock are made from.
+ # com.apple.kpi.private is for Apple's kexts alone.
++# IODBDMAMemoryCursor::outputSegment is IONetworkingFamily's
++__ZN19IODBDMAMemoryCursor13outputSegmentEN14IOMemoryCursor15PhysicalSegmentEPvj
+ __ZN5IOCPU*
+ __ZNK5IOCPU*
