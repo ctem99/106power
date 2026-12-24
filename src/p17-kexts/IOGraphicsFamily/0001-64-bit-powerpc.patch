@@ -1,0 +1,154 @@
+IOGraphicsFamily and IONDRVSupport in a 64-bit PowerPC kernel.
+
+A PowerPC display's own driver, the "driver,AAPL,MacOS,PowerPC" of its Open Firmware node, is 32-bit code in a PEF container: a
+64-bit kernel cannot call it, so its loader is there in a 32-bit kernel only, as the headers' "#ifndef __LP64__" around the
+container's structures has it already. The display is then the one the firmware set up (IOBootNDRV). The
+interrupt handlers of IONDRVLibraries are functions of the kernel, called through a vector of two pointers by the C function every
+other architecture has for it, not by the kernel's CallTVector, which reads 32-bit words. readClamshellState() lacks the
+declaration of its result, which only a PowerPC build notices.
+
+IOFramebuffer::open() makes its work loops only when IOHIDSystem is there and called it a success when not, so a program that opened
+the display before that, or without IOHIDFamily, stopped the kernel in the user client; it gets an error now.
+
+--- a/IOGraphicsFamily/IOFramebuffer.cpp
++++ b/IOGraphicsFamily/IOFramebuffer.cpp
+@@ -5306,12 +5306,18 @@
+             }
+         }
+         if (!gIOFBHIDWorkLoop)
++        {
++            err = kIOReturnNotReady;
+             continue;
++        }
+         if (!gIOFBSystemWorkLoop)
+         {
+ 			gIOFBSystemWorkLoop = IOGraphicsWorkLoop::workLoop(0, NULL, NULL, NULL);
+ 			if (!gIOFBSystemWorkLoop)
++			{
++				err = kIOReturnNoMemory;
+ 				continue;
++			}
+ 			SYSLOCK();
+ 		}
+         
+@@ -5736,6 +5742,8 @@
+     }
+     while (false);
+ 
++	if (__private->controller)
++	{
+ 	FBLOCK(this);
+     __private->allowSpeedChanges = true;
+     if (__private->pendingSpeedChange)
+@@ -5746,6 +5754,7 @@
+     	__private->controller->powerThread = NULL;
+     }
+ 	FBUNLOCK(this);
++	}
+     
+     if (gIOFBSystemWorkLoop)
+         SYSUNLOCK();
+@@ -6866,7 +6875,7 @@
+     UInt8 bootEnvIntData[32];
+     IOByteCount iLen = sizeof(UInt8);
+ 
+-    ret = ApplePMUSendMiscCommand(readExtSwitches, 0, NULL, &iLen, &bootEnvIntData[0]);
++    IOReturn ret = ApplePMUSendMiscCommand(readExtSwitches, 0, NULL, &iLen, &bootEnvIntData[0]);
+     if (kIOReturnSuccess == ret)
+     {
+ 		gIOFBLastClamshellState = bootEnvIntData[0];
+--- a/IONDRVSupport/IONDRV.cpp
++++ b/IONDRVSupport/IONDRV.cpp
+@@ -39,7 +39,7 @@
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+-#if __ppc__
++#if __ppc__ && !__LP64__
+ 
+ enum
+ { 
+--- a/IONDRVSupport/IONDRV.h
++++ b/IONDRVSupport/IONDRV.h
+@@ -87,7 +87,7 @@
+                                  UInt32 commandCode, UInt32 commandKind ) = 0;
+ };
+ 
+-#if __ppc__
++#if __ppc__ && !__LP64__
+ 
+ #if VERSION_MAJOR <= 9
+ #define CREATE_PEF_KMOD 1
+@@ -162,6 +162,10 @@
+     void free();
+ };
+ 
++#if __ppc__ && __LP64__
++// the kernel's own takes a vector of 32-bit words
++#define CallTVector     IONDRVCallTVector
++#endif
+ extern "C" OSStatus
+ CallTVector( 
+             void * p1, void * p2, void * p3, void * p4, void * p5, void * p6,
+--- a/IONDRVSupport/IONDRVFramebuffer.cpp
++++ b/IONDRVSupport/IONDRVFramebuffer.cpp
+@@ -277,7 +277,7 @@
+ 
+         if (ndrv)
+             ndrv->release();
+-#if __ppc__
++#if __ppc__ && !__LP64__
+         ndrv = IOPEFNDRV::fromRegistryEntry( nub, data, &_undefinedSymbolHandler, (void *) this );
+ #else
+         ndrv = NULL;
+@@ -508,7 +508,7 @@
+         if ((data = OSDynamicCast(OSData, getProperty("driver,AAPL,MacOS,PowerPC"))))
+             nub->setProperty("driver,AAPL,MacOS,PowerPC", data);
+ 
+-#if __ppc__
++#if __ppc__ && !__LP64__
+         ndrv = IOPEFNDRV::fromRegistryEntry( provider, 0, &_undefinedSymbolHandler, (void *) this );
+ #else
+         ndrv = NULL;
+--- a/IONDRVSupport/IONDRVLibraries.cpp
++++ b/IONDRVSupport/IONDRVLibraries.cpp
+@@ -1346,7 +1346,7 @@
+                                     UInt32 procInfo, UInt32 trap, UInt8 * pb )
+ {
+     OSStatus    err = -40;
+-#ifdef __ppc__
++#if __ppc__ && !__LP64__
+ #define readExtSwitches 0xDC
+     struct PMgrOpParamBlock
+     {
+@@ -2184,7 +2184,7 @@
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+-#if !__ppc__
++#if !__ppc__ || __LP64__
+ 
+ OSStatus    CallTVector( 
+             void * p1, void * p2, void * p3, void * p4, void * p5, void * p6,
+--- a/IONDRVSupport/IOPEFInternals.c
++++ b/IONDRVSupport/IOPEFInternals.c
+@@ -22,7 +22,7 @@
+ 
+ #include <IOKit/ndrvsupport/IONDRVLibraries.h>
+ 
+-#if __ppc__
++#if __ppc__ && !__LP64__
+ 
+ #include "IOPEFInternals.h"
+ 
+--- a/IONDRVSupport/IOPEFLoader.c
++++ b/IONDRVSupport/IOPEFLoader.c
+@@ -20,7 +20,7 @@
+  * @APPLE_LICENSE_HEADER_END@
+  */
+ 
+-#if __ppc__
++#if __ppc__ && !__LP64__
+ 
+ #include <IOKit/IOLib.h>
+ #include <IOKit/ndrvsupport/IONDRVSupport.h>
