@@ -24,6 +24,7 @@ The kext keeps the identifier of Apple's kext and replaces it in the driver pack
 | `patches/0003` | No wait of 30 seconds for a clock where the device tree has none |
 | `patches/0004` | The power parent of a device is its nearest provider in the power plane. Without this a USB controller stays suspended when its hub needs power |
 | `patches/0005` | Built for ppc64, `MacRISC4CPU` starts the thread of every processor node and signals it through its interrupt presenter |
+| `patches/0006` | A processor that the kernel stops goes back to the firmware and can be started again |
 | `Info.plist` | Property list of the kext, version 2.0.4d106. The project file of the tag holds only parts of it |
 
 The head of each patch names the removed parts and the lines of xnu or skiboot on which the change rests.
@@ -57,10 +58,15 @@ processors in the order of their numbers:
 |---|---|
 | `startCPU` | `OPAL_START_CPU` with the PIR and the start address that the kernel gives |
 | `signalCPU` | The interrupt presenter of the target. `PowerNVXICS` gives it through `callPlatformFunction("xics_signals")` |
-| `initCPU` | The new thread enables its interrupt vector and opens its presenter |
+| `initCPU` | The new thread enables its interrupt vector and opens its presenter, at each start |
+| `quiesceCPU` | The thread closes its presenter and calls `ml_ppc_sleep` of the kernel, which gives it back to the firmware (`OPAL_RETURN_CPU`) |
 
 The boot argument `cpus=` limits the number of processors. The kernel refuses the registration of each further one, and the driver
-continues with the next. At the end the driver writes `MacRISC4CPU: N of M processors run` to the console.
+continues with the next. At the end the driver writes `MacRISC4CPU: N of M threads run` to the console.
+
+`processor_exit` stops a processor and `processor_start` starts it again. The firmware answers `OPAL_START_CPU` with
+`OPAL_WRONG_STATE` until the thread has arrived there. `startCPU` repeats the call for up to one second. The boot processor
+receives the interrupts of all devices and does not stop.
 
 The 32-bit kernel uses the boot processor only.
 

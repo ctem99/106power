@@ -1,0 +1,152 @@
+A processor stops: its thread goes back to firmware.
+OPAL has the threads of a POWER8 until OPAL_START_CPU and takes one back with OPAL_RETURN_CPU (69), where it waits for the next
+OPAL_START_CPU (skiboot include/opal-api.h, core/cpu.c opal_return_cpu, core/init.c __secondary_cpu_entry).  ml_ppc_do_sleep() does
+that on a POWER8 with OPAL, where the sleep of a 970, by HID0 and MSR[POW], does not exist.  SleepState, which cpu_exit_wait() waits
+for, is stored as the last thing before the call.  Whoever sees it can start the thread again at once; OPAL_START_CPU answers
+OPAL_WRONG_STATE until firmware has the thread.
+
+cpu_sleep() takes the messages that other processors have begun to send before it goes, and cpu_signal() looks once more, with the
+message area locked, whether its target runs.  A message sent just as a processor went down was lost before: cpu_broadcast() waited
+for its answer for ever, and the area was still taken when the processor came up again.
+
+processor_exit() refuses the master processor.  It stops only for a sleep of the whole machine, which waits until all others sleep
+with interruptions off, so that a program with root's rights that asked for it stopped the machine for good.
+
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -473,6 +473,14 @@
+ {
+ 	if (processor == PROCESSOR_NULL)
+ 		return(KERN_INVALID_ARGUMENT);
++
++	/*
++	 *	The master processor stops only for a sleep of the whole
++	 *	machine: it waits until all others have stopped, and
++	 *	nothing would be left to start one again.
++	 */
++	if (processor == master_processor)
++		return(KERN_FAILURE);
+ 
+ 	return(processor_shutdown(processor));
+ }
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -671,11 +671,23 @@
+ 	struct per_proc_info	*proc_info;
+ 	unsigned int			i;
+ 	unsigned int			wait_ncpus_sleep, ncpus_sleep;
++	unsigned int			sigpstat;
+ 	facility_context		*fowner;
+ 
+ 	proc_info = getPerProc();
+ 
+ 	proc_info->running = FALSE;
++
++	/*
++	 * Nobody signals us from here on.  A message that cpu_signal has begun to send is taken now, with interruptions off: its
++	 * sender may wait for what it asks, and none may be left when we are started again.
++	 */
++	__asm__ volatile("sync");
++	while ((sigpstat = *(volatile unsigned int *)&proc_info->MPsigpStat) & MPsigpMsgp) {
++		if ((sigpstat & MPsigpMsgp) == MPsigpMsgp)
++			cpu_signal_handler();
++	}
++	ml_get_timebase((unsigned long long *)&proc_info->ruptStamp);	/* As an interruption does, for pmap_unnest */
+ 
+ 	timer_queue_shutdown(&proc_info->rtclock_timer.queue);
+ 	proc_info->rtclock_timer.deadline = EndOfAllTime;
+@@ -797,6 +809,12 @@
+ 	   (unsigned int)(gPEClockFrequencyInfo.timebase_frequency_hz >> 11)))) {	/* Try to lock the message block with a .5ms timeout */
+ 		mpproc->hwCtr.numSIGPtimo++;				/* Account for timeouts */
+ 		return KERN_FAILURE;						/* Timed out, take your ball and go home... */
++	}
++
++	__asm__ volatile("sync");						/* cpu_sleep sees our lock, or we see that it runs no more */
++	if (!*(volatile int *)&tpproc->running) {
++		tpproc->MPsigpStat = 0;						/* Let go, it is not there to take a message */
++		return KERN_FAILURE;
+ 	}
+ 
+ 	holdStat = MPsigpBusy | MPsigpPass | (MPsigpSigp << 8);	/* Set up the signal status word */
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -52,6 +52,7 @@
+ #include <kern/locks.h>
+ #include <kern/processor.h>
+ #include <ppc/exception.h>
++#include <ppc/opal.h>
+ #include <ppc/thread.h>
+ #include <ppc/misc_protos.h>
+ #include <kern/syscall_sw.h>
+@@ -279,6 +280,7 @@
+     DECLARE("pf128Byteb",			pf128Byteb);
+     DECLARE("pfPower8",				pfPower8);
+     DECLARE("pfPower8b",			pfPower8b);
++    DECLARE("OPAL_RETURN_CPU",		OPAL_RETURN_CPU);
+     DECLARE("pf32Byte",				pf32Byte);
+     DECLARE("pf32Byteb",			pf32Byteb);
+     DECLARE("pf64Bit",				pf64Bit);
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -1191,6 +1191,8 @@
+ 			isync
+ 
+ mpsL2PFok:
++			bt		pfPower8b,mpsToFirmware			; A thread of a POWER8 goes back to where it came from
++mpsNoFirmware:
+ 			bt++	pf64Bitb,mpsPF64bit				; PM bits are shifted on 64bit systems.
+ 
+ 			rlwinm	r4,r4,0,sleep+1,doze-1			; Clear all possible power-saving modes (not DPM though)
+@@ -1293,6 +1295,42 @@
+ 			isync									; and make sure,
+ 			mfdec	r3								; really sure, it gets there
+ 			b		slSleepNow						; Go back to sleep if we wake up...
++
++;
++;			OPAL has the threads of a POWER8 until OPAL_START_CPU, and takes one back with OPAL_RETURN_CPU, which waits there for the
++;			next OPAL_START_CPU (skiboot core/cpu.c, opal_return_cpu).  It is entered as in ml_opal_call.  The caches are coherent and
++;			stay as they are.  SleepState is the last thing we store: whoever sees it may start this thread again, and firmware says
++;			OPAL_WRONG_STATE until the thread is there.
++;
++mpsToFirmware:
++			lis		r9,hi16(EXT(opal_entry))
++			ori		r9,r9,lo16(EXT(opal_entry))
++			ld		r9,0(r9)						; Where OPAL is entered
++			cmpldi	r9,0
++			beq		mpsNoFirmware					; There is none, wait here...
++			mtctr	r9
++			lis		r8,hi16(EXT(opal_base))
++			ori		r8,r8,lo16(EXT(opal_base))
++			ld		r2,0(r8)						; Its base
++
++			mfmsr	r5
++			lis		r7,hi16(MASK(MSR_VEC))
++			ori		r7,r7,lo16(MASK(MSR_EE)|MASK(MSR_FP)|MASK(MSR_IR)|MASK(MSR_DR))
++			andc	r5,r5,r7
++			mtmsrd	r5								; Translation and interruptions off
++			isync
++
++			mfsprg	r12,0							; Get the per_proc_info, by its real address
++			lhz		r11,PP_CPU_FLAGS(r12)
++			ori		r11,r11,SleepState
++			sync									; All we did is seen first
++			sth		r11,PP_CPU_FLAGS(r12)			; We are gone
++			li		r0,OPAL_RETURN_CPU
++			bctrl
++
++mpsNotTaken:
++			or		r1,r1,r1						; Firmware did not take us: wait at low priority, out of the way
++			b		mpsNotTaken
+ 			
+ 
+ 
+--- a/osfmk/ppc/opal.h
++++ b/osfmk/ppc/opal.h
+@@ -10,6 +10,7 @@
+ #define OPAL_CONSOLE_WRITE		1
+ #define OPAL_CONSOLE_READ		2
+ #define OPAL_POLL_EVENTS		10
++#define OPAL_RETURN_CPU			69			/* Does not return: the thread waits in firmware for OPAL_START_CPU */
+ #define OPAL_CHECK_TOKEN		80
+ #define OPAL_CONSOLE_FLUSH		117
+ 

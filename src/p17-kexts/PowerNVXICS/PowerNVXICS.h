@@ -57,6 +57,7 @@ private:
     static bool cpusPublished(void *target, void *refCon, IOService *service);
     static void joinCPUs(void *argument);
     static void openPresenter(void *presenter);
+    static void closePresenter(void *presenter);
     static void sendSignal(void *presenter);
 
 public:
