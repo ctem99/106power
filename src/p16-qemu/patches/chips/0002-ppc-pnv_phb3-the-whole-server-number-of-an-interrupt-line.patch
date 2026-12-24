@@ -1,0 +1,24 @@
+From: 106power
+Subject: [PATCH] ppc/pnv_phb3: the whole server number of an interrupt line
+
+Origin: 106power P16
+
+An entry of the LXIVT holds the server of an interrupt line in 16 bits: the
+thread's PIR, shifted left by the 2 bits of the link pointer. The field was
+taken into 8 bits before it was shifted back, so that every PIR above 0x3f lost
+its upper bits: a line routed to the first thread of chip 1, PIR 0x88 (field
+0x220), went to server 0x8, a thread of chip 0. The field is now kept in 16
+bits, as pnv_psi_set_xivr() does for the PSI's lines.
+---
+--- a/hw/pci-host/pnv_phb3.c
++++ b/hw/pci-host/pnv_phb3.c
+@@ -216,7 +216,8 @@
+ 
+ static void pnv_phb3_lxivt_write(PnvPHB3 *phb, unsigned idx, uint64_t val)
+ {
+-    uint8_t server, prio;
++    uint16_t server;
++    uint8_t prio;
+ 
+     phb->ioda_LXIVT[idx] = val & (IODA2_LXIVT_SERVER |
+                                   IODA2_LXIVT_PRIORITY |
