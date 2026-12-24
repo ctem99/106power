@@ -208,7 +208,8 @@
 #     space is left out, a PHB3 has none), compatible, vendor-id, device-id, revision-id, class-code,
 #     subsystem-vendor-id, subsystem-id, interrupts (the pin). The display the console is on has AAPL,boot-display
 #     (IONDRVFramebuffer, IOBootFramebuffer); 1002:4e44 also has the Mac card's VRAM,totalsize, model, ATY,Rom#,
-#     ATY,Card#, ATY,Fcode.
+#     ATY,Card#, ATY,Fcode. An Ethernet card (class 0200xx) has the empty built-in: IONetworkingFamily's IOBuiltin,
+#     from which configd makes IOPlatformUUID
 #
 # /chosen  (ROM 35155-35214)
 #   stdin, stdout, memory, mmu  ihandles                 ROM 35168-35189; OpenBIOS's, plus its cpu

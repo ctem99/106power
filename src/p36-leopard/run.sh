@@ -2,13 +2,14 @@
 # Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
 # with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window.
 #
-#   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--kernel <kernel>] [--card <card>] [--folder <folder>]
+#   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
 #   src/p36-leopard/run.sh status [--folder <folder>]
 #
 # start   returns once the kernel starts; the guest runs on in the background, and its desktop comes one to three minutes
 #         later. The network leads to this Mac's end of the ssh connection only. --no-window: the same machine without a window.
+#         --processors: more than the one there is without it, with --kernel 64, e.g. 16,sockets=2,cores=2,threads=4
 #         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
 #         drivers of src/p20-xnu/drivers.sh, on the card bochs-display unless --card names another. It has a
@@ -40,12 +41,13 @@ login=$main/work/p2-guests/ssh
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
 folder=''
 
-action=start window=1 memory=16G kernel='' card='' now=''
+action=start window=1 memory=16G processors=1 kernel='' card='' now=''
 case ${1:-} in start | stop | ssh | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
     *:--folder) [ $# -ge 2 ] && [ -n "$2" ] || usage; folder=$2; shift ;;
     start:--memory) [ $# -ge 2 ] || usage; memory=$2; shift ;;
+    start:--processors) [ $# -ge 2 ] || usage; processors=$2; shift ;;
     start:--kernel) [ $# -ge 2 ] || usage; kernel=$2; shift ;;
     start:--card) [ $# -ge 2 ] && [ -n "$2" ] || usage; card=$2; shift ;;
     start:--no-window) window='' ;;
@@ -148,14 +150,14 @@ fi
 P36_PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 export P36_PORT
 
-python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on POWER8' -M powernv8 -accel tcg -smp 1 -m "$memory" \
+python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on POWER8' -M powernv8 -accel tcg -smp "$processors" -m "$memory" \
   -bios "$lid" -kernel "$layer" -initrd "$folder/bundle" -vga none \
   -device x3130-upstream,id=up,bus=pcie.0,addr=0 \
-  -device xio3130-downstream,id=d1,bus=up,addr=0,chassis=1,slot=1 -device "$card,bus=d1,addr=0" \
-  -device xio3130-downstream,id=d2,bus=up,addr=1,chassis=2,slot=2 -device ich9-ahci,id=sata0,bus=d2,addr=0 \
+  -device xio3130-downstream,id=d1,bus=up,addr=0,chassis=101,slot=1 -device "$card,bus=d1,addr=0" \
+  -device xio3130-downstream,id=d2,bus=up,addr=1,chassis=102,slot=2 -device ich9-ahci,id=sata0,bus=d2,addr=0 \
   -drive "file=${disk//,/,,},format=qcow2,if=none,id=hd" -device ide-hd,drive=hd,bus=sata0.0 \
   -drive "file=${folder//,/,,}/nvram.pnor,format=raw,if=mtd" \
-  -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=3,slot=3 -device pci-ohci,id=usb0,bus=d3,addr=0 \
+  -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=103,slot=3 -device pci-ohci,id=usb0,bus=d3,addr=0 \
   -device usb-kbd,bus=usb0.0,port=1 -device usb-tablet,bus=usb0.0,port=2,edge-inset=15 \
   "${net[@]}" \
   -netdev "user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:$P36_PORT-:22" -qmp "unix:${folder//,/,,}/qmp,server=on,wait=off" \

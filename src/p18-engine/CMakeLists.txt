@@ -55,6 +55,29 @@ if(P18_TRANSLATOR)
   file(GLOB routines CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/routines/*.cpp)
   p18_bitcode(routines "" ${routines})
 
+  # The runtime as an object for each byte order, with what it uses of the routines: runtime-big.o, runtime-little.o
+  file(GLOB runtimes CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.cpp)
+  p18_bitcode(runtime "" ${runtimes})
+  foreach(order big little)
+    set(triple powerpc64-linux-gnu)
+    if(order STREQUAL little)
+      set(triple powerpc64le-linux-gnu)
+    endif()
+    set(part ${CMAKE_CURRENT_BINARY_DIR}/runtime-${order})
+    add_custom_command(OUTPUT ${part}.o VERBATIM DEPENDS ${part}.bc ${CMAKE_CURRENT_BINARY_DIR}/routines-${order}.bc
+      COMMAND ${LLVM_TOOLS_BINARY_DIR}/llvm-link -only-needed ${part}.bc ${CMAKE_CURRENT_BINARY_DIR}/routines-${order}.bc -o ${part}.whole.bc
+      COMMAND ${LLVM_TOOLS_BINARY_DIR}/clang++ --target=${triple} -mcpu=pwr8 -O2 -Wall -Wextra -c ${part}.whole.bc -o ${part}.o)
+    add_custom_target(runtime-object-${order} ALL DEPENDS ${part}.o)
+    add_dependencies(runtime-object-${order} runtime-${order} routines-${order})
+  endforeach()
+
+  add_executable(p18-program elf/main.cpp elf/elf.cpp elf/translate.cpp)
+  target_compile_options(p18-program PRIVATE -Wall -Wextra)
+  target_link_libraries(p18-program PRIVATE p18_translate)
+  target_compile_definitions(p18-program PRIVATE P18_ROUTINES_BIG="${CMAKE_CURRENT_BINARY_DIR}/routines-big.bc"
+    P18_ROUTINES_LITTLE="${CMAKE_CURRENT_BINARY_DIR}/routines-little.bc")
+  add_dependencies(p18-program routines-big routines-little)
+
   set(P18_BENCH "" CACHE PATH "where the state.h of tools/p18-engine/bench is; its adapter p18-bench is built when given")
   if(P18_BENCH)
     p18_bitcode(bench "-DP18_BENCH_STATE=\"${P18_BENCH}/state.h\"" ${CMAKE_CURRENT_SOURCE_DIR}/bench/runtime.cpp)

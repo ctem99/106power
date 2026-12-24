@@ -104,7 +104,7 @@ static std::vector<u64> entries(const frame &f, const operand &from, const place
         if (!bytes)
             break;
         u64 v = little(bytes, size), to = added + (size == 4 ? u64(s64(int(u32(v)))) : v);
-        if (f.guest_bytes(to, 1) && std::find(all.begin(), all.end(), to) == all.end())
+        if (f.holds_code(to) && std::find(all.begin(), all.end(), to) == all.end())
             all.push_back(to);
     }
     return all;
@@ -137,6 +137,12 @@ static outcome jump(frame &f, const insn &i) {
         return outcome::translated;
     }
     std::vector<u64> known = jump_table(f, i);
+    if (f.opt.tables) {
+        std::vector<u64> &most = (*f.opt.tables)[f.pc];
+        if (known.size() > most.size())
+            most = known;
+        known = most;
+    }
     f.jump(f.ir.CreateZExt(f.read(i.operands[0]), f.ir.getInt64Ty()), known);
     return outcome::translated;
 }
