@@ -37,10 +37,13 @@ struct state {
     u64 fs_base, gs_base;
     u64 mxcsr;
     u64 x87_control, x87_status, x87_tag;     // the tag as fxsave has it: bit n set, register n is not empty
+    // the last x87 instruction that was not a control instruction, the last operand in memory of one, and the 11 bits of
+    // the last that met an exception that was not masked: for fnstenv, fnsave and fxsave
+    u64 x87_ip, x87_dp, x87_opcode;
     x87_value x87[8];     // by register, not from the top
     alignas(16) u64 xmm[16][2];               // the low half first
 };
-static_assert(sizeof(state) == 0x40 + 28 * 8 + 128 + 256 && __builtin_offsetof(state, xmm) % 16 == 0);
+static_assert(sizeof(state) == 0x40 + 32 * 8 + 128 + 256 && __builtin_offsetof(state, xmm) % 16 == 0);
 
 // A region: runs from its entry until control leaves it, and returns the guest address to go on at.
 using region = u64 (*)(state *);
