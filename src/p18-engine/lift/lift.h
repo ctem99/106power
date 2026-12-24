@@ -59,6 +59,7 @@ struct options {
     // jump and the test of its index finds none by itself.
     std::map<u64, std::vector<u64>> *tables = nullptr;
     const std::set<u64> *places = nullptr;   // the addresses the code makes from its own, ends of tables whose length nothing says
+    bool only_search = false;                // the function is not wanted, only what `first` and `tables` get; it is left unfinished
 };
 
 enum class flag { cf, pf, af, zf, sf, of };

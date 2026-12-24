@@ -113,10 +113,11 @@ private:
             code = {reinterpret_cast<const u8 *>(s.bytes.data()), u32(std::min<u64>(s.bytes.size(), most_at_once)), s.address};
         else
             code = {reinterpret_cast<const u8 *>(image.data()), u32(image.size()), low, s.address, s.address + s.bytes.size()};
+        opt.only_search = made++ % part.count != part.number;      // another object has it
         frame f(module, opt, name(at), code, at);
         regions[at] = f.function;
-        if (made++ % part.count != part.number)
-            f.function->deleteBody();                 // another object has it
+        if (opt.only_search)
+            f.function->deleteBody();
         for (auto [where, family] : f.untranslated)
             result.untranslated.emplace(where, translation::lack{family, certain});
     }
