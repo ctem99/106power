@@ -1946,7 +1946,7 @@ atomics	lock cmpxchg16b	F0 REX.W 0F C7 /1	m128	128	lock cmpxchg16b xmmword ptr [
 atomics	mfence	0F AE F0		-	mfence			1304	own case
 atomics	lfence	0F AE E8		-	lfence			1256	own case
 atomics	sfence	0F AE F8		-	sfence			1917	own case
-misc	nop	90		-	nop			1449	i7-920 358H i7-8700K 9950X3D
+misc	nop	90		-	nop			1449	own case
 misc	pause	F3 90		-	pause			1515	own case
 misc	xlatb	D7		-	xlatb			2871	own case
 misc	cpuid	0F A2		-	cpuid			907	i7-920 358H i7-8700K 9950X3D

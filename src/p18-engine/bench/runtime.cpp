@@ -45,6 +45,23 @@ u64 p18_untranslated(state *s) {
     p18_drop_stack(s, s->rip);
 }
 
+// A system that knows no call: Linux's answer to one, -ENOSYS.
+u64 p18_syscall(state *s) {
+    s->gpr[0] = u64(-38);
+    return s->gpr[1];
+}
+
+// Linux's flat segments for programs, and none.
+void p18_load_segment(state *s, u64 which, u64 selector) {
+    if (selector > 3 && selector != 0x23 && selector != 0x2B && selector != 0x33)
+        p18_trap(s, 13, selector & 0xFFFC);
+    s->selector[which] = u16(selector);
+    (which == seg_fs ? s->fs_base : s->gs_base) = 0;
+}
+
+// Numbers of no processor the vectors are of. What judges cpuid's and rdtscp's answers has the same.
+void p18_host_threads(host_threads *h) { *h = {13, 160, 8}; }
+
 [[gnu::noinline]] void p18_bench_run(p18_state *b, const bench_code *code) {
     state s;
     u64 *all = reinterpret_cast<u64 *>(&s);
@@ -60,6 +77,8 @@ u64 p18_untranslated(state *s) {
     s.other_flags = b->rflags & ~six_flags;
     s.fs_base = b->fs_base;
     s.gs_base = b->gs_base;
+    s.selector[seg_cs] = 0x33;                       // as Linux gives them to a program of 64 bits
+    s.selector[seg_ss] = 0x2B;
     s.mxcsr = b->mxcsr;
     s.x87_control = b->x87cw;
     s.x87_status = b->x87sw;

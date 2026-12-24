@@ -42,20 +42,22 @@ std::unique_ptr<llvm::Module> new_module(llvm::LLVMContext &context, const optio
     return module;
 }
 
-void link_routines(llvm::Module &module, const std::string &path) {
-    llvm::SMDiagnostic wrong;
-    std::unique_ptr<llvm::Module> routines = llvm::parseIRFile(path, wrong, module.getContext());
-    if (!routines)
-        llvm::report_fatal_error(llvm::Twine(path) + ": " + wrong.getMessage());
-    if (routines->getDataLayout() != module.getDataLayout())
-        llvm::report_fatal_error(llvm::Twine(path) + ": built for another host");
+void link_routines(llvm::Module &module, const std::vector<std::string> &paths) {
     std::vector<std::string> names;
-    for (const llvm::GlobalValue &g : routines->global_values())
-        if (!g.isDeclaration())
-            names.push_back(g.getName().str());
-    if (llvm::Linker::linkModules(module, std::move(routines), llvm::Linker::LinkOnlyNeeded))
-        llvm::report_fatal_error(llvm::Twine(path) + ": cannot be linked in");
-    for (const std::string &n : names)
+    for (const std::string &path : paths) {
+        llvm::SMDiagnostic wrong;
+        std::unique_ptr<llvm::Module> routines = llvm::parseIRFile(path, wrong, module.getContext());
+        if (!routines)
+            llvm::report_fatal_error(llvm::Twine(path) + ": " + wrong.getMessage());
+        if (routines->getDataLayout() != module.getDataLayout())
+            llvm::report_fatal_error(llvm::Twine(path) + ": built for another host");
+        for (const llvm::GlobalValue &g : routines->global_values())
+            if (!g.isDeclaration())
+                names.push_back(g.getName().str());
+        if (llvm::Linker::linkModules(module, std::move(routines), llvm::Linker::LinkOnlyNeeded))
+            llvm::report_fatal_error(llvm::Twine(path) + ": cannot be linked in");
+    }
+    for (const std::string &n : names)               // after the last file, which may ask for what an earlier one has
         if (llvm::GlobalValue *g = module.getNamedValue(n); g && !g->isDeclaration())
             g->setLinkage(llvm::GlobalValue::InternalLinkage);
 }

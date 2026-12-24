@@ -5,7 +5,7 @@
 // STEM.codes has one code on each line: hex TAB mnemonic TAB assembly. STEM.o gets p18_routines[], one entry for each
 // line in its order, and p18_nroutines; line n's regions are named code<n>_<offset>. A code of one instruction that does
 // not jump has one region, any other one for each of its bytes, so that a jump finds one wherever it goes.
-// --little: for a little-endian host (compiled only: the bench runs big-endian code). --only: every other family is
+// --little: for a little-endian host (ELFv2). --only: every other family is
 // taken as not made. --address: where the codes lie, 0x04000001 when not given. --report: for each line of STEM.codes
 // "translated", or "not translated" and the family that lacks.
 #include <llvm/ADT/StringExtras.h>
@@ -74,6 +74,7 @@ int main(int argc, char **argv) {
     llvm::PointerType *pointer = llvm::PointerType::get(context, 0);
     llvm::Type *nothing = llvm::Type::getVoidTy(context);
     llvm::FunctionCallee run = module->getOrInsertFunction("p18_bench_run", llvm::FunctionType::get(nothing, {pointer, pointer}, false));
+    module->getOrInsertFunction("p18_host_threads", llvm::FunctionType::get(nothing, {pointer}, false));     // what only routines ask for
     llvm::ArrayType *bytes_type = llvm::ArrayType::get(i8, 127);
     llvm::StructType *routine = llvm::StructType::get(context, {i8, bytes_type, pointer});
     llvm::StructType *code_type = llvm::StructType::get(context, {i64, i64, pointer});
@@ -128,8 +129,7 @@ int main(int argc, char **argv) {
 
     new llvm::GlobalVariable(*module, i32, false, llvm::GlobalValue::ExternalLinkage, llvm::ConstantInt::get(i32, 0),
                              "p18_across");                  // the runtime's (routines/locked.cpp)
-    link_routines(*module, opt.little ? P18_BENCH_LITTLE : P18_BENCH_BIG);
-    link_routines(*module, opt.little ? P18_ROUTINES_LITTLE : P18_ROUTINES_BIG);
+    link_routines(*module, {opt.little ? P18_BENCH_LITTLE : P18_BENCH_BIG, opt.little ? P18_ROUTINES_LITTLE : P18_ROUTINES_BIG});
     write_object(*module, files[1]);
     if (!report.empty()) {
         std::ofstream out(report);
