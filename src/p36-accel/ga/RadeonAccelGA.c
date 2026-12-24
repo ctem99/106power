@@ -18,6 +18,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFPlugInCOM.h>
@@ -112,12 +113,41 @@ static IOReturn sendFill(struct accelerator *me, struct fill *fill)
 	return result;
 }
 
+/*
+ * OpenGL's contexts in this process that draw on the screen keep a picture of it, and may have put off showing the last of it.
+ * The OpenGL driver, once it is loaded, is told of a copy before and after it.
+ */
+static void (*beforeCopy)(void);
+static void (*afterCopy)(int count, const int *rects);
+
+static void findOpenGL(void)
+{
+	void *driver;
+
+	if (afterCopy)
+		return;
+	driver = dlopen("/System/Library/Extensions/RadeonAccelGL.bundle/Contents/MacOS/RadeonAccelGL", RTLD_LAZY | RTLD_NOLOAD);
+	if (!driver)
+		return;
+	*(void **)&beforeCopy = dlsym(driver, "RadeonAccelGLBeforeCopy");
+	if (beforeCopy)
+		*(void **)&afterCopy = dlsym(driver, "RadeonAccelGLAfterCopy");
+	if (!afterCopy)
+		dlclose(driver);
+}
+
 static IOReturn sendCopy(struct accelerator *me, struct copy *copy)
 {
 	IOReturn result = me->error;
 
-	if (copy->head.count)
+	if (copy->head.count) {
+		findOpenGL();
+		if (afterCopy)
+			beforeCopy();
 		result = send(me, kAccelCopy, copy, sizeof(copy->head) + copy->head.count * sizeof(copy->rects[0]));
+		if (afterCopy && result == kIOReturnSuccess && !copy->head.to.handle)
+			afterCopy((int)copy->head.count, (const int *)copy->rects);
+	}
 	copy->head.count = 0;
 	return result;
 }
