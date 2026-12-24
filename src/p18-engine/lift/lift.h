@@ -33,6 +33,7 @@
 
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,7 @@ struct options {
     // The targets of the indirect jumps, by the jump's address, as far as a frame found them. A region that begins between a
     // jump and the test of its index finds none by itself.
     std::map<u64, std::vector<u64>> *tables = nullptr;
+    const std::set<u64> *places = nullptr;   // the addresses the code makes from its own, ends of tables whose length nothing says
 };
 
 enum class flag { cf, pf, af, zf, sf, of };

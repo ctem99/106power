@@ -14,13 +14,15 @@ static u64 target(const frame &f, const insn &i) {
     return i.size == 64 ? at : at & ((u64{1} << i.size) - 1);
 }
 
-// Jump tables. Compilers make two kinds: 8-byte addresses, and 4-byte distances from the table, or from another place, that are
-// added to it. The index is held against a constant before, or cut by an `and`. What is found here is a guess that only
-// says which addresses are worth a case of the switch: the address itself is always read and added up by the
+// Jump tables. There are two kinds: 8-byte addresses, and 4-byte distances from the table, or from another place, that are
+// added to it. The index is held against a constant before, or cut by an `and`; where nothing says how far it goes, as
+// in the C library's string functions, the table ends where the program's code has another address, or at an entry that is
+// no code. Those functions also jump into rows of blocks of one size, a power of 2. What is found here is a guess that
+// only says which addresses are worth a case of the switch: the address itself is always read and added up by the
 // instructions, and one that no case has leaves the region. So it does no harm that not every write of a register is seen,
 // nor that the program may come here another way.
 
-constexpr u32 steps = 32, most_entries = 1024;
+constexpr u32 steps = 32, far_steps = 512, most_entries = 1024;
 
 struct place {               // an instruction on the way here, seen from the one after it
     u64 at;
@@ -36,8 +38,8 @@ static bool writes(const insn &i, u32 reg) {
 }
 
 // Goes back from `p` to the instruction that wrote a register.
-static bool definition(const frame &f, u32 reg, place &p) {
-    for (u32 n = 0; n < steps && step_back(f, p); n++)
+static bool definition(const frame &f, u32 reg, place &p, u32 most = steps) {
+    for (u32 n = 0; n < most && step_back(f, p); n++)
         if (writes(p.i, reg))
             return true;
     return false;
@@ -45,7 +47,7 @@ static bool definition(const frame &f, u32 reg, place &p) {
 
 // The value of a register before `p`, when it was set to an address of the program.
 static bool constant(const frame &f, u32 reg, place p, u64 *value) {
-    if (!definition(f, reg, p) || p.i.count < 2)
+    if (!definition(f, reg, p, far_steps) || p.i.count < 2)      // it may be set before a loop
         return false;
     const operand &from = p.i.operands[1];
     if (p.i.op == op_mov && from.kind == immediate)
@@ -98,15 +100,33 @@ static std::vector<u64> entries(const frame &f, const operand &from, const place
     if (from.kind != memory || from.index == no_register || from.scale != size || (from.reg < base_rip && !constant(f, from.reg, p, &base)))
         return all;
     table += from.reg == base_rip ? p.at + p.i.length : base;
-    u64 count = std::min<u64>(bound(f, from.index, p), most_entries);
-    for (u64 k = 0; k < count; k++) {
+    u64 count = bound(f, from.index, p);
+    const bool bounded = count != 0;
+    if (!bounded && f.opt.places) {
+        auto end = f.opt.places->upper_bound(table);
+        count = end == f.opt.places->end() ? most_entries : (*end - table) / size;
+    }
+    for (u64 k = 0; k < std::min<u64>(count, most_entries); k++) {
         const u8 *bytes = f.guest_bytes(table + k * size, size);
         if (!bytes)
             break;
         u64 v = little(bytes, size), to = added + (size == 4 ? u64(s64(int(u32(v)))) : v);
-        if (f.holds_code(to) && std::find(all.begin(), all.end(), to) == all.end())
+        if (!f.holds_code(to)) {
+            if (!bounded)
+                break;
+        } else if (std::find(all.begin(), all.end(), to) == all.end()) {
             all.push_back(to);
+        }
     }
+    return all;
+}
+
+// The blocks of 2^shift bytes from `first` on that an index, shifted by the instruction at `p`, chooses from.
+static std::vector<u64> blocks(const frame &f, u32 index, const place &p, u64 first, u64 shift) {
+    std::vector<u64> all;
+    const u64 count = std::min<u64>(bound(f, index, p), most_entries);
+    for (u64 k = 0; k < count && f.holds_code(first + (k << shift)); k++)
+        all.push_back(first + (k << shift));
     return all;
 }
 
@@ -120,13 +140,23 @@ static std::vector<u64> jump_table(const frame &f, const insn &i) {
     operand from = p.i.operands[1];
     if (p.i.op == op_mov && from.size == f.opt.guest)
         return entries(f, from, p, 0);
-    if (p.i.op != op_add || from.kind != gpr)
+    std::pair<u32, u32> sum;
+    if (p.i.op == op_add && from.kind == gpr)
+        sum = {to.reg, from.reg};
+    else if (p.i.op == op_lea && from.reg < base_rip && from.index != no_register && from.scale == 1 && !from.value)
+        sum = {from.reg, from.index};
+    else
         return {};
-    for (auto [distance, base] : {std::pair{to.reg, from.reg}, {from.reg, to.reg}}) {
+    for (auto [distance, base] : {sum, {sum.second, sum.first}}) {
         place q = p;
         u64 added;
-        if (constant(f, base, p, &added) && definition(f, distance, q) && (q.i.op == op_movsxd || q.i.op == op_mov) && q.i.operands[1].size == 32)
-            return entries(f, q.i.operands[1], q, added);
+        if (!constant(f, base, p, &added) || !definition(f, distance, q) || q.i.count < 2)
+            continue;
+        const operand &what = q.i.operands[1];
+        if ((q.i.op == op_movsxd || q.i.op == op_mov) && what.size == 32)
+            return entries(f, what, q, added);
+        if (q.i.op == op_shl && what.kind == immediate && what.value >= 3 && what.value < 12)
+            return blocks(f, distance, q, added, u64(what.value));
     }
     return {};
 }
@@ -138,9 +168,14 @@ static outcome jump(frame &f, const insn &i) {
     }
     std::vector<u64> known = jump_table(f, i);
     if (f.opt.tables) {
-        std::vector<u64> &most = (*f.opt.tables)[f.pc];
-        if (known.size() > most.size())
+        auto [found, first] = f.opt.tables->try_emplace(f.pc);
+        std::vector<u64> &most = found->second;
+        if (known.size() > most.size()) {
+            for (u64 to : known)                          // a region made before has no case for them all
+                if (!first)
+                    f.opt.region(to);
             most = known;
+        }
         known = most;
     }
     f.jump(f.ir.CreateZExt(f.read(i.operands[0]), f.ir.getInt64Ty()), known);

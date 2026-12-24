@@ -470,10 +470,13 @@ extern "C" {
     return n | u128(upper & no_sign) << 64;
 }
 
-// fnstenv, and with `all` fnsave: the 32-bit format of p. 219. What it calls reserved is 0, and so are the selectors, as a
-// processor that no longer has them stores them (p. 217). After it the exceptions are masked, or everything is as
-// after fninit.
-void p18_x87_save(state *s, u64 at, u64 all) {
+// The environment in memory: 7 words of 32 bits, or with `half` of 16 (the protected mode formats of p. 219 and p. 220; the
+// 16-bit one has no place for the opcode).
+static u64 environment(u64 at, u64 half, u32 k) { return at + (half ? 2 : 4) * k; }
+
+// fnstenv, and with `all` fnsave. What the format calls reserved is 0, and so are the selectors, as a processor that no
+// longer has them stores them (p. 217). After it the exceptions are masked, or everything is as after fninit.
+void p18_x87_save(state *s, u64 at, u64 all, u64 half) {
     const u64 top = s->x87_status >> 11 & 7;
     u32 tags = 0;                                        // p. 216
     for (u32 k = 0; k < 8; k++) {
@@ -481,35 +484,36 @@ void p18_x87_save(state *s, u64 at, u64 all) {
         u32 tag = !(s->x87_tag >> k & 1) ? 3 : is_normal(v.significand, v.sign_exponent) ? 0 : is_zero(v.significand, v.sign_exponent) ? 1 : 2;
         tags |= tag << 2 * k;
     }
-    store<u32>(at, u32(s->x87_control));
-    store<u32>(at + 4, u32(s->x87_status));
-    store<u32>(at + 8, tags);
-    store<u32>(at + 12, u32(s->x87_ip));
-    store<u32>(at + 16, u32(s->x87_opcode) << 16);
-    store<u32>(at + 20, u32(s->x87_dp));
-    store<u32>(at + 24, 0);
+    const u32 word[7] = {u32(s->x87_control), u32(s->x87_status), tags, u32(s->x87_ip), u32(s->x87_opcode) << 16, u32(s->x87_dp), 0};
+    for (u32 k = 0; k < 7; k++)
+        if (half)
+            store<u16>(environment(at, half, k), u16(word[k]));
+        else
+            store<u32>(environment(at, half, k), word[k]);
     if (!all) {
         s->x87_control |= 0x3F;
         s->x87_status &= ~u64(x87_es | x87_busy);
         return;
     }
+    const u64 registers = environment(at, half, 7);
     for (u32 k = 0; k < 8; k++) {
         const x87_value &v = s->x87[(top + k) & 7];
-        store<u64>(at + 28 + 10 * k, v.significand);
-        store<u16>(at + 36 + 10 * k, u16(v.sign_exponent));
+        store<u64>(registers + 10 * k, v.significand);
+        store<u16>(registers + 10 * k + 8, u16(v.sign_exponent));
     }
     s->x87_control = x87_initial_control;
     s->x87_status = s->x87_tag = s->x87_ip = s->x87_dp = s->x87_opcode = 0;
 }
 
 // fldenv, and with `all` frstor
-void p18_x87_restore(state *s, u64 at, u64 all) {
+void p18_x87_restore(state *s, u64 at, u64 all, u64 half) {
     u32 word[7];
     x87_value value[8];
     for (u32 k = 0; k < 7; k++)
-        word[k] = load<u32>(at + 4 * k);
+        word[k] = half ? load<u16>(environment(at, half, k)) : load<u32>(environment(at, half, k));
+    const u64 registers = environment(at, half, 7);
     for (u32 k = 0; all && k < 8; k++)
-        value[k] = {load<u64>(at + 28 + 10 * k), load<u16>(at + 36 + 10 * k)};
+        value[k] = {load<u64>(registers + 10 * k), load<u16>(registers + 10 * k + 8)};
     const u64 top = word[1] >> 11 & 7;
     s->x87_control = (word[0] & 0x1F3F) | 0x40;
     u64 flags = word[1] & 0x7F7F;
@@ -519,7 +523,7 @@ void p18_x87_restore(state *s, u64 at, u64 all) {
         tag |= u64{(word[2] >> 2 * k & 3) != 3} << k;
     s->x87_tag = tag;
     s->x87_ip = word[3];
-    s->x87_opcode = word[4] >> 16 & 0x7FF;
+    s->x87_opcode = word[4] >> 16 & 0x7FF;               // of 16 bits: 0
     s->x87_dp = word[5];
     for (u32 k = 0; all && k < 8; k++)
         s->x87[(top + k) & 7] = value[k];

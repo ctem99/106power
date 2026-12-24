@@ -1,11 +1,13 @@
 // p18-program: translates a static x86-64 Linux program, all of it, into an object for ppc64 Linux.
 //
-//   p18-program [--little] [--order barrier|barrier-strict|sao] PROGRAM OBJECT
+//   p18-program [--little] [--order barrier|barrier-strict|sao] [--part K/N] PROGRAM OBJECT
 //
 // Linked at engine_base (runtime/program.h) with runtime-big.o or runtime-little.o, which the build makes beside this tool,
 // the object is a program that does what PROGRAM does; tools/p18-engine/static.sh does both. --little: for a little-endian
-// host (ELFv2). --order: how plain accesses keep x86's order (order.h), barrier when not given.
-// Prints how many regions were made, and each instruction that is not translated: a program that comes to one ends there.
+// host (ELFv2). --order: how plain accesses keep x86's order (order.h), barrier when not given. --part: the object gets the
+// K-th of N parts of the program, 1 to N, and all N are linked together, so that they can be made at the same time.
+// Part 1 prints how many regions were made, each instruction that is not translated, where a program that comes to one ends,
+// and each indirect jump with no target known, which finds its target only if a region begins there.
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/raw_ostream.h>
@@ -21,6 +23,7 @@ using namespace p18;
 
 int main(int argc, char **argv) {
     options opt;
+    program_part part;
     std::vector<std::string> files;
     for (int k = 1; k < argc; k++) {
         const std::string a = argv[k];
@@ -31,6 +34,11 @@ int main(int argc, char **argv) {
             if (o != "barrier" && o != "barrier-strict" && o != "sao")
                 stop("no order " + o);
             opt.order = o == "sao" ? order::sao : o == "barrier-strict" ? order::barrier_strict : order::barrier;
+        } else if (a == "--part" && k + 1 < argc) {
+            const auto [number, count] = llvm::StringRef(argv[++k]).split('/');
+            if (number.getAsInteger(10, part.number) || count.getAsInteger(10, part.count) || part.number < 1 || part.number > part.count)
+                stop(std::string("no part ") + argv[k]);
+            part.number--;
         } else if (a.rfind("--", 0) != 0) {
             files.push_back(a);
         } else {
@@ -38,7 +46,7 @@ int main(int argc, char **argv) {
         }
     }
     if (files.size() != 2)
-        stop("usage: p18-program [--little] [--order barrier|barrier-strict|sao] PROGRAM OBJECT");
+        stop("usage: p18-program [--little] [--order barrier|barrier-strict|sao] [--part K/N] PROGRAM OBJECT");
     llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> file = llvm::MemoryBuffer::getFile(files[0]);
     if (!file)
         stop(files[0] + " cannot be read: " + file.getError().message());
@@ -48,9 +56,11 @@ int main(int argc, char **argv) {
 
     llvm::LLVMContext context;
     std::unique_ptr<llvm::Module> module = new_module(context, opt);
-    const translation t = translate(*module, opt, program);
+    const translation t = translate(*module, opt, program, part);
     link_routines(*module, {opt.little ? P18_ROUTINES_LITTLE : P18_ROUTINES_BIG});
     write_object(*module, files[1]);
+    if (part.number)
+        return 0;
 
     u64 certain = 0;
     for (const auto &[at, lack] : t.untranslated)
@@ -62,4 +72,6 @@ int main(int argc, char **argv) {
     for (const auto &[at, lack] : t.untranslated)
         llvm::outs() << "not translated: 0x" << llvm::utohexstr(at, true) << " " << (lack.family < families ? family_name(lack.family) : "not whole")
                      << (lack.certain ? "" : " (guessed)") << "\n";
+    for (u64 at : t.open_jumps)
+        llvm::outs() << "no target known: 0x" << llvm::utohexstr(at, true) << "\n";
 }

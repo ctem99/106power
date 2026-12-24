@@ -23,6 +23,12 @@ bool system_map(u64 at, u64 size, bool lazy, bool strong);
 u64 system_memory(u64 size);                          // the same, for the engine itself, at a place the system picks; 0: none
 bool system_protect(u64 at, u64 size, bool write, bool strong);
 
+// What x86-64 Linux's system call `number` asks for, asked of this system. Numbers, flags, structures and results are those
+// of x86-64 Linux, but what lies in memory is in the host's byte order. Signal handlers are the host's functions.
+// strong_memory: a right for mmap and mprotect beside x86's, for memory with x86's order of accesses.
+s64 system_call(u64 number, u64 a = 0, u64 b = 0, u64 c = 0, u64 d = 0, u64 e = 0, u64 f = 0);
+constexpr u64 strong_memory = 0x10;
+
 s64 system_write(u64 file, u64 at, u64 count);
 [[noreturn]] void system_exit_thread(u64 status);
 [[noreturn]] void system_exit(u64 status);
