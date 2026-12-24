@@ -60,6 +60,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0100` | Start of a 64-bit kernel (`load_kernel64` in `macosx.c`, `powernv_put_real` in `start.S`); see [Start of a kernel](#start-of-a-kernel) |
 | `patches/powernv/0110` | A 64-bit kernel gets all memory: its banks and the ranges in use in `/chosen/powernv,memory` (`handover.c`, `handover.h`), driver package, disk image and frame buffer at the top of memory; see [Start of a kernel](#start-of-a-kernel). The list of reserved ranges has no fixed length: the entry table, version 4, gives the address of a list that the payload makes |
 | `patches/powernv/0120` | A 64-bit kernel gets the whole address of the display's frame buffer, also where the window of its bridge lies above 4 GiB; see [Start of a kernel](#start-of-a-kernel) |
+| `patches/powernv/0130` | The node of every Ethernet card has the empty property `built-in`. Mac OS X counts only such a card as its own and makes the machine's UUID, `IOPlatformUUID`, from its address |
 
 Not taken from the branches for the G5:
 
