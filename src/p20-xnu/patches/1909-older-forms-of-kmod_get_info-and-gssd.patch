@@ -1,0 +1,674 @@
+kmod_get_info and the messages of gssd also in the forms of Mac OS X 10.5's programs.
+Two of the kernel's conversations with 10.5's programs had no 64-bit side, or had grown since.
+kmod_get_info, which kextstat, kmodstat and the kext tools of 10.5 ask for the loaded kexts, was refused by a 64-bit kernel. It
+now answers a 32-bit program with kmod_info in that program's own form (kmod_info_32_v1_t, mach/kmod.h) and references to match.
+The program uses the fields that link the list only to tell the kexts apart, so they hold the load tags instead of addresses. An
+address in the kernel above 4 GiB is shown as its low 32 bits; ioreg shows it whole. A 64-bit program is refused as before.
+gssd, which makes the Kerberos contexts of NFS, had its two calls changed in 10.6: handles in 64 bits, no verifier, one flag word
+more. 10.5's gssd refuses the present call to init_sec_context, and the kernel refuses its answer to accept_sec_context. The kernel
+now has the calls of both forms (gssd/gssd_mach_older.defs is xnu-1228.15.4's gssd_mach.defs with its routines renamed), and asks
+gssd once which of them it speaks. 10.5's gssd makes keys of single DES only, so with it the kernel does not try triple DES.
+
+--- a/bsd/nfs/nfs_gss.c
++++ b/bsd/nfs/nfs_gss.c
+@@ -97,6 +97,7 @@
+ #include <vm/vm_map.h>
+ #include <vm/vm_kern.h>
+ #include <gssd/gssd_mach.h>
++#include <gssd/gssd_mach_older.h>
+ 
+ #include <nfs/rpcv2.h>
+ #include <nfs/nfsproto.h>
+@@ -112,6 +113,16 @@
+ 
+ #define NFS_GSS_MACH_MAX_RETRIES 3
+ 
++/*
++ * The form of gssd's messages: see nfs_gss_gssd_find_form().
++ */
++#define NFS_GSS_GSSD_UNKNOWN	0
++#define NFS_GSS_GSSD_OLDER	1
++#define NFS_GSS_GSSD_PRESENT	2
++static int nfs_gss_gssd_form = NFS_GSS_GSSD_UNKNOWN;
++
++#define GSSD_OLDER_NO_UI	(8 << 16)	// In the older form a flag forbids UI, in the present one a flag allows it
++
+ typedef struct {
+ 	int type;
+ 	union {
+@@ -199,6 +210,7 @@
+ static int	nfs_gss_svc_seqnum_valid(struct nfs_gss_svc_ctx *, uint32_t);
+ #endif /* NFSSERVER */
+ 
++static kern_return_t nfs_gss_gssd_find_form(mach_port_t);
+ static void	task_release_special_port(mach_port_t);
+ static mach_port_t task_copy_special_port(mach_port_t);
+ static void	nfs_gss_mach_alloc_buffer(u_char *, uint32_t, vm_map_copy_t *);
+@@ -1250,6 +1262,51 @@
+ }
+ 
+ /*
++ * The upcall to gss_init_sec_context in the older form of gssd's messages. That gssd has no flag to start over: a call without
++ * handles does it. It makes keys of single DES only, which the context's flags are made to say, so that a server's refusal is not
++ * answered by trying the same again.
++ */
++static kern_return_t
++nfs_gss_clnt_gssd_init_older(struct nfs_gss_clnt_ctx *cp, char *uprinc, vm_map_copy_t itoken,
++	byte_buffer *okey, uint32_t *skeylen, byte_buffer *otoken, mach_msg_type_number_t *otokenlen)
++{
++	kern_return_t kr;
++	uint32_t context, cred_handle;
++
++	if (cp->gss_clnt_proc == RPCSEC_GSS_INIT) {
++		cp->gss_clnt_context = 0;
++		cp->gss_clnt_cred_handle = 0;
++		cp->gss_clnt_gssd_verf = 0;
++	}
++	context = (uint32_t) cp->gss_clnt_context;
++	cred_handle = (uint32_t) cp->gss_clnt_cred_handle;
++
++	kr = mach_gss_init_sec_context_older(
++		cp->gss_clnt_mport,
++		KRB5_MECH,
++		(byte_buffer) itoken, (mach_msg_type_number_t) cp->gss_clnt_tokenlen,
++		cp->gss_clnt_uid,
++		uprinc,
++		cp->gss_clnt_svcname,
++		GSSD_MUTUAL_FLAG | GSSD_OLDER_NO_UI,
++		&cp->gss_clnt_gssd_verf,
++		&context,
++		&cred_handle,
++		okey, (mach_msg_type_number_t *) skeylen,
++		otoken, otokenlen,
++		&cp->gss_clnt_major,
++		&cp->gss_clnt_minor);
++
++	if (kr == KERN_SUCCESS) {
++		cp->gss_clnt_context = context;
++		cp->gss_clnt_cred_handle = cred_handle;
++	}
++	cp->gss_clnt_gssd_flags |= GSSD_NFS_1DES;
++
++	return (kr);
++}
++
++/*
+  * Make an upcall to the gssd using Mach RPC
+  * The upcall is made using a task special port.
+  * This allows launchd to fire up the gssd in the
+@@ -1292,26 +1349,39 @@
+ 		}
+ 	}
+ 
++	if (nfs_gss_gssd_form == NFS_GSS_GSSD_UNKNOWN) {
++		kr = nfs_gss_gssd_find_form(cp->gss_clnt_mport);
++		if (kr != KERN_SUCCESS) {
++			printf("nfs_gss_clnt_gssd_upcall: gssd does not say what messages it speaks: %x (%d)\n", kr, kr);
++			task_release_special_port(cp->gss_clnt_mport);
++			cp->gss_clnt_mport = NULL;
++			goto out;
++		}
++	}
++
+ 	if (cp->gss_clnt_tokenlen > 0)
+ 		nfs_gss_mach_alloc_buffer(cp->gss_clnt_token, cp->gss_clnt_tokenlen, &itoken);
+ 
+ retry:
+-	kr = mach_gss_init_sec_context(
+-		cp->gss_clnt_mport,
+-		KRB5_MECH,
+-		(byte_buffer) itoken, (mach_msg_type_number_t) cp->gss_clnt_tokenlen,
+-		cp->gss_clnt_uid,
+-		uprinc,
+-		cp->gss_clnt_svcname,
+-		GSSD_MUTUAL_FLAG,
+-		cp->gss_clnt_gssd_flags,
+-		&cp->gss_clnt_context,
+-		&cp->gss_clnt_cred_handle,
+-		&ret_flags,
+-		&okey,  (mach_msg_type_number_t *) &skeylen,
+-		&otoken, &otokenlen,
+-		&cp->gss_clnt_major,
+-		&cp->gss_clnt_minor);
++	if (nfs_gss_gssd_form == NFS_GSS_GSSD_OLDER)
++		kr = nfs_gss_clnt_gssd_init_older(cp, uprinc, itoken, &okey, &skeylen, &otoken, &otokenlen);
++	else
++		kr = mach_gss_init_sec_context(
++			cp->gss_clnt_mport,
++			KRB5_MECH,
++			(byte_buffer) itoken, (mach_msg_type_number_t) cp->gss_clnt_tokenlen,
++			cp->gss_clnt_uid,
++			uprinc,
++			cp->gss_clnt_svcname,
++			GSSD_MUTUAL_FLAG,
++			cp->gss_clnt_gssd_flags,
++			&cp->gss_clnt_context,
++			&cp->gss_clnt_cred_handle,
++			&ret_flags,
++			&okey,  (mach_msg_type_number_t *) &skeylen,
++			&otoken, &otokenlen,
++			&cp->gss_clnt_major,
++			&cp->gss_clnt_minor);
+ 
+ 	cp->gss_clnt_gssd_flags &= ~GSSD_RESTART;
+ 	
+@@ -2491,6 +2561,41 @@
+ }
+ 
+ /*
++ * The upcall to gss_accept_sec_context in the older form of gssd's messages.
++ */
++static kern_return_t
++nfs_gss_svc_gssd_accept_older(struct nfs_gss_svc_ctx *cp, mach_port_t mp, char *svcname, vm_map_copy_t itoken,
++	byte_buffer *okey, uint32_t *skeylen, byte_buffer *otoken, mach_msg_type_number_t *otokenlen)
++{
++	kern_return_t kr;
++	uint32_t context = (uint32_t) cp->gss_svc_context;
++	uint32_t cred_handle = (uint32_t) cp->gss_svc_cred_handle;
++
++	kr = mach_gss_accept_sec_context_older(
++		mp,
++		(byte_buffer) itoken, (mach_msg_type_number_t) cp->gss_svc_tokenlen,
++		svcname,
++		0,
++		&cp->gss_svc_gssd_verf,
++		&context,
++		&cred_handle,
++		&cp->gss_svc_uid,
++		cp->gss_svc_gids,
++		&cp->gss_svc_ngroups,
++		okey, (mach_msg_type_number_t *) skeylen,
++		otoken, otokenlen,
++		&cp->gss_svc_major,
++		&cp->gss_svc_minor);
++
++	if (kr == KERN_SUCCESS) {
++		cp->gss_svc_context = context;
++		cp->gss_svc_cred_handle = cred_handle;
++	}
++
++	return (kr);
++}
++
++/*
+  * This is almost a mirror-image of the client side upcall.
+  * It passes and receives a token, but invokes gss_accept_sec_context.
+  * If it's the final call of the context setup, then gssd also returns
+@@ -2521,25 +2626,37 @@
+ 		goto out;
+ 	}
+ 
++	if (nfs_gss_gssd_form == NFS_GSS_GSSD_UNKNOWN) {
++		kr = nfs_gss_gssd_find_form(mp);
++		if (kr != KERN_SUCCESS) {
++			printf("nfs_gss_svc_gssd_upcall: gssd does not say what messages it speaks: %x (%d)\n", kr, kr);
++			task_release_special_port(mp);
++			goto out;
++		}
++	}
++
+ 	if (cp->gss_svc_tokenlen > 0)
+ 		nfs_gss_mach_alloc_buffer(cp->gss_svc_token, cp->gss_svc_tokenlen, &itoken);
+ 
+ retry:
+-	kr = mach_gss_accept_sec_context(
+-		mp,
+-		(byte_buffer) itoken, (mach_msg_type_number_t) cp->gss_svc_tokenlen,
+-		svcname,
+-		0,
+-		&cp->gss_svc_context,
+-		&cp->gss_svc_cred_handle,
+-		&ret_flags,
+-		&cp->gss_svc_uid,
+-		cp->gss_svc_gids,
+-		&cp->gss_svc_ngroups,
+-		&okey, (mach_msg_type_number_t *) &skeylen,
+-		&otoken, &otokenlen,
+-		&cp->gss_svc_major,
+-		&cp->gss_svc_minor);
++	if (nfs_gss_gssd_form == NFS_GSS_GSSD_OLDER)
++		kr = nfs_gss_svc_gssd_accept_older(cp, mp, svcname, itoken, &okey, &skeylen, &otoken, &otokenlen);
++	else
++		kr = mach_gss_accept_sec_context(
++			mp,
++			(byte_buffer) itoken, (mach_msg_type_number_t) cp->gss_svc_tokenlen,
++			svcname,
++			0,
++			&cp->gss_svc_context,
++			&cp->gss_svc_cred_handle,
++			&ret_flags,
++			&cp->gss_svc_uid,
++			cp->gss_svc_gids,
++			&cp->gss_svc_ngroups,
++			&okey, (mach_msg_type_number_t *) &skeylen,
++			&otoken, &otokenlen,
++			&cp->gss_svc_major,
++			&cp->gss_svc_minor);
+ 
+ 	if (kr != KERN_SUCCESS) { 
+ 		printf("nfs_gss_svc_gssd_upcall failed: %x (%d)\n", kr, kr);
+@@ -2694,6 +2811,65 @@
+ }
+ 
+ #endif /* NFSSERVER */
++
++/*
++ * gssd's messages have two forms with the same numbers. In the older one, Mac OS X 10.5's, gssd gives its handles in 32 bits
++ * beside a verifier that names the gssd they are of, and it gives no flags back; in the present one it gives them in 64 bits
++ * without a verifier. Which one the system's gssd speaks is asked once, with a message that both take: the request to accept a
++ * context is as long in both, and this one names a context that no gssd knows, so that either answers at once, with an error of
++ * GSS and without touching Kerberos (it writes "request not addressed to us" to the system log). The answers differ in length.
++ * It is asked first, and not found out from a refused call, because a gssd whose dispatcher refuses a message starts no further
++ * thread to receive the next one, and is deaf until it ends.
++ */
++static kern_return_t
++nfs_gss_gssd_find_form(mach_port_t mp)
++{
++	kern_return_t kr;
++	int retry_cnt = 0;
++	char svcname[] = "nfs";
++	uint64_t verf;
++	uint32_t context, cred_handle, uid, major, minor;
++	uint32_t gids[NGROUPS];
++	mach_msg_type_number_t ngroups, okeylen, otokenlen;
++	byte_buffer okey, otoken;
++
++	do {
++		verf = ~0ULL;
++		context = 1;
++		cred_handle = 0;
++		okey = otoken = NULL;
++		kr = mach_gss_accept_sec_context_older(
++			mp,
++			NULL, 0,
++			svcname,
++			0,
++			&verf,
++			&context,
++			&cred_handle,
++			&uid,
++			gids,
++			&ngroups,
++			&okey, &okeylen,
++			&otoken, &otokenlen,
++			&major,
++			&minor);
++	} while (kr == MIG_SERVER_DIED && retry_cnt++ < NFS_GSS_MACH_MAX_RETRIES);
++
++	switch (kr) {
++	case KERN_SUCCESS:
++		vm_map_copy_discard((vm_map_copy_t) okey);
++		vm_map_copy_discard((vm_map_copy_t) otoken);
++		nfs_gss_gssd_form = NFS_GSS_GSSD_OLDER;
++		break;
++	case MIG_TYPE_ERROR:
++	case MACH_RCV_TOO_LARGE:
++		nfs_gss_gssd_form = NFS_GSS_GSSD_PRESENT;
++		kr = KERN_SUCCESS;
++		break;
++	}
++
++	return (kr);
++}
+ 
+ 
+ /*************
+--- a/bsd/nfs/nfs_gss.h
++++ b/bsd/nfs/nfs_gss.h
+@@ -113,6 +113,7 @@
+ 	char			*gss_clnt_svcname;	// Service name e.g. "nfs/big.apple.com"
+ 	gss_cred		gss_clnt_cred_handle;	// Opaque cred handle from gssd
+ 	gss_ctx			gss_clnt_context;	// Opaque context handle from gssd
++	uint64_t		gss_clnt_gssd_verf;	// Names the gssd the handles are of (older form)
+ 	u_char			*gss_clnt_token;	// GSS token exchanged via gssd & server
+ 	uint32_t		gss_clnt_tokenlen;	// Length of token
+ 	gss_key_info		gss_clnt_kinfo;		// GSS key info
+@@ -146,6 +147,7 @@
+ 	uint32_t		*gss_svc_seqbits;	// Bitmap to track seq numbers
+ 	gss_cred		gss_svc_cred_handle;	// Opaque cred handle from gssd
+ 	gss_ctx			gss_svc_context;	// Opaque context handle from gssd
++	uint64_t		gss_svc_gssd_verf;	// Names the gssd the handles are of (older form)
+ 	u_char			*gss_svc_token;		// GSS token exchanged via gssd & client
+ 	uint32_t		gss_svc_tokenlen;	// Length of token
+ 	gss_key_info		gss_svc_kinfo;		// Session key info
+--- a/libkern/OSKextLib.cpp
++++ b/libkern/OSKextLib.cpp
+@@ -491,7 +491,7 @@
+ * Compatibility implementation for kmod_get_info() host_priv routine.
+ * Only supported on old 32-bit architectures.
+ *********************************************************************/
+-#if (__ppc__ && !__LP64__) || __i386__
++#if __ppc__ || __i386__
+ kern_return_t
+ kext_get_kmod_info(
+     kmod_info_array_t      * kmod_list,
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -8702,6 +8702,127 @@
+ 
+ /*********************************************************************
+ *********************************************************************/
++#if __ppc__ && __LP64__
++/* kmod_info_32_v1_t's reference, as a 32-bit program has it (mach/kmod.h).
++ */
++typedef struct {
++    uint32_t next;
++    uint32_t info;
++} kmod_reference_32_v1_t;
++
++/* static */
++/* The answer a 32-bit program understands: the kmod_infos in its own form,
++ * one after another, then their references. A program finds the kext that a
++ * reference means by comparing the reference's 'info' with the 'next' of
++ * each kmod_info, and takes a zero 'next' for the last one. The kernel's
++ * addresses do not fit there, and the low halves of two may be the same,
++ * so both fields hold the kext's load tag, which no two kexts share and
++ * which is 0 only for the kernel. The kext's own addresses are given as
++ * their low 32 bits.
++ */
++kern_return_t
++OSKext::getKmodInfo(
++    kmod_info_array_t      * kmodList,
++    mach_msg_type_number_t * kmodCount)
++{
++    kern_return_t            result       = KERN_FAILURE;
++    vm_offset_t              data         = 0;
++    vm_size_t                size         = 0;
++    uint32_t                 kmodsLeft    = 0;
++    uint32_t                 refCount     = 0;
++    kmod_info_t            * k            = NULL;  // do not free
++    kmod_reference_t       * r            = NULL;  // do not free
++    kmod_info_32_v1_t      * info32       = NULL;  // do not free
++    kmod_reference_32_v1_t * ref32        = NULL;  // do not free
++
++    *kmodList = (kmod_info_t *)0;
++    *kmodCount = 0;
++
++    IORecursiveLockLock(sKextLock);
++
++   /* The kernel itself is no kext: it is left out, and so is a reference
++    * to it, which would be taken for one to the last kext.
++    */
++    for (k = kmod; k; k = k->next) {
++        if (k == &g_kernel_kmod_info) {
++            continue;
++        }
++        kmodsLeft++;
++        for (r = k->reference_list; r; r = r->next) {
++            if (r->info != &g_kernel_kmod_info) {
++                refCount++;
++            }
++        }
++    }
++    if (!kmodsLeft) {
++        result = KERN_SUCCESS;
++        goto finish;
++    }
++    size = kmodsLeft * sizeof(*info32) + refCount * sizeof(*ref32);
++
++    result = kmem_alloc(kernel_map, &data, size);
++    if (result != KERN_SUCCESS) {
++        data = 0;
++        goto finish;
++    }
++
++   /* Whole pages go to the program.
++    */
++    bzero((void *)data, round_page(size));
++
++    info32 = (kmod_info_32_v1_t *)data;
++    ref32 = (kmod_reference_32_v1_t *)(info32 + kmodsLeft);
++
++    for (k = kmod; k; k = k->next) {
++        if (k == &g_kernel_kmod_info) {
++            continue;
++        }
++        kmodsLeft--;
++
++        refCount = 0;
++        for (r = k->reference_list; r; r = r->next) {
++            if (r->info != &g_kernel_kmod_info) {
++                ref32->next = 0;    // the program links them itself
++                ref32->info = r->info->id;
++                ref32++;
++                refCount++;
++            }
++        }
++
++        info32->next_addr           = kmodsLeft ? k->id : 0;
++        info32->info_version        = k->info_version;
++        info32->id                  = k->id;
++        memcpy(info32->name, k->name, sizeof(info32->name));
++        memcpy(info32->version, k->version, sizeof(info32->version));
++        info32->reference_count     = k->reference_count;
++        info32->reference_list_addr = refCount;
++        info32->address             = (uint32_t)k->address;
++        info32->size                = (uint32_t)k->size;
++        info32->hdr_size            = (uint32_t)k->hdr_size;
++        info32->start_addr          = (uint32_t)(uintptr_t)k->start;
++        info32->stop_addr           = (uint32_t)(uintptr_t)k->stop;
++        info32++;
++    }
++
++    result = vm_map_copyin(kernel_map, data, size, TRUE, (vm_map_copy_t *)kmodList);
++    if (result != KERN_SUCCESS) {
++        goto finish;
++    }
++
++    *kmodCount = (mach_msg_type_number_t)size;
++
++finish:
++    IORecursiveLockUnlock(sKextLock);
++
++    if (result != KERN_SUCCESS && data) {
++        kmem_free(kernel_map, data, size);
++        *kmodList = (kmod_info_t *)0;
++        *kmodCount = 0;
++    }
++    return result;
++}
++#endif /* __ppc__ && __LP64__ */
++
+ #if (__ppc__ && !__LP64__) || __i386__
+ /* static */
+ kern_return_t
+--- a/libkern/libkern/c++/OSKext.h
++++ b/libkern/libkern/c++/OSKext.h
+@@ -96,7 +96,7 @@
+ 
+ void kmod_dump_log(vm_offset_t*, unsigned int);
+ 
+-#if (__ppc__ && !__LP64__) || __i386__
++#if __ppc__ || __i386__
+ kern_return_t kext_get_kmod_info(
+     kmod_info_array_t      * kmod_list,
+     mach_msg_type_number_t * kmodCount);
+@@ -183,7 +183,7 @@
+     friend void kmod_dump_log(vm_offset_t*, unsigned int);
+     friend void kext_dump_panic_lists(int (*printf_func)(const char * fmt, ...));
+ 
+-#if (__ppc__ && !__LP64__) || __i386__
++#if __ppc__ || __i386__
+     friend kern_return_t kext_get_kmod_info(
+         kmod_info_array_t      * kmod_list,
+         mach_msg_type_number_t * kmodCount);
+@@ -476,7 +476,7 @@
+ 
+     virtual void               setCPPInitialized(bool initialized=true);
+ 
+-#if (__ppc__ && !__LP64__) || __i386__
++#if __ppc__ || __i386__
+    /* Backward compatibility for kmod_get_info() MIG call.
+     */
+     static kern_return_t getKmodInfo(
+--- a/osfmk/conf/Makefile.ppc
++++ b/osfmk/conf/Makefile.ppc
+@@ -22,6 +22,7 @@
+ 	db_trace.o			\
+ 	db_low_trace.o			\
+ 	gssd_mach.o			\
++	gssd_mach_older.o		\
+ 	kdp_machdep.o
+ 
+ OBJS_WERROR=$(filter-out $(OBJS_NO_WERROR),$(OBJS))
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -84,6 +84,7 @@
+ # gssd files
+ #
+ ./gssd/gssd_mach.c				standard
++./gssd/gssd_mach_older.c			standard
+ 
+ #
+ # lockd files
+--- a/osfmk/gssd/Makefile
++++ b/osfmk/gssd/Makefile
+@@ -33,7 +33,7 @@
+ EXPORT_MI_LIST	= \
+ 	${DATAFILES}
+ 
+-EXPORT_MI_GEN_LIST = gssd_mach.h
++EXPORT_MI_GEN_LIST = gssd_mach.h gssd_mach_older.h
+ 
+ EXPORT_MI_DIR = gssd
+ 
+@@ -44,15 +44,24 @@
+ 
+ MIGKUFLAGS	= -DMACH_KERNEL_PRIVATE -DKERNEL_USER=1 -maxonstack 1024
+ 
+-MIG_KUHDRS = gssd_mach.h
++MIG_KUHDRS = gssd_mach.h gssd_mach_older.h
+ 
+ MIG_KUSRC = gssd_mach.c gssd_mach.h
+ 
+-COMP_FILES = ${MIG_KUSRC}
++MIG_KUSRC_OLDER = gssd_mach_older.c gssd_mach_older.h
+ 
+-${COMP_FILES} : gssd_mach.defs
++COMP_FILES = ${MIG_KUSRC} ${MIG_KUSRC_OLDER}
+ 
+ ${MIG_KUSRC} : gssd_mach.defs
++	@echo MIG $@
++	$(_v)${MIG} ${MIGFLAGS} ${MIGKUFLAGS}	\
++		-user    $*.c			\
++		-header  $*.h			\
++		-server  /dev/null		\
++		-sheader /dev/null		\
++		$<
++
++${MIG_KUSRC_OLDER} : gssd_mach_older.defs
+ 	@echo MIG $@
+ 	$(_v)${MIG} ${MIGFLAGS} ${MIGKUFLAGS}	\
+ 		-user    $*.c			\
+--- /dev/null
++++ b/osfmk/gssd/gssd_mach_older.defs
+@@ -0,0 +1,83 @@
++/*
++ * Copyright (c) 2006 Apple Computer, Inc. All rights reserved.
++ *
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
++ * 
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. The rights granted to you under the License
++ * may not be used to create, or enable the creation or redistribution of,
++ * unlawful or unlicensed copies of an Apple operating system, or to
++ * circumvent, violate, or enable the circumvention or violation of, any
++ * terms of an Apple operating system software license agreement.
++ * 
++ * Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this file.
++ * 
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ * 
++ * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++ */
++
++/*
++ * The older form of gssd's messages, Mac OS X 10.5's: gssd_mach.defs of xnu-1228.15.4 with its routines renamed, so that the
++ * kernel can hold both.  The numbers are the same, and so is mach_gss_log_error, which is used from gssd_mach.defs.
++ */
++
++#include <mach/std_types.defs>
++#include <mach/mach_types.defs>
++
++import <gssd/gssd_mach_types.h>;
++
++type mechtype = int32_t;
++type string_t = c_string[*:1024];
++type byte_buffer = array [] of uint8_t;
++type gid_list = array [*:16] of uint32_t;
++
++subsystem
++#if KERNEL_USER
++KernelUser
++#endif
++gssd_mach_older  999;
++
++serverprefix svc_;
++
++routine mach_gss_init_sec_context_older(
++	server			: mach_port_t;
++	in  mech		: mechtype;
++	in  intoken		: byte_buffer;
++	in  uid			: uint32_t;
++	in  princ_namestr	: string_t;
++	in  svc_namestr		: string_t;
++	in  flags		: uint32_t;
++	inout verifier		: uint64_t;
++	inout context		: uint32_t;
++	inout cred_handle	: uint32_t;
++	out  key		: byte_buffer, dealloc;
++	out outtoken		: byte_buffer, dealloc;
++	out major_stat		: uint32_t;
++	out minor_stat		: uint32_t
++);
++
++routine mach_gss_accept_sec_context_older(
++	server			: mach_port_t;
++	in  intoken		: byte_buffer;
++	in  svc_namestr		: string_t;
++	in  flags		: uint32_t;
++	inout verifier		: uint64_t;
++	inout context		: uint32_t;
++	inout cred_handle	: uint32_t;
++	out uid			: uint32_t;
++	out gids		: gid_list;
++	out  key		: byte_buffer, dealloc;
++	out outtoken		: byte_buffer, dealloc;
++	out major_stat		: uint32_t;
++	out minor_stat		: uint32_t
++);
+--- a/osfmk/kern/kmod.c
++++ b/osfmk/kern/kmod.c
+@@ -85,7 +85,7 @@
+             __FUNCTION__, procname);  \
+     } while (0)
+ 
+-#if (__ppc__ && !__LP64__) || __i386__
++#if __ppc__ || __i386__
+ // in libkern/OSKextLib.cpp
+ extern kern_return_t kext_get_kmod_info(
+     kmod_info_array_t      * kmod_list,
+@@ -148,8 +148,13 @@
+     kmod_info_array_t * kmod_list KMOD_MIG_UNUSED,
+     mach_msg_type_number_t * kmodCount KMOD_MIG_UNUSED)
+ {
+-#if (__ppc__ && !__LP64__) || __i386__
++#if __ppc__ || __i386__
++#if __LP64__
++   /* A 64-bit kernel answers in the form of 32-bit programs, and only them. */
++    if (current_task() == kernel_task || task_has_64BitAddr(current_task())) {
++#else
+     if (current_task() != kernel_task && task_has_64BitAddr(current_task())) {
++#endif /* __LP64__ */
+         NOT_SUPPORTED_USER64();
+         return KERN_NOT_SUPPORTED;
+     }
