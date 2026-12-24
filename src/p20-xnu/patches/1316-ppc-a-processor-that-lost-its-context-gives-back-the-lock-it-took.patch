@@ -1,0 +1,25 @@
+A processor that lost its context gives back the lock it took.
+fpu_save and vec_save wait for the lock of a context and then look again whether the processor still has it. Where another one has
+taken it meanwhile, they left with the address of the owner of now, which is 0: the word at 0x2C was written, a fault, and the lock
+stayed taken, so that the next processor to want it stopped after its time limit.
+
+diff --git a/osfmk/ppc/cswtch.s b/osfmk/ppc/cswtch.s
+index b087b3f..7359573 100644
+--- a/osfmk/ppc/cswtch.s
++++ b/osfmk/ppc/cswtch.s
+@@ -455,6 +455,7 @@ fssync1:	lwarx	r7,0,r5							; Get the sync word
+ 
+ 			ld		r12,FPUowner(r6)				; Get the context ID for owner
+ 			cmpld	r3,r12							; Check again if we own the FPU?
++			mr		r12,r3							; It is our context's lock that we have, whoever owns the FPU now
+ 			bne--	fsretlk							; Go unlock and return since we no longer own context
+ 			
+ 			lwz		r5,FPUcpu(r12)					; Get the cpu that context was last on		
+@@ -1168,6 +1169,7 @@ vssync1:	lwarx	r7,0,r5							; Get the sync word
+ 			ld		r12,VMXowner(r6)				; Get the context ID for owner
+ 			cmpld	r3,r12							; Check again if we own VMX?
+ 			lwz		r10,liveVRS(r6)					; Get the right VRSave register
++			mr		r12,r3							; It is our context's lock that we have, whoever owns VMX now
+ 			bne--	vsretlk							; Go unlock and return since we no longer own context
+ 			
+ 			lwz		r5,VMXcpu(r12)					; Get the cpu that context was last on		

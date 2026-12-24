@@ -12,7 +12,7 @@ bytes into a frame), Mac OS X keeps them 8 bytes into the caller's frame (xnu-12
 dump_backtrace: LRindex 2), a 64-bit kernel 16 (xnu-1504.15.3 osfmk/ppc/asm.h, FM_LR_SAVE).
 
 A breakpoint in the kernel is a hardware one (`hbreak ppc_init`). Commands act on the thread of the stub that is
-selected; `thread apply all xnu-where` shows every processor.
+selected; `thread apply all xnu-where` shows every processor, and xnu-cpus says which thread is which processor.
 """
 import re
 
@@ -222,6 +222,57 @@ own and have no names here."""
         print('pc  0x%08x  in a %d-bit program' % (pc, 64 if msr >> 63 else 32))
 
 
+class Cpus(Command):
+    """The processors of a 64-bit kernel, a line for each: xnu-cpus [number]
+
+gdb's thread, the kernel's number of the processor, its PIR, the kernel's thread it runs and where it is. The number is
+that of the per_proc sprg0 points to; a hardware thread the kernel has not started has none. With a number, that
+processor is selected for the commands that follow."""
+
+    name = 'xnu-cpus'
+
+    def run(self, argument):
+        try:
+            wanted = int(argument, 0) if argument else None
+        except ValueError:
+            raise gdb.GdbError('usage: xnu-cpus [number]')
+        if setting('PP_CPU_NUMBER') is None:
+            raise gdb.GdbError('xnu-cpus: the layout of a 64-bit kernel is needed')
+        before = gdb.selected_thread()
+        running, programs, found = 0, 0, None
+        for thread in sorted(gdb.selected_inferior().threads(), key=lambda t: t.num):
+            thread.switch()
+            number, msr, pc = processor(), register('msr'), register('pc')
+            if number is None:
+                if wanted is None:
+                    print('thread %-4d not started    PIR 0x%03x' % (thread.num, register('pir')))
+                continue
+            running += 1
+            programs += in_program(msr)
+            if number == wanted:
+                found = thread
+            if wanted in (None, number):
+                print('thread %-4d processor %-4d PIR 0x%03x  runs 0x%x  %s' % (thread.num, number, register('pir'), register('sprg1'),
+                      'in a program' if in_program(msr) else name(address(pc))))
+        (found or before).switch()
+        if wanted is None:
+            print('%d processors, %d of them in a program' % (running, programs))
+        elif found is None:
+            raise gdb.GdbError('xnu-cpus: no processor has the number %d' % wanted)
+
+
+def processor():
+    """the kernel's number of the processor that is selected, None before the kernel has given it a per_proc"""
+    at = register('sprg0')                      # its real address, start.s
+    if not at:
+        return None
+    try:
+        with Physical():
+            return int.from_bytes(memory(at + setting('PP_CPU_NUMBER'), 2), 'big')
+    except gdb.MemoryError:
+        return None
+
+
 class Panic(Command):
     """The panic text (debug_buf up to debug_buf_ptr, as paniclog of kgmacros) and the functions of its addresses"""
 
@@ -295,5 +346,5 @@ class Regs(Command):
             print(('%-5s %016x  %s' % (spr, value, place or '')).rstrip())
 
 
-for command in (Where, Panic, Regs):
+for command in (Where, Cpus, Panic, Regs):
     command()

@@ -31,7 +31,8 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/p6gdb.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 python3 -I "$here/names.py" "$kernel" "$tmp/kernel.elf" "$tmp/layout.gdb"
 
-# No shared libraries or system calls of Linux are looked for in the kernel (osabi none)
-"$gdb" -nx -q -iex 'set osabi none' -iex 'set pagination off' -iex 'set confirm off' \
+# No shared libraries or system calls of Linux are looked for in the kernel (osabi none). A QEMU that this Mac keeps waiting can
+# answer late; after gdb's own 2 s it would take an answer for that of a later question, and leave the machine stopped.
+"$gdb" -nx -q -iex 'set osabi none' -iex 'set remotetimeout 600' -iex 'set pagination off' -iex 'set confirm off' \
   -iex 'set print asm-demangle on' -ex "file $tmp/kernel.elf" -ex "source $tmp/layout.gdb" -ex "source $here/xnu.py" \
   -ex "target remote 127.0.0.1:$port" "$@"

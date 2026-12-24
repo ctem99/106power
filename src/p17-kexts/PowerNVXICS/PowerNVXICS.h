@@ -34,6 +34,7 @@ private:
     UInt32 *table;				/* number to place + 1, 0 for empty; open addressing */
     UInt32 tableMask;
     IOCPUInterruptController *platformCPUs;
+    void (*volatile signalled)(void);		/* the kernel's handler of signals between threads */
 #ifdef __LP64__
     struct Messages { UInt32 first, count; UInt64 bridge; };	/* a bridge's interrupts by message: numbers in the machine */
     enum { kMaxBridges = 32 };
@@ -55,6 +56,8 @@ private:
     void end(UInt32 number);
     static bool cpusPublished(void *target, void *refCon, IOService *service);
     static void joinCPUs(void *argument);
+    static void openPresenter(void *presenter);
+    static void sendSignal(void *presenter);
 
 public:
     virtual bool start(IOService *provider);
@@ -63,6 +66,7 @@ public:
     virtual IOReturn getInterruptType(IOService *nub, int source, int *interruptType);
     virtual IOInterruptAction getInterruptHandlerAddress(void);
     virtual IOReturn handleInterrupt(void *refCon, IOService *nub, int source);
+    virtual IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4);
 
     virtual bool vectorCanBeShared(XICSVectorNumber number, IOInterruptVector *vector);
     virtual int getVectorType(XICSVectorNumber number, IOInterruptVector *vector);

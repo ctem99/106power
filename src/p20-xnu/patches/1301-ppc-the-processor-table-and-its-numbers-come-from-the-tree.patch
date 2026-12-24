@@ -1,0 +1,575 @@
+The processor table and the numbers of the processors come from the device tree.
+PerProcTable was an array of MAX_CPUS (256) entries, found by the PIR's low bits. Its size, and that of a map from a PIR to the
+kernel's number, now follow from the tree: cpu_table.c reads the ibm,pir of every node under /cpus, before the pmap starts, and the
+memory comes from what pmap_bootstrap sets aside. A POWER8's PIR is chip, core and thread, with gaps where a core is not there or
+chips have fewer cores than the field has room for; the numbers have none. The boot processor is 0, the others follow in the order of
+their PIRs. A tree without PIRs gives one processor.
+An entry whose processor is not started points to one shared per_proc that sleeps for ever, so code that walks the table needs no test.
+Code in assembler takes the table from lowGlo (lgPPStart), which starts with an entry in the image for the boot processor.
+New boot argument cpubase=N: the processor after the boot one gets the number N, for tests of large numbers. cpus=N stays the limit.
+
+diff --git a/osfmk/conf/files.ppc b/osfmk/conf/files.ppc
+index bc61bbe..b2a845a 100644
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -27,6 +27,7 @@ osfmk/ppc/_setjmp.s			standard
+ osfmk/ppc/mcount.s			optional profile
+ 
+ osfmk/ppc/cpu.c 			standard
++osfmk/ppc/cpu_table.c		standard
+ osfmk/ppc/ppc_init.c		standard
+ osfmk/ppc/ppc_vm_init.c		standard
+ osfmk/ppc/model_dep.c		standard
+diff --git a/osfmk/ppc/Diagnostics.c b/osfmk/ppc/Diagnostics.c
+index b0328cc..4d6ad82 100644
+--- a/osfmk/ppc/Diagnostics.c
++++ b/osfmk/ppc/Diagnostics.c
+@@ -208,7 +208,7 @@ int diagCall(struct savearea *save) {
+ 		
+ 			cpu = save->save_r4;					/* Get the requested CPU number */
+ 			
+-			if(cpu >= MAX_CPUS) {						/* Check for bogus cpu */
++			if(cpu >= real_ncpus) {						/* Check for bogus cpu */
+ 				save->save_r3 = KERN_FAILURE;		/* Set failure */
+ 				return 1;
+ 			}
+diff --git a/osfmk/ppc/aligned_data.s b/osfmk/ppc/aligned_data.s
+index e83c67c..c40ed3e 100644
+--- a/osfmk/ppc/aligned_data.s
++++ b/osfmk/ppc/aligned_data.s
+@@ -59,10 +59,10 @@
+ 
+ /*		4096-byte aligned areas */
+ 
+-		.globl	EXT(PerProcTable)
+-		.align	12
+-EXT(PerProcTable):									; Per processor table
+-		.space	(ppeSize*MAX_CPUS),0				; (filled with 0s)
++		.globl	EXT(BootProcEntry)
++		.align	4
++EXT(BootProcEntry):									; The processor table until the device tree can be read
++		.space	ppeSize,0							; (filled with 0s)
+ 
+ 		.globl	EXT(BootProcInfo)
+ 		.align	12
+diff --git a/osfmk/ppc/cpu.c b/osfmk/ppc/cpu.c
+index bd6ddf8..912e41d 100644
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -60,9 +60,22 @@
+ #include <ppc/rtclock.h>
+ 
+ #include <libkern/OSAtomic.h>
++#include <pexpert/pexpert.h>
++#include <ppc/cpu_table.h>
++#include <ppc/lowglobals.h>
+ 
+ unsigned int		real_ncpus = 1;
+-unsigned int		max_ncpus  = MAX_CPUS;
++unsigned int		max_ncpus  = 1;				/* The threads of the device tree; the boot argument "cpus" can lower it */
++
++extern struct per_proc_entry	BootProcEntry;
++struct per_proc_entry	*PerProcTable = &BootProcEntry;
++unsigned short			*cpu_pir_map = NULL;
++unsigned int			cpu_pir_count = 0;
++
++static struct cpu_tree		cpu_tree;
++static unsigned int			cpu_numbers = 1;		/* Entries of PerProcTable */
++static unsigned int			cpu_first = 1;			/* The number of the first processor after the boot processor */
++static struct per_proc_info	cpu_absent __attribute__((aligned(4096)));	/* For the numbers without a processor */
+ 
+ /* A physical write of the size of an address */
+ #ifdef __ppc64__
+@@ -273,27 +286,84 @@ cpu_per_proc_free(
+ }
+ 
+ 
++/*
++ *	Routine:	cpu_table_size
++ *	Function:	The room of the processor table and the map of the PIRs, for the threads of the device tree.  The boot argument
++ *				"cpubase" gives the processors after the boot processor their numbers from there on: so a kernel on a small machine
++ *				can be seen with the numbers of a large one.
++ */
++vm_size_t
++cpu_table_size(void)
++{
++	cpu_tree_measure(&cpu_tree);
++	if (!PE_parse_boot_argn("cpubase", &cpu_first, sizeof (cpu_first)) || cpu_first < 1
++	    || cpu_first > CPU_NO_NUMBER - cpu_tree.threads - 1)
++		cpu_first = 1;
++	cpu_numbers = cpu_first + cpu_tree.threads;		/* One more than needed: where the tree does not name the boot thread */
++	return round_page(cpu_numbers * sizeof (struct per_proc_entry)) + round_page(cpu_tree.pirs * sizeof (unsigned short));
++}
++
++
++/*
++ *	Routine:	cpu_table_make
++ *	Function:	Numbers the threads, in the room that cpu_table_size told.  Called on the boot processor with nobody else there and
++ *				translation off; the room is V=R later as well.
++ */
++void
++cpu_table_make(
++	vm_offset_t	room)
++{
++	struct per_proc_entry	*table = (struct per_proc_entry *)room;
++	unsigned int			i;
++
++	cpu_absent.cpu_flags = SleepState;				/* Never runs, never answers and has nothing to say */
++	cpu_absent.rtcPop = EndOfAllTime;
++	for (i = 1; i < cpu_numbers; i++) {
++		table[i].ppe_vaddr = &cpu_absent;
++		table[i].ppe_paddr = (addr64_t)(uintptr_t)&cpu_absent;
++	}
++	table[0] = PerProcTable[0];
++
++	if (cpu_tree.pirs) {
++		cpu_pir_map = (unsigned short *)(room + round_page(cpu_numbers * sizeof (struct per_proc_entry)));
++		cpu_pir_count = cpu_tree.pirs;
++		__asm__ volatile("mfspr %0,1023" : "=r" (BootProcInfo.ppPIR));
++		(void)cpu_tree_number(&cpu_tree, BootProcInfo.ppPIR, cpu_first, cpu_pir_map);
++		max_ncpus = cpu_tree.threads;
++	}
++
++	PerProcTable = table;
++	lowGlo.lgPPStart = (uintptr_t)table;
++	sync();
++}
++
++
+ /*
+  *	Routine:	cpu_per_proc_register
+- *	Function:
++ *	Function:	Enters a processor in the table, under the number its PIR has.  The callers come one at a time.
+  */
+ kern_return_t
+ cpu_per_proc_register(
+ 	struct per_proc_info	*proc_info
+ )
+ {
+-	int	cpu;
+-	
+-	cpu = OSIncrementAtomic(&real_ncpus);
+-	
+-	if (real_ncpus > max_ncpus) {
++	static unsigned int	count = 1;
++	unsigned int		cpu;
++
++	if (count >= max_ncpus || proc_info->ppPIR >= cpu_pir_count)
+ 		return KERN_FAILURE;
+-	}
+-	
++	cpu = cpu_pir_map[proc_info->ppPIR];
++	if (cpu == 0 || cpu >= cpu_numbers || PerProcTable[cpu].ppe_vaddr != &cpu_absent)
++		return KERN_FAILURE;
++
+ 	proc_info->cpu_number = cpu;
+-	PerProcTable[cpu].ppe_vaddr = proc_info;
+ 	PerProcTable[cpu].ppe_paddr = (addr64_t)pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)proc_info) << PAGE_SHIFT;
+ 	eieio();
++	PerProcTable[cpu].ppe_vaddr = proc_info;
++	eieio();
++	if (cpu >= real_ncpus)
++		real_ncpus = cpu + 1;							/* What the loops go by: numbers in use, not a count */
++	count++;
+ 	return KERN_SUCCESS;
+ }
+ 
+@@ -516,7 +586,7 @@ cpu_signal(
+ 	int							busybitset=0;
+ 
+ #if DEBUG
+-	if(((unsigned int)target) >= MAX_CPUS) panic("cpu_signal: invalid target CPU - %08X\n", target);
++	if(((unsigned int)target) >= real_ncpus) panic("cpu_signal: invalid target CPU - %08X\n", target);
+ #endif
+ 
+ 	mpproc = getPerProc();							/* Point to our block */
+diff --git a/osfmk/ppc/cpu_table.c b/osfmk/ppc/cpu_table.c
+new file mode 100644
+index 0000000..60ad883
+--- /dev/null
++++ b/osfmk/ppc/cpu_table.c
+@@ -0,0 +1,71 @@
++/*
++ * The kernel's processors, from the device tree (ppc/cpu_table.h).
++ *
++ * Firmware knows a thread by its PIR: chip, core and thread in one number, with gaps where a chip has no core.  The kernel numbers
++ * the threads itself, so that its tables have no gaps; the map leads from the one to the other.
++ */
++
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <ppc/cpu_table.h>
++
++struct numbering {
++	unsigned int	pirs;
++	uint16_t		*map;							/* 0 for each PIR that is there, or NULL */
++	unsigned int	threads;
++	unsigned int	top;
++};
++
++static int
++cpu_tree_thread(DTEntry node, void *with)
++{
++	struct numbering	*n = with;
++	uint32_t			*pir;
++	unsigned int		size;
++
++	if (DTGetProperty(node, "ibm,pir", (void **)&pir, &size) != kSuccess || size != sizeof (*pir) || *pir >= CPU_NO_NUMBER)
++		return kSuccess;
++	n->threads++;
++	if (*pir >= n->top)
++		n->top = *pir + 1;
++	if (n->map && *pir < n->pirs)
++		n->map[*pir] = 0;
++	return kSuccess;
++}
++
++static void
++cpu_tree_threads(struct numbering *n)
++{
++	DTEntry cpus;
++
++	if (DTLookupEntry(NULL, "/cpus", &cpus) == kSuccess)
++		(void)DTEachChild(cpus, cpu_tree_thread, n);
++}
++
++void
++cpu_tree_measure(struct cpu_tree *tree)
++{
++	struct numbering n = { 0, 0, 0, 0 };
++
++	cpu_tree_threads(&n);
++	tree->threads = n.threads;
++	tree->pirs = n.top;
++}
++
++unsigned int
++cpu_tree_number(const struct cpu_tree *tree, unsigned int boot, unsigned int first, uint16_t *map)
++{
++	struct numbering	n = { tree->pirs, map, 0, 0 };
++	unsigned int		pir, next = first, top = 1;
++
++	for (pir = 0; pir < tree->pirs; pir++)
++		map[pir] = CPU_NO_NUMBER;
++	cpu_tree_threads(&n);
++	for (pir = 0; pir < tree->pirs; pir++) {
++		if (map[pir] == CPU_NO_NUMBER || pir == boot)
++			continue;
++		map[pir] = next++;
++		top = next;
++	}
++	return top;
++}
+diff --git a/osfmk/ppc/cpu_table.h b/osfmk/ppc/cpu_table.h
+new file mode 100644
+index 0000000..20dfe2a
+--- /dev/null
++++ b/osfmk/ppc/cpu_table.h
+@@ -0,0 +1,26 @@
++/*
++ * The kernel's processors: a number for each thread of the device tree, and the tables by number and by PIR.
++ */
++
++#ifndef _PPC_CPU_TABLE_H_
++#define _PPC_CPU_TABLE_H_
++
++#include <stdint.h>
++
++#define CPU_NO_NUMBER	0xFFFF						/* In a map: no thread has this PIR */
++
++struct cpu_tree {
++	unsigned int	threads;						/* Nodes of /cpus that name a PIR */
++	unsigned int	pirs;							/* The largest of their PIRs, and one */
++};
++
++/* Reads the device tree, without memory of its own */
++void			cpu_tree_measure(struct cpu_tree *tree);
++
++/*
++ * Fills map, which has tree->pirs places: the boot thread is 0, the others follow in the order of their PIRs, from first on.
++ * With first 1 no number is left out.  Returns the largest number, and one.
++ */
++unsigned int	cpu_tree_number(const struct cpu_tree *tree, unsigned int boot, unsigned int first, uint16_t *map);
++
++#endif /* _PPC_CPU_TABLE_H_ */
+diff --git a/osfmk/ppc/cswtch.s b/osfmk/ppc/cswtch.s
+index 727fe89..b087b3f 100644
+--- a/osfmk/ppc/cswtch.s
++++ b/osfmk/ppc/cswtch.s
+@@ -762,9 +762,8 @@ fsnsync1:	lwarx	r19,0,r15						; Get the sync word
+ 			sc										; (TEST/DEBUG)
+ #endif	
+ 			
+-			lis		r18,hi16(EXT(PerProcTable))		; Set base PerProcTable
++			ld		r18,lgPPStart(0)					; Set base PerProcTable
+ 			mulli	r19,r19,ppeSize					; Find offset to the owner per_proc_entry			
+-			ori		r18,r18,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r16,FPUowner					; Displacement to float owner
+ 			add		r19,r18,r19						; Point to the owner per_proc_entry	
+ 			ld		r19,ppe_vaddr(r19)				; Point to the owner per_proc	
+@@ -1036,9 +1035,8 @@ LEXT(toss_live_fpu)
+ 			mtfsf	0xFF,f1							; Clear it
+ 
+ tlfnotours:	lwz		r11,FPUcpu(r3)					; Get the cpu on which we last loaded context
+-			lis		r12,hi16(EXT(PerProcTable))		; Set base PerProcTable
++			ld		r12,lgPPStart(0)					; Set base PerProcTable
+ 			mulli	r11,r11,ppeSize					; Find offset to the owner per_proc_entry			
+-			ori		r12,r12,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r10,FPUowner					; Displacement to float owner
+ 			add		r11,r12,r11						; Point to the owner per_proc_entry	
+ 			ld		r11,ppe_vaddr(r11)				; Point to the owner per_proc	
+@@ -1522,11 +1520,10 @@ vswnsync1:	lwarx	r19,0,r15						; Get the sync word
+ 			sc										; (TEST/DEBUG)
+ #endif	
+ 			
+-			lis		r18,hi16(EXT(PerProcTable))		; Set base PerProcTable
++			ld		r18,lgPPStart(0)					; Set base PerProcTable
+ 			vspltisb v28,-2							; Get 0xFEFEFEFE		   
+ 			mulli	r19,r19,ppeSize					; Find offset to the owner per_proc_entry			
+ 			vsubuhm	v31,v31,v29						; Get 0xDEDADEDA
+-			ori		r18,r18,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			vpkpx	v30,v28,v3						; Get 0x7FFF7FFF
+ 			li		r16,VMXowner					; Displacement to vector owner
+ 			add		r19,r18,r19						; Point to the owner per_proc_entry	
+@@ -1720,9 +1717,8 @@ LEXT(toss_live_vec)
+ 			mtvscr	v1								; Set the non-java, no saturate status
+ 
+ tlvnotours:	lwz		r11,VMXcpu(r3)					; Get the cpu on which we last loaded context
+-			lis		r12,hi16(EXT(PerProcTable))		; Set base PerProcTable
++			ld		r12,lgPPStart(0)					; Set base PerProcTable
+ 			mulli	r11,r11,ppeSize					; Find offset to the owner per_proc_entry			
+-			ori		r12,r12,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r10,VMXowner					; Displacement to vector owner
+ 			add		r11,r12,r11						; Point to the owner per_proc_entry	
+ 			ld		r11,ppe_vaddr(r11)				; Point to the owner per_proc	
+@@ -1763,9 +1759,8 @@ LEXT(vec_trash)
+ 			bnelr+									; No, we do nothing...			
+ 			
+ 			lwz		r11,VMXcpu(r3)					; Get the cpu on which we last loaded context
+-			lis		r12,hi16(EXT(PerProcTable))		; Set base PerProcTable
++			ld		r12,lgPPStart(0)					; Set base PerProcTable
+ 			mulli	r11,r11,ppeSize					; Find offset to the owner per_proc_entry			
+-			ori		r12,r12,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r10,VMXowner					; Displacement to vector owner
+ 			add		r11,r12,r11						; Point to the owner per_proc_entry	
+ 			ld		r11,ppe_vaddr(r11)				; Point to the owner per_proc	
+diff --git a/osfmk/ppc/exception.h b/osfmk/ppc/exception.h
+index 61ec4d3..d86b801 100644
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -547,7 +547,8 @@ struct per_proc_info {
+ 	uint64_t		exitPurr;				/* PURR when the kernel was last left, POWER8 */
+ 	uint32_t		pprsvd0B38[2];			/* Reserved */
+ 	
+-	unsigned int	pprsvd0B40[304];		/* Reserved out to next page boundary */
++	unsigned int	ppPIR;					/* What firmware and the interrupt presenters call the thread */
++	unsigned int	pprsvd0B44[303];		/* Reserved out to next page boundary */
+ /*								   - 1000 */
+ 
+ /*
+@@ -580,14 +581,24 @@ struct per_proc_info {
+ 
+ extern struct per_proc_info BootProcInfo;
+ 
+-#define	MAX_CPUS	256
++#define	MAX_CPUS	256			/* What the console still has room for */
+ 
+ struct per_proc_entry {
+ 	addr64_t				ppe_paddr;		/* Physical address of the first page of per_proc, 2nd is in pp2ndPage. */
+ 	struct per_proc_info	*ppe_vaddr;		/* Virtual address of the per_proc */
+ };
+ 
+-extern	struct per_proc_entry PerProcTable[MAX_CPUS-1];
++/*
++ *	The processors by number, and the numbers by PIR.  Both are made of the device tree (cpu_table_make), beside the kernel's other
++ *	tables, V=R; until then there is the boot processor's entry alone.  An entry of a processor that is not there leads to a per_proc
++ *	that never runs, so a loop over real_ncpus can look into each.  Code in assembler takes the table from lgPPStart.
++ */
++extern	struct per_proc_entry	*PerProcTable;
++extern	unsigned short			*cpu_pir_map;
++extern	unsigned int			cpu_pir_count;
++
++extern	vm_size_t	cpu_table_size(void);
++extern	void		cpu_table_make(vm_offset_t room);
+ 
+ 
+ extern const char *trap_type[];
+diff --git a/osfmk/ppc/genassym.c b/osfmk/ppc/genassym.c
+index 0a86c11..919eb56 100644
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -441,7 +441,6 @@ int main(int argc, char *argv[])
+ 	DECLARE("ppe_paddr", 				offsetof(struct per_proc_entry *, ppe_paddr));
+ 	DECLARE("ppe_vaddr", 				offsetof(struct per_proc_entry *, ppe_vaddr));
+ 	DECLARE("ppeSize",				sizeof(struct per_proc_entry));
+-	DECLARE("MAX_CPUS",				MAX_CPUS);
+ 	DECLARE("patcharea", 			offsetof(struct per_proc_info *, patcharea));
+ 	DECLARE("hvR11",				offsetof(struct per_proc_info *, hvR11));
+ 	DECLARE("exitPurr",	offsetof(struct per_proc_info *, exitPurr));
+diff --git a/osfmk/ppc/hw_exception.s b/osfmk/ppc/hw_exception.s
+index 6a7b314..9fc3495 100644
+--- a/osfmk/ppc/hw_exception.s
++++ b/osfmk/ppc/hw_exception.s
+@@ -1129,9 +1129,8 @@ chkfac:		lwz		r29,savesrr1+4(r3)				; Get the current MSR
+ #error per_proc_entry is not 16bytes in size
+ #endif
+ 			
+-			lis		r23,hi16(EXT(PerProcTable))		; Set base PerProcTable
++			ld		r23,lgPPStart(0)					; Set base PerProcTable
+ 			slwi	r22,r22,4						; Find offset to the owner per_proc_entry
+-			ori		r23,r23,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r24,FPUowner					; Displacement to float owner
+ 			add		r22,r23,r22						; Point to the owner per_proc_entry
+ 			ld		r22,ppe_vaddr(r22)				; Point to the owner per_proc
+@@ -1287,9 +1286,8 @@ chkvec:
+ 			
+ 			eieio									; Make sure this gets out before owner clear
+ 			
+-			lis		r23,hi16(EXT(PerProcTable))		; Set base PerProcTable
++			ld		r23,lgPPStart(0)					; Set base PerProcTable
+ 			slwi	r22,r22,4						; Find offset to the owner per_proc_entry
+-			ori		r23,r23,lo16(EXT(PerProcTable))	; Set base PerProcTable
+ 			li		r24,VMXowner					; Displacement to float owner
+ 			add		r22,r23,r22						; Point to the owner per_proc_entry
+ 			ld		r22,ppe_vaddr(r22)				; Point to the owner per_proc
+diff --git a/osfmk/ppc/lowmem_vectors.s b/osfmk/ppc/lowmem_vectors.s
+index f59d69f..f116b19 100644
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -3855,7 +3855,7 @@ EXT(ExceptionVectorsEnd):							/* Used if relocating the exception vectors */
+ 			.ascii	"Hagfish "						; 5000 Unique eyecatcher
+ 			.long	0								; 5008 Zero
+ 			.long	0								; 500C Zero cont...
+-			.quad	EXT(PerProcTable)				; 5010 pointer to per_proc_entry table
++			.quad	EXT(BootProcEntry)				; 5010 pointer to per_proc_entry table
+ 			.quad	0								; 5018 CHUD XNU function glue table
+ 
+ 			.globl	EXT(mckFlags)
+diff --git a/osfmk/ppc/machine_routines.c b/osfmk/ppc/machine_routines.c
+index 62ae80f..ed486a5 100644
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -506,10 +506,10 @@ ml_init_max_cpus(unsigned int max_cpus)
+ 
+ 	current_state = ml_set_interrupts_enabled(FALSE);
+ 	if (max_cpus_initialized != MAX_CPUS_SET) {
+-			if (max_cpus > 0 && max_cpus <= MAX_CPUS) {
++			if (max_cpus > 0) {
+ 			/*
+ 			 * Note: max_ncpus is the maximum number
+-			 * that the kernel supports or that the "cpus="
++			 * the device tree has or that the "cpus="
+ 			 * boot-arg has set. Here we take int minimum.
+ 			 */
+ 			machine_info.max_cpus = MIN(max_cpus, max_ncpus);
+diff --git a/osfmk/ppc/model_dep.c b/osfmk/ppc/model_dep.c
+index b2f9f4d..b912eca 100644
+--- a/osfmk/ppc/model_dep.c
++++ b/osfmk/ppc/model_dep.c
+@@ -232,7 +232,7 @@ machine_startup(void)
+ 	unsigned int wncpu;
+ 
+ 	if (PE_parse_boot_argn("cpus", &wncpu, sizeof (wncpu))) {
+-		if ((wncpu > 0) && (wncpu < MAX_CPUS))
++		if ((wncpu > 0) && (wncpu < max_ncpus))
+                         max_ncpus = wncpu;
+ 	}
+ 
+diff --git a/osfmk/ppc/pmap.c b/osfmk/ppc/pmap.c
+index 4505028..c68e93e 100644
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -340,7 +340,7 @@ void
+ pmap_bootstrap(uint64_t msize, vm_size_t kmapsize)
+ {
+ 	vm_offset_t 	addr, first_used_addr;
+-	vm_size_t 		size, mapsize, vmpagesz, vmmapsz;
++	vm_size_t 		size, cpusize, mapsize, vmpagesz, vmmapsz;
+ 	unsigned int 	bank, pteg;
+ 	ppnum_t			num, pages, pcapages, hashpages, first;
+ 	uint64_t		tmemsize;
+@@ -422,11 +422,14 @@ pmap_bootstrap(uint64_t msize, vm_size_t kmapsize)
+ 		region->mrPhysTab = (phys_entry_t *)addr;
+ 	}
+ 
++	cpusize = cpu_table_size();
++
+ /* Figure out how much we need to allocate for the rest */
+ 
+ 	size = (InitialSaveBloks * PAGE_SIZE) +					/* Allow space for the initial context saveareas */
+ 		(BackPocketSaveBloks * PAGE_SIZE) +					/* For backpocket saveareas */
+ 		round_page(trcWork.traceSize) +						/* Size of trace table */
++		cpusize +											/* Size of the processor tables */
+ 		round_page((1 << maxAdrSpb) * sizeof(pmapTransTab));	/* Size of pmap translate table */
+ 
+ 	mapsize = size + kmapsize;								/* Account for the kernel text size */
+@@ -457,6 +460,9 @@ pmap_bootstrap(uint64_t msize, vm_size_t kmapsize)
+ 	trcWork.traceEnd = addr + trcWork.traceSize;			/* Set end of trace table */
+ 
+ 	addr += round_page(trcWork.traceSize);					/* Set next allocatable location */
++
++	cpu_table_make(addr);									/* A place for each thread of the machine */
++	addr += cpusize;
+ 		
+ 	pmapTrans = (pmapTransTab *)addr;						/* Point to the pmap to hash translation table */
+ 		
+diff --git a/osfmk/ppc/start.s b/osfmk/ppc/start.s
+index 5b9b74f..91a1473 100644
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -124,9 +124,9 @@ ENTRY(_start,TAG_NO_FRAME_USED)
+ 
+ startJoin:
+ 			mflr		r2					; Save the return address
+-			lis		r28,hi16(EXT(PerProcTable))			; Set PerProcTable
++			lis		r28,hi16(EXT(BootProcEntry))		; The table has our entry alone so far
+ 			lis		r30,hi16(EXT(BootProcInfo))			; Set current per_proc
+-			ori		r28,r28,lo16(EXT(PerProcTable))		; Set PerProcTable
++			ori		r28,r28,lo16(EXT(BootProcEntry))
+ 			ori		r30,r30,lo16(EXT(BootProcInfo))		; Set current per_proc
+ 			std		r30,ppe_paddr(r28)					; Set per_proc_entry
+ 			std		r30,ppe_vaddr(r28)					; Set per_proc_entry
+diff --git a/pexpert/gen/device_tree.c b/pexpert/gen/device_tree.c
+index dc3ea9d..8ae207b 100644
+--- a/pexpert/gen/device_tree.c
++++ b/pexpert/gen/device_tree.c
+@@ -375,6 +375,25 @@ DTIterateEntries(DTEntryIterator iterator, DTEntry *nextEntry)
+ 	}
+ }
+ 
++/*
++ * Calls take for each child of an entry until one answers something else than kSuccess.  It takes no memory, so it can be used
++ * before the kernel can allocate any.
++ */
++int
++DTEachChild(const DTEntry parent, int (*take)(DTEntry child, void *with), void *with)
++{
++	RealDTEntry child = GetFirstChild(parent);
++	uint32_t k;
++	int rc;
++
++	for (k = 0; k < parent->nChildren; k++) {
++		if ((rc = take(child, with)) != kSuccess)
++			return rc;
++		child = GetNextChild(child);
++	}
++	return kIterationDone;
++}
++
+ int
+ DTRestartEntryIteration(DTEntryIterator iterator)
+ {
+diff --git a/pexpert/pexpert/device_tree.h b/pexpert/pexpert/device_tree.h
+index e68a855..e7fdfc9 100644
+--- a/pexpert/pexpert/device_tree.h
++++ b/pexpert/pexpert/device_tree.h
+@@ -122,6 +122,9 @@ void DTInit(void *base);
+ /* Compare two Entry's for equality. */
+ extern int DTEntryIsEqual(const DTEntry ref1, const DTEntry ref2);
+ 
++/* Calls take for each child of an entry until one answers something else than kSuccess; needs no memory */
++extern int DTEachChild(const DTEntry parent, int (*take)(DTEntry child, void *with), void *with);
++
+ /*
+ -------------------------------------------------------------------------------
+  LookUp Entry by Name

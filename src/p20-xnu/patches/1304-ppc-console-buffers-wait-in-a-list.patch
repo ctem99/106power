@@ -1,0 +1,168 @@
+Console buffers wait in a list.
+Each processor writes to its own buffer, and one that has the console's lock used to look through the buffers of all MAX_CPUS
+processors. A full buffer now goes into a list without a lock, and the writer takes the whole list and writes it in its order. A buffer
+is in the list once at most.
+
+diff --git a/osfmk/console/ppc/serial_console.c b/osfmk/console/ppc/serial_console.c
+index b8b4cad..b164b88 100644
+--- a/osfmk/console/ppc/serial_console.c
++++ b/osfmk/console/ppc/serial_console.c
+@@ -37,6 +37,7 @@
+ #include <serial_console_default.h>
+ 
+ #include <kern/spl.h>
++#include <libkern/OSAtomic.h>
+ #include <machine/machparam.h>		/* spl definitions */
+ #include <types.h>
+ #include <console/video_console.h>
+@@ -73,13 +74,14 @@ struct ppcbfr {													/* Controls multiple processor output */
+ 	unsigned int 	pos;										/* Current position in buffer */
+ 	unsigned int	noprompt;									/* Set if we skip the prompt */
+ 	unsigned int	echo;										/* Control character echoing */
++	volatile unsigned int	pending;							/* It is in cbfqueue: the writer has it */
++	struct ppcbfr	*next;										/* The one that came before it there */
+ 	char			buffer[256];								/* Fairly big buffer */	
+ };
+ typedef struct ppcbfr ppcbfr_t;
+ 
+ ppcbfr_t cbfr_boot_cpu;											/* Get one for boot cpu */
+-#define CBFWORDS	((MAX_CPUS + 31) / 32)
+-volatile unsigned int cbfpend[CBFWORDS];						/* A buffer is pending output, one bit a processor */
++ppcbfr_t * volatile cbfqueue = NULL;							/* The buffers pending output, the last to come first; the writer takes all at once */
+ volatile unsigned int sconowner=-1;								/* Mark who's actually writing */
+ #endif /* MP_SAFE_CONSOLE */
+ 
+@@ -172,10 +174,9 @@ void cnputcusr(char c) {										/* Echo input character directly */
+ void
+ cnputc(char c)
+ {
+-	unsigned int				oldpend, cpu, ourbit, sccpu, i;
+-	volatile unsigned int		*ourpend;
++	unsigned int				cpu;
+ 	struct per_proc_info		*procinfo;
+-	ppcbfr_t					*cbfr, *cbfr_cpu;
++	ppcbfr_t					*cbfr, *cbfr_cpu, *taken, *next;
+ 	spl_t 						s;
+ 		
+ #if MP_SAFE_CONSOLE
+@@ -197,8 +198,6 @@ cnputc(char c)
+ 
+ 	(void)hw_atomic_add(&(procinfo->debugger_holdoff), 1); /* Don't allow debugger entry just now (this is a HACK) */
+ 
+-	ourbit = 1U << (cpu & 31);									/* Make a mask for just us */
+-	ourpend = &cbfpend[cpu >> 5];								/* And the word it is in */
+ 	if(debugger_cpu != -1) {									/* Are we in the debugger with empty buffers? */
+ 	
+ 		while(sconowner != cpu) {								/* Anyone but us? */
+@@ -217,7 +216,7 @@ cnputc(char c)
+ 	}
+ 
+ 	
+-	while(ourbit & *ourpend);										/* We aren't "double buffered," so we'll just wait until the buffers are written */
++	while(cbfr->pending);										/* We aren't "double buffered," so we'll just wait until the buffers are written */
+ 	isync();													/* Just in case we had to wait */
+ 	
+ 	if(c) {														/* If the character is not null */
+@@ -251,11 +250,12 @@ cnputc(char c)
+ 
+ 	if((c == 0x00) || (c == '\r') || (cbfr->echo == 2)) {		/* Try to push out all buffers if we see CR or null */
+ 				
+-		while(1) {												/* Loop until we see who's doing this */
+-			oldpend = *ourpend;									/* Get the currentest pending buffer flags */
+-			if(hw_compare_and_store(oldpend, oldpend|ourbit, ourpend))	/* Swap ours on if no change */
+-				break;											/* Bail the loop if it worked */
+-		}
++		cbfr->pending = 1;
++		do {													/* Queue ours, whoever writes it */
++			cbfr->next = cbfqueue;
++			eieio();
++		} while(!OSCompareAndSwapPtr(cbfr->next, cbfr, &cbfqueue));
++		sync();													/* It is seen before we look for a writer */
+ 		
+ 		if(!hw_compare_and_store(-1, cpu, &sconowner)) {	/* See if someone else has this, and take it if not */
+ 			procinfo->debugger_holdoff = 0;						/* Allow debugger entry (this is a HACK) */
+@@ -264,47 +264,36 @@ cnputc(char c)
+ 		}
+ 				
+ 		while(1) {												/* Loop to dump out all of the finished buffers */
+-			for(sccpu=0; sccpu<real_ncpus; sccpu++) {				/* Cycle through all CPUs buffers */
+-				if ((PerProcTable[sccpu].ppe_vaddr == 0)
+-				    || (PerProcTable[sccpu].ppe_vaddr->pp_cbfr == 0))
+-					continue;
+-
+-				cbfr_cpu = PerProcTable[sccpu].ppe_vaddr->pp_cbfr;
++			do {												/* Take what is there */
++				taken = cbfqueue;
++			} while(!OSCompareAndSwapPtr(taken, NULL, &cbfqueue));
++			isync();
++			for(cbfr_cpu = NULL; taken; taken = next) {			/* Turn it round: first come, first written */
++				next = taken->next;
++				taken->next = cbfr_cpu;
++				cbfr_cpu = taken;
++			}
++			for(; cbfr_cpu; cbfr_cpu = next) {
++				next = cbfr_cpu->next;							/* Not ours any more when pending is off */
+ 				
+-				if(cbfpend[sccpu >> 5] & (1U << (sccpu & 31))) {	/* Does this guy have a buffer to do? */
+-
+-#if 0
+-					if(!cbfr_cpu->noprompt) {					/* Don't prompt if there was not CR before */
+-						_cnputc( '{');	/* Mark CPU number */
+-						_cnputc( '0'+sccpu);	/* Mark CPU number */
+-						_cnputc( '.');	/* (TEST/DEBUG) */
+-						_cnputc( '0'+cpu);	/* (TEST/DEBUG) */
+-						_cnputc( '}');	/* Mark CPU number */
+-						_cnputc( ' ');	/* Mark CPU number */
+-					}
+-#endif
+-					
+-					_cnputs(cbfr_cpu->buffer, cbfr_cpu->pos);		/* Write the whole buffer */
++				_cnputs(cbfr_cpu->buffer, cbfr_cpu->pos);		/* Write the whole buffer */
++				
++				if(cbfr_cpu->buffer[cbfr_cpu->pos-1]!='\r') {	/* Was the last character a return? */
++					cbfr_cpu->noprompt = 1;						/* Remember not to prompt */
++				}
++				else {											/* Last was a return */
++					cbfr_cpu->noprompt = 0;						/* Otherwise remember to prompt */
++					cbfr_cpu->echo = 0;							/* And clear echo */
++				}
+ 					
+-					if(cbfr_cpu->buffer[cbfr_cpu->pos-1]!='\r') {	/* Was the last character a return? */
+-						cbfr_cpu->noprompt = 1;						/* Remember not to prompt */
+-					}
+-					else {											/* Last was a return */
+-						cbfr_cpu->noprompt = 0;						/* Otherwise remember to prompt */
+-						cbfr_cpu->echo = 0;							/* And clear echo */
+-					}
+-						
+-					cbfr_cpu->pos=0;								/* Reset the buffer pointer */
++				cbfr_cpu->pos=0;								/* Reset the buffer pointer */
+ 		
+-					do {											/* Swap it off */
+-						oldpend = cbfpend[sccpu >> 5];
+-					} while(!hw_compare_and_store(oldpend, oldpend & ~(1U << (sccpu & 31)), &cbfpend[sccpu >> 5]));
+-				}
++				eieio();
++				cbfr_cpu->pending = 0;
+ 			}
+ 			sconowner=-1;										/* Set the writer to idle */
+ 			sync();												/* Insure that everything's done */
+-			for(i = 0; (i < CBFWORDS) && hw_compare_and_store(0, 0, &cbfpend[i]); i++);	/* Look at every word */
+-			if(i == CBFWORDS) break;							/* If there are no new buffers, we are done... */
++			if(!cbfqueue) break;								/* If there are no new buffers, we are done... */
+ 			if(!hw_compare_and_store(-1, cpu, &sconowner)) break;	/* If this isn't idle anymore, we're done */
+ 	
+ 		}
+diff --git a/osfmk/ppc/exception.h b/osfmk/ppc/exception.h
+index 6514ff6..81b75ad 100644
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -580,8 +580,6 @@ struct per_proc_info {
+ 
+ extern struct per_proc_info BootProcInfo;
+ 
+-#define	MAX_CPUS	256			/* What the console still has room for */
+-
+ struct per_proc_entry {
+ 	addr64_t				ppe_paddr;		/* Physical address of the first page of per_proc, 2nd is in pp2ndPage. */
+ 	struct per_proc_info	*ppe_vaddr;		/* Virtual address of the per_proc */

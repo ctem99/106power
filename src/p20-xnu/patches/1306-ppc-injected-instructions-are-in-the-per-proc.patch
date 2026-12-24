@@ -1,0 +1,79 @@
+The injected instructions are in the per_proc.
+The place where instructions are put to be run on their own (ijcode) was a page for MAX_CPUS processors. It moves to the per_proc.
+
+diff --git a/osfmk/ppc/exception.h b/osfmk/ppc/exception.h
+index dc0abb7..b2421d9 100644
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -554,7 +554,8 @@ struct per_proc_info {
+ 	char			ppOpalText[120];
+ 
+ 	/* C00 */
+-	unsigned int	pprsvd0C00[256];		/* Reserved out to next page boundary */
++	unsigned int	ppInject[16];			/* C00 Instructions to run in place of the interrupted ones, with a trap at the end */
++	unsigned int	pprsvd0C40[240];		/* Reserved out to next page boundary */
+ /*								   - 1000 */
+ 
+ /*
+diff --git a/osfmk/ppc/genassym.c b/osfmk/ppc/genassym.c
+index 87191c2..bb6ba25 100644
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -207,6 +207,8 @@ int main(int argc, char *argv[])
+ 	/* Per Proc info structure */
+ 	DECLARE("ppSigSrc",				offsetof(struct per_proc_info *, ppSigSrc));
+ 	DECLARE("PP_CPU_NUMBER",		offsetof(struct per_proc_info *, cpu_number));
++	DECLARE("ppTraceOff",			offsetof(struct per_proc_info *, ppTraceOff));
++	DECLARE("ppInject",				offsetof(struct per_proc_info *, ppInject));
+ 	DECLARE("PP_CPU_FLAGS",			offsetof(struct per_proc_info *, cpu_flags));
+ 	DECLARE("PP_ISTACKPTR",			offsetof(struct per_proc_info *, istackptr));
+ 	DECLARE("PP_INTSTACK_TOP_SS",	offsetof(struct per_proc_info *, intstack_top_ss));
+diff --git a/osfmk/ppc/lowmem_vectors.s b/osfmk/ppc/lowmem_vectors.s
+index f116b19..f25b15b 100644
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -3298,12 +3298,10 @@ ernoqfret:
+ 			
+ 			stw		r0,SAVflags(r31)				; Yes we are, clear the request...
+ 			
+-			lhz		r26,PP_CPU_NUMBER(r29)			; Get the cpu number
+ 			lwz		r25,saveinstr(r31)				; Get the instruction count
+ 			la		r3,saveinstr+4(r31)				; Point to the instruction stream
+-			slwi	r26,r26,6						; Get offset to the inject code stream for this processor
+ 			li		r5,0							; Get the current instruction offset
+-			ori		r26,r26,lo16(EXT(ijcode))		; Get the base of the inject buffer for this processor (always < 64K)
++			la		r26,ppInject(r29)				; This processor's place for them, by its real address
+ 			slwi	r25,r25,2						; Multiply by 4
+ 			
+ injctit:	lwzx	r6,r5,r3						; Pick up the instruction
+@@ -3573,12 +3571,10 @@ ernoqfre64:	lwz		r30,SAVflags(r31)				; Pick up the flags
+ 			
+ 			stw		r0,SAVflags(r31)				; Yes we are, clear the request...
+ 
+-			lhz		r26,PP_CPU_NUMBER(r29)			; Get the cpu number
+ 			lwz		r25,saveinstr(r31)				; Get the instruction count
+ 			la		r3,saveinstr+4(r31)				; Point to the instruction stream
+-			slwi	r26,r26,6						; Get offset to the inject code stream for this processor
+ 			li		r5,0							; Get the current instruction offset
+-			ori		r26,r26,lo16(EXT(ijcode))		; Get the base of the inject buffer for this processor (always < 64K)
++			la		r26,ppInject(r29)				; This processor's place for them, by its real address
+ 			slwi	r25,r25,2						; Multiply by 4
+ 			
+ injctit2:	lwzx	r6,r5,r3						; Pick up the instruction
+@@ -4184,16 +4180,6 @@ EXT(sharedPage):									; This is a debugging page shared by all processors
+ 			.short	1								; Comm Area version number
+ 			.fill	504*4,1,0						; (filled with 0s)
+ 
+-;
+-;	The ijcode area is used for code injection.  It is 1/2 page long and will allow 32 processors to inject
+-;	16 instructions each concurrently.
+-;
+-
+-			.globl	EXT(ijcode)
+-
+-EXT(ijcode):										; Code injection area
+-			.fill	512*4,1,0						; 6800 32x64 slots for code injection streams
+-
+ 	.data
+ 	.align	ALIGN
+ 	.globl	EXT(exception_end)
