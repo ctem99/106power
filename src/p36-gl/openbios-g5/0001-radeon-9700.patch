@@ -1,0 +1,22 @@
+A display node for the Radeon 9700 on the G5 machine
+
+QEMU's ati-radeon-9700 is 1002:4e44. Without an entry the firmware makes no display of it, so the node has no driver for Mac OS X.
+The node is named QEMU,VGA, as ppc-osx-vgpu's firmware names it on mac99.
+
+Origin: 106power P36
+--- a/drivers/pci_database.c
++++ b/drivers/pci_database.c
+@@ -294,6 +294,13 @@
+         NULL, NULL,
+     },
+     {
++        /* Radeon 9700 Pro (QEMU's ati-radeon-9700), under the name ppc-osx-vgpu's firmware gives it on mac99 */
++        PCI_VENDOR_ID_ATI, 0x4e44,
++        NULL, "QEMU,VGA", "ATY,R300", "VGA\0",
++        0, 0, 0,
++        NULL, NULL,
++    },
++    {
+         PCI_VENDOR_ID_QEMU, PCI_DEVICE_ID_QEMU_VGA,
+         NULL, "QEMU,VGA", "QEMU VGA",    "VGA\0",
+         0, 0, 0,

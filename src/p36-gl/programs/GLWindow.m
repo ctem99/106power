@@ -1,10 +1,11 @@
 /*
  * An ordinary OpenGL program with a window: an NSOpenGLView with a double buffer and a depth buffer.
- *   GLWindow card|soft <out.ppm> [<x> <y>] [hold]
- * card asks for an accelerated renderer, soft for Apple's software renderer by its id.  The picture is a lit cube with a texture
- * and perspective, a triangle through it that the depth test cuts, a blended one over both, and a strip of a vertex buffer.
- * Prints the renderer's strings, "accelerated <n>" and "error <OpenGL's>", then writes what the display's own memory shows of the
- * window's inside, not what OpenGL reads back.  With hold, "hold" is printed then, and it goes on at a line of its input.
+ *   GLWindow card|soft|empty <out.ppm> [<x> <y>] [hold]
+ * card asks for an accelerated renderer, soft for Apple's software renderer by its id, empty is card with the draws left out, the
+ * window's colour alone.  The picture is a lit cube with a texture and perspective, a triangle through it that the depth test
+ * cuts, a blended one over both, and a strip of a vertex buffer.
+ * Prints the bits of its own pointers, the renderer's strings, "accelerated <n>" and "error <OpenGL's>", then writes what the
+ * display's own memory shows of the window's inside, not what OpenGL reads back.  With hold, "hold" is printed then, and it goes on at a line of its input.
  * Exits 0 when the picture is written.
  */
 #import <Cocoa/Cocoa.h>
@@ -17,7 +18,7 @@
 
 enum { SIDE = 256 };
 
-static void draw(void)
+static void draw(int empty)
 {
 	static const GLfloat faces[6][4][3] = {
 		{{-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}}, {{1, -1, -1}, {-1, -1, -1}, {-1, 1, -1}, {1, 1, -1}},
@@ -43,6 +44,8 @@ static void draw(void)
 	glViewport(0, 0, SIDE, SIDE);
 	glClearColor(0.125f, 0.25f, 0.5f, 1);
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	if (empty)
+		return;
 	glEnable(GL_DEPTH_TEST);
 	glMatrixMode(GL_PROJECTION);
 	glLoadIdentity();
@@ -167,13 +170,13 @@ int main(int argc, char **argv)
 	[window orderFrontRegardless];
 	[[view openGLContext] makeCurrentContext];
 	[format getValues:&accelerated forAttribute:NSOpenGLPFAAccelerated forVirtualScreen:[[view openGLContext] currentVirtualScreen]];
-	printf("vendor %s\nrenderer %s\nversion %s\naccelerated %d\n", glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION),
-		(int)accelerated);
+	printf("bits %d\nvendor %s\nrenderer %s\nversion %s\naccelerated %d\n", (int)sizeof(void *) * 8,
+		glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION), (int)accelerated);
 	/* The window server tells the surface's shape while events are waited for. */
 	for (i = 0; i < 20; i++) {
 		NSEvent *event;
 
-		draw();
+		draw(!strcmp(argv[1], "empty"));
 		if (i == 19)
 			printf("error 0x%x\n", glGetError());
 		[[view openGLContext] flushBuffer];
