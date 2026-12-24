@@ -6,6 +6,10 @@
  *
  * SPDX-License-Identifier: MIT
  */
+#ifdef __LP64__
+#include <IOKit/IOSubMemoryDescriptor.h>
+#endif
+
 #include "Accel.h"
 #include "AccelClient.h"
 #include "AccelSurface.h"
@@ -64,8 +68,14 @@ bool org_106power_Accel::start(IOService *provider)
 	setProperty("AccelRefusedStreams", 0ULL, 32);
 
 	match = serviceMatching("IOFramebuffer");
-	if (match)
+	if (match) {
+#ifdef __LP64__
+		fDisplayNotifier = addMatchingNotification(gIOPublishNotification, match, &org_106power_Accel::displayMatched, this);
+		match->release();
+#else
 		fDisplayNotifier = addNotification(gIOPublishNotification, match, &org_106power_Accel::displayFound, this);
+#endif
+	}
 	registerService();
 	return true;
 
@@ -300,7 +310,7 @@ org_106power_AccelBuffer *org_106power_Accel::allocateLocked(UInt32 domain, UInt
 	AccelHeap *heap = domain == kAccelVideo ? &fVideo : &fSystem;
 	UInt32 page;
 
-	if ((domain != kAccelVideo && domain != kAccelSystem) || !size || size > 0x80000000ULL || (align & (align - 1)))
+	if ((domain != kAccelVideo && domain != kAccelSystem) || !size || size > (domain == kAccelVideo ? l->videoSize : l->tableSize) || (align & (align - 1)))
 		return 0;
 	if (align < kAccelPageBytes)
 		align = kAccelPageBytes;
@@ -338,8 +348,8 @@ org_106power_AccelBuffer *org_106power_Accel::allocateLocked(UInt32 domain, UInt
 	}
 	buffer->address = l->tableBase + buffer->offset;
 	/* the first one is this driver's own, which it writes itself */
-	buffer->memory = fSlotBuffer ? org_106power_AccelMemory::forSharing(size) :
-		org_106power_AccelMemory::withCapacity(size, false);
+	buffer->memory = fSlotBuffer ? org_106power_AccelMemory::forSharing(fChip->bus(), size) :
+		org_106power_AccelMemory::withCapacity(fChip->bus(), size, false);
 	if (!buffer->memory) {
 		heap->release(buffer->offset);
 		buffer->release();
@@ -431,7 +441,11 @@ IOMemoryDescriptor *org_106power_Accel::copyDescriptor(org_106power_AccelBuffer 
 	if (!memory || buffer->offset + buffer->size > layout()->windowSize ||
 	    fWindow + buffer->offset + buffer->size > memory->getLength())
 		return 0;
+#ifdef __LP64__
+	return IOSubMemoryDescriptor::withSubRange(memory, fWindow + buffer->offset, buffer->size, kIODirectionInOut);
+#else
 	return IOMemoryDescriptor::withSubRange(memory, fWindow + buffer->offset, buffer->size, kIODirectionInOut);
+#endif
 }
 
 void org_106power_Accel::available(UInt64 *video, UInt64 *system)

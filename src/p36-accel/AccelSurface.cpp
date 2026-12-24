@@ -67,7 +67,7 @@ void org_106power_Accel::closeSurface(org_106power_AccelSurface *surface)
 
 IOReturn org_106power_Accel::shapeSurface(org_106power_AccelSurface *surface, const IOAccelDeviceRegion *region, UInt32 bytes)
 {
-	const UInt32 head = offsetof(IOAccelDeviceRegion, rect);
+	const UInt32 head = (UInt32)offsetof(IOAccelDeviceRegion, rect);
 	org_106power_AccelBuffer *store = 0;
 	AccelRect *visible = 0;
 	AccelPixels pixels;
@@ -555,7 +555,7 @@ IOReturn org_106power_AccelSurfaceClient::lock(IOExternalMethodArguments *a, boo
 {
 	org_106power_AccelBuffer *store;
 	IOMemoryDescriptor *memory;
-	UInt32 kind = a->scalarInputCount ? a->scalarInput[0] & kIOAccelSurfaceLockInMask : kIOAccelSurfaceLockInBacking;
+	UInt32 kind = a->scalarInputCount ? (UInt32)(a->scalarInput[0] & kIOAccelSurfaceLockInMask) : kIOAccelSurfaceLockInBacking;
 	AccelSurfaceShape shape;
 	IOReturn result;
 	UInt64 at;
@@ -677,7 +677,7 @@ IOReturn org_106power_AccelSurfaceClient::shape(IOExternalMethodArguments *a, co
 	IOReturn result = fAccel->shapeSurface(fSurface, region, bytes);
 
 	if (result == kIOReturnSuccess && backed)
-		result = takeBacking(a->scalarInput[2], (UInt32)a->scalarInput[3], a->scalarInputCount > 4 ? (UInt32)a->scalarInput[4] : 0,
+		result = takeBacking(a->scalarInput[2], a->scalarInput[3], a->scalarInputCount > 4 ? a->scalarInput[4] : 0,
 			region, (a->scalarInput[0] & kIOAccelSurfaceShapeStaleBackingBit) != 0);
 	return result;
 }

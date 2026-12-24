@@ -13,6 +13,8 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+#include "AccelMemory.h"
+
 /* a run of card addresses */
 struct AccelRange {
 	UInt64 address, size;
@@ -48,6 +50,8 @@ public:
 	virtual void stop() = 0;
 
 	const AccelLayout *layout() const { return &fLayout; }
+	/* for the memory the card is given; open from setUp() on */
+	const AccelBus *bus() const { return &fBus; }
 	virtual const char *name() const = 0;
 
 	/* the page table: a page of the window at a bus address, 0 for none; then flushTable() */
@@ -80,7 +84,10 @@ public:
 		UInt32 *where, const char **why) = 0;
 
 protected:
+	virtual void free();
+
 	AccelLayout fLayout;
+	AccelBus fBus;		/* setUp() opens it with the card's address bits */
 };
 
 #endif
