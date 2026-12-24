@@ -172,6 +172,7 @@ bool frame::before(u64 at, u64 *from, insn *i) const {
 }
 
 void frame::finish() {
+    put_barriers();
     using set = std::bitset<slots>;
     std::map<const Value *, u32> number_of;
     for (u32 n = 0; n < slots; n++)

@@ -39,6 +39,9 @@ std::unique_ptr<llvm::Module> new_module(llvm::LLVMContext &context, const optio
     auto module = std::make_unique<llvm::Module>("p18", context);
     module->setTargetTriple(triple);
     module->setDataLayout(machine(triple)->createDataLayout());
+    // for the routines (routines/routine.h); hidden from other objects by write_object, once they are linked in
+    llvm::Type *i32 = llvm::Type::getInt32Ty(context);
+    new llvm::GlobalVariable(*module, i32, true, llvm::GlobalValue::ExternalLinkage, llvm::ConstantInt::get(i32, u32(opt.order)), "p18_order");
     return module;
 }
 
@@ -75,6 +78,8 @@ static void refuse(const llvm::DiagnosticInfo *found, void *) {
 
 void write_object(llvm::Module &module, const std::string &path) {
     module.getContext().setDiagnosticHandlerCallBack(refuse);
+    if (llvm::GlobalVariable *order = module.getNamedGlobal("p18_order"))
+        order->setLinkage(llvm::GlobalValue::InternalLinkage);
     for (llvm::Function &f : module)
         if (!f.isDeclaration())
             f.addFnAttr("target-cpu", "pwr8");

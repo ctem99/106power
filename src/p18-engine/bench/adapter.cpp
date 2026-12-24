@@ -1,10 +1,11 @@
 // p18-bench: hands the engine's regions to the test bench of single instructions, as its state.h asks for them.
 //
-//   p18-bench [--little] [--only FAMILY,...] [--address A] [--report FILE] STEM.codes STEM.o
+//   p18-bench [--little] [--order barrier|barrier-strict|sao] [--only FAMILY,...] [--address A] [--report FILE] STEM.codes STEM.o
 //
 // STEM.codes has one code on each line: hex TAB mnemonic TAB assembly. STEM.o gets p18_routines[], one entry for each
 // line in its order, and p18_nroutines; line n's regions are named code<n>_<offset>. A code of one instruction that does
 // not jump has one region, any other one for each of its bytes, so that a jump finds one wherever it goes.
+// --order: how plain accesses keep x86's order (order.h), barrier when not given.
 // --little: for a little-endian host (ELFv2). --only: every other family is
 // taken as not made. --address: where the codes lie, 0x04000001 when not given. --report: for each line of STEM.codes
 // "translated", or "not translated" and the family that lacks.
@@ -40,6 +41,11 @@ int main(int argc, char **argv) {
         bool more = k + 1 < argc;
         if (a == "--little") {
             opt.little = true;
+        } else if (a == "--order" && more) {
+            std::string o = argv[++k];
+            if (o != "barrier" && o != "barrier-strict" && o != "sao")
+                stop("no order " + o);
+            opt.order = o == "sao" ? order::sao : o == "barrier" ? order::barrier : order::barrier_strict;
         } else if (a == "--only" && more) {
             opt.lifted = 0;
             llvm::SmallVector<llvm::StringRef> names;
@@ -63,7 +69,7 @@ int main(int argc, char **argv) {
         }
     }
     if (files.size() != 2)
-        stop("usage: p18-bench [--little] [--only FAMILY,...] [--address A] [--report FILE] STEM.codes STEM.o");
+        stop("usage: p18-bench [--little] [--order ORDER] [--only FAMILY,...] [--address A] [--report FILE] STEM.codes STEM.o");
     std::ifstream in(files[0]);
     if (!in)
         stop(files[0] + " cannot be read");

@@ -152,10 +152,17 @@ outcome one_bit(frame &f, const insn &i) {
     Value *n = f.read(offset, base.size), *at = nullptr;
     if (base.kind == memory)
         at = offset.kind == immediate ? f.address(base) : word_of_bit(f, i, n);
-    Value *v = at ? f.guest_load(at, base.size) : f.read(base);
+    const bool locked = i.prefixes & prefix_lock;
+    Value *v = locked ? nullptr : at ? f.guest_load(at, base.size) : f.read(base);
     n = ir.CreateAnd(n, f.number(base.size, base.size - 1));
     if (i.op != op_bt) {
         Value *mask = ir.CreateShl(f.number(base.size, 1), n);
+        if (locked) {
+            v = i.op == op_btr ? f.guest_update(at, update::bit_and, ir.CreateNot(mask))
+                               : f.guest_update(at, i.op == op_bts ? update::bit_or : update::bit_xor, mask);
+            f.set_flag(flag::cf, bit(f, v, n));
+            return outcome::translated;
+        }
         Value *result = i.op == op_bts ? ir.CreateOr(v, mask) : i.op == op_btr ? ir.CreateAnd(v, ir.CreateNot(mask)) : ir.CreateXor(v, mask);
         if (at)
             f.guest_store(at, result);
