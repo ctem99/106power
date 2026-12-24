@@ -1,0 +1,25 @@
+From: 106power <106power@local>
+Date: Thu, 24 Dec 2026 18:00:00 +0300
+Subject: [PATCH 130] ppc/powernv: an Ethernet card is built in
+
+Mac OS X makes the machine's UUID, IOPlatformUUID, from the address of an
+Ethernet card with IOBuiltin (configd's InterfaceNamer, updatePlatformUUID),
+and IONetworkingFamily sets that from the property "built-in" of the card's
+node (IONetworkInterface.cpp). No card had it, so there was no UUID, and
+programs that asked for it logged errors. Every Ethernet function's node
+(class 0200) now has it.
+---
+--- a/arch/ppc/powernv/pci.c
++++ b/arch/ppc/powernv/pci.c
+@@ -677,6 +677,11 @@
+             set_property(ph, "AAPL,boot-display", NULL, 0);
+         if (f->id == 0x4e441002)
+             radeon_9700_node(ph, f);
++    } else if (class >> 8 == 0x0200) {
++        /* IONetworkingFamily takes this over as IOBuiltin, and Mac OS X's
++           configd makes the machine's UUID, IOPlatformUUID, only from the
++           address of an Ethernet card that has it */
++        set_property(ph, "built-in", NULL, 0);
+     }
+     fword("finish-device");
+ }
