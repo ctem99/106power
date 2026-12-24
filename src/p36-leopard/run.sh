@@ -26,6 +26,9 @@
 #   serial.txt      what the firmware said at the last start      machine.json   QEMU's process and the ssh port, a free one each time
 #   lock, qmp       held and served by the QEMU that runs: a second start on the same disk is refused
 #   bundle          kernel and drivers, made afresh at each start: src/p6-xnu/build.sh patched and drivers.sh --desktop, or as --kernel says
+# The kernel's boot-args are -v and, for the 64-bit kernel, slto_us=2000000: on a busy Mac QEMU's processors can wait longer for
+# each other than the 250 ms after which that kernel stops. Behind them come those set in the guest, sudo nvram boot-args="...",
+# at each start and restart; one of the same name there takes the place of the one from here.
 # FAST_INSTALL=<folder>   another QEMU than the project's, work/p16-qemu/<architecture>/install
 # P20_KERNEL=<folder>     where the 64-bit kernel is built: work/p20-xnu/kernel, or kernel-<name> for a worktree, when not given
 # Exits 0 when it is done; 1 when not, or when status finds no guest running; 2 on a usage error. ssh gives the command's status.
@@ -148,7 +151,9 @@ if [ -n "$window" ]; then
   export P36_AWAKE=$folder/awake.dylib
 fi
 P36_PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-export P36_PORT
+# no rd=: the kernel then takes the volume of type Apple_HFS (iokit/bsddev/IOKitBSDInit.cpp, IOFindBSDRoot). disk0 is whichever disk
+# answers first, so with a second one rd=disk0s3 waits for ever in some starts
+export P36_PORT P36_ARGS="-v${bits:+ slto_us=2000000}"      # the limit in microseconds: src/p20-xnu/patches/1315-*
 
 python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on POWER8' -M powernv8 -accel tcg -smp "$processors" -m "$memory" \
   -bios "$lid" -kernel "$layer" -initrd "$folder/bundle" -vga none \
