@@ -39,6 +39,8 @@ struct accel_bo {
    struct pb_buffer_lean base;
    uint32_t handle;
    uint32_t domain;                            /* kAccelUserVideo or kAccelUserSystem */
+   uint64_t address;                           /* the card's */
+   bool lent;                                  /* a surface's store or the screen: not to be used for anything else */
    void *cpu;                                  /* what the driver maps, once it was asked for */
    uint32_t used, written;                     /* the fence of the last stream that uses it, that writes to it */
    bool is_used, is_written;                   /* whether there was one */
@@ -57,6 +59,7 @@ struct accel_winsys {
    struct accel_bo *kept;
    unsigned kept_count, streams, draws, refused, allocated;
    uint64_t kept_bytes, words;
+   struct pb_buffer_lean *(*find)(unsigned handle, unsigned offset);
 };
 
 struct accel_cs_buffer {
@@ -200,6 +203,7 @@ static bool allocate(struct accel_winsys *ws, struct accel_bo *bo, uint32_t doma
    if (call(ws, kAccelAllocate, in, 3, out, 3) != KERN_SUCCESS)
       return false;
    bo->handle = (uint32_t)out[0];
+   bo->address = out[1];
    bo->base.size = out[2];
    bo->domain = domain;
    p_atomic_inc(&ws->allocated);
@@ -243,7 +247,7 @@ static void buffer_destroy(struct radeon_winsys *rws, struct pb_buffer_lean *buf
    struct accel_winsys *ws = accel_winsys(rws);
    struct accel_bo *bo = accel_bo(buf), **link, *old = NULL;
 
-   if (bo->base.size > KEPT_BYTES / 4) {
+   if (bo->lent || bo->base.size > KEPT_BYTES / 4) {
       bo_free(ws, bo);
       return;
    }
@@ -330,7 +334,9 @@ static void buffer_set_metadata(struct radeon_winsys *rws, struct pb_buffer_lean
 static struct pb_buffer_lean *buffer_from_handle(struct radeon_winsys *rws, struct winsys_handle *handle,
                                                  unsigned vm_alignment, bool is_prime_linear_buffer)
 {
-   return NULL;
+   struct accel_winsys *ws = accel_winsys(rws);
+
+   return ws->find ? ws->find(handle->handle, handle->offset) : NULL;
 }
 
 static bool buffer_get_handle(struct radeon_winsys *rws, struct pb_buffer_lean *buf, struct winsys_handle *handle)
@@ -706,4 +712,36 @@ unsigned accel_winsys_connection(struct radeon_winsys *rws)
 uint32_t accel_buffer_handle(struct pb_buffer_lean *buf)
 {
    return accel_bo(buf)->handle;
+}
+
+uint64_t accel_buffer_address(struct pb_buffer_lean *buf)
+{
+   return accel_bo(buf)->address;
+}
+
+uint64_t accel_winsys_video_base(struct radeon_winsys *rws)
+{
+   return accel_winsys(rws)->info.videoBase;
+}
+
+struct pb_buffer_lean *accel_buffer_lent(struct radeon_winsys *rws, uint32_t handle, uint64_t address, uint64_t size)
+{
+   struct accel_bo *bo = CALLOC_STRUCT(accel_bo);
+
+   if (!bo)
+      return NULL;
+   bo->handle = handle;
+   bo->address = address;
+   bo->domain = kAccelUserVideo;
+   bo->lent = true;
+   bo->base.size = size;
+   bo->base.alignment_log2 = util_logbase2(PAGE);
+   bo->base.placement = RADEON_DOMAIN_VRAM;
+   pipe_reference_init(&bo->base.reference, 1);
+   return &bo->base;
+}
+
+void accel_winsys_set_find(struct radeon_winsys *rws, struct pb_buffer_lean *(*find)(unsigned handle, unsigned offset))
+{
+   accel_winsys(rws)->find = find;
 }

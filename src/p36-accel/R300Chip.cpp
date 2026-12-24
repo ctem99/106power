@@ -596,7 +596,7 @@ static bool checkTexture(struct R300Check *c, const struct R300Texture *t)
 	return true;
 }
 
-/* A draw whose control word is at `at`; `inStream`: the words of its vertices in the packet. */
+/* A draw whose control word is at `at`; `inStream`: the words of its vertices, or of its indices, in the packet. */
 static bool checkDraw(struct R300Check *c, UInt32 at, UInt32 inStream)
 {
 	UInt32 control = c->words[at], walk = control >> 4 & 3, vertices = control >> 16, i;
@@ -635,8 +635,11 @@ static bool checkDraw(struct R300Check *c, UInt32 at, UInt32 inStream)
 		return refuse(c, "a draw this card does not have");
 	if (walk == 3)
 		return (UInt64)vertices * c->vertexWords == inStream ? true : refuse(c, "a wrong number of words for the vertices");
-	if (walk == 0 || inStream)
+	if (walk == 0 || (walk == 2 && inStream))
 		return refuse(c, "a draw without vertices");
+	/* indices in the packet, of 32 or of 16 bits; the card itself holds every index at VAP_VF_MAX_VTX_INDX */
+	if (inStream && inStream != (control & 1 << 11 ? vertices : (vertices + 1) / 2))
+		return refuse(c, "a wrong number of words for the indices");
 	if (walk == 2 && !vertices)
 		return true;
 	for (i = 0; i < c->arrays; i++) {

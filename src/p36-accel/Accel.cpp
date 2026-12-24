@@ -61,6 +61,7 @@ bool org_106power_Accel::start(IOService *provider)
 	}
 	setProperty("AccelChip", fChip->name());
 	setProperty("AccelFenceAtStart", fChip->completed(), 32);
+	setProperty("AccelRefusedStreams", 0ULL, 32);
 
 	match = serviceMatching("IOFramebuffer");
 	if (match)
@@ -87,7 +88,7 @@ void org_106power_Accel::stop(IOService *provider)
 	}
 	fFramebuffer = 0;
 	if (fChipStarted) {
-		(void)wait(fChip->emitted(), kHungMilliseconds);
+		(void)wait(fChip->emitted(), kUntilHung);
 		/* from here on the card reads and writes no system memory, so also what it hung on can go */
 		fChip->stop();
 		fChipStarted = false;
@@ -193,6 +194,7 @@ void org_106power_Accel::announce(bool present)
 	if (plugIn)
 		fFramebuffer->setProperty(kIOCFPlugInTypesKey, plugIn);
 	if (getProperty("AnnounceOpenGL") == kOSBooleanTrue && getPath(path, &length, gIOServicePlane)) {
+		setProperty("AccelCaps", 3ULL, 32);	/* what the window server may do by OpenGL: 1 compose, 2 draw windows */
 		fFramebuffer->setProperty(kIOAccelTypesKey, path);
 		fFramebuffer->setProperty(kIOAccelIndexKey, 0ULL, 32);
 		fFramebuffer->setProperty(kIOAccelRevisionKey, (unsigned long long)kCurrentGraphicsInterfaceRevision, 32);
@@ -262,6 +264,33 @@ bool org_106power_Accel::screen(AccelPixels *pixels, UInt32 *width, UInt32 *heig
 	return *width != 0;
 }
 
+IOReturn org_106power_Accel::copyScreen(org_106power_AccelBuffer **store, AccelSurfaceShape *shape)
+{
+	org_106power_AccelBuffer *buffer;
+
+	bzero(shape, sizeof(*shape));
+	if (!screen(&shape->pixels, &shape->width, &shape->height))
+		return kIOReturnNotReady;
+	/* buffers start with a page */
+	if (shape->pixels.address & (kAccelPageBytes - 1))
+		return kIOReturnNotAligned;
+	buffer = new org_106power_AccelBuffer;
+	if (!buffer || !buffer->init()) {
+		if (buffer)
+			buffer->release();
+		return kIOReturnNoMemory;
+	}
+	buffer->domain = kAccelVideo;
+	buffer->address = shape->pixels.address;
+	buffer->offset = buffer->address - layout()->videoBase;
+	buffer->size = ((UInt64)shape->pixels.pitch * shape->height + kAccelPageBytes - 1) & ~(UInt64)(kAccelPageBytes - 1);
+	buffer->fence = fChip->completed();
+	buffer->owners = 1;
+	buffer->lent = true;
+	*store = buffer;
+	return kIOReturnSuccess;
+}
+
 /* buffers */
 
 org_106power_AccelBuffer *org_106power_Accel::allocateLocked(UInt32 domain, UInt64 size, UInt64 align)
@@ -288,7 +317,7 @@ org_106power_AccelBuffer *org_106power_Accel::allocateLocked(UInt32 domain, UInt
 		UInt32 last;
 
 		/* what waits for the card may be what is missing */
-		if (!fWaiting || finishLocked(&last) != kIOReturnSuccess || wait(last, kHungMilliseconds) != kIOReturnSuccess) {
+		if (!fWaiting || finishLocked(&last) != kIOReturnSuccess || wait(last, kUntilHung) != kIOReturnSuccess) {
 			buffer->release();
 			return 0;
 		}
@@ -302,6 +331,7 @@ org_106power_AccelBuffer *org_106power_Accel::allocateLocked(UInt32 domain, UInt
 	buffer->size = size;
 	buffer->fence = fChip->completed();
 	buffer->owners = 1;
+	buffer->lent = false;
 	if (domain == kAccelVideo) {
 		buffer->address = l->videoBase + buffer->offset;
 		return buffer;
@@ -333,7 +363,7 @@ void org_106power_Accel::destroy(org_106power_AccelBuffer *buffer)
 		}
 		fSystem.release(buffer->offset);
 		buffer->memory->release();
-	} else
+	} else if (!buffer->lent)
 		fVideo.release(buffer->offset);
 	buffer->release();
 }
@@ -453,8 +483,8 @@ IOReturn org_106power_Accel::wait(UInt32 fence, UInt32 milliseconds)
 		spent /= 1000000;
 		if (newest != last) {
 			last = newest;
-			still = (UInt32)spent;
-		} else if (spent - still > kHungMilliseconds) {
+			still = 0;
+		} else if (++still > kHungLooks) {
 			fHung = true;
 			LOG("the card hangs: fence %lu asked for, %lu came back", (unsigned long)fence, (unsigned long)newest);
 			return kIOReturnNotResponding;
@@ -644,15 +674,22 @@ IOReturn org_106power_Accel::submit(UInt32 *words, UInt32 count, org_106power_Ac
 	result = fChip->checkCommands(words, count, ranges, bufferCount, where, why);
 	if (ranges)
 		IOFree(ranges, bufferCount * sizeof(*ranges));
-	if (result != kIOReturnSuccess)
+	if (result != kIOReturnSuccess) {
+		IOLockLock(fLock);
+		i = ++fRefused;
+		IOLockUnlock(fLock);
+		setProperty("AccelRefusedStreams", i, 32);
+		if (i <= 8)
+			LOG("a stream of %lu words was refused at word %lu: %s", (unsigned long)count, (unsigned long)*where, *why ? *why : "?");
 		return result;
+	}
 
 	IOLockLock(fLock);
 	slot = fSlot;
 	if (fHung || fStopping)
 		result = kIOReturnNotResponding;
 	else
-		result = wait(fSlotFence[slot], 2 * kHungMilliseconds);
+		result = wait(fSlotFence[slot], kUntilHung);
 	if (result == kIOReturnSuccess) {
 		bcopy(words, (UInt8 *)fSlotBuffer->memory->bytes() + slot * kSlotBytes, count * 4);
 		OSSynchronizeIO();
@@ -707,7 +744,7 @@ bool org_106power_Accel::checkEngine()
 		if (result == kIOReturnSuccess)
 			result = finishLocked(&fence);
 		if (result == kIOReturnSuccess)
-			result = wait(fence, kHungMilliseconds);
+			result = wait(fence, kUntilHung);
 		video->fence = fChip->emitted();
 	}
 	if (result == kIOReturnSuccess)

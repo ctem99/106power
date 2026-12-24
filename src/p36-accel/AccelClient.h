@@ -48,6 +48,9 @@ private:
 	IOReturn fill(IOExternalMethodArguments *a);
 	IOReturn copy(IOExternalMethodArguments *a);
 	IOReturn surfaceBuffer(IOExternalMethodArguments *a);
+	IOReturn screenBuffer(IOExternalMethodArguments *a);
+	IOReturn surfacePlace(IOExternalMethodArguments *a);
+	IOReturn lend(org_106power_AccelBuffer *store, const AccelSurfaceShape *shape, AccelUserSurface *out);
 
 	org_106power_Accel *fAccel;
 	task_t fTask;

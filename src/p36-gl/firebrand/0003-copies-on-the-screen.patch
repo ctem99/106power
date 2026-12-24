@@ -1,0 +1,124 @@
+From: 106power
+Subject: [PATCH] the window server's copies on the screen by the 2D plug-in
+
+Origin: 106power P36
+Applies to: Firebrand (https://github.com/jbettcher-wg/firebrand), commit 8e91246, MIT licence, after 0002
+
+A context that draws on the screen draws on a picture of its own and copies the region from it at a flush, or a little later.
+A window that the 2D plug-in has moved on the screen was not in that picture, and the next flush put the old one back. The
+plug-in now calls the bundle before its copy, which shows what was put off, and after it, which takes the moved parts from
+the screen (OSMesaLoadRects).
+---
+diff -u -r a/radeonni/gld/rdn_gld.exports b/radeonni/gld/rdn_gld.exports
+--- a/radeonni/gld/rdn_gld.exports
++++ b/radeonni/gld/rdn_gld.exports
+@@ -77,3 +77,5 @@
+ _LeopardGPU_BufferExport
+ _LeopardGPU_BufferImport
+ _LeopardGPU_BufferRelease
++_RadeonAccelGLBeforeCopy
++_RadeonAccelGLAfterCopy
+diff -u -r a/radeonni/gld/rdn_mesa.c b/radeonni/gld/rdn_mesa.c
+--- a/radeonni/gld/rdn_mesa.c
++++ b/radeonni/gld/rdn_mesa.c
+@@ -2108,6 +2108,32 @@
+ 		defer_now();
+ }
+ 
++/*
++ * The window server moves windows on the screen with the 2D plug-in, which
++ * calls these two, in the same process, around its copy: what we have put
++ * off comes before it, and our contexts' own pictures of the screen follow
++ * it. Without that the next flush puts back what was there before the move.
++ * count rectangles of x, y, width, height on the screen, y from the top.
++ */
++__attribute__((visibility("default"))) void RadeonAccelGLBeforeCopy(void);
++__attribute__((visibility("default"))) void RadeonAccelGLAfterCopy(int count, const int *rects);
++
++void RadeonAccelGLBeforeCopy(void)
++{
++	if (defer_pending)
++		defer_now();
++}
++
++void RadeonAccelGLAfterCopy(int count, const int *rects)
++{
++	int i;
++
++	for (i = 0; i < MAX_CONTEXTS; i++)
++		if (contexts[i].gld_ctx && contexts[i].mesa && contexts[i].type == DRAWABLE_SCREEN && contexts[i].direct)
++			OSMesaLoadRects(contexts[i].mesa, count, rects);
++	rdn_log("%d rectangles moved on the screen, the first now at %d,%d %dx%d", count, rects[0], rects[1], rects[2], rects[3]);
++}
++
+ static void defer_setup(void)
+ {
+ 	if (defer_set || access("/Library/Application Support/RadeonNI/nodefer", F_OK) == 0)
+diff -u -r a/radeonni/mesa/frontend/include/GL/osmesa.h b/radeonni/mesa/frontend/include/GL/osmesa.h
+--- a/radeonni/mesa/frontend/include/GL/osmesa.h
++++ b/radeonni/mesa/frontend/include/GL/osmesa.h
+@@ -533,6 +533,13 @@
+ GLAPI GLboolean APIENTRY
+ OSMesaPresentPending( OSMesaContext ctx );
+ 
++/*
++ * Others have drawn on the screen: a context that draws on it takes these
++ * parts of its own picture (x, y from the top, width, height) from there.
++ */
++GLAPI void APIENTRY
++OSMesaLoadRects( OSMesaContext ctx, GLint count, const GLint *rects );
++
+ 
+ GLAPI void APIENTRY
+ OSMesaShowStore( OSMesaContext ctx, GLuint handle, GLsizei stride,
+diff -u -r a/radeonni/mesa/frontend/osmesa.c b/radeonni/mesa/frontend/osmesa.c
+--- a/radeonni/mesa/frontend/osmesa.c
++++ b/radeonni/mesa/frontend/osmesa.c
+@@ -649,6 +649,36 @@
+    return GL_TRUE;
+ }
+ 
++GLAPI void GLAPIENTRY
++OSMesaLoadRects(OSMesaContext osmesa, GLint count, const GLint *rects)
++{
++   struct osmesa_buffer *osbuffer;
++   struct pipe_resource *res;
++   struct pipe_context *pipe;
++
++   osmesa_sync(osmesa);
++   osbuffer = osmesa ? osmesa->current_buffer : NULL;
++   if (!osbuffer || !osbuffer->direct || !osbuffer->direct_res)
++      return;
++   res = osbuffer->textures[osbuffer->has_back ? ST_ATTACHMENT_BACK_LEFT : ST_ATTACHMENT_FRONT_LEFT];
++   if (!res || res->nr_samples > 1)
++      return;
++   pipe = osmesa->st->pipe;
++   for (; count > 0; count--, rects += 4) {
++      struct pipe_box box;
++      int sx, sy;
++
++      if (!osmesa_rect_box(osbuffer, rects[0], rects[1], rects[2], rects[3], &box, &sx, &sy))
++         continue;
++      const int x = box.x, y = box.y;
++
++      box.x = sx;
++      box.y = sy;
++      osmesa_copy(pipe, res, x, y, osbuffer->direct_res, &box);
++   }
++   pipe->flush(pipe, NULL, 0);
++}
++
+ 
+ /**
+  * Given an OSMESA_x format and a GL_y type, return the best
+diff -u -r a/radeonni/mesa/target/meson.build b/radeonni/mesa/target/meson.build
+--- a/radeonni/mesa/target/meson.build
++++ b/radeonni/mesa/target/meson.build
+@@ -116,6 +116,7 @@
+     link_args : rdn_device_link_args + [
+       '-Wl,-exported_symbols_list,' + meson.current_source_dir() / 'gld' / 'rdn_gld.exports',
+     ],
++    link_depends : files('gld/rdn_gld.exports'),
+     link_whole : rdn_link_whole,
+     link_with : rdn_link_with,
+     dependencies : rdn_deps,

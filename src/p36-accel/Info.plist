@@ -26,6 +26,8 @@
 		<dict>
 			<key>AccelChipClass</key>
 			<string>org_106power_R300Chip</string>
+			<key>AnnounceOpenGL</key>
+			<true/>
 			<key>CFBundleIdentifier</key>
 			<string>org.106power.driver.RadeonAccel</string>
 			<key>DisplayMegabytes</key>
@@ -37,6 +39,8 @@
 			</dict>
 			<key>IOClass</key>
 			<string>org_106power_Accel</string>
+			<key>IOGLBundleName</key>
+			<string>RadeonAccelGL</string>
 			<key>IOMatchCategory</key>
 			<string>IOAccelerator</string>
 			<key>IOPCIMatch</key>

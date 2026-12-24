@@ -40,11 +40,13 @@ public:
 	UInt64 address, size;	/* the card's */
 	UInt32 fence;		/* the last one that may use it */
 	UInt32 owners;		/* releaseBuffer calls until it goes */
+	bool lent;		/* the screen's memory, which is in no heap */
 	org_106power_AccelMemory *memory;	/* kAccelSystem */
 	org_106power_AccelBuffer *next;		/* waiting for its fence */
 };
 
 class org_106power_AccelSurface;
+struct AccelUserPlace;
 
 struct AccelSurfaceShape {
 	AccelPixels pixels;
@@ -84,16 +86,24 @@ public:
 	IOReturn wait(UInt32 fence, UInt32 milliseconds);
 
 	/* surfaces (AccelSurface.cpp); one is open until every openSurface has its closeSurface */
-	org_106power_AccelSurface *openSurface(SInt32 window);
+	org_106power_AccelSurface *openSurface(SInt32 window, task_t task);
 	void closeSurface(org_106power_AccelSurface *surface);
 	IOReturn shapeSurface(org_106power_AccelSurface *surface, const IOAccelDeviceRegion *region, UInt32 bytes);
+	/* the picture beside the store, for programs of its task to ask for; address 0: none */
+	void backSurface(org_106power_AccelSurface *surface, task_t task, UInt64 address, UInt32 pitch, bool stale);
+	/* a program other than the one that opened the surface has had its store, to draw into it */
+	bool surfaceDrawn(org_106power_AccelSurface *surface);
+	IOReturn surfacePlace(SInt32 window, task_t task, AccelUserPlace *place);
 	IOReturn flushSurface(org_106power_AccelSurface *surface);
 	/* the store with a reference for the caller, of surface or, when that is 0, of the window */
+	/* `asker`: the program that is to have the store, 0 when none is */
 	IOReturn copySurface(SInt32 window, org_106power_AccelSurface *surface, org_106power_AccelBuffer **store,
-		AccelSurfaceShape *shape);
+		AccelSurfaceShape *shape, task_t asker = 0);
 
 	/* the screen as it is scanned out; false without one */
 	bool screen(AccelPixels *pixels, UInt32 *width, UInt32 *height);
+	/* its memory as a buffer, with a reference for the caller */
+	IOReturn copyScreen(org_106power_AccelBuffer **store, AccelSurfaceShape *shape);
 
 	const AccelLayout *layout() const { return fChip->layout(); }
 	const char *chipName() const { return fChip->name(); }
@@ -106,7 +116,12 @@ public:
 		kSlots = 16,
 		kSlotBytes = 65536,
 		kSlotWords = kSlotBytes / 4,
-		kHungMilliseconds = 10000
+		/*
+		 * The card hangs when no fence comes back while wait() looks so often, a millisecond or more apart. Looks and not the
+		 * clock: on an emulator that is kept from running, the clock goes on without the card.
+		 */
+		kHungLooks = 10000,
+		kUntilHung = 0xffffffff		/* as wait()'s milliseconds: until the fence is back or the card hangs */
 	};
 
 private:
@@ -132,7 +147,7 @@ private:
 	UInt64 fWindow;		/* where in the card's memory BAR video memory is seen */
 	org_106power_AccelBuffer *fWaiting;
 	org_106power_AccelBuffer *fSlotBuffer, *fScratch;
-	UInt32 fSlotFence[kSlots], fSlot;
+	UInt32 fSlotFence[kSlots], fSlot, fRefused;
 	bool fChipStarted, fHung, fStopping;
 
 	IOLock *fSurfaceLock;	/* taken before fLock */

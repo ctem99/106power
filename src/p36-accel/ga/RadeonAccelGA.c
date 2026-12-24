@@ -1,8 +1,10 @@
 /*
  * The 2D plug-in of the accelerator: the CFPlugIn that Mac OS X loads for a frame buffer whose IOCFPlugInTypes names it. The
  * window server asks its IOGraphicsAcceleratorInterface for routines that fill and copy the screen; they hand their rectangles
- * to the card through the user client (AccelUser.h). Only the screen is drawn on; windows' surfaces have a user client of their
- * own (AccelSurface.h).
+ * to the card through the user client (AccelUser.h). A region of the screen can also be copied into a surface
+ * (IOFBBlitSurfaceCopy of IOKit). While OpenGL composes the screen, the window server moves windows by it: into the surface that
+ * is the screen itself, shaped to the box that is about to change. Nothing else is drawn on; windows' surfaces have a user
+ * client of their own (AccelSurface.h).
  *
  * The card's fills and copies are queued, not waited for: Flush, Synchronize and WaitComplete wait for the last one. When the
  * card refuses one, the error is kept and returned from then on until Reset; the processor never draws in its place, since the
@@ -16,6 +18,7 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFPlugInCOM.h>
@@ -40,6 +43,7 @@ struct accelerator {
 	int pending;			/* fence is the last operation's, and not known to have passed */
 	uint32_t fence;
 	IOReturn error;			/* the first since Reset */
+	SInt32 target;			/* the window number of the surface that copyRegion writes to; 0: the screen */
 };
 
 struct fill {
@@ -109,12 +113,41 @@ static IOReturn sendFill(struct accelerator *me, struct fill *fill)
 	return result;
 }
 
+/*
+ * OpenGL's contexts in this process that draw on the screen keep a picture of it, and may have put off showing the last of it.
+ * The OpenGL driver, once it is loaded, is told of a copy before and after it.
+ */
+static void (*beforeCopy)(void);
+static void (*afterCopy)(int count, const int *rects);
+
+static void findOpenGL(void)
+{
+	void *driver;
+
+	if (afterCopy)
+		return;
+	driver = dlopen("/System/Library/Extensions/RadeonAccelGL.bundle/Contents/MacOS/RadeonAccelGL", RTLD_LAZY | RTLD_NOLOAD);
+	if (!driver)
+		return;
+	*(void **)&beforeCopy = dlsym(driver, "RadeonAccelGLBeforeCopy");
+	if (beforeCopy)
+		*(void **)&afterCopy = dlsym(driver, "RadeonAccelGLAfterCopy");
+	if (!afterCopy)
+		dlclose(driver);
+}
+
 static IOReturn sendCopy(struct accelerator *me, struct copy *copy)
 {
 	IOReturn result = me->error;
 
-	if (copy->head.count)
+	if (copy->head.count) {
+		findOpenGL();
+		if (afterCopy)
+			beforeCopy();
 		result = send(me, kAccelCopy, copy, sizeof(copy->head) + copy->head.count * sizeof(copy->rects[0]));
+		if (afterCopy && result == kIOReturnSuccess && !copy->head.to.handle)
+			afterCopy((int)copy->head.count, (const int *)copy->rects);
+	}
 	copy->head.count = 0;
 	return result;
 }
@@ -131,13 +164,13 @@ static int clip(SInt32 *at, SInt32 *length, SInt32 limit)
 	return *length > 0;
 }
 
-/* A copy's target (x, y) with its source (dx, dy) away: both have to lie on the screen. */
-static int addCopy(struct accelerator *me, struct copy *copy, SInt32 x, SInt32 y, SInt32 w, SInt32 h)
+/* A copy's target (x, y), width by height large, with its source (dx, dy) away: both have to lie inside, the source on the screen. */
+static int addCopyTo(struct accelerator *me, struct copy *copy, SInt32 width, SInt32 height, SInt32 x, SInt32 y, SInt32 w, SInt32 h)
 {
 	SInt32 dx = copy->head.moveX, dy = copy->head.moveY;
 	struct AccelUserRect *rect = &copy->rects[copy->head.count];
 
-	if (!clip(&x, &w, me->width) || !clip(&y, &h, me->height))
+	if (!clip(&x, &w, width) || !clip(&y, &h, height))
 		return 0;
 	x += dx, y += dy;
 	if (!clip(&x, &w, me->width) || !clip(&y, &h, me->height))
@@ -150,7 +183,46 @@ static int addCopy(struct accelerator *me, struct copy *copy, SInt32 x, SInt32 y
 	return 1;
 }
 
+static int addCopy(struct accelerator *me, struct copy *copy, SInt32 x, SInt32 y, SInt32 w, SInt32 h)
+{
+	return addCopyTo(me, copy, me->width, me->height, x, y, w, h);
+}
+
+/* the surface's store as it is now, with a handle to be given back by freeStore */
+static IOReturn getStore(struct accelerator *me, SInt32 window, struct AccelUserSurface *store)
+{
+	uint64_t in = (uint32_t)window;
+	size_t size = sizeof(*store);
+
+	return IOConnectCallMethod(me->connection, kAccelSurfaceBuffer, &in, 1, NULL, 0, NULL, NULL, store, &size);
+}
+
+/* where the window server's own surface lies on the screen */
+static IOReturn getPlace(struct accelerator *me, struct AccelUserPlace *place)
+{
+	uint64_t in = kAccelScreenSurface;
+	size_t size = sizeof(*place);
+
+	return IOConnectCallMethod(me->connection, kAccelSurfacePlace, &in, 1, NULL, 0, NULL, NULL, place, &size);
+}
+
+static void freeStore(struct accelerator *me, const struct AccelUserSurface *store)
+{
+	uint64_t in = store->handle;
+
+	IOConnectCallScalarMethod(me->connection, kAccelFree, &in, 1, NULL, NULL);
+}
+
 /* blitters */
+
+enum { SOURCE_MASK = 0x7ffff000 };
+
+/* IOKit asks for a blitter once and also calls it for a copy from one surface to another (IOFBBlitSurfaceSurfaceCopy). */
+static int fromScreen(IOBlitSourceType sourceType)
+{
+	sourceType &= SOURCE_MASK;
+	return sourceType == kIOBlitSourceDefault || sourceType == kIOBlitSourceFramebuffer;
+}
 
 static IOReturn fillRects(void *self, IOOptionBits options, IOBlitType type, IOBlitSourceType sourceType,
 	IOBlitOperation *operation, void *source)
@@ -162,6 +234,8 @@ static IOReturn fillRects(void *self, IOOptionBits options, IOBlitType type, IOB
 
 	if (!me || !me->width || !rects)
 		return kIOReturnNotReady;
+	if (me->target)
+		return kIOReturnUnsupported;
 	memset(&fill.head, 0, sizeof(fill.head));
 	fill.head.value = rects->operation.color0;
 	for (i = 0; i < rects->count; i++) {
@@ -191,6 +265,8 @@ static IOReturn copyRects(void *self, IOOptionBits options, IOBlitType type, IOB
 
 	if (!me || !me->width || !rects)
 		return kIOReturnNotReady;
+	if (me->target)
+		return kIOReturnUnsupported;
 	memset(&copy.head, 0, sizeof(copy.head));
 	for (i = 0; i < rects->count; i++) {
 		copy.head.moveX = rects->rects[i].sourceX - rects->rects[i].x;
@@ -200,6 +276,29 @@ static IOReturn copyRects(void *self, IOOptionBits options, IOBlitType type, IOB
 			break;
 	}
 	return me->error;
+}
+
+/* The screen and a surface are apart, so the order of the rectangles is free. An error of the lookup is this copy's alone. */
+static IOReturn copyToSurface(struct accelerator *me, struct copy *copy, const IOAccelDeviceRegion *region)
+{
+	struct AccelUserSurface store;
+	IOAccelBounds all = region->bounds;
+	const IOAccelBounds *rects = region->num_rects ? region->rect : &all;
+	UInt32 count = region->num_rects ? region->num_rects : 1, i;
+	IOReturn result = getStore(me, me->target, &store);
+
+	if (result != kIOReturnSuccess)
+		return result;
+	copy->head.to.handle = store.handle;
+	copy->head.to.pitch = store.pitch;
+	copy->head.to.bytes = store.bytes;
+	for (i = 0; i < count; i++)
+		if (addCopyTo(me, copy, store.width, store.height, rects[i].x - copy->head.moveX, rects[i].y - copy->head.moveY,
+			rects[i].w, rects[i].h) && copy->head.count == kAccelMaxRects && sendCopy(me, copy))
+			break;
+	result = sendCopy(me, copy);
+	freeStore(me, &store);
+	return result;
 }
 
 /*
@@ -214,17 +313,30 @@ static IOReturn copyRegion(void *self, IOOptionBits options, IOBlitType type, IO
 	struct accelerator *me = self;
 	IOBlitCopyRegion *request = (IOBlitCopyRegion *)operation;
 	IOAccelDeviceRegion *region = request ? request->region : NULL;
+	struct AccelUserPlace place;
 	struct copy copy;
+	IOReturn result;
 	SInt32 dx, dy;
 	UInt32 count, first, end, i;
 
 	if (!me || !me->width || !region)
 		return kIOReturnNotReady;
+	if (!fromScreen(sourceType))
+		return kIOReturnUnsupported;
 	dx = request->deltaX - region->bounds.x;
 	dy = request->deltaY - region->bounds.y;
+	if (me->target == kAccelScreenSurface) {
+		result = getPlace(me, &place);
+		if (result != kIOReturnSuccess)
+			return result;
+		dx += place.screenX;
+		dy += place.screenY;
+	}
 	memset(&copy.head, 0, sizeof(copy.head));
 	copy.head.moveX = -dx;
 	copy.head.moveY = -dy;
+	if (me->target && me->target != kAccelScreenSurface)
+		return copyToSurface(me, &copy, region);
 	count = region->num_rects;
 	if (!count)
 		addCopy(me, &copy, region->bounds.x + dx, region->bounds.y + dy, region->bounds.w, region->bounds.h);
@@ -327,6 +439,7 @@ static IOReturn reset(void *self, IOOptionBits options)
 	struct accelerator *me = self;
 
 	me->error = kIOReturnSuccess;
+	me->target = 0;
 	(void)finish(me);
 	return readScreen(me);
 }
@@ -351,14 +464,49 @@ static IOReturn getBeamPosition(void *self, IOOptionBits options, SInt32 *positi
 	return kIOReturnUnsupported;
 }
 
+/* Only a surface that the window server has made already; its window number is all that is kept. */
 static IOReturn allocateSurface(void *self, IOOptionBits options, IOBlitSurface *surface, void *cgsSurfaceID)
 {
-	return kIOReturnUnsupported;
+	struct accelerator *me = self;
+	struct AccelUserSurface store;
+	struct AccelUserPlace place;
+	SInt32 window = (SInt32)(intptr_t)cgsSurfaceID;
+	IOReturn result;
+
+	if (!surface || !window)
+		return kIOReturnBadArgument;
+	surface->interfaceRef = NULL;
+	if (options != kIOBlitHasCGSSurface)
+		return kIOReturnUnsupported;
+	if (window == kAccelScreenSurface) {
+		result = getPlace(me, &place);
+		if (result != kIOReturnSuccess)
+			return result;
+		store.width = place.width;
+		store.height = place.height;
+		store.pitch = 0;		/* no memory of its own */
+	} else {
+		result = getStore(me, window, &store);
+		if (result != kIOReturnSuccess)
+			return result;
+		freeStore(me, &store);
+	}
+	surface->size.x = surface->size.y = 0;
+	surface->size.width = store.width;
+	surface->size.height = store.height;
+	surface->rowBytes = store.pitch;
+	surface->byteOffset = 0;
+	surface->interfaceRef = (IOBlitMemoryRef)(intptr_t)window;
+	return kIOReturnSuccess;
 }
 
+/* The destination stays: IOKit goes on with the old one when the next surface is refused, and that must not be the screen. */
 static IOReturn freeSurface(void *self, IOOptionBits options, IOBlitSurface *surface)
 {
-	return kIOReturnUnsupported;
+	if (!surface)
+		return kIOReturnBadArgument;
+	surface->interfaceRef = NULL;
+	return kIOReturnSuccess;
 }
 
 static IOReturn lockSurface(void *self, IOOptionBits options, IOBlitSurface *surface, vm_address_t *address)
@@ -373,19 +521,25 @@ static IOReturn swapSurface(void *self, IOOptionBits options, IOBlitSurface *sur
 
 static IOReturn setDestination(void *self, IOOptionBits options, IOBlitSurface *surface)
 {
-	return options == kIOBlitFramebufferDestination ? kIOReturnSuccess : kIOReturnUnsupported;
+	struct accelerator *me = self;
+
+	if (options == kIOBlitFramebufferDestination)
+		me->target = 0;
+	else if (options == kIOBlitSurfaceDestination && surface && surface->interfaceRef)
+		me->target = (SInt32)(intptr_t)surface->interfaceRef;
+	else
+		return kIOReturnUnsupported;
+	return kIOReturnSuccess;
 }
 
 static IOReturn getBlitter(void *self, IOOptionBits options, IOBlitType type, IOBlitSourceType sourceType, IOBlitterPtr *blitter)
 {
-	int screen;
+	int screen = fromScreen(sourceType);
 
 	if (!blitter)
 		return kIOReturnBadArgument;
-	sourceType &= 0x7ffff000;
-	screen = sourceType == kIOBlitSourceDefault || sourceType == kIOBlitSourceFramebuffer;
 	type &= kIOBlitTypeVerbMask;
-	if (type == kIOBlitTypeRects && sourceType == kIOBlitSourceSolid)
+	if (type == kIOBlitTypeRects && (sourceType & SOURCE_MASK) == kIOBlitSourceSolid)
 		*blitter = fillRects;
 	else if (type == kIOBlitTypeCopyRects && screen)
 		*blitter = copyRects;

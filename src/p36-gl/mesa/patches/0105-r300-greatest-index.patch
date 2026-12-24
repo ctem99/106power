@@ -1,0 +1,61 @@
+r300: the greatest index is that of a vertex within its buffers
+
+VAP_VF_MAX_VTX_INDX got one more where a buffer's size is a multiple of the stride, and after a positive index bias as many
+more as the arrays begin later. Linux's kernel mostly does not see it, for its buffers are of whole pages. RadeonAccel.kext
+refuses such a draw.
+SPDX-License-Identifier: MIT
+
+--- a/src/gallium/drivers/r300/r300_render.c
++++ b/src/gallium/drivers/r300/r300_render.c
+@@ -618,6 +618,7 @@
+                             count > 65536;
+     unsigned short_count;
+     int buffer_offset = 0, index_offset = 0; /* for index bias emulation */
++    unsigned max_index;
+     uint16_t indices3[3];
+     const uint8_t *local_ptr = info->index.user;
+ 
+@@ -625,6 +626,11 @@
+         r300_split_index_bias(r300, draw->index_bias, &buffer_offset,
+                               &index_offset);
+     }
++
++    /* The arrays begin buffer_offset vertices further on, and end where they did. */
++    if (buffer_offset > 0 && (unsigned)buffer_offset > info->max_index)
++        return;
++    max_index = MIN2(info->max_index - buffer_offset, 0xffffff);
+ 
+     r300_translate_index_buffer(r300, info, &indexBuffer,
+                                 &indexSize, index_offset, &start, count, &local_ptr);
+@@ -670,7 +676,7 @@
+ 
+     if (alt_num_verts || count <= 65535) {
+         r300_emit_draw_elements(r300, indexBuffer, indexSize,
+-                                info->max_index, info->mode, start, count,
++                                max_index, info->mode, start, count,
+                                 indices3);
+     } else {
+         do {
+@@ -681,7 +687,7 @@
+             short_count = MIN2(count, 65532);
+ 
+             r300_emit_draw_elements(r300, indexBuffer, indexSize,
+-                                     info->max_index,
++                                     max_index,
+                                      info->mode, start, short_count, indices3);
+ 
+             start += short_count;
+@@ -796,6 +802,13 @@
+       /* Subtract src_offset. */
+       value = velems[i].src_offset;
+       if (value >= size) {
++         return 0;
++      }
++      size -= value;
++
++      /* Subtract the last vertex, which has to be in the buffer as a whole. */
++      value = r300->velems->format_size[i];
++      if (value > size) {
+          return 0;
+       }
+       size -= value;
