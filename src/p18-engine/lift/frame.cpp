@@ -9,6 +9,7 @@
 #include "lift.h"
 
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/MDBuilder.h>
 #include <llvm/Support/ErrorHandling.h>
 
 #include <bitset>
@@ -77,7 +78,11 @@ void frame::fill() {
 frame::frame(llvm::Module &m, const options &o, const std::string &name, const code &c, u64 entry)
     : ir(m.getContext()), opt(o), module(m), source(c), xmm_type(llvm::FixedVectorType::get(ir.getInt64Ty(), 2)) {
     llvm::FunctionType *type = llvm::FunctionType::get(ir.getInt64Ty(), {ir.getPtrTy()}, false);
-    function = llvm::Function::Create(type, llvm::Function::ExternalLinkage, name, m);
+    function = llvm::cast<llvm::Function>(m.getOrInsertFunction(name, type).getCallee());       // a call may have named it
+    if (!function->empty())
+        llvm::report_fatal_error("two regions of one name");
+    // weak: LLVM draws nothing from its body for a region that calls it, since it can be dropped and replaced at run time
+    function->setLinkage(llvm::Function::WeakAnyLinkage);
     function->addFnAttr(llvm::Attribute::NoUnwind);
     block_of_state = function->getArg(0);            // not noalias: a fault reads the block in the middle of an access
     llvm::FunctionType *mark = llvm::FunctionType::get(ir.getVoidTy(), false);
@@ -128,6 +133,8 @@ frame::frame(llvm::Module &m, const options &o, const std::string &name, const c
                 break;
             }
             at = next;
+            if (!ended)
+                came_from.emplace(next, pc);
             if (!ended && blocks.count(at)) {
                 ir.CreateBr(blocks[at]);
                 break;
@@ -144,8 +151,24 @@ llvm::BasicBlock *frame::block(u64 at) {
     if (!b) {
         b = new_block();
         waiting.push_back(at);
+        if (blocks.size() > 1)                           // all but the entry
+            came_from.emplace(at, pc);
     }
     return b;
+}
+
+const u8 *frame::guest_bytes(u64 at, u64 count) const {
+    u64 offset = at - source.address;
+    return offset <= source.length && count <= source.length - offset ? source.bytes + offset : nullptr;
+}
+
+bool frame::before(u64 at, u64 *from, insn *i) const {
+    auto found = came_from.find(at);
+    if (found == came_from.end())
+        return false;
+    *from = found->second;
+    decode(guest_bytes(*from, 1), u32(source.length - (*from - source.address)), opt.guest, i);
+    return true;
 }
 
 void frame::finish() {
@@ -447,6 +470,95 @@ void frame::branch(Value *taken, u64 target) {
 void frame::leave(Value *target) {
     boundary();
     ir.CreateRet(target);
+    ended = true;
+}
+
+void frame::jump(Value *target, llvm::ArrayRef<u64> known) {
+    llvm::BasicBlock *other = new_block();
+    llvm::SwitchInst *to = ir.CreateSwitch(target, other, u32(known.size()));
+    for (u64 k : known)
+        to->addCase(number(64, k), block(k));
+    ir.SetInsertPoint(other);
+    leave(target);
+}
+
+// The host address of the region at a guest address: the thread's table (state.h `lookup`), else what p18_find says.
+Value *frame::region_at(Value *at) {
+    llvm::Type *pointer = ir.getPtrTy(), *byte = ir.getInt8Ty();
+    llvm::BasicBlock *missed = new_block(), *found = new_block();
+    static_assert(lookup_entries == 1 << 16 && sizeof(lookup_entry) == 16);
+    Value *place = ir.CreateShl(ir.CreateAnd(at, number(64, lookup_entries - 1)), 4);
+    Value *entry = ir.CreateInBoundsGEP(byte, field(offsetof(state, lookup), pointer), place);
+    Value *whose = ir.CreateAlignedLoad(ir.getInt64Ty(), entry, llvm::Align(8));
+    Value *there = ir.CreateAlignedLoad(pointer, ir.CreateInBoundsGEP(byte, entry, number(64, offsetof(lookup_entry, code))), llvm::Align(8));
+    llvm::BasicBlock *here = ir.GetInsertBlock();
+    ir.CreateCondBr(ir.CreateICmpEQ(whose, at), found, missed, llvm::MDBuilder(ir.getContext()).createLikelyBranchWeights());
+    ir.SetInsertPoint(missed);
+    llvm::FunctionType *type = llvm::FunctionType::get(pointer, {pointer, ir.getInt64Ty()}, false);
+    llvm::CallInst *made = ir.CreateCall(module.getOrInsertFunction("p18_find", type), {block_of_state, at});
+    made->setDoesNotThrow();
+    ir.CreateBr(found);
+    ir.SetInsertPoint(found);
+    llvm::PHINode *code = ir.CreatePHI(pointer, 2);
+    code->addIncoming(there, here);
+    code->addIncoming(made, missed);
+    return code;
+}
+
+void frame::call_region(Value *target, Value *sp) {
+    llvm::Type *i64 = ir.getInt64Ty();
+    llvm::FunctionType *type = function->getFunctionType();
+    llvm::MDNode *likely = llvm::MDBuilder(ir.getContext()).createLikelyBranchWeights();
+    llvm::MDNode *unlikely = llvm::MDBuilder(ir.getContext()).createUnlikelyBranchWeights();
+    llvm::BasicBlock *full = new_block(), *room = new_block(), *look = new_block(), *came = new_block(), *elsewhere = new_block(),
+                     *gone = new_block(), *back = new_block();
+    boundary();
+    // no room left on the host's stack: nothing on it is needed, the runtime starts it again and goes on at `target`
+    Value *r1 = ir.CreateIntrinsic(llvm::Intrinsic::read_register, {i64},
+                                   {llvm::MetadataAsValue::get(ir.getContext(), llvm::MDNode::get(ir.getContext(), llvm::MDString::get(ir.getContext(), "r1")))});
+    ir.CreateCondBr(ir.CreateICmpULT(r1, field(offsetof(state, host_stack_limit), i64)), full, room, unlikely);
+    ir.SetInsertPoint(full);
+    llvm::FunctionType *drop = llvm::FunctionType::get(ir.getVoidTy(), {ir.getPtrTy(), i64}, false);
+    llvm::CallInst *dropped = ir.CreateCall(module.getOrInsertFunction("p18_drop_stack", drop), {block_of_state, target});
+    dropped->setDoesNotThrow();
+    dropped->setDoesNotReturn();
+    ir.CreateUnreachable();
+
+    ir.SetInsertPoint(came);
+    llvm::PHINode *at = ir.CreatePHI(i64, 2);
+    ir.SetInsertPoint(look);
+    llvm::PHINode *wanted = ir.CreatePHI(i64, 2);
+    auto run = [&](llvm::FunctionCallee region) {
+        llvm::CallInst *c = ir.CreateCall(region, {block_of_state});
+        c->setDoesNotThrow();
+        at->addIncoming(c, ir.GetInsertBlock());
+        ir.CreateBr(came);
+    };
+    run({type, region_at(wanted)});
+
+    ir.SetInsertPoint(room);
+    std::string name;
+    if (const auto *fixed = llvm::dyn_cast<llvm::ConstantInt>(target); fixed && opt.region)
+        name = opt.region(fixed->getZExtValue());
+    if (name.empty()) {
+        wanted->addIncoming(target, room);
+        ir.CreateBr(look);
+    } else {
+        run(module.getOrInsertFunction(name, type));
+    }
+
+    ir.SetInsertPoint(came);
+    ir.CreateCondBr(ir.CreateICmpEQ(at, number(64, next)), back, elsewhere, likely);
+    // Somewhere else: with its return address still on the stack the called code has jumped, and is gone on with from here;
+    // else the program has left this call for good, and whoever called this region sees to it.
+    ir.SetInsertPoint(elsewhere);
+    wanted->addIncoming(at, elsewhere);
+    ir.CreateCondBr(ir.CreateICmpULT(field(slot_offset(4), i64), sp), look, gone);
+    ir.SetInsertPoint(gone);
+    ir.CreateRet(at);
+    ir.SetInsertPoint(back);
+    fill();
+    ir.CreateBr(block(next));
     ended = true;
 }
 

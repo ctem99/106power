@@ -12,17 +12,35 @@ struct bench_code {
     const region *regions;                           // for each byte of the code the region that begins there, or 0
 };
 
+static lookup_entry table[lookup_entries];
+constexpr u64 stack_room = 0x8000;                   // half of what run8 gives a routine
+
 extern "C" {
 
-// scratch[0]: what ends the case, as the bench writes it
+// scratch[0]: what ends the case, as the bench writes it; [1]: the bench_code; [2]: where to go on; [3]: p18_bench_run's
+// __builtin_setjmp buffer
+[[noreturn, gnu::noinline]] void p18_drop_stack(state *s, u64 address) {
+    s->scratch[2] = address;
+    __builtin_longjmp(reinterpret_cast<void **>(s->scratch[3]), 1);
+}
+
+region p18_find(state *s, u64 address) {
+    const bench_code *code = reinterpret_cast<const bench_code *>(s->scratch[1]);
+    if (address - code->address >= code->length || !code->regions[address - code->address])
+        p18_drop_stack(s, address);
+    lookup_entry &e = table[address % lookup_entries];
+    e = {address, code->regions[address - code->address]};
+    return e.code;
+}
+
 u64 p18_trap(state *s, u64 vector, u64) {
     s->scratch[0] = P18_EXCEPTION(vector);
-    return s->rip;
+    p18_drop_stack(s, s->rip);
 }
 
 u64 p18_untranslated(state *s) {
     s->scratch[0] = P18_NOT_TRANSLATED;
-    return s->rip;
+    p18_drop_stack(s, s->rip);
 }
 
 [[gnu::noinline]] void p18_bench_run(p18_state *b, const bench_code *code) {
@@ -56,6 +74,16 @@ u64 p18_untranslated(state *s) {
         b->exception = P18_NOT_TRANSLATED;
         return;
     }
+    void *buffer[5];
+    s.scratch[1] = reinterpret_cast<u64>(code);
+    s.scratch[3] = reinterpret_cast<u64>(buffer);
+    s.lookup = reinterpret_cast<u64>(table);
+    s.host_stack_limit = reinterpret_cast<u64>(__builtin_frame_address(0)) - stack_room;
+    for (u64 k = 0; k < code->length; k++)           // the case before had other code there
+        table[(code->address + k) % lookup_entries].address = code->address + k + 1;
+    table[0].address = 1;
+    if (__builtin_setjmp(buffer))
+        rip = s.scratch[2];
     while (rip - code->address < code->length && !s.scratch[0]) {
         s.rip = rip;
         region r = code->regions[rip - code->address];

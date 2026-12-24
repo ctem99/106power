@@ -90,6 +90,7 @@ int main(int argc, char **argv) {
         insn first;
         decode(code, length, opt.guest, &first);
         bool one = first.exception != more_bytes && (first.length == length || first.length == 0) && first.family != family_control;
+        opt.region = [&](u64 at) { return at - address < length ? name + "_" + std::to_string(at - address) : std::string(); };
         std::vector<llvm::Constant *> regions;
         std::string lacks;
         for (u32 at = 0; at < length; at++) {
