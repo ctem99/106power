@@ -4,10 +4,11 @@
 # what is made is an overlay of it, work/p36/leopard-10.5.8-<sum of profile.sh>.qcow2 of the main checkout, read-only: boot
 # overlays of it. One that is there already is taken as it is; an older profile's is left.
 # With --kernel64 it is the disk for the 64-bit kernel: src/p20-kextd's kextd, kextload, kextunload and kextstat take the place
-# of Mac OS X's own, which that kernel does not answer; work/p36/leopard-10.5.8-64-<sum of profile.sh and of the programs' sources>-<sum of
-# the kexts>.qcow2. The kexts are those Leopard's programs load by their path in /System/Library/Extensions (extensions below), where
-# Apple's have no code for that kernel. <folder> is what src/p20-xnu/drivers.sh made: they are taken from there, and from its System.kext
-# the library com.apple.kpi.private, which kextload looks for on the disk and Leopard does not have.
+# of Mac OS X's own, which that kernel does not answer, and kextd's service gets the port over which that kernel asks it (service
+# below); work/p36/leopard-10.5.8-64-<sum of profile.sh, of the programs' sources and of that change>-<sum of the kexts>.qcow2. The
+# kexts are those Leopard's programs load by their path in /System/Library/Extensions (extensions below), where Apple's have no code
+# for that kernel. <folder> is what src/p20-xnu/drivers.sh made: they are taken from there, and from its System.kext the library
+# com.apple.kpi.private, which kextload looks for on the disk and Leopard does not have.
 # Usage: src/p36-leopard/disk.sh [--kernel64 <folder>]
 #   prints the path of the disk and nothing else on stdout; about five minutes the first time
 # Record: runs/P2/leopard-10.5.8-profile/<UTC time>/ (run.sh's), with ssh.txt.
@@ -22,7 +23,14 @@ main=$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-d
 profile=$here/profile.sh
 disk=$main/work/p36/leopard-10.5.8-$(shasum -a 256 "$profile" | cut -c1-12).qcow2
 kextd=$here/../p20-kextd
-[ -z "$programs" ] || disk=$main/work/p36/leopard-10.5.8-64-$(cat "$profile" "$kextd/build.sh" "$kextd"/*.c "$kextd"/patches/*.patch | shasum -a 256 | cut -c1-12).qcow2
+# The guest's own com.apple.kextd.plist is edited: xnu-1504 asks for a kext that matches a device over host special port 15
+# (osfmk/mach/host_special_ports.h, HOST_KEXTD_PORT), and launchd sets that port only for a service whose entry names it.
+daemon=/System/Library/LaunchDaemons/com.apple.kextd.plist
+entry=:MachServices:com.apple.KernelExtensionServer
+service="for c in \"Delete $entry\" \"Add $entry dict\" \"Add $entry:HostSpecialPort integer 15\"; do
+    /usr/libexec/PlistBuddy -c \"\$c\" $daemon || exit 1; done && chown root:wheel $daemon && chmod 644 $daemon &&
+    ls -l $daemon && /usr/libexec/PlistBuddy -c Print $daemon"
+[ -z "$programs" ] || disk=$main/work/p36/leopard-10.5.8-64-$({ cat "$profile" "$kextd/build.sh" "$kextd"/*.c "$kextd"/patches/*.patch; echo "$service"; } | shasum -a 256 | cut -c1-12).qcow2
 fail() { echo "disk: $*" >&2; exit 1; }
 if [ -n "$programs" ]; then
   extensions+=(System.kext/PlugIns/Private.kext)
@@ -49,7 +57,7 @@ if [ -n "$programs" ]; then
   "$kextd/build.sh" "$main/work/p20-kextd" >&2 || fail "the programs are not built"
   cp "$main"/work/p20-kextd/bin/* "$tmp/new/"
   put="$put && install -o root -g wheel -m 555 kextd /usr/libexec/ && install -o root -g wheel -m 555 kextload kextunload /sbin/ &&
-    install -o root -g wheel -m 555 kextstat /usr/sbin/"
+    install -o root -g wheel -m 555 kextstat /usr/sbin/ && $service"
 fi
 if [ -n "$programs" ]; then      # the folder's new date makes kextd read it again
   mkdir "$tmp/new/Extensions"
@@ -83,6 +91,7 @@ if [ -n "$programs" ]; then
   arrived "$tmp/new/kextload" /sbin/kextload
   arrived "$tmp/new/kextunload" /sbin/kextunload
   arrived "$tmp/new/kextstat" /usr/sbin/kextstat
+  grep -q '^ *HostSpecialPort = 15$' "$record/ssh.txt" || fail "kextd's service has no host port: $record/ssh.txt"
   while read -r f; do arrived "$kexts/$f" "$f"; done <<< "$files"
 fi
 guest 'sudo -k; sudo -S -p "" shutdown -h now' < "$tmp/secret" >> "$record/ssh.txt" 2>&1 || true
