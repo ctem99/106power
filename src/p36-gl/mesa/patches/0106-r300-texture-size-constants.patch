@@ -1,0 +1,34 @@
+r300: the constants of a texture's size go with every new texture
+
+A fragment program that reads a rectangle texture scales the coordinates with a constant made of the texture's size. It was sent
+again only when the new texture's sides are no powers of two. A rectangle texture of 64x64 drawn after one of 42x14 with the same
+program was so read with the scale of the smaller one.
+SPDX-License-Identifier: MIT
+
+--- a/src/gallium/drivers/r300/r300_state.c
++++ b/src/gallium/drivers/r300/r300_state.c
+@@ -1842,7 +1842,6 @@
+     struct r300_context* r300 = r300_context(pipe);
+     struct r300_textures_state* state =
+         (struct r300_textures_state*)r300->textures_state.state;
+-    struct r300_resource *texture;
+     unsigned i, real_num_views = 0, view_index = 0;
+     unsigned tex_units = r300->screen->caps.num_tex_units;
+     bool dirty_tex = false;
+@@ -1871,12 +1870,10 @@
+         /* A new sampler view (= texture)... */
+         dirty_tex = true;
+ 
+-        /* Set the texrect factor in the fragment shader.
+-             * Needed for RECT and NPOT fallback. */
+-        texture = r300_resource(views[i]->texture);
+-        if (texture->tex.is_npot) {
+-            r300_mark_atom_dirty(r300, &r300->fs_rc_constant_state);
+-        }
++        /* Set the texrect factor in the fragment shader.  Needed for RECT
++         * and NPOT fallback, and for a POT texture after one that is not:
++         * the factor in the registers is the last texture's. */
++        r300_mark_atom_dirty(r300, &r300->fs_rc_constant_state);
+ 
+         state->sampler_views[i]->texcache_region =
+                 r300_assign_texture_cache_region(view_index, real_num_views);
