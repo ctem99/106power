@@ -1,0 +1,26 @@
+hw.l2settings and hw.l3settings are ints to a program, as their type says. They are kept in longs, of 64 bits here, and the whole
+long was given: a program that has room for an int got an error and the upper half.
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -298,11 +298,19 @@
+ 	case HW_L2SETTINGS:
+ 		if (cpu_info.l2_cache_size == 0xFFFFFFFF)
+ 			return(EINVAL);
+-		return(SYSCTL_RETURN(req, cpu_info.l2_settings));
++		{
++		int settings = (int)cpu_info.l2_settings;
++
++		return(SYSCTL_RETURN(req, settings));
++		}
+ 	case HW_L3SETTINGS:
+ 		if (cpu_info.l3_cache_size == 0xFFFFFFFF)
+ 			return(EINVAL);
+-		return(SYSCTL_RETURN(req, cpu_info.l3_settings));
++		{
++		int settings = (int)cpu_info.l3_settings;
++
++		return(SYSCTL_RETURN(req, settings));
++		}
+ 	default:
+ 		return(ENOTSUP);
+ 	}
