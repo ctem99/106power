@@ -14,9 +14,6 @@ OSDefineMetaClassAndStructors(org_106power_AccelSurfaceClient, IOUserClient)
 
 enum { kMode = kIOAccelSurfaceModeWindowedBit | kIOAccelSurfaceModeColorDepth8888, kMaxVisible = 8192 };
 
-/* the window server's own surface: the whole screen, drawn on as it is scanned out; it has a shape and no store */
-enum { kScreenSurface = 1 };
-
 void org_106power_AccelSurface::free()
 {
 	if (visible)
@@ -101,7 +98,7 @@ IOReturn org_106power_Accel::shapeSurface(org_106power_AccelSurface *surface, co
 		}
 	}
 	IOLockLock(fSurfaceLock);
-	if (surface->window == kScreenSurface) {
+	if (surface->window == kAccelScreenSurface) {
 		surface->width = region->bounds.w;
 		surface->height = region->bounds.h;
 	} else if (!surface->store || surface->width != (UInt32)region->bounds.w || surface->height != (UInt32)region->bounds.h) {
@@ -162,7 +159,7 @@ IOReturn org_106power_Accel::flushSurface(org_106power_AccelSurface *surface)
 	AccelRect all, *rects, *cut;
 	AccelPixels pixels;
 
-	if (surface->window == kScreenSurface)
+	if (surface->window == kAccelScreenSurface)
 		return kIOReturnSuccess;
 	if (!screen(&pixels, &width, &height))
 		return kIOReturnNotReady;
@@ -768,7 +765,7 @@ IOReturn org_106power_AccelSurfaceClient::externalMethod(uint32_t selector, IOEx
 	case kIOAccelSurfaceSetShapeBacking:
 	case kIOAccelSurfaceSetShapeBackingAndLength:
 		backed = a->scalarInput[2] != 0;	/* without one it is a shape */
-		if (backed && fSurface->window == kScreenSurface)
+		if (backed && fSurface->window == kAccelScreenSurface)
 			break;
 	case kIOAccelSurfaceSetShape:
 		if (a->scalarInput[1])

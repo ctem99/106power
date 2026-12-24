@@ -1,9 +1,10 @@
 /*
  * The 2D plug-in of the accelerator: the CFPlugIn that Mac OS X loads for a frame buffer whose IOCFPlugInTypes names it. The
  * window server asks its IOGraphicsAcceleratorInterface for routines that fill and copy the screen; they hand their rectangles
- * to the card through the user client (AccelUser.h). A region of the screen can also be copied into a surface: the window server
- * has one per display for what is on the screen (IOFBBlitSurfaceCopy of IOKit). Nothing else is drawn on; windows' surfaces have
- * a user client of their own (AccelSurface.h).
+ * to the card through the user client (AccelUser.h). A region of the screen can also be copied into a surface
+ * (IOFBBlitSurfaceCopy of IOKit). While OpenGL composes the screen, the window server moves windows by it: into the surface that
+ * is the screen itself, shaped to the box that is about to change. Nothing else is drawn on; windows' surfaces have a user
+ * client of their own (AccelSurface.h).
  *
  * The card's fills and copies are queued, not waited for: Flush, Synchronize and WaitComplete wait for the last one. When the
  * card refuses one, the error is kept and returned from then on until Reset; the processor never draws in its place, since the
@@ -166,6 +167,15 @@ static IOReturn getStore(struct accelerator *me, SInt32 window, struct AccelUser
 	return IOConnectCallMethod(me->connection, kAccelSurfaceBuffer, &in, 1, NULL, 0, NULL, NULL, store, &size);
 }
 
+/* where the window server's own surface lies on the screen */
+static IOReturn getPlace(struct accelerator *me, struct AccelUserPlace *place)
+{
+	uint64_t in = kAccelScreenSurface;
+	size_t size = sizeof(*place);
+
+	return IOConnectCallMethod(me->connection, kAccelSurfacePlace, &in, 1, NULL, 0, NULL, NULL, place, &size);
+}
+
 static void freeStore(struct accelerator *me, const struct AccelUserSurface *store)
 {
 	uint64_t in = store->handle;
@@ -273,7 +283,9 @@ static IOReturn copyRegion(void *self, IOOptionBits options, IOBlitType type, IO
 	struct accelerator *me = self;
 	IOBlitCopyRegion *request = (IOBlitCopyRegion *)operation;
 	IOAccelDeviceRegion *region = request ? request->region : NULL;
+	struct AccelUserPlace place;
 	struct copy copy;
+	IOReturn result;
 	SInt32 dx, dy;
 	UInt32 count, first, end, i;
 
@@ -283,10 +295,17 @@ static IOReturn copyRegion(void *self, IOOptionBits options, IOBlitType type, IO
 		return kIOReturnUnsupported;
 	dx = request->deltaX - region->bounds.x;
 	dy = request->deltaY - region->bounds.y;
+	if (me->target == kAccelScreenSurface) {
+		result = getPlace(me, &place);
+		if (result != kIOReturnSuccess)
+			return result;
+		dx += place.screenX;
+		dy += place.screenY;
+	}
 	memset(&copy.head, 0, sizeof(copy.head));
 	copy.head.moveX = -dx;
 	copy.head.moveY = -dy;
-	if (me->target)
+	if (me->target && me->target != kAccelScreenSurface)
 		return copyToSurface(me, &copy, region);
 	count = region->num_rects;
 	if (!count)
@@ -420,6 +439,7 @@ static IOReturn allocateSurface(void *self, IOOptionBits options, IOBlitSurface 
 {
 	struct accelerator *me = self;
 	struct AccelUserSurface store;
+	struct AccelUserPlace place;
 	SInt32 window = (SInt32)(intptr_t)cgsSurfaceID;
 	IOReturn result;
 
@@ -428,10 +448,19 @@ static IOReturn allocateSurface(void *self, IOOptionBits options, IOBlitSurface 
 	surface->interfaceRef = NULL;
 	if (options != kIOBlitHasCGSSurface)
 		return kIOReturnUnsupported;
-	result = getStore(me, window, &store);
-	if (result != kIOReturnSuccess)
-		return result;
-	freeStore(me, &store);
+	if (window == kAccelScreenSurface) {
+		result = getPlace(me, &place);
+		if (result != kIOReturnSuccess)
+			return result;
+		store.width = place.width;
+		store.height = place.height;
+		store.pitch = 0;		/* no memory of its own */
+	} else {
+		result = getStore(me, window, &store);
+		if (result != kIOReturnSuccess)
+			return result;
+		freeStore(me, &store);
+	}
 	surface->size.x = surface->size.y = 0;
 	surface->size.width = store.width;
 	surface->size.height = store.height;

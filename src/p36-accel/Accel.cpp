@@ -88,7 +88,7 @@ void org_106power_Accel::stop(IOService *provider)
 	}
 	fFramebuffer = 0;
 	if (fChipStarted) {
-		(void)wait(fChip->emitted(), kHungMilliseconds);
+		(void)wait(fChip->emitted(), kUntilHung);
 		/* from here on the card reads and writes no system memory, so also what it hung on can go */
 		fChip->stop();
 		fChipStarted = false;
@@ -317,7 +317,7 @@ org_106power_AccelBuffer *org_106power_Accel::allocateLocked(UInt32 domain, UInt
 		UInt32 last;
 
 		/* what waits for the card may be what is missing */
-		if (!fWaiting || finishLocked(&last) != kIOReturnSuccess || wait(last, kHungMilliseconds) != kIOReturnSuccess) {
+		if (!fWaiting || finishLocked(&last) != kIOReturnSuccess || wait(last, kUntilHung) != kIOReturnSuccess) {
 			buffer->release();
 			return 0;
 		}
@@ -483,8 +483,8 @@ IOReturn org_106power_Accel::wait(UInt32 fence, UInt32 milliseconds)
 		spent /= 1000000;
 		if (newest != last) {
 			last = newest;
-			still = (UInt32)spent;
-		} else if (spent - still > kHungMilliseconds) {
+			still = 0;
+		} else if (++still > kHungLooks) {
 			fHung = true;
 			LOG("the card hangs: fence %lu asked for, %lu came back", (unsigned long)fence, (unsigned long)newest);
 			return kIOReturnNotResponding;
@@ -689,7 +689,7 @@ IOReturn org_106power_Accel::submit(UInt32 *words, UInt32 count, org_106power_Ac
 	if (fHung || fStopping)
 		result = kIOReturnNotResponding;
 	else
-		result = wait(fSlotFence[slot], 2 * kHungMilliseconds);
+		result = wait(fSlotFence[slot], kUntilHung);
 	if (result == kIOReturnSuccess) {
 		bcopy(words, (UInt8 *)fSlotBuffer->memory->bytes() + slot * kSlotBytes, count * 4);
 		OSSynchronizeIO();
@@ -744,7 +744,7 @@ bool org_106power_Accel::checkEngine()
 		if (result == kIOReturnSuccess)
 			result = finishLocked(&fence);
 		if (result == kIOReturnSuccess)
-			result = wait(fence, kHungMilliseconds);
+			result = wait(fence, kUntilHung);
 		video->fence = fChip->emitted();
 	}
 	if (result == kIOReturnSuccess)

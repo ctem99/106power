@@ -116,7 +116,12 @@ public:
 		kSlots = 16,
 		kSlotBytes = 65536,
 		kSlotWords = kSlotBytes / 4,
-		kHungMilliseconds = 10000
+		/*
+		 * The card hangs when no fence comes back while wait() looks so often, a millisecond or more apart. Looks and not the
+		 * clock: on an emulator that is kept from running, the clock goes on without the card.
+		 */
+		kHungLooks = 10000,
+		kUntilHung = 0xffffffff		/* as wait()'s milliseconds: until the fence is back or the card hangs */
 	};
 
 private:

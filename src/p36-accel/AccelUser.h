@@ -100,6 +100,9 @@ struct AccelUserCopy {
 
 enum { kAccelMaxRects = 128, kAccelMaxBuffers = 1024, kAccelPlaceRects = 256 };
 
+/* the window server's own surface: a part of the screen, drawn on as it is scanned out; it has a place and no store */
+enum { kAccelScreenSurface = 1 };
+
 struct AccelUserSurface {
 	uint32_t handle;
 	uint32_t width, height, pitch, bytes;
