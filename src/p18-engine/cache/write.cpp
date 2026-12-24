@@ -17,7 +17,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "cache/folder.h"
 #include "cache/format.h"
+#include "cache/parts.h"
 #include "p18-version.h"
 #include "runtime/program.h"
 
@@ -291,7 +293,7 @@ std::string write_file(const std::string &path, llvm::StringRef bytes) {
 }
 
 std::string in_folder(const options &opt, const std::string &path, const std::string &kept, const std::string &translator,
-                      unsigned parts, const std::string &folder) {
+                      unsigned at_once, const std::string &folder) {
     llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> read = llvm::MemoryBuffer::getFile(path, false, false, true);
     if (!read)
         return path + " cannot be read: " + read.getError().message();
@@ -306,28 +308,21 @@ std::string in_folder(const options &opt, const std::string &path, const std::st
         if (const std::string wrong = write_file(name, bytes); !wrong.empty())
             return wrong;
     const std::string order = opt.order == order::sao ? "sao" : opt.order == order::barrier_strict ? "barrier-strict" : "barrier";
+    part_work work{translator, {"--order", order}, copy, folder, 0, at_once};
+    if (opt.little)
+        work.options.push_back("--little");
+    for (const elf_segment &s : program.segments)
+        if (s.run)
+            work.code += s.bytes.size();
     std::vector<std::string> objects;
-    std::vector<llvm::sys::ProcessInfo> running;
-    std::string wrong;
-    for (unsigned k = 1; k <= parts && wrong.empty(); k++) {
-        objects.push_back(folder + "/" + to_string(k) + ".o");
-        const std::string part = to_string(k) + "/" + to_string(parts);
-        std::vector<llvm::StringRef> words = {translator, "--entries", "--order", order, "--part", part, copy, objects.back()};
-        if (opt.little)
-            words.push_back("--little");
-        running.push_back(llvm::sys::ExecuteNoWait(translator, words, std::nullopt, {}, 0, &wrong));
-    }
-    bool made = wrong.empty();
-    for (const llvm::sys::ProcessInfo &p : running)
-        if (p.Pid != llvm::sys::ProcessInfo::InvalidPid)
-            made = llvm::sys::Wait(p, std::nullopt).ReturnCode == 0 && made;
-    if (!made)
-        return path + " is not translated: " + (wrong.empty() ? "a part of it failed" : wrong);
+    if (const std::string why = make_parts(work, &objects); !why.empty())
+        return path + " is not translated: " + why;
 
     // -Bsymbolic: regions call each other directly; what stays open is the runtime's
     std::vector<llvm::StringRef> words = {P18_LINKER, "-m", opt.little ? "elf64lppc" : "elf64ppc", "-shared", "-Bsymbolic", "-z", "now",
                                           "-z", "noexecstack", "--hash-style=sysv", "-T", layout, "-o", joined};
     words.insert(words.end(), objects.begin(), objects.end());
+    std::string wrong;
     if (llvm::sys::ExecuteAndWait(P18_LINKER, words, std::nullopt, {}, 0, 0, &wrong))
         return path + ": the parts are not linked by " P18_LINKER + (wrong.empty() ? "" : ": " + wrong);
     read = llvm::MemoryBuffer::getFile(joined, false, false);
@@ -353,15 +348,16 @@ std::string in_folder(const options &opt, const std::string &path, const std::st
 
 }  // namespace
 
-std::string make_kept(const options &opt, const std::string &path, const std::string &kept, const std::string &translator, unsigned parts) {
+std::string make_kept(const options &opt, const std::string &path, const std::string &kept, const std::string &translator, unsigned at_once) {
     if (const llvm::StringRef parent = llvm::sys::path::parent_path(kept); !parent.empty())
         if (const std::error_code error = llvm::sys::fs::create_directories(parent, true, llvm::sys::fs::perms(0755)))
             return parent.str() + " cannot be made: " + error.message();
-    std::string folder = kept + ".XXXXXX";
-    if (!mkdtemp(folder.data()))
-        return folder + " cannot be made: " + std::strerror(errno);
-    const std::string wrong = in_folder(opt, path, kept, translator, parts, folder);
-    llvm::sys::fs::remove_directories(folder);
+    remove_stopped(kept);
+    work_folder folder;
+    std::string wrong = folder.make(kept);
+    if (wrong.empty())
+        wrong = in_folder(opt, path, kept, translator, at_once, folder.path);
+    remove_stopped(kept);                             // one that was stopped a moment ago may only now have ended
     return wrong;
 }
 

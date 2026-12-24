@@ -10,13 +10,16 @@
 // Part 1 prints how many regions were made, each instruction that is not translated, where a program that comes to one ends,
 // and each indirect jump with no target known, which finds its target only if a region begins there.
 //
-// --kept: makes the file with which p18-run (cache/open.cpp) starts the program without translating it, in N parts at the
-// same time, 4 when not given, each a process with --entries: its object then has no copy of the program.
+// --kept: makes the file with which p18-run (cache/open.cpp) starts the program without translating it, in parts, each a
+// process with --entries: its object then has no copy of the program. As many parts are made at the same time as there are
+// processors and memory for (cache/parts.h), but no more than N. --maker: ends when the process of this number, which
+// started it, has ended.
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include "../cache/parts.h"
 #include "../cache/write.h"
 #include "translate.h"
 
@@ -32,7 +35,7 @@ int main(int argc, char **argv) {
     program_part part;
     std::vector<std::string> files;
     bool kept = false;
-    unsigned jobs = 4;
+    unsigned jobs = 0;
     for (int k = 1; k < argc; k++) {
         const std::string a = argv[k];
         if (a == "--little") {
@@ -49,6 +52,11 @@ int main(int argc, char **argv) {
             part.number--;
         } else if (a == "--entries") {
             part.entries = true;
+        } else if (a == "--maker" && k + 1 < argc) {
+            int maker;
+            if (llvm::StringRef(argv[++k]).getAsInteger(10, maker))
+                stop(std::string("no process: ") + argv[k]);
+            end_with(maker);
         } else if (a == "--kept") {
             kept = true;
         } else if (a == "--jobs" && k + 1 < argc) {

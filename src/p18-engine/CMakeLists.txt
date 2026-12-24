@@ -107,7 +107,8 @@ constexpr unsigned char engine_version[32] = {@version@};
     endif()
   endforeach()
 
-  add_executable(p18-program elf/main.cpp elf/elf.cpp elf/translate.cpp cache/write.cpp)
+  add_executable(p18-program elf/main.cpp elf/elf.cpp elf/translate.cpp cache/folder.cpp cache/machine.cpp cache/parts.cpp
+    cache/write.cpp)
   target_include_directories(p18-program PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/version)
   target_compile_options(p18-program PRIVATE -Wall -Wextra)
   target_link_libraries(p18-program PRIVATE p18_translate)

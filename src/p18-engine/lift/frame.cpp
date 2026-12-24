@@ -141,7 +141,8 @@ frame::frame(llvm::Module &m, const options &o, const std::string &name, const c
             }
         }
     }
-    finish();
+    if (!opt.only_search)
+        finish();
 }
 
 // The block that begins at a guest address; made and put on the list when there is none. A jump into the middle of an
