@@ -1,7 +1,7 @@
 #!/bin/bash
 # P6: makes work/p6-root/root.img, the root volume that goes beside the kernel as a memory disk (rd=md0 -s): one HFS+
 # volume, no partition map, with what src/p6-root/files.txt lists, taken from the PowerDarwin guest.
-#   usage: mkroot.sh [--commands | --vectors | --remap | --dcbz | --state | --shell]
+#   usage: mkroot.sh [--commands | --vectors | --remap | --dcbz | --state | --shell | --network]
 #   guest     src/p2-guests/run.sh --machine mac99, an overlay on work/p2-guests/powerdarwin-9L30-1.qcow2 and as second
 #             disk one on a blank raw image of SIZE bytes; the work is done over ssh, so that HFS+, owners and modes are
 #             the guest's own
@@ -27,7 +27,10 @@
 # --state makes work/p6-root/root-state.img so, with those of state/: what a program finds of its registers (tests/p6/thread_state.sh).
 # --shell makes work/p6-root/root-shell.img so, with those of shell/: commands/'s and cksum, for commands typed at the prompt
 # (tests/p20/shell64.sh).
-# A program whose name ends in 64 is compiled for ppc64, any other for ppc.
+# --network makes work/p6-root/root-network.img so, with those of network/: an interface's name and address, and files over TCP
+# (tests/p20/network64.sh).
+# A program whose name ends in 64 is compiled for ppc64, any other for ppc. A first line "/* gcc: ... */" has
+# further arguments for the compiler.
 # In the guest root.img's own files are compared before and after; the volume holds these and nothing more, every library the
 # new programs name is there, and fsck_hfs finds nothing.
 # The record is runs/P6/mkroot/<UTC time>/: run.sh's, with listing.txt (what is in the volume) and fill.txt (what the guest
@@ -57,7 +60,8 @@ case $#,${1:-} in
   1,--dcbz) commands=$here/dcbz out=$main/work/p6-root/root-dcbz.img ;;
   1,--state) commands=$here/state out=$main/work/p6-root/root-state.img ;;
   1,--shell) commands=$here/shell out=$main/work/p6-root/root-shell.img ;;
-  *) echo "usage: $0 [--commands | --vectors | --remap | --dcbz | --state | --shell]" >&2; exit 2 ;;
+  1,--network) commands=$here/network out=$main/work/p6-root/root-network.img ;;
+  *) echo "usage: $0 [--commands | --vectors | --remap | --dcbz | --state | --shell | --network]" >&2; exit 2 ;;
 esac
 [ ! -e "$out" ] || die "$out is there already"
 for f in "$base" "$config"; do [ -r "$f" ] || die "cannot read $f (src/p2-guests/powerdarwin.sh makes it)"; done
@@ -146,7 +150,7 @@ if [ -d /tmp/commands ]; then
   mkdir -m 755 $vol/usr/local $vol/usr/local/bin
   for c in *.c; do
     case $c in *64.c) width="-m64 -static-libgcc" ;; *) width=-m32 ;; esac
-    gcc -O2 -Wall -Werror $width -o ${c%.c} $c
+    gcc -O2 -Wall -Werror $width -o ${c%.c} $c $(sed -n '1s,^/\* gcc: \(.*\) \*/$,\1,p' $c)
     cp ${c%.c} $vol/usr/local/bin/
   done
   cp /bin/sleep $vol/bin/

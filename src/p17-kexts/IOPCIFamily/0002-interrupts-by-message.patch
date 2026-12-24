@@ -1,0 +1,30 @@
+Interrupts by message on the 64-bit PowerPC kernel. The family has the code, but compiles it for Intel alone. A device gets a
+vector of IOPCIMessagedInterruptController after the line that the device tree gives it, so that a driver that asks for its
+interrupt 0 still gets the line. The message itself comes from the driver of the host bridge, by GetMessagedInterruptAddress.
+
+--- a/IOKit/pci/IOPCIPrivate.h
++++ b/IOKit/pci/IOPCIPrivate.h
+@@ -33,6 +33,9 @@
+ #define USE_IOPCICONFIGURATOR   1
+ #define USE_MSI                 1
+ #define USE_LEGACYINTS          1
++#elif defined(__LP64__)
++// the bridges of POWER8 give a device its message; the lines are in the device tree
++#define USE_MSI                 1
+ #endif
+ 
+ #if defined(__i386__) || defined(__x86_64__)
+--- a/IOPCIBridge.cpp
++++ b/IOPCIBridge.cpp
+@@ -372,6 +372,11 @@
+ 		// max per function is one
+ 		numVectors = 1;
+ 	} 
++#if defined(__ppc__) && defined(__LP64__)
++	// a bridge without one asks for no message, and its capability stays as it is
++	if (!numVectors)
++		return (kIOReturnSuccess);
++#endif
+     if (numVectors)
+     {
+         if (!_messagedInterruptsAllocator->allocate(numVectors, &rangeStart, numVectors))

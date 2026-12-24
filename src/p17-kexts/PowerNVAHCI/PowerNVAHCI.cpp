@@ -285,7 +285,8 @@ bool AHCIPort::connect(org_106power_PowerNVAHCI *itsController, int itsPort, UIn
     if (!until(AHCI_PREG_SSTS, AHCI_PREG_SSTS_DET, AHCI_PREG_SSTS_DET_DEV, 100))
         return false;
 
-    shared = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, bytes, 4096);
+    /* one piece of real memory: a command table is longer than a page, and QEMU refuses a list of pieces that is not in one */
+    shared = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 4096);
     sharedMap = controller->command(true);
     if (!shared || !sharedMap || sharedMap->setMemoryDescriptor(shared) != kIOReturnSuccess ||
         sharedMap->genIOVMSegments(&done, &piece, &count) != kIOReturnSuccess || count != 1 || piece.fLength != bytes) {

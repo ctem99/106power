@@ -34,6 +34,19 @@ private:
     UInt32 *table;				/* number to place + 1, 0 for empty; open addressing */
     UInt32 tableMask;
     IOCPUInterruptController *platformCPUs;
+#ifdef __LP64__
+    struct Messages { UInt32 first, count; UInt64 bridge; };	/* a bridge's interrupts by message: numbers in the machine */
+    enum { kMaxBridges = 32 };
+
+    Messages messages[kMaxBridges];
+    UInt32 bridgeCount;
+    IOInterruptController *volatile messaged;	/* IOPCIFamily's controller, which has the drivers' handlers */
+    const OSSymbol *opalCall;
+
+    void findMessages(void);
+    static bool messagedPublished(void *target, void *refCon, IOService *service);
+    bool handleMessage(UInt32 number);
+#endif
 
     bool findPresenters(IOService *provider);
     bool findSources(const OSSymbol *name);
