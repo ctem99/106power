@@ -59,8 +59,8 @@ index c83d0d3..8abb9e7 100644
  }
  
 +/*
-+ *	The tasks and the threads that memory is counted out for.  A process that does little takes some 150 KB of
-+ *	the kernel's memory, a thread some 25 KB, so that not a half of memory goes there when all of them are in use.
++ *	The tasks and the threads that memory is counted out for: one for each so many bytes, so that the counts
++ *	grow with memory.
 + *	COUNT_MAX keeps the ports, which are some for each, in an int.
 + */
 +#define TASK_MEMORY	(512 * 1024)
