@@ -175,6 +175,15 @@ static void freeStore(struct accelerator *me, const struct AccelUserSurface *sto
 
 /* blitters */
 
+enum { SOURCE_MASK = 0x7ffff000 };
+
+/* IOKit asks for a blitter once and also calls it for a copy from one surface to another (IOFBBlitSurfaceSurfaceCopy). */
+static int fromScreen(IOBlitSourceType sourceType)
+{
+	sourceType &= SOURCE_MASK;
+	return sourceType == kIOBlitSourceDefault || sourceType == kIOBlitSourceFramebuffer;
+}
+
 static IOReturn fillRects(void *self, IOOptionBits options, IOBlitType type, IOBlitSourceType sourceType,
 	IOBlitOperation *operation, void *source)
 {
@@ -270,6 +279,8 @@ static IOReturn copyRegion(void *self, IOOptionBits options, IOBlitType type, IO
 
 	if (!me || !me->width || !region)
 		return kIOReturnNotReady;
+	if (!fromScreen(sourceType))
+		return kIOReturnUnsupported;
 	dx = request->deltaX - region->bounds.x;
 	dy = request->deltaY - region->bounds.y;
 	memset(&copy.head, 0, sizeof(copy.head));
@@ -464,14 +475,12 @@ static IOReturn setDestination(void *self, IOOptionBits options, IOBlitSurface *
 
 static IOReturn getBlitter(void *self, IOOptionBits options, IOBlitType type, IOBlitSourceType sourceType, IOBlitterPtr *blitter)
 {
-	int screen;
+	int screen = fromScreen(sourceType);
 
 	if (!blitter)
 		return kIOReturnBadArgument;
-	sourceType &= 0x7ffff000;
-	screen = sourceType == kIOBlitSourceDefault || sourceType == kIOBlitSourceFramebuffer;
 	type &= kIOBlitTypeVerbMask;
-	if (type == kIOBlitTypeRects && sourceType == kIOBlitSourceSolid)
+	if (type == kIOBlitTypeRects && (sourceType & SOURCE_MASK) == kIOBlitSourceSolid)
 		*blitter = fillRects;
 	else if (type == kIOBlitTypeCopyRects && screen)
 		*blitter = copyRects;
