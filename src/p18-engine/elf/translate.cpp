@@ -1,0 +1,181 @@
+#include "translate.h"
+
+#include <llvm/ADT/StringExtras.h>
+
+#include <deque>
+
+#include "../runtime/program.h"
+
+namespace p18 {
+
+namespace {
+
+constexpr u64 most_at_once = 1 << 30;                 // of the program that a frame sees in one piece
+
+class finder {
+public:
+    finder(llvm::Module &m, const options &o, const elf_program &p) : module(m), opt(o), program(p) {
+        opt.region = [this](u64 at) { return want(at) ? name(at) : std::string(); };
+        opt.first = [this](frame &f, const insn &i) { look(f, i); return outcome::not_translated; };
+        opt.tables = &tables;
+        const elf_segment &last = program.segments.back();
+        low = program.segments.front().address;
+        const u64 size = last.address + last.bytes.size() - low;
+        if (size <= most_at_once) {                   // so that the frame can read jump tables, wherever they are
+            image.resize(size);
+            for (const elf_segment &s : program.segments)
+                image.replace(s.address - low, s.bytes.size(), s.bytes);
+        }
+    }
+
+    translation run() {
+        want(program.entry);
+        for (certain = true; !found.empty();)
+            make(next(found));
+        certain = false;
+        for (const elf_segment &s : program.segments) // addresses in the data, and in the code for tables that lie there
+            for (u64 at = -s.address & 7; at + 8 <= s.bytes.size(); at += 8)
+                guess(number(s.bytes, at));
+        while (!found.empty() || !guesses.empty()) {
+            u64 at = next(found.empty() ? guesses : found);
+            if (program.code_at(at) && (regions.count(at) || want(at)))
+                make(at);
+        }
+        opt.cut = [this](u64 at) { return after_calls.count(at) != 0; };
+        for (u64 at : after_calls)
+            if (!regions.count(at) && program.code_at(at)) {
+                regions[at] = nullptr;
+                make(at);
+                result.after_calls++;
+            }
+        while (!found.empty())                        // nothing, as the whole regions went the same ways
+            make(next(found));
+        for (const auto &[at, targets] : tables)
+            if (targets.empty())
+                result.open_jumps.insert(at);
+        return result;
+    }
+
+    std::map<u64, llvm::Function *> regions;          // null until it is made
+
+private:
+    static std::string name(u64 at) { return "x" + llvm::utohexstr(at, true); }
+
+    static u64 number(const std::string &bytes, u64 at) {
+        u64 v = 0;
+        for (u32 k = 0; k < 8; k++)
+            v |= u64{u8(bytes[at + k])} << 8 * k;
+        return v;
+    }
+
+    static u64 next(std::deque<u64> &list) {
+        u64 at = list.front();
+        list.pop_front();
+        return at;
+    }
+
+    // A region that has to be there. False when the program has no code at the address: whoever goes there faults.
+    bool want(u64 at) {
+        if (!program.code_at(at))
+            return false;
+        if (regions.emplace(at, nullptr).second) {
+            found.push_back(at);
+            (certain ? result.certain : result.guessed)++;
+        }
+        return true;
+    }
+
+    void guess(u64 at) {
+        if (program.code_at(at) && !regions.count(at))
+            guesses.push_back(at);
+    }
+
+    void make(u64 at) {
+        if (regions[at])
+            return;
+        const elf_segment &s = *program.code_at(at);
+        frame::code code;
+        if (image.empty())
+            code = {reinterpret_cast<const u8 *>(s.bytes.data()), u32(std::min<u64>(s.bytes.size(), most_at_once)), s.address};
+        else
+            code = {reinterpret_cast<const u8 *>(image.data()), u32(image.size()), low, s.address, s.address + s.bytes.size()};
+        frame f(module, opt, name(at), code, at);
+        regions[at] = f.function;
+        for (auto [where, family] : f.untranslated)
+            result.untranslated.emplace(where, translation::lack{family, certain});
+    }
+
+    // Each instruction of a region, before it is translated: what it says about other code.
+    void look(const frame &f, const insn &i) {
+        if (i.op == op_syscall)
+            want(f.next);
+        for (u32 k = 0; k < i.count; k++) {
+            const operand &o = i.operands[k];
+            if (o.kind == relative) {
+                const u64 to = f.next + u64(o.value);
+                if (i.op != op_call && !f.holds_code(to))
+                    want(to);                         // a jump into another segment
+                if (i.op == op_call && to != f.next)
+                    after_calls.insert(f.next);
+            } else if (o.kind == immediate) {
+                guess(u64(o.value));
+                if (o.value < 0)
+                    guess(u32(o.value));              // a register of 32 bits clears the upper half
+            } else if (i.op == op_lea && o.kind == memory && o.index == no_register && (o.reg == base_rip || o.reg == no_register)) {
+                guess(u64(o.value) + (o.reg == base_rip ? f.next : 0));
+            }
+        }
+        if (i.op == op_call && i.operands[0].kind != relative)
+            after_calls.insert(f.next);
+    }
+
+    llvm::Module &module;
+    options opt;
+    const elf_program &program;
+    translation result;
+    std::string image;                                // the program from its first address on, as the file has it
+    u64 low;
+    std::deque<u64> found, guesses;
+    std::set<u64> after_calls;
+    std::map<u64, std::vector<u64>> tables;
+    bool certain = true;
+};
+
+}  // namespace
+
+translation translate(llvm::Module &module, options opt, const elf_program &program) {
+    finder f(module, opt, program);
+    translation result = f.run();
+
+    llvm::LLVMContext &context = module.getContext();
+    llvm::Type *i64 = llvm::Type::getInt64Ty(context);
+    llvm::PointerType *pointer = llvm::PointerType::get(context, 0);
+    auto number = [&](u64 v) -> llvm::Constant * { return llvm::ConstantInt::get(i64, v); };
+    auto constant = [&](llvm::Constant *c, const char *name, llvm::GlobalValue::LinkageTypes linkage = llvm::GlobalValue::InternalLinkage) {
+        auto *g = new llvm::GlobalVariable(module, c->getType(), true, linkage, c, name);
+        g->setAlignment(llvm::Align(16));
+        return g;
+    };
+    auto list = [&](llvm::StructType *type, const std::vector<llvm::Constant *> &all, const char *name) {
+        return constant(llvm::ConstantArray::get(llvm::ArrayType::get(type, all.size()), all), name);
+    };
+
+    // the structures of runtime/program.h and state.h
+    static_assert(sizeof(guest_segment) == 5 * 8 && sizeof(lookup_entry) == 2 * 8 && sizeof(guest_program) == 9 * 8);
+    llvm::StructType *segment = llvm::StructType::get(context, {i64, i64, i64, pointer, i64});
+    llvm::StructType *entry = llvm::StructType::get(context, {i64, pointer});
+    std::vector<llvm::Constant *> segments, regions;
+    for (const elf_segment &s : program.segments)
+        segments.push_back(llvm::ConstantStruct::get(segment, {
+            number(s.address), number(s.size), number(s.bytes.size()),
+            constant(llvm::ConstantDataArray::getString(context, s.bytes, false), "p18_segment"), number(s.write ? guest_write : 0)}));
+    for (const auto &[at, function] : f.regions)
+        regions.push_back(llvm::ConstantStruct::get(entry, {number(at), function}));
+    constant(llvm::ConstantStruct::getAnon({
+        number(program.entry), number(program.headers), number(program.header_size), number(program.header_count),
+        number(u64(opt.order)), number(segments.size()), list(segment, segments, "p18_segments"),
+        number(regions.size()), list(entry, regions, "p18_regions")}), "p18_program", llvm::GlobalValue::ExternalLinkage);
+    return result;
+}
+
+}  // namespace p18

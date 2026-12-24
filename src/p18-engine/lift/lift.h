@@ -49,8 +49,14 @@ struct options {
     mode guest = mode_64;
     enum order order = order::barrier;       // how plain loads and stores keep x86's order
     u32 lifted = ~0u;                        // a bit for each family; those not set are "not translated"
-    outcome (*first)(class frame &, const insn &) = nullptr;     // asked before the family: for tests of the frame
+    // Asked before the family: for tests of the frame, and for who looks at every instruction and returns not_translated.
+    std::function<outcome(class frame &, const insn &)> first;
     std::function<std::string(u64)> region;  // the name of the region at a guest address, "" when none is known: call_region
+    // Whether a region that comes to this address ends before it, as another region begins there.
+    std::function<bool(u64)> cut;
+    // The targets of the indirect jumps, by the jump's address, as far as a frame found them. A region that begins between a
+    // jump and the test of its index finds none by itself.
+    std::map<u64, std::vector<u64>> *tables = nullptr;
 };
 
 enum class flag { cf, pf, af, zf, sf, of };
@@ -147,6 +153,7 @@ public:
     // entry. Good for guesses only: there may be other ways.
     bool before(u64 at, u64 *from, insn *i) const;
     const u8 *guest_bytes(u64 at, u64 count) const;      // of the program's file as far as the frame has it, else null
+    bool holds_code(u64 at) const;
 
     value call(const char *routine, llvm::Type *type, values arguments);
     value call_with_state(const char *routine, llvm::Type *type, values arguments, bool changes_state);
@@ -156,6 +163,7 @@ public:
         const u8 *bytes;
         u32 length;
         u64 address;
+        u64 first = 0, end = ~u64{0};                    // instructions lie only from here to there; the rest is data
     };
     frame(llvm::Module &module, const options &opt, const std::string &name, const code &c, u64 entry);
     std::vector<std::pair<u64, u32>> untranslated;       // address and family of what no family did
