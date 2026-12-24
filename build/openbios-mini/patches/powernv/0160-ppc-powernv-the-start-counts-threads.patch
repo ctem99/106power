@@ -1,0 +1,28 @@
+From: 106power <106power@local>
+Date: Thu, 24 Dec 2026 22:00:00 +0300
+Subject: [PATCH 160] ppc/powernv: the start counts threads
+
+The tree has a node in /cpus for each hardware thread, as Mac OS X takes them,
+and the line that counts them called them CPU nodes: "16 CPU node(s)" on a
+machine of 2 CPUs with 4 cores of 4 threads. It says threads now.
+---
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -298,7 +298,7 @@
+     if (!fdt || fdt_boot_core(fdt) < 0) {
+         phandle_t ph;
+ 
+-        printk("tree970: no skiboot tree, one CPU node\n");
++        printk("tree970: no skiboot tree, one thread\n");
+         push_str("/cpus");
+         fword("find-device");
+         fword("new-device");
+@@ -347,7 +347,7 @@
+             core_n++;
+         }
+     }
+-    printk("tree970: %d CPU node(s), boot thread PIR 0x%x\n", n, boot_pir);
++    printk("tree970: %d thread(s), boot thread PIR 0x%x\n", n, boot_pir);
+ }
+ 
+ /* one entry of a root child's reg: two address cells and two size cells */

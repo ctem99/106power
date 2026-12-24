@@ -62,6 +62,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0120` | A 64-bit kernel gets the whole address of the display's frame buffer, also where the window of its bridge lies above 4 GiB; see [Start of a kernel](#start-of-a-kernel) |
 | `patches/powernv/0130` | The node of every Ethernet card has the empty property `built-in`. Mac OS X counts only such a card as its own and makes the machine's UUID, `IOPlatformUUID`, from its address |
 | `patches/powernv/0150` | Memory without a limit, and its slots. The root has two size cells, where a G5 has one, so `reg` of `/memory` has one entry for each range of skiboot's memory nodes, and `reg` of the other children of the root is as long as skiboot's. `/memory` has `ram-layout-architecture`, `bank-sizes` and `slot-names`, from which System Profiler shows the slots: one for each memory module that skiboot found, with its place, size, kind, part number and serial number. If skiboot names no modules, as under QEMU, each memory node is one slot |
+| `patches/powernv/0160` | The console line that counts the nodes of `/cpus` calls them threads: the tree has one node for each hardware thread |
 
 Not taken from the branches for the G5:
 
