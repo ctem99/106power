@@ -1,0 +1,14 @@
+VM_MAX_ADDRESS is the end of a 32-bit program's memory and MACH_VM_MAX_ADDRESS that of a 64-bit one. vm_map_is_64bit, the memory out of
+line in a Mach message and the calls for 32-bit programs tell the two apart by it. The header's part for ppc64 made both the same,
+so no map was a 64-bit one: the commpage was refused (it lies above the 51 bits), and a 32-bit program's map went on past 4 GiB.
+--- a/osfmk/mach/ppc/vm_param.h
++++ b/osfmk/mach/ppc/vm_param.h
+@@ -66,7 +66,7 @@
+  * Use the 32-bit stack layout for now.
+  */
+ #define VM_MIN_ADDRESS	((vm_offset_t) MACH_VM_MIN_ADDRESS)
+-#define VM_MAX_ADDRESS	((vm_offset_t) MACH_VM_MAX_ADDRESS)
++#define VM_MAX_ADDRESS	((vm_offset_t) (MACH_VM_MAX_ADDRESS & 0xFFFFFFFF))	/* of a 32-bit program, as everywhere */
+ #define USER_STACK_END  	((vm_offset_t) 0x00000000ffff0000ULL)
+ #else
+ #define VM_MIN_ADDRESS	((vm_offset_t) 0)

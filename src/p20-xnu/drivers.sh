@@ -2,13 +2,15 @@
 # Builds the platform's kernel extensions for the 64-bit kernel and packs them, with the kernel's own System.kext, as the driver
 # package the kernel gets at its start: the platform expert (src/p17-kexts/AppleMacRISC4PE) and the drivers of a PowerNV machine, its
 # interrupts, clock, power and NVRAM, IOPCIFamily (src/p17-kexts/IOPCIFamily) and the PCI host bridge, IOStorageFamily
-# (src/p17-kexts/IOStorageFamily) and the AHCI controller with its disks. They are built against the headers of the very kernel they
-# are for.
+# (src/p17-kexts/IOStorageFamily) and the AHCI controller with its disks, IOGraphicsFamily and IONDRVSupport
+# (src/p17-kexts/IOGraphicsFamily) for the display the firmware set up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for keyboards and
+# mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI controller they are on, and IONetworkingFamily
+# (src/p17-kexts/IONetworkingFamily) with the driver of a network card. They are built against the headers of the very kernel they are for.
 #
 # Usage: src/p20-xnu/drivers.sh <build folder> <mach_kernel> <out folder>
 #   <build folder>  what src/p20-xnu/build.sh printed: the kernel's source, and beside it what was built of it
-#   <out folder>    is made; gets the kexts, NAME.build with each one's messages, IOPCIFamily.source and IOStorageFamily.source, whose
-#                   IOKit/pci and IOKit/storage are the headers for the driver of a PCI device or a disk, and drivers.mkext
+#   <out folder>    is made; gets the kexts, NAME.build with each one's messages, a family's NAME.source, whose headers are those for the
+#                   driver of a PCI device, a disk or a display, and drivers.mkext
 # Exits 0 with the path of drivers.mkext, 1 when a kext does not build or the package cannot be made, 2 on usage.
 set -euo pipefail
 
@@ -21,7 +23,7 @@ for f in "$source/makedefs/MakeInc.def" "$headers/osfmk/ppc/machine_routines.h" 
 done
 kexts=$root/src/p17-kexts
 mkdir -p "$out"
-rm -rf "${out:?}/IOPCIFamily.source" "$out/IOStorageFamily.source"
+families=(IOPCIFamily IOStorageFamily IOGraphicsFamily IOHIDFamily IOUSBFamily)
 
 kext() { # name, files
   local name=$1; shift
@@ -32,9 +34,28 @@ kext() { # name, files
 }
 "$kexts/AppleMacRISC4PE/build.sh" -K "$headers" -o "$out" > "$out/AppleMacRISC4PE.txt" 2>&1 ||
   { tail -20 "$out/AppleMacRISC4PE.txt" >&2; echo 'drivers: AppleMacRISC4PE does not build' >&2; exit 1; }
-for name in IOPCIFamily IOStorageFamily; do
-  "$kexts/$name/build.sh" -K "$headers" -o "$out" -s "$out/$name.source" > "$out/$name.txt" 2>&1 ||
-    { tail -20 "$out/$name.txt" >&2; echo "drivers: $name does not build" >&2; exit 1; }
+# each is built once for these headers, and kept in the build folder's families/
+state=$(cd "$headers" && find . -type f -print0 | sort -z | xargs -0 shasum -a 256; cat "$root/src/p2-kextbuild/kext.sh")
+for name in "${families[@]}"; do
+  state=$(printf '%s' "$state"; cd "$kexts/$name" && shasum -a 256 -- *)      # what it needs of the families before it counts too
+  sum=$(shasum -a 256 <<< "$state")
+  kept=$1/families/$name-${sum:0:16}
+  if [ ! -d "$kept" ]; then
+    mkdir -p "$1/families"
+    new=$(mktemp -d "$1/families/new.XXXXXX")
+    needs=(-K "$headers")
+    case $name in
+      IOGraphicsFamily) needs+=(-I "$out/IOPCIFamily.source") ;;
+      IOHIDFamily) needs+=(-I "$out/IOGraphicsFamily.source") ;;
+      IOUSBFamily) needs+=(-P "$out/IOPCIFamily.source" -H "$out/IOHIDFamily.source") ;;
+    esac
+    "$kexts/$name/build.sh" "${needs[@]}" -o "$new" -s "$new/$name.source" > "$new/$name.txt" 2>&1 ||
+      { tail -20 "$new/$name.txt" >&2; rm -rf "$new"; echo "drivers: $name does not build" >&2; exit 1; }
+    mv "$new" "$kept" 2> /dev/null || true        # another run may have been first
+    [ ! -d "$kept/${new##*/}" ] || rm -rf "${kept:?}/${new##*/}"
+  fi
+  rm -rf "${out:?}/$name.source"
+  cp -R "$kept/." "$out/"
 done
 kext PowerNVPCI PowerNVPCI.cpp PowerNVDMA.cpp ci.s
 kext PowerNVAHCI PowerNVAHCI.cpp
@@ -45,12 +66,15 @@ kext PowerNVPower PowerNVPower.cpp
 kext PowerNVNVRAM PowerNVNVRAM.cpp opalnvram.cpp
 python3 -I "$root/src/p20-xnu/system_kext.py" -o "$out" "$source" "$kernel" > "$out/System.txt"
 packed=("$out"/System.kext)
-for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM IOPCIFamily PowerNVPCI IOStorageFamily PowerNVAHCI; do
+for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM IOPCIFamily PowerNVPCI IOStorageFamily PowerNVAHCI \
+  IOGraphicsFamily IONDRVSupport IOHIDFamily IOHIDSystem IOHIDUserClient IOHIDEventDriver IOHIDEventDriverSafeBoot IOUSBFamily \
+  IOUSBUserClient AppleUSBOHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver IOUSBHIDDriverSafeBoot; do
   packed+=("$out/$name.kext")
 done
 # the network: its family and the driver of a card
 rm -rf "$out/IONetworkingFamily.source"
-"$kexts/IONetworkingFamily/build.sh" -K "$headers" -o "$out" -s "$out/IONetworkingFamily.source"
+"$kexts/IONetworkingFamily/build.sh" -K "$headers" -o "$out" -s "$out/IONetworkingFamily.source" > "$out/IONetworkingFamily.txt" 2>&1 ||
+  { tail -20 "$out/IONetworkingFamily.txt" >&2; echo 'drivers: IONetworkingFamily does not build' >&2; exit 1; }
 kext PowerNVE1000e -I "$out/IONetworkingFamily.source" PowerNVE1000e.cpp
 packed+=("$out/IONetworkingFamily.kext" "$out/PowerNVE1000e.kext")
 python3 -I "$root/src/p6-firmware/mkext.py" -o "$out/drivers.mkext" --arch ppc64 "${packed[@]}" "$out"/System.kext/PlugIns/*.kext > "$out/package.txt"

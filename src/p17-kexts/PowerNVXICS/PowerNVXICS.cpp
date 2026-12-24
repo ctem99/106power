@@ -29,12 +29,16 @@
  * driver publishes its controller, this driver registers with it for every processor, so that whichever sets the handler
  * last, interrupts arrive here.
  *
+ * Signals between threads. A thread writes a priority into the MFRR of another's presenter, which then has the interrupt 2.
+ * The driver of the processors, which starts the threads and which the kernel asks for a signal, gets from "xics_signals"
+ * the presenter of a thread and two functions for it: open, which the new thread itself calls, and send. In exchange it
+ * gives the kernel's handler of signals.
+ *
  * Messages. On the 64-bit kernel PCI devices may send their interrupts as messages (PowerNVPCI.cpp). The handlers are then with
  * IOPCIFamily's IOPCIMessagedInterruptController, whose vector n is the n-th number of the bridge's "ibm,opal-msi-ranges"; so such
  * a number is no source here but handed on to it. A message is the device's own and says it once, so there is nothing to hold.
  *
- * Not here: messages on the 32-bit kernel; the presenters of further threads (each has to raise its own priority when it
- * starts) and signals between threads.
+ * Not here: messages on the 32-bit kernel; devices' interrupts on more than one thread.
  */
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -52,6 +56,7 @@ OSDefineMetaClassAndStructors(org_106power_PowerNVXICS, IOInterruptController)
 #define CPPR(xirr)		((xirr) >> 24)
 #define XISR_SIGNAL		2
 #define PRIORITY_ALL		0xff
+#define PRIORITY_SIGNAL		4	/* any below PRIORITY_ALL comes through */
 
 extern "C" {
 /* PowerNVPCI/ci.s: one cache-inhibited access of 1, 2, 4 or 8 bytes at the real address high:low */
@@ -369,6 +374,44 @@ void org_106power_PowerNVXICS::enableVector(XICSVectorNumber number, IOInterrupt
         end(sources[number].number);
 }
 
+/* ---- signals between threads --------------------------------------------------------------------------------------------- */
+
+/* on the thread the presenter is of, once its handler is set: interrupts get through from here on */
+void org_106power_PowerNVXICS::openPresenter(void *presenter)
+{
+    const Presenter *at = (const Presenter *)presenter;
+
+    powernv_ci_write(at->high, at->low + ICP_MFRR, 0, PRIORITY_ALL, 1);
+    powernv_ci_write(at->high, at->low + ICP_XIRR, 0, PRIORITY_ALL, 1);
+}
+
+/* on any thread. What was stored before is seen by the one that gets it: powernv_ci_write begins with a sync */
+void org_106power_PowerNVXICS::sendSignal(void *presenter)
+{
+    const Presenter *at = (const Presenter *)presenter;
+
+    powernv_ci_write(at->high, at->low + ICP_MFRR, 0, PRIORITY_SIGNAL, 1);
+}
+
+/* "xics_signals": the thread's PIR, the kernel's handler of signals, void *[3] for the presenter, openPresenter, sendSignal */
+IOReturn org_106power_PowerNVXICS::callPlatformFunction(const OSSymbol *name, bool wait, void *pir, void *handler, void *result,
+                                                        void *p4)
+{
+    uintptr_t thread = (uintptr_t)pir;
+    void **out = (void **)result;
+
+    if (!name || !name->isEqualTo("xics_signals"))
+        return super::callPlatformFunction(name, wait, pir, handler, result, p4);
+    if (!handler || !out || thread >= presenterCount || (!presenters[thread].high && !presenters[thread].low))
+        return kIOReturnBadArgument;
+    signalled = (void (*)(void))handler;
+    sync();
+    out[0] = &presenters[thread];
+    out[1] = (void *)openPresenter;
+    out[2] = (void *)sendSignal;
+    return kIOReturnSuccess;
+}
+
 #ifdef __LP64__
 /* ---- messages ---------------------------------------------------------------------------------------------------------- */
 
@@ -443,8 +486,12 @@ IOReturn org_106power_PowerNVXICS::handleInterrupt(void *, IOService *, int)
     if (!number)			/* it was withdrawn on the way */
         return kIOReturnSuccess;
     if (number == XISR_SIGNAL) {
+        /* taken back before the kernel looks what it is: one sent from here on interrupts again. Ended before too, since the
+           handler may stay in the debugger */
         powernv_ci_write(at->high, at->low + ICP_MFRR, 0, PRIORITY_ALL, 1);
         powernv_ci_write(at->high, at->low + ICP_XIRR, 0, xirr, 4);
+        if (signalled)
+            signalled();
         return kIOReturnSuccess;
     }
     if ((place = find(number)) < 0) {

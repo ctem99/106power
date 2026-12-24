@@ -1,0 +1,339 @@
+The low trace takes any processor.
+The mask that chose the traced processors has 32 bits, and an entry had 16 bits for the number and the flags in one word. Now each
+per_proc says whether it is left out, the number takes its word whole and the flags have theirs. The boot argument ctrc takes a list
+of numbers and ranges (ctrc=0-7,300), all processors when it is absent. The trace grows with the number of processors.
+
+diff --git a/osfmk/ppc/cpu.c b/osfmk/ppc/cpu.c
+index 1a7ace7..c6da38e 100644
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -289,6 +289,38 @@ cpu_per_proc_free(
+ }
+ 
+ 
++/*
++ *	Routine:	cpu_traced
++ *	Function:	The low trace takes every processor, or those the boot argument "ctrc" lists: ctrc=0-7,300
++ */
++boolean_t
++cpu_traced(
++	unsigned int	cpu)
++{
++	const char		*args = PE_boot_args(), *s;
++	unsigned int	first, last;
++
++	for (s = args; *s; s++)
++		if ((s == args || s[-1] == ' ' || s[-1] == '\t') && !strncmp(s, "ctrc=", 5))
++			break;
++	if (*s == 0)
++		return TRUE;
++	for (s += 5; *s >= '0' && *s <= '9'; s++) {
++		for (first = 0; *s >= '0' && *s <= '9'; s++)
++			first = first * 10 + (*s - '0');
++		last = first;
++		if (*s == '-')
++			for (last = 0, s++; *s >= '0' && *s <= '9'; s++)
++				last = last * 10 + (*s - '0');
++		if (cpu >= first && cpu <= last)
++			return TRUE;
++		if (*s != ',')
++			break;
++	}
++	return FALSE;
++}
++
++
+ /*
+  *	Routine:	cpu_table_size
+  *	Function:	The room of the processor table and the map of the PIRs, for the threads of the device tree.  The boot argument
+@@ -302,6 +334,8 @@ cpu_table_size(void)
+ 	if (!PE_parse_boot_argn("cpubase", &cpu_first, sizeof (cpu_first)) || cpu_first < 1
+ 	    || cpu_first > CPU_NO_NUMBER - cpu_tree.threads - 1)
+ 		cpu_first = 1;
++	if (cpu_tree.threads)
++		max_ncpus = cpu_tree.threads;
+ 	cpu_numbers = cpu_first + cpu_tree.threads;		/* One more than needed: where the tree does not name the boot thread */
+ 	return round_page(cpu_numbers * sizeof (struct per_proc_entry)) + round_page(cpu_tree.pirs * sizeof (unsigned short));
+ }
+@@ -332,7 +366,6 @@ cpu_table_make(
+ 		cpu_pir_count = cpu_tree.pirs;
+ 		__asm__ volatile("mfspr %0,1023" : "=r" (BootProcInfo.ppPIR));
+ 		(void)cpu_tree_number(&cpu_tree, BootProcInfo.ppPIR, cpu_first, cpu_pir_map);
+-		max_ncpus = cpu_tree.threads;
+ 	}
+ 
+ 	PerProcTable = table;
+@@ -360,6 +393,7 @@ cpu_per_proc_register(
+ 		return KERN_FAILURE;
+ 
+ 	proc_info->cpu_number = cpu;
++	proc_info->ppTraceOff = !cpu_traced(cpu);
+ 	PerProcTable[cpu].ppe_paddr = (addr64_t)pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)proc_info) << PAGE_SHIFT;
+ 	eieio();
+ 	PerProcTable[cpu].ppe_vaddr = proc_info;
+diff --git a/osfmk/ppc/db_low_trace.c b/osfmk/ppc/db_low_trace.c
+index e081b26..260be09 100644
+--- a/osfmk/ppc/db_low_trace.c
++++ b/osfmk/ppc/db_low_trace.c
+@@ -88,7 +88,7 @@ db_low_trace(db_expr_t addr, boolean_t have_addr, db_expr_t count, char *modif)
+ {
+ 	int		c, i;
+ 	unsigned int tempx, cnt;
+-	unsigned int xTraceCurr, xTraceStart, xTraceEnd, cxltr;
++	uint64_t xTraceCurr, xTraceStart, xTraceEnd, cxltr;
+ 	db_addr_t	next_addr;
+ 	LowTraceRecord xltr;
+ 	unsigned char cmark;
+@@ -104,15 +104,15 @@ db_low_trace(db_expr_t addr, boolean_t have_addr, db_expr_t count, char *modif)
+ 
+ 	if(!addr || (addr == -1)) {
+ 		addr=xTraceCurr-sizeof(LowTraceRecord);					/* Start at the newest */
+-		if((unsigned int)addr<xTraceStart) addr=xTraceEnd-sizeof(LowTraceRecord);	/* Wrap low back to high */
++		if((uint64_t)addr<xTraceStart) addr=xTraceEnd-sizeof(LowTraceRecord);	/* Wrap low back to high */
+ 	}
+ 	
+-	if((unsigned int)addr<xTraceStart||(unsigned int)addr>=xTraceEnd) {	/* In the table? */
++	if((uint64_t)addr<xTraceStart||(uint64_t)addr>=xTraceEnd) {	/* In the table? */
+ 		db_printf("address not in low memory trace table\n");	/* Tell the fool */
+ 		return;													/* Leave... */
+ 	}
+ 
+-	if((unsigned int)addr&0x0000007F) {							/* Proper alignment? */
++	if((uint64_t)addr&0x0000007F) {							/* Proper alignment? */
+ 		db_printf("address not aligned on trace entry boundary (0x80)\n");	/* Tell 'em */
+ 		return;													/* Leave... */
+ 	}
+@@ -129,12 +129,12 @@ db_low_trace(db_expr_t addr, boolean_t have_addr, db_expr_t count, char *modif)
+ 		ReadReal((addr64_t)xxltr + 64, &(((unsigned int *)&xltr)[16]));		/* Get the second half */
+ 		ReadReal((addr64_t)xxltr + 96, &(((unsigned int *)&xltr)[24]));		/* Get the second half */
+ 		
+-		db_printf("\n%s%08llX  %1X  %08X %08X - %04X", (xxltr != cxltr ? " " : "*"), 
++		db_printf("\n%s%016llX  %d  %08X %08X - %04X", (xxltr != cxltr ? " " : "*"), 
+ 			xxltr,
+-			(xltr.LTR_cpu & 0xFF), xltr.LTR_timeHi, xltr.LTR_timeLo, 
++			xltr.LTR_cpu, xltr.LTR_timeHi, xltr.LTR_timeLo, 
+ 			(xltr.LTR_excpt & 0x8000 ? 0xFFFF : xltr.LTR_excpt * 64));	/* Print the first line */
+ 
+-		if(xltr.LTR_cpu & 0xFF00) db_printf(", sflgs = %02X\n", ((xltr.LTR_cpu >> 8) & 0xFF));
++		if(xltr.LTR_sflgs) db_printf(", sflgs = %02X\n", xltr.LTR_sflgs);
+ 		else db_printf("\n");
+ 			
+ 		db_printf("              DAR/DSR/CR: %016llX %08X %08X\n", xltr.LTR_dar, xltr.LTR_dsisr, xltr.LTR_cr);
+@@ -144,7 +144,7 @@ db_low_trace(db_expr_t addr, boolean_t have_addr, db_expr_t count, char *modif)
+ 
+ 		db_printf("                R0/R1/R2  %016llX %016llX %016llX\n", xltr.LTR_r0, xltr.LTR_r1, xltr.LTR_r2);
+ 		db_printf("                R3/R4/R5  %016llX %016llX %016llX\n", xltr.LTR_r3, xltr.LTR_r4, xltr.LTR_r5);
+-		db_printf("              R6/sv/rsv   %016llX %016llX %08X\n", xltr.LTR_r6, xltr.LTR_save, xltr.LTR_rsvd0);
++		db_printf("              R6/sv       %016llX %016llX\n", xltr.LTR_r6, xltr.LTR_save);
+ 	
+ 		if((cnt != 16) && (xxltr == xTraceCurr)) break;			/* If whole table dump, exit when we hit start again... */
+ 
+diff --git a/osfmk/ppc/exception.h b/osfmk/ppc/exception.h
+index b2421d9..d5a6c94 100644
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -547,7 +547,8 @@ struct per_proc_info {
+ 	
+ 	unsigned int	ppPIR;					/* What firmware and the interrupt presenters call the thread */
+ 	unsigned int	ppSigSrc;				/* Number of the processor that sent the last signal, written while it holds MPsigpBusy */
+-	unsigned int	pprsvd0B48[14];
++	unsigned int	ppTraceOff;				/* Not 0: the low trace leaves this processor out (boot argument "ctrc") */
++	unsigned int	pprsvd0B4C[13];
+ 
+ 	/* B80: what the processor gives to OPAL, by its real address (ppc/opal.c); a cache line of its own */
+ 	unsigned long long	ppOpalLength;
+@@ -602,6 +603,7 @@ extern	struct per_proc_entry	*PerProcTable;
+ extern	unsigned short			*cpu_pir_map;
+ extern	unsigned int			cpu_pir_count;
+ 
++extern	boolean_t	cpu_traced(unsigned int cpu);
+ extern	vm_size_t	cpu_table_size(void);
+ extern	void		cpu_table_make(vm_offset_t room);
+ 
+diff --git a/osfmk/ppc/genassym.c b/osfmk/ppc/genassym.c
+index bb6ba25..b5bb2c8 100644
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -1025,7 +1025,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("LTR_srr1",	offsetof(struct LowTraceRecord *, LTR_srr1));
+ 	DECLARE("LTR_dar",	offsetof(struct LowTraceRecord *, LTR_dar));
+ 	DECLARE("LTR_dsisr",	offsetof(struct LowTraceRecord *, LTR_dsisr));
+-	DECLARE("LTR_rsvd0",	offsetof(struct LowTraceRecord *, LTR_rsvd0));
++	DECLARE("LTR_sflgs",	offsetof(struct LowTraceRecord *, LTR_sflgs));
+ 	DECLARE("LTR_save",	offsetof(struct LowTraceRecord *, LTR_save));
+ 	DECLARE("LTR_lr",	offsetof(struct LowTraceRecord *, LTR_lr));
+ 	DECLARE("LTR_ctr",	offsetof(struct LowTraceRecord *, LTR_ctr));
+diff --git a/osfmk/ppc/low_trace.h b/osfmk/ppc/low_trace.h
+index 6d03f74..ee5e562 100644
+--- a/osfmk/ppc/low_trace.h
++++ b/osfmk/ppc/low_trace.h
+@@ -51,7 +51,7 @@ typedef struct LowTraceRecord {
+ 	unsigned int	LTR_timeLo;			/* 0008 - Low order time */
+ 	unsigned int	LTR_cr;				/* 000C - CR */
+ 	unsigned int	LTR_dsisr;			/* 0010 - DSISR */
+-	unsigned int	LTR_rsvd0;			/* 0014 - reserved */
++	unsigned int	LTR_sflgs;			/* 0014 - special flags of the savearea */
+ 	uint64_t		LTR_srr0;			/* 0018 - SRR0 */
+ 
+ 	uint64_t		LTR_srr1;			/* 0020 - SRR1 */
+diff --git a/osfmk/ppc/lowmem_vectors.s b/osfmk/ppc/lowmem_vectors.s
+index f25b15b..167c526 100644
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -1097,7 +1097,7 @@ uftCutTrace:
+ 			orc		r20,r20,r21						; Get ~PR | FC
+ 			mfcr	r25								; Save the CR
+ 			stw		r22,tempr3(r11)					; Save some work registers
+-			lhz		r22,PP_CPU_NUMBER(r11)			; Get the logical processor number
++			lwz		r22,ppTraceOff(r11)				; Is this processor left out?
+ 			andi.	r20,r20,MASK(MSR_PR)			; Set cr0_eq is we are in problem state and the validity bit is not set
+ 			stw		r23,tempr4(r11)					; Save some work registers
+ 			lwz		r23,traceMask(0)				; Get the trace mask
+@@ -1105,8 +1105,8 @@ uftCutTrace:
+ 			beq-	ctbail32						; Can not issue from user...
+ 			
+ 
+-			addi	r24,r22,16						; Get shift to move cpu mask to syscall mask
+-			rlwnm	r24,r23,r24,12,12				; Shift cpu mask bit to rupt type mask
++			cntlzw	r24,r22							; 32 if it is not
++			rlwinm	r24,r24,14,12,12				; Move that over the bit of the syscall trace
+ 			and.	r24,r24,r23						; See if both are on
+ 
+ ;
+@@ -1189,7 +1189,7 @@ ctgte32tb:	mftbu	r21								; Get the upper time now
+ 
+ #if 0
+ 			lwz		r21,FPUowner(r11)				; (TEST/DEBUG) Get the current floating point owner
+-			stw		r21,LTR_rsvd0(r20)				; (TEST/DEBUG) Record the owner
++			stw		r21,LTR_sflgs(r20)				; (TEST/DEBUG) Record the owner
+ #endif
+ 			
+ #if ESPDEBUG
+@@ -1235,15 +1235,15 @@ uftct64:	std		r20,tempr0(r11)					; Save some work registers
+ 			orc		r20,r20,r21						; Get ~PR | FC
+ 			mfcr	r25								; Save the CR
+ 			std		r22,tempr3(r11)					; Save some work registers
+-			lhz		r22,PP_CPU_NUMBER(r11)			; Get the logical processor number
++			lwz		r22,ppTraceOff(r11)				; Is this processor left out?
+ 			andi.	r20,r20,MASK(MSR_PR)			; Set cr0_eq when we are in problem state and the validity bit is not set
+ 			std		r23,tempr4(r11)					; Save some work registers
+ 			lwz		r23,traceMask(0)				; Get the trace mask
+ 			std		r24,tempr5(r11)					; Save some work registers
+ 			beq--	ctbail64						; Can not issue from user...
+ 
+-			addi	r24,r22,16						; Get shift to move cpu mask to syscall mask
+-			rlwnm	r24,r23,r24,12,12				; Shift cpu mask bit to rupt type mask
++			cntlzw	r24,r22							; 32 if it is not
++			rlwinm	r24,r24,14,12,12				; Move that over the bit of the syscall trace
+ 			and.	r24,r24,r23						; See if both are on
+ 			
+ ;
+@@ -1313,7 +1313,7 @@ ctgte64s:	stdcx.	r24,0,r23						; Try to update the current pointer
+ 			
+ #if 0
+ 			lwz		r21,FPUowner(r11)				; (TEST/DEBUG) Get the current floating point owner
+-			stw		r21,LTR_rsvd0(r20)				; (TEST/DEBUG) Record the owner
++			stw		r21,LTR_sflgs(r20)				; (TEST/DEBUG) Record the owner
+ #endif
+ 
+ #if ESPDEBUG
+@@ -1635,11 +1635,10 @@ noPerfMonSave32:
+ 			addi	r22,r22,10						; Adjust code so we shift into CR5
+ 			li		r23,trcWork						; Get the trace work area address
+ 			rlwnm	r7,r25,r22,22,22				; Set CR5_EQ bit position to 0 if tracing allowed 
+-			li		r26,0x8							; Get start of cpu mask
+-			srw		r26,r26,r19						; Get bit position of cpu number
++			lwz		r26,ppTraceOff(r2)				; Is this processor left out?
+ 			mtcrf	0x04,r7							; Set CR5 to show trace or not
+-			and.	r26,r26,r25						; See if we trace this cpu
+-			crandc	cr5_eq,cr5_eq,cr0_eq			; Turn off tracing if cpu is disabled
++			cmplwi	r26,0							; See if we trace this cpu
++			crand	cr5_eq,cr5_eq,cr0_eq			; Turn off tracing if cpu is disabled
+ ;
+ ;			At this point, we can take another exception and lose nothing.
+ ;
+@@ -2009,12 +2008,11 @@ noPerfMonSave64:
+ 			rlwinm	r22,r11,30,0,31					; Divide interrupt code by 2
+ 			li		r23,trcWork						; Get the trace work area address
+ 			addi	r22,r22,10						; Adjust code so we shift into CR5
+-			li		r26,0x8							; Get start of cpu mask
++			lwz		r26,ppTraceOff(r2)				; Is this processor left out?
+ 			rlwnm	r7,r25,r22,22,22				; Set CR5_EQ bit position to 0 if tracing allowed 
+-			srw		r26,r26,r19						; Get bit position of cpu number
+ 			mtcrf	0x04,r7							; Set CR5 to show trace or not
+-			and.	r26,r26,r25						; See if we trace this cpu
+-			crandc	cr5_eq,cr5_eq,cr0_eq			; Turn off tracing if cpu is disabled
++			cmplwi	r26,0							; See if we trace this cpu
++			crand	cr5_eq,cr5_eq,cr0_eq			; Turn off tracing if cpu is disabled
+ 
+ 			bne++	cr5,xcp64xit					; Skip all of this if no tracing here...
+ 
+@@ -2060,12 +2058,12 @@ gotTrcEntSF:
+ 			ld		r0,saver0(r13)					; Get back interrupt time R0 (we need this whether we trace or not)
+ 			std		r16,LTR_timeHi(r20)				; Set the upper part of TB 
+ 			ld		r1,saver1(r13)					; Get back interrupt time R1
+-			rlwinm	r9,r9,20,16,23					; Isolate the special flags
++			rlwinm	r9,r9,28,24,31					; Isolate the special flags
+ 			ld		r18,saver2(r13)					; Get back interrupt time R2
+ 			std		r0,LTR_r0(r20)					; Save off register 0 			
+-			rlwimi	r9,r19,0,24,31					; Slide in the cpu number
++			sth		r19,LTR_cpu(r20)				; Stash the cpu number
+ 			ld		r3,saver3(r13)					; Restore this one
+-			sth		r9,LTR_cpu(r20)					; Stash the cpu number and special flags
++			stw		r9,LTR_sflgs(r20)				; Stash the special flags
+ 			std		r1,LTR_r1(r20)					; Save off register 1			
+ 			ld		r4,saver4(r13)					; Restore this one
+ 			std		r18,LTR_r2(r20)					; Save off register 2 			
+@@ -2094,7 +2092,7 @@ gotTrcEntSF:
+ 			sth		r11,LTR_excpt(r20)				; Save the exception type 
+ #if 0
+ 			lwz		r17,FPUowner(r2)				; (TEST/DEBUG) Get the current floating point owner
+-			stw		r17,LTR_rsvd0(r20)				; (TEST/DEBUG) Record the owner
++			stw		r17,LTR_sflgs(r20)				; (TEST/DEBUG) Record the owner
+ #endif
+ 
+ #if ESPDEBUG
+diff --git a/osfmk/ppc/pmap.c b/osfmk/ppc/pmap.c
+index c68e93e..094aa14 100644
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -423,6 +423,7 @@ pmap_bootstrap(uint64_t msize, vm_size_t kmapsize)
+ 	}
+ 
+ 	cpusize = cpu_table_size();
++	trcWork.traceSize *= max_ncpus;							/* The low trace goes back as far with many processors as with one */
+ 
+ /* Figure out how much we need to allocate for the rest */
+ 
+diff --git a/osfmk/ppc/ppc_init.c b/osfmk/ppc/ppc_init.c
+index 59a5096..d92aaa7 100644
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -177,7 +177,6 @@ ppc_init(
+ 	unsigned int		maxmem;
+ 	uint64_t			xmaxmem;
+ 	uint64_t			newhid;
+-	unsigned int		cputrace;
+ 	unsigned int		novmx;
+ 	unsigned int		mcksoft;
+ 	thread_t			thread;
+@@ -257,9 +256,7 @@ ppc_init(
+ 	if (!PE_parse_boot_argn("diag", &dgWork.dgFlags, sizeof (dgWork.dgFlags))) dgWork.dgFlags = 0;	/* Set diagnostic flags */
+ 	if(dgWork.dgFlags & enaExpTrace) trcWork.traceMask = 0xFFFFFFFF;	/* If tracing requested, enable it */
+ 
+-	if(PE_parse_boot_argn("ctrc", &cputrace, sizeof (cputrace))) {			/* See if tracing is limited to a specific cpu */
+-		trcWork.traceMask = (trcWork.traceMask & 0xFFFFFFF0) | (cputrace & 0xF);	/* Limit to 4 */
+-	}
++	BootProcInfo.ppTraceOff = !cpu_traced(0);			/* See if tracing is limited to some processors */
+ 
+ 	if(!PE_parse_boot_argn("tb", &trcWork.traceSize, sizeof (trcWork.traceSize))) {	/* See if non-default trace buffer size */
+ #if DEBUG
+@@ -270,7 +267,7 @@ ppc_init(
+ 	}
+ 
+ 	if(trcWork.traceSize < 1) trcWork.traceSize = 1;	/* Minimum size of 1 page */
+-	if(trcWork.traceSize > 256) trcWork.traceSize = 256;	/* Maximum size of 256 pages */
++	if(trcWork.traceSize > 256) trcWork.traceSize = 256;	/* Maximum size of 256 pages, for each processor (pmap_bootstrap) */
+ 	trcWork.traceSize = trcWork.traceSize * 4096;		/* Change page count to size */
+ 
+ 	if (!PE_parse_boot_argn("maxmem", &maxmem, sizeof (maxmem)))

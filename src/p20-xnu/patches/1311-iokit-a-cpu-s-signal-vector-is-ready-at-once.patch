@@ -1,0 +1,33 @@
+The signal vector of a processor is ready at once.
+IOCPUInterruptController::registerInterrupt slept until all processors had called enableCPUInterrupt, and these counted themselves
+without a lock. With hundreds of processors a driver would wait for the last one, and for ever when one does not start. A vector
+is complete when it is registered, so nobody waits; the count is atomic.
+
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 446eaad..d9f090c 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -671,9 +671,8 @@ void IOCPUInterruptController::enableCPUInterrupt(IOCPU *cpu)
+ 
+ 	ml_install_interrupt_handler(cpu, cpu->getCPUNumber(), this, handler, 0);
+   
+-	enabledCPUs++;
+-  
+-  if (enabledCPUs == numCPUs) thread_wakeup(this);
++	// The processors come here on their own, several at a time
++	OSIncrementAtomic((volatile SInt32 *)&enabledCPUs);
+ }
+ 
+ IOReturn IOCPUInterruptController::registerInterrupt(IOService *nub,
+@@ -711,10 +710,7 @@ IOReturn IOCPUInterruptController::registerInterrupt(IOService *nub,
+   
+   IOUnlock(vector->interruptLock);
+   
+-  if (enabledCPUs != numCPUs) {
+-    assert_wait(this, THREAD_UNINT);
+-    thread_block(THREAD_CONTINUE_NULL);
+-  }
++  // No wait for the other processors: the vector is ready for the first signal of its own one.
+   
+   return kIOReturnSuccess;
+ }

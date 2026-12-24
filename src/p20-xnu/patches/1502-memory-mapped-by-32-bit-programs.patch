@@ -1,0 +1,17 @@
+IOConnectMapMemory() of a 32-bit program. The message of io_connect_map_memory has the address and the size in 32 bits each
+(device.defs), and the kernel's routine for it took pointers to the 64-bit vm_address_t and vm_size_t. On a little-endian machine the
+low halves meet; on a big-endian one it read the size as the address' low half and answered an address and a size of 0.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2549,8 +2549,8 @@
+ 	io_object_t     connect,
+ 	uint32_t	type,
+ 	task_t		task,
+-	vm_address_t *	mapAddr,
+-	vm_size_t    *	mapSize,
++	uint32_t *	mapAddr,
++	uint32_t *	mapSize,
+ 	uint32_t	flags )
+ {
+     IOReturn	      err;

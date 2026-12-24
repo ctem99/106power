@@ -1,0 +1,20 @@
+sysctl(kern.proc) for a 32-bit program copied a program's two timers whole. In the 64-bit kernel their seconds are of 64 bits, so the
+copy put the upper halves where the program reads the seconds, and went over the fields behind. Field by field, as for a 64-bit
+program.
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -1555,8 +1555,12 @@
+ 	exp->p_wchan  = 0 ;
+ 	exp->p_wmesg  = 0 ;
+ 	exp->p_swtime  = 0 ;
+-	bcopy(&p->p_realtimer, &exp->p_realtimer,sizeof(struct itimerval));
+-	bcopy(&p->p_rtime, &exp->p_rtime,sizeof(struct timeval));
++	exp->p_realtimer.it_interval.tv_sec = (user32_time_t)p->p_realtimer.it_interval.tv_sec;
++	exp->p_realtimer.it_interval.tv_usec = p->p_realtimer.it_interval.tv_usec;
++	exp->p_realtimer.it_value.tv_sec = (user32_time_t)p->p_realtimer.it_value.tv_sec;
++	exp->p_realtimer.it_value.tv_usec = p->p_realtimer.it_value.tv_usec;
++	exp->p_rtime.tv_sec = (user32_time_t)p->p_rtime.tv_sec;
++	exp->p_rtime.tv_usec = p->p_rtime.tv_usec;
+ 	exp->p_uticks  = 0 ;
+ 	exp->p_sticks  = 0 ;
+ 	exp->p_iticks  = 0 ;
