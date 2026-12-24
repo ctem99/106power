@@ -3,9 +3,10 @@
 # moves across boots. Lists every disk with its address, model, size and partition table; refuses the AIX disks 0:2:0,
 # 0:2:1 and 0:2:4 outright and any other address but 0:2:2; refuses unless the disk at 0:2:2 is empty or holds the
 # earlier tries' GPT of PReP, /boot ext4, swap and root ext4, unless nothing on it is mounted or in use as swap, unless
-# no other device carries the filesystem labels boot, swap or gentoo (fstab names them by LABEL). Asks nothing: writes a GPT
-# of four partitions (PReP "prep", "boot" ext4, "swap", "gentoo" ext4 for the root), makes the filesystems with those
-# labels, mounts the root at /mnt/gentoo and /boot under it, and turns the swap on.
+# no other device carries the filesystem labels boot, swap or gentoo (fstab names them by LABEL), and unless the user
+# types the address back. Then writes a GPT of four partitions (PReP "prep", "boot" ext4, "swap", "gentoo" ext4 for the
+# root), makes the filesystems with those labels, mounts the root at /mnt/gentoo and /boot under it, and turns the swap
+# on.
 # Usage: 00-disk.sh [--dry-run] [address]   (address 0:2:2 when not given; --dry-run lists and checks, writes nothing)
 # P15_LSBLK=<file> reads the disk listing from <file> (the output of the lsblk command below) instead of running lsblk;
 # it is meant for --dry-run on another machine. Exit: 0 done, 1 failed, 2 usage, 3 refused.
@@ -162,6 +163,11 @@ if [ $dry -eq 1 ]; then
   p15_close
   exit 0
 fi
+
+[ -r /dev/tty ] || p15_refuse "no terminal to type the address back"
+read -r -p "Type the SCSI address $addr to write over $k: " answer < /dev/tty
+echo "typed: '$answer'"
+[ "$answer" = "$addr" ] || p15_refuse "the address typed back is not $addr"
 
 dev=/dev/$k
 sfdisk --wipe always --wipe-partitions always --label gpt "$dev" <<EOF
