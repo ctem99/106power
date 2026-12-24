@@ -105,7 +105,7 @@ frame::frame(llvm::Module &m, const options &o, const std::string &name, const c
         waiting.pop_back();
         ir.SetInsertPoint(blocks[at]);
         for (ended = false; !ended;) {
-            if (at - source.address >= source.length) {
+            if (!holds_code(at) || (at != entry && opt.cut && opt.cut(at))) {
                 leave(number(64, at));
                 break;
             }
@@ -156,6 +156,8 @@ llvm::BasicBlock *frame::block(u64 at) {
     }
     return b;
 }
+
+bool frame::holds_code(u64 at) const { return at - source.address < source.length && at >= source.first && at < source.end; }
 
 const u8 *frame::guest_bytes(u64 at, u64 count) const {
     u64 offset = at - source.address;

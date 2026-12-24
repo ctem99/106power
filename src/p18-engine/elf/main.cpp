@@ -1,0 +1,65 @@
+// p18-program: translates a static x86-64 Linux program, all of it, into an object for ppc64 Linux.
+//
+//   p18-program [--little] [--order barrier|barrier-strict|sao] PROGRAM OBJECT
+//
+// Linked at engine_base (runtime/program.h) with runtime-big.o or runtime-little.o, which the build makes beside this tool,
+// the object is a program that does what PROGRAM does; tools/p18-engine/static.sh does both. --little: for a little-endian
+// host (ELFv2). --order: how plain accesses keep x86's order (order.h), barrier when not given.
+// Prints how many regions were made, and each instruction that is not translated: a program that comes to one ends there.
+#include <llvm/ADT/StringExtras.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/raw_ostream.h>
+
+#include "translate.h"
+
+using namespace p18;
+
+[[noreturn]] static void stop(const std::string &why) {
+    llvm::errs() << "p18-program: " << why << "\n";
+    exit(2);
+}
+
+int main(int argc, char **argv) {
+    options opt;
+    std::vector<std::string> files;
+    for (int k = 1; k < argc; k++) {
+        const std::string a = argv[k];
+        if (a == "--little") {
+            opt.little = true;
+        } else if (a == "--order" && k + 1 < argc) {
+            const std::string o = argv[++k];
+            if (o != "barrier" && o != "barrier-strict" && o != "sao")
+                stop("no order " + o);
+            opt.order = o == "sao" ? order::sao : o == "barrier-strict" ? order::barrier_strict : order::barrier;
+        } else if (a.rfind("--", 0) != 0) {
+            files.push_back(a);
+        } else {
+            stop("not understood: " + a);
+        }
+    }
+    if (files.size() != 2)
+        stop("usage: p18-program [--little] [--order barrier|barrier-strict|sao] PROGRAM OBJECT");
+    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> file = llvm::MemoryBuffer::getFile(files[0]);
+    if (!file)
+        stop(files[0] + " cannot be read: " + file.getError().message());
+    elf_program program;
+    if (const std::string wrong = read_elf((*file)->getBuffer().str(), &program); !wrong.empty())
+        stop(files[0] + ": " + wrong);
+
+    llvm::LLVMContext context;
+    std::unique_ptr<llvm::Module> module = new_module(context, opt);
+    const translation t = translate(*module, opt, program);
+    link_routines(*module, {opt.little ? P18_ROUTINES_LITTLE : P18_ROUTINES_BIG});
+    write_object(*module, files[1]);
+
+    u64 certain = 0;
+    for (const auto &[at, lack] : t.untranslated)
+        certain += lack.certain;
+    llvm::outs() << "regions: " << t.certain << " of code the program goes to, " << t.guessed << " at addresses its code or data has, "
+                 << t.after_calls << " after calls\n"
+                 << "instructions not translated: " << certain << ", and " << t.untranslated.size() - certain << " in guessed regions only\n"
+                 << "indirect jumps with no target known: " << t.open_jumps.size() << "\n";
+    for (const auto &[at, lack] : t.untranslated)
+        llvm::outs() << "not translated: 0x" << llvm::utohexstr(at, true) << " " << (lack.family < families ? family_name(lack.family) : "not whole")
+                     << (lack.certain ? "" : " (guessed)") << "\n";
+}
