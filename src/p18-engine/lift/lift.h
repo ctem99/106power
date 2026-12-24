@@ -8,8 +8,8 @@
 //   1. Order: read registers and memory first, make every guest access, and write registers and flags after the last
 //      one. A fault in an access then shows the state before the instruction, which is what x86 gives. An instruction
 //      that x86 leaves half done (rep movs) writes its registers after each element.
-//   2. Guest memory only by guest_load, guest_store and guest_exchange, or by access() for assembly of a family's own
-//      (its byte order by reversed()). Never an LLVM load or store on a guest address.
+//   2. Guest memory only by guest_load, guest_store, guest_update and guest_exchange, or by access() for assembly of a
+//      family's own (its byte order by reversed()). Never an LLVM load or store on a guest address.
 //   3. A number of a lane never stands in a family: lane(bits, n) gives LLVM's number of x86's lane n, shuffle() takes a
 //      mask in x86's numbers. Lane 0 is the least significant one.
 //   4. Values have the width of the operand (i8 to i64), addresses are i64, an XMM register is <2 x i64>.
@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "insn.h"
+#include "order.h"
 #include "state.h"
 
 namespace p18 {
@@ -46,12 +47,16 @@ enum class outcome { translated, not_translated };
 struct options {
     bool little = false;                     // the host's byte order: big (ELFv1) or little (ELFv2)
     mode guest = mode_64;
+    enum order order = order::barrier;       // how plain loads and stores keep x86's order
     u32 lifted = ~0u;                        // a bit for each family; those not set are "not translated"
     outcome (*first)(class frame &, const insn &) = nullptr;     // asked before the family: for tests of the frame
     std::function<std::string(u64)> region;  // the name of the region at a guest address, "" when none is known: call_region
 };
 
 enum class flag { cf, pf, af, zf, sf, of };
+
+// What an access is to the order of accesses. fence: it has sync on both sides, or is one. inside: a part of a fence.
+enum class effect { load, store, both, fence, inside };
 
 class frame {
 public:
@@ -79,11 +84,18 @@ public:
     // Guest memory: 8, 16, 32, 64 bits as a number, 128 as <2 x i64> like an XMM register. No alignment is asked or tested.
     value guest_load(value at, u32 bits);
     void guest_store(value at, value v);
+    // The barriers x86's order asks for are put before them where the option `order` has them; a family adds none.
     value guest_exchange(value at, value v); // locked, with full barriers, at any alignment; gives what was there
+    // The same for every locked instruction (order.h): 8 to 64 bits, gives the old number. compare: `v` goes in when
+    // `expected` is there; memory is written in either case, as x86 does.
+    value guest_update(value at, update how, value v, value expected = nullptr);
+    value guest_compare_128(value at, value v, value expected);      // locked, <2 x i64>; `at` is a multiple of 16
+    void guest_fence();                      // mfence
     // Assembly with one or more guest accesses: the faulting instructions carry the labels 1:, 2: ... `labels`.
     // `clobbers` such as "~{cr0}"; memory is always one. Constraints as LLVM writes them: "=&r,r,^wa", VSRs being ^wa.
+    // The order between several accesses of one text is the family's to keep; `what` orders the whole against others.
     value access(const std::string &text, const std::string &constraints, const std::string &clobbers, llvm::Type *type,
-                 values operands, u32 labels = 1);
+                 values operands, u32 labels = 1, effect what = effect::both);
     value reversed(value v);                 // a number as it lies in guest memory: turned on a big host, itself on a little one
     value test_aligned(value at, u32 bytes); // i1: `at` is a multiple of `bytes`
 
@@ -156,6 +168,7 @@ private:
         std::string text, constraints, clobbers;
         u32 labels;
         u64 pc;
+        effect what;
     };
     llvm::Module &module;
     code source;
@@ -167,6 +180,7 @@ private:
     std::map<u64, u64> came_from;            // for each instruction the one before it: before()
     std::vector<u64> waiting;
     std::vector<pending_access> accesses;
+    std::map<const llvm::Instruction *, effect> effects;      // calls of routines that are more than `both`
     std::vector<llvm::CallInst *> boundaries, reloads;
     llvm::FunctionCallee boundary_mark, reload_mark;
     bool ended = false;
@@ -183,7 +197,11 @@ private:
     llvm::BasicBlock *block(u64 at);
     value region_at(value at);
     void boundary() { boundaries.push_back(ir.CreateCall(boundary_mark)); }
+    value load_number(value at, u32 bits, effect what);
+    value update_aligned(value at, update how, value v, value expected);
+    value compare_loop(value at, update how, value v);
     void fill();
+    void put_barriers();
     void finish();
     std::string map_entry(u32 label, u64 at, const std::vector<std::pair<u32, std::string>> &registers) const;
 };
