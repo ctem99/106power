@@ -4,6 +4,7 @@
 
 #include <deque>
 
+#include "../cache/write.h"
 #include "../runtime/program.h"
 
 namespace p18 {
@@ -185,12 +186,18 @@ translation translate(llvm::Module &module, options opt, const elf_program &prog
     llvm::StructType *segment = llvm::StructType::get(context, {i64, i64, i64, pointer, i64});
     llvm::StructType *entry = llvm::StructType::get(context, {i64, pointer});
     std::vector<llvm::Constant *> segments, regions;
+    for (const auto &[at, function] : f.regions)
+        regions.push_back(llvm::ConstantStruct::get(entry, {number(at), function}));
+    if (part.entries) {
+        llvm::GlobalVariable *table = list(entry, regions, "p18_regions");
+        table->setLinkage(llvm::GlobalValue::ExternalLinkage);      // nothing in the object uses it
+        table->setSection(entries_section);
+        return result;
+    }
     for (const elf_segment &s : program.segments)
         segments.push_back(llvm::ConstantStruct::get(segment, {
             number(s.address), number(s.size), number(s.bytes.size()),
             constant(llvm::ConstantDataArray::getString(context, s.bytes, false), "p18_segment"), number(s.write ? guest_write : 0)}));
-    for (const auto &[at, function] : f.regions)
-        regions.push_back(llvm::ConstantStruct::get(entry, {number(at), function}));
     constant(llvm::ConstantStruct::getAnon({
         number(program.entry), number(program.headers), number(program.header_size), number(program.header_count),
         number(u64(opt.order)), number(segments.size()), list(segment, segments, "p18_segments"),

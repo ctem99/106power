@@ -18,7 +18,7 @@ constexpr bool little_host = __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
 
 // The fault map's entry for the instruction at a label: every guest value is in the state block (lift/memory.cpp).
 #define P18_MAPPED(label) \
-    "\n\t.pushsection p18map,\"a\",@progbits\n\t.balign 8\n\t.8byte " label "\n\t.8byte 0\n\t.byte 0\n\t.popsection\n"
+    "\n\t.pushsection p18map,\"a\",@progbits\n\t.balign 4\n\t.4byte " label "-.\n\t.8byte 0\n\t.byte 0,0\n\t.popsection\n"
 
 template <class T> inline T turned(T v) {         // between a number and how it lies in guest memory
     if constexpr (little_host || sizeof(T) == 1)

@@ -22,7 +22,11 @@ struct thread {
 constexpr u64 host_stack = 8 << 20, host_stack_reserve = 64 << 10;     // the reserve is for the runtime and the routines
 constexpr u64 guest_stack = 8 << 20;
 
-static bool strong_order() { return p18_program.order == u64(order::sao); }
+guest_program program;
+const kept_entry *kept_entries;
+u64 kept_end;
+
+static bool strong_order() { return program.order == u64(order::sao); }
 
 // messages
 
@@ -54,19 +58,38 @@ message &message::operator<<(hex number) {
     return *this << digits + at;
 }
 
-void message::end() {
-    line[length++] = '\n';
-    system_write(2, reinterpret_cast<u64>(line), length);
+void message::write(u64 file) const {
+    message whole = *this;
+    whole.line[whole.length++] = '\n';
+    system_write(file, reinterpret_cast<u64>(whole.line), whole.length);
+}
+
+void message::end() const {
+    write(2);
     system_exit(ended_by_engine);
 }
 
-static message say() {
+message say() {
     message m;
     m << "p18: ";
     return m;
 }
 
 // from region to region
+
+u64 region_address(u64 number) { return kept_entries ? kept_entries[number].guest : program.region[number].address; }
+
+u64 first_region(u64 address) {
+    u64 low = 0, high = program.regions;
+    while (low < high) {
+        u64 middle = (low + high) / 2;
+        if (region_address(middle) < address)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return low;
+}
 
 extern "C" {
 
@@ -80,18 +103,11 @@ extern "C" {
 }
 
 region p18_find(state *s, u64 address) {
-    u64 low = 0, high = p18_program.regions;
-    while (low < high) {
-        u64 middle = (low + high) / 2;
-        if (p18_program.region[middle].address < address)
-            low = middle + 1;
-        else
-            high = middle;
-    }
-    if (low == p18_program.regions || p18_program.region[low].address != address)
+    const u64 found = first_region(address);
+    if (found == program.regions || region_address(found) != address)
         (say() << "the program goes to " << hex{address} << ", where the translator found no code").end();
     lookup_entry &e = reinterpret_cast<lookup_entry *>(s->lookup)[address % lookup_entries];
-    e = p18_program.region[low];
+    e = kept_entries ? lookup_entry{address, reinterpret_cast<region>(kept_base + kept_entries[found].code)} : program.region[found];
     return e.code;
 }
 
@@ -137,8 +153,8 @@ void *memset(void *to, int value, unsigned long count) {
 
 // Rights are kept by the host's pages: where one has parts of several segments it gets what any of them needs.
 static bool written_to(u64 at, u64 page) {
-    for (u64 k = 0; k < p18_program.segments; k++) {
-        const guest_segment &g = p18_program.segment[k];
+    for (u64 k = 0; k < program.segments; k++) {
+        const guest_segment &g = program.segment[k];
         if (g.rights & guest_write && g.address < at + page && at < g.address + g.size)
             return true;
     }
@@ -147,8 +163,8 @@ static bool written_to(u64 at, u64 page) {
 
 static void map_program(u64 page) {
     u64 mapped = 0;
-    for (u64 k = 0; k < p18_program.segments; k++) {
-        const guest_segment &g = p18_program.segment[k];
+    for (u64 k = 0; k < program.segments; k++) {
+        const guest_segment &g = program.segment[k];
         u64 from = g.address & -page, to = (g.address + g.size + page - 1) & -page;
         if (from < mapped)
             from = mapped;
@@ -159,8 +175,8 @@ static void map_program(u64 page) {
         }
         memcpy(reinterpret_cast<void *>(g.address), g.bytes, g.filled);
     }
-    for (u64 k = 0, done = 0; k < p18_program.segments; k++) {
-        const guest_segment &g = p18_program.segment[k];
+    for (u64 k = 0, done = 0; k < program.segments; k++) {
+        const guest_segment &g = program.segment[k];
         u64 at = g.address & -page, end = (g.address + g.size + page - 1) & -page;
         for (at = at < done ? done : at; at < end; at = done) {
             bool write = written_to(at, page);
@@ -231,12 +247,12 @@ static u64 make_stack(const start_values &v, u64 features) {
         {at_hwcap, features},
         {at_pagesz, guest_page},
         {at_clktck, v.clock_ticks},
-        {at_phdr, p18_program.headers},
-        {at_phent, p18_program.header_size},
-        {at_phnum, p18_program.header_count},
+        {at_phdr, program.headers},
+        {at_phent, program.header_size},
+        {at_phnum, program.header_count},
         {at_base, 0},                                 // no interpreter
         {at_flags, 0},
-        {at_entry, p18_program.entry},
+        {at_entry, program.entry},
         {at_uid, v.user},
         {at_euid, v.effective_user},
         {at_gid, v.group},
@@ -272,9 +288,15 @@ static u64 make_stack(const start_values &v, u64 features) {
     return s.top;
 }
 
-void start(const start_values &v) {
+void start(const start_values &given) {
+    start_values v = given;
+    if (&p18_program)
+        program = p18_program;
+    else
+        open_kept(v);
     map_program(v.page);
-    const guest_segment &last = p18_program.segment[p18_program.segments - 1];
+    close_input();
+    const guest_segment &last = program.segment[program.segments - 1];
     start_memory(v.page, last.address + last.size);
     const u64 size = host_stack + sizeof(thread), at = system_memory(size);
     if (!at)
@@ -299,7 +321,7 @@ void start(const start_values &v) {
     s.mxcsr = mxcsr_ordinary;                         // 1F80H, what the processor starts with, and so does x87's 037FH
     s.x87_control = 0x37F;
     p18_mxcsr_enter(&s);
-    p18_drop_stack(&s, p18_program.entry);
+    p18_drop_stack(&s, program.entry);
 }
 
 }  // namespace p18

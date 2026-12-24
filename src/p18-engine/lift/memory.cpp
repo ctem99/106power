@@ -2,9 +2,10 @@
 // byte order of the host is decided here (guest_load, guest_store, guest_update, reversed) and nowhere else, and so are
 // the barriers that keep x86's order (put_barriers). Page numbers "ISA" are those of the PDF of Power ISA 2.07B.
 //
-// The fault map, section p18map, has for each instruction that can fault, from a multiple of 8 on:
-//   u64  the host address of the instruction
+// The fault map, section p18map, has for each instruction that can fault, from a multiple of 4 on:
+//   s32  where the host's instruction is, counted from here
 //   u64  the guest address of the instruction it belongs to; 0: state.rip has it
+//   u8   the kind of the entry: what a fault has to do with the pairs. 0, the only one there is: put the values back
 //   u8   n, then n pairs of u8: which guest value, and the host register it is in. 0-15 a general register, 16-20
 //        flag_kind, flag_result, flag_operand, flag_bits, other_flags, each in a GPR; 32-47 an XMM register in a VSR
 //        (0-63). What is not named is in the state block.
@@ -19,8 +20,8 @@ namespace p18 {
 using llvm::Value;
 
 std::string frame::map_entry(u32 label, u64 at, const std::vector<std::pair<u32, std::string>> &registers) const {
-    std::string s = "\n\t.pushsection p18map,\"a\",@progbits\n\t.balign 8\n\t.8byte " + std::to_string(label) + "b\n\t.8byte " +
-                    std::to_string(at) + "\n\t.byte " + std::to_string(registers.size());
+    std::string s = "\n\t.pushsection p18map,\"a\",@progbits\n\t.balign 4\n\t.4byte " + std::to_string(label) + "b-.\n\t.8byte " +
+                    std::to_string(at) + "\n\t.byte 0," + std::to_string(registers.size());
     for (const auto &[n, r] : registers)
         s += "\n\t.byte " + std::to_string(n) + "," + r;
     return s + "\n\t.popsection";

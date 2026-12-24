@@ -9,6 +9,7 @@ namespace p18 {
 
 struct elf_segment {
     u64 address, size;
+    u64 from;                                         // where its bytes begin in the file
     std::string bytes;                                // what the file has of it; the rest is 0
     bool write, run;
 };

@@ -28,10 +28,11 @@ struct translation {
 // A share of the program's regions, for one of `count` objects that are made at the same time and linked together.
 struct program_part {
     u64 number = 0, count = 1;
+    bool entries = false;                             // for a kept file (cache/write.h): with part 0 only the table of the regions
 };
 
 // Writes the regions of the program, or a part of them, into the module, and with part 0 p18_program, which is all of it that
-// the runtime needs. The report is of the whole program.
+// the runtime needs, or the table alone. The report is of the whole program.
 translation translate(llvm::Module &module, options opt, const elf_program &program, const program_part &part = {});
 
 }  // namespace p18
