@@ -2,15 +2,16 @@
 # Builds the platform's kernel extensions for the 64-bit kernel and packs them, with the kernel's own System.kext, as the driver
 # package the kernel gets at its start: the platform expert (src/p17-kexts/AppleMacRISC4PE) and the drivers of a PowerNV machine, its
 # interrupts, clock, power and NVRAM, IOPCIFamily (src/p17-kexts/IOPCIFamily) and the PCI host bridge, IOStorageFamily
-# (src/p17-kexts/IOStorageFamily) and the AHCI controller with its disks, IOGraphicsFamily and IONDRVSupport
-# (src/p17-kexts/IOGraphicsFamily) for the display the firmware set up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for keyboards and
-# mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI controller they are on, and IONetworkingFamily
+# (src/p17-kexts/IOStorageFamily) and the AHCI controller with its disks, the SCSI family (src/p17-kexts/IOSCSIArchitectureModelFamily)
+# with the CD and DVD drives on that controller, the file system of their discs (src/p17-kexts/cd9660), IOGraphicsFamily and
+# IONDRVSupport (src/p17-kexts/IOGraphicsFamily) for the display the firmware set up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for
+# keyboards and mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI controller they are on, and IONetworkingFamily
 # (src/p17-kexts/IONetworkingFamily) with the driver of a network card. They are built against the headers of the very kernel they are for.
 #
 # Usage: src/p20-xnu/drivers.sh <build folder> <mach_kernel> <out folder>
 #   <build folder>  what src/p20-xnu/build.sh printed: the kernel's source, and beside it what was built of it
 #   <out folder>    is made; gets the kexts, NAME.build with each one's messages, a family's NAME.source, whose headers are those for the
-#                   driver of a PCI device, a disk or a display, and drivers.mkext
+#                   driver of a PCI device, a disk or a display, or of what carries SCSI commands (there in include/), and drivers.mkext
 # Exits 0 with the path of drivers.mkext, 1 when a kext does not build or the package cannot be made, 2 on usage.
 set -euo pipefail
 
@@ -23,7 +24,7 @@ for f in "$source/makedefs/MakeInc.def" "$headers/osfmk/ppc/machine_routines.h" 
 done
 kexts=$root/src/p17-kexts
 mkdir -p "$out"
-families=(IOPCIFamily IOStorageFamily IOGraphicsFamily IOHIDFamily IOUSBFamily)
+families=(IOPCIFamily IOStorageFamily IOGraphicsFamily IOHIDFamily IOUSBFamily IOSCSIArchitectureModelFamily)
 
 kext() { # name, files
   local name=$1; shift
@@ -48,6 +49,7 @@ for name in "${families[@]}"; do
       IOGraphicsFamily) needs+=(-I "$out/IOPCIFamily.source") ;;
       IOHIDFamily) needs+=(-I "$out/IOGraphicsFamily.source") ;;
       IOUSBFamily) needs+=(-P "$out/IOPCIFamily.source" -H "$out/IOHIDFamily.source") ;;
+      IOSCSIArchitectureModelFamily) needs+=(-S "$out/IOStorageFamily.source") ;;
     esac
     "$kexts/$name/build.sh" "${needs[@]}" -o "$new" -s "$new/$name.source" > "$new/$name.txt" 2>&1 ||
       { tail -20 "$new/$name.txt" >&2; rm -rf "$new"; echo "drivers: $name does not build" >&2; exit 1; }
@@ -64,11 +66,18 @@ kext PowerNVXICS -C -Wno-deprecated-declarations PowerNVXICS.cpp pir.s ../PowerN
 kext PowerNVClock PowerNVClock.cpp opalclock.cpp
 kext PowerNVPower PowerNVPower.cpp
 kext PowerNVNVRAM PowerNVNVRAM.cpp opalnvram.cpp
+kext PowerNVATAPI -I "$out/IOSCSIArchitectureModelFamily.source/include" PowerNVATAPI.cpp
+"$kexts/cd9660/build.sh" -K "$headers" -o "$out" > "$out/cd9660.txt" 2>&1 ||
+  { tail -20 "$out/cd9660.txt" >&2; echo 'drivers: cd9660 does not build' >&2; exit 1; }
 python3 -I "$root/src/p20-xnu/system_kext.py" -o "$out" "$source" "$kernel" > "$out/System.txt"
 packed=("$out"/System.kext)
 for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM IOPCIFamily PowerNVPCI IOStorageFamily PowerNVAHCI \
   IOGraphicsFamily IONDRVSupport IOHIDFamily IOHIDSystem IOHIDUserClient IOHIDEventDriver IOHIDEventDriverSafeBoot IOUSBFamily \
   IOUSBUserClient AppleUSBOHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver IOUSBHIDDriverSafeBoot; do
+  packed+=("$out/$name.kext")
+done
+for name in IOCDStorageFamily IODVDStorageFamily IOSCSIArchitectureModelFamily IOSCSIBlockCommandsDevice IOSCSIMultimediaCommandsDevice \
+    IOSCSIReducedBlockCommandsDevice SCSITaskUserClient PowerNVATAPI cd9660; do
   packed+=("$out/$name.kext")
 done
 # the network: its family and the driver of a card

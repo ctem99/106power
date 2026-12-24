@@ -1,0 +1,1051 @@
+The SCSI family in a 64-bit kernel, with the storage families of Mac OS X 10.6.
+
+The tag was written for 32 bits. A pointer or a length no longer goes through a 32-bit integer; the power methods and the methods of
+IOStorageFamily-116.1.41, IOCDStorageFamily-47.1 and IODVDStorageFamily-30 have the types and arguments they have there; the
+libraries a kext names are those this kernel has.
+
+A program may ask for SCSITaskUserClient on every CD and DVD drive, not only on one that writes. And IOCompactDiscServices::start()
+says that it has started when it has: the tag returned false always.
+
+--- a/IOSCSIArchitectureModel/IOSCSIPrimaryCommandsDevice.cpp
++++ b/IOSCSIArchitectureModel/IOSCSIPrimaryCommandsDevice.cpp
+@@ -262,7 +262,7 @@ IOSCSIPrimaryCommandsDevice::start ( IOService * provider )
+ 	if ( iterator != NULL )
+ 	{
+ 		
+-		while ( obj = iterator->getNextObject ( ) )
++		while ( ( obj = iterator->getNextObject ( ) ) )
+ 		{
+ 			
+ 			IOService *		service = ( IOService * ) obj;
+@@ -647,7 +647,7 @@ IOSCSIPrimaryCommandsDevice::IsDeviceAccessSuspended ( void )
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ 
+ IOReturn
+-IOSCSIPrimaryCommandsDevice::setAggressiveness ( UInt32 type, UInt32 minutes )
++IOSCSIPrimaryCommandsDevice::setAggressiveness ( unsigned long type, unsigned long minutes )
+ {
+ 	
+ 	UInt32	numStateTransitions = 0;
+--- a/IOSCSIArchitectureModel/IOSCSIPrimaryCommandsDevice.h
++++ b/IOSCSIArchitectureModel/IOSCSIPrimaryCommandsDevice.h
+@@ -380,7 +380,7 @@ public:
+ 	// to notify us of certain power management settings. We override
+ 	// this method in order to catch the kPMMinutesToSpinDown message
+ 	// in order to set our idle timer.
+-	virtual IOReturn 	setAggressiveness ( UInt32 type, UInt32 minutes );
++	virtual IOReturn 	setAggressiveness ( unsigned long type, unsigned long minutes );
+ 	
+ 	// Methods for getting device information strings
+ 	virtual char *		GetVendorString ( void );
+--- a/IOSCSIArchitectureModel/IOSCSIProtocolInterface.cpp
++++ b/IOSCSIArchitectureModel/IOSCSIProtocolInterface.cpp
+@@ -254,7 +254,7 @@ IOSCSIProtocolInterface::SetUserClientExclusivityState (
+ //																	   [PUBLIC]
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ 
+-UInt32
++unsigned long
+ IOSCSIProtocolInterface::initialPowerStateForDomainState (
+ 											IOPMPowerFlags	flags )
+ {
+@@ -272,7 +272,7 @@ IOSCSIProtocolInterface::initialPowerStateForDomainState (
+ 
+ IOReturn
+ IOSCSIProtocolInterface::setPowerState (
+-							UInt32	  powerStateOrdinal,
++							unsigned long powerStateOrdinal,
+ 							IOService * whichDevice )
+ {
+ 	
+--- a/IOSCSIArchitectureModel/IOSCSIProtocolInterface.h
++++ b/IOSCSIArchitectureModel/IOSCSIProtocolInterface.h
+@@ -204,14 +204,14 @@ public:
+ 	// The initialPowerStateForDomainState() method is called by the power manager
+ 	// to ask us what state we should be in based on the power flags of our parent
+ 	// in the power tree.
+-	virtual UInt32		initialPowerStateForDomainState ( IOPMPowerFlags flags );
++	virtual unsigned long	initialPowerStateForDomainState ( IOPMPowerFlags flags );
+ 	
+ 	// The setPowerState method is called by the power manager to tell us
+ 	// to transition to a different power state denoted as powerStateOrdinal.
+ 	// The whichDevice field is not pertinent to us since the driver is both
+ 	// the "policy maker" for the drive, and the "policy implementor" for the
+ 	// drive.
+-	virtual IOReturn 	setPowerState ( UInt32 powerStateOrdinal, IOService * whichDevice );
++	virtual IOReturn 	setPowerState ( unsigned long powerStateOrdinal, IOService * whichDevice );
+ 	
+ 	// The IsPowerManagementIntialized method can be called to determine whether or not
+ 	// power management has been successfully initialized.
+--- a/IOSCSIArchitectureModel/IOSCSITargetDevice.cpp
++++ b/IOSCSIArchitectureModel/IOSCSITargetDevice.cpp
+@@ -475,7 +475,7 @@ IOSCSITargetDevice::message ( UInt32 type, IOService * nub, void * arg )
+ 			if ( ( fPathManager != NULL ) && ( path != NULL ) )
+ 			{
+ 				
+-				fPathManager->PathStatusChanged ( path, ( UInt32 ) arg );
++				fPathManager->PathStatusChanged ( path, ( UInt32 ) ( uintptr_t ) arg );
+ 				messageClients ( kIOMessageServicePropertyChange );
+ 				
+ 			}
+@@ -814,7 +814,7 @@ IOSCSITargetDevice::ParseReportLUNsInformation (
+ 	
+ 	require_nonzero ( buffer, ErrorExit );
+ 	
+-	count = OSSwapBigToHostInt32 ( buffer->LUN_LIST_LENGTH ) / ( sizeof ( SCSICmd_REPORT_LUNS_LUN_ENTRY ) );
++	count = OSSwapBigToHostInt32 ( buffer->LUN_LIST_LENGTH ) / ( UInt32 ) sizeof ( SCSICmd_REPORT_LUNS_LUN_ENTRY );
+ 	require ( count, ErrorExit );
+ 	
+ 	STATUS_LOG ( ( "count = %ld\n", count ) );
+--- a/IOSCSIArchitectureModel/SCSIPathManagers.cpp
++++ b/IOSCSIArchitectureModel/SCSIPathManagers.cpp
+@@ -1188,7 +1188,7 @@ SCSIPressurePathManager::PortBandwidthGlobals::AddSCSIPort (
+ 		
+ 		// We need to grow the table to hold this new port. Add space
+ 		// for another kPressurePathTableIncrement ports.
+-		newCapacity = fCapacity + ( sizeof ( UInt64 ) * kPressurePathTableIncrement );
++		newCapacity = fCapacity + ( UInt32 ) ( sizeof ( UInt64 ) * kPressurePathTableIncrement );
+ 		newHead		= ( UInt64 * ) IOMalloc ( newCapacity );
+ 		
+ 		if ( newHead != NULL )
+--- a/IOSCSIArchitectureModel/SCSIPrimaryCommands.cpp
++++ b/IOSCSIArchitectureModel/SCSIPrimaryCommands.cpp
+@@ -2259,7 +2259,7 @@ ErrorExit:
+ bool
+ SCSIPrimaryCommands::IsBufferAndCapacityValid (
+ 				IOMemoryDescriptor *		dataBuffer,
+-				UInt32						requiredSize )
++				UInt64						requiredSize )
+ {
+ 	
+ 	bool	valid = false;
+--- a/IOSCSIArchitectureModel/SCSIPrimaryCommands.h
++++ b/IOSCSIArchitectureModel/SCSIPrimaryCommands.h
+@@ -91,7 +91,7 @@ protected:
+ 	
+ 	bool 	IsBufferAndCapacityValid (
+ 							IOMemoryDescriptor *		dataBuffer,
+-							UInt32 						requiredSize );
++							UInt64 						requiredSize );
+ 	
+ 	// ----- Methods for accessing the SCSITask ----------
+ 	// Populate the 6 Byte Command Descriptor Block
+--- a/IOSCSIArchitectureModel/SCSITask.cpp
++++ b/IOSCSIArchitectureModel/SCSITask.cpp
+@@ -76,6 +76,24 @@ OSDefineMetaClassAndStructors ( SCSITask, IOCommand );
+ #endif
+ 
+ 
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++//	ReleaseAutosenseDescriptor - Releases the autosense descriptor.
++//																	  [PRIVATE]
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++
++void	
++SCSITask::ReleaseAutosenseDescriptor ( void )
++{
++	
++	if ( fAutosenseTaskMap != kernel_task )
++		fAutosenseDescriptor->complete ( );
++	
++	fAutosenseDescriptor->release ( );
++	fAutosenseDescriptor = NULL;
++	
++}
++
++
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ //	¥ init - Initializes the object									   [PUBLIC]
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+@@ -124,8 +142,7 @@ SCSITask::free ( void )
+ 	if ( fAutosenseDescriptor != NULL )
+ 	{
+ 		
+-		fAutosenseDescriptor->release ( );
+-		fAutosenseDescriptor = NULL;
++		ReleaseAutosenseDescriptor ( );
+ 		
+ 	}
+ 	
+@@ -840,8 +857,7 @@ SCSITask::SetAutoSenseDataBuffer ( SCSI_Sense_Data * 	senseData,
+ 	if ( fAutosenseDescriptor != NULL )
+ 	{
+ 		
+-		fAutosenseDescriptor->release ( );
+-		fAutosenseDescriptor = NULL;
++		ReleaseAutosenseDescriptor ( );
+ 		
+ 	}
+ 	
+@@ -976,12 +992,23 @@ SCSITask::EnsureAutosenseDescriptorExists ( void )
+ 	if ( fAutosenseDescriptor == NULL )
+ 	{
+ 		
+-		fAutosenseDescriptor = IOMemoryDescriptor::withAddress (
+-						( vm_address_t ) fAutoSenseData,
++		fAutosenseDescriptor = IOMemoryDescriptor::withAddressRange (
++						( mach_vm_address_t ) fAutoSenseData,
+ 						fAutoSenseDataSize,
+ 						kIODirectionIn,
+ 						fAutosenseTaskMap );
+ 		
++		// The memory of a program is written through the descriptor,
++		// which needs it resident
++		if ( ( fAutosenseDescriptor != NULL ) && ( fAutosenseTaskMap != kernel_task ) &&
++			 ( fAutosenseDescriptor->prepare ( ) != kIOReturnSuccess ) )
++		{
++			
++			fAutosenseDescriptor->release ( );
++			fAutosenseDescriptor = NULL;
++			
++		}
++		
+ 	}
+ 	
+ }
+--- a/IOSCSIArchitectureModel/SCSITaskDefinition.h
++++ b/IOSCSIArchitectureModel/SCSITaskDefinition.h
+@@ -116,6 +116,8 @@ private:
+ 	// command or the AutoSense RequestSense command.
+ 	SCSITaskMode				fTaskExecutionMode;
+ 	
++	void	ReleaseAutosenseDescriptor ( void );
++	
+ public:
+     
+     virtual bool		init ( void );
+--- a/IOSCSIArchitectureModelFamily.pbproj/project.pbxproj
++++ b/IOSCSIArchitectureModelFamily.pbproj/project.pbxproj
+@@ -222,6 +222,12 @@
+ 		<string>1.0.0</string>
+ 		<key>com.apple.iokit.IOStorageFamily</key>
+ 		<string>1.0.0</string>
++		<key>com.apple.kpi.iokit</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.libkern</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.mach</key>
++		<string>8.0</string>
+ 	</dict>
+ 	<key>OSBundleRequired</key>
+ 	<string>Local-Root</string>
+@@ -926,12 +932,12 @@
+ 	<string>1.0.0</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+-		<key>com.apple.kernel.iokit</key>
+-		<string>1.0.0</string>
+-		<key>com.apple.kernel.libkern</key>
+-		<string>1.0.0</string>
+-		<key>com.apple.kernel.mach</key>
+-		<string>1.0.0</string>
++		<key>com.apple.kpi.iokit</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.libkern</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.mach</key>
++		<string>8.0</string>
+ 	</dict>
+ 	<key>OSBundleRequired</key>
+ 	<string>Local-Root</string>
+@@ -1036,6 +1042,12 @@
+ 		<string>1.0.0</string>
+ 		<key>com.apple.iokit.IOStorageFamily</key>
+ 		<string>1.0.0</string>
++		<key>com.apple.kpi.iokit</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.libkern</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.mach</key>
++		<string>8.0</string>
+ 	</dict>
+ 	<key>OSBundleRequired</key>
+ 	<string>Local-Root</string>
+@@ -1283,6 +1295,12 @@
+ 		<string>1.0.0</string>
+ 		<key>com.apple.iokit.IOStorageFamily</key>
+ 		<string>1.0.0</string>
++		<key>com.apple.kpi.iokit</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.libkern</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.mach</key>
++		<string>8.0</string>
+ 	</dict>
+ 	<key>OSBundleRequired</key>
+ 	<string>Local-Root</string>
+@@ -1512,6 +1530,12 @@
+ 		<string>1.0.0</string>
+ 		<key>com.apple.iokit.IOStorageFamily</key>
+ 		<string>1.0.0</string>
++		<key>com.apple.kpi.iokit</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.libkern</key>
++		<string>8.0</string>
++		<key>com.apple.kpi.mach</key>
++		<string>8.0</string>
+ 	</dict>
+ 	<key>OSBundleRequired</key>
+ 	<string>Local-Root</string>
+--- a/IOSCSIArchitectureModelFamilyDebugging.h
++++ b/IOSCSIArchitectureModelFamilyDebugging.h
+@@ -90,7 +90,7 @@ IOSCSIArchitectureModelFamilyDebugAssert ( 	const char * componentNameString,
+ #endif	/* KERNEL */
+ 
+ 
+-#include </usr/include/AssertMacros.h>
++#include <AssertMacros.h>
+ 
+ 
+ // Other helpful macros (maybe some day these will make
+--- a/IOSCSIBlockCommands/IOBlockStorageServices.cpp
++++ b/IOSCSIBlockCommands/IOBlockStorageServices.cpp
+@@ -132,7 +132,7 @@ IOBlockStorageServices::message ( UInt32 		type,
+ 		case kIOMessageMediaStateHasChanged:
+ 		{
+ 			
+-			IOMediaState	state = ( IOMediaState ) arg;
++			IOMediaState	state = ( IOMediaState ) ( uintptr_t ) arg;
+ 			
+ 			switch ( state )
+ 			{
+@@ -169,22 +169,6 @@ IOBlockStorageServices::message ( UInt32 		type,
+ }
+ 
+ 
+-//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+-//	¥ doAsyncReadWrite - Performs an asynchronous read or write		   [PUBLIC]
+-//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+-
+-IOReturn
+-IOBlockStorageServices::doAsyncReadWrite (
+-				IOMemoryDescriptor *	buffer,
+-				UInt32					block,
+-				UInt32					nblks,
+-				IOStorageCompletion		completion )
+-{
+-
+-	return doAsyncReadWrite ( buffer, (UInt64) block, (UInt64) nblks, completion );
+-
+-}
+-
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ //	¥ doAsyncReadWrite - Performs an asynchronous read or write		   [PUBLIC]
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+@@ -194,7 +178,8 @@ IOBlockStorageServices::doAsyncReadWrite (
+ 				IOMemoryDescriptor *	buffer,
+ 				UInt64					block,
+ 				UInt64					nblks,
+-				IOStorageCompletion		completion )
++				IOStorageAttributes *		attributes,
++				IOStorageCompletion *		completion )
+ {
+ 	
+ 	BlockServicesClientData	*	clientData			= NULL;
+@@ -221,7 +206,7 @@ IOBlockStorageServices::doAsyncReadWrite (
+ 	retain ( );
+ 	fProvider->retain ( );
+ 	
+-	requestBlockSize = fProvider->ReportMediumBlockSize ( );
++	requestBlockSize = ( UInt32 ) fProvider->ReportMediumBlockSize ( );
+ 	
+ 	STATUS_LOG ( ( "IOBlockStorageServices: doAsyncReadWrite; save completion data!\n" ) );
+ 	
+@@ -229,7 +214,7 @@ IOBlockStorageServices::doAsyncReadWrite (
+ 	clientData->owner = this;
+ 	
+ 	// Save the client's request parameters.
+-	clientData->completionData 				= completion;
++	clientData->completionData 				= *completion;
+ 	clientData->clientBuffer 				= buffer;
+ 	clientData->clientStartingBlock 		= block;
+ 	clientData->clientRequestedBlockCount 	= nblks;
+@@ -845,7 +830,7 @@ IOBlockStorageServices::AsyncReadWriteComplete (
+ 		owner->fProvider->release ( );	
+ 		owner->release ( );
+ 		
+-		IOStorage::complete ( returnData, status, actualByteCount );
++		IOStorage::complete ( &returnData, status, actualByteCount );
+ 		
+ 	}
+ 	
+--- a/IOSCSIBlockCommands/IOBlockStorageServices.h
++++ b/IOSCSIBlockCommands/IOBlockStorageServices.h
+@@ -79,14 +79,10 @@ public:
+                                 				 UInt64 			actualByteCount );
+ 	
+ 	virtual IOReturn	doAsyncReadWrite ( 	IOMemoryDescriptor *	buffer,
+-											UInt32					block,
+-											UInt32					nblks,
+-											IOStorageCompletion		completion );
+-	
+-    virtual IOReturn	doAsyncReadWrite(	IOMemoryDescriptor *	buffer,
+-                                            UInt64 					block,
+-                                            UInt64 					nblks,
+-                                            IOStorageCompletion 	completion);
++											UInt64					block,
++											UInt64					nblks,
++											IOStorageAttributes *	attributes,
++											IOStorageCompletion *	completion );
+ 
+     virtual IOReturn	doEjectMedia ( void );
+ 	
+--- a/IOSCSIBlockCommands/IOSCSIBlockCommandsDevice.cpp
++++ b/IOSCSIBlockCommands/IOSCSIBlockCommandsDevice.cpp
+@@ -530,7 +530,7 @@ IOSCSIBlockCommandsDevice::ReportDeviceMaxBlocksReadTransfer ( void )
+ 		setProperty ( kIOMaximumByteCountReadKey, maxByteCount, 64 );
+ 		
+ 		if ( fMediumBlockSize > 0 )
+-			maxBlockCount = min ( maxBlockCount, ( maxByteCount / fMediumBlockSize ) );
++			maxBlockCount = ( UInt32 ) min ( maxBlockCount, ( maxByteCount / fMediumBlockSize ) );
+ 		
+ 	}
+ 	
+@@ -573,7 +573,7 @@ IOSCSIBlockCommandsDevice::ReportDeviceMaxBlocksWriteTransfer ( void )
+ 		setProperty ( kIOMaximumByteCountWriteKey, maxByteCount, 64 );
+ 		
+ 		if ( fMediumBlockSize > 0 )
+-			maxBlockCount = min ( maxBlockCount, ( maxByteCount / fMediumBlockSize ) );
++			maxBlockCount = ( UInt32 ) min ( maxBlockCount, ( maxByteCount / fMediumBlockSize ) );
+ 		
+ 	}
+ 	
+@@ -1306,7 +1306,7 @@ IOSCSIBlockCommandsDevice::SetMediumCharacteristics (
+ 	STATUS_LOG ( ( "mediumBlockSize = %qd, blockCount = %qd\n",
+ 					blockSize, blockCount ) );
+ 	
+-	fMediumBlockSize	= blockSize;
++	fMediumBlockSize	= ( UInt32 ) blockSize;
+ 	fMediumBlockCount64 = blockCount;
+ 	
+ 	if ( fMediumBlockCount64 > kREPORT_CAPACITY_MaximumLBA )
+@@ -1320,7 +1320,7 @@ IOSCSIBlockCommandsDevice::SetMediumCharacteristics (
+ 	
+ 	else
+ 	{
+-		fMediumBlockCount = blockCount;
++		fMediumBlockCount = ( UInt32 ) blockCount;
+ 	}
+ 	
+ 	maxBlocksRead	= ReportDeviceMaxBlocksReadTransfer ( );
+@@ -1819,13 +1819,13 @@ IOSCSIBlockCommandsDevice::DetermineMediumGeometry ( void )
+ 		require ( ( ( blockDescriptorLength & 15 ) == 0 ), RigidDisk );
+ 		
+ 		// Get the length of data the device reports.
+-		modeDataLength = OSSwapBigToHostInt16 ( header->MODE_DATA_LENGTH ) + sizeof ( header->MODE_DATA_LENGTH );
++		modeDataLength = ( UInt32 ) ( OSSwapBigToHostInt16 ( header->MODE_DATA_LENGTH ) + sizeof ( header->MODE_DATA_LENGTH ) );
+ 		
+ 		// Some devices report more data than we need,
+ 		// and if we ask for the full amount, they don't complete the command,
+ 		// so, trim the data length to be the size of the header, the block descriptor length reported
+ 		// and the size of the mode page.
+-		modeDataLength = min ( modeDataLength, sizeof ( SPCModeParameterHeader10 ) + blockDescriptorLength + sizeof ( SBCModePageFormatDevice ) );
++		modeDataLength = ( UInt32 ) min ( modeDataLength, sizeof ( SPCModeParameterHeader10 ) + blockDescriptorLength + sizeof ( SBCModePageFormatDevice ) );
+ 		
+ 	}
+ 	
+@@ -1840,13 +1840,13 @@ IOSCSIBlockCommandsDevice::DetermineMediumGeometry ( void )
+ 		require ( ( ( blockDescriptorLength & 7 ) == 0 ), RigidDisk );
+ 		
+ 		// Get the length of data the device reports.
+-		modeDataLength = header->MODE_DATA_LENGTH + sizeof ( header->MODE_DATA_LENGTH );
++		modeDataLength = ( UInt32 ) ( header->MODE_DATA_LENGTH + sizeof ( header->MODE_DATA_LENGTH ) );
+ 		
+ 		// Some devices report more data than we need,
+ 		// and if we ask for the full amount, they don't complete the command,
+ 		// so, trim the data length to be the size of the header, the block descriptor length reported
+ 		// and the size of the mode page.
+-		modeDataLength = min ( modeDataLength, sizeof ( SPCModeParameterHeader6 ) + blockDescriptorLength + sizeof ( SBCModePageFormatDevice ) );
++		modeDataLength = ( UInt32 ) min ( modeDataLength, sizeof ( SPCModeParameterHeader6 ) + blockDescriptorLength + sizeof ( SBCModePageFormatDevice ) );
+ 		
+ 	}
+ 	
+@@ -1891,7 +1891,7 @@ IOSCSIBlockCommandsDevice::DetermineMediumGeometry ( void )
+ 	// Ensure that our buffer is of the minimum correct size.
+ 	// Also, check that the first byte of the page is the
+ 	// correct PAGE_CODE.
+-	minBufferSize = headerSize + blockDescriptorLength + offsetof ( SBCModePageFormatDevice, INTERLEAVE );
++	minBufferSize = ( UInt32 ) ( headerSize + blockDescriptorLength + offsetof ( SBCModePageFormatDevice, INTERLEAVE ) );
+ 	require ( ( modeDataLength >= minBufferSize ), RigidDisk );
+ 	
+ 	{
+@@ -1959,13 +1959,13 @@ RigidDisk:
+ 		require ( ( ( blockDescriptorLength & 15 ) == 0 ), ReleaseDescriptor );
+ 		
+ 		// Get the length of data the device reports.
+-		modeDataLength = OSSwapBigToHostInt16 ( header->MODE_DATA_LENGTH ) + sizeof ( header->MODE_DATA_LENGTH );
++		modeDataLength = ( UInt32 ) ( OSSwapBigToHostInt16 ( header->MODE_DATA_LENGTH ) + sizeof ( header->MODE_DATA_LENGTH ) );
+ 		
+ 		// Some devices report more data than we need,
+ 		// and if we ask for the full amount, they don't complete the command,
+ 		// so, trim the data length to be the size of the header, the block descriptor length reported
+ 		// and the size of the mode page.
+-		modeDataLength = min ( modeDataLength, sizeof ( SPCModeParameterHeader10 ) + blockDescriptorLength + sizeof ( SBCModePageRigidDiskGeometry ) );
++		modeDataLength = ( UInt32 ) min ( modeDataLength, sizeof ( SPCModeParameterHeader10 ) + blockDescriptorLength + sizeof ( SBCModePageRigidDiskGeometry ) );
+ 		
+ 	}
+ 	
+@@ -1980,13 +1980,13 @@ RigidDisk:
+ 		require ( ( ( blockDescriptorLength & 7 ) == 0 ), ReleaseDescriptor );
+ 		
+ 		// Get the length of data the device reports.
+-		modeDataLength = header->MODE_DATA_LENGTH + sizeof ( header->MODE_DATA_LENGTH );
++		modeDataLength = ( UInt32 ) ( header->MODE_DATA_LENGTH + sizeof ( header->MODE_DATA_LENGTH ) );
+ 		
+ 		// Some devices report more data than we need,
+ 		// and if we ask for the full amount, they don't complete the command,
+ 		// so, trim the data length to be the size of the header, the block descriptor length reported
+ 		// and the size of the mode page.
+-		modeDataLength = min ( modeDataLength, sizeof ( SPCModeParameterHeader6 ) + blockDescriptorLength + sizeof ( SBCModePageRigidDiskGeometry ) );
++		modeDataLength = ( UInt32 ) min ( modeDataLength, sizeof ( SPCModeParameterHeader6 ) + blockDescriptorLength + sizeof ( SBCModePageRigidDiskGeometry ) );
+ 		
+ 	}
+ 	
+@@ -2032,7 +2032,7 @@ RigidDisk:
+ 	// Ensure that our buffer is of the minimum correct size.
+ 	// Also, check that the first byte of the page is the
+ 	// correct PAGE_CODE.
+-	minBufferSize = headerSize + blockDescriptorLength + offsetof ( SBCModePageRigidDiskGeometry, STARTING_CYLINDER_WRITE_PRECOMPENSATION );
++	minBufferSize = ( UInt32 ) ( headerSize + blockDescriptorLength + offsetof ( SBCModePageRigidDiskGeometry, STARTING_CYLINDER_WRITE_PRECOMPENSATION ) );
+ 	require ( ( modeDataLength >= minBufferSize ), ReleaseDescriptor );
+ 	
+ 	{
+--- a/IOSCSIBlockCommands/SCSIBlockCommands.cpp
++++ b/IOSCSIBlockCommands/SCSIBlockCommands.cpp
+@@ -1319,7 +1319,7 @@ bool
+ SCSIBlockCommands::SEARCH_DATA_EQUAL_10 (
+ 				SCSITask *					request,
+ 				IOMemoryDescriptor *		dataBuffer,
+-				UInt32						transferCount,
++				UInt64						transferCount,
+ 				SCSICmdField1Bit 			INVERT,
+ 				SCSICmdField1Bit 			SPNDAT,
+ 				SCSICmdField1Bit 			RELADR,
+@@ -1391,7 +1391,7 @@ bool
+ SCSIBlockCommands::SEARCH_DATA_HIGH_10 (
+ 				SCSITask *					request,
+ 				IOMemoryDescriptor *		dataBuffer,
+-				UInt32						transferCount,
++				UInt64						transferCount,
+ 				SCSICmdField1Bit 			INVERT,
+ 				SCSICmdField1Bit 			SPNDAT,
+ 				SCSICmdField1Bit 			RELADR,
+@@ -1463,7 +1463,7 @@ bool
+ SCSIBlockCommands::SEARCH_DATA_LOW_10 (
+ 				SCSITask *					request,
+ 				IOMemoryDescriptor *		dataBuffer,
+-				UInt32						transferCount,
++				UInt64						transferCount,
+ 				SCSICmdField1Bit 			INVERT,
+ 				SCSICmdField1Bit 			SPNDAT,
+ 				SCSICmdField1Bit 			RELADR,
+--- a/IOSCSIBlockCommands/SCSIBlockCommands.h
++++ b/IOSCSIBlockCommands/SCSIBlockCommands.h
+@@ -281,7 +281,7 @@ public:
+ 	virtual bool	SEARCH_DATA_EQUAL_10 (
+ 							SCSITask *					request,
+ 							IOMemoryDescriptor *		dataBuffer,
+-							UInt32						transferCount,
++							UInt64						transferCount,
+ 							SCSICmdField1Bit 			INVERT, 
+ 							SCSICmdField1Bit 			SPNDAT, 
+ 							SCSICmdField1Bit 			RELADR, 
+@@ -296,7 +296,7 @@ public:
+ 	virtual bool	SEARCH_DATA_HIGH_10 (
+ 							SCSITask *					request,
+ 							IOMemoryDescriptor *		dataBuffer,
+-							UInt32						transferCount,
++							UInt64						transferCount,
+ 							SCSICmdField1Bit 			INVERT, 
+ 							SCSICmdField1Bit 			SPNDAT, 
+ 							SCSICmdField1Bit 			RELADR, 
+@@ -311,7 +311,7 @@ public:
+ 	virtual bool	SEARCH_DATA_LOW_10 (
+ 							SCSITask *					request,
+ 							IOMemoryDescriptor *		dataBuffer,
+-							UInt32						transferCount,
++							UInt64						transferCount,
+ 							SCSICmdField1Bit 			INVERT, 
+ 							SCSICmdField1Bit 			SPNDAT, 
+ 							SCSICmdField1Bit 			RELADR, 
+--- a/IOSCSIMultimediaCommands/IOCompactDiscServices.cpp
++++ b/IOSCSIMultimediaCommands/IOCompactDiscServices.cpp
+@@ -104,8 +104,8 @@ struct BlockServicesClientData
+ 	// The request parameters provided by the client.
+ 	IOStorageCompletion			completionData;
+ 	IOMemoryDescriptor * 		clientBuffer;
+-	UInt32 						clientStartingBlock;
+-	UInt32 						clientRequestedBlockCount;
++	UInt64 						clientStartingBlock;
++	UInt64 						clientRequestedBlockCount;
+ 	bool						clientReadCDCall;
+ 	CDSectorArea				clientSectorArea;
+ 	CDSectorType				clientSectorType;
+@@ -131,24 +131,16 @@ bool
+ IOCompactDiscServices::start ( IOService * provider )
+ {
+ 	
+-	UInt32			cdFeaturesFlags = 0;
+ 	bool			result			= false;
+ 	
+ 	fProvider = OSDynamicCast ( IOSCSIPeripheralDeviceType05, provider );
+ 	require_nonzero ( fProvider, ErrorExit );
+ 	require ( super::start ( fProvider ), ErrorExit );
+ 	
+-	cdFeaturesFlags = ( ( OSNumber * ) fProvider->getProperty (
+-					kIOPropertySupportedCDFeatures ) )->unsigned32BitValue ( );
+-	
+-	if ( ( cdFeaturesFlags & kCDFeaturesWriteOnceMask ) ||
+-		 ( cdFeaturesFlags & kCDFeaturesReWriteableMask ) )
+-	{
+-		
+-		require ( setProperty ( kIOMatchCategoryKey,
+-								kSCSITaskUserClientIniterKey ), ErrorExit );
+-		
+-	}
++	// Programs reach every drive, not only one that writes: a program that
++	// reads a disc raw or asks for its structures does so on any drive.
++	require ( setProperty ( kIOMatchCategoryKey,
++							kSCSITaskUserClientIniterKey ), ErrorExit );
+ 	
+ 	setProperty ( kIOPropertyProtocolCharacteristicsKey,
+ 				  fProvider->GetProtocolCharacteristicsDictionary ( ) );
+@@ -163,7 +155,7 @@ IOCompactDiscServices::start ( IOService * provider )
+ ErrorExit:
+ 	
+ 	
+-	return false;
++	return result;
+ 	
+ }
+ 
+@@ -344,9 +336,10 @@ ErrorExit:
+ 
+ IOReturn
+ IOCompactDiscServices::doAsyncReadWrite ( IOMemoryDescriptor *		buffer,
+-										  UInt32					block,
+-										  UInt32					nblks,
+-										  IOStorageCompletion		completion )
++										  UInt64					block,
++										  UInt64					nblks,
++										  IOStorageAttributes *		attributes,
++										  IOStorageCompletion *		completion )
+ {
+ 	
+ 	BlockServicesClientData	*	clientData 	= NULL;
+@@ -367,7 +360,7 @@ IOCompactDiscServices::doAsyncReadWrite ( IOMemoryDescriptor *		buffer,
+ 	clientData->owner 						= this;
+ 	
+ 	// Save the client's request parameters.
+-	clientData->completionData 				= completion;
++	clientData->completionData 				= *completion;
+ 	clientData->clientBuffer 				= buffer;
+ 	clientData->clientStartingBlock 		= block;
+ 	clientData->clientRequestedBlockCount 	= nblks;
+@@ -1140,6 +1133,34 @@ IOCompactDiscServices::reportMaxWriteTransfer ( UInt64   blockSize,
+ }
+ 
+ 
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++//	¥ getWriteCacheState - The write cache of these devices is not reported.
++//																	   [PUBLIC]
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++
++IOReturn
++IOCompactDiscServices::getWriteCacheState ( bool * enabled )
++{
++	
++	return kIOReturnUnsupported;
++	
++}
++
++
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++//	¥ setWriteCacheState - The write cache of these devices is not set.
++//																	   [PUBLIC]
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++
++IOReturn
++IOCompactDiscServices::setWriteCacheState ( bool enabled )
++{
++	
++	return kIOReturnUnsupported;
++	
++}
++
++
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ //	¥ reportWriteProtection - 	Reports the write protect characteristic
+ //								of the media						   [PUBLIC]
+@@ -1390,8 +1411,8 @@ IOCompactDiscServices::AsyncReadWriteComplete ( void * 			clientData,
+ 			
+ 			requestStatus = owner->fProvider->AsyncReadCD (
+ 									bsClientData->clientBuffer,
+-									bsClientData->clientStartingBlock,
+-									bsClientData->clientRequestedBlockCount,
++									( UInt32 ) bsClientData->clientStartingBlock,
++									( UInt32 ) bsClientData->clientRequestedBlockCount,
+ 									bsClientData->clientSectorArea,
+ 									bsClientData->clientSectorType,
+ 									clientData );
+@@ -1430,7 +1451,7 @@ IOCompactDiscServices::AsyncReadWriteComplete ( void * 			clientData,
+ 		owner->fProvider->release ( );
+ 		owner->release ( );
+ 		
+-		IOStorage::complete ( returnData, status, actualByteCount );
++		IOStorage::complete ( &returnData, status, actualByteCount );
+ 		
+ 	}
+ 	
+--- a/IOSCSIMultimediaCommands/IOCompactDiscServices.h
++++ b/IOSCSIMultimediaCommands/IOCompactDiscServices.h
+@@ -92,9 +92,14 @@ public:
+                                 					UInt64 			actualByteCount );
+ 
+ 	virtual IOReturn	doAsyncReadWrite ( 	IOMemoryDescriptor *	buffer,
+-											UInt32					block,
+-											UInt32					nblks,
+-											IOStorageCompletion		completion );
++											UInt64					block,
++											UInt64					nblks,
++											IOStorageAttributes *	attributes,
++											IOStorageCompletion *	completion );
++	
++	virtual IOReturn	getWriteCacheState ( bool * enabled );
++	
++	virtual IOReturn	setWriteCacheState ( bool enabled );
+ 
+     virtual IOReturn	doEjectMedia ( void );
+ 
+--- a/IOSCSIMultimediaCommands/IODVDServices.cpp
++++ b/IOSCSIMultimediaCommands/IODVDServices.cpp
+@@ -105,8 +105,8 @@ struct BlockServicesClientData
+ 	// The request parameters provided by the client.
+ 	IOStorageCompletion			completionData;
+ 	IOMemoryDescriptor * 		clientBuffer;
+-	UInt32 						clientStartingBlock;
+-	UInt32 						clientRequestedBlockCount;
++	UInt64 						clientStartingBlock;
++	UInt64 						clientRequestedBlockCount;
+ 	bool						clientReadCDCall;
+ 	CDSectorArea				clientSectorArea;
+ 	CDSectorType				clientSectorType;
+@@ -133,38 +133,16 @@ bool
+ IODVDServices::start ( IOService * provider )
+ {
+ 	
+-	OSNumber *	cdFeatures			= NULL;
+-	OSNumber *	dvdFeatures			= NULL;
+-	UInt32		cdFeaturesFlags		= 0;
+-	UInt32		dvdFeaturesFlags 	= 0;
+ 	bool		result				= false;
+ 	
+ 	fProvider = OSDynamicCast ( IOSCSIPeripheralDeviceType05, provider );
+ 	require_nonzero ( fProvider, ErrorExit );
+ 	require ( super::start ( fProvider ), ErrorExit );
+ 	
+-	cdFeatures 	= ( OSNumber * ) fProvider->getProperty (
+-									kIOPropertySupportedCDFeatures );
+-	dvdFeatures = ( OSNumber * ) fProvider->getProperty (
+-									kIOPropertySupportedDVDFeatures );
+-	
+-	check ( cdFeatures );
+-	check ( dvdFeatures );
+-	
+-	cdFeaturesFlags = ( kCDFeaturesWriteOnceMask | kCDFeaturesReWriteableMask ) &
+-						cdFeatures->unsigned32BitValue ( );
+-	
+-	dvdFeaturesFlags = ( kDVDFeaturesWriteOnceMask | kDVDFeaturesReWriteableMask |
+-						 kDVDFeaturesRandomWriteableMask ) &
+-						 dvdFeatures->unsigned32BitValue ( );
+-	
+-	if ( ( cdFeaturesFlags != 0 ) || ( dvdFeaturesFlags != 0 ) )
+-	{
+-		
+-		require ( setProperty ( kIOMatchCategoryKey,
+-								kSCSITaskUserClientIniterKey ), ErrorExit );
+-		
+-	}
++	// Programs reach every drive, not only one that writes: a program that
++	// reads a disc raw or asks for its structures does so on any drive.
++	require ( setProperty ( kIOMatchCategoryKey,
++							kSCSITaskUserClientIniterKey ), ErrorExit );
+ 	
+ 	setProperty ( kIOPropertyProtocolCharacteristicsKey,
+ 				  fProvider->GetProtocolCharacteristicsDictionary ( ) );
+@@ -360,9 +338,10 @@ ErrorExit:
+ 
+ IOReturn
+ IODVDServices::doAsyncReadWrite ( IOMemoryDescriptor *	buffer,
+-								  UInt32				block,
+-								  UInt32				nblks,
+-								  IOStorageCompletion	completion )
++								  UInt64				block,
++								  UInt64				nblks,
++								  IOStorageAttributes *	attributes,
++								  IOStorageCompletion *	completion )
+ {
+ 	
+ 	BlockServicesClientData	*	clientData 	= NULL;
+@@ -381,7 +360,7 @@ IODVDServices::doAsyncReadWrite ( IOMemoryDescriptor *	buffer,
+ 	clientData->owner = this;
+ 	
+ 	// Save the client's request parameters.
+-	clientData->completionData 				= completion;
++	clientData->completionData 				= *completion;
+ 	clientData->clientBuffer 				= buffer;
+ 	clientData->clientStartingBlock 		= block;
+ 	clientData->clientRequestedBlockCount 	= nblks;
+@@ -1154,6 +1133,34 @@ IODVDServices::reportMaxWriteTransfer ( UInt64   blockSize,
+ }
+ 
+ 
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++//	¥ getWriteCacheState - The write cache of these devices is not reported.
++//																	   [PUBLIC]
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++
++IOReturn
++IODVDServices::getWriteCacheState ( bool * enabled )
++{
++	
++	return kIOReturnUnsupported;
++	
++}
++
++
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++//	¥ setWriteCacheState - The write cache of these devices is not set.
++//																	   [PUBLIC]
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++
++IOReturn
++IODVDServices::setWriteCacheState ( bool enabled )
++{
++	
++	return kIOReturnUnsupported;
++	
++}
++
++
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ //	¥ reportWriteProtection - 	Reports the write protect characteristic
+ //								of the media						   [PUBLIC]
+@@ -1519,8 +1526,8 @@ IODVDServices::AsyncReadWriteComplete ( void * 			clientData,
+ 			
+ 			requestStatus = owner->fProvider->AsyncReadCD (
+ 									bsClientData->clientBuffer,
+-									bsClientData->clientStartingBlock,
+-									bsClientData->clientRequestedBlockCount,
++									( UInt32 ) bsClientData->clientStartingBlock,
++									( UInt32 ) bsClientData->clientRequestedBlockCount,
+ 									bsClientData->clientSectorArea,
+ 									bsClientData->clientSectorType,
+ 									clientData );
+@@ -1559,7 +1566,7 @@ IODVDServices::AsyncReadWriteComplete ( void * 			clientData,
+ 		owner->fProvider->release ( );
+ 		owner->release ( );
+ 		
+-		IOStorage::complete ( returnData, status, actualByteCount );
++		IOStorage::complete ( &returnData, status, actualByteCount );
+ 		
+ 	}
+ 	
+--- a/IOSCSIMultimediaCommands/IODVDServices.h
++++ b/IOSCSIMultimediaCommands/IODVDServices.h
+@@ -92,9 +92,14 @@ public:
+ 		                      					 UInt64 		actualByteCount );
+ 	
+ 	virtual IOReturn	doAsyncReadWrite ( 	IOMemoryDescriptor *	buffer,
+-											UInt32					block,
+-											UInt32					nblks,
+-											IOStorageCompletion		completion );
++											UInt64					block,
++											UInt64					nblks,
++											IOStorageAttributes *	attributes,
++											IOStorageCompletion *	completion );
++	
++	virtual IOReturn	getWriteCacheState ( bool * enabled );
++	
++	virtual IOReturn	setWriteCacheState ( bool enabled );
+ 
+     virtual IOReturn	doEjectMedia ( void );
+ 
+--- a/IOSCSIMultimediaCommands/IOSCSIMultimediaCommandsDevice.cpp
++++ b/IOSCSIMultimediaCommands/IOSCSIMultimediaCommandsDevice.cpp
+@@ -620,7 +620,7 @@ IOSCSIMultimediaCommandsDevice::ReportMaxReadTransfer (
+ 		setProperty ( kIOMaximumByteCountReadKey, maxByteCount, 64 );
+ 		
+ 		if ( fMediaBlockSize > 0 )
+-			maxBlockCount = min ( maxBlockCount, ( maxByteCount / fMediaBlockSize ) );
++			maxBlockCount = ( UInt32 ) min ( maxBlockCount, ( maxByteCount / fMediaBlockSize ) );
+ 		
+ 	}
+ 	
+@@ -668,7 +668,7 @@ IOSCSIMultimediaCommandsDevice::ReportMaxWriteTransfer ( UInt64 	blockSize,
+ 		setProperty ( kIOMaximumByteCountWriteKey, maxByteCount, 64 );
+ 		
+ 		if ( fMediaBlockSize > 0 )
+-			maxBlockCount = min ( maxBlockCount, ( maxByteCount / fMediaBlockSize ) );
++			maxBlockCount = ( UInt32 ) min ( maxBlockCount, ( maxByteCount / fMediaBlockSize ) );
+ 		
+ 	}
+ 	
+@@ -1927,7 +1927,7 @@ IOSCSIMultimediaCommandsDevice::GetMediaAccessSpeed (
+ 	// Ensure that our buffer is of the minimum correct size.
+ 	// Also, check that the first byte of the page is the
+ 	// correct PAGE_CODE (kMechanicalCapabilitiesModePageCode).
+-	minBufferSize = headerSize + blockDescriptorLength + kMediaAccessSpeedOffset + sizeof ( UInt16 );
++	minBufferSize = ( UInt32 ) ( headerSize + blockDescriptorLength + kMediaAccessSpeedOffset + sizeof ( UInt16 ) );
+ 	
+ 	require_action ( ( actualSize >= minBufferSize ),
+ 					 ReleaseDescriptor,
+@@ -3518,7 +3518,7 @@ IOSCSIMultimediaCommandsDevice::GetMechanicalCapabilitiesSize ( UInt32 * size )
+ 	if ( use10Byte )
+ 	{
+ 		
+-		*size = OSReadBigInt16 ( header, 0 ) + sizeof ( UInt16 );
++		*size = ( UInt32 ) ( OSReadBigInt16 ( header, 0 ) + sizeof ( UInt16 ) );
+ 		bufferSize = kModeSense10ParameterHeaderSize;
+ 		
+ 	}
+@@ -3526,7 +3526,7 @@ IOSCSIMultimediaCommandsDevice::GetMechanicalCapabilitiesSize ( UInt32 * size )
+ 	else
+ 	{
+ 		
+-		*size = header[0] + sizeof ( UInt8 );
++		*size = ( UInt32 ) ( header[0] + sizeof ( UInt8 ) );
+ 		bufferSize = kModeSense6ParameterHeaderSize;
+ 		
+ 	}
+@@ -4841,8 +4841,8 @@ IOSCSIMultimediaCommandsDevice::IssueRead (
+ 					0,
+ 					0,
+ 					0,
+-					startBlock,
+-					blockCount,
++					( SCSICmdField4Byte ) startBlock,
++					( SCSICmdField2Byte ) blockCount,
+ 					0 ) == true )
+ 	{
+ 		
+--- a/IOSCSIReducedBlockCommands/IOReducedBlockServices.cpp
++++ b/IOSCSIReducedBlockCommands/IOReducedBlockServices.cpp
+@@ -96,8 +96,8 @@ struct BlockServicesClientData
+ 	// The request parameters provided by the client.
+ 	IOStorageCompletion			completionData;
+ 	IOMemoryDescriptor * 		clientBuffer;
+-	UInt32 						clientStartingBlock;
+-	UInt32 						clientRequestedBlockCount;
++	UInt64 						clientStartingBlock;
++	UInt64 						clientRequestedBlockCount;
+ 	UInt32 						clientRequestedBlockSize;
+ 
+ 	// The internally needed parameters.
+@@ -160,9 +160,10 @@ IOReducedBlockServices::message ( UInt32 		type,
+ IOReturn
+ IOReducedBlockServices::doAsyncReadWrite (
+ 				IOMemoryDescriptor *	buffer,
+-				UInt32					block,
+-				UInt32					nblks,
+-				IOStorageCompletion		completion )
++				UInt64					block,
++				UInt64					nblks,
++				IOStorageAttributes *		attributes,
++				IOStorageCompletion *		completion )
+ {
+ 	
+ 	BlockServicesClientData	*	clientData	= NULL;
+@@ -194,7 +195,7 @@ IOReducedBlockServices::doAsyncReadWrite (
+ 	clientData->owner = this;
+ 	
+ 	// Save the client's request parameters.
+-	clientData->completionData 				= completion;
++	clientData->completionData 				= *completion;
+ 	clientData->clientBuffer 				= buffer;
+ 	clientData->clientStartingBlock 		= block;
+ 	clientData->clientRequestedBlockCount 	= nblks;
+@@ -592,6 +593,34 @@ IOReducedBlockServices::reportRemovability ( bool * isRemovable )
+ }
+ 
+ 
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++//	¥ getWriteCacheState - The write cache of these devices is not reported.
++//																	   [PUBLIC]
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++
++IOReturn
++IOReducedBlockServices::getWriteCacheState ( bool * enabled )
++{
++	
++	return kIOReturnUnsupported;
++	
++}
++
++
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++//	¥ setWriteCacheState - The write cache of these devices is not set.
++//																	   [PUBLIC]
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++
++IOReturn
++IOReducedBlockServices::setWriteCacheState ( bool enabled )
++{
++	
++	return kIOReturnUnsupported;
++	
++}
++
++
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ //	¥ reportWriteProtection - Reports write protection characteristic of media
+ //																	   [PUBLIC]
+@@ -728,7 +757,7 @@ IOReducedBlockServices::AsyncReadWriteComplete (
+ 		owner->fProvider->release ( );	
+ 		owner->release ( );
+ 		
+-		IOStorage::complete ( returnData, status, actualByteCount );
++		IOStorage::complete ( &returnData, status, actualByteCount );
+ 		
+ 	}
+ 	
+--- a/IOSCSIReducedBlockCommands/IOReducedBlockServices.h
++++ b/IOSCSIReducedBlockCommands/IOReducedBlockServices.h
+@@ -72,9 +72,14 @@ public:
+                                 				 UInt64 			actualByteCount );
+                                 				
+ 	virtual IOReturn	doAsyncReadWrite ( 	IOMemoryDescriptor *	buffer,
+-											UInt32					block,
+-											UInt32					nblks,
+-											IOStorageCompletion		completion );
++											UInt64					block,
++											UInt64					nblks,
++											IOStorageAttributes *	attributes,
++											IOStorageCompletion *	completion );
++	
++	virtual IOReturn	getWriteCacheState ( bool * enabled );
++	
++	virtual IOReturn	setWriteCacheState ( bool enabled );
+ 
+     virtual IOReturn	doEjectMedia ( void );
+ 
+--- a/IOSCSIReducedBlockCommands/IOSCSIReducedBlockCommandsDevice.cpp
++++ b/IOSCSIReducedBlockCommands/IOSCSIReducedBlockCommandsDevice.cpp
+@@ -523,7 +523,7 @@ IOSCSIReducedBlockCommandsDevice::ReportMaxReadTransfer (
+ 		setProperty ( kIOMaximumByteCountReadKey, maxByteCount, 64 );
+ 		
+ 		if ( fMediaBlockSize > 0 )
+-			maxBlockCount = min ( maxBlockCount, ( maxByteCount / fMediaBlockSize ) );
++			maxBlockCount = ( UInt32 ) min ( maxBlockCount, ( maxByteCount / fMediaBlockSize ) );
+ 		
+ 	}
+ 	
+@@ -572,7 +572,7 @@ IOSCSIReducedBlockCommandsDevice::ReportMaxWriteTransfer (
+ 		setProperty ( kIOMaximumByteCountWriteKey, maxByteCount, 64 );
+ 		
+ 		if ( fMediaBlockSize > 0 )
+-			maxBlockCount = min ( maxBlockCount, ( maxByteCount / fMediaBlockSize ) );
++			maxBlockCount = ( UInt32 ) min ( maxBlockCount, ( maxByteCount / fMediaBlockSize ) );
+ 		
+ 	}
+ 	

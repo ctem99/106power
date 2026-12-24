@@ -1,0 +1,2084 @@
+cd9660 as a kext of a 64-bit kernel without a lock around its file systems.
+
+xnu-1228 has this file system in the kernel, for 32 bits, and calls it under one lock for all file systems. As a kext on xnu-1504 it
+uses only what the kernel exports, and it keeps its own locks:
+  - the table of its nodes has a mutex, and finding a node or entering a new one is one step under it; a node that is still being
+    read is waited for;
+  - what a lookup finds is kept with the lookup, not in the directory's node, where a second one at the same time would change it;
+  - the device of a volume's "phys_device" is held from the mount to the unmount.
+A number of a node is where its directory record is on the disc and has 64 bits, so that a disc of more than 4 GB can be read; a file
+of more than 2 GB has its size. What the original read behind the end of a name or a table of contents, or used without having set it,
+is checked or set.
+The arguments of mount from a 32-bit program have a structure of their own, since a pointer of the kernel has 64 bits.
+
+--- a/bsd/isofs/cd9660/cd9660_bmap.c
++++ b/bsd/isofs/cd9660/cd9660_bmap.c
+@@ -160,7 +160,7 @@ cd9660_blockmap(struct vnop_blockmap_args *ap)
+ 	};
+ out:
+ 	if (ap->a_poff)
+-		*(int *)ap->a_poff = (long)offset & (devBlockSize - 1);
++		*(int *)ap->a_poff = (int)(offset & (devBlockSize - 1));
+ 
+ 	return (0);	
+ }
+--- a/bsd/isofs/cd9660/cd9660_lookup.c
++++ b/bsd/isofs/cd9660/cd9660_lookup.c
+@@ -71,6 +71,7 @@
+  */
+ 
+ #include <sys/param.h>
++#include <sys/systm.h>
+ #include <sys/vnode.h>
+ #include <sys/mount.h>
+ #include <sys/namei.h>
+@@ -83,8 +84,6 @@
+ #include <isofs/cd9660/iso_rrip.h>
+ #include <isofs/cd9660/cd9660_rrip.h>
+ 
+-struct	nchstats iso_nchstats;
+-
+ /*
+  * Convert a component of a pathname into a pointer to a locked inode.
+  * This is a very central and rather complicated routine.
+@@ -129,17 +128,20 @@ cd9660_lookup(struct vnop_lookup_args *ap)
+ 	struct buf *bp;			/* a buffer of directory entries */
+ 	struct iso_directory_record *ep = NULL;/* the current directory entry */
+ 	int entryoffsetinblock;		/* offset of ep in bp's buffer */
+-	int saveoffset = 0;		/* offset of last directory entry in dir */
++	doff_t saveoffset = 0;		/* offset of last directory entry in dir */
+ 	int numdirpasses;		/* strategy for directory search */
+ 	doff_t endsearch;		/* offset to end directory search */
+ 	struct vnode *pdp;		/* saved dp during symlink work */
+ 	struct vnode *tdp;		/* returned by cd9660_vget_internal */
+-	u_long bmask;			/* block offset mask */
++	doff_t bmask;			/* block offset mask */
+ 	int lockparent;			/* 1 => lockparent flag is set */
+ 	int wantparent;			/* 1 => wantparent or lockparent flag */
+ 	int wantassoc;
+ 	int error;
+-	ino_t ino = 0;
++	ino64_t ino = 0;
++	ino64_t foundino = 0;		/* inode number of the entry found */
++	doff_t offset;			/* offset of ep in the directory */
++	doff_t diroff;			/* where an earlier search ended */
+ 	int reclen;
+ 	u_short namelen;
+ 	int isoflags;
+@@ -151,7 +153,6 @@ cd9660_lookup(struct vnop_lookup_args *ap)
+ 	struct componentname *cnp = ap->a_cnp;
+ 	int flags = cnp->cn_flags;
+ 	int nameiop = cnp->cn_nameiop;
+-	vfs_context_t ctx = cnp->cn_context;
+ 	size_t altlen;
+ 	
+ 	bp = NULL;
+@@ -196,10 +197,13 @@ cd9660_lookup(struct vnop_lookup_args *ap)
+ 	    !((len == 1 && *name == '.') || (flags & ISDOTDOT))) {
+ 		int flags1 = UTF_PRECOMPOSED;
+ 
+-		(void) utf8_decodestr(name, len, (u_int16_t*) altname, &altlen,
+-					sizeof(altname), 0, flags1);
++		if ((error = utf8_decodestr((u_char *)name, len, (u_int16_t*) altname, &altlen,
++					sizeof(altname), 0, flags1))) {
++			/* no name of such a disc is longer, or not UTF-8 */
++			return (error == ENAMETOOLONG ? ENAMETOOLONG : ENOENT);
++		}
+ 		name = altname;
+-		len = altlen;
++		len = (int)altlen;
+ 	}
+ 	/*
+ 	 * If there is cached information on a previous search of
+@@ -213,33 +217,32 @@ cd9660_lookup(struct vnop_lookup_args *ap)
+ 	 * of simplicity.
+ 	 */
+ 	bmask = imp->im_sector_size - 1;
+-	if (nameiop != LOOKUP || dp->i_diroff == 0 ||
+-	    dp->i_diroff > dp->i_size) {
++	diroff = dp->i_diroff;
++	if (nameiop != LOOKUP || diroff == 0 || diroff > dp->i_size) {
+ 		entryoffsetinblock = 0;
+-		dp->i_offset = 0;
++		offset = 0;
+ 		numdirpasses = 1;
+ 	} else {
+-		dp->i_offset = dp->i_diroff;
++		offset = diroff;
+ 		
+-		if ((entryoffsetinblock = dp->i_offset & bmask) &&
+-		    (error = cd9660_blkatoff(vdp, SECTOFF(imp, dp->i_offset), NULL, &bp)))
++		if ((entryoffsetinblock = (int)(offset & bmask)) &&
++		    (error = cd9660_blkatoff(vdp, SECTOFF(imp, offset), NULL, &bp)))
+ 				return (error);
+ 		numdirpasses = 2;
+-		iso_nchstats.ncs_2passes++;
+ 	}
+ 	endsearch = dp->i_size;
+ 	
+ searchloop:
+-	while (dp->i_offset < endsearch) {
++	while (offset < endsearch) {
+ 		/*
+ 		 * If offset is on a block boundary,
+ 		 * read the next directory block.
+ 		 * Release previous if it exists.
+ 		 */
+-		if ((dp->i_offset & bmask) == 0) {
++		if ((offset & bmask) == 0) {
+ 			if (bp != NULL)
+ 				buf_brelse(bp);
+-			if ( (error = cd9660_blkatoff(vdp, SECTOFF(imp,dp->i_offset), NULL, &bp)) )
++			if ( (error = cd9660_blkatoff(vdp, SECTOFF(imp,offset), NULL, &bp)) )
+ 				return (error);
+ 			entryoffsetinblock = 0;
+ 		}
+@@ -252,8 +255,8 @@ searchloop:
+ 		reclen = isonum_711(ep->length);
+ 		if (reclen == 0) {
+ 			/* skip to next block, if any */
+-			dp->i_offset =
+-			    (dp->i_offset & ~bmask) + imp->im_sector_size;
++			offset =
++			    (offset & ~bmask) + imp->im_sector_size;
+ 			continue;
+ 		}
+ 		
+@@ -278,9 +281,9 @@ searchloop:
+ 			if (isoflags & directoryBit)
+ 				ino = isodirino(ep, imp);
+ 			else
+-				ino = ((daddr_t)buf_blkno(bp) << imp->im_bshift) + entryoffsetinblock;
+-			dp->i_ino = ino;
+-			cd9660_rrip_getname(ep,altname,&namelen,&dp->i_ino,imp);
++				ino = ((ino64_t)buf_blkno(bp) << imp->im_bshift) + entryoffsetinblock;
++			foundino = ino;
++			cd9660_rrip_getname(ep,altname,&namelen,&foundino,imp);
+ 			if (namelen == cnp->cn_namelen
+ 			    && !bcmp(name,altname,namelen))
+ 				goto found;
+@@ -296,7 +299,7 @@ searchloop:
+ 						 * Save directory entry's inode number and
+ 						 * release directory buffer.
+ 						 */
+-						dp->i_ino = isodirino(ep, imp);
++						foundino = isodirino(ep, imp);
+ 						goto found;
+ 					}
+ 					if (namelen != 1
+@@ -306,17 +309,17 @@ searchloop:
+ 					if ( isoflags & directoryBit )
+ 						ino = isodirino(ep, imp);
+ 					else
+-						ino = ((daddr_t)buf_blkno(bp) << imp->im_bshift) + entryoffsetinblock;
+-					saveoffset = dp->i_offset;
++						ino = ((ino64_t)buf_blkno(bp) << imp->im_bshift) + entryoffsetinblock;
++					saveoffset = offset;
+ 				} else if (imp->iso_ftype == ISO_FTYPE_JOLIET && !(res = ucsfncmp((u_int16_t*)name, len,
+ 							    (u_int16_t*) ep->name, namelen))) {
+ 					if ( isoflags & directoryBit )
+ 						ino = isodirino(ep, imp);
+ 					else
+-						ino = ((daddr_t)buf_blkno(bp) << imp->im_bshift) + entryoffsetinblock;
+-					saveoffset = dp->i_offset;
++						ino = ((ino64_t)buf_blkno(bp) << imp->im_bshift) + entryoffsetinblock;
++					saveoffset = offset;
+ 				} else if (ino)
+-					goto foundino;
++					goto haveino;
+ #ifdef	NOSORTBUG	/* On some CDs directory entries are not sorted correctly */
+ 				else if (res < 0)
+ 					goto notfound;
+@@ -325,25 +328,25 @@ searchloop:
+ #endif
+ 			}
+ 		}
+-		dp->i_offset += reclen;
++		offset += reclen;
+ 		entryoffsetinblock += reclen;
+ 	} /* endwhile */
+ 	
+ 	if (ino) {
+-foundino:
+-		dp->i_ino = ino;
+-		if (saveoffset != dp->i_offset) {
+-			if (lblkno(imp, dp->i_offset) !=
++haveino:
++		foundino = ino;
++		if (saveoffset != offset) {
++			if (lblkno(imp, offset) !=
+ 			    lblkno(imp, saveoffset)) {
+ 				if (bp != NULL)
+ 					buf_brelse(bp);
+ 				if ( (error = cd9660_blkatoff(vdp, SECTOFF(imp, saveoffset), NULL, &bp)) )
+ 					return (error);
+ 			}
+-			entryoffsetinblock = saveoffset & bmask;
++			entryoffsetinblock = (int)(saveoffset & bmask);
+ 			ep = (struct iso_directory_record *)
+ 				((char *)0 + buf_dataptr(bp) + entryoffsetinblock);
+-			dp->i_offset = saveoffset;
++			offset = saveoffset;
+ 		}
+ 		goto found;
+ 	}
+@@ -354,8 +357,8 @@ notfound:
+ 	 */
+ 	if (numdirpasses == 2) {
+ 		numdirpasses--;
+-		dp->i_offset = 0;
+-		endsearch = dp->i_diroff;
++		offset = 0;
++		endsearch = diroff;
+ 		goto searchloop;
+ 	}
+ 	if (bp != NULL)
+@@ -369,16 +372,13 @@ notfound:
+ 	return (ENOENT);
+ 	
+ found:
+-	if (numdirpasses == 2)
+-		iso_nchstats.ncs_pass2++;
+-	
+ 	/*
+ 	 * Found component in pathname.
+ 	 * If the final component of path name, save information
+ 	 * in the cache as to where the entry was found.
+ 	 */
+ 	if ((flags & ISLASTCN) && nameiop == LOOKUP)
+-		dp->i_diroff = dp->i_offset;
++		dp->i_diroff = offset;
+ 	
+ 	/*
+ 	 * Step through the translation in the name.  We do not `iput' the
+@@ -401,29 +401,28 @@ found:
+ 	 */
+ 	pdp = vdp;
+ 	/*
+-	 * If ino is different from dp->i_ino,
++	 * If ino is different from foundino,
+ 	 * it's a relocated directory.
+ 	 */
+ 	if (flags & ISDOTDOT) {
+-		error = cd9660_vget_internal(vnode_mount(vdp), dp->i_ino, &tdp, NULL, NULL,
+-					     dp->i_ino != ino, ep,
+-					     vfs_context_proc(ctx));
+-		VTOI(tdp)->i_parent = VTOI(pdp)->i_number;
++		error = cd9660_vget_internal(vnode_mount(vdp), foundino, &tdp, NULL, NULL,
++					     foundino != ino, ep);
+ 		buf_brelse(bp);
+-
++		if (error)
++			return (error);
+ 		*vpp = tdp;
+-	} else if (dp->i_number == dp->i_ino) {
++	} else if (dp->i_number == foundino) {
+ 		buf_brelse(bp);
+ 		vnode_get(vdp);	/* we want ourself, ie "." */
+ 		*vpp = vdp;
+ 	} else {
+-	        error = cd9660_vget_internal(vnode_mount(vdp), dp->i_ino, &tdp, vdp, cnp,
+-			     dp->i_ino != ino, ep, vfs_context_proc(ctx));
+-		/* save parent inode number */
+-		VTOI(tdp)->i_parent = VTOI(pdp)->i_number;
++	        error = cd9660_vget_internal(vnode_mount(vdp), foundino, &tdp, vdp, cnp,
++			     foundino != ino, ep);
+ 		buf_brelse(bp);
+ 		if (error)
+ 			return (error);
++		/* save parent inode number */
++		VTOI(tdp)->i_parent = VTOI(pdp)->i_number;
+ 		*vpp = tdp;
+ 	}
+ 	return (0);
+@@ -441,7 +440,7 @@ cd9660_blkatoff(vnode_t vp, off_t offset, char **res, buf_t *bpp)
+ 	struct iso_node *ip;
+ 	register struct iso_mnt *imp;
+ 	buf_t	bp;
+-	daddr_t lbn;
++	daddr64_t lbn;
+ 	int bsize, error;
+ 
+ 	ip = VTOI(vp);
+@@ -454,7 +453,7 @@ cd9660_blkatoff(vnode_t vp, off_t offset, char **res, buf_t *bpp)
+ 		bsize = imp->im_sector_size;
+ 	}
+ 
+-	if ( (error = (int)buf_bread(vp, (daddr64_t)((unsigned)lbn), bsize, NOCRED, &bp)) ) {
++	if ( (error = (int)buf_bread(vp, lbn, bsize, NOCRED, &bp)) ) {
+ 		buf_brelse(bp);
+ 		*bpp = NULL;
+ 		return (error);
+--- a/bsd/isofs/cd9660/cd9660_mount.h
++++ b/bsd/isofs/cd9660/cd9660_mount.h
+@@ -104,6 +104,14 @@ struct user_iso_args {
+ 	user_addr_t toc __attribute((aligned(8)));
+ };
+ 
++/* iso_args of a 32-bit process, whose pointers a 64-bit kernel's iso_args makes too long */
++struct user32_iso_args {
++	int	flags;
++	int	ssector;
++	int	toc_length;
++	user32_addr_t toc;
++};
++
+ #endif /* KERNEL */
+ 
+ #endif /* __APPLE_API_UNSTABLE */
+--- a/bsd/isofs/cd9660/cd9660_node.c
++++ b/bsd/isofs/cd9660/cd9660_node.c
+@@ -97,7 +97,9 @@
+  */
+ struct iso_node **isohashtbl;
+ u_long isohash;
+-#define	INOHASH(device, inum)	(((device) + ((inum)>>12)) & isohash)
++lck_mtx_t *isohashlock;	/* over the table, the chains and ISO_INALLOC, ISO_INWALLOC */
++static lck_grp_t *isolockgroup;
++#define	INOHASH(device, inum)	(((device) + ((inum)>>5)) & isohash)
+ 
+ #ifdef ISODEVMAP
+ struct iso_node **idvhashtbl;
+@@ -105,9 +107,6 @@ u_long idvhash;
+ #define	DNOHASH(device, inum)	(((device) + ((inum)>>12)) & idvhash)
+ #endif
+ 
+-/* defined in bsd/vfs/vfs_subr.c */
+-extern int prtactive;	/* 1 => print out reclaim of active vnodes */
+-
+ extern u_char isonullname[];
+ /*
+  * Initialize hash links for inodes and dnodes.
+@@ -121,21 +120,43 @@ cd9660_init(__unused struct vfsconf *cp)
+ int
+ cd9660_hashinit(void)
+ {
++	if (isolockgroup == NULL)
++		isolockgroup = lck_grp_alloc_init("cd9660", LCK_GRP_ATTR_NULL);
++	if (isolockgroup != NULL && isohashlock == NULL)
++		isohashlock = lck_mtx_alloc_init(isolockgroup, LCK_ATTR_NULL);
+ 	if (!isohashtbl)
+-		isohashtbl = hashinit(desiredvnodes, M_ISOFSMNT, &isohash);
++		isohashtbl = hashinit(desiredvnodes, M_TEMP, &isohash);
++	if (isohashlock == NULL || isohashtbl == NULL) {
++		cd9660_hashfree();
++		return ENOMEM;
++	}
+ #ifdef ISODEVMAP
+ 	if (!idvhashtbl)
+-		idvhashtbl = hashinit(desiredvnodes / 8, M_ISOFSMNT, &idvhash);
++		idvhashtbl = hashinit(desiredvnodes / 8, M_TEMP, &idvhash);
+ #endif
+     return 0;
+ }
+ 
++void
++cd9660_hashfree(void)
++{
++	if (isohashtbl)
++		FREE(isohashtbl, M_TEMP);
++	isohashtbl = NULL;
++	if (isohashlock)
++		lck_mtx_free(isohashlock, isolockgroup);
++	isohashlock = NULL;
++	if (isolockgroup)
++		lck_grp_free(isolockgroup);
++	isolockgroup = NULL;
++}
++
+ #ifdef ISODEVMAP
+ /*
+  * Enter a new node into the device hash list
+  */
+ struct iso_dnode *
+-iso_dmap(dev_t device, ino_t inum, int create)
++iso_dmap(dev_t device, ino64_t inum, int create)
+ {
+ 	register struct iso_dnode **dpp, *dp, *dq;
+ 
+@@ -183,88 +204,113 @@ iso_dunmap(dev_t device)
+ #endif
+ 
+ /*
+- * Use the device/inum pair to find the incore inode, and return a pointer
+- * to it. If it is in core, but locked, wait for it.
++ * Look for the node with the device and the number of "new" in the hash table.
++ * If it is there, wait until it is ready and return it, with an I/O count on
++ * its vnode, which goes to *vpp.  If it is not, put "new" into the table,
++ * marked ISO_INALLOC, and return NULL: the caller fills it in and calls
++ * cd9660_ihashdone, or cd9660_ihashrem when that fails.  Both happen under
++ * one hold of the lock, so that no two nodes are made for one file.
+  */
+-struct vnode *
+-cd9660_ihashget(dev_t device, ino_t inum, __unused struct proc *p)
++struct iso_node *
++cd9660_ihashget(struct iso_node *new, struct vnode **vpp)
+ {
+-	register struct iso_node *ip;
++	struct iso_node **ipp, *ip, *dead = NULL;
+ 	struct vnode *vp;
+-	uint32_t vid;
++	uint32_t vid, deadvid = 0;
+ 
++	lck_mtx_lock(isohashlock);
++	ipp = &isohashtbl[INOHASH(new->i_dev, new->i_number)];
+ retry:
+-	for (ip = isohashtbl[INOHASH(device, inum)]; ip; ip = ip->i_next) {
+-		if (inum == ip->i_number && device == ip->i_dev) {
+-			  
+-		        if (ISSET(ip->i_flag, ISO_INALLOC)) {
+-			        /*
+-				 * inode is being created... wait for it
+-				 * to be ready for consumption
+-				 */
+-			        SET(ip->i_flag, ISO_INWALLOC);
+-				tsleep((caddr_t)ip, PINOD, "cd9960_ihashget", 0);
+-				goto retry;
+-			}
+-			vp = ITOV(ip);
+-			/*
+-			 * the vid needs to be grabbed before we drop
+-			 * lock protecting the hash
+-			 */
+-			vid = vnode_vid(vp);
+-
++	for (ip = *ipp; ip; ip = ip->i_next) {
++		if (new->i_number != ip->i_number || new->i_dev != ip->i_dev)
++			continue;
++		if (ISSET(ip->i_flag, ISO_INALLOC)) {
+ 			/*
+-			 * we currently depend on running under the FS funnel
+-			 * when we do proper locking and advertise ourselves
+-			 * as thread safe, we'll need a lock to protect the
+-			 * hash lookup... this is where we would drop it
++			 * inode is being created... wait for it
++			 * to be ready for consumption
+ 			 */
+-			if (vnode_getwithvid(vp, vid)) {
+-			        /*
+-				 * If vnode is being reclaimed, or has
+-				 * already changed identity, no need to wait
+-				 */
+-			        return (NULL);
+-			}	
+-			return (vp);
++			SET(ip->i_flag, ISO_INWALLOC);
++			(void) msleep((caddr_t)ip, isohashlock, PINOD, "cd9660_ihashget", NULL);
++			goto retry;
++		}
++		/*
++		 * the vid needs to be grabbed before we drop
++		 * lock protecting the hash
++		 */
++		vp = ITOV(ip);
++		vid = vnode_vid(vp);
++		if (ip == dead && vid == deadvid)
++			continue;
++		lck_mtx_unlock(isohashlock);
++		if (vnode_getwithvid(vp, vid) == 0) {
++			*vpp = vp;
++			return (ip);
+ 		}
++		/*
++		 * The vnode is being reclaimed: its node leaves the table
++		 * soon, and counts no longer.
++		 */
++		lck_mtx_lock(isohashlock);
++		dead = ip;
++		deadvid = vid;
++		goto retry;
+ 	}
++	SET(new->i_flag, ISO_INALLOC);
++	if ((ip = *ipp))
++		ip->i_prev = &new->i_next;
++	new->i_next = ip;
++	new->i_prev = ipp;
++	*ipp = new;
++	lck_mtx_unlock(isohashlock);
+ 	return (NULL);
+ }
+ 
+ /*
+- * Insert the inode into the hash table, and return it locked.
++ * The node is filled in and "vp" is its vnode: let the others have it.
+  */
+ void
+-cd9660_ihashins(struct iso_node *ip)
++cd9660_ihashdone(struct iso_node *ip, struct vnode *vp)
+ {
+-	struct iso_node **ipp, *iq;
+-
+-	/* lock the inode, then put it on the appropriate hash list */
+-
+-	ipp = &isohashtbl[INOHASH(ip->i_dev, ip->i_number)];
+-	if ((iq = *ipp))
+-		iq->i_prev = &ip->i_next;
+-	ip->i_next = iq;
+-	ip->i_prev = ipp;
+-	*ipp = ip;
++	lck_mtx_lock(isohashlock);
++	ip->i_vnode = vp;
++	CLR(ip->i_flag, ISO_INALLOC);
++	if (ISSET(ip->i_flag, ISO_INWALLOC)) {
++		CLR(ip->i_flag, ISO_INWALLOC);
++		wakeup((caddr_t)ip);
++	}
++	lck_mtx_unlock(isohashlock);
+ }
+ 
+ /*
+  * Remove the inode from the hash table.
+  */
+ void
+-cd9660_ihashrem(register struct iso_node *ip)
++cd9660_ihashrem(struct iso_node *ip)
+ {
+-	register struct iso_node *iq;
++	struct iso_node *iq;
+ 
++	lck_mtx_lock(isohashlock);
+ 	if ((iq = ip->i_next))
+ 		iq->i_prev = ip->i_prev;
+ 	*ip->i_prev = iq;
+-#if 1 /* was ifdef DIAGNOSTIC */
+ 	ip->i_next = NULL;
+ 	ip->i_prev = NULL;
+-#endif
++	if (ISSET(ip->i_flag, ISO_INWALLOC))
++		wakeup((caddr_t)ip);
++	lck_mtx_unlock(isohashlock);
++}
++
++/*
++ * Give back the memory of a node that is in the hash table no more.
++ */
++void
++cd9660_freenode(struct iso_node *ip)
++{
++	if (ip->i_namep != NULL && ip->i_namep != isonullname)
++		FREE(ip->i_namep, M_TEMP);
++	if (ip->i_riff != NULL)
++		FREE(ip->i_riff, M_TEMP);
++	FREE(ip, M_TEMP);
+ }
+ 
+ /*
+@@ -309,11 +355,7 @@ cd9660_reclaim(struct vnop_reclaim_args *ap)
+ 	}
+ 	vnode_clearfsnode(vp);
+ 
+-	if (ip->i_namep != isonullname)
+-		FREE(ip->i_namep, M_TEMP);
+-	if (ip->i_riff != NULL)
+-		FREE(ip->i_riff, M_TEMP);
+-	FREE_ZONE(ip, sizeof(struct iso_node), M_ISOFSNODE);
++	cd9660_freenode(ip);
+ 
+ 	return (0);
+ }
+@@ -500,12 +542,12 @@ cd9660_tstamp_conv17(u_char *pi, struct timespec *pu)
+ 	return cd9660_tstamp_conv7(buf,pu);
+ }
+ 
+-ino_t
++ino64_t
+ isodirino(struct iso_directory_record *isodir, struct iso_mnt *imp)
+ {
+-	ino_t ino;
++	ino64_t ino;
+ 
+-	ino = (isonum_733(isodir->extent) + isonum_711(isodir->ext_attr_length))
++	ino = (ino64_t)((u_int32_t)isonum_733(isodir->extent) + isonum_711(isodir->ext_attr_length))
+ 	      << imp->im_bshift;
+ 	return (ino);
+ }
+--- a/bsd/isofs/cd9660/cd9660_node.h
++++ b/bsd/isofs/cd9660/cd9660_node.h
+@@ -106,7 +106,7 @@ typedef	struct	{
+ struct iso_dnode {
+ 	struct iso_dnode *d_next, **d_prev;	/* hash chain */
+ 	dev_t		i_dev;		/* device where dnode resides */
+-	ino_t		i_number;	/* the identity of the inode */
++	ino64_t		i_number;	/* the identity of the inode */
+ 	dev_t		d_dev;		/* device # for translation */
+ };
+ #endif
+@@ -120,14 +120,12 @@ struct iso_node {
+ 	struct	vnode *i_devvp;	/* vnode for block I/O */
+ 	u_int32_t i_flag;	/* flags, see below */
+ 	dev_t	i_dev;		/* device where inode resides */
+-	ino_t	i_number;	/* the identity of the inode */
++	ino64_t	i_number;	/* the identity of the inode */
+ 				/* we use the actual starting block of the file */
+ 	struct	iso_mnt *i_mnt;	/* filesystem associated with this inode */
+ 	struct	lockf *i_lockf;	/* head of byte-level lock list */
+-	doff_t	i_endoff;	/* end of useful stuff in directory */
+-	doff_t	i_diroff;	/* offset in dir, where we found last entry */
+-	doff_t	i_offset;	/* offset of free space in directory */
+-	ino_t	i_ino;		/* inode number of found directory */
++	doff_t	i_diroff;	/* offset in dir, where we found last entry: a hint,
++				   read and set by several threads at once */
+         daddr_t	i_lastr;	/* last read (read ahead) */
+ 	long iso_extent;	/* extent of file */
+ 	long i_size;
+@@ -135,7 +133,7 @@ struct iso_node {
+ 				/* from iso_extent, if file has extended attributes) */
+ 	ISO_RRIP_INODE  inode;
+ 	
+-	ino_t	i_parent;		/* inode number of parent directory */
++	ino64_t	i_parent;		/* inode number of parent directory */
+ 	u_char	*i_namep;		/* node name buffer */
+ 
+ 	/* support Apple extensions to ISO directory rec */
+@@ -198,7 +196,7 @@ int cd9660_pagein(struct vnop_pagein_args *ap);
+ int cd9660_remove(struct vnop_remove_args *ap);
+ int cd9660_rmdir(struct vnop_rmdir_args *ap);
+ 
+-__private_extern__ void cd9660_xa_init(struct iso_node *ip,
++__private_extern__ int cd9660_xa_init(struct iso_node *ip,
+ 				       struct iso_directory_record *isodir);
+ __private_extern__ int cd9660_blkatoff (vnode_t, off_t, char **, buf_t *);
+ 
+@@ -206,14 +204,16 @@ void cd9660_defattr (struct iso_directory_record *,
+ 			struct iso_node *, struct buf *);
+ void cd9660_deftstamp (struct iso_directory_record *,
+ 			struct iso_node *, struct buf *);
+-struct vnode *cd9660_ihashget (dev_t, ino_t, struct proc *);
+-void cd9660_ihashins (struct iso_node *);
++struct iso_node *cd9660_ihashget (struct iso_node *, struct vnode **);
++void cd9660_ihashdone (struct iso_node *, struct vnode *);
+ void cd9660_ihashrem (struct iso_node *);
++void cd9660_freenode (struct iso_node *);
++void cd9660_hashfree(void);
+ int cd9660_tstamp_conv7 (u_char *, struct timespec *);
+ int cd9660_tstamp_conv17 (u_char *, struct timespec *);
+-ino_t isodirino (struct iso_directory_record *, struct iso_mnt *);
++ino64_t isodirino (struct iso_directory_record *, struct iso_mnt *);
+ #ifdef	ISODEVMAP
+-struct iso_dnode *iso_dmap (dev_t, ino_t, int);
++struct iso_dnode *iso_dmap (dev_t, ino64_t, int);
+ void iso_dunmap (dev_t);
+ #endif
+ 
+--- a/bsd/isofs/cd9660/cd9660_rrip.c
++++ b/bsd/isofs/cd9660/cd9660_rrip.c
+@@ -85,12 +85,27 @@
+ #include <sys/types.h>
+ 
+ #include <sys/time.h>
++#include <sys/sysctl.h>
+ 
+ #include <isofs/cd9660/iso.h>
+ #include <isofs/cd9660/cd9660_node.h>
+ #include <isofs/cd9660/cd9660_rrip.h>
+ #include <isofs/cd9660/iso_rrip.h>
+ 
++/*
++ * This machine's name into "host": its length.
++ */
++static int
++cd9660_hostname(char *host, size_t size)
++{
++	size_t len = size;
++
++	if (sysctlbyname("kern.hostname", host, &len, NULL, 0) || len >= size)
++		len = 0;
++	host[len] = '\0';
++	return ((int)strlen(host));
++}
++
+ /*
+  * POSIX file attribute
+  */
+@@ -119,6 +134,7 @@ cd9660_rrip_defattr(struct iso_directory_record *isodir, ISO_RRIP_ANALYZE *ana)
+ static int
+ cd9660_rrip_slink(ISO_RRIP_SLINK *p, ISO_RRIP_ANALYZE *ana)
+ {
++	char host[MAXHOSTNAMELEN];
+ 	register ISO_RRIP_SLINK_COMPONENT *pcomp;
+ 	register ISO_RRIP_SLINK_COMPONENT *pcompe;
+ 	int len, wlen, cont;
+@@ -175,13 +191,13 @@ cd9660_rrip_slink(ISO_RRIP_SLINK *p, ISO_RRIP_ANALYZE *ana)
+ 			outbuf -= len;
+ 			len = 0;
+ 			inbuf = vfs_statfs(ana->imp->im_mountp)->f_mntonname;
+-			wlen = strlen(inbuf);
++			wlen = (int)strlen(inbuf);
+ 			break;
+ 			
+ 		case ISO_SUSP_CFLAG_HOST:
+ 			/* Inserting hostname i.e. "kurt.tools.de" */
+-			inbuf = hostname;
+-			wlen = hostnamelen;
++			inbuf = host;
++			wlen = cd9660_hostname(host, sizeof(host));
+ 			break;
+ 			
+ 		case ISO_SUSP_CFLAG_CONTINUE:
+@@ -229,6 +245,7 @@ cd9660_rrip_slink(ISO_RRIP_SLINK *p, ISO_RRIP_ANALYZE *ana)
+ static int
+ cd9660_rrip_altname(ISO_RRIP_ALTNAME *p, ISO_RRIP_ANALYZE *ana)
+ {
++	char host[MAXHOSTNAMELEN];
+ 	char *inbuf;
+ 	int wlen;
+ 	int cont;
+@@ -250,8 +267,8 @@ cd9660_rrip_altname(ISO_RRIP_ALTNAME *p, ISO_RRIP_ANALYZE *ana)
+ 		
+ 	case ISO_SUSP_CFLAG_HOST:
+ 		/* Inserting hostname i.e. "kurt.tools.de" */
+-		inbuf = hostname;
+-		wlen = hostnamelen;
++		inbuf = host;
++		wlen = cd9660_hostname(host, sizeof(host));
+ 		break;
+ 		
+ 	case ISO_SUSP_CFLAG_CONTINUE:
+@@ -290,7 +307,7 @@ cd9660_rrip_altname(ISO_RRIP_ALTNAME *p, ISO_RRIP_ANALYZE *ana)
+ static void
+ cd9660_rrip_defname(struct iso_directory_record *isodir, ISO_RRIP_ANALYZE *ana)
+ {
+-	strlcpy(ana->outbuf, "..", ana->outlen);
++	strlcpy(ana->outbuf, "..", ana->maxlen);
+ 	switch (*isodir->name) {
+ 	default:
+ 		isofntrans(isodir->name, isonum_711(isodir->name_len),
+@@ -312,7 +329,7 @@ cd9660_rrip_defname(struct iso_directory_record *isodir, ISO_RRIP_ANALYZE *ana)
+ static int
+ cd9660_rrip_pclink(ISO_RRIP_CLINK *p, ISO_RRIP_ANALYZE *ana)
+ {
+-	*ana->inump = isonum_733(p->dir_loc) << ana->imp->im_bshift;
++	*ana->inump = (ino64_t)(u_int32_t)isonum_733(p->dir_loc) << ana->imp->im_bshift;
+ 	ana->fields &= ~(ISO_SUSP_CLINK|ISO_SUSP_PLINK);
+ 	return *p->h.type == 'C' ? ISO_SUSP_CLINK : ISO_SUSP_PLINK;
+ }
+@@ -420,7 +437,7 @@ cd9660_rrip_idflag(ISO_RRIP_IDFLAG *p, ISO_RRIP_ANALYZE *ana)
+ 	ana->fields &= isonum_711(p->flags)|~0xff; /* don't touch high bits */
+ 	/* special handling of RE field */
+ 	if (ana->fields&ISO_SUSP_RELDIR)
+-		return cd9660_rrip_reldir(p,ana);
++		return cd9660_rrip_reldir((ISO_RRIP_RELDIR *)p,ana);
+ 	
+ 	return ISO_SUSP_IDFLAG;
+ }
+@@ -533,6 +550,11 @@ cd9660_rrip_loop(struct iso_directory_record *isodir, ISO_RRIP_ANALYZE *ana,
+ 		}
+ 		
+ 		if (ana->fields && ana->iso_ce_len) {
++			if (bp) {
++				/* the area just read, which names a further one */
++				buf_brelse(bp);
++				bp = NULL;
++			}
+ 			if (ana->iso_ce_blk >= ana->imp->volume_space_size
+ 			    || ana->iso_ce_off + ana->iso_ce_len > ana->imp->logical_block_size
+ 			    || buf_bread(ana->imp->im_devvp,
+@@ -618,7 +640,7 @@ static RRIP_TABLE rrip_table_getname[] = {
+ 
+ int
+ cd9660_rrip_getname(struct iso_directory_record *isodir, char *outbuf,
+-			u_short *outlen, ino_t *inump, struct iso_mnt *imp)
++			u_short *outlen, ino64_t *inump, struct iso_mnt *imp)
+ {
+ 	ISO_RRIP_ANALYZE analyze;
+ 	RRIP_TABLE *tab;
+--- a/bsd/isofs/cd9660/cd9660_util.c
++++ b/bsd/isofs/cd9660/cd9660_util.c
+@@ -272,7 +272,7 @@ ucsfntrans(u_int16_t *infn, int infnlen, u_char *outfn, u_short *outfnlen,
+ 		int dir, int assoc)
+ {
+ 	if (infnlen == 1) {
+-		strcpy(outfn, "..");
++		strlcpy((char *)outfn, "..", 3);
+ 
+ 		if (*(u_char*)infn == 0)
+ 			*outfnlen = 1;
+@@ -315,119 +315,3 @@ ucsfntrans(u_int16_t *infn, int infnlen, u_char *outfn, u_short *outfnlen,
+ 	}
+ }
+ 
+-
+-/*
+- * count the number of children by enumerating the directory
+- */
+-static int
+-isochildcount(struct vnode *vdp, int *dircnt, int *filcnt)
+-{
+-	struct iso_node *dp;
+-	struct buf *bp = NULL;
+-	struct iso_mnt *imp;
+-	struct iso_directory_record *ep;
+-	uint32_t bmask;
+-	int error = 0;
+-	int reclen;
+-	int dirs, files;
+-	int blkoffset;
+-	int logblksize;
+-	int32_t diroffset;
+-
+-	dp = VTOI(vdp);
+-	imp = dp->i_mnt;
+-	bmask = imp->im_sector_size - 1;
+-	logblksize = imp->im_sector_size;
+-	blkoffset = diroffset = 0;
+-	dirs = files = 0;
+-
+-	while (diroffset < dp->i_size) {
+-		/*
+-		 * If offset is on a block boundary, read the next 
+-		 * directory block. Release previous if it exists.
+-		 */
+-		if ((diroffset & bmask) == 0) {
+-			if (bp != NULL)
+-				buf_brelse(bp);
+-			if ( (error = cd9660_blkatoff(vdp, SECTOFF(imp, diroffset), NULL, &bp)) )
+-				break;
+-			blkoffset = 0;
+-		}
+-
+-		ep = (struct iso_directory_record *)
+-			(buf_dataptr(bp) + blkoffset);
+-
+-		reclen = isonum_711(ep->length);
+-		if (reclen == 0) {
+-			/* skip to next block, if any */
+-			diroffset =
+-			    (diroffset & ~bmask) + logblksize;
+-			continue;
+-		}
+-
+-		if ((reclen < ISO_DIRECTORY_RECORD_SIZE)  ||
+-		    (blkoffset + reclen > logblksize)     ||
+-		    (reclen < ISO_DIRECTORY_RECORD_SIZE + isonum_711(ep->name_len))){
+-			/* illegal, so give up */
+-			break;
+-		}
+-
+-		/*
+-		 * Some poorly mastered discs have an incorrect directory
+-		 * file size.  If the '.' entry has a better size (bigger)
+-		 * then use that instead.
+-		 */
+-		if ((diroffset == 0) && (isonum_733(ep->size) > dp->i_size)) {
+-			dp->i_size = isonum_733(ep->size);
+-		}
+-
+-		if ( isonum_711(ep->flags) & directoryBit )
+-			dirs++;
+-		else if ((isonum_711(ep->flags) & associatedBit) == 0)
+-			files++;
+-
+-		diroffset += reclen;
+-		blkoffset += reclen;
+-	}
+-
+-	if (bp)
+-		buf_brelse (bp);
+-
+-	*dircnt = dirs;
+-	*filcnt = files;
+-
+-	return (error);
+-}
+-
+-
+-static uint32_t
+-DerivePermissionSummary(uid_t owner, gid_t group, mode_t obj_mode, __unused struct iso_mnt *imp)
+-{
+-    kauth_cred_t cred = kauth_cred_get();
+-    uint32_t permissions;
+-    int is_member;
+-
+-     /* User id 0 (root) always gets access. */
+-     if (!suser(cred, NULL)) {
+-         permissions = R_OK | X_OK;
+-         goto Exit;
+-     };
+-
+-    /* Otherwise, check the owner. */
+-    if (owner == kauth_cred_getuid(cred)) {
+-        permissions = ((uint32_t)obj_mode & S_IRWXU) >> 6;
+-        goto Exit;
+-    }
+-
+-    /* Otherwise, check the groups. */
+-		if (kauth_cred_ismember_gid(cred, group, &is_member) == 0 && is_member) {
+-			permissions = ((uint32_t)obj_mode & S_IRWXG) >> 3;
+-			goto Exit;
+-		}
+-
+-    /* Otherwise, settle for 'others' access. */
+-    permissions = (uint32_t)obj_mode & S_IRWXO;
+-
+-Exit:
+-	return permissions & ~W_OK;    	/* Write access is always impossible */
+-}
+--- a/bsd/isofs/cd9660/cd9660_vfsops.c
++++ b/bsd/isofs/cd9660/cd9660_vfsops.c
+@@ -69,7 +69,7 @@
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
+-#include <sys/vnode_internal.h>
++#include <sys/vnode.h>
+ #include <sys/mount.h>
+ #include <sys/namei.h>
+ #include <sys/proc.h>
+@@ -84,6 +84,7 @@
+ #include <sys/malloc.h>
+ #include <sys/stat.h>
+ #include <sys/ubc.h>
++#include <sys/fcntl.h>
+ #include <sys/utfconv.h>
+ 
+ #include <isofs/cd9660/iso.h>
+@@ -194,7 +195,7 @@ cd9660_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t context)
+ 		error = copyin(data, (caddr_t)&args, sizeof(args));
+ 	}
+ 	else {
+-		struct iso_args temp;
++		struct user32_iso_args temp;
+ 		error = copyin(data, (caddr_t)&temp, sizeof(temp));
+ 		args.flags = temp.flags;
+ 		args.ssector = temp.ssector;
+@@ -250,7 +251,6 @@ cd9660_phys_device(mount_t mp, vfs_context_t context)
+ 	int err;
+ 	char whole_path[64];	// path to "whole" device
+ 	char *s, *saved;
+-	struct nameidata nd;
+ 	struct vnode *result;
+ 	struct vfsstatfs * sfs;
+ 	
+@@ -270,26 +270,20 @@ cd9660_phys_device(mount_t mp, vfs_context_t context)
+ 	for (s=whole_path, saved=NULL; *s; ++s)
+ 		if (*s == 's')
+ 			saved = s;
++	if (saved == NULL)
++		return (NULL);
+ 	*saved = '\0';
+ 
+-	/* Lookup the "whole" device. */
+-	NDINIT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, CAST_USER_ADDR_T(whole_path), context);
+-	err = namei(&nd);
+-	if (err) {
+-		printf("isofs: Cannot find physical device: %s\n", whole_path);
+-		goto done;
+-	}
+-	nameidone(&nd);
+-
+-	/* Open the "whole" device. */
+-	err = VNOP_OPEN(nd.ni_vp, FREAD, context);
++	/*
++	 * Open the "whole" device.  The count of the opening holds the vnode
++	 * until cd9660_unmount closes it; the I/O count goes back now.
++	 */
++	err = vnode_open(whole_path, FREAD, 0, 0, &result, context);
+ 	if (err) {
+-		vnode_put(nd.ni_vp);
+ 		printf("isofs: Cannot open physical device: %s\n", whole_path);
+-		goto done;
++		return (NULL);
+ 	}
+-	result = nd.ni_vp;
+-done:
++	vnode_put(result);
+ 	return result;
+ }
+ 
+@@ -307,6 +301,7 @@ cd9660_find_video_dir(struct iso_mnt *isomp)
+ 	struct vnode *rvp = NULL;
+ 	struct vnode *videovp = NULL;
+ 	struct componentname cn;
++	struct vnop_lookup_args look;
+ 	char dirname[] = "MPEGAV";
+ 	
+ 	result = 0;		/* Assume not a video CD */
+@@ -317,20 +312,26 @@ cd9660_find_video_dir(struct iso_mnt *isomp)
+ 		return 0;	/* couldn't find video dir */
+ 	}
+ 	
++	bzero(&cn, sizeof(cn));
+ 	cn.cn_nameiop = LOOKUP;
+ 	cn.cn_flags = ISLASTCN;
+-	cn.cn_context = vfs_context_current();
+ 	cn.cn_pnbuf = dirname;
+ 	cn.cn_pnlen = sizeof(dirname)-1;
+ 	cn.cn_nameptr = cn.cn_pnbuf;
+ 	cn.cn_namelen = cn.cn_pnlen;
+ 	
+-	err = VNOP_LOOKUP(rvp, &videovp, &cn, cn.cn_context);
++	bzero(&look, sizeof(look));
++	look.a_desc = &vnop_lookup_desc;
++	look.a_dvp = rvp;
++	look.a_vpp = &videovp;
++	look.a_cnp = &cn;
++	look.a_context = vfs_context_current();
++	err = cd9660_lookup(&look);
+ 	if (err == 0) {
+ 		struct iso_node *ip = VTOI(videovp);
+ 		result = 1;		/* Looks like video CD */
+-		isomp->video_dir_start = ip->iso_start;
+-		isomp->video_dir_end = ip->iso_start + (ip->i_size >> isomp->im_bshift);
++		isomp->video_dir_start = (int)ip->iso_start;
++		isomp->video_dir_end = (int)(ip->iso_start + (ip->i_size >> isomp->im_bshift));
+ 		isomp->im_flags2 |= IMF2_IS_VCD;
+ 
+ 		vnode_put(videovp);
+@@ -353,7 +354,7 @@ iso_mountfs(struct vnode *devvp, struct mount *mp, struct user_iso_args *argp,
+ 	dev_t dev = vnode_specrdev(devvp);
+ 	int error = EINVAL;
+ 	int breaderr = 0;
+-	u_long iso_bsize, orig_bsize;
++	u_int32_t iso_bsize, orig_bsize;	/* what the ioctls move */
+ 	int iso_blknum;
+ 	int joliet_level;
+ 	struct iso_volume_descriptor *vdp = NULL;
+@@ -370,9 +371,6 @@ iso_mountfs(struct vnode *devvp, struct mount *mp, struct user_iso_args *argp,
+ 	/* Advisory locking should be handled at the VFS layer */
+ 	vfs_setlocklocal(mp);
+ 
+-	/* Finish initializing hash tables */
+-	cd9660_hashinit();
+-
+ 	if ((error = VNOP_IOCTL(devvp, DKIOCGETBLOCKSIZE,
+ 	     (caddr_t)&orig_bsize, 0, context)))
+ 		return (error);
+@@ -484,7 +482,7 @@ iso_mountfs(struct vnode *devvp, struct mount *mp, struct user_iso_args *argp,
+ 	
+ 	rootp = (struct iso_directory_record *)pri->root_directory_record;
+ 	
+-	MALLOC(isomp, struct iso_mnt *, sizeof(*isomp), M_ISOFSMNT, M_WAITOK);
++	MALLOC(isomp, struct iso_mnt *, sizeof(*isomp), M_TEMP, M_WAITOK);
+ 	bzero((caddr_t)isomp, sizeof(*isomp));
+ 	isomp->im_sector_size = ISO_DEFAULT_BLOCK_SIZE;
+ 	isomp->logical_block_size = logical_block_size;
+@@ -540,7 +538,7 @@ iso_mountfs(struct vnode *devvp, struct mount *mp, struct user_iso_args *argp,
+ 	pribp = NULL;
+ 
+ 	vfs_setfsprivate(mp, (void *)isomp);
+-	vfs_statfs(mp)->f_fsid.val[0] = (long)dev;
++	vfs_statfs(mp)->f_fsid.val[0] = dev;
+ 	vfs_statfs(mp)->f_fsid.val[1] = vfs_typenum(mp);
+ 	vfs_setmaxsymlen(mp, 0);
+ 	vfs_setflags(mp, MNT_LOCAL);
+@@ -650,9 +648,21 @@ skipRRIP:
+ 
+ 	/* If there was a TOC in the arguments, copy it in. */
+ 	if (argp->flags & ISOFSMNT_TOC) {
+-		MALLOC(isomp->toc, struct CDTOC *, argp->toc_length, M_ISOFSMNT, M_WAITOK);
++		if (argp->toc_length < (int)offsetof(struct CDTOC, trackdesc) ||
++		    argp->toc_length > 0xffff + (int)sizeof(u_short)) {
++			error = EINVAL;
++			goto out;
++		}
++		MALLOC(isomp->toc, struct CDTOC *, argp->toc_length, M_TEMP, M_WAITOK);
++		if (isomp->toc == NULL) {
++			error = ENOMEM;
++			goto out;
++		}
+ 		if ((error = copyin(argp->toc, isomp->toc, argp->toc_length)))
+ 			goto out;
++		/* "length" is what follows it: no more than there is */
++		if (isomp->toc->length > argp->toc_length - sizeof(isomp->toc->length))
++			isomp->toc->length = argp->toc_length - sizeof(isomp->toc->length);
+ 	}
+ 
+ 	/* See if this could be a Video CD */
+@@ -680,8 +690,8 @@ out:
+ 
+ 	if (isomp) {
+ 		if (isomp->toc)
+-			FREE((caddr_t)isomp->toc, M_ISOFSMNT);
+-		FREE((caddr_t)isomp, M_ISOFSMNT);
++			FREE((caddr_t)isomp->toc, M_TEMP);
++		FREE((caddr_t)isomp, M_TEMP);
+ 
+ 		vfs_setfsprivate(mp, (void *)0);
+ 	}
+@@ -725,15 +735,18 @@ cd9660_unmount(struct mount *mp, int mntflags, vfs_context_t context)
+ 		iso_dunmap(isomp->im_dev);
+ #endif
+ 	if (isomp->phys_devvp) {
+-		error = VNOP_CLOSE(isomp->phys_devvp, FREAD, context);
+-		if (error && !force)
+-			return error;
+-		vnode_put(isomp->phys_devvp);
++		if (vnode_getwithref(isomp->phys_devvp) == 0) {
++			error = vnode_close(isomp->phys_devvp, FREAD, context);
++			if (error)
++				printf("isofs: Cannot close physical device (%d)\n", error);
++		}
++		isomp->phys_devvp = NULL;
+ 	}
+ 
+ 	if (isomp->toc)
+-		FREE((caddr_t)isomp->toc, M_ISOFSMNT);
+-	FREE((caddr_t)isomp, M_ISOFSMNT);
++		FREE((caddr_t)isomp->toc, M_TEMP);
++	FREE((caddr_t)isomp, M_TEMP);
++	vfs_setfsprivate(mp, NULL);
+ 
+ 	return (0);
+ }
+@@ -747,14 +760,14 @@ cd9660_root(struct mount *mp, struct vnode **vpp, __unused vfs_context_t context
+ 	struct iso_mnt *imp = VFSTOISOFS(mp);
+ 	struct iso_directory_record *dp =
+ 		(struct iso_directory_record *)imp->root;
+-	ino_t ino = isodirino(dp, imp);
++	ino64_t ino = isodirino(dp, imp);
+ 
+ 	/*
+ 	 * With RRIP we must use the `.' entry of the root directory.
+ 	 * Simply tell vget, that it's a relocated directory.
+ 	 */
+ 	return (cd9660_vget_internal(mp, ino, vpp, NULL, NULL,
+-		imp->iso_ftype == ISO_FTYPE_RRIP, dp, current_proc()));
++		imp->iso_ftype == ISO_FTYPE_RRIP, dp));
+ }
+ 
+ /*
+@@ -923,8 +936,8 @@ cd9660_sync(__unused struct mount *mp, __unused int waitfor,
+  */
+ 
+ struct ifid {
+-	int	ifid_ino;
+-	long	ifid_start;
++	u_int32_t	ifid_ino[2];	/* high and low half */
++	u_int32_t	ifid_start;
+ };
+ 
+ /* ARGSUSED */
+@@ -939,12 +952,9 @@ cd9660_fhtovp(mount_t mp, int fhlen, unsigned char *fhp, vnode_t *vpp, vfs_conte
+ 	if (fhlen < (int)sizeof(struct ifid))
+ 		return (EINVAL);
+ 
+-#ifdef	ISOFS_DBG
+-	printf("fhtovp: ino %d, start %ld\n",
+-	       ifhp->ifid_ino, ifhp->ifid_start);
+-#endif
+ 	
+-	if ( (error = VFS_VGET(mp, (ino64_t)ntohl(ifhp->ifid_ino), &nvp, context)) ) {
++	if ( (error = cd9660_vget(mp, (ino64_t)ntohl(ifhp->ifid_ino[0]) << 32 |
++				   ntohl(ifhp->ifid_ino[1]), &nvp, context)) ) {
+ 		*vpp = NULLVP;
+ 		return (error);
+ 	}
+@@ -971,7 +981,8 @@ cd9660_track_for_sector(struct CDTOC *toc, u_int sector)
+ 	if (toc == NULL)
+ 		return -1;
+ 
+-	tracks = toc->length / sizeof(struct CDTOC_Desc);
++	/* the length counts the two session numbers too */
++	tracks = (int)((toc->length - 2) / (int)sizeof(struct CDTOC_Desc));
+ 	
+ 	result = -1;		/* Sentinel in case we don't find the right track. */
+ 	for (i=0; i<tracks; ++i) {
+@@ -1011,7 +1022,7 @@ cd9660_is_video_file(struct iso_node *ip, struct iso_mnt *imp)
+ 	 * part of the inode number is the block containing the
+ 	 * file's directory entry).
+ 	 */
+-	lbn = lblkno(imp, ip->i_number);
++	lbn = (int)lblkno(imp, ip->i_number);
+ 	if (lbn < imp->video_dir_start || lbn >= imp->video_dir_end)
+ 		return 0;	/* Not in the correct directory */
+ 	
+@@ -1035,7 +1046,7 @@ cd9660_is_video_file(struct iso_node *ip, struct iso_mnt *imp)
+ 	 * match up like this. 
+ 	 */
+ 	track = (ip->i_namep[5] - '0') * 10 + ip->i_namep[6] - '0';
+-	if (track != (cd9660_track_for_sector(imp->toc, ip->iso_start) - 1))
++	if (track != (cd9660_track_for_sector(imp->toc, (u_int)ip->iso_start) - 1))
+ 	{
+ 		return 0;	/* Wrong number in name */
+ 	}
+@@ -1054,14 +1065,14 @@ cd9660_vget(struct mount *mp, ino64_t ino, struct vnode **vpp, __unused vfs_cont
+ 	 * that right now.
+ 	 */
+ 
+-	return ( cd9660_vget_internal( mp, (ino_t)ino, vpp, NULL, NULL,
+-				       0, (struct iso_directory_record *) 0, current_proc()) );
++	return ( cd9660_vget_internal( mp, (ino64_t)ino, vpp, NULL, NULL,
++				       0, (struct iso_directory_record *) 0) );
+ }
+ 
+ int
+-cd9660_vget_internal(mount_t mp, ino_t ino, vnode_t *vpp, vnode_t dvp,
++cd9660_vget_internal(mount_t mp, ino64_t ino, vnode_t *vpp, vnode_t dvp,
+ 		     struct componentname *cnp, int relocated,
+-		     struct iso_directory_record *isodir, proc_t p)
++		     struct iso_directory_record *isodir)
+ {
+ 	struct iso_mnt *imp;
+ 	struct iso_node *ip;
+@@ -1082,19 +1093,9 @@ cd9660_vget_internal(mount_t mp, ino_t ino, vnode_t *vpp, vnode_t dvp,
+ 		return (EPERM);
+ #endif
+ 
+-	MALLOC_ZONE(ip, struct iso_node *, sizeof(struct iso_node),
+-		    M_ISOFSNODE, M_WAITOK);
+-	/*
+-	 * MALLOC_ZONE may block, so check for the inode being 
+-	 * present in the hash after we get back...
+-	 * we also assume that we're under a filesystem lock
+-	 * so that we're not reentered between the ihashget and
+-	 * the ihashins...
+-	 */
+-	if ((*vpp = cd9660_ihashget(dev, ino, p)) != NULLVP) {
+-	        FREE_ZONE(ip, sizeof(struct iso_node), M_ISOFSNODE);
+-		return (0);
+-	}
++	MALLOC(ip, struct iso_node *, sizeof(struct iso_node), M_TEMP, M_WAITOK);
++	if (ip == NULL)
++		return (ENOMEM);
+ 	bzero((caddr_t)ip, sizeof(struct iso_node));
+ 
+ 	ip->i_dev = dev;
+@@ -1103,26 +1104,28 @@ cd9660_vget_internal(mount_t mp, ino_t ino, vnode_t *vpp, vnode_t dvp,
+ 	ip->i_mnt = imp;
+ 	ip->i_devvp = imp->im_devvp;
+ 
+-	SET(ip->i_flag, ISO_INALLOC);
+ 	/*
+-	 * Put it onto its hash chain and lock it so that other requests for
+-	 * this inode will block if they arrive while we are sleeping waiting
+-	 * for old data structures to be purged or for the contents of the
++	 * Either the node is there, or ours goes onto its hash chain, marked
++	 * ISO_INALLOC, so that other requests for this inode will block if
++	 * they arrive while we are sleeping waiting for the contents of the
+ 	 * disk portion of this inode to be read.
+ 	 */
+-	cd9660_ihashins(ip);
++	if (cd9660_ihashget(ip, vpp) != NULL) {
++		cd9660_freenode(ip);
++		return (0);
++	}
+ 
+ 	if (isodir == 0) {
+ 		int lbn, off;
+ 
+-		lbn = lblkno(imp, ino);
++		lbn = (int)lblkno(imp, ino);
+ 
+-		if (lbn >= imp->volume_space_size) {
++		if (lblkno(imp, ino) >= (ino64_t)imp->volume_space_size) {
+ 			printf("fhtovp: lbn exceed volume space %d\n", lbn);
+ 			error = ESTALE;
+ 			goto errout;
+ 		}
+-		off = blkoff(imp, ino);
++		off = (int)blkoff(imp, ino);
+ 
+ 		if (off + ISO_DIRECTORY_RECORD_SIZE > imp->logical_block_size) {
+ 			printf("fhtovp: crosses block boundary %d\n",
+@@ -1215,7 +1218,7 @@ cd9660_vget_internal(mount_t mp, ino_t ino, vnode_t *vpp, vnode_t dvp,
+ 	}
+ 
+ 	ip->iso_extent = isonum_733(isodir->extent);
+-	ip->i_size = isonum_733(isodir->size);
++	ip->i_size = (u_int32_t)isonum_733(isodir->size);
+ 	ip->iso_start = isonum_711(isodir->ext_attr_length) + ip->iso_extent;
+ 	/*
+ 	 * account for AppleDouble header
+@@ -1229,7 +1232,7 @@ cd9660_vget_internal(mount_t mp, ino_t ino, vnode_t *vpp, vnode_t dvp,
+ 	if (isonum_711(isodir->name_len) != 0) {
+ 		u_char *utf8namep;
+ 		u_short namelen;
+-		ino_t inump = 0;
++		ino64_t inump = 0;
+ 
+ 		MALLOC(utf8namep, u_char *, ISO_RRIP_NAMEMAX + 1, M_TEMP, M_WAITOK);
+ 		namelen = isonum_711(isodir->name_len);
+@@ -1303,7 +1306,8 @@ cd9660_vget_internal(mount_t mp, ino_t ino, vnode_t *vpp, vnode_t dvp,
+ 	 */
+ 	if (cd9660_is_video_file(ip, imp))
+ 	{
+-		cd9660_xa_init(ip, isodir);
++		if ((error = cd9660_xa_init(ip, isodir)))
++			goto errout;
+ 		
+ 		is_video_file = 1;
+ 	}
+@@ -1330,7 +1334,7 @@ cd9660_vget_internal(mount_t mp, ino_t ino, vnode_t *vpp, vnode_t dvp,
+ 	/*
+ 	 * create the associated vnode
+ 	 */
+-	//bzero(&vfsp, sizeof(struct vnode_fsparam));
++	bzero(&vfsp, sizeof(struct vnode_fsparam));
+ 	vfsp.vnfs_mp = mp;
+ 	vfsp.vnfs_vtype = vtype;
+ 	vfsp.vnfs_str = "cd9660";
+@@ -1367,12 +1371,14 @@ cd9660_vget_internal(mount_t mp, ino_t ino, vnode_t *vpp, vnode_t dvp,
+ 
+ 	vfsp.vnfs_marksystem = 0;
+ 
+-	if ( (error = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vfsp, &vp)) )
++	/* what cd9660_reclaim gives back */
++	if ( (error = vnode_ref(ip->i_devvp)) )
++		goto errout;
++	if ( (error = vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &vfsp, &vp)) ) {
++		vnode_rele(ip->i_devvp);
+ 	        goto errout;
++	}
+ 
+-	ip->i_vnode = vp;
+-
+-	vnode_ref(ip->i_devvp);
+ 	vnode_addfsref(vp);
+ 	vnode_settag(vp, VT_ISOFS);
+ 
+@@ -1380,10 +1386,7 @@ cd9660_vget_internal(mount_t mp, ino_t ino, vnode_t *vpp, vnode_t dvp,
+ 		buf_brelse(bp);
+ 	*vpp = vp;
+ 
+-	CLR(ip->i_flag, ISO_INALLOC);
+-
+-	if (ISSET(ip->i_flag, ISO_INWALLOC))
+-	        wakeup(ip);
++	cd9660_ihashdone(ip, vp);
+ 
+ 	return (0);
+ 
+@@ -1391,11 +1394,7 @@ errout:
+ 	if (bp)
+ 		buf_brelse(bp);
+ 	cd9660_ihashrem(ip);
+-
+-	if (ISSET(ip->i_flag, ISO_INWALLOC))
+-	        wakeup(ip);
+-
+-	FREE_ZONE(ip, sizeof(struct iso_node), M_ISOFSNODE);
++	cd9660_freenode(ip);
+ 
+ 	return (error);
+ }
+@@ -1571,7 +1570,8 @@ DRGetTypeCreatorAndFlags(	struct iso_mnt * theMountPointPtr,
+ 			break;	/* not acceptable - get out! */
+ 
+ 		/* otherwise, step past this SystemUse record */
+-		(char *)myNewAppleExtPtr += (isonum_711(myNewAppleExtPtr->OSULength));
++		myNewAppleExtPtr = (NewAppleExtension *)((char *)myNewAppleExtPtr +
++			isonum_711(myNewAppleExtPtr->OSULength));
+ 		
+ 	} /* end of while loop */
+ 
+@@ -1604,14 +1604,11 @@ cd9660_vptofh(struct vnode *vp, int *fhlenp, unsigned char *fhp, __unused vfs_co
+ 	
+ 	ifhp = (struct ifid *)fhp;
+ 	
+-	ifhp->ifid_ino = htonl(ip->i_number);
+-	ifhp->ifid_start = htonl(ip->iso_start);
++	ifhp->ifid_ino[0] = htonl((u_int32_t)(ip->i_number >> 32));
++	ifhp->ifid_ino[1] = htonl((u_int32_t)ip->i_number);
++	ifhp->ifid_start = htonl((u_int32_t)ip->iso_start);
+ 	*fhlenp = sizeof(struct ifid);
+ 	
+-#ifdef	ISOFS_DBG
+-	printf("vptofh: ino %d, start %ld\n",
+-	       ifhp->ifid_ino,ifhp->ifid_start);
+-#endif
+ 	return (0);
+ }
+ 
+--- a/bsd/isofs/cd9660/cd9660_vnops.c
++++ b/bsd/isofs/cd9660/cd9660_vnops.c
+@@ -94,16 +94,11 @@
+ #include <sys/dir.h>
+ #include <sys/attr.h>
+ #include <vfs/vfs_support.h>
+-#include <vm/vm_kern.h>
+ #include <sys/ubc.h>
+ #include <sys/lock.h>
+-#include <sys/ubc_internal.h>
+-#include <sys/uio_internal.h>
++#include <sys/uio.h>
+ #include <libkern/OSByteOrder.h>
+ 
+-#include <vm/vm_map.h>
+-#include <vm/vm_kern.h>		/* kmem_alloc, kmem_free */
+-
+ #include <isofs/cd9660/iso.h>
+ #include <isofs/cd9660/cd9660_node.h>
+ #include <isofs/cd9660/iso_rrip.h>
+@@ -153,20 +148,24 @@ cd9660_getattr(struct vnop_getattr_args *ap)
+ 	if (ip->i_size == 0 && (vap->va_mode & S_IFMT) == S_IFLNK) {
+ 		struct vnop_readlink_args rdlnk;
+ 		uio_t auio;
+-		char uio_buf[ UIO_SIZEOF(1) ];
+ 		char *cp;
+ 
+ 		MALLOC(cp, char *, MAXPATHLEN, M_TEMP, M_WAITOK);
+-		auio = uio_createwithbuffer(1, 0, UIO_SYSSPACE, UIO_READ, 
+-								  &uio_buf[0], sizeof(uio_buf));
++		if (cp == NULL)
++			return (ENOMEM);
++		auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		if (auio == NULL) {
++			FREE(cp, M_TEMP);
++			return (ENOMEM);
++		}
+ 		uio_addiov(auio, CAST_USER_ADDR_T(cp), MAXPATHLEN);
+ 		
+ 		rdlnk.a_uio = auio;
+ 		rdlnk.a_vp = ap->a_vp;
+ 		rdlnk.a_context = ap->a_context;
+ 		if (cd9660_readlink(&rdlnk) == 0)
+-			// LP64todo - fix this!
+ 			VATTR_RETURN(vap, va_data_size, MAXPATHLEN - uio_resid(auio));
++		uio_free(auio);
+ 		FREE(cp, M_TEMP);
+ 	}
+ 	VATTR_RETURN(vap, va_flags, 0);
+@@ -178,6 +177,30 @@ cd9660_getattr(struct vnop_getattr_args *ap)
+ }
+ 
+ 
++/*
++ * The AppleDouble header at the front of an associated file.
++ */
++static void
++cd9660_adh(struct iso_node *ip, apple_double_header_t *header)
++{
++	bzero(header, sizeof(*header));
++	header->magic = APPLEDOUBLE_MAGIC;
++	header->version = APPLEDOUBLE_VERSION;
++	header->count = 2;
++	header->entries[0].entryID = APPLEDOUBLE_FINDERINFO;
++	header->entries[0].offset = offsetof(apple_double_header_t, finfo);
++	header->entries[0].length = 32;
++	header->entries[1].entryID = APPLEDOUBLE_RESFORK;
++	header->entries[1].offset = ADH_SIZE;
++	header->entries[1].length = (u_int32_t)ip->i_size - ADH_SIZE;
++	header->finfo.fdType = ip->i_FileType;
++	header->finfo.fdCreator = ip->i_Creator;
++	header->finfo.fdFlags = ip->i_FinderFlags;
++	header->finfo.fdLocation.v = -1;
++	header->finfo.fdLocation.h = -1;
++	header->finfo.fdReserved = 0;
++}
++
+ /*
+  * Vnode op for reading.
+  */
+@@ -185,11 +208,11 @@ int
+ cd9660_read(struct vnop_read_args *ap)
+ {
+ 	struct vnode *vp = ap->a_vp;
+-	register struct uio *uio = ap->a_uio;
++	register uio_t uio = ap->a_uio;
+ 	register struct iso_node *ip = VTOI(vp);
+ 	register struct iso_mnt *imp;
+ 	struct buf *bp;
+-	daddr_t lbn;
++	daddr64_t lbn;
+ 	daddr64_t rablock;
+ 	off_t diff;
+ 	int rasize, error = 0;
+@@ -197,50 +220,36 @@ cd9660_read(struct vnop_read_args *ap)
+ 
+ 	if (uio_resid(uio) == 0)
+ 		return (0);
+-	if (uio->uio_offset < 0)
++	if (uio_offset(uio) < 0)
+ 		return (EINVAL);
+ 
+ 	imp = ip->i_mnt;
+ 
+-	if (UBCINFOEXISTS(vp)) {
++	if (vnode_isreg(vp)) {
+ 		/*
+ 		 * Copy any part of the Apple Double header.
+ 		 */
+-		if ((ip->i_flag & ISO_ASSOCIATED) && (uio->uio_offset < ADH_SIZE)) {
++		if ((ip->i_flag & ISO_ASSOCIATED) && (uio_offset(uio) < ADH_SIZE)) {
+ 			apple_double_header_t  header;
+ 			int bytes;
+ 
+-			if (uio->uio_offset < sizeof(apple_double_header_t)) {
+-				header.magic = APPLEDOUBLE_MAGIC;
+-				header.version = APPLEDOUBLE_VERSION;
+-				header.count = 2;
+-				header.entries[0].entryID = APPLEDOUBLE_FINDERINFO;
+-				header.entries[0].offset = offsetof(apple_double_header_t, finfo);
+-				header.entries[0].length = 32;
+-				header.entries[1].entryID = APPLEDOUBLE_RESFORK;
+-				header.entries[1].offset = ADH_SIZE;
+-				header.entries[1].length = ip->i_size - ADH_SIZE;
+-				header.finfo.fdType = ip->i_FileType;
+-				header.finfo.fdCreator = ip->i_Creator;
+-				header.finfo.fdFlags = ip->i_FinderFlags;
+-				header.finfo.fdLocation.v = -1;
+-				header.finfo.fdLocation.h = -1;
+-				header.finfo.fdReserved = 0;
+-
+-				bytes = min(uio_resid(uio), sizeof(apple_double_header_t) - uio->uio_offset);
+-				error = uiomove(((char *) &header) + uio->uio_offset, bytes, uio);
++			if (uio_offset(uio) < sizeof(apple_double_header_t)) {
++				cd9660_adh(ip, &header);
++
++				bytes = (int)MIN(uio_resid(uio), (off_t)sizeof(apple_double_header_t) - uio_offset(uio));
++				error = uiomove(((char *) &header) + uio_offset(uio), bytes, uio);
+ 				if (error)
+ 					return error;
+ 			}
+-			if (uio_resid(uio) && uio->uio_offset < ADH_SIZE) {
++			if (uio_resid(uio) && uio_offset(uio) < ADH_SIZE) {
+ 				caddr_t  buffer;
+ 
+-				if (kmem_alloc(kernel_map, (vm_offset_t *)&buffer, ADH_SIZE)) {
++				MALLOC(buffer, caddr_t, ADH_SIZE, M_TEMP, M_WAITOK | M_ZERO);
++				if (buffer == NULL)
+ 					return (ENOMEM);
+-				}	
+-				bytes = min(uio_resid(uio), ADH_SIZE - uio->uio_offset);
+-				error = uiomove(((char *) buffer) + uio->uio_offset, bytes, uio);
+-				kmem_free(kernel_map, (vm_offset_t)buffer, ADH_SIZE);
++				bytes = (int)MIN(uio_resid(uio), ADH_SIZE - uio_offset(uio));
++				error = uiomove(((char *) buffer) + uio_offset(uio), bytes, uio);
++				FREE(buffer, M_TEMP);
+ 				if (error)
+ 					return error;
+ 			}
+@@ -250,28 +259,27 @@ cd9660_read(struct vnop_read_args *ap)
+ 	} else {
+ 
+ 	do {
+-		lbn = lblkno(imp, uio->uio_offset);
+-		on = blkoff(imp, uio->uio_offset);
+-		n = min((u_int)(imp->logical_block_size - on),
+-			uio_resid(uio));
+-		diff = (off_t)ip->i_size - uio->uio_offset;
++		lbn = lblkno(imp, uio_offset(uio));
++		on = (int)blkoff(imp, uio_offset(uio));
++		n = (int)MIN((user_ssize_t)(imp->logical_block_size - on), uio_resid(uio));
++		diff = (off_t)ip->i_size - uio_offset(uio);
+ 		if (diff <= 0)
+ 			return (0);
+ 		if (diff < n)
+-			n = diff;
++			n = (int)diff;
+ 		size = blksize(imp, ip, lbn);
+-		rablock = (daddr64_t)lbn + 1;
++		rablock = lbn + 1;
+ 
+ 		if (ip->i_lastr + 1 == lbn &&
+ 		    lblktosize(imp, rablock) < ip->i_size) {
+-		        rasize = blksize(imp, ip, (daddr_t)rablock);
+-			error = (int)buf_breadn(vp, (daddr64_t)((unsigned)lbn), size, &rablock,
++		        rasize = blksize(imp, ip, rablock);
++			error = (int)buf_breadn(vp, lbn, size, &rablock,
+ 				       &rasize, 1, NOCRED, &bp);
+ 		} else
+-		        error = (int)buf_bread(vp, (daddr64_t)((unsigned)lbn), size, NOCRED, &bp);
++		        error = (int)buf_bread(vp, lbn, size, NOCRED, &bp);
+ 
+-		ip->i_lastr = lbn;
+-		n = min(n, size - buf_resid(bp));
++		ip->i_lastr = (daddr_t)lbn;
++		n = MIN(n, size - (int)buf_resid(bp));
+ 		if (error) {
+ 			buf_brelse(bp);
+ 			return (error);
+@@ -279,7 +287,7 @@ cd9660_read(struct vnop_read_args *ap)
+ 
+ 		error = uiomove((caddr_t)(buf_dataptr(bp) + on), (int)n, uio);
+ 		if (n + on == imp->logical_block_size ||
+-		    uio->uio_offset == (off_t)ip->i_size)
++		    uio_offset(uio) == (off_t)ip->i_size)
+ 		        buf_markaged(bp);
+ 		buf_brelse(bp);
+ 	} while (error == 0 && uio_resid(uio) > 0 && n != 0);
+@@ -323,7 +331,7 @@ struct isoreaddir {
+ 	struct dirent current;
+ 	off_t saveoff;
+ 	off_t curroff;
+-	struct uio *uio;
++	uio_t uio;
+ 	off_t uio_off;
+ 	int eofflag;
+ //	u_long **cookies;
+@@ -401,11 +409,7 @@ iso_shipdir(struct isoreaddir *idp)
+ int
+ cd9660_readdir(struct vnop_readdir_args *ap)
+ {
+-	register struct uio *uio = ap->a_uio;
+-#if 0
+-	off_t startingOffset = uio->uio_offset;
+-	size_t lost = 0;
+-#endif	/* 0 */
++	register uio_t uio = ap->a_uio;
+ 	struct isoreaddir *idp;
+ 	struct vnode *vdp = ap->a_vp;
+ 	struct iso_node *dp;
+@@ -414,10 +418,11 @@ cd9660_readdir(struct vnop_readdir_args *ap)
+ 	struct iso_directory_record *ep;
+ 	int entryoffsetinblock;
+ 	doff_t endsearch;
+-	uint32_t bmask;
++	int bmask;
+ 	int error = 0;
+ 	int reclen;
+ 	u_short namelen;
++	ino64_t fileno;
+ 
+ 	if (ap->a_flags & (VNODE_READDIR_EXTENDED | VNODE_READDIR_REQSEEKOFF))
+ 		return (EINVAL);
+@@ -427,6 +432,8 @@ cd9660_readdir(struct vnop_readdir_args *ap)
+ 	bmask = imp->im_sector_size - 1;
+ 
+ 	MALLOC(idp, struct isoreaddir *, sizeof(*idp), M_TEMP, M_WAITOK);
++	if (idp == NULL)
++		return (ENOMEM);
+ 	idp->saveent.d_namlen = 0;
+ 	/*
+ 	 * XXX
+@@ -435,9 +442,10 @@ cd9660_readdir(struct vnop_readdir_args *ap)
+ 	idp->saveent.d_type = idp->current.d_type = DT_UNKNOWN;
+ 	idp->uio = uio;
+ 	idp->eofflag = 1;
+-	idp->curroff = uio->uio_offset;
++	idp->curroff = uio_offset(uio);
++	idp->uio_off = uio_offset(uio);	/* for a call that finds nothing more */
+ 
+-	if ((entryoffsetinblock = idp->curroff & bmask) &&
++	if ((entryoffsetinblock = (int)(idp->curroff & bmask)) &&
+ 	    (error = cd9660_blkatoff(vdp, SECTOFF(imp, idp->curroff), NULL, &bp))) {
+ 		FREE(idp, M_TEMP);
+ 		return (error);
+@@ -496,23 +504,25 @@ cd9660_readdir(struct vnop_readdir_args *ap)
+ 		 * file size.  If the '.' entry has a better size (bigger)
+ 		 * then use that instead.
+ 		 */
+-		if ((uio->uio_offset == 0) && (isonum_733(ep->size) > endsearch)) {
++		if ((uio_offset(uio) == 0) && (isonum_733(ep->size) > endsearch)) {
+ 			dp->i_size = endsearch = isonum_733(ep->size);
+ 		}
+ 
+ 		if ( isonum_711(ep->flags) & directoryBit )
+-			idp->current.d_fileno = isodirino(ep, imp);
++			fileno = isodirino(ep, imp);
+ 		else {
+-			idp->current.d_fileno = ((daddr_t)buf_blkno(bp) << imp->im_bshift) +
+-			                        entryoffsetinblock;
++			fileno = ((ino64_t)buf_blkno(bp) << imp->im_bshift) +
++			         entryoffsetinblock;
+ 		}
+ 
++		idp->current.d_fileno = (ino_t)fileno;
+ 		idp->curroff += reclen;
+ 
+ 		switch (imp->iso_ftype) {
+ 		case ISO_FTYPE_RRIP:
+ 			cd9660_rrip_getname(ep,idp->current.d_name, &namelen,
+-					   &idp->current.d_fileno,imp);
++					   &fileno,imp);
++			idp->current.d_fileno = (ino_t)fileno;
+ 			idp->current.d_namlen = (u_char)namelen;
+ 			if (idp->current.d_namlen)
+ 				error = iso_uiodir(idp,&idp->current,idp->curroff);
+@@ -563,66 +573,15 @@ cd9660_readdir(struct vnop_readdir_args *ap)
+ 		idp->current.d_namlen = 0;
+ 		error = iso_shipdir(idp);
+ 	}
+-#if 0
+-	if (!error && ap->a_ncookies) {
+-		struct dirent *dirp, *dpstart;
+-		off_t bufferOffset;
+-		u_long *cookies;
+-		int ncookies;
+-
+-		/*
+-		 * Only the NFS server uses cookies, and it loads the
+-		 * directory block into system space, so we can just look at
+-		 * it directly.
+-		 *
+-		 * We assume the entire transfer is done to a single contiguous buffer.
+-		 */
+-		if (UIO_SEG_IS_USER_SPACE(uio->uio_segflg) || uio->uio_iovcnt != 1)
+-			panic("ufs_readdir: lost in space");
+-		
+-		/*
+-		 * Make a first pass over the buffer just generated,
+-		 * counting the number of entries:
+-		 */
+-		// LP64todo - fix this!
+-		dpstart = (struct dirent *) 
+-			CAST_DOWN(caddr_t, (uio_iov_base(uio) - (uio->uio_offset - startingOffset)));
+-		for (dirp = dpstart, bufferOffset = startingOffset, ncookies = 0;
+-		     bufferOffset < uio->uio_offset; ) {
+-			if (dirp->d_reclen == 0)
+-				break;
+-			bufferOffset += dirp->d_reclen;
+-			ncookies++;
+-			dirp = (struct dirent *)((caddr_t)dirp + dirp->d_reclen);
+-		}
+-		lost += uio->uio_offset - bufferOffset;
+-		uio->uio_offset = bufferOffset;
+-		
+-		/*
+-		 * Allocate a buffer to hold the cookies requested:
+-		 */
+-		MALLOC(cookies, u_long *, ncookies * sizeof(u_long), M_TEMP, M_WAITOK);
+-		*ap->a_ncookies = ncookies;
+-		*ap->a_cookies = cookies;
+-
+-		/*
+-		 * Fill in the offsets for each entry in the buffer just allocated:
+-		 */
+-		for (bufferOffset = startingOffset, dirp = dpstart; bufferOffset < uio->uio_offset; ) {
+-			*(cookies++) = bufferOffset;
+-			bufferOffset += dirp->d_reclen;
+-			dirp = (struct dirent *)((caddr_t)dirp + dirp->d_reclen);
+-		}
+-	}
+-#endif
+ 	if (error < 0)
+ 		error = 0;
+ 
+ 	if (bp)
+ 		buf_brelse (bp);
+ 
+-	uio->uio_offset = idp->uio_off;
+-	*ap->a_eofflag = idp->eofflag;
++	uio_setoffset(uio, idp->uio_off);
++	if (ap->a_eofflag)
++		*ap->a_eofflag = idp->eofflag;
+ 
+ 	FREE(idp, M_TEMP);
+ 
+@@ -645,7 +604,7 @@ cd9660_readlink(struct vnop_readlink_args *ap)
+ 	ISODIR	*dirp;
+ 	ISOMNT	*imp;
+ 	struct	buf *bp;
+-	struct	uio *uio;
++	uio_t	uio;
+ 	u_short	symlen;
+ 	int	error;
+ 	char	*symname;
+@@ -685,20 +644,18 @@ cd9660_readlink(struct vnop_readlink_args *ap)
+ 
+ 	/*
+ 	 * Now get a buffer
+-	 * Abuse a namei buffer for now.
+ 	 */
+-	if (UIO_SEG_IS_USER_SPACE(uio->uio_segflg))
+-		MALLOC_ZONE(symname, char *, MAXPATHLEN, M_NAMEI, M_WAITOK);
+-	else
+-		// LP64todo - fix this!
+-		symname = CAST_DOWN(caddr_t, uio_iov_base(uio));
++	MALLOC(symname, char *, MAXPATHLEN, M_TEMP, M_WAITOK);
++	if (symname == NULL) {
++		buf_brelse(bp);
++		return (ENOMEM);
++	}
+ 	
+ 	/*
+ 	 * Ok, we just gathering a symbolic name in SL record.
+ 	 */
+ 	if (cd9660_rrip_getsymname(dirp, symname, &symlen, imp) == 0) {
+-		if (UIO_SEG_IS_USER_SPACE(uio->uio_segflg))
+-			FREE_ZONE(symname, MAXPATHLEN, M_NAMEI);
++		FREE(symname, M_TEMP);
+ 		buf_brelse(bp);
+ 		return (EINVAL);
+ 	}
+@@ -710,20 +667,9 @@ cd9660_readlink(struct vnop_readlink_args *ap)
+ 	/*
+ 	 * return with the symbolic name to caller's.
+ 	 */
+-	if (UIO_SEG_IS_USER_SPACE(uio->uio_segflg)) {
+-		error = uiomove(symname, symlen, uio);
+-		FREE_ZONE(symname, MAXPATHLEN, M_NAMEI);
+-		return (error);
+-	}
+-#if LP64KERN
+-	uio_setresid(uio, (uio_resid(uio) - symlen));
+-	uio_iov_len_add(uio, -((int64_t)symlen));
+-#else
+-	uio_setresid(uio, (uio_resid(uio) - symlen));
+-	uio_iov_len_add(uio, -((int)symlen));
+-#endif
+-	uio_iov_base_add(uio, symlen);
+-	return (0);
++	error = uiomove(symname, symlen, uio);
++	FREE(symname, M_TEMP);
++	return (error);
+ }
+ 
+ 
+@@ -796,53 +742,44 @@ cd9660_pagein(struct vnop_pagein_args *ap)
+ {
+ 	struct vnode *vp = ap->a_vp;
+ 	upl_t pl = ap->a_pl;
+-	size_t size = ap->a_size;
++	int size = (int)ap->a_size;
+ 	off_t f_offset = ap->a_f_offset;
+-	vm_offset_t pl_offset = ap->a_pl_offset;
++	upl_offset_t pl_offset = ap->a_pl_offset;
+ 	int flags  = ap->a_flags;
+ 	register struct iso_node *ip = VTOI(vp);
+ 	int error = 0;
+ 
+ 	/*
+-	 * Copy the Apple Double header.
++	 * Copy the Apple Double header, which is on no block of the disc;
++	 * what a larger request asks for after it is read below.
+ 	 */
+-	if ((ip->i_flag & ISO_ASSOCIATED) && (f_offset == 0) && (size == ADH_SIZE)) {
++	if ((ip->i_flag & ISO_ASSOCIATED) && (f_offset == 0) && (size >= ADH_SIZE)) {
+ 		apple_double_header_t  header;
+ 		kern_return_t  kret;
+ 		vm_offset_t  ioaddr;
+ 
+ 		kret = ubc_upl_map(pl, &ioaddr);
+ 		if (kret != KERN_SUCCESS)
+-			panic("cd9660_xa_pagein: ubc_upl_map error = %d", kret);
++			panic("cd9660_pagein: ubc_upl_map error = %d", kret);
+ 		ioaddr += pl_offset;
+ 		bzero((caddr_t)ioaddr, ADH_SIZE);
+ 
+-		header.magic = APPLEDOUBLE_MAGIC;
+-		header.version = APPLEDOUBLE_VERSION;
+-		header.count = 2;
+-		header.entries[0].entryID = APPLEDOUBLE_FINDERINFO;
+-		header.entries[0].offset = offsetof(apple_double_header_t, finfo);
+-		header.entries[0].length = 32;
+-		header.entries[1].entryID = APPLEDOUBLE_RESFORK;
+-		header.entries[1].offset = ADH_SIZE;
+-		header.entries[1].length = ip->i_size - ADH_SIZE;
+-		header.finfo.fdType = ip->i_FileType;
+-		header.finfo.fdCreator = ip->i_Creator;
+-		header.finfo.fdFlags = ip->i_FinderFlags;
+-		header.finfo.fdLocation.v = -1;
+-		header.finfo.fdLocation.h = -1;
+-		header.finfo.fdReserved = 0;
++		cd9660_adh(ip, &header);
+ 
+ 		bcopy((caddr_t)&header, (caddr_t)ioaddr, sizeof(apple_double_header_t));
+ 
+ 		kret = ubc_upl_unmap(pl);
+ 		if (kret != KERN_SUCCESS)
+-			panic("cd9660_xa_pagein: ubc_upl_unmap error = %d", kret);
++			panic("cd9660_pagein: ubc_upl_unmap error = %d", kret);
+ 
+ 		if ((flags & UPL_NOCOMMIT) == 0) {
+-			ubc_upl_commit_range(pl, pl_offset, size, UPL_COMMIT_FREE_ON_EMPTY);
++			ubc_upl_commit_range(pl, pl_offset, ADH_SIZE, UPL_COMMIT_FREE_ON_EMPTY);
+ 		}
+-	} else {
++		pl_offset += ADH_SIZE;
++		f_offset += ADH_SIZE;
++		size -= ADH_SIZE;
++	}
++	if (size > 0) {
+ 		/* check pageouts are for reg file only  and ubc info is present*/
+ 		error = cluster_pagein(vp, pl, pl_offset, f_offset, size,
+ 				       (off_t)ip->i_size, flags);
+@@ -877,7 +814,7 @@ cd9660_rmdir(struct vnop_rmdir_args *ap)
+ /*
+  * Make a RIFF file header for a CD-ROM XA media file.
+  */
+-__private_extern__ void
++__private_extern__ int
+ cd9660_xa_init(struct iso_node *ip, struct iso_directory_record *isodir)
+ {
+ 	uint32_t sectors;
+@@ -886,11 +823,13 @@ cd9660_xa_init(struct iso_node *ip, struct iso_directory_record *isodir)
+ 	char *cdxa;
+ 	
+ 	MALLOC(header, struct riff_header *, sizeof(struct riff_header), M_TEMP, M_WAITOK);
++	if (header == NULL)
++		return (ENOMEM);
+ 
+-	sectors = ip->i_size / 2048;
++	sectors = (uint32_t)(ip->i_size / 2048);
+ 
+ 	strncpy(header->riff, "RIFF", 4);
+-	header->fileSize = OSSwapHostToLittleInt32(sectors * CDXA_SECTOR_SIZE + sizeof(struct riff_header) - 8);
++	header->fileSize = OSSwapHostToLittleInt32((uint32_t)(sectors * CDXA_SECTOR_SIZE + sizeof(struct riff_header) - 8));
+ 	strncpy(header->cdxa, "CDXA", 4);
+ 	strncpy(header->fmt, "fmt ", 4);
+ 	header->fmtSize = OSSwapHostToLittleConstInt32(16);
+@@ -917,8 +856,9 @@ cd9660_xa_init(struct iso_node *ip, struct iso_directory_record *isodir)
+ 	 */
+ 	ip->i_devvp = ip->i_mnt->phys_devvp;
+ 
+-	ip->i_size = sectors * CDXA_SECTOR_SIZE + sizeof(struct riff_header);
++	ip->i_size = (long)sectors * CDXA_SECTOR_SIZE + sizeof(struct riff_header);
+ 	ip->i_riff = header;
++	return (0);
+ }
+ 
+ /*
+@@ -944,24 +884,24 @@ cd9660_xa_read_common(
+ 	off_t offset,
+ 	size_t amount,
+ 	caddr_t buffer,
+-	struct uio *uio)
++	uio_t uio)
+ {
+ 	struct iso_node *ip = VTOI(vp);
+ 	struct buf *bp;
+ 	off_t diff;		/* number of bytes from offset to file's EOF */
+-	daddr_t block;	/* physical disk block containing offset */
+-	off_t sect_off;	/* starting offset into current sector */
++	daddr64_t block;	/* physical disk block containing offset */
++	int sect_off;	/* starting offset into current sector */
+ 	u_int count;	/* number of bytes to transfer in current block */
+ 	int error=0;
+ 
+ 	/*
+ 	 * Copy any part of the RIFF header.
+ 	 */
+-	if (offset < sizeof(struct riff_header)) {
++	if (offset < (off_t)sizeof(struct riff_header)) {
+ 		char *p;
+ 		
+ 		p = ((char *) ip->i_riff) + offset;
+-		count = min(amount, sizeof(struct riff_header) - offset);
++		count = (u_int)MIN(amount, sizeof(struct riff_header) - offset);
+ 		if (buffer) {
+ 			bcopy(p, buffer, count);
+ 			buffer += count;
+@@ -988,21 +928,22 @@ cd9660_xa_read_common(
+ 
+ 		/* Get a block from the underlying device */
+ 		block = ip->iso_start + (offset - sizeof(struct riff_header))/CDXA_SECTOR_SIZE;
+-		error = (int)buf_bread(ip->i_devvp, (daddr64_t)((unsigned)block), CDXA_SECTOR_SIZE, NOCRED, &bp);
++		error = (int)buf_bread(ip->i_devvp, block, CDXA_SECTOR_SIZE, NOCRED, &bp);
+ 		if (error) {
+ 			buf_brelse(bp);
+ 			return error;
+ 		}
+ 		if (buf_resid(bp)) {
+ 			printf("isofs: cd9660_xa_read_common: buf_bread didn't read full sector\n");
++			buf_brelse(bp);
+ 			return EIO;
+ 		}
+ 		
+ 		/* Figure out which part of the block to copy, and copy it */
+-		sect_off = (offset - sizeof(struct riff_header)) % CDXA_SECTOR_SIZE;
+-		count = min(CDXA_SECTOR_SIZE-sect_off, amount);
++		sect_off = (int)((offset - sizeof(struct riff_header)) % CDXA_SECTOR_SIZE);
++		count = (u_int)MIN((size_t)(CDXA_SECTOR_SIZE - sect_off), amount);
+ 		if (diff < count)	/* Pin transfer amount to EOF */
+-			count = diff;
++			count = (u_int)diff;
+ 		
+ 		if (buffer) {
+ 			bcopy(CAST_DOWN(caddr_t, (buf_dataptr(bp)+sect_off)), buffer, count);
+@@ -1046,10 +987,9 @@ int
+ cd9660_xa_read(struct vnop_read_args *ap)
+ {
+ 	struct vnode *vp = ap->a_vp;
+-	register struct uio *uio = ap->a_uio;
++	register uio_t uio = ap->a_uio;
+ 	register struct iso_node *ip = VTOI(vp);
+-	off_t offset = uio->uio_offset;
+-	// LP64todo - fix this!
++	off_t offset = uio_offset(uio);
+ 	size_t size = uio_resid(uio);
+ 
+ 	/* Check for some obvious parameter problems */
+@@ -1061,7 +1001,7 @@ cd9660_xa_read(struct vnop_read_args *ap)
+ 		return 0;
+ 
+ 	/* Pin the size of the read to the file's EOF */
+-	if (offset + size > ip->i_size)
++	if (size > (size_t)(ip->i_size - offset))
+ 		size = ip->i_size - offset;
+ 
+ 	return cd9660_xa_read_common(vp, offset, size, NULL, uio);
+@@ -1080,7 +1020,7 @@ cd9660_xa_pagein(struct vnop_pagein_args *ap)
+ 	upl_t pl = ap->a_pl;
+ 	size_t size= ap->a_size;
+ 	off_t f_offset = ap->a_f_offset;
+-	vm_offset_t pl_offset = ap->a_pl_offset;
++	upl_offset_t pl_offset = ap->a_pl_offset;
+ 	int flags  = ap->a_flags;
+ 	register struct iso_node *ip = VTOI(vp);
+ 	int error;
+@@ -1088,7 +1028,7 @@ cd9660_xa_pagein(struct vnop_pagein_args *ap)
+     vm_offset_t ioaddr;
+ 
+ 	if (size <= 0)
+-		panic("cd9660_xa_pagein: size = %d", size);
++		panic("cd9660_xa_pagein: size = %ld", (long)size);
+ 
+ 	kret = ubc_upl_map(pl, &ioaddr);
+ 	if (kret != KERN_SUCCESS)
+@@ -1097,7 +1037,9 @@ cd9660_xa_pagein(struct vnop_pagein_args *ap)
+ 	ioaddr += pl_offset;
+ 
+ 	/* Make sure pagein doesn't extend past EOF */
+-	if (f_offset + size > ip->i_size)
++	if (f_offset >= ip->i_size)
++		size = 0;
++	else if (size > (size_t)(ip->i_size - f_offset))
+ 		size = ip->i_size - f_offset;	/* pin size to EOF */
+ 
+ 	/* Read the data in using the underlying device */
+@@ -1114,9 +1056,9 @@ cd9660_xa_pagein(struct vnop_pagein_args *ap)
+ 	if ((flags & UPL_NOCOMMIT) == 0)
+ 	{
+ 		if (error)
+-			ubc_upl_abort_range(pl, pl_offset, ap->a_size, UPL_ABORT_FREE_ON_EMPTY);
++			ubc_upl_abort_range(pl, pl_offset, (upl_size_t)ap->a_size, UPL_ABORT_FREE_ON_EMPTY);
+ 		else
+-			ubc_upl_commit_range(pl, pl_offset, ap->a_size, UPL_COMMIT_FREE_ON_EMPTY);
++			ubc_upl_commit_range(pl, pl_offset, (upl_size_t)ap->a_size, UPL_COMMIT_FREE_ON_EMPTY);
+ 	}
+ 	
+ 	return error;
+--- a/bsd/isofs/cd9660/iso.h
++++ b/bsd/isofs/cd9660/iso.h
+@@ -127,8 +127,8 @@ struct iso_volume_descriptor {
+ #define		EXTFNDRINFOSIZE		16
+ 
+ struct finder_info {
+-	unsigned long		fdType;
+-	unsigned long		fdCreator;
++	u_int32_t		fdType;
++	u_int32_t		fdCreator;
+ 	unsigned short		fdFlags;
+ 	struct {
+ 	    short	v;		/* file's location */
+@@ -299,7 +299,7 @@ struct iso_mnt {
+ #define VFSTOISOFS(mp)	((struct iso_mnt *)(vfs_fsprivate(mp)))
+ 
+ #define blkoff(imp, loc)	((loc) & (imp)->im_bmask)
+-#define lblktosize(imp, blk)	((blk) << (imp)->im_bshift)
++#define lblktosize(imp, blk)	((off_t)(blk) << (imp)->im_bshift)
+ #define lblkno(imp, loc)	((loc) >> (imp)->im_bshift)
+ #define blksize(imp, ip, lbn)	((imp)->logical_block_size)
+ 
+@@ -322,8 +322,8 @@ int cd9660_hashinit(void);
+ int cd9660_mountroot(mount_t, vnode_t, vfs_context_t); 
+ int cd9660_sysctl(int *, u_int, user_addr_t, size_t *, user_addr_t, size_t, vfs_context_t);
+ 
+-int cd9660_vget_internal(mount_t, ino_t, vnode_t *, vnode_t, struct componentname *,
+-			 int, struct iso_directory_record *, proc_t);
++int cd9660_vget_internal(mount_t, ino64_t, vnode_t *, vnode_t, struct componentname *,
++			 int, struct iso_directory_record *);
+ 
+ extern int (**cd9660_vnodeop_p)(void *);
+ extern int (**cd9660_specop_p)(void *);
+--- a/bsd/isofs/cd9660/iso_rrip.h
++++ b/bsd/isofs/cd9660/iso_rrip.h
+@@ -98,7 +98,7 @@ typedef struct {
+ 	off_t		iso_ce_off;	/* offset of continuation area */
+ 	int		iso_ce_len;	/* length of continuation area */
+ 	struct iso_mnt	*imp;		/* mount structure */
+-	ino_t		*inump;		/* inode number pointer */
++	ino64_t		*inump;		/* inode number pointer */
+ 	char		*outbuf;	/* name/symbolic link output area */
+ 	u_short		*outlen;	/* length of above */
+ 	u_short		maxlen;		/* maximum length of above */
+@@ -109,7 +109,7 @@ int cd9660_rrip_analyze(struct iso_directory_record *isodir,
+ 			    struct iso_node *inop, struct iso_mnt *imp);
+ int cd9660_rrip_getname(struct iso_directory_record *isodir,
+ 			    char *outbuf, u_short *outlen,
+-			    ino_t *inump, struct iso_mnt *imp);
++			    ino64_t *inump, struct iso_mnt *imp);
+ int cd9660_rrip_getsymname(struct iso_directory_record *isodir,
+ 			       char *outbuf, u_short *outlen,
+ 			       struct iso_mnt *imp);

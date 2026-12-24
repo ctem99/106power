@@ -13,7 +13,10 @@
  * it. When a request fails, the disk gives up all it has: the port is reset and each of them is run once more by itself, so that only
  * the one the disk cannot do gets an error. A request that is not answered in TICKS ticks of the timer is treated as a failed one.
  *
- * Not here: ATAPI drives, port multipliers, disks that come or go while the system runs, disks without 48-bit addresses, sleep.
+ * A drive for discs takes SCSI commands in packets. It gets a class of its own, org_106power_PowerNVAHCIPacket, which moves one such
+ * command at a time and knows nothing of what it means; that is the SCSI family's, which reaches it through the driver PowerNVATAPI.
+ *
+ * Not here: port multipliers, disks that come or go while the system runs, disks without 48-bit addresses, sleep.
  */
 #include "PowerNVAHCI.h"
 
@@ -49,17 +52,21 @@ enum {
 };
 enum {
     MAX_BYTES = 1984 * 1024,            /* in one request: 497 pages at most, so its pieces always fit */
+    PACKET = 0x40,                      /* in a command table: the packet's command */
+    SMALL = TABLES + TABLE, SMALL_BYTES = 4096, /* the data of a packet's short answer, for a port with one command table */
+    PACKET_SHARED = SMALL + SMALL_BYTES,
     MAX_PIECE = 4 * 1024 * 1024,        /* the 22 bits of a piece's length */
     PERIOD = 5000, TICKS = 7            /* 30 s at least */
 };
 /* the ATA commands and what IDENTIFY DEVICE says, ATA/ATAPI-8 ACS */
 enum {
     READ_DMA_EXT = 0x25, WRITE_DMA_EXT = 0x35, WRITE_DMA_FUA_EXT = 0x3d, READ_FPDMA_QUEUED = 0x60, WRITE_FPDMA_QUEUED = 0x61,
-    FLUSH_CACHE_EXT = 0xea, IDENTIFY_DEVICE = 0xec
+    FLUSH_CACHE_EXT = 0xea, IDENTIFY_DEVICE = 0xec, PACKET_COMMAND = 0xa0, IDENTIFY_PACKET_DEVICE = 0xa1
 };
 #define STOPPED (AHCI_PREG_IS_TFES | AHCI_PREG_IS_HBFS | AHCI_PREG_IS_HBDS | AHCI_PREG_IS_IFS)
 #define WANTED (STOPPED | AHCI_PREG_IS_SDBS | AHCI_PREG_IS_DHRS | AHCI_PREG_IS_PSS)
 #define SIGNATURE_DISK 0x00000101
+#define SIGNATURE_PACKET 0xeb140101
 
 /* the memory's order: what was written to memory before it is there before a register is, what a register said before memory is read */
 static inline void barrier(void)
@@ -120,6 +127,8 @@ bool org_106power_PowerNVAHCI::interrupt(OSObject *owner, IOFilterInterruptEvent
         port = __builtin_ctz(left);
         if (self->disks[port])
             self->disks[port]->interrupt();
+        else if (self->packets[port])
+            self->packets[port]->interrupt();
     }
     OSWriteLittleInt32(self->registers, AHCI_REG_IS, ports);
     OSSynchronizeIO();
@@ -129,7 +138,7 @@ bool org_106power_PowerNVAHCI::interrupt(OSObject *owner, IOFilterInterruptEvent
 bool org_106power_PowerNVAHCI::start(IOService *provider)
 {
     UInt32 there, left;
-    int port, found = 0;
+    int port, found = 0, drives = 0;
 
     if (!super::start(provider) || !(card = OSDynamicCast(IOPCIDevice, provider)))
         return false;
@@ -156,6 +165,9 @@ bool org_106power_PowerNVAHCI::start(IOService *provider)
         port = __builtin_ctz(left);
         disks[port] = org_106power_PowerNVAHCIDisk::atPort(this, port);
         found += disks[port] != 0;
+        if (!disks[port])
+            packets[port] = org_106power_PowerNVAHCIPacket::atPort(this, port);
+        drives += packets[port] != 0;
     }
     OSWriteLittleInt32(registers, AHCI_REG_IS, 0xffffffff);
     OSWriteLittleInt32(registers, AHCI_REG_GHC, AHCI_REG_GHC_AE | AHCI_REG_GHC_IE);
@@ -163,9 +175,14 @@ bool org_106power_PowerNVAHCI::start(IOService *provider)
     source->enable();
     IOLog(NAME "%s: %d of %d ports with a disk, %d commands%s, addresses of %d bits\n", card->getName(), found, bits(there),
           (int)AHCI_REG_CAP_NCS(can), can & AHCI_REG_CAP_SNCQ ? " queued" : "", can & AHCI_REG_CAP_S64A ? 64 : 32);
-    for (port = 0; port < PORTS; port++)
+    if (drives)
+        IOLog(NAME "%s: %d ports with a drive for packets\n", card->getName(), drives);
+    for (port = 0; port < PORTS; port++) {
         if (disks[port])
             disks[port]->registerService();
+        if (packets[port])
+            packets[port]->registerService();
+    }
     registerService();
     return true;
 }
@@ -178,9 +195,12 @@ void org_106power_PowerNVAHCI::free(void)
             workLoop->removeEventSource(source);
         source->release();
     }
-    for (int port = 0; port < PORTS; port++)
+    for (int port = 0; port < PORTS; port++) {
         if (disks[port])
             disks[port]->release();
+        if (packets[port])
+            packets[port]->release();
+    }
     if (workLoop)
         workLoop->release();
     if (mapper)
@@ -190,6 +210,142 @@ void org_106power_PowerNVAHCI::free(void)
     if (card)
         card->release();
     super::free();
+}
+
+bool AHCIPort::until(UInt32 at, UInt32 mask, UInt32 value, UInt32 milliseconds)
+{
+    UInt32 i;
+
+    for (i = 0; (get(at) & mask) != value; i++) {
+        if (i == milliseconds)
+            return false;
+        IOSleep(1);
+    }
+    return true;
+}
+
+bool AHCIPort::stopPort(void)
+{
+    set(AHCI_PREG_CMD, get(AHCI_PREG_CMD) & ~(AHCI_PREG_CMD_ICC | AHCI_PREG_CMD_ST));
+    return until(AHCI_PREG_CMD, AHCI_PREG_CMD_CR, 0, 500);
+}
+
+/* after a reset, when the disk has said what it is */
+bool AHCIPort::startPort(void)
+{
+    set(AHCI_PREG_SERR, 0xffffffff);
+    if (!until(AHCI_PREG_TFD, AHCI_PREG_TFD_STS_BSY | AHCI_PREG_TFD_STS_DRQ, 0, 30000))
+        return false;
+    set(AHCI_PREG_IS, 0xffffffff);
+    set(AHCI_PREG_CMD, (get(AHCI_PREG_CMD) & ~AHCI_PREG_CMD_ICC) | AHCI_PREG_CMD_ST);
+    return true;
+}
+
+/* the link anew, which also ends whatever the disk was doing */
+bool AHCIPort::resetPort(void)
+{
+    stopPort();
+    set(AHCI_PREG_SCTL, AHCI_PREG_SCTL_IPM_DISABLED | AHCI_PREG_SCTL_DET_INIT);
+    IOSleep(2);
+    set(AHCI_PREG_SCTL, AHCI_PREG_SCTL_IPM_DISABLED);
+    return until(AHCI_PREG_SSTS, AHCI_PREG_SSTS_DET, AHCI_PREG_SSTS_DET_DEV, 1000) && startPort();
+}
+
+/* one command with the port's interrupts off and nothing else running */
+bool AHCIPort::runAlone(int slot, UInt32 milliseconds)
+{
+    UInt32 i;
+
+    set(AHCI_PREG_IS, 0xffffffff);
+    barrier();
+    set(AHCI_PREG_CI, 1U << slot);
+    for (i = 0; get(AHCI_PREG_CI) & 1U << slot; i++) {
+        if (i == milliseconds || (get(AHCI_PREG_IS) & STOPPED))
+            return false;
+        IOSleep(1);
+    }
+    barrier();
+    return !(get(AHCI_PREG_IS) & STOPPED) && !(get(AHCI_PREG_TFD) & AHCI_PREG_TFD_STS_ERR);
+}
+
+/* takes the port for its caller: gives it `bytes` of memory and starts it. False: nothing is at the port, or it does not get ready */
+bool AHCIPort::connect(org_106power_PowerNVAHCI *itsController, int itsPort, UInt32 bytes)
+{
+    IODMACommand::Segment64 piece;
+    UInt64 done = 0;
+    UInt32 count = 1;
+
+    controller = itsController;
+    port = itsPort;
+    registers = controller->registers + AHCI_PORT_REGION(port);
+    set(AHCI_PREG_IE, 0);
+    /* the power management of the link is off: it costs time at each request after a pause */
+    set(AHCI_PREG_SCTL, AHCI_PREG_SCTL_IPM_DISABLED);
+    set(AHCI_PREG_CMD, (get(AHCI_PREG_CMD) & ~AHCI_PREG_CMD_ICC) | AHCI_PREG_CMD_ICC_ACTIVE | AHCI_PREG_CMD_SUD | AHCI_PREG_CMD_POD);
+    if (!until(AHCI_PREG_SSTS, AHCI_PREG_SSTS_DET, AHCI_PREG_SSTS_DET_DEV, 100))
+        return false;
+
+    /* one piece of real memory: a command table is longer than a page, and QEMU refuses a list of pieces that is not in one */
+    shared = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 4096);
+    sharedMap = controller->command(true);
+    if (!shared || !sharedMap || sharedMap->setMemoryDescriptor(shared) != kIOReturnSuccess ||
+        sharedMap->genIOVMSegments(&done, &piece, &count) != kIOReturnSuccess || count != 1 || piece.fLength != bytes) {
+        IOLog(NAME "port %d: no memory the controller can use\n", port);
+        return false;
+    }
+    structures = (UInt8 *)shared->getBytesNoCopy();
+    structuresBus = piece.fIOVMAddr;
+    bzero(structures, bytes);
+    set(AHCI_PREG_CLB, (UInt32)(structuresBus + LIST));
+    set(AHCI_PREG_CLBU, 0);
+    set(AHCI_PREG_FB, (UInt32)(structuresBus + RECEIVED));
+    set(AHCI_PREG_FBU, 0);
+    barrier();
+    set(AHCI_PREG_CMD, (get(AHCI_PREG_CMD) & ~AHCI_PREG_CMD_ICC) | AHCI_PREG_CMD_FRE);
+    if (!startPort()) {
+        IOLog(NAME "port %d: a device that does not get ready\n", port);
+        return false;
+    }
+    return true;
+}
+
+/* the port and the controller's hold of the memory, when nothing runs any more */
+void AHCIPort::disconnect(void)
+{
+    if (registers && shared) {
+        set(AHCI_PREG_IE, 0);
+        stopPort();
+        set(AHCI_PREG_CMD, get(AHCI_PREG_CMD) & ~(AHCI_PREG_CMD_ICC | AHCI_PREG_CMD_FRE));
+        until(AHCI_PREG_CMD, AHCI_PREG_CMD_FR, 0, 500);
+    }
+    if (sharedMap) {
+        sharedMap->clearMemoryDescriptor();
+        sharedMap->release();
+        sharedMap = 0;
+    }
+    if (shared) {
+        shared->release();
+        shared = 0;
+    }
+}
+
+/* the 512 bytes in which the device says what it is, to IDENTITY */
+bool AHCIPort::ask(UInt8 question)
+{
+    UInt8 *fis = structures + TABLES;
+
+    fis[0] = 0x27;
+    fis[1] = 0x80;
+    fis[2] = question;
+    OSWriteLittleInt64(fis, TABLE_LIST, structuresBus + IDENTITY);
+    OSWriteLittleInt32(fis, TABLE_LIST + 12, 512 - 1);
+    OSWriteLittleInt32(structures, LIST, 1 << 16 | 5);
+    OSWriteLittleInt32(structures, LIST + 4, 0);
+    OSWriteLittleInt64(structures, LIST + 8, structuresBus + TABLES);
+    if (runAlone(0, 30000))
+        return true;
+    IOLog(NAME "port %d: the device does not say what it is, status 0x%x\n", port, (unsigned int)get(AHCI_PREG_TFD));
+    return false;
 }
 
 #undef super
@@ -211,91 +367,20 @@ org_106power_PowerNVAHCIDisk *org_106power_PowerNVAHCIDisk::atPort(org_106power_
     return 0;
 }
 
-bool org_106power_PowerNVAHCIDisk::until(UInt32 at, UInt32 mask, UInt32 value, UInt32 milliseconds)
-{
-    UInt32 i;
-
-    for (i = 0; (get(at) & mask) != value; i++) {
-        if (i == milliseconds)
-            return false;
-        IOSleep(1);
-    }
-    return true;
-}
-
-bool org_106power_PowerNVAHCIDisk::stopPort(void)
-{
-    set(AHCI_PREG_CMD, get(AHCI_PREG_CMD) & ~(AHCI_PREG_CMD_ICC | AHCI_PREG_CMD_ST));
-    return until(AHCI_PREG_CMD, AHCI_PREG_CMD_CR, 0, 500);
-}
-
-/* after a reset, when the disk has said what it is */
-bool org_106power_PowerNVAHCIDisk::startPort(void)
-{
-    set(AHCI_PREG_SERR, 0xffffffff);
-    if (!until(AHCI_PREG_TFD, AHCI_PREG_TFD_STS_BSY | AHCI_PREG_TFD_STS_DRQ, 0, 30000))
-        return false;
-    set(AHCI_PREG_IS, 0xffffffff);
-    set(AHCI_PREG_CMD, (get(AHCI_PREG_CMD) & ~AHCI_PREG_CMD_ICC) | AHCI_PREG_CMD_ST);
-    return true;
-}
-
-/* the link anew, which also ends whatever the disk was doing */
-bool org_106power_PowerNVAHCIDisk::resetPort(void)
-{
-    stopPort();
-    set(AHCI_PREG_SCTL, AHCI_PREG_SCTL_IPM_DISABLED | AHCI_PREG_SCTL_DET_INIT);
-    IOSleep(2);
-    set(AHCI_PREG_SCTL, AHCI_PREG_SCTL_IPM_DISABLED);
-    return until(AHCI_PREG_SSTS, AHCI_PREG_SSTS_DET, AHCI_PREG_SSTS_DET_DEV, 1000) && startPort();
-}
-
 bool org_106power_PowerNVAHCIDisk::prepare(org_106power_PowerNVAHCI *itsController, int itsPort)
 {
-    IODMACommand::Segment64 piece;
-    UInt64 done = 0;
-    UInt32 count = 1;
     int slot;
 
-    controller = itsController;
-    port = itsPort;
-    registers = controller->registers + AHCI_PORT_REGION(port);
     last = &first;
     repairing = true;                   /* until interrupts are on */
-    set(AHCI_PREG_IE, 0);
-    /* the power management of the link is off: it costs time at each request after a pause */
-    set(AHCI_PREG_SCTL, AHCI_PREG_SCTL_IPM_DISABLED);
-    set(AHCI_PREG_CMD, (get(AHCI_PREG_CMD) & ~AHCI_PREG_CMD_ICC) | AHCI_PREG_CMD_ICC_ACTIVE | AHCI_PREG_CMD_SUD | AHCI_PREG_CMD_POD);
-    if (!until(AHCI_PREG_SSTS, AHCI_PREG_SSTS_DET, AHCI_PREG_SSTS_DET_DEV, 100))
+    if (!(lock = IOSimpleLockAlloc()) || !connect(itsController, itsPort, SHARED))
         return false;
-
-    lock = IOSimpleLockAlloc();
-    /* one piece of real memory: a command table is longer than a page, and QEMU refuses a list of pieces that is not in one */
-    shared = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryPhysicallyContiguous, SHARED, 4096);
-    sharedMap = controller->command(true);
-    if (!lock || !shared || !sharedMap || sharedMap->setMemoryDescriptor(shared) != kIOReturnSuccess ||
-        sharedMap->genIOVMSegments(&done, &piece, &count) != kIOReturnSuccess || count != 1 || piece.fLength != SHARED) {
-        IOLog(NAME "port %d: no memory the controller can use\n", port);
-        return false;
-    }
-    structures = (UInt8 *)shared->getBytesNoCopy();
-    structuresBus = piece.fIOVMAddr;
-    bzero(structures, SHARED);
     for (slot = 0; slot < SLOTS; slot++)
         if (!(commands[slot] = controller->command(false)))
             return false;
-    set(AHCI_PREG_CLB, (UInt32)(structuresBus + LIST));
-    set(AHCI_PREG_CLBU, 0);
-    set(AHCI_PREG_FB, (UInt32)(structuresBus + RECEIVED));
-    set(AHCI_PREG_FBU, 0);
-    barrier();
-    set(AHCI_PREG_CMD, (get(AHCI_PREG_CMD) & ~AHCI_PREG_CMD_ICC) | AHCI_PREG_CMD_FRE);
-    if (!startPort()) {
-        IOLog(NAME "port %d: a device that does not get ready\n", port);
-        return false;
-    }
     if (get(AHCI_PREG_SIG) != SIGNATURE_DISK) {
-        IOLog(NAME "port %d: no disk but a device of signature 0x%08x, left alone\n", port, (unsigned int)get(AHCI_PREG_SIG));
+        if (get(AHCI_PREG_SIG) != SIGNATURE_PACKET)
+            IOLog(NAME "port %d: no disk but a device of signature 0x%08x, left alone\n", port, (unsigned int)get(AHCI_PREG_SIG));
         stopPort();
         return false;
     }
@@ -336,22 +421,11 @@ static void text(char *to, const UInt8 *identity, int word, int words)
 
 bool org_106power_PowerNVAHCIDisk::identify(void)
 {
-    UInt8 *fis = structures + TABLES;
     const UInt8 *is = structures + IDENTITY;
     UInt32 depth;
 
-    fis[0] = 0x27;
-    fis[1] = 0x80;
-    fis[2] = IDENTIFY_DEVICE;
-    OSWriteLittleInt64(fis, TABLE_LIST, structuresBus + IDENTITY);
-    OSWriteLittleInt32(fis, TABLE_LIST + 12, 512 - 1);
-    OSWriteLittleInt32(structures, LIST, 1 << 16 | 5);
-    OSWriteLittleInt32(structures, LIST + 4, 0);
-    OSWriteLittleInt64(structures, LIST + 8, structuresBus + TABLES);
-    if (!runAlone(0, 30000)) {
-        IOLog(NAME "port %d: the disk does not say what it is, status 0x%x\n", port, (unsigned int)get(AHCI_PREG_TFD));
+    if (!ask(IDENTIFY_DEVICE))
         return false;
-    }
 #define WORD(n) OSReadLittleInt16(is, 2 * (n))
     if (!(WORD(83) & 1 << 10)) {
         IOLog(NAME "port %d: a disk without 48-bit addresses, left alone\n", port);
@@ -423,12 +497,7 @@ void org_106power_PowerNVAHCIDisk::describe(void)
 
 void org_106power_PowerNVAHCIDisk::free(void)
 {
-    if (registers && shared) {
-        set(AHCI_PREG_IE, 0);
-        stopPort();
-        set(AHCI_PREG_CMD, get(AHCI_PREG_CMD) & ~(AHCI_PREG_CMD_ICC | AHCI_PREG_CMD_FRE));
-        until(AHCI_PREG_CMD, AHCI_PREG_CMD_FR, 0, 500);
-    }
+    disconnect();
     if (timer) {
         timer->cancelTimeout();
         if (workLoop)
@@ -445,12 +514,6 @@ void org_106power_PowerNVAHCIDisk::free(void)
     for (int slot = 0; slot < SLOTS; slot++)
         if (commands[slot])
             commands[slot]->release();
-    if (sharedMap) {
-        sharedMap->clearMemoryDescriptor();
-        sharedMap->release();
-    }
-    if (shared)
-        shared->release();
     if (lock)
         IOSimpleLockFree(lock);
     super::free();
@@ -548,23 +611,6 @@ void org_106power_PowerNVAHCIDisk::issue(int slot)
     if (queued && requests[slot]->memory)
         set(AHCI_PREG_SACT, 1U << slot);
     set(AHCI_PREG_CI, 1U << slot);
-}
-
-/* one command with the port's interrupts off and nothing else running */
-bool org_106power_PowerNVAHCIDisk::runAlone(int slot, UInt32 milliseconds)
-{
-    UInt32 i;
-
-    set(AHCI_PREG_IS, 0xffffffff);
-    barrier();
-    set(AHCI_PREG_CI, 1U << slot);
-    for (i = 0; get(AHCI_PREG_CI) & 1U << slot; i++) {
-        if (i == milliseconds || (get(AHCI_PREG_IS) & STOPPED))
-            return false;
-        IOSleep(1);
-    }
-    barrier();
-    return !(get(AHCI_PREG_IS) & STOPPED) && !(get(AHCI_PREG_TFD) & AHCI_PREG_TFD_STS_ERR);
 }
 
 IOReturn org_106power_PowerNVAHCIDisk::add(IOMemoryDescriptor *memory, UInt64 block, UInt64 count, bool toMedium,
@@ -863,4 +909,267 @@ IOReturn org_106power_PowerNVAHCIDisk::doSynchronizeCache(void)
     }
     IOLockFree(waiter.lock);
     return status;
+}
+
+#undef super
+#define super IOService
+OSDefineMetaClassAndStructors(org_106power_PowerNVAHCIPacket, IOService)
+
+/* the port's drive, or none; what is at the port has said so after the disk's driver has started it */
+org_106power_PowerNVAHCIPacket *org_106power_PowerNVAHCIPacket::atPort(org_106power_PowerNVAHCI *controller, int port)
+{
+    volatile UInt8 *registers = controller->registers + AHCI_PORT_REGION(port);
+    org_106power_PowerNVAHCIPacket *drive;
+
+    if ((OSReadLittleInt32(registers, AHCI_PREG_SSTS) & AHCI_PREG_SSTS_DET) != AHCI_PREG_SSTS_DET_DEV ||
+        OSReadLittleInt32(registers, AHCI_PREG_SIG) != SIGNATURE_PACKET)
+        return 0;
+    drive = new org_106power_PowerNVAHCIPacket;
+    if (drive && drive->init(0) && drive->prepare(controller, port) && drive->attach(controller)) {
+        if (drive->start(controller))
+            return drive;
+        drive->detach(controller);
+    }
+    if (drive)
+        drive->release();
+    return 0;
+}
+
+bool org_106power_PowerNVAHCIPacket::prepare(org_106power_PowerNVAHCI *itsController, int itsPort)
+{
+    if (!connect(itsController, itsPort, PACKET_SHARED) || !ask(IDENTIFY_PACKET_DEVICE))
+        return false;
+    packetLength = structures[IDENTITY] & 3 ? 16 : 12;
+    mapping = controller->command(false);
+    workLoop = IOWorkLoop::workLoop();
+    source = IOInterruptEventSource::interruptEventSource(this, work);
+    timer = IOTimerEventSource::timerEventSource(this, tick);
+    lock = IOSimpleLockAlloc();
+    if (!lock || !mapping || !workLoop || !source || !timer || workLoop->addEventSource(source) != kIOReturnSuccess ||
+        workLoop->addEventSource(timer) != kIOReturnSuccess)
+        return false;
+    source->enable();
+    describe();
+    set(AHCI_PREG_IS, 0xffffffff);
+    set(AHCI_PREG_IE, WANTED);
+    return true;
+}
+
+/* for the registry: the cable, and the limits of a command, which the storage families look for */
+void org_106power_PowerNVAHCIPacket::describe(void)
+{
+    const UInt8 *is = structures + IDENTITY;
+    OSDictionary *link = OSDictionary::withCapacity(2);
+    static const struct { const char *key; UInt64 value; } limits[] = {
+        { kIOMaximumSegmentCountReadKey, PIECES }, { kIOMaximumSegmentCountWriteKey, PIECES },
+        { kIOMaximumSegmentByteCountReadKey, MAX_PIECE }, { kIOMaximumSegmentByteCountWriteKey, MAX_PIECE },
+        { kIOMinimumSegmentAlignmentByteCountKey, 2 }, { kIOMaximumSegmentAddressableBitCountKey, 64 },
+    };
+    char product[41], revision[9];
+    unsigned int i;
+
+    text(revision, is, 23, 4);
+    text(product, is, 27, 20);
+    IOLog(NAME "port %d: %s, revision %s, takes packets of %d bytes\n", port, product, revision, (int)packetLength);
+    setProperty("Product Name", product);
+    setProperty("Port", port, 32);
+    for (i = 0; i < sizeof(limits) / sizeof(limits[0]); i++)
+        setProperty(limits[i].key, limits[i].value, 64);
+    if (link) {
+        OSString *type = OSString::withCString(kIOPropertyPhysicalInterconnectTypeSerialATA);
+        OSString *place = OSString::withCString(kIOPropertyInternalKey);
+
+        if (type) {
+            link->setObject(kIOPropertyPhysicalInterconnectTypeKey, type);
+            type->release();
+        }
+        if (place) {
+            link->setObject(kIOPropertyPhysicalInterconnectLocationKey, place);
+            place->release();
+        }
+        setProperty(kIOPropertyProtocolCharacteristicsKey, link);
+        link->release();
+    }
+}
+
+void org_106power_PowerNVAHCIPacket::free(void)
+{
+    disconnect();
+    if (timer) {
+        timer->cancelTimeout();
+        if (workLoop)
+            workLoop->removeEventSource(timer);
+        timer->release();
+    }
+    if (source) {
+        if (workLoop)
+            workLoop->removeEventSource(source);
+        source->release();
+    }
+    if (workLoop)
+        workLoop->release();
+    if (mapping)
+        mapping->release();
+    if (lock)
+        IOSimpleLockFree(lock);
+    super::free();
+}
+
+UInt32 org_106power_PowerNVAHCIPacket::longest(void) const
+{
+    return MAX_BYTES;
+}
+
+/* the command's table and header. Short data go through the shared memory, which takes any address and any length */
+bool org_106power_PowerNVAHCIPacket::build(void)
+{
+    UInt8 *table = structures + TABLES;
+    IODMACommand::Segment64 pieces[32];
+    UInt64 done = 0;
+    UInt32 count, all = 0, i;
+
+    if (command.length > packetLength || (command.count && !command.memory) || command.count > MAX_BYTES)
+        return false;
+    if (command.count && command.count <= SMALL_BYTES) {
+        if (command.write && command.memory->readBytes(command.offset, structures + SMALL, command.count) != command.count)
+            return false;
+        OSWriteLittleInt64(table, TABLE_LIST, structuresBus + SMALL);
+        OSWriteLittleInt32(table, TABLE_LIST + 8, 0);
+        OSWriteLittleInt32(table, TABLE_LIST + 12, (UInt32)((command.count + 1) & ~1ULL) - 1);
+        all = 1;
+    } else if (command.count) {
+        if ((command.count & 1) || mapping->setMemoryDescriptor(command.memory, false) != kIOReturnSuccess)
+            return false;
+        if (mapping->prepare(command.offset, command.count) != kIOReturnSuccess) {
+            mapping->clearMemoryDescriptor(false);
+            return false;
+        }
+        mapped = true;
+        while (done < command.count) {
+            count = sizeof(pieces) / sizeof(pieces[0]);
+            if (mapping->genIOVMSegments(&done, pieces, &count) != kIOReturnSuccess || !count || all + count > PIECES)
+                return false;
+            for (i = 0; i < count; i++, all++) {
+                OSWriteLittleInt64(table, TABLE_LIST + 16 * all, pieces[i].fIOVMAddr);
+                OSWriteLittleInt32(table, TABLE_LIST + 16 * all + 8, 0);
+                OSWriteLittleInt32(table, TABLE_LIST + 16 * all + 12, (UInt32)pieces[i].fLength - 1);
+            }
+        }
+    }
+    bzero(table, TABLE_LIST);
+    table[0] = 0x27;
+    table[1] = 0x80;
+    table[2] = PACKET_COMMAND;
+    table[3] = 1 | (command.write ? 0 : 1 << 2);        /* the data by DMA, and which way they go */
+    table[6] = 0x20;
+    memcpy(table + PACKET, command.bytes, sizeof(command.bytes));
+    OSWriteLittleInt16(structures, LIST, 5 | AHCI_CMD_LIST_FLAG_A | (command.write ? AHCI_CMD_LIST_FLAG_W : 0));
+    OSWriteLittleInt16(structures, LIST + 2, (UInt16)all);
+    OSWriteLittleInt32(structures, LIST + 4, 0);
+    OSWriteLittleInt64(structures, LIST + 8, structuresBus + TABLES);
+    return true;
+}
+
+bool org_106power_PowerNVAHCIPacket::send(const Command *next)
+{
+    if (!OSCompareAndSwap(0, 1, &busy))
+        return false;
+    command = *next;
+    mapped = false;
+    if (!gone && build()) {
+        OSBitAndAtomic(0, &errors);
+        if (command.milliseconds)
+            timer->setTimeoutMS(command.milliseconds);
+        barrier();
+        IOSimpleLockLock(lock);
+        issued = true;
+        set(AHCI_PREG_CI, 1);
+        IOSimpleLockUnlock(lock);
+    } else {
+        barrier();
+        refused = true;
+        source->interruptOccurred(0, 0, 0);
+    }
+    return true;
+}
+
+/* on the work loop: gives the answer. The next command may come from inside it */
+void org_106power_PowerNVAHCIPacket::finish(Outcome outcome)
+{
+    Command was = command;
+    UInt64 moved = issued ? OSReadLittleInt32(structures, LIST + 4) : 0;
+
+    timer->cancelTimeout();
+    if (moved > was.count)
+        moved = was.count;
+    if (mapped) {
+        if (mapping->complete() != kIOReturnSuccess && outcome == FINE)
+            outcome = FAILED;
+        mapping->clearMemoryDescriptor(false);
+        mapped = false;
+    } else if (moved && !was.write && was.memory->writeBytes(was.offset, structures + SMALL, moved) != moved)
+        outcome = FAILED;
+    issued = refused = false;
+    barrier();
+    OSCompareAndSwap(1, 0, &busy);
+    was.answer(was.target, was.parameter, outcome, moved);
+}
+
+void org_106power_PowerNVAHCIPacket::work(bool late)
+{
+    UInt32 why, state;
+    Outcome outcome;
+    bool runs, ended;
+
+    if (refused) {
+        finish(gone ? LOST : FAILED);
+        return;
+    }
+    IOSimpleLockLock(lock);
+    runs = issued;
+    ended = runs && !(get(AHCI_PREG_CI) & 1);
+    IOSimpleLockUnlock(lock);
+    why = errors;
+    if (!runs || (!ended && !why && !late))
+        return;
+    barrier();
+    if (ended && !why) {
+        finish(FINE);
+        return;
+    }
+    state = get(AHCI_PREG_TFD);
+    if (why == AHCI_PREG_IS_TFES && (state & AHCI_PREG_TFD_STS_ERR) && !(state & (AHCI_PREG_TFD_STS_BSY | AHCI_PREG_TFD_STS_DRQ))) {
+        /* an answer of the drive, not a fault: the port goes on, and the drive keeps its sense data */
+        outcome = CHECK;
+        gone = !(stopPort() && startPort()) && !resetPort();
+    } else {
+        IOLog(NAME "port %d: packet 0x%02x %s, status 0x%x, link 0x%x\n", port, command.bytes[0], why ? "fails" : "is not answered",
+              (unsigned int)state, (unsigned int)get(AHCI_PREG_SERR));
+        outcome = why ? FAILED : LATE;
+        gone = !resetPort();
+    }
+    OSBitAndAtomic(0, &errors);
+    if (gone)
+        IOLog(NAME "port %d: the drive is lost\n", port);
+    finish(gone ? LOST : outcome);
+}
+
+void org_106power_PowerNVAHCIPacket::interrupt(void)
+{
+    UInt32 why = get(AHCI_PREG_IS);
+
+    set(AHCI_PREG_IS, why);
+    if (why & STOPPED)
+        OSBitOrAtomic(why & STOPPED, &errors);
+    source->interruptOccurred(0, 0, 0);
+}
+
+void org_106power_PowerNVAHCIPacket::work(OSObject *owner, IOInterruptEventSource *, int)
+{
+    ((org_106power_PowerNVAHCIPacket *)owner)->work(false);
+}
+
+void org_106power_PowerNVAHCIPacket::tick(OSObject *owner, IOTimerEventSource *)
+{
+    ((org_106power_PowerNVAHCIPacket *)owner)->work(true);
 }
