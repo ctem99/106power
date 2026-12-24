@@ -1,0 +1,26 @@
+A zone's element can be larger than five pages.
+zinit looked for a size of one to five pages to take at a time. For a larger element it chose one page, zalloc put pages into the
+zone in which no element had room, and went on until the zone map was full. The element of mcache has 128 bytes for each processor,
+so with more than 160 of them the kernel stopped there. It takes the element's own pages at least.
+
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 6cb8aff..67c2540 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -507,13 +507,15 @@ zinit(
+ 	else
+ #endif
+ 	{	vm_size_t best, waste; unsigned int i;
+-		best  = PAGE_SIZE;
++		best  = round_page(size);			/* An element larger than a page needs all of its pages */
+ 		waste = best % size;
+ 
+ 		for (i = 1; i <= 5; i++) {
+ 		        vm_size_t tsize, twaste;
+ 
+ 			tsize = i * PAGE_SIZE;
++			if (tsize < size)
++				continue;
+ 
+ 			if ((tsize % size) < (tsize / 100)) {
+ 			        alloc = tsize;

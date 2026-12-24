@@ -1,0 +1,157 @@
+The text for OPAL's console is in the per_proc.
+It was an array of MAX_CPUS lines in the kernel's data. In the per_proc it is there for as many processors as run, on cache lines no
+other processor writes.
+
+diff --git a/osfmk/ppc/exception.h b/osfmk/ppc/exception.h
+index 81b75ad..dc0abb7 100644
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -547,7 +547,14 @@ struct per_proc_info {
+ 	
+ 	unsigned int	ppPIR;					/* What firmware and the interrupt presenters call the thread */
+ 	unsigned int	ppSigSrc;				/* Number of the processor that sent the last signal, written while it holds MPsigpBusy */
+-	unsigned int	pprsvd0B48[302];		/* Reserved out to next page boundary */
++	unsigned int	pprsvd0B48[14];
++
++	/* B80: what the processor gives to OPAL, by its real address (ppc/opal.c); a cache line of its own */
++	unsigned long long	ppOpalLength;
++	char			ppOpalText[120];
++
++	/* C00 */
++	unsigned int	pprsvd0C00[256];		/* Reserved out to next page boundary */
+ /*								   - 1000 */
+ 
+ /*
+diff --git a/osfmk/ppc/opal.c b/osfmk/ppc/opal.c
+index f725e34..89de159 100644
+--- a/osfmk/ppc/opal.c
++++ b/osfmk/ppc/opal.c
+@@ -7,6 +7,7 @@
+ #include <ppc/proc_reg.h>
+ #include <ppc/machine_routines.h>
+ #include <kern/cpu_number.h>
++#include <kern/thread.h>
+ #include <ppc/opal.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+@@ -21,13 +22,11 @@ static int			opal_can_flush = 0;				/* OPAL_CONSOLE_FLUSH is there */
+ static volatile int	opal_stuck = 0;					/* The console did not take or send text in time */
+ 
+ /*
+- * The text and its length where OPAL reads them.  Each processor has its own, used with interrupts off, so there is no lock that
+- * a processor stopped by a panic could hold.  Static, so that their addresses are real ones, before translation is on as well.
++ * The text and its length where OPAL reads them, by their real addresses.  They are in the per_proc: each processor has its own,
++ * used with interrupts off, so there is no lock that a processor stopped by a panic could hold.
+  */
+-static struct opal_text {
+-	unsigned long long	length;
+-	char				text[120];
+-} opal_text[MAX_CPUS] __attribute__((aligned(128)));
++#define OPAL_LENGTH(real)	((real) + __builtin_offsetof(struct per_proc_info, ppOpalLength))
++#define OPAL_TEXT(real)		((real) + __builtin_offsetof(struct per_proc_info, ppOpalText))
+ 
+ #define OPAL_CONSOLE_WAIT	51200000				/* 100 ms of a POWER8's time base, 512 MHz */
+ 
+@@ -62,7 +61,7 @@ opal_init(void)
+  * service processor's console has no flush; its text goes out as OPAL polls.
+  */
+ static void
+-opal_console_drain(struct opal_text *t)
++opal_console_drain(struct per_proc_info *t, unsigned long real)
+ {
+ 	unsigned int	start = mftb();
+ 	long long		rc;
+@@ -74,9 +73,9 @@ opal_console_drain(struct opal_text *t)
+ 			continue;
+ 		}
+ 		if (rc != OPAL_SUCCESS && rc != OPAL_BUSY) {
+-			t->length = 0;
+-			if (opal_call(OPAL_POLL_EVENTS, (unsigned long)&t->length, 0, 0) != OPAL_SUCCESS
+-			    || !(t->length & OPAL_EVENT_CONSOLE_OUTPUT))
++			t->ppOpalLength = 0;
++			if (opal_call(OPAL_POLL_EVENTS, OPAL_LENGTH(real), 0, 0) != OPAL_SUCCESS
++			    || !(t->ppOpalLength & OPAL_EVENT_CONSOLE_OUTPUT))
+ 				rc = OPAL_SUCCESS;
+ 		}
+ 		if (rc == OPAL_SUCCESS) {
+@@ -93,7 +92,8 @@ opal_console_drain(struct opal_text *t)
+ void
+ opal_console_write(const char *text, unsigned int length)
+ {
+-	struct opal_text	*t;
++	struct per_proc_info	*t;
++	unsigned long		real;
+ 	unsigned int		start, i, n;
+ 	long long			rc;
+ 	boolean_t			state;
+@@ -102,19 +102,20 @@ opal_console_write(const char *text, unsigned int length)
+ 		return;
+ 
+ 	state = ml_set_interrupts_enabled(FALSE);
+-	t = &opal_text[cpu_number()];
++	t = getPerProc();
++	__asm__ volatile("mfsprg %0,0" : "=r" (real));		/* The per_proc by its real address */
+ 	start = mftb();
+ 
+ 	while (length) {
+-		n = length < sizeof (t->text) ? length : (unsigned int)sizeof (t->text);
++		n = length < sizeof (t->ppOpalText) ? length : (unsigned int)sizeof (t->ppOpalText);
+ 		for (i = 0; i < n; i++)
+-			t->text[i] = text[i];
+-		t->length = n;
+-		rc = opal_call(OPAL_CONSOLE_WRITE, 0, (unsigned long)&t->length, (unsigned long)t->text);
++			t->ppOpalText[i] = text[i];
++		t->ppOpalLength = n;
++		rc = opal_call(OPAL_CONSOLE_WRITE, 0, OPAL_LENGTH(real), OPAL_TEXT(real));
+ 		if (rc == OPAL_PARAMETER || rc == OPAL_CLOSED)	/* No such terminal, or closed */
+ 			break;
+-		if (rc == OPAL_SUCCESS && t->length) {			/* It may have taken a part */
+-			n = t->length < n ? (unsigned int)t->length : n;
++		if (rc == OPAL_SUCCESS && t->ppOpalLength) {			/* It may have taken a part */
++			n = t->ppOpalLength < n ? (unsigned int)t->ppOpalLength : n;
+ 			text += n;
+ 			length -= n;
+ 			start = mftb();
+@@ -126,7 +127,7 @@ opal_console_write(const char *text, unsigned int length)
+ 		}
+ 		(void)opal_call(OPAL_POLL_EVENTS, 0, 0, 0);		/* Full: make it send */
+ 	}
+-	opal_console_drain(t);
++	opal_console_drain(t, real);
+ 
+ 	(void)ml_set_interrupts_enabled(state);
+ }
+@@ -138,7 +139,8 @@ opal_console_write(const char *text, unsigned int length)
+ int
+ opal_console_getc(boolean_t wait)
+ {
+-	struct opal_text	*t;
++	struct per_proc_info	*t;
++	unsigned long		real;
+ 	int					c = -1;
+ 	boolean_t			state;
+ 
+@@ -147,14 +149,15 @@ opal_console_getc(boolean_t wait)
+ 
+ 	do {
+ 		state = ml_set_interrupts_enabled(FALSE);
+-		t = &opal_text[cpu_number()];
+-		t->length = 0;
+-		if (opal_call(OPAL_POLL_EVENTS, (unsigned long)&t->length, 0, 0) == OPAL_SUCCESS
+-		    && (t->length & OPAL_EVENT_CONSOLE_INPUT)) {
+-			t->length = 1;								/* A closed terminal leaves it as it is: the result comes first */
+-			if (opal_call(OPAL_CONSOLE_READ, 0, (unsigned long)&t->length, (unsigned long)t->text) == OPAL_SUCCESS
+-			    && t->length == 1)
+-				c = (unsigned char)t->text[0];
++		t = getPerProc();
++		__asm__ volatile("mfsprg %0,0" : "=r" (real));		/* The per_proc by its real address */
++		t->ppOpalLength = 0;
++		if (opal_call(OPAL_POLL_EVENTS, OPAL_LENGTH(real), 0, 0) == OPAL_SUCCESS
++		    && (t->ppOpalLength & OPAL_EVENT_CONSOLE_INPUT)) {
++			t->ppOpalLength = 1;								/* A closed terminal leaves it as it is: the result comes first */
++			if (opal_call(OPAL_CONSOLE_READ, 0, OPAL_LENGTH(real), OPAL_TEXT(real)) == OPAL_SUCCESS
++			    && t->ppOpalLength == 1)
++				c = (unsigned char)t->ppOpalText[0];
+ 		}
+ 		(void)ml_set_interrupts_enabled(state);
+ 	} while (c < 0 && wait);

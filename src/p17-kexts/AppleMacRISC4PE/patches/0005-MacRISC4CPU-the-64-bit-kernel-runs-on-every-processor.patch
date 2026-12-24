@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Wed, 23 Dec 2026 19:00:00 +0300
+Subject: [PATCH] MacRISC4CPU: the 64-bit kernel runs on every processor
+
+Built for ppc64 the driver registers and starts the thread of each processor
+node, and gives the kernel a way to signal it.  Built for ppc nothing changes:
+the 32-bit kernel starts threads the way of a 970.
+
+start() of a node other than the boot processor's only puts itself on a list.
+IOKit matches with at most 64 threads (iokit/conf/MASTER,
+CONFIG_MAX_THREADS), and processor_start waits until the processor runs, so
+drivers that started their processor in start() would take them all while the
+driver of the interrupt presenters still needs one.  A kernel thread waits for
+all nodes, puts them in the order of their numbers and starts one after the
+other.
+
+A processor starts by OPAL_START_CPU (41, skiboot include/opal-api.h) with its
+PIR and the address ml_processor_register gave.  Its signals go through its
+interrupt presenter: PowerNVXICS returns the presenter and two functions for
+it, which signalCPU can call with interrupts off and in the debugger.
+
+supports_nap is set, as machine_idle has the nap of a POWER8 in this kernel.
+---
+ MacRISC4CPU.cpp | 164 ++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ MacRISC4CPU.h   |  14 +++++
+ 2 files changed, 175 insertions(+), 3 deletions(-)
+
+diff --git a/MacRISC4CPU.cpp b/MacRISC4CPU.cpp
+index 6f14645..efef34c 100644
+--- a/MacRISC4CPU.cpp
++++ b/MacRISC4CPU.cpp
+@@ -47,14 +47,30 @@ OSDefineMetaClassAndStructors(MacRISC4CPU, IOCPU);
+ 
+ static IOCPUInterruptController *gCPUIC;
+ 
++#if __LP64__
++/*
++ * The 64-bit kernel runs on every thread of the machine.  The nodes' drivers only come together here; one kernel thread, which
++ * the boot processor's makes, registers and starts them in the order of the tree.  So none of them waits in its start(), where
++ * a few hundred would keep all the threads IOKit matches with, and the driver of the interrupt presenters, which is needed for
++ * the first signal, would never get its turn.
++ */
++#define OPAL_START_CPU	41		/* skiboot include/opal-api.h */
++
++static MacRISC4CPU * volatile gArrived;	/* a list, the last one first */
++#endif
++
+ bool MacRISC4CPU::start(IOService *provider)
+ {
++#if !__LP64__
+     kern_return_t        result;
++#endif
+     IORegistryEntry      *cpusRegEntry;
+     OSIterator           *cpusIterator;
+     OSData               *tmpData;
+     UInt32               physCPU, numCPUs, treeCPUs;
++#if !__LP64__
+     ml_processor_info_t  processor_info;
++#endif
+ 				
+     if (OSDynamicCast(MacRISC4PE, getPlatform()) == 0) return false;
+   
+@@ -77,16 +93,23 @@ bool MacRISC4CPU::start(IOService *provider)
+   
+ 	// [3775206] - The bootCPU driver inits globals for all instances (like gCPUIC) so if we're not the
+ 	// boot CPU driver we wait here for that driver to finish its initialization
++#if !__LP64__
+ 	if ((treeCPUs > 1) && !bootCPU)
+ 		// Wait for bootCPU driver to say it's up and running
+ 		(void) waitForService (resourceMatching ("BootCPU"));
++#endif
+ 
++#if __LP64__
++	/* A node for each thread of each core; how many of them run is the kernel's to say (its boot argument cpus) */
++	numCPUs = treeCPUs;
++#else
+ 	/*
+-	 * The tree has a node for each thread of each core.  Only the boot processor can be used so far: another needs OPAL
+-	 * to start it and the interrupt presenters to signal it, see startCPU and initCPU.  Their time bases need nothing
++	 * The tree has a node for each thread of each core.  The 32-bit kernel uses only the boot processor: another needs OPAL
++	 * to start it and the interrupt presenters to signal it, which the 64-bit kernel has.  Their time bases need nothing
+ 	 * here, since skiboot has brought those of all threads in step before it starts anything (hw/chiptod.c).
+ 	 */
+ 	numCPUs = 1;
++#endif
+   
+     // Get the physical CPU number from the "reg" property.
+     tmpData = OSDynamicCast(OSData, provider->getProperty("reg"));
+@@ -113,11 +136,31 @@ bool MacRISC4CPU::start(IOService *provider)
+   
+     registerService();
+ 
++#if __LP64__
++	if (!bootCPU) {
++		do
++			next = gArrived;
++		while (!OSCompareAndSwapPtr(next, this, (void * volatile *)&gArrived));
++		thread_wakeup((event_t)&gArrived);
++		return true;
++	}
++#endif
++
+ 	// necessary bootCPU initialization is done, so release other CPU drivers to do their thing
+ 	// other drivers need to be unblocked *before* we call processor_start otherwise we deadlock
+ 	if (bootCPU)
+ 		publishResource ("BootCPU", this);
+ 
++#if __LP64__
++	if (!registerAndStart())
++		return false;
++	all = treeCPUs;
++	thread_t starter;
++	if (treeCPUs > 1 && kernel_thread_start(startOthers, this, &starter) == KERN_SUCCESS)
++		thread_deallocate(starter);
++	else if (treeCPUs > 1)
++		IOLog("MacRISC4CPU: no thread to start the other processors with\n");
++#else
+     if (physCPU < numCPUs)
+     {
+         /*
+@@ -147,6 +190,7 @@ bool MacRISC4CPU::start(IOService *provider)
+ 			return false;
+ 		}
+ 	}
++#endif
+ 
+ 	if (bootCPU)
+ 		IOLog("MacRISC4CPU: processor %lu, PIR 0x%lx, runs; the tree has %lu\n", (unsigned long)physCPU, (unsigned long)pir,
+@@ -154,6 +198,100 @@ bool MacRISC4CPU::start(IOService *provider)
+     return true;
+ }
+ 
++#if __LP64__
++/* Gives the processor to the kernel and has it started, which ends when it runs and takes signals */
++bool MacRISC4CPU::registerAndStart(void)
++{
++	ml_processor_info_t  processor_info;
++	kern_return_t        result;
++
++	/* start_paddr is the kernel's choice, by the PIR; time_base_enable stays 0 as skiboot has all time bases in step */
++	bzero(&processor_info, sizeof(processor_info));
++	processor_info.cpu_id        = (cpu_id_t)this;
++	processor_info.boot_cpu      = bootCPU;
++	processor_info.supports_nap  = true;
++	processor_info.pir           = pir;
++
++	result = ml_processor_register(&processor_info, &machProcessor, &ipi_handler);
++	if (result != KERN_SUCCESS) {
++		if (bootCPU)
++			IOLog("MacRISC4CPU: the kernel does not take the boot processor: %d\n", result);
++		return false;			// one more than the kernel was told to use
++	}
++
++	// As in start: the driver of the device interrupts has to be in gCPUIC before the first of them comes
++	if (bootCPU)
++		gCPUIC->waitQuiet();
++	else if (!findSignals())
++		return false;
++
++	result = processor_start(machProcessor);
++	if (result != KERN_SUCCESS) {
++		IOLog("MacRISC4CPU: processor %lu, PIR 0x%lx, does not start: %d\n", (unsigned long)getCPUNumber(), (unsigned long)pir,
++			  result);
++		return false;
++	}
++	return true;
++}
++
++/* The presenter of this thread and how to use it, from the driver that has them, which gets the kernel's handler in exchange */
++bool MacRISC4CPU::findSignals(void)
++{
++	IOService *xics = waitForService(serviceMatching("org_106power_PowerNVXICS"));
++	void *found[3] = { 0, 0, 0 };
++
++	if (!xics || xics->callPlatformFunction("xics_signals", false, (void *)(uintptr_t)pir, (void *)ipi_handler, found, 0)
++			!= kIOReturnSuccess) {
++		IOLog("MacRISC4CPU: no signals to processor %lu, PIR 0x%lx\n", (unsigned long)getCPUNumber(), (unsigned long)pir);
++		return false;
++	}
++	openPresenter = (void (*)(void *))found[1];
++	sendSignal = (void (*)(void *))found[2];
++	presenter = found[0];
++	return true;
++}
++
++void MacRISC4CPU::startOthers(void *bootProcessor, wait_result_t)
++{
++	MacRISC4CPU *boot = (MacRISC4CPU *)bootProcessor, *list = 0, *some, *cpu, **at;
++	UInt32 count = 1, running = 1;
++
++	while (count < boot->all) {
++		assert_wait((event_t)&gArrived, THREAD_UNINT);
++		if (gArrived)
++			thread_wakeup((event_t)&gArrived);
++		thread_block(THREAD_CONTINUE_NULL);
++		do
++			some = gArrived;
++		while (!OSCompareAndSwapPtr(some, 0, (void * volatile *)&gArrived));
++		while ((cpu = some)) {
++			some = cpu->next;
++			for (at = &list; *at && (*at)->getCPUNumber() < cpu->getCPUNumber(); at = &(*at)->next)
++				;
++			cpu->next = *at;
++			*at = cpu;
++			count++;
++		}
++	}
++
++	if (boot->findSignals())
++		for (cpu = list; cpu; cpu = cpu->next)
++			if (cpu->registerAndStart())
++				running++;
++	IOLog("MacRISC4CPU: %lu of %lu processors run\n", (unsigned long)running, (unsigned long)count);
++	thread_terminate(current_thread());
++}
++
++/* signalCPU - called on this processor, also with interrupts off and in the debugger */
++void MacRISC4CPU::signalCPU(IOCPU *target)
++{
++	MacRISC4CPU *cpu = (MacRISC4CPU *)target;
++
++	if (cpu->presenter)
++		cpu->sendSignal(cpu->presenter);
++}
++#endif
++
+ /* initCPU - not called at interrupt context but must not block */
+ void MacRISC4CPU::initCPU(bool boot)
+ {
+@@ -163,7 +301,12 @@ void MacRISC4CPU::initCPU(bool boot)
+ 		else
+ 			panic ("MacRISC4CPU: gCPUIC uninitialized for CPU %lu\n", (unsigned long)getCPUNumber());
+     
+-        // Not here yet: ipi_handler as the handler of the presenter's interprocessor interrupt.  One processor gets none.
++        // The driver of the presenters has opened the boot processor's.  Its signals: findSignals, before another starts
++#if __LP64__
++		// Any other runs this itself, with interrupts off: its handler is there now, so its presenter may let them through
++		if (!bootCPU)
++			openPresenter(presenter);
++#endif
+     } 
+ 	
+     setCPUState(kIOCPUStateRunning);
+@@ -178,12 +321,27 @@ void MacRISC4CPU::quiesceCPU(void)
+ }
+ 
+ /* startCPU - not called at interrupt context */
++#if __LP64__
++kern_return_t MacRISC4CPU::startCPU(vm_offset_t start_paddr, vm_offset_t /*arg_paddr*/)
++{
++	UInt64 arguments[8] = { pir, start_paddr, 0, 0, 0, 0, 0, 0 };
++	SInt64 result = -1;
++
++	if (getPlatform()->IOService::callPlatformFunction("ml_opal_call", false, (void *)OPAL_START_CPU, arguments, &result, 0) != kIOReturnSuccess
++			|| result != 0) {
++		IOLog("MacRISC4CPU: firmware does not start PIR 0x%lx: %ld\n", (unsigned long)pir, (long)result);
++		return KERN_FAILURE;
++	}
++	return KERN_SUCCESS;
++}
++#else
+ kern_return_t MacRISC4CPU::startCPU(vm_offset_t /*start_paddr*/, vm_offset_t /*arg_paddr*/)
+ {
+ 	// To be done with OPAL_START_CPU for pir, which leaves the thread at start_paddr
+ 	IOLog("MacRISC4CPU::startCPU(%lu) - no way to start PIR 0x%lx\n", (unsigned long)getCPUNumber(), (unsigned long)pir);
+ 	return KERN_FAILURE;
+ }
++#endif
+ 
+ /* haltCPU - not called at interrupt context */
+ void MacRISC4CPU::haltCPU(void)
+diff --git a/MacRISC4CPU.h b/MacRISC4CPU.h
+index 69ddf12..40d6cff 100644
+--- a/MacRISC4CPU.h
++++ b/MacRISC4CPU.h
+@@ -41,6 +41,17 @@ class MacRISC4CPU : public IOCPU
+ private:
+     bool				bootCPU;
+     UInt32				pir;
++#if __LP64__
++    UInt32				all;			// the boot processor's: how many the tree has
++    MacRISC4CPU			*next;			// in the list of those that are not started yet
++    void				*presenter;		// what sendSignal and openPresenter take
++    void				(*openPresenter)(void *presenter);
++    void				(*sendSignal)(void *presenter);
++
++    bool				registerAndStart(void);
++    bool				findSignals(void);
++    static void			startOthers(void *bootProcessor, wait_result_t);
++#endif
+ 
+ public:
+     virtual const OSSymbol *getCPUName(void);
+@@ -51,6 +62,9 @@ public:
+     virtual void           quiesceCPU(void);
+     virtual kern_return_t  startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr);
+     virtual void           haltCPU(void);
++#if __LP64__
++    virtual void           signalCPU(IOCPU *target);
++#endif
+ };
+ 
+ #endif /* ! _IOKIT_MACRISC4CPU_H */
+-- 
+106power

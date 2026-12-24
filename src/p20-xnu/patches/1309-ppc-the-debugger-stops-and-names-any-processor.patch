@@ -1,0 +1,294 @@
+The debugger stops and names any processor.
+debugger_sync counted a processor that could not be signalled, for which the debugger then waited until its time was over. The mask of
+processors that kdp gives has 32 bits, and shifted by the number; above 31 there is nothing to say. db_low_trace and the
+diagnostics print and pass whole addresses.
+
+diff --git a/osfmk/kdp/ml/ppc/kdp_machdep.c b/osfmk/kdp/ml/ppc/kdp_machdep.c
+index 180fc93..616a81d 100644
+--- a/osfmk/kdp/ml/ppc/kdp_machdep.c
++++ b/osfmk/kdp/ml/ppc/kdp_machdep.c
+@@ -29,6 +29,7 @@
+ #include <mach/mach_types.h>
+ #include <mach/exception_types.h>
+ #include <ppc/exception.h>
++#include <ppc/cpu_internal.h>
+ #include <ppc/proc_reg.h>
+ #include <kdp/kdp_internal.h>
+ #include <ppc/savearea.h>
+@@ -405,17 +406,18 @@ kdp_machine_hostinfo(
+     kdp_hostinfo_t *hostinfo
+ )
+ {
+-    int			i;
++    unsigned int	i;
+ 
+     hostinfo->cpus_mask = 0;
+     hostinfo->cpu_type = 0;
+ 
+-    for (i = 0; i < machine_info.max_cpus; i++) {
++    for (i = 0; i < real_ncpus; i++) {
+         if ((PerProcTable[i].ppe_vaddr == (struct per_proc_info *)NULL) || 
+ 	    !(PerProcTable[i].ppe_vaddr->running))
+             continue;
+ 	
+-        hostinfo->cpus_mask |= (1 << i);
++        if (i < 32)			/* The protocol has no room for more */
++            hostinfo->cpus_mask |= (1U << i);
+         if (hostinfo->cpu_type == 0) {
+             hostinfo->cpu_type = slot_type(i);
+             hostinfo->cpu_subtype = slot_subtype(i);
+diff --git a/osfmk/ppc/Diagnostics.c b/osfmk/ppc/Diagnostics.c
+index 4d6ad82..a4ac66b 100644
+--- a/osfmk/ppc/Diagnostics.c
++++ b/osfmk/ppc/Diagnostics.c
+@@ -387,8 +387,8 @@ int diagCall(struct savearea *save) {
+ 					}
+ 				}
+ 				else {									/* Otherwise, tell the other processor */
+-					(void)cpu_signal(sarea.scomcpu, SIGPcpureq, CPRQscom ,(uintptr_t)&sarea);	/* Ask him to do this */
+-					(void)hw_cpu_sync((unsigned int*)&sarea.scomstat, LockTimeOut);	/* Wait for the other processor to get its temperature */
++					if(cpu_signal(sarea.scomcpu, SIGPcpureq, CPRQscom ,(uintptr_t)&sarea) == KERN_SUCCESS)	/* Ask him to do this */
++						(void)hw_cpu_sync((unsigned int*)&sarea.scomstat, LockTimeOut);	/* Wait for the other processor to get its temperature */
+ 				}
+ 			}
+ 
+@@ -469,7 +469,7 @@ int diagCall(struct savearea *save) {
+ 			prssr = (processor_t)port->ip_kobject;	/* Extract the processor */
+ 			is_write_unlock(current_space());		/* All done with the space now, unlock it */
+ 			
+-			save->save_r3 = (uint64_t)(uint32_t)PerProcTable[prssr->cpu_id].ppe_vaddr;	/* Pass back ther per proc */
++			save->save_r3 = (uint64_t)(uintptr_t)PerProcTable[prssr->cpu_id].ppe_vaddr;	/* Pass back ther per proc */
+ 			return -1;								/* Return and check asts */
+ 
+ /*
+diff --git a/osfmk/ppc/db_low_trace.c b/osfmk/ppc/db_low_trace.c
+index 260be09..85cd753 100644
+--- a/osfmk/ppc/db_low_trace.c
++++ b/osfmk/ppc/db_low_trace.c
+@@ -171,8 +171,8 @@ db_display_long(db_expr_t addr, __unused boolean_t have_addr,
+ 
+ 	for(i=0; i<8; i++) {									/* Print 256 bytes */
+ 		db_printf("%016llX   %08X %08X %08X %08X  %08X %08X %08X %08X\n", addr,	/* Print a line */
+-			((unsigned long *)addr)[0], ((unsigned long *)addr)[1], ((unsigned long *)addr)[2], ((unsigned long *)addr)[3], 
+-			((unsigned long *)addr)[4], ((unsigned long *)addr)[5], ((unsigned long *)addr)[6], ((unsigned long *)addr)[7]);
++			((unsigned int *)addr)[0], ((unsigned int *)addr)[1], ((unsigned int *)addr)[2], ((unsigned int *)addr)[3], 
++			((unsigned int *)addr)[4], ((unsigned int *)addr)[5], ((unsigned int *)addr)[6], ((unsigned int *)addr)[7]);
+ 		addr=(db_expr_t)(addr+0x00000020);					/* Point to next address */
+ 	}
+ 	db_next = addr;
+@@ -298,7 +298,7 @@ db_display_mappings(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 
+ 	mp = hw_find_map(pmap, (addr64_t)addr, &lnextva);		/* Try to find the mapping for this address */
+ 	if((unsigned int)mp == mapRtBadLk) {					/* Did we lock up ok? */
+-		db_printf("Timeout locking physical entry for virtual address %016ll8X\n", addr);	
++		db_printf("Timeout locking physical entry for virtual address %016llX\n", addr);	
+ 		return;
+ 	}
+ 	
+@@ -382,7 +382,7 @@ db_display_pmap(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 	db_printf("PMAP     (real)            Next     Prev     Space    Flags    Ref      spaceNum Resident Wired\n"); 
+ //	           xxxxxxxx rrrrrrrrrrrrrrrr  xxxxxxxx pppppppp ssssssss cccccccc vvvvvvvv nnnnnnnn rrrrrrrr wwwwwwwww
+ 	while(1) {												/* Do them all */
+-		db_printf("%08X %016llX  %08X %08X %08X %08X %08X %08X %08X %08X\n",
++		db_printf("%p %016llX  %p %p %08X %08X %08X %08X %08X %08X\n",
+ 			pmap, (addr64_t)pmap ^ pmap->pmapvr,
+ 			pmap->pmap_link.next,  pmap->pmap_link.prev,
+ 			pmap->space, pmap->pmapFlags, pmap->ref_count, pmap->spaceNum,
+@@ -435,9 +435,9 @@ db_check_pmaps(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 	
+ 	while(1) {												/* Do them all */
+ 		ret = mapSkipListVerifyC(pmap, &dumpa);							/* Check out the map */
+-		if(!ret) db_printf("Skiplists verified ok, pmap = %08X\n", pmap);
++		if(!ret) db_printf("Skiplists verified ok, pmap = %p\n", pmap);
+ 		else { 
+-			db_printf("Verification failure at %08X, pmap = %08X\n", ret, pmap);
++			db_printf("Verification failure at %08X, pmap = %p\n", ret, pmap);
+ 			for(i = 0; i < 32; i += 4) {
+ 				db_printf("R%02d  %016llX  %016llX  %016llX  %016llX\n", i,
+ 					dumpa[i], dumpa[i + 1], dumpa[i + 2], dumpa[i + 3]);
+@@ -475,13 +475,13 @@ void db_dumpmapping(struct mapping *mp) { 					/* Dump out a mapping */
+ 	pmap_t pmap;
+ 	int i;
+ 
+-	db_printf("Dump of mapping block: %08X,  pmap: %08X (%016llX)\n", mp, pmapTrans[mp->mpSpace].pmapVAddr, 
++	db_printf("Dump of mapping block: %p,  pmap: %016llX (%016llX)\n", mp, (unsigned long long)pmapTrans[mp->mpSpace].pmapVAddr, 
+ 		pmapTrans[mp->mpSpace].pmapPAddr);			/* Header */
+ 	db_printf("              mpFlags: %08X\n", mp->mpFlags);                 
+ 	db_printf("              mpSpace: %04X\n", mp->mpSpace);                 
+ 	db_printf("              mpBSize: %04X\n", mp->u.mpBSize);                 
+-	db_printf("                mpPte: %08X\n", mp->mpPte);                 
+-	db_printf("              mpPAddr: %08X\n", mp->mpPAddr);                 
++	db_printf("                mpPte: %016llX\n", mp->mpPte);                 
++	db_printf("              mpPAddr: %016llX\n", (unsigned long long)mp->mpPAddr);                 
+ 	db_printf("              mpVAddr: %016llX\n", mp->mpVAddr);                 
+ 	db_printf("              mpAlias: %016llX\n", mp->mpAlias);                 
+ 	db_printf("             mpList00: %016llX\n", mp->mpList0);                 
+@@ -601,7 +601,7 @@ db_display_virtual(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 	rlines = 8 - lines;
+ 	if(rlines < 0) lines = 0;
+ 	
+-	db_printf("Dumping %016llX (pmap = %08X, space = %X); ", addr, pmap, dvspace);
++	db_printf("Dumping %016llX (pmap = %p, space = %X); ", addr, pmap, dvspace);
+ 
+ 	pnum = pmap_find_phys(pmap, (addr64_t)addr);			/* Phynd the Physical */
+ 	if(!pnum) {												/* Did we find one? */
+@@ -624,7 +624,7 @@ db_display_virtual(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 	
+ 	if(!rlines) return;
+ 	
+-	db_printf("Dumping %016llX (pmap = %08X, space = %X); ", addr, pmap, dvspace);
++	db_printf("Dumping %016llX (pmap = %p, space = %X); ", addr, pmap, dvspace);
+ 
+ 	pnum = pmap_find_phys(pmap, (addr64_t)((unsigned int)addr));	/* Phynd the Physical */
+ 	if(!pnum) {												/* Did we find one? */
+@@ -673,24 +673,24 @@ db_display_save(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 	
+ 	for(task = (task_t)tasks.next; task != (task_t)&tasks.next; task = (task_t)task->tasks.next) {	/* Go through the tasks */
+ 		taskact = 0;								/* Reset activation count */
+-		db_printf("\nTask %4d @%08X:\n", tottasks, task);	/* Show where we're at */
++		db_printf("\nTask %4d @%p:\n", tottasks, task);	/* Show where we're at */
+ 		for(act = (thread_act_t)task->threads.next; act != (thread_act_t)&task->threads; act = (thread_act_t)act->task_threads.next) {	/* Go through activations */
+-			db_printf("   Act %4d @%08X - p: %08X  current context: %08X\n",
++			db_printf("   Act %4d @%p - p: %p  current context: %p\n",
+ 					  taskact, act, act->machine.pcb, act->machine.curctx);					
+ 					
+ 			save = (struct savearea *)act->machine.pcb; 		/* Set the start of the normal chain */
+ 			chainsize = 0;
+ 			
+-			db_printf("      General context - fp: %08X  fl: %08X  fc: %d  vp: %08X  vl: %08X  vp: %d\n",
++			db_printf("      General context - fp: %p  fl: %p  fc: %d  vp: %p  vl: %p  vp: %d\n",
+ 				act->machine.facctx.FPUsave, act->machine.facctx.FPUlevel, act->machine.facctx.FPUcpu, 		
+ 				act->machine.facctx.VMXsave, act->machine.facctx.VMXlevel, act->machine.facctx.VMXcpu);
+ 			
+ 			while(save) {							/* Do them all */
+ 				totsaves++;							/* Count savearea */
+-				db_printf("         Norm %08X: %016llX %016llX - tot = %d\n", save, save->save_srr0, save->save_srr1, totsaves);
++				db_printf("         Norm %p: %016llX %016llX - tot = %d\n", save, save->save_srr0, save->save_srr1, totsaves);
+ 				save = (struct savearea *)save->save_hdr.save_prev;	/* Next one */
+ 				if(chainsize++ > chainmax) {		/* See if we might be in a loop */
+-					db_printf("         Chain terminated by count (%d) before %08X\n", chainmax, save);
++					db_printf("         Chain terminated by count (%d) before %p\n", chainmax, save);
+ 					break;
+ 				}
+ 			}
+@@ -699,10 +699,10 @@ db_display_save(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 			chainsize = 0;
+ 			while(save) {							/* Do them all */
+ 				totsaves++;							/* Count savearea */
+-				db_printf("         FPU  %08X: %08X - tot = %d\n", save, save->save_hdr.save_level, totsaves);
++				db_printf("         FPU  %p: %016llX - tot = %d\n", save, (uint64_t)save->save_hdr.save_level, totsaves);
+ 				save = (struct savearea *)save->save_hdr.save_prev;	/* Next one */
+ 				if(chainsize++ > chainmax) {		/* See if we might be in a loop */
+-					db_printf("         Chain terminated by count (%d) before %08X\n", chainmax, save);
++					db_printf("         Chain terminated by count (%d) before %p\n", chainmax, save);
+ 					break;
+ 				}
+ 			}
+@@ -711,10 +711,10 @@ db_display_save(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 			chainsize = 0;
+ 			while(save) {							/* Do them all */
+ 				totsaves++;							/* Count savearea */
+-				db_printf("         Vec  %08X: %08X - tot = %d\n", save, save->save_hdr.save_level, totsaves);
++				db_printf("         Vec  %p: %016llX - tot = %d\n", save, (uint64_t)save->save_hdr.save_level, totsaves);
+ 				save = (struct savearea *)save->save_hdr.save_prev;	/* Next one */
+ 				if(chainsize++ > chainmax) {		/* See if we might be in a loop */
+-					db_printf("         Chain terminated by count (%d) before %08X\n", chainmax, save);
++					db_printf("         Chain terminated by count (%d) before %p\n", chainmax, save);
+ 					break;
+ 				}
+ 			}
+@@ -727,7 +727,7 @@ db_display_save(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 					
+ 					if(!CTable->vmmc[vmid].vmmFacCtx.FPUsave && !CTable->vmmc[vmid].vmmFacCtx.VMXsave) continue;	/* If neither types, skip this vm */
+ 					
+-					db_printf("      VMachine ID %3d - fp: %08X  fl: %08X  fc: %d  vp: %08X  vl: %08X  vp: %d\n", vmid,	/* Title it */
++					db_printf("      VMachine ID %3d - fp: %p  fl: %p  fc: %d  vp: %p  vl: %p  vp: %d\n", vmid,	/* Title it */
+ 						CTable->vmmc[vmid].vmmFacCtx.FPUsave, CTable->vmmc[vmid].vmmFacCtx.FPUlevel, CTable->vmmc[vmid].vmmFacCtx.FPUcpu, 		
+ 						CTable->vmmc[vmid].vmmFacCtx.VMXsave, CTable->vmmc[vmid].vmmFacCtx.VMXlevel, CTable->vmmc[vmid].vmmFacCtx.VMXcpu
+ 					);
+@@ -736,10 +736,10 @@ db_display_save(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 					chainsize = 0;
+ 					while(save) {						/* Do them all */
+ 						totsaves++;						/* Count savearea */
+-						db_printf("         FPU  %08X: %08X - tot = %d\n", save, save->save_hdr.save_level, totsaves);
++						db_printf("         FPU  %p: %016llX - tot = %d\n", save, (uint64_t)save->save_hdr.save_level, totsaves);
+ 						save = (struct savearea *)save->save_hdr.save_prev;	/* Next one */
+ 						if(chainsize++ > chainmax) {	/* See if we might be in a loop */
+-							db_printf("         Chain terminated by count (%d) before %08X\n", chainmax, save);
++							db_printf("         Chain terminated by count (%d) before %p\n", chainmax, save);
+ 							break;
+ 						}
+ 					}
+@@ -748,10 +748,10 @@ db_display_save(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 					chainsize = 0;
+ 					while(save) {						/* Do them all */
+ 						totsaves++;						/* Count savearea */
+-						db_printf("         Vec  %08X: %08X - tot = %d\n", save, save->save_hdr.save_level, totsaves);
++						db_printf("         Vec  %p: %016llX - tot = %d\n", save, (uint64_t)save->save_hdr.save_level, totsaves);
+ 						save = (struct savearea *)save->save_hdr.save_prev;	/* Next one */
+ 						if(chainsize++ > chainmax) {	/* See if we might be in a loop */
+-							db_printf("         Chain terminated by count (%d) before %08X\n", chainmax, save);
++							db_printf("         Chain terminated by count (%d) before %p\n", chainmax, save);
+ 							break;
+ 						}
+ 					}
+@@ -976,12 +976,12 @@ db_check_mappings(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 						mp = hw_find_map(pmap, llva, &lnextva);		/* Try to find the mapping for this address */
+ 	//					db_printf("%08X - %017llX\n", mp, llva);
+ 						if((unsigned int)mp == mapRtBadLk) {	/* Did we lock up ok? */
+-							db_printf("Timeout locking mapping for for virtual address %016ll8X, slot = %d\n", llva, j);	
++							db_printf("Timeout locking mapping for for virtual address %016llX, slot = %d\n", llva, j);	
+ 							return;
+ 						}
+ 						
+ 						if(!mp) {								/* Did we find one? */
+-							db_printf("Not mapped, slot = %d, va = %08X\n", j, (unsigned int)llva);	
++							db_printf("Not mapped, slot = %d, va = %016llX\n", j, llva);	
+ 							fnderr = 1;
+ 							goto dcmout;
+ 						}
+@@ -1053,16 +1053,16 @@ db_display_kmod(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 		char *modif)
+ {
+ 	kmod_info_t	*kmd;
+-	unsigned int strt, end;
++	unsigned long strt, end;
+ 	
+ 	kmd = kmod;							/* Start at the start */
+ 	
+ 	db_printf("info      addr      start    - end       name ver\n");
+ 
+ 	while(kmd) {						/* Dump 'em all */
+-		strt = (unsigned int)kmd->address + kmd->hdr_size;	/* Get start of kmod text */
+-		end = (unsigned int)kmd->address + kmd->size;			/* Get end of kmod */
+-		db_printf("%08X  %08X  %08X - %08X: %s, %s\n", kmd, kmd->address, strt, end, 
++		strt = (unsigned long)kmd->address + kmd->hdr_size;	/* Get start of kmod text */
++		end = (unsigned long)kmd->address + kmd->size;			/* Get end of kmod */
++		db_printf("%p  %016lX  %016lX - %016lX: %s, %s\n", kmd, (unsigned long)kmd->address, strt, end, 
+ 			kmd->name, kmd->version);
+ 		kmd = kmd->next;				/* Step to it */
+ 	}
+diff --git a/osfmk/ppc/model_dep.c b/osfmk/ppc/model_dep.c
+index f57247d..3cbe583 100644
+--- a/osfmk/ppc/model_dep.c
++++ b/osfmk/ppc/model_dep.c
+@@ -630,7 +630,8 @@ Debugger(const char	*message) {
+ 			for(tcpu = 0; tcpu < real_ncpus; tcpu++) {
+ 				if(tcpu == my_cpu) continue;
+ 				(void)hw_atomic_add(&debugger_sync, 1);
+-				(void)cpu_signal(tcpu, SIGPdebug, 0 ,0);
++				if(cpu_signal(tcpu, SIGPdebug, 0 ,0) != KERN_SUCCESS)
++					(void)hw_atomic_sub(&debugger_sync, 1);	/* It is not there: nothing to wait for */
+ 			}
+ 			(void)hw_cpu_sync(&debugger_sync, LockTimeOut);
+ 			debugger_sync = 0;
+@@ -779,7 +780,8 @@ Call_DebuggerC(unsigned int type, struct savearea *saved_state)
+ 		for(tcpu = 0; tcpu < real_ncpus; tcpu++) {		/* Stop all the other guys */
+ 			if(tcpu == my_cpu) continue;				/* Don't diddle ourselves */
+ 			(void)hw_atomic_add(&debugger_sync, 1); /* Count signal sent */
+-			(void)cpu_signal(tcpu, SIGPdebug, 0 ,0);	/* Tell 'em to enter debugger */
++			if(cpu_signal(tcpu, SIGPdebug, 0 ,0) != KERN_SUCCESS)	/* Tell 'em to enter debugger */
++				(void)hw_atomic_sub(&debugger_sync, 1);	/* It is not there: nothing to wait for */
+ 		}
+ 		(void)hw_cpu_sync(&debugger_sync, LockTimeOut);	/* Wait for the other processors to enter debug */
+ 		debugger_sync = 0;								/* We're done with it */

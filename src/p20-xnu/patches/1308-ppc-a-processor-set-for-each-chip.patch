@@ -1,0 +1,117 @@
+A processor set for each chip.
+All processors were in one set, with one run queue under one lock. On a POWER8 the threads of a chip make a set, so the chips
+schedule on their own and a thread moves inside its chip first; the threads of a core share a processor_meta, by which the scheduler
+takes an idle core before a second thread of a busy one. A processor joins a set whose other processors
+run by then, so processor_init takes the set's lock with interrupts off: the clock's interrupt takes it too, and waited for itself.
+
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index ca65cec..9398f04 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -140,6 +140,8 @@ processor_init(
+ 	int					cpu_id,
+ 	processor_set_t		pset)
+ {
++	spl_t				s;
++
+ 	run_queue_init(&processor->runq);
+ 
+ 	processor->state = PROCESSOR_OFF_LINE;
+@@ -155,6 +157,7 @@ processor_init(
+ 	processor_data_init(processor);
+ 	processor->processor_list = NULL;
+ 
++	s = splsched();						/* the set may be in use, and the quantum's end takes its lock */
+ 	pset_lock(pset);
+ 	if (pset->cpu_set_count++ == 0)
+ 		pset->cpu_set_low = pset->cpu_set_hi = cpu_id;
+@@ -163,6 +166,7 @@ processor_init(
+ 		pset->cpu_set_hi = (cpu_id > pset->cpu_set_hi)? cpu_id: pset->cpu_set_hi;
+ 	}
+ 	pset_unlock(pset);
++	splx(s);
+ 
+ 	simple_lock(&processor_list_lock);
+ 	if (processor_list == NULL)
+diff --git a/osfmk/ppc/cpu.c b/osfmk/ppc/cpu.c
+index c6da38e..dae040c 100644
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -374,6 +374,51 @@ cpu_table_make(
+ }
+ 
+ 
++/*
++ *	Routine:	cpu_enter_sets
++ *	Function:	Tells the scheduler where a processor is.  Threads of a chip share a processor set, so that work first moves where the
++ *				caches are near; threads of a core share a processor_meta, so that an idle core is taken before the second thread of
++ *				a busy one.  A POWER8's PIR is chip, core (4 bits) and thread (3 bits).
++ */
++#define PIR_CORE(pir)	((pir) >> 3)
++#define PIR_CHIP(pir)	((pir) >> 7)
++
++void
++cpu_enter_sets(
++	struct per_proc_info	*proc_info)
++{
++	processor_t				processor = (processor_t)proc_info->processor, other, primary = processor;
++	processor_set_t			pset = PROCESSOR_SET_NULL;
++	struct per_proc_info	*pp;
++	unsigned int			pir, chip = PIR_CHIP(proc_info->ppPIR);
++
++	if (!(proc_info->pf.Available & pfPower8)) {
++		processor_init(processor, proc_info->cpu_number, processor_pset(master_processor));
++		return;
++	}
++
++	for (pir = chip << 7; pir < cpu_pir_count && PIR_CHIP(pir) == chip; pir++) {
++		if (cpu_pir_map[pir] == CPU_NO_NUMBER)
++			continue;
++		pp = PerProcTable[cpu_pir_map[pir]].ppe_vaddr;
++		if (pp == &cpu_absent || pp == proc_info)
++			continue;
++		other = (processor_t)pp->processor;
++		pset = processor_pset(other);
++		if (PIR_CORE(pir) == PIR_CORE(proc_info->ppPIR)) {
++			if (other->processor_meta == PROCESSOR_META_NULL)	/* The boot processor */
++				processor_meta_init(other, other);
++			primary = other->processor_meta->primary;
++			break;
++		}
++	}
++	if (pset == PROCESSOR_SET_NULL && (pset = pset_create(pset_node_root())) == PROCESSOR_SET_NULL)
++		panic("cpu_enter_sets: no processor set");
++	processor_init(processor, proc_info->cpu_number, pset);
++	processor_meta_init(processor, primary);
++}
++
++
+ /*
+  *	Routine:	cpu_per_proc_register
+  *	Function:	Enters a processor in the table, under the number its PIR has.  The callers come one at a time.
+diff --git a/osfmk/ppc/exception.h b/osfmk/ppc/exception.h
+index d5a6c94..5899a0b 100644
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -604,6 +604,7 @@ extern	unsigned short			*cpu_pir_map;
+ extern	unsigned int			cpu_pir_count;
+ 
+ extern	boolean_t	cpu_traced(unsigned int cpu);
++extern	void		cpu_enter_sets(struct per_proc_info *proc_info);
+ extern	vm_size_t	cpu_table_size(void);
+ extern	void		cpu_table_make(vm_offset_t room);
+ 
+diff --git a/osfmk/ppc/machine_routines.c b/osfmk/ppc/machine_routines.c
+index 3540c91..6dc12c6 100644
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -451,8 +451,7 @@ processor_register(
+ 
+ 	if (!boot_processor) {
+ 		(void)hw_atomic_add(&saveanchor.savetarget, FreeListMin);   /* saveareas for this processor */
+-		processor_init((struct processor *)proc_info->processor,
+-								proc_info->cpu_number, processor_pset(master_processor));
++		cpu_enter_sets(proc_info);
+ 	}
+ 
+ 	*processor_out = (struct processor *)proc_info->processor;

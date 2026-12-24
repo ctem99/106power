@@ -23,6 +23,7 @@ The kext keeps the identifier of Apple's kext and replaces it in the driver pack
 | `patches/0002` | `MacRISC4CPU` on the processor nodes of skiboot, without the wait for KeyLargo, MPIC, U3 and PMU and without the synchronization of time bases. The boot processor is registered with the kernel and started |
 | `patches/0003` | No wait of 30 seconds for a clock where the device tree has none |
 | `patches/0004` | The power parent of a device is its nearest provider in the power plane. Without this a USB controller stays suspended when its hub needs power |
+| `patches/0005` | Built for ppc64, `MacRISC4CPU` starts the thread of every processor node and signals it through its interrupt presenter |
 | `Info.plist` | Property list of the kext, version 2.0.4d106. The project file of the tag holds only parts of it |
 
 The head of each patch names the removed parts and the lines of xnu or skiboot on which the change rests.
@@ -47,15 +48,21 @@ start and the registration has no handler. It is neither accepted nor ended and 
 
 ## Processors
 
-Each thread in the device tree has a `MacRISC4CPU` with its number and its PIR. Only the boot processor is registered with the
-kernel. Further processors require these parts, each marked in `MacRISC4CPU.cpp`:
+Each thread in the device tree has a `MacRISC4CPU` with its number and its PIR.
 
-| Part | Requirement |
+The 64-bit kernel uses every thread. A kernel thread waits until all nodes have their driver. Then it registers and starts the
+processors in the order of their numbers:
+
+| Part | Method |
 |---|---|
-| `startCPU` | `OPAL_START_CPU` with the PIR and the reset vector of the kernel, called through `callPlatformFunction("ml_opal_call")` (`src/p6-xnu/patches/0501-opal-calls.patch`) |
-| `signalCPU`, `ipi_handler` | Signals between threads through the interrupt presenters. Each further thread sets the priority of its own presenter |
-| `numCPUs` | The number of processors that start, in place of 1. `IOCPUInterruptController` waits until this number of processors is present |
-| Idle | The nap instruction of POWER8 in `machine_idle`. Until then `supports_nap` is 0 |
+| `startCPU` | `OPAL_START_CPU` with the PIR and the start address that the kernel gives |
+| `signalCPU` | The interrupt presenter of the target. `PowerNVXICS` gives it through `callPlatformFunction("xics_signals")` |
+| `initCPU` | The new thread enables its interrupt vector and opens its presenter |
+
+The boot argument `cpus=` limits the number of processors. The kernel refuses the registration of each further one, and the driver
+continues with the next. At the end the driver writes `MacRISC4CPU: N of M processors run` to the console.
+
+The 32-bit kernel uses the boot processor only.
 
 ## Not included
 
