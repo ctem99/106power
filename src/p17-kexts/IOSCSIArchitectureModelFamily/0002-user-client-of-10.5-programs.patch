@@ -1,0 +1,1530 @@
+SCSITaskUserClient for the programs of Mac OS X 10.5.
+
+A program reaches it through the plug-in SCSITaskLib of its own system. The one of 10.5.8 calls by number, with structures packed to
+the byte, 64-bit addresses and some fields the tag has not; this is that interface, the same for programs of 32 and of 64 bits. Each
+call checks the sizes it is given. A task's list of memory and its buffers belong to the program's task, a task that was sent is
+waited for until its answer is there, and it is given back once, after the last use.
+
+--- a/UserClient/SCSITaskUserClient.cpp
++++ b/UserClient/SCSITaskUserClient.cpp
+@@ -95,197 +95,32 @@ OSDefineMetaClassAndStructors ( SCSITaskUserClient, IOUserClient );
+ //	Constants
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ 
+-IOExternalMethod
++// What each method takes and gives: numbers in, bytes in, numbers out, bytes out.
++const IOExternalMethodDispatch
+ SCSITaskUserClient::sMethods[kSCSITaskUserClientMethodCount] =
+ {
+-	{
+-		// Method #0 IsExclusiveAccessAvailable
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::IsExclusiveAccessAvailable,
+-		kIOUCScalarIScalarO,
+-		0,
+-		0
+-	},
+-	{
+-		// Method #1 ObtainExclusiveAccess
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ObtainExclusiveAccess,
+-		kIOUCScalarIScalarO,
+-		0,
+-		0
+-	},
+-	{
+-		// Method #2 ReleaseExclusiveAccess
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ReleaseExclusiveAccess,
+-		kIOUCScalarIScalarO,
+-		0,
+-		0
+-	},
+-	{
+-		// Method #3 CreateTask
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::CreateTask,
+-		kIOUCScalarIScalarO,
+-		0,
+-		1
+-	},
+-	{
+-		// Method #4 ReleaseTask
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ReleaseTask,
+-		kIOUCScalarIScalarO,
+-		1,
+-		0
+-	},
+-	{
+-		// Method #5 AbortTask
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::AbortTask,
+-		kIOUCScalarIScalarO,
+-		1,
+-		0
+-	},
+-	{
+-		// Method #6 ExecuteTask
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ExecuteTask,
+-		kIOUCScalarIStructI,
+-		0,
+-		0xFFFFFFFF
+-	},
+-	{
+-		// Method #7 SetBuffers
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::SetBuffers,
+-		kIOUCScalarIScalarO,
+-		4,
+-		0
+-	},
+-	{
+-		// Method #8 Inquiry
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::Inquiry,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleInquiryStruct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #9 TestUnitReady
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::TestUnitReady,
+-		kIOUCScalarIStructO,
+-		1,
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #10 GetPerformance
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::GetPerformance,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleGetPerformanceStruct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #11 GetConfiguration
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::GetConfiguration,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleGetConfigurationStruct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #12 ModeSense10
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ModeSense10,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleModeSense10Struct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #13 SetWriteParametersModePage
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::SetWriteParametersModePage,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleWriteParametersModePageStruct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #14 GetTrayState
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::GetTrayState,
+-		kIOUCScalarIScalarO,
+-		0,
+-		1
+-	},
+-	{
+-		// Method #15 SetTrayState
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::SetTrayState,
+-		kIOUCScalarIScalarO,
+-		1,
+-		0
+-	},
+-	{
+-		// Method #16 ReadTableOfContents
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ReadTableOfContents,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleReadTableOfContentsStruct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #17 ReadDiscInformation
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ReadDiscInformation,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleReadDiscInfoStruct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #18 ReadTrackInformation
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ReadTrackInformation,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleReadTrackInfoStruct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #19 ReadDVDStructure
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ReadDVDStructure,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleReadDVDStructureStruct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #20 SetCDSpeed
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::SetCDSpeed,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleSetCDSpeedStruct ),
+-		sizeof ( SCSITaskStatus )
+-	},
+-	{
+-		// Method #21 ReadFormatCapacities
+-		0,
+-		( IOMethod ) &SCSITaskUserClient::ReadFormatCapacities,
+-		kIOUCStructIStructO,
+-		sizeof ( AppleReadFormatCapacitiesStruct ),
+-		sizeof ( SCSITaskStatus )
+-	}
+-};
+-
+-
+-IOExternalAsyncMethod SCSITaskUserClient::sAsyncMethods[kSCSITaskUserClientAsyncMethodCount] = 
+-{
+-    {   //  Async Method #0  SetAsyncCallback
+-        0,
+-        ( IOAsyncMethod ) &SCSITaskUserClient::SetAsyncCallback,
+-        kIOUCScalarIScalarO,
+-        3,
+-        0
+-    }
++	{ &SCSITaskUserClient::sDispatch, 0, 0, 0, 0 },	// Method #0 IsExclusiveAccessAvailable
++	{ &SCSITaskUserClient::sDispatch, 0, 0, 0, 0 },	// Method #1 ObtainExclusiveAccess
++	{ &SCSITaskUserClient::sDispatch, 0, 0, 0, 0 },	// Method #2 ReleaseExclusiveAccess
++	{ &SCSITaskUserClient::sDispatch, 0, 0, 1, 0 },	// Method #3 CreateTask
++	{ &SCSITaskUserClient::sDispatch, 1, 0, 0, 0 },	// Method #4 ReleaseTask
++	{ &SCSITaskUserClient::sDispatch, 1, 0, 0, 0 },	// Method #5 AbortTask
++	{ &SCSITaskUserClient::sDispatch, 0, kIOUCVariableStructureSize, 0, 0 },	// Method #6 ExecuteTask
++	{ &SCSITaskUserClient::sDispatch, 4, 0, 0, 0 },	// Method #7 SetBuffers
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleInquiryStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #8 Inquiry
++	{ &SCSITaskUserClient::sDispatch, 1, 0, 1, 0 },	// Method #9 TestUnitReady
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleGetPerformanceStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #10 GetPerformance
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleGetConfigurationStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #11 GetConfiguration
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleModeSense10Struct ), 0, sizeof ( SCSITaskStatus ) },	// Method #12 ModeSense10
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleWriteParametersModePageStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #13 SetWriteParametersModePage
++	{ &SCSITaskUserClient::sDispatch, 0, 0, 1, 0 },	// Method #14 GetTrayState
++	{ &SCSITaskUserClient::sDispatch, 1, 0, 0, 0 },	// Method #15 SetTrayState
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleReadTableOfContentsStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #16 ReadTableOfContents
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleReadDiscInfoStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #17 ReadDiscInformation
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleReadTrackInfoStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #18 ReadTrackInformation
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleReadDVDStructureStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #19 ReadDVDStructure
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleSetCDSpeedStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #20 SetCDSpeed
++	{ &SCSITaskUserClient::sDispatch, 0, sizeof ( AppleReadFormatCapacitiesStruct ), 0, sizeof ( SCSITaskStatus ) },	// Method #21 ReadFormatCapacities
+ };
+ 
+ 
+@@ -366,7 +201,7 @@ SCSITaskUserClient::start ( IOService * provider )
+ 			
+ 			STATUS_LOG ( ( "Got parent iterator\n" ) );
+ 			
+-			while ( object = iterator->getNextObject ( ) )
++			while ( ( object = iterator->getNextObject ( ) ) )
+ 			{
+ 				
+ 				// Is it the interface we want?
+@@ -547,7 +382,7 @@ SCSITaskUserClient::ObtainExclusiveAccess ( void )
+ 	if ( fProtocolInterface->IsPowerManagementIntialized ( ) )
+ 	{
+ 		
+-		UInt32	minutes = 0;
++		unsigned long	minutes = 0;
+ 		
+ 		// Make sure the idle timer for the in-kernel driver is set to
+ 		// never change power state.
+@@ -598,7 +433,7 @@ SCSITaskUserClient::ReleaseExclusiveAccess ( void )
+ 	if ( fProtocolInterface->IsPowerManagementIntialized ( ) )
+ 	{
+ 		
+-		UInt32	minutes = 0;
++		unsigned long	minutes = 0;
+ 		
+ 		// Make sure the idle timer for the in-kernel driver is set to
+ 		// what the setting is now.
+@@ -729,6 +564,9 @@ SCSITaskUserClient::ReleaseTask ( SInt32 taskReference )
+ 			
+ 		}
+ 		
++		if ( refCon->asyncReference[0] != 0 )
++			releaseAsyncReference64 ( refCon->asyncReference );
++		
+ 		IODelete ( refCon, SCSITaskRefCon, 1 );
+ 		task->SetApplicationLayerReference ( NULL );
+ 		
+@@ -750,7 +588,7 @@ GENERAL_ERR:
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ 
+ IOReturn
+-SCSITaskUserClient::ExecuteTask ( SCSITaskData * args, UInt32 argSize )
++SCSITaskUserClient::ExecuteTask ( const SCSITaskData * args, UInt32 argSize )
+ {
+ 	
+ 	SCSITask *				request				= NULL;
+@@ -760,17 +598,22 @@ SCSITaskUserClient::ExecuteTask ( SCSITaskData * args, UInt32 argSize )
+ 	bool					resultsBufPrepared 	= false;
+ 	bool					senseBufPrepared 	= false;
+ 	IOMemoryDescriptor *	buffer				= NULL;
++	IOMemoryDescriptor *	senseBuffer			= NULL;
+ 	
+ 	STATUS_LOG ( ( "SCSITaskUserClient::ExecuteTask called\n" ) );
+ 	STATUS_LOG ( ( "argSize = %ld\n", argSize ) );
+ 	
+-	fOutstandingCommands++;
++	require_action ( argSize >= offsetof ( SCSITaskData, scatterGatherList ),
++					 ARGUMENT_ERR,
++					 status = kIOReturnBadArgument );
++	
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+ 	check ( args );
+ 	
+-	require ( ( args->taskReference >= 0 ) && ( args->taskReference < kMaxSCSITaskArraySize ),
++	require ( args->taskReference < kMaxSCSITaskArraySize,
+ 			  GENERAL_ERR );
+ 	
+ 	request = fArray[args->taskReference];
+@@ -782,6 +625,11 @@ SCSITaskUserClient::ExecuteTask ( SCSITaskData * args, UInt32 argSize )
+ 	
+ 	refCon->commandType = args->isSync ? kCommandTypeExecuteSync : kCommandTypeExecuteAsync;
+ 	refCon->self		= this;
++	refCon->done		= false;
++	
++	// The results have nowhere to go before SetBuffers was called.
++	require_nonzero ( refCon->taskResultsBuffer, GENERAL_ERR );
++
+ 	
+ 	request->ResetForNewTask ( );
+ 	
+@@ -790,7 +638,7 @@ SCSITaskUserClient::ExecuteTask ( SCSITaskData * args, UInt32 argSize )
+ 	status = fCommandGate->runAction ( ( IOCommandGate::Action ) &SCSITaskUserClient::sValidateTask,
+ 									   ( void * ) request,
+ 									   ( void * ) args,
+-									   ( void * ) argSize );
++									   ( void * ) ( uintptr_t ) argSize );
+ 	
+ 	require_success ( status, ACTION_FAILED_ERR );
+ 	
+@@ -807,7 +655,8 @@ SCSITaskUserClient::ExecuteTask ( SCSITaskData * args, UInt32 argSize )
+ 		
+ 		ioDirection = ( args->transferDirection == kSCSIDataTransfer_FromTargetToInitiator ) ? kIODirectionIn : kIODirectionOut;
+ 		
+-		buffer = IOMemoryDescriptor::withRanges ( args->scatterGatherList,
++		buffer = IOMemoryDescriptor::withAddressRanges (
++												  ( IOAddressRange * ) args->scatterGatherList,
+ 												  args->scatterGatherEntries,
+ 												  ioDirection,
+ 												  fTask );
+@@ -817,6 +666,16 @@ SCSITaskUserClient::ExecuteTask ( SCSITaskData * args, UInt32 argSize )
+ 										status = kIOReturnNoResources,
+ 										"Error creating memory descriptor\n" );
+ 		
++		// The list must hold what the command moves.
++		if ( buffer->getLength ( ) < args->requestedTransferCount )
++		{
++			
++			buffer->release ( );
++			status = kIOReturnBadArgument;
++			goto BUFFER_CREATE_FAILED_ERR;
++			
++		}
++		
+ 		status = buffer->prepare ( );
+ 		require_success_string ( status,
+ 								 BUFFER_PREPARE_FAILED_ERR,
+@@ -836,7 +695,8 @@ SCSITaskUserClient::ExecuteTask ( SCSITaskData * args, UInt32 argSize )
+ 	
+ 	resultsBufPrepared = true;
+ 	
+-	status = request->GetAutosenseDataBuffer ( )->prepare ( );
++	senseBuffer = request->GetAutosenseDataBuffer ( );
++	status = ( senseBuffer != NULL ) ? senseBuffer->prepare ( ) : kIOReturnVMError;
+ 	require_success_string ( status,
+ 							 BUFFER_PREPARE_FAILED_ERR,
+ 							 "Error preparing sense data memory descriptor\n" );
+@@ -880,6 +740,9 @@ BUFFER_PREPARE_FAILED_ERR:
+ 	
+ 	if ( userBufPrepared )
+ 		CompleteBuffers ( buffer );
++	
++	else if ( buffer != NULL )
++		buffer->release ( );
+ 		
+ 	if ( resultsBufPrepared )
+ 		refCon->taskResultsBuffer->complete ( );
+@@ -893,7 +756,12 @@ ACTION_FAILED_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
++	
++	
++ARGUMENT_ERR:
++	
++
+ 	
+ 	return status;
+ 	
+@@ -944,10 +812,10 @@ GENERAL_ERR:
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ 
+ IOReturn
+-SCSITaskUserClient::SetAsyncCallback ( OSAsyncReference	asyncRef,
++SCSITaskUserClient::SetAsyncCallback ( io_user_reference_t *	asyncRef,
+ 									   SInt32			taskReference,
+-									   void *			callback,
+-									   void *			userRefCon )
++									   mach_vm_address_t			callback,
++									   io_user_reference_t			userRefCon )
+ {
+ 	
+ 	SCSITask *			task		= NULL;
+@@ -955,8 +823,6 @@ SCSITaskUserClient::SetAsyncCallback ( OSAsyncReference	asyncRef,
+ 	SCSITaskRefCon *	refCon		= NULL;
+ 	IOReturn			status		= kIOReturnBadArgument;
+ 	
+-	check ( callback );
+-	check ( userRefCon );
+ 	
+ 	STATUS_LOG ( ( "SCSITaskUserClient::SetAsyncCallback called\n" ) );
+ 	
+@@ -973,12 +839,16 @@ SCSITaskUserClient::SetAsyncCallback ( OSAsyncReference	asyncRef,
+ 	
+ 	wakePort = ( mach_port_t ) asyncRef[0];
+ 	
+-	super::setAsyncReference ( asyncRef, wakePort, callback, userRefCon );
++	super::setAsyncReference64 ( asyncRef, wakePort, callback, userRefCon );
+ 	
+ 	refCon = ( SCSITaskRefCon * ) task->GetApplicationLayerReference ( );
+ 	require_nonzero_action ( refCon, GENERAL_ERR, status = kIOReturnError );
+ 	
+-	bcopy ( asyncRef, refCon->asyncReference, kOSAsyncRefSize );
++	// The port of an earlier callback is no more used
++	if ( refCon->asyncReference[0] != 0 )
++		releaseAsyncReference64 ( refCon->asyncReference );
++	
++	bcopy ( asyncRef, refCon->asyncReference, sizeof ( OSAsyncReference64 ) );
+ 	
+ 	STATUS_LOG ( ( "refCon->asyncReference[0] = %d\n", refCon->asyncReference[0] ) );
+ 	status = kIOReturnSuccess;
+@@ -999,9 +869,9 @@ GENERAL_ERR:
+ 
+ IOReturn
+ SCSITaskUserClient::SetBuffers ( SInt32			taskReference,
+-								 vm_address_t	results,
+-								 vm_address_t	senseData,
+-								 UInt32			senseBufferSize )
++								 mach_vm_address_t	results,
++								 mach_vm_address_t	senseData,
++								 UInt64			senseBufferSize )
+ {
+ 	
+ 	IOReturn				status	= kIOReturnBadArgument;
+@@ -1027,7 +897,10 @@ SCSITaskUserClient::SetBuffers ( SInt32			taskReference,
+ 	refCon = ( SCSITaskRefCon * ) task->GetApplicationLayerReference ( );
+ 	require_nonzero_action ( refCon, GENERAL_ERR, status = kIOReturnError );
+ 	
+-	buffer = IOMemoryDescriptor::withAddress ( results,
++	// The size of the sense data is kept in one byte
++	require ( ( senseBufferSize > 0 ) && ( senseBufferSize <= UINT8_MAX ), GENERAL_ERR );
++	
++	buffer = IOMemoryDescriptor::withAddressRange ( results,
+ 											   sizeof ( SCSITaskResults ),
+ 											   kIODirectionIn,
+ 											   fTask );
+@@ -1043,8 +916,8 @@ SCSITaskUserClient::SetBuffers ( SInt32			taskReference,
+ 	
+ 	refCon->taskResultsBuffer = buffer;
+ 	
+-	result = task->SetAutoSenseDataBuffer ( ( SCSI_Sense_Data * ) senseData,
+-											senseBufferSize,
++	result = task->SetAutoSenseDataBuffer ( ( SCSI_Sense_Data * ) ( uintptr_t ) senseData,
++											( UInt8 ) senseBufferSize,
+ 											fTask );
+ 	
+ 	require_action ( result, GENERAL_ERR, status = kIOReturnNoResources );
+@@ -1084,7 +957,7 @@ SCSITaskUserClient::Inquiry ( AppleInquiryStruct * 	inquiryData,
+ 	
+ 	*outStructSize = 0;
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1138,7 +1011,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1151,7 +1024,7 @@ GENERAL_ERR:
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ 
+ IOReturn
+-SCSITaskUserClient::TestUnitReady ( vm_address_t 		senseDataBuffer,
++SCSITaskUserClient::TestUnitReady ( mach_vm_address_t 		senseDataBuffer,
+ 									SCSITaskStatus * 	taskStatus,
+ 									UInt32 *			outStructSize )
+ {
+@@ -1165,7 +1038,7 @@ SCSITaskUserClient::TestUnitReady ( vm_address_t 		senseDataBuffer,
+ 	
+ 	*outStructSize = 0;
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1186,7 +1059,7 @@ SCSITaskUserClient::TestUnitReady ( vm_address_t 		senseDataBuffer,
+ 	task->SetTimeoutDuration ( kTenSecondTimeoutInMS );
+ 	task->SetDataTransferDirection ( kSCSIDataTransfer_NoDataTransfer );
+ 	
+-	status = SendCommand ( task, ( void * ) senseDataBuffer, taskStatus );
++	status = SendCommand ( task, senseDataBuffer, taskStatus );
+ 	
+ 	task->release ( );
+ 	*outStructSize = sizeof ( SCSITaskStatus );
+@@ -1199,7 +1072,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1230,7 +1103,7 @@ SCSITaskUserClient::GetPerformance ( AppleGetPerformanceStruct * 	performanceDat
+ 	
+ 	*outStructSize = 0;
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1289,7 +1162,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1320,7 +1193,7 @@ SCSITaskUserClient::GetConfiguration ( AppleGetConfigurationStruct * 	configData
+ 	
+ 	*outStructSize = 0;
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1377,7 +1250,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1408,7 +1281,7 @@ SCSITaskUserClient::ModeSense10 ( AppleModeSense10Struct * 	modeSenseData,
+ 	
+ 	*outStructSize = 0;
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1465,7 +1338,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1498,7 +1371,7 @@ SCSITaskUserClient::SetWriteParametersModePage ( AppleWriteParametersModePageStr
+ 	
+ 	*outStructSize = 0;
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1555,7 +1428,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1574,7 +1447,7 @@ SCSITaskUserClient::GetTrayState ( UInt32 * trayState )
+ 	UInt8			actualTrayState	= 0;
+ 	bool			state			= false;
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1591,7 +1464,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1611,7 +1484,7 @@ SCSITaskUserClient::SetTrayState ( UInt32 trayState )
+ 	UInt8			desiredTrayState	= 0;
+ 	bool			state				= false;
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1626,7 +1499,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1655,7 +1528,7 @@ SCSITaskUserClient::ReadTableOfContents ( AppleReadTableOfContentsStruct * 	read
+ 	check ( taskStatus );
+ 	check ( outStructSize );
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1737,7 +1610,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1766,7 +1639,7 @@ SCSITaskUserClient::ReadDiscInformation ( AppleReadDiscInfoStruct * 	discInfoDat
+ 	check ( taskStatus );
+ 	check ( outStructSize );
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1782,7 +1655,7 @@ SCSITaskUserClient::ReadDiscInformation ( AppleReadDiscInfoStruct * 	discInfoDat
+ 	require_success ( status, BUFFER_PREPARATION_ERR );
+ 	
+ 	task->SetCommandDescriptorBlock ( kSCSICmd_READ_DISC_INFORMATION,
+-									  0x00,
++									  discInfoData->DATA_TYPE,
+ 									  0x00,
+ 									  0x00,
+ 									  0x00,
+@@ -1824,7 +1697,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1853,7 +1726,7 @@ SCSITaskUserClient::ReadTrackInformation ( AppleReadTrackInfoStruct * 	trackInfo
+ 	check ( taskStatus );
+ 	check ( outStructSize );
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1869,7 +1742,7 @@ SCSITaskUserClient::ReadTrackInformation ( AppleReadTrackInfoStruct * 	trackInfo
+ 	require_success ( status, BUFFER_PREPARATION_ERR );
+ 	
+ 	task->SetCommandDescriptorBlock ( kSCSICmd_READ_TRACK_INFORMATION,
+-									  trackInfoData->ADDRESS_NUMBER_TYPE & 0x03,
++									  ( ( trackInfoData->OPEN & 0x01 ) << 2 ) | ( trackInfoData->ADDRESS_NUMBER_TYPE & 0x03 ),
+ 									  ( trackInfoData->LOGICAL_BLOCK_ADDRESS_TRACK_SESSION_NUMBER >> 24 ) & 0xFF,
+ 									  ( trackInfoData->LOGICAL_BLOCK_ADDRESS_TRACK_SESSION_NUMBER >> 16 ) & 0xFF,
+ 									  ( trackInfoData->LOGICAL_BLOCK_ADDRESS_TRACK_SESSION_NUMBER >>  8 ) & 0xFF,
+@@ -1911,7 +1784,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -1940,7 +1813,7 @@ SCSITaskUserClient::ReadDVDStructure ( AppleReadDVDStructureStruct * 	dvdStructD
+ 	check ( taskStatus );
+ 	check ( outStructSize );
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -1956,7 +1829,7 @@ SCSITaskUserClient::ReadDVDStructure ( AppleReadDVDStructureStruct * 	dvdStructD
+ 	require_success ( status, BUFFER_PREPARATION_ERR );
+ 	
+ 	task->SetCommandDescriptorBlock ( kSCSICmd_READ_DVD_STRUCTURE,
+-									  0x00,
++									  dvdStructData->MEDIA_TYPE & 0x0F,
+ 									  ( dvdStructData->ADDRESS >> 24 ) & 0xFF,
+ 									  ( dvdStructData->ADDRESS >> 16 ) & 0xFF,
+ 									  ( dvdStructData->ADDRESS >> 8  ) & 0xFF,
+@@ -2000,7 +1873,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -2030,7 +1903,7 @@ SCSITaskUserClient::SetCDSpeed ( AppleSetCDSpeedStruct *	setCDSpeedData,
+ 	check ( taskStatus );
+ 	check ( outStructSize );
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -2076,7 +1949,7 @@ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -2106,7 +1979,7 @@ SCSITaskUserClient::ReadFormatCapacities ( AppleReadFormatCapacitiesStruct *	rea
+ 	check ( taskStatus );
+ 	check ( outStructSize );
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+ 	require_action ( isInactive ( ) == false, GENERAL_ERR, status = kIOReturnNoDevice );
+ 	
+@@ -2163,7 +2036,7 @@ TASK_SETUP_ERR:
+ EXCLUSIVE_ACCESS_ERR:
+ GENERAL_ERR:
+ 	
+-	fOutstandingCommands--;
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
+ 	return status;
+ 	
+@@ -2178,25 +2051,23 @@ GENERAL_ERR:
+ 
+ 
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+-//	¥ getTargetAndMethodForIndex - 	Returns a pointer to the target of the
+-//									method call and the method vector itself
+-//									based on the provided index.	[PROTECTED]
++//	¥ externalMethod - Takes a method call of a program.			 [PROTECTED]
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ 
+-IOExternalMethod *
+-SCSITaskUserClient::getTargetAndMethodForIndex (
+-							IOService **	target,
+-							UInt32			index )
++IOReturn
++SCSITaskUserClient::externalMethod (
++						uint32_t					selector,
++						IOExternalMethodArguments *	args,
++						IOExternalMethodDispatch *	dispatch,
++						OSObject *					target,
++						void *						reference )
+ {
+ 	
+-	IOExternalMethod *	method = NULL;
+-	
+-	check ( target );
+-	require ( index < kSCSITaskUserClientMethodCount, GENERAL_ERR );
++	IOReturn	status = kIOReturnBadArgument;
+ 	
+-	fOutstandingCommands++;
++	OSIncrementAtomic ( &fOutstandingCommands );
+ 	
+-	require ( isInactive ( ) == false, DECREMENT_COUNTER );
++	require_action ( isInactive ( ) == false, DECREMENT_COUNTER, status = kIOReturnNoDevice );
+ 	
+ 	fProtocolInterface->retain ( );
+ 	
+@@ -2207,70 +2078,223 @@ SCSITaskUserClient::getTargetAndMethodForIndex (
+ 	
+ 	fProtocolInterface->release ( );
+ 	
+-	*target = this;
+-	method 	= &sMethods[index];
++	// The method counts for itself
++	OSDecrementAtomic ( &fOutstandingCommands );
+ 	
++	// The only method called with a port to answer on hands over the callback.
++	if ( args->asyncWakePort != MACH_PORT_NULL )
++	{
++		
++		require ( selector == kSCSITaskUserClientSetAsyncCallback, GENERAL_ERR );
++		require ( ( args->scalarInputCount == 3 ) && ( args->scalarOutputCount == 0 ), GENERAL_ERR );
++		
++		status = SetAsyncCallback ( args->asyncReference,
++									( SInt32 ) args->scalarInput[0],
++									args->scalarInput[1],
++									args->scalarInput[2] );
++		
++	}
+ 	
+-DECREMENT_COUNTER:
++	else
++	{
++		
++		require ( selector < kSCSITaskUserClientMethodCount, GENERAL_ERR );
++		
++		status = super::externalMethod ( selector,
++										 args,
++										 ( IOExternalMethodDispatch * ) &sMethods[selector],
++										 this,
++										 NULL );
++		
++	}
+ 	
+ 	
+-	fOutstandingCommands--;
++GENERAL_ERR:
+ 	
+ 	
+-GENERAL_ERR:
++	return status;
+ 	
+ 	
+-	return method;
++DECREMENT_COUNTER:
++	
++	
++	OSDecrementAtomic ( &fOutstandingCommands );
++	
++	return status;
+ 	
+ }
+ 
+ 
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+-//	¥ getAsyncTargetAndMethodForIndex - Returns a pointer to the target of the
+-//										async method call and the method
+-//										vector itself based on the provided
+-//										index.						[PROTECTED]
++//	¥ sDispatch - Calls the method with the arguments it takes. Their number
++//				  and sizes have been compared with sMethods.  [STATIC][PROTECTED]
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ 
+-IOExternalAsyncMethod *
+-SCSITaskUserClient::getAsyncTargetAndMethodForIndex (
+-							IOService **	target,
+-							UInt32			index )
++IOReturn
++SCSITaskUserClient::sDispatch ( OSObject *					target,
++								void *						reference,
++								IOExternalMethodArguments *	args )
+ {
+ 	
+-	
+-	IOExternalAsyncMethod *	method = NULL;
+-	
+-	check ( target );
+-	require ( index < kSCSITaskUserClientAsyncMethodCount, GENERAL_ERR );
+-	
+-	fOutstandingCommands++;
+-	
+-	require ( isInactive ( ) == false, DECREMENT_COUNTER );
+-	
+-	fProtocolInterface->retain ( );
+-	
+-	if ( fProtocolInterface->IsPowerManagementIntialized ( ) )
++	SCSITaskUserClient *	uc			= ( SCSITaskUserClient * ) target;
++	const uint64_t *		scalars		= args->scalarInput;
++	const void *			in			= args->structureInput;
++	UInt32					inSize		= args->structureInputSize;
++	SCSITaskStatus *		taskStatus	= ( SCSITaskStatus * ) args->structureOutput;
++	UInt32					outSize		= args->structureOutputSize;
++	IOReturn				status		= kIOReturnBadArgument;
++	SInt32					taskReference;
++	SCSITaskStatus			unitStatus;
++	UInt32					trayState;
++	
++	// Only the list of ranges of a task may be too long for a message
++	require ( ( args->structureOutputDescriptor == NULL ), GENERAL_ERR );
++	require ( ( args->structureInputDescriptor == NULL ) ||
++			  ( args->selector == kSCSITaskUserClientExecuteTask ), GENERAL_ERR );
++	
++	switch ( args->selector )
+ 	{
+-		fProtocolInterface->CheckPowerState ( );
++		
++		case kSCSITaskUserClientIsExclusiveAccessAvailable:
++			status = uc->IsExclusiveAccessAvailable ( );
++			break;
++		
++		case kSCSITaskUserClientObtainExclusiveAccess:
++			status = uc->ObtainExclusiveAccess ( );
++			break;
++		
++		case kSCSITaskUserClientReleaseExclusiveAccess:
++			status = uc->ReleaseExclusiveAccess ( );
++			break;
++		
++		case kSCSITaskUserClientCreateTask:
++			taskReference = -1;
++			status = uc->CreateTask ( &taskReference );
++			args->scalarOutput[0] = ( UInt32 ) taskReference;
++			break;
++		
++		case kSCSITaskUserClientReleaseTask:
++			status = uc->ReleaseTask ( ( SInt32 ) scalars[0] );
++			break;
++		
++		case kSCSITaskUserClientAbortTask:
++			status = uc->AbortTask ( ( SInt32 ) scalars[0] );
++			break;
++		
++		case kSCSITaskUserClientExecuteTask:
++		{
++			
++			// A long list of ranges comes as memory of the program.
++			IOMemoryDescriptor *	list	= args->structureInputDescriptor;
++			void *					copy	= NULL;
++			
++			if ( list != NULL )
++			{
++				
++				require ( ( list->getLength ( ) <= UINT32_MAX ), GENERAL_ERR );
++				inSize	= ( UInt32 ) list->getLength ( );
++				copy	= IOMalloc ( inSize );
++				require_nonzero_action ( copy, GENERAL_ERR, status = kIOReturnNoMemory );
++				
++				status = list->prepare ( );
++				if ( status == kIOReturnSuccess )
++				{
++					if ( list->readBytes ( 0, copy, inSize ) != inSize )
++						status = kIOReturnVMError;
++					list->complete ( );
++				}
++				in = copy;
++				
++			}
++			
++			else
++			{
++				status = kIOReturnSuccess;
++			}
++			
++			if ( status == kIOReturnSuccess )
++				status = uc->ExecuteTask ( ( const SCSITaskData * ) in, inSize );
++			
++			if ( copy != NULL )
++				IOFree ( copy, inSize );
++			break;
++			
++		}
++		
++		case kSCSITaskUserClientSetBuffers:
++			status = uc->SetBuffers ( ( SInt32 ) scalars[0], scalars[1], scalars[2], scalars[3] );
++			break;
++		
++		case kMMCDeviceTestUnitReady:
++			unitStatus = kSCSITaskStatus_No_Status;
++			status = uc->TestUnitReady ( scalars[0], &unitStatus, &outSize );
++			args->scalarOutput[0] = unitStatus;
++			break;
++		
++		case kMMCDeviceGetTrayState:
++			trayState = 0;
++			status = uc->GetTrayState ( &trayState );
++			args->scalarOutput[0] = trayState;
++			break;
++		
++		case kMMCDeviceSetTrayState:
++			status = uc->SetTrayState ( ( UInt32 ) scalars[0] );
++			break;
++		
++		case kMMCDeviceInquiry:
++			status = uc->Inquiry ( ( AppleInquiryStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceGetPerformance:
++			status = uc->GetPerformance ( ( AppleGetPerformanceStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceGetConfiguration:
++			status = uc->GetConfiguration ( ( AppleGetConfigurationStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceModeSense10:
++			status = uc->ModeSense10 ( ( AppleModeSense10Struct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceSetWriteParametersModePage:
++			status = uc->SetWriteParametersModePage ( ( AppleWriteParametersModePageStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceReadTableOfContents:
++			status = uc->ReadTableOfContents ( ( AppleReadTableOfContentsStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceReadDiscInformation:
++			status = uc->ReadDiscInformation ( ( AppleReadDiscInfoStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceReadTrackInformation:
++			status = uc->ReadTrackInformation ( ( AppleReadTrackInfoStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceReadDVDStructure:
++			status = uc->ReadDVDStructure ( ( AppleReadDVDStructureStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceSetCDSpeed:
++			status = uc->SetCDSpeed ( ( AppleSetCDSpeedStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		case kMMCDeviceReadFormatCapacities:
++			status = uc->ReadFormatCapacities ( ( AppleReadFormatCapacitiesStruct * ) in, taskStatus, inSize, &outSize );
++			break;
++		
++		default:
++			break;
++		
+ 	}
+ 	
+-	fProtocolInterface->release ( );
+-	
+-	*target = this;
+-	method 	= &sAsyncMethods[index];
+-	
+-	
+-DECREMENT_COUNTER:
+-	
+-	
+-	fOutstandingCommands--;
+-	
+ 	
+ GENERAL_ERR:
+ 	
+ 	
+-	return method;
++	return status;
+ 	
+ }
+ 
+@@ -2360,7 +2384,7 @@ GENERAL_ERR:
+ 
+ IOReturn
+ SCSITaskUserClient::GatedValidateTask ( SCSITask * 		request,
+-										SCSITaskData * 	args,
++										const SCSITaskData * 	args,
+ 										UInt32 			argSize )
+ {
+ 	
+@@ -2497,12 +2521,12 @@ SCSITaskUserClient::GatedValidateTask ( SCSITask * 		request,
+ 	if ( args->scatterGatherEntries > 0 )
+ 	{
+ 		
+-		UInt32		structSizeWithoutList = sizeof ( SCSITaskData ) - sizeof ( IOVirtualRange );
++		UInt32		structSizeWithoutList = ( UInt32 ) offsetof ( SCSITaskData, scatterGatherList );
+ 		UInt32		sgListSize = 0;
+ 		
+ 		sgListSize = argSize - structSizeWithoutList;
+ 		
+-		require_string ( ( sgListSize / sizeof ( IOVirtualRange ) ) == args->scatterGatherEntries,
++		require_string ( ( sgListSize / sizeof ( IOAddressRange ) ) == args->scatterGatherEntries,
+ 						 INVALID_ARGUMENT,
+ 						 "Invalid scatter-gather list" );
+ 		
+@@ -2536,7 +2560,7 @@ SCSITaskUserClient::GatedWaitForTask ( SCSITask * request )
+ 	refCon = ( SCSITaskRefCon * ) request->GetApplicationLayerReference ( );
+ 	check ( refCon );
+ 	
+-	while ( request->GetTaskState ( ) != kSCSITaskState_ENDED )
++	while ( refCon->done == false )
+ 	{
+ 		
+ 		status = fCommandGate->commandSleep ( &refCon->commandType, THREAD_UNINT );
+@@ -2630,7 +2654,7 @@ SCSITaskUserClient::HandleTerminate ( IOService * provider )
+ 
+ IOReturn
+ SCSITaskUserClient::SendCommand ( SCSITask * 		request,
+-								  void * 			senseBuffer,
++								  mach_vm_address_t 			senseBuffer,
+ 								  SCSITaskStatus *	taskStatus )
+ {
+ 	
+@@ -2657,13 +2681,14 @@ SCSITaskUserClient::SendCommand ( SCSITask * 		request,
+ 								   0x00 );
+ 	
+ 	result = request->SetAutoSenseDataBuffer (
+-								( SCSI_Sense_Data * ) senseBuffer,
++								( SCSI_Sense_Data * ) ( uintptr_t ) senseBuffer,
+ 								sizeof ( SCSI_Sense_Data ),
+ 								fTask );
+ 	
+ 	require ( result, ErrorExit );
+ 	
+-	status = request->GetAutosenseDataBuffer ( )->prepare ( );
++	status = ( request->GetAutosenseDataBuffer ( ) != NULL ) ?
++				request->GetAutosenseDataBuffer ( )->prepare ( ) : kIOReturnVMError;
+ 	require_success ( status, ErrorExit );
+ 	
+ 	// Retain the task. It will be released by sTaskCallback method.
+@@ -2706,6 +2731,9 @@ SCSITaskUserClient::TaskCallback ( SCSITask * task, SCSITaskRefCon * refCon )
+ 	check ( task );
+ 	check ( refCon );
+ 	
++	// A program that is answered may close its connection at once
++	retain ( );
++	
+ 	buffer = refCon->taskResultsBuffer;	
+ 	if ( buffer != NULL )
+ 	{
+@@ -2734,14 +2762,13 @@ SCSITaskUserClient::TaskCallback ( SCSITask * task, SCSITaskRefCon * refCon )
+ 		buffer->complete ( );
+ 	}
+ 	
+-	// Release the task as it was retained in ExecuteTask or SendCommand
+-	task->release ( );
+ 	
+ 	if ( refCon->commandType == kCommandTypeNonExclusive )
+ 	{
+ 		
+-		fOutstandingCommands--;
+-		fCommandGate->commandWakeup ( &refCon->commandType );
++		OSDecrementAtomic ( &fOutstandingCommands );
++		fCommandGate->runAction ( ( IOCommandGate::Action ) &SCSITaskUserClient::sSignalTask,
++								  ( void * ) refCon );
+ 		
+ 	}
+ 	
+@@ -2749,17 +2776,18 @@ SCSITaskUserClient::TaskCallback ( SCSITask * task, SCSITaskRefCon * refCon )
+ 	{
+ 		
+ 		// We've executed the task, so decrement the count now.
+-		fOutstandingCommands--;
+-		fCommandGate->commandWakeup ( &refCon->commandType );
++		OSDecrementAtomic ( &fOutstandingCommands );
++		fCommandGate->runAction ( ( IOCommandGate::Action ) &SCSITaskUserClient::sSignalTask,
++								  ( void * ) refCon );
+ 		
+ 	}
+ 		
+ 	else
+ 	{
+ 		
+-		OSAsyncReference	asyncRef;
++		OSAsyncReference64	asyncRef;
+ 		
+-		bcopy ( refCon->asyncReference, asyncRef, sizeof ( OSAsyncReference ) );
++		bcopy ( refCon->asyncReference, asyncRef, sizeof ( OSAsyncReference64 ) );
+ 		
+ 		STATUS_LOG ( ( "asyncRef[0] = %d\n", asyncRef[0] ) );
+ 		
+@@ -2773,16 +2801,21 @@ SCSITaskUserClient::TaskCallback ( SCSITask * task, SCSITaskRefCon * refCon )
+ 		}
+ 		
+ 		// Send the result
+-        ( void ) sendAsyncResult ( asyncRef, kIOReturnSuccess, NULL, 0 );
++        ( void ) sendAsyncResult64 ( asyncRef, kIOReturnSuccess, NULL, 0 );
+ 		
+ 		// We've executed asynchronously, so decrement the count now.
+-		fOutstandingCommands--;
++		OSDecrementAtomic ( &fOutstandingCommands );
+ 		
+ 	}
+ 	
++	// Release the task as it was retained in ExecuteTask or SendCommand
++	task->release ( );
++	
+ 	if ( isInactive ( ) && ( fOutstandingCommands == 0 ) )
+ 		HandleTerminate ( fProvider );
+ 	
++	release ( );
++	
+ }
+ 
+ 
+@@ -2825,7 +2858,7 @@ TASK_CREATE_ERR:
+ 
+ IOReturn
+ SCSITaskUserClient::PrepareBuffers ( IOMemoryDescriptor **	buffer,
+-									 void *					userBuffer,
++									 mach_vm_address_t					userBuffer,
+ 									 IOByteCount			bufferSize,
+ 									 IODirection			direction )
+ {
+@@ -2835,7 +2868,7 @@ SCSITaskUserClient::PrepareBuffers ( IOMemoryDescriptor **	buffer,
+ 	check ( buffer );
+ 	check ( userBuffer );
+ 	
+-	*buffer = IOMemoryDescriptor::withAddress ( ( vm_address_t ) userBuffer,
++	*buffer = IOMemoryDescriptor::withAddressRange ( userBuffer,
+ 											    bufferSize,
+ 											    direction,
+ 											    fTask );
+@@ -2920,6 +2953,24 @@ SCSITaskUserClient::sReleaseTask ( void * self, SInt32 taskReference, void * tas
+ }
+ 
+ 
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++//	¥ sSignalTask - Wakes the thread that waits for the task. Called in the
++//					command gate, so that it cannot look before it sleeps.
++//															 [STATIC][PROTECTED]
++//ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
++
++IOReturn
++SCSITaskUserClient::sSignalTask ( void * userClient, SCSITaskRefCon * refCon )
++{
++	
++	refCon->done = true;
++	( ( SCSITaskUserClient * ) userClient )->fCommandGate->commandWakeup ( &refCon->commandType );
++	
++	return kIOReturnSuccess;
++	
++}
++
++
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ //	¥ sWaitForTask - Called by runAction and holds the workloop lock.
+ //																	[STATIC]
+@@ -2944,7 +2995,7 @@ SCSITaskUserClient::sWaitForTask ( void *		userClient,
+ IOReturn
+ SCSITaskUserClient::sValidateTask ( void *			userClient,
+ 									SCSITask *		request,
+-									SCSITaskData *	args,
++									const SCSITaskData *	args,
+ 									UInt32			argSize )
+ {
+ 	
+--- a/UserClient/SCSITaskUserClient.h
++++ b/UserClient/SCSITaskUserClient.h
+@@ -73,8 +73,9 @@ struct SCSITaskRefCon
+ {
+ 	SCSITaskUserClient *	self;
+ 	IOMemoryDescriptor *	taskResultsBuffer;
+-	OSAsyncReference		asyncReference;
++	OSAsyncReference64		asyncReference;
+ 	UInt32					commandType;
++	bool					done;		// set in the command gate once the results are written
+ };
+ typedef struct SCSITaskRefCon SCSITaskRefCon;
+ 
+@@ -104,17 +105,17 @@ public:
+ 	
+     virtual IOReturn CreateTask 		( SInt32 * taskReference );
+     virtual IOReturn ReleaseTask 		( SInt32 taskReference );
+-	virtual IOReturn ExecuteTask 		( SCSITaskData * args, UInt32 argSize );
++	virtual IOReturn ExecuteTask 		( const SCSITaskData * args, UInt32 argSize );
+ 	virtual IOReturn AbortTask 			( SInt32 taskReference );
+ 	virtual IOReturn SetBuffers 		( SInt32 taskReference,
+-										  vm_address_t results,
+-										  vm_address_t senseData,
+-										  UInt32 senseBufferSize );
++										  mach_vm_address_t results,
++										  mach_vm_address_t senseData,
++										  UInt64 senseBufferSize );
+ 	
+-    virtual IOReturn SetAsyncCallback 	( OSAsyncReference asyncRef,
++    virtual IOReturn SetAsyncCallback 	( io_user_reference_t * asyncRef,
+     									  SInt32 taskReference,
+-										  void * callback,
+-										  void * userRefCon );
++										  mach_vm_address_t callback,
++										  io_user_reference_t userRefCon );
+ 	
+ 	// MMC Device methods
+ 	virtual IOReturn Inquiry 			( AppleInquiryStruct * 	inquiryData,
+@@ -122,7 +123,7 @@ public:
+ 							  			  UInt32				inStructSize,
+ 							  			  UInt32 *				outStructSize );
+ 
+-	virtual IOReturn TestUnitReady 		( vm_address_t 		senseDataBuffer,
++	virtual IOReturn TestUnitReady 		( mach_vm_address_t 		senseDataBuffer,
+ 										  SCSITaskStatus * 	outTaskStatus,
+ 										  UInt32 * 			outStructSize );
+ 
+@@ -184,19 +185,23 @@ public:
+ 	
+ protected:
+ 	
+-	static IOExternalMethod				sMethods[kSCSITaskUserClientMethodCount];
+-	static IOExternalAsyncMethod		sAsyncMethods[kSCSITaskUserClientAsyncMethodCount];
++	static const IOExternalMethodDispatch	sMethods[kSCSITaskUserClientMethodCount];
++	
++	// Takes a command of a program from its arguments to its method.
++	static IOReturn	sDispatch			( OSObject * target, void * reference, IOExternalMethodArguments * args );
+ 
+ 	static IOReturn	sCreateTask 		( void * self, SCSITask * task, SInt32 * taskReference );
+ 	static IOReturn	sReleaseTask 		( void * self, SInt32 taskReference, void * task );
++	static IOReturn	sSignalTask			( void * userClient, SCSITaskRefCon * refCon );
++	
+ 	static IOReturn	sWaitForTask 		( void * userClient, SCSITask * request );
+-	static IOReturn	sValidateTask 		( void * userClient, SCSITask * request, SCSITaskData * args, UInt32 argSize );
++	static IOReturn	sValidateTask 		( void * userClient, SCSITask * request, const SCSITaskData * args, UInt32 argSize );
+ 	static void 	sTaskCallback		( SCSITaskIdentifier completedTask );
+ 	
+ 	virtual IOReturn GatedCreateTask 	( SCSITask * task, SInt32 * taskReference );
+ 	virtual IOReturn GatedReleaseTask 	( SInt32 taskReference, SCSITask ** task );
+ 	virtual IOReturn GatedWaitForTask 	( SCSITask * request );
+-	virtual IOReturn GatedValidateTask 	( SCSITask * request, SCSITaskData * args, UInt32 argSize );
++	virtual IOReturn GatedValidateTask 	( SCSITask * request, const SCSITaskData * args, UInt32 argSize );
+ 	virtual void	 TaskCallback		( SCSITask * task, SCSITaskRefCon * refCon );
+ 	
+ 	task_t								fTask;
+@@ -205,16 +210,19 @@ protected:
+ 	SCSITask *							fArray[kMaxSCSITaskArraySize];
+ 	IOCommandGate *						fCommandGate;
+ 	IOWorkLoop *						fWorkLoop;
+-	UInt32								fOutstandingCommands;
++	volatile SInt32								fOutstandingCommands;
+ 	
+-	virtual IOExternalAsyncMethod *		getAsyncTargetAndMethodForIndex ( IOService ** target, UInt32 index );	
+-	virtual IOExternalMethod *			getTargetAndMethodForIndex 		( IOService ** target, UInt32 index );
++	virtual IOReturn	externalMethod	( uint32_t selector,
++										  IOExternalMethodArguments * args,
++										  IOExternalMethodDispatch * dispatch = 0,
++										  OSObject * target = 0,
++										  void * reference = 0 );
+ 	
+ 	virtual IOReturn 	HandleTerminate	( IOService * provider );
+-	virtual IOReturn	SendCommand 	( SCSITask * request, void * senseBuffer, SCSITaskStatus * taskStatus );
++	virtual IOReturn	SendCommand 	( SCSITask * request, mach_vm_address_t senseBuffer, SCSITaskStatus * taskStatus );
+ 	
+ 	virtual IOReturn	SetupTask		( SCSITask ** task );
+-	virtual IOReturn	PrepareBuffers	( IOMemoryDescriptor ** buffer, void * userBuffer, IOByteCount bufferSize, IODirection direction );
++	virtual IOReturn	PrepareBuffers	( IOMemoryDescriptor ** buffer, mach_vm_address_t userBuffer, IOByteCount bufferSize, IODirection direction );
+ 	virtual IOReturn	CompleteBuffers ( IOMemoryDescriptor * buffer );
+ 	
+ };
+--- a/UserClient/SCSITaskUserClientIniter.cpp
++++ b/UserClient/SCSITaskUserClientIniter.cpp
+@@ -143,7 +143,7 @@ SCSITaskUserClientIniter::start ( IOService * provider )
+ 			// the first is the provider object's address, the second two are the
+ 			// time in the form of a mach_timespec.
+ 			
+-			uid[0] = ( UInt32 ) provider;
++			uid[0] = ( UInt32 ) ( uintptr_t ) provider;
+ 			IOGetTime ( ( mach_timespec * ) &uid[1] );
+ 			
+ 			STATUS_LOG ( ( "merging properties\n" ) );
+--- a/UserClientLib/SCSITaskLibPriv.h
++++ b/UserClientLib/SCSITaskLibPriv.h
+@@ -68,7 +68,7 @@ enum
+ 	kSCSITaskUserClientSetBuffers					= 7,	// kIOUCScalarIScalarO, 4, 0
+ 	// MMC-2 device
+ 	kMMCDeviceInquiry								= 8,	// kIOUCStructIStructO, sizeof ( AppleInquiryStruct ), sizeof ( SCSITaskStatus )
+-	kMMCDeviceTestUnitReady							= 9,	// kIOUCScalarIStructO, 1, sizeof ( SCSITaskStatus )
++	kMMCDeviceTestUnitReady							= 9,	// kIOUCScalarIScalarO, 1, 1
+ 	kMMCDeviceGetPerformance						= 10,	// kIOUCStructIStructO, sizeof ( AppleGetPerformanceStruct ), sizeof ( SCSITaskStatus )
+ 	kMMCDeviceGetConfiguration						= 11,	// kIOUCStructIStructO, sizeof ( AppleGetConfigurationStruct ), sizeof ( SCSITaskStatus )
+ 	kMMCDeviceModeSense10							= 12,	// kIOUCStructIStructO, sizeof ( AppleModeSense10Struct ), sizeof ( SCSITaskStatus )
+@@ -101,10 +101,16 @@ enum
+ //	Exclusive Command Structures
+ //ÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑÑ
+ 
++// These structures have the layout of the library SCSITaskLib of Mac OS X 10.5,
++// which is one for the programs of 32 and of 64 bits: no byte between two
++// fields, every address of the program in 64 bits, all in its byte order.
++
++#pragma pack(1)
++
+ struct SCSITaskData
+ {
+ 	UInt32							taskReference;
+-	bool							isSync;
++	UInt8							isSync;
+ 	SCSITaskAttribute				taskAttribute;
+ 	SCSICommandDescriptorBlock		cdbData;
+ 	UInt8							cdbSize;
+@@ -112,7 +118,7 @@ struct SCSITaskData
+ 	UInt8							transferDirection;
+ 	UInt32							timeoutDuration;
+ 	UInt32							scatterGatherEntries;
+-	IOVirtualRange					scatterGatherList[1];
++	IOAddressRange					scatterGatherList[1];
+ };
+ typedef struct SCSITaskData SCSITaskData;
+ 
+@@ -138,9 +144,9 @@ typedef struct SCSITaskResults SCSITaskResults;
+ 
+ struct AppleInquiryStruct
+ {
+-	void *				buffer;
++	mach_vm_address_t				buffer;
+ 	SCSICmdField1Byte 	bufferSize;
+-	void *				senseDataBuffer;
++	mach_vm_address_t				senseDataBuffer;
+ };
+ typedef struct AppleInquiryStruct AppleInquiryStruct;
+ 
+@@ -151,9 +157,9 @@ struct AppleGetPerformanceStruct
+ 	SCSICmdField4Byte 	STARTING_LBA;
+ 	SCSICmdField2Byte	MAXIMUM_NUMBER_OF_DESCRIPTORS;
+ 	SCSICmdField1Byte	TYPE;
+-	void *				buffer;
++	mach_vm_address_t				buffer;
+ 	SCSICmdField2Byte	bufferSize;
+-	void *				senseDataBuffer;
++	mach_vm_address_t				senseDataBuffer;
+ };
+ typedef struct AppleGetPerformanceStruct AppleGetPerformanceStruct;
+ 
+@@ -162,9 +168,9 @@ struct AppleGetConfigurationStruct
+ {
+ 	SCSICmdField1Byte 	RT;
+ 	SCSICmdField2Byte 	STARTING_FEATURE_NUMBER;
+-	void *				buffer;
++	mach_vm_address_t				buffer;
+ 	SCSICmdField2Byte	bufferSize;
+-	void *				senseDataBuffer;
++	mach_vm_address_t				senseDataBuffer;
+ };
+ typedef struct AppleGetConfigurationStruct AppleGetConfigurationStruct;
+ 
+@@ -175,18 +181,18 @@ struct AppleModeSense10Struct
+ 	SCSICmdField1Bit	DBD;
+ 	SCSICmdField2Bit	PC;
+ 	SCSICmdField6Bit	PAGE_CODE;
+-	void *				buffer;
++	mach_vm_address_t				buffer;
+ 	SCSICmdField2Byte	bufferSize;
+-	void *				senseDataBuffer;
++	mach_vm_address_t				senseDataBuffer;
+ };
+ typedef struct AppleModeSense10Struct AppleModeSense10Struct;
+ 
+ 
+ struct AppleWriteParametersModePageStruct
+ {
+-	void *				buffer;
++	mach_vm_address_t				buffer;
+ 	SCSICmdField2Byte 	bufferSize;
+-	void *				senseDataBuffer;
++	mach_vm_address_t				senseDataBuffer;
+ };
+ typedef struct AppleWriteParametersModePageStruct AppleWriteParametersModePageStruct;
+ 
+@@ -196,40 +202,43 @@ struct AppleReadTableOfContentsStruct
+ 	SCSICmdField1Bit 	MSF;
+ 	SCSICmdField4Bit 	FORMAT;
+ 	SCSICmdField1Byte	TRACK_SESSION_NUMBER;
+-	void *				buffer;
++	mach_vm_address_t				buffer;
+ 	SCSICmdField2Byte	bufferSize;
+-	void *				senseDataBuffer;
++	mach_vm_address_t				senseDataBuffer;
+ };
+ typedef struct AppleReadTableOfContentsStruct AppleReadTableOfContentsStruct;
+ 
+ 
+ struct AppleReadDiscInfoStruct
+ {
+-	void *				buffer;
++	SCSICmdField3Bit	DATA_TYPE;
++	mach_vm_address_t				buffer;
+ 	SCSICmdField2Byte 	bufferSize;
+-	void *				senseDataBuffer;
++	mach_vm_address_t				senseDataBuffer;
+ };
+ typedef struct AppleReadDiscInfoStruct AppleReadDiscInfoStruct;
+ 
+ struct AppleReadTrackInfoStruct
+ {
++	SCSICmdField1Bit	OPEN;
+ 	SCSICmdField1Byte	ADDRESS_NUMBER_TYPE;
+ 	SCSICmdField4Byte	LOGICAL_BLOCK_ADDRESS_TRACK_SESSION_NUMBER;
+-	void *				buffer;
++	mach_vm_address_t				buffer;
+ 	SCSICmdField2Byte 	bufferSize;
+-	void *				senseDataBuffer;
++	mach_vm_address_t				senseDataBuffer;
+ };
+ typedef struct AppleReadTrackInfoStruct AppleReadTrackInfoStruct;
+ 
+ struct AppleReadDVDStructureStruct
+ {
++	SCSICmdField4Bit			MEDIA_TYPE;
+ 	SCSICmdField4Byte 			ADDRESS;
+ 	SCSICmdField1Byte 			LAYER_NUMBER;
+ 	SCSICmdField1Byte 			FORMAT;
+-	void * 						buffer;
++	mach_vm_address_t 						buffer;
+ 	SCSICmdField2Byte 			bufferSize;
+ 	SCSICmdField2Bit 			AGID;
+-	void *						senseDataBuffer;
++	mach_vm_address_t						senseDataBuffer;
+ };
+ typedef struct AppleReadDVDStructureStruct AppleReadDVDStructureStruct;
+ 
+@@ -237,18 +246,20 @@ struct AppleSetCDSpeedStruct
+ {
+ 	SCSICmdField2Byte 			LOGICAL_UNIT_READ_SPEED;
+ 	SCSICmdField2Byte 			LOGICAL_UNIT_WRITE_SPEED;
+-	void *						senseDataBuffer;
++	mach_vm_address_t						senseDataBuffer;
+ };
+ typedef struct AppleSetCDSpeedStruct AppleSetCDSpeedStruct;
+ 
+ struct AppleReadFormatCapacitiesStruct
+ {
+-	void * 						buffer;
++	mach_vm_address_t 						buffer;
+ 	SCSICmdField2Byte 			bufferSize;
+-	void *						senseDataBuffer;
++	mach_vm_address_t						senseDataBuffer;
+ };
+ typedef struct AppleReadFormatCapacitiesStruct AppleReadFormatCapacitiesStruct;
+ 
++#pragma pack()
++
+ 
+ #ifdef __cplusplus
+ }
