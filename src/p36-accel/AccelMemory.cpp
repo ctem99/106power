@@ -4,13 +4,39 @@
  * SPDX-License-Identifier: MIT
  */
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMapper.h>
+#include <IOKit/pci/IOPCIDevice.h>
 
 #include "AccelMemory.h"
 
 #define super OSObject
 OSDefineMetaClassAndStructors(org_106power_AccelMemory, OSObject)
 
-org_106power_AccelMemory *org_106power_AccelMemory::withCapacity(UInt64 bytes, bool contiguous)
+void AccelBus::open(IOPCIDevice *card, UInt32 bits)
+{
+	addressBits = bits;
+#ifdef __LP64__
+	mapper = IOMapper::copyMapperForDevice(card);	/* a host bridge has its own */
+#else
+	(void)card;
+	mapper = 0;
+#endif
+	if (!mapper) {
+		IOMapper::checkForSystemMapper();
+		mapper = IOMapper::gSystem;
+		if (mapper)
+			mapper->retain();
+	}
+}
+
+void AccelBus::close()
+{
+	if (mapper)
+		mapper->release();
+	mapper = 0;
+}
+
+org_106power_AccelMemory *org_106power_AccelMemory::withCapacity(const AccelBus *bus, UInt64 bytes, bool contiguous)
 {
 	org_106power_AccelMemory *me = new org_106power_AccelMemory;
 	IOBufferMemoryDescriptor *memory;
@@ -21,22 +47,27 @@ org_106power_AccelMemory *org_106power_AccelMemory::withCapacity(UInt64 bytes, b
 		return 0;
 	}
 	bytes = (bytes + kAccelPageBytes - 1) & ~(UInt64)(kAccelPageBytes - 1);
-	/* every card served here takes 32 address bits from its bus */
-	memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
-		(contiguous ? kIOMemoryPhysicallyContiguous : 0), bytes, 0xfffff000ULL);
+	/* a mapper reaches all memory for the card; without one the memory has to lie where the card's address bits reach */
+	if (bus->mapper || bus->addressBits >= 64)
+		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut |
+			(contiguous ? kIOMemoryPhysicallyContiguous : 0), bytes, page_size);
+	else
+		memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut |
+			(contiguous ? kIOMemoryPhysicallyContiguous : 0), bytes,
+			((1ULL << bus->addressBits) - 1) & ~(UInt64)(kAccelPageBytes - 1));
 	if (memory) {
 		me->fBytes = memory->getBytesNoCopy();
 		if (me->fBytes)
 			bzero(me->fBytes, bytes);
 	}
-	if (!memory || !me->fBytes || !me->wire(memory, bytes)) {
+	if (!memory || !me->fBytes || !me->wire(bus, memory, bytes, contiguous)) {
 		me->release();
 		return 0;
 	}
 	return me;
 }
 
-org_106power_AccelMemory *org_106power_AccelMemory::forSharing(UInt64 bytes)
+org_106power_AccelMemory *org_106power_AccelMemory::forSharing(const AccelBus *bus, UInt64 bytes)
 {
 	org_106power_AccelMemory *me = new org_106power_AccelMemory;
 	IOBufferMemoryDescriptor *memory;
@@ -49,7 +80,7 @@ org_106power_AccelMemory *org_106power_AccelMemory::forSharing(UInt64 bytes)
 	bytes = (bytes + kAccelPageBytes - 1) & ~(UInt64)(kAccelPageBytes - 1);
 	memory = IOBufferMemoryDescriptor::inTaskWithOptions(0, kIODirectionInOut | kIOMemoryPageable | kIOMemoryKernelUserShared,
 		bytes, page_size);
-	if (!memory || !me->wire(memory, bytes)) {
+	if (!memory || !me->wire(bus, memory, bytes, false)) {
 		me->release();
 		return 0;
 	}
@@ -57,7 +88,7 @@ org_106power_AccelMemory *org_106power_AccelMemory::forSharing(UInt64 bytes)
 }
 
 /* Takes over the reference to memory. */
-bool org_106power_AccelMemory::wire(IOBufferMemoryDescriptor *memory, UInt64 bytes)
+bool org_106power_AccelMemory::wire(const AccelBus *bus, IOBufferMemoryDescriptor *memory, UInt64 bytes, bool contiguous)
 {
 	UInt64 offset = 0;
 	UInt32 page = 0;
@@ -71,7 +102,9 @@ bool org_106power_AccelMemory::wire(IOBufferMemoryDescriptor *memory, UInt64 byt
 	if (!fBus)
 		return false;
 	bzero(fBus, pages() * sizeof(UInt64));
-	fCommand = IODMACommand::withSpecification(kIODMACommandOutputHost64, 32, 0, IODMACommand::kMapped, 0, kAccelPageBytes);
+	/* a card of 64 address bits goes around the mapper's table, which has room for part of the memory only */
+	fCommand = IODMACommand::withSpecification(kIODMACommandOutputHost64, bus->addressBits, 0,
+		bus->addressBits >= 64 ? IODMACommand::kBypassed : IODMACommand::kMapped, 0, kAccelPageBytes, bus->mapper);
 	if (!fCommand || fCommand->setMemoryDescriptor(fMemory, true) != kIOReturnSuccess)
 		return false;
 	fCommandSet = true;
@@ -85,6 +118,11 @@ bool org_106power_AccelMemory::wire(IOBufferMemoryDescriptor *memory, UInt64 byt
 			UInt64 at = segment[i].fIOVMAddr, end = at + segment[i].fLength;
 
 			if ((at | end) & (kAccelPageBytes - 1))
+				return false;
+			/* what the card cannot put out is refused here, so that no chip's table is given a cut address */
+			if (end <= at || (bus->addressBits < 64 && (end - 1) >> bus->addressBits))
+				return false;
+			if (contiguous && page && at != fBus[page - 1] + kAccelPageBytes)
 				return false;
 			for (; at < end && page < pages(); at += kAccelPageBytes)
 				fBus[page++] = at;

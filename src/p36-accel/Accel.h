@@ -126,6 +126,10 @@ public:
 
 private:
 	static bool displayFound(void *target, void *refCon, IOService *service);
+#ifdef __LP64__
+	static bool displayMatched(void *target, void *refCon, IOService *service, IONotifier *)
+		{ return displayFound(target, refCon, service); }
+#endif
 	static IOReturn displayChanged(OSObject *self, void *ref, IOFramebuffer *framebuffer, IOIndex event, void *info);
 	void readScreen();
 	void announce(bool present);

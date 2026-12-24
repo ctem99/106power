@@ -41,6 +41,12 @@
 OSDefineMetaClassAndAbstractStructors(org_106power_AccelChip, OSObject)
 OSDefineMetaClassAndStructors(org_106power_R300Chip, org_106power_AccelChip)
 
+void org_106power_AccelChip::free()
+{
+	fBus.close();
+	OSObject::free();
+}
+
 UInt32 org_106power_R300Chip::read(UInt32 reg) const
 {
 	UInt32 value = OSReadLittleInt32((volatile void *)fRegs, reg);
@@ -68,6 +74,7 @@ bool org_106power_R300Chip::setUp(IOPCIDevice *card, IOService *owner)
 	fOwner = owner;
 	card->setMemoryEnable(true);
 	card->setBusMasterEnable(true);
+	fBus.open(card, 32);	/* an entry of the page table is a 32-bit address */
 	fRegsMap = card->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
 	if (!fRegsMap)
 		return false;
@@ -115,6 +122,7 @@ void org_106power_R300Chip::free()
 void org_106power_R300Chip::setTable(UInt32 page, UInt64 bus)
 {
 	if (page < fLayout.tableSize / kAccelPageBytes)
+		/* AccelMemory gives no address beyond the 32 bits asked for in setUp() */
 		OSWriteLittleInt32(fTable->bytes(), page * 4, (UInt32)(bus ? bus : fNothing->busOfPage(0)));
 }
 
@@ -226,10 +234,10 @@ bool org_106power_R300Chip::start()
 	const UInt64 fencePage = fLayout.tableBase + (UInt64)kFencePage * kAccelPageBytes;
 	UInt32 control, i, fence;
 
-	fTable = org_106power_AccelMemory::withCapacity(tablePages * 4, true);
-	fRingMemory = org_106power_AccelMemory::withCapacity(kRingWords * 4, false);
-	fFenceMemory = org_106power_AccelMemory::withCapacity(kAccelPageBytes, false);
-	fNothing = org_106power_AccelMemory::withCapacity(kAccelPageBytes, false);
+	fTable = org_106power_AccelMemory::withCapacity(bus(), tablePages * 4, true);
+	fRingMemory = org_106power_AccelMemory::withCapacity(bus(), kRingWords * 4, false);
+	fFenceMemory = org_106power_AccelMemory::withCapacity(bus(), kAccelPageBytes, false);
+	fNothing = org_106power_AccelMemory::withCapacity(bus(), kAccelPageBytes, false);
 	if (!fTable || !fRingMemory || !fFenceMemory || !fNothing) {
 		IOLog("R300: no memory for page table and ring\n");
 		return false;

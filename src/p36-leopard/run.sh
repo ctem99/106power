@@ -11,7 +11,7 @@
 #         later. The network leads to this Mac's end of the ssh connection only. --no-window: the same machine without a window.
 #         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
-#         drivers of src/p20-xnu/drivers.sh, on the card bochs-display, for there is no 64-bit driver of the Radeon 9700. It has a
+#         drivers of src/p20-xnu/drivers.sh, on the card bochs-display unless --card names another. It has a
 #         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image
 # stop    shuts Mac OS X down, which ends QEMU: what "Shut Down" in the guest's Apple menu does too. --now ends QEMU at once, as
 #         if the plug were pulled: for a guest that does not answer

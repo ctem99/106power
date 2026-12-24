@@ -296,7 +296,8 @@ IOReturn org_106power_AccelClient::refusal(IOExternalMethodArguments *a)
 IOReturn org_106power_AccelClient::submit(IOExternalMethodArguments *a)
 {
 	enum { kMostBytes = sizeof(AccelUserSubmit) + kAccelMaxBuffers * sizeof(AccelUserBuffer) + org_106power_Accel::kSlotBytes };
-	UInt32 bytes = a->structureInputDescriptor ? (UInt32)a->structureInputDescriptor->getLength() : a->structureInputSize;
+	const UInt64 length = a->structureInputDescriptor ? a->structureInputDescriptor->getLength() : a->structureInputSize;
+	UInt32 bytes;
 	const AccelUserBuffer *named;
 	org_106power_AccelBuffer **buffers = 0;
 	const AccelUserSubmit *head;
@@ -304,8 +305,9 @@ IOReturn org_106power_AccelClient::submit(IOExternalMethodArguments *a)
 	IOReturn result;
 	UInt8 *copied;
 
-	if (bytes < sizeof(*head) || bytes > kMostBytes)
+	if (length < sizeof(*head) || length > kMostBytes)
 		return kIOReturnBadArgument;
+	bytes = (UInt32)length;
 	/* the kernel's own copy: what is checked is what runs */
 	copied = (UInt8 *)IOMalloc(bytes);
 	if (!copied)
