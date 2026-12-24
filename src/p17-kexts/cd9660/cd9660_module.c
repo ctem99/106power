@@ -1,7 +1,8 @@
 /*
  * The start and the end of cd9660 as a kext: it registers the file system with the kernel through vfs_fsadd,
  * where the kernel's own table held it when it was a part of the kernel (vfsconf in xnu-1228's bsd/vfs/vfs_conf.c,
- * whose name and type number stand here).
+ * whose name and type number stand here). Nothing asks for a file system by name before a mount does, so the kext
+ * has a personality on IOResources, which makes the kernel load it as soon as its BSD part is there.
  *
  * The flags: this file system keeps its own locks (thread safe), takes requests of 64-bit programs, is on a local
  * device, and reads its mount arguments itself (no "generic arguments"), of which the kernel takes the device's

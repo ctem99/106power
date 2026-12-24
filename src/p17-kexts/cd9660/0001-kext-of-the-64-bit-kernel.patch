@@ -9,6 +9,7 @@ uses only what the kernel exports, and it keeps its own locks:
 A number of a node is where its directory record is on the disc and has 64 bits, so that a disc of more than 4 GB can be read; a file
 of more than 2 GB has its size. What the original read behind the end of a name or a table of contents, or used without having set it,
 is checked or set.
+The arguments of mount from a 32-bit program have a structure of their own, since a pointer of the kernel has 64 bits.
 
 --- a/bsd/isofs/cd9660/cd9660_bmap.c
 +++ b/bsd/isofs/cd9660/cd9660_bmap.c
@@ -308,6 +309,23 @@ is checked or set.
  		buf_brelse(bp);
  		*bpp = NULL;
  		return (error);
+--- a/bsd/isofs/cd9660/cd9660_mount.h
++++ b/bsd/isofs/cd9660/cd9660_mount.h
+@@ -104,6 +104,14 @@ struct user_iso_args {
+ 	user_addr_t toc __attribute((aligned(8)));
+ };
+ 
++/* iso_args of a 32-bit process, whose pointers a 64-bit kernel's iso_args makes too long */
++struct user32_iso_args {
++	int	flags;
++	int	ssector;
++	int	toc_length;
++	user32_addr_t toc;
++};
++
+ #endif /* KERNEL */
+ 
+ #endif /* __APPLE_API_UNSTABLE */
 --- a/bsd/isofs/cd9660/cd9660_node.c
 +++ b/bsd/isofs/cd9660/cd9660_node.c
 @@ -97,7 +97,9 @@
@@ -914,6 +932,15 @@ is checked or set.
  #include <sys/utfconv.h>
  
  #include <isofs/cd9660/iso.h>
+@@ -194,7 +195,7 @@ cd9660_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t context)
+ 		error = copyin(data, (caddr_t)&args, sizeof(args));
+ 	}
+ 	else {
+-		struct iso_args temp;
++		struct user32_iso_args temp;
+ 		error = copyin(data, (caddr_t)&temp, sizeof(temp));
+ 		args.flags = temp.flags;
+ 		args.ssector = temp.ssector;
 @@ -250,7 +251,6 @@ cd9660_phys_device(mount_t mp, vfs_context_t context)
  	int err;
  	char whole_path[64];	// path to "whole" device
