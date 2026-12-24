@@ -5,7 +5,7 @@
 // STEM.codes has one code on each line: hex TAB mnemonic TAB assembly. STEM.o gets p18_routines[], one entry for each
 // line in its order, and p18_nroutines; line n's regions are named code<n>_<offset>. A code of one instruction that does
 // not jump has one region, any other one for each of its bytes, so that a jump finds one wherever it goes.
-// --little: for a little-endian host (compiled only: the bench runs big-endian code). --only: every other family is
+// --little: for a little-endian host (ELFv2). --only: every other family is
 // taken as not made. --address: where the codes lie, 0x04000001 when not given. --report: for each line of STEM.codes
 // "translated", or "not translated" and the family that lacks.
 #include <llvm/ADT/StringExtras.h>
