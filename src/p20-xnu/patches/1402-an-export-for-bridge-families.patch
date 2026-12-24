@@ -1,0 +1,9 @@
+The name of IODTSetResolving for the kexts of the 64-bit kernel, in which an address cell's comparison is of 64 bits: a family of
+bridges, as IOPCIFamily, gives the device tree its comparison by it.
+
+--- /dev/null
++++ b/config/IOKit.ppc64.exports
+@@ -0,0 +1,3 @@
++# the device tree's calls whose arguments have another width than in the 32-bit kernel's list, and an answer of 64 bits: a range
++# of a bridge may lie above 4 GiB
++__Z16IODTSetResolvingP15IORegistryEntryPFxjPjS1_EPFvS0_PhS4_S4_E
