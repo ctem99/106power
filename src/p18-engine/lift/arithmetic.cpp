@@ -31,12 +31,28 @@ static outcome pop_flags(frame &f, const insn &i) {
     return outcome::translated;
 }
 
+// With lock: changes memory by `b` and gives the number that was there. adc and sbb have the carry in `b` already.
+static Value *locked(frame &f, const insn &i, Value *b) {
+    Value *at = f.address(i.operands[0]);
+    switch (i.op) {
+    case op_add: case op_adc: case op_inc: return f.guest_update(at, update::add, b);
+    case op_sub: case op_sbb: case op_dec: return f.guest_update(at, update::add, f.ir.CreateNeg(b));
+    case op_and: return f.guest_update(at, update::bit_and, b);
+    case op_or: return f.guest_update(at, update::bit_or, b);
+    case op_neg: return f.guest_update(at, update::negate, b);
+    default: return f.guest_update(at, update::bit_xor, b);      // xor, not
+    }
+}
+
 // Two operands. The result is stored before the flags are set: a fault in the store shows the old ones.
 static outcome two_operands(frame &f, const insn &i) {
     const operand &to = i.operands[0];
     llvm::IRBuilder<> &ir = f.ir;
-    Value *a = f.read(to), *b = f.read(i.operands[1], to.size);
+    const bool lock = i.prefixes & prefix_lock;
+    Value *a = lock ? nullptr : f.read(to), *b = f.read(i.operands[1], to.size);
     Value *carry = i.op == op_adc || i.op == op_sbb ? f.read_flag(flag::cf) : nullptr, *result;
+    if (lock)
+        a = locked(f, i, carry ? ir.CreateAdd(b, ir.CreateZExt(carry, b->getType())) : b);
     switch (i.op) {
     case op_add:
     case op_adc:
@@ -60,7 +76,7 @@ static outcome two_operands(frame &f, const insn &i) {
     default:                                             // and, test
         result = ir.CreateAnd(a, b);
     }
-    if (i.op != op_cmp && i.op != op_test)
+    if (i.op != op_cmp && i.op != op_test && !lock)
         f.write(to, result);
     if (i.op == op_add || i.op == op_adc)
         f.set_flags_add(a, b, result, carry);
@@ -74,14 +90,17 @@ static outcome two_operands(frame &f, const insn &i) {
 static outcome one_operand(frame &f, const insn &i) {
     const operand &to = i.operands[0];
     llvm::IRBuilder<> &ir = f.ir;
-    Value *a = f.read(to);
+    const bool lock = i.prefixes & prefix_lock;
+    Value *a = lock ? locked(f, i, f.number(to.size, i.op == op_not ? ~u64{0} : 1)) : f.read(to);
     if (i.op == op_not) {                                // changes no flag
-        f.write(to, ir.CreateNot(a));
+        if (!lock)
+            f.write(to, ir.CreateNot(a));
         return outcome::translated;
     }
     if (i.op == op_neg) {
         Value *zero = f.number(to.size, 0), *result = ir.CreateSub(zero, a);
-        f.write(to, result);
+        if (!lock)
+            f.write(to, result);
         f.set_flags_sub(zero, a, result);
         return outcome::translated;
     }
@@ -90,7 +109,8 @@ static outcome one_operand(frame &f, const insn &i) {
     bool up = i.op == op_inc;
     Value *result = ir.CreateAdd(a, f.number(to.size, up ? 1 : ~u64{0}));
     llvm::APInt smallest = llvm::APInt::getSignedMinValue(to.size);
-    f.write(to, result);
+    if (!lock)
+        f.write(to, result);
     f.set_flags_result(result, nullptr, ir.CreateICmpEQ(ir.CreateTrunc(result, ir.getIntNTy(4)), f.number(4, up ? 0 : 15)),
                        ir.CreateICmpEQ(result, ir.getInt(up ? smallest : ~smallest)));
     return outcome::translated;
