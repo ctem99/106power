@@ -1,0 +1,374 @@
+Threads are spread over the cores and the chips.  With no core wholly idle, a thread took the first idle processor beside its last
+one, or beside whatever processor a hint of a set named: eight busy programs on four cores of eight threads stood three, one, one
+and three.  Now it takes an idle processor of the core that has the most of them in all sets, its own core before others as good,
+and walks again when that one was taken before its set was locked, so that a thread is queued only when no processor is idle.  A
+thread with an affinity tag takes any idle processor of its own set first, a second thread of a busy core there too, and leaves the
+set only when none is idle in it.  Each core counts its idle processors and each set lists its cores for this; one set is locked at
+a time.
+
+A thread on a processor that is not the first of its core was sent away at every tick and at every return to a program, whether a
+better place was there or not, and went from one thread of the core to another.  csw_check() and thread_select() now move it only
+where the move gains: to an idle core, or to a core with more idle processors than its own has once it is gone.  So the threads
+that are left when others end even out within a few quanta, and one that has no better place stays where its data is.  Threads of
+the realtime priorities are placed as before.
+
+--- a/osfmk/kern/machine.c
++++ b/osfmk/kern/machine.c
+@@ -214,7 +214,7 @@ processor_shutdown(
+ 	}
+ 
+ 	if (processor->state == PROCESSOR_IDLE)
+-		remqueue(&pset->idle_queue, (queue_entry_t)processor);
++		processor_idle_remove(pset, processor);
+ 	else
+ 	if (processor->state == PROCESSOR_RUNNING)
+ 		remqueue(&pset->active_queue, (queue_entry_t)processor);
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -184,6 +184,8 @@ processor_meta_init(
+ 	processor_t		primary)
+ {
+ 	processor_meta_t	pmeta = primary->processor_meta;
++	processor_set_t		pset = primary->processor_set;
++	spl_t				s;
+ 
+ 	if (pmeta == PROCESSOR_META_NULL) {
+ 		pmeta = kalloc(sizeof (*pmeta));
+@@ -191,6 +193,15 @@ processor_meta_init(
+ 		queue_init(&pmeta->idle_queue);
+ 
+ 		pmeta->primary = primary;
++		pmeta->idle_count = 0;
++
++		s = splsched();
++		pset_lock(pset);
++		pmeta->next = pset->metas;
++		__sync_synchronize();			/* csw_check() goes through the list without the lock */
++		pset->metas = pmeta;
++		pset_unlock(pset);
++		splx(s);
+ 	}
+ 
+ 	processor->processor_meta = pmeta;
+@@ -251,6 +262,7 @@ pset_init(
+ 	pset->pset_name_self = IP_NULL;
+ 	pset->pset_list = PROCESSOR_SET_NULL;
+ 	pset->node = node;
++	pset->metas = PROCESSOR_META_NULL;
+ }
+ 
+ kern_return_t
+--- a/osfmk/kern/processor.h
++++ b/osfmk/kern/processor.h
+@@ -99,6 +99,8 @@ struct processor_set {
+ 
+ 	processor_set_t		pset_list;		/* chain of associated psets */
+ 	pset_node_t			node;
++
++	struct processor_meta	*metas;		/* the cores with more than one processor; none ever leaves */
+ };
+ 
+ extern struct processor_set	pset0;
+@@ -121,6 +123,8 @@ decl_lck_mtx_data(extern,tasks_threads_lock)
+ struct processor_meta {
+ 	queue_head_t		idle_queue;
+ 	processor_t			primary;
++	int					idle_count;		/* processors in idle_queue */
++	struct processor_meta	*next;		/* the next core of the set */
+ };
+ 
+ typedef struct processor_meta	*processor_meta_t;
+@@ -187,6 +191,16 @@ extern processor_t	cpu_to_processor(
+ #define pset_unlock(p)			simple_unlock(&(p)->sched_lock)
+ #define pset_lock_init(p)		simple_lock_init(&(p)->sched_lock, 0)
+ 
++/* An idle processor leaves the idle queue it is in, the set's or its core's.  The set is locked. */
++
++#define processor_idle_remove(ps, p)					\
++MACRO_BEGIN												\
++	remqueue(&(ps)->idle_queue, (queue_entry_t)(p));	\
++	if ((p)->processor_meta != PROCESSOR_META_NULL &&	\
++			(p)->processor_meta->primary != (p))		\
++		(p)->processor_meta->idle_count--;				\
++MACRO_END
++
+ /* Update hints */
+ 
+ #define pset_pri_hint(ps, p, pri)		\
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -1076,6 +1076,79 @@ thread_bind(
+ 	return (prev);
+ }
+ 
++/*
++ *	pset_has_better:
++ *
++ *	Whether a set has a core that is wholly idle, or one with more
++ *	than so many idle processors beside its busy primary.
++ *
++ *	The set need not be locked: the answer is a hint then.
++ */
++static boolean_t
++pset_has_better(
++	processor_set_t		pset,
++	int					idle)
++{
++	processor_meta_t	pmeta;
++
++	if (!queue_empty(&pset->idle_queue))
++		return (TRUE);
++
++	for (pmeta = pset->metas; pmeta != PROCESSOR_META_NULL; pmeta = pmeta->next)
++		if (pmeta->idle_count > idle)
++			return (TRUE);
++
++	return (FALSE);
++}
++
++/*
++ *	secondary_move_gains:
++ *
++ *	Whether the thread that runs on a processor which is not the
++ *	primary of its core would run better elsewhere: on an idle
++ *	core, or on one that has more idle processors than its own core
++ *	has once the thread is gone.
++ *
++ *	A thread with an affinity tag stays in its set, and goes back
++ *	there from another as soon as a processor is idle there.  Its
++ *	set can be read only with the thread locked; without the lock
++ *	any idle processor outside this set counts, and thread_select()
++ *	has the last word.
++ *
++ *	The counts are read without locks.  One out of date costs a
++ *	needless placement or a quantum in the old place.
++ */
++static boolean_t
++secondary_move_gains(
++	processor_t			processor,
++	thread_t			thread,
++	boolean_t			thread_locked)
++{
++	processor_set_t		pset = processor->processor_set, nset;
++	boolean_t			tagged = thread->affinity_set != AFFINITY_SET_NULL;
++	int					idle = processor->processor_meta->idle_count + 1;
++
++	if (thread->bound_processor != PROCESSOR_NULL)
++		return (FALSE);
++
++	if (pset_has_better(pset, idle))
++		return (TRUE);
++
++	if (tagged && thread_locked) {
++		nset = thread->affinity_set->aset_pset;
++		if (nset == pset)
++			return (FALSE);
++		if (pset_has_better(nset, 0))
++			return (TRUE);
++	}
++
++	for (nset = pset->node->psets; nset != PROCESSOR_SET_NULL; nset = nset->pset_list)
++		if (nset != pset && pset_has_better(nset, (tagged && !thread_locked)? 0: idle))
++			return (TRUE);
++
++	return (FALSE);
++}
++
+ /*
+  *	thread_select:
+  *
+@@ -1090,7 +1163,7 @@ thread_select(
+ {
+ 	processor_set_t		pset = processor->processor_set;
+ 	thread_t			new_thread = THREAD_NULL;
+-	boolean_t			inactive_state;
++	boolean_t			inactive_state, secondary, moves;
+ 
+ 	do {
+ 		/*
+@@ -1101,6 +1174,11 @@ thread_select(
+ 
+ 		processor->current_pri = thread->sched_pri;
+ 
++		secondary = thread->sched_pri < BASEPRI_RTQUEUES			&&
++				processor->processor_meta != PROCESSOR_META_NULL	&&
++				processor->processor_meta->primary != processor;
++		moves = secondary && thread->state == TH_RUN && secondary_move_gains(processor, thread, TRUE);
++
+ 		pset_lock(pset);
+ 
+ 		inactive_state = processor->state != PROCESSOR_SHUTDOWN && machine_processor_is_inactive(processor);
+@@ -1109,9 +1187,10 @@ thread_select(
+ 
+ 		/*
+ 		 *	Test to see if the current thread should continue
+-		 *	to run on this processor.  Must be runnable, and not
+-		 *	bound to a different processor, nor be in the wrong
+-		 *	processor set.
++		 *	to run on this processor.  Must be runnable, not better
++		 *	off elsewhere, and not bound to a different processor,
++		 *	nor be in the wrong processor set while it would be
++		 *	better off in the right one.
+ 		 */
+ 		if (
+ #if CONFIG_EMBEDDED
+@@ -1119,13 +1198,11 @@ thread_select(
+ #else
+ 				thread->state == TH_RUN									&&
+ #endif
+-				(thread->sched_pri >= BASEPRI_RTQUEUES		||
+-				 processor->processor_meta == PROCESSOR_META_NULL ||
+-				 processor->processor_meta->primary == processor)		&&
++				!moves													&&
+ 				(thread->bound_processor == PROCESSOR_NULL	||
+ 				 thread->bound_processor == processor)			&&
+ 				(thread->affinity_set == AFFINITY_SET_NULL	||
+-				 thread->affinity_set->aset_pset == pset)			) {
++				 thread->affinity_set->aset_pset == pset	|| secondary)	) {
+ 			if (	thread->sched_pri >= BASEPRI_RTQUEUES	&&
+ 						first_timeslice(processor)				) {
+ 				if (rt_runq.highq >= BASEPRI_RTQUEUES) {
+@@ -1217,7 +1294,7 @@ thread_select(
+ 				remqueue(&pset->active_queue, (queue_entry_t)processor);
+ 			else
+ 			if (processor->state == PROCESSOR_IDLE)
+-				remqueue(&pset->idle_queue, (queue_entry_t)processor);
++				processor_idle_remove(pset, processor);
+ 
+ 			processor->state = PROCESSOR_INACTIVE;
+ 
+@@ -1257,6 +1334,7 @@ thread_select(
+ 			}
+ 			else {
+ 				enqueue_head(&processor->processor_meta->idle_queue, (queue_entry_t)processor);
++				processor->processor_meta->idle_count++;
+ 				pset_unlock(pset);
+ 				return (processor->idle_thread);
+ 			}
+@@ -2076,7 +2154,7 @@ realtime_setrun(
+ 	 *	Dispatch directly onto idle processor.
+ 	 */
+ 	if (processor->state == PROCESSOR_IDLE) {
+-		remqueue(&pset->idle_queue, (queue_entry_t)processor);
++		processor_idle_remove(pset, processor);
+ 		enqueue_tail(&pset->active_queue, (queue_entry_t)processor);
+ 
+ 		processor->next_thread = thread;
+@@ -2166,7 +2244,7 @@ processor_setrun(
+ 	 *	Dispatch directly onto idle processor.
+ 	 */
+ 	if (processor->state == PROCESSOR_IDLE) {
+-		remqueue(&pset->idle_queue, (queue_entry_t)processor);
++		processor_idle_remove(pset, processor);
+ 		enqueue_tail(&pset->active_queue, (queue_entry_t)processor);
+ 
+ 		processor->next_thread = thread;
+@@ -2245,6 +2323,12 @@ choose_next_pset(
+  *	the pset.  Accepts an optional processor hint in
+  *	the pset.
+  *
++ *	A thread below the realtime priorities takes the primary of
++ *	an idle core in any set, else an idle processor of the core
++ *	that has most of them in all sets, its own core before others
++ *	as good, and is queued only when no processor is idle.  With an
++ *	affinity tag it takes any idle processor of its own set first.
++ *
+  *	Returns a processor, possibly from a different pset.
+  *
+  *	The thread must be locked.  The pset must be locked,
+@@ -2257,8 +2341,12 @@ choose_processor(
+ 	thread_t			thread)
+ {
+ 	processor_set_t		nset, cset = pset;
+-	processor_meta_t	pmeta = PROCESSOR_META_NULL;
++	processor_meta_t	pmeta = PROCESSOR_META_NULL, nmeta, last = PROCESSOR_META_NULL;
+ 	processor_t		mprocessor;
++	int				idle = 0;
++
++	if (thread->last_processor != PROCESSOR_NULL)
++		last = thread->last_processor->processor_meta;
+ 	
+ 	/*
+ 	 *	Prefer the hinted processor, when appropriate.
+@@ -2290,6 +2378,7 @@ choose_processor(
+ 	 *	Iterate through the processor sets to locate
+ 	 *	an appropriate processor.
+ 	 */
++again:
+ 	do {
+ 		/*
+ 		 *	Choose an idle processor.
+@@ -2362,6 +2451,20 @@ choose_processor(
+ 			processor = PROCESSOR_NULL;
+ 		}
+ 		else {
++			/*
++			 *	Every core here is busy: note the one with the most idle processors so far.
++			 */
++			for (nmeta = cset->metas; nmeta != PROCESSOR_META_NULL; nmeta = nmeta->next) {
++				if (nmeta->idle_count > idle || (nmeta == last && idle > 0 && nmeta->idle_count == idle)) {
++					idle = nmeta->idle_count;
++					pmeta = nmeta;
++				}
++			}
++
++			if (pmeta != PROCESSOR_META_NULL && thread->affinity_set != AFFINITY_SET_NULL &&
++					thread->affinity_set->aset_pset == cset)
++				return ((processor_t)queue_first(&pmeta->idle_queue));
++
+ 			/*
+ 			 *	Check any hinted processors in the processor set if available.
+ 			 */
+@@ -2387,11 +2490,6 @@ choose_processor(
+ 				if (processor != PROCESSOR_NULL)
+ 					enqueue_tail(&cset->active_queue, (queue_entry_t)processor);
+ 			}
+-			if (processor != PROCESSOR_NULL && pmeta == PROCESSOR_META_NULL) {
+-				if (processor->processor_meta != PROCESSOR_META_NULL &&
+-				    !queue_empty(&processor->processor_meta->idle_queue))
+-					pmeta = processor->processor_meta;
+-			}
+ 		}
+ 
+ 		/*
+@@ -2424,6 +2522,21 @@ choose_processor(
+ 				return ((processor_t)queue_first(&pmeta->idle_queue));
+ 
+ 			pmeta = PROCESSOR_META_NULL;
++
++			/*
++			 *	Its last idle processor was taken while the set was
++			 *	not locked: look again, until none is idle anywhere.
++			 */
++			if (thread->sched_pri < BASEPRI_RTQUEUES) {
++				if (cset != pset) {
++					pset_unlock(cset);
++
++					cset = pset;
++					pset_lock(cset);
++				}
++				idle = 0;
++				goto again;
++			}
+ 		}
+ 
+ 		/*
+@@ -2690,7 +2803,8 @@ csw_check(
+ 		return (result);
+ 
+ 	if (processor->current_pri < BASEPRI_RTQUEUES && processor->processor_meta != PROCESSOR_META_NULL &&
+-				processor->processor_meta->primary != processor)
++				processor->processor_meta->primary != processor &&
++				secondary_move_gains(processor, processor->active_thread, FALSE))
+ 		return (AST_PREEMPT);
+ 
+ 	if (machine_processor_is_inactive(processor))
+@@ -3017,7 +3131,7 @@ processor_idle(
+ 	}
+ 	else
+ 	if (state == PROCESSOR_IDLE) {
+-		remqueue(&pset->idle_queue, (queue_entry_t)processor);
++		processor_idle_remove(pset, processor);
+ 
+ 		processor->state = PROCESSOR_RUNNING;
+ 		enqueue_tail(&pset->active_queue, (queue_entry_t)processor);
