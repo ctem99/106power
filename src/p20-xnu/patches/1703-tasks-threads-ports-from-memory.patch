@@ -1,0 +1,116 @@
+Counts of tasks, threads and ports from the size of memory. xnu allows 1024 tasks and 2560 threads, or with the boot argument srv
+2500 tasks for each 8 GiB, up to 128 GiB. Now a task is counted for each 512 KiB of memory and a thread for each 64 KiB, with the
+old values as the least and the numbers of address spaces as the most for tasks. One task may have all the threads. Ports, port
+sets, spaces, tree entries and semaphores follow from these, as before. Sizes that are products of the counts are calculated in 64 bits.
+
+diff --git a/bsd/kern/pthread_synch.c b/bsd/kern/pthread_synch.c
+index a4c983a..a75fe13 100644
+--- a/bsd/kern/pthread_synch.c
++++ b/bsd/kern/pthread_synch.c
+@@ -85,6 +85,7 @@
+ #include <kern/assert.h>
+ #include <mach/mach_vm.h>
+ #include <mach/mach_param.h>
++#include <kern/mach_param.h>	/* for task_threadmax */
+ #include <mach/thread_status.h>
+ #include <mach/thread_policy.h>
+ #include <mach/message.h>
+@@ -985,7 +986,7 @@ workqueue_addnewthread(struct workqueue *wq)
+ 	void 	 	*sright;
+ 	mach_vm_offset_t stackaddr;
+ 
+-	if (wq->wq_nthreads >= wq_max_threads || wq->wq_nthreads >= (CONFIG_THREAD_MAX - 20))
++	if (wq->wq_nthreads >= wq_max_threads || wq->wq_nthreads >= (uint32_t)(task_threadmax - 20))
+ 		return (FALSE);
+ 	wq->wq_nthreads++;
+ 
+diff --git a/osfmk/ipc/ipc_init.c b/osfmk/ipc/ipc_init.c
+index 8e47737..2f2bb8b 100644
+--- a/osfmk/ipc/ipc_init.c
++++ b/osfmk/ipc/ipc_init.c
+@@ -197,7 +197,7 @@ ipc_bootstrap(void)
+ 	 * elements at the processor-level to avoid the locking.
+ 	 */
+ 	ipc_kmsg_zone = zinit(IKM_SAVED_KMSG_SIZE,
+-			      ipc_port_max * MACH_PORT_QLIMIT_DEFAULT *
++			      (vm_size_t)ipc_port_max * MACH_PORT_QLIMIT_DEFAULT *
+ 			      IKM_SAVED_KMSG_SIZE,
+ 			      IKM_SAVED_KMSG_SIZE,
+ 			      "ipc kmsgs");
+diff --git a/osfmk/kern/mach_param.h b/osfmk/kern/mach_param.h
+index 1afd09b..d555e7d 100644
+--- a/osfmk/kern/mach_param.h
++++ b/osfmk/kern/mach_param.h
+@@ -83,7 +83,7 @@ extern int thread_max, task_threadmax, task_max;
+ #define SET_MAX		(task_max + thread_max + 200)
+ 					/* Max number of port sets */
+ 
+-#define	ITE_MAX		(1 << 16)	/* Max number of splay tree entries */
++#define	ITE_MAX		((1 << 16) + PORT_MAX)	/* Max number of splay tree entries */
+ 
+ #define	SPACE_MAX	(task_max + 5)	/* Max number of IPC spaces */
+ 
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index c83d0d3..8abb9e7 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -477,20 +477,41 @@ load_context(
+ 	/*NOTREACHED*/
+ }
+ 
++/*
++ *	The tasks and the threads that memory is counted out for: one for each so many bytes, so that the counts
++ *	grow with memory.
++ *	COUNT_MAX keeps the ports, which are some for each, in an int.
++ */
++#define TASK_MEMORY	(512 * 1024)
++#define THREAD_MEMORY	(64 * 1024)
++#define COUNT_MAX	(1 << 28)
++
+ void
+ srv_setup()
+ {
+ 	int scale = 0;
+ #if defined(__LP64__)
++	uint64_t tasks = (uint64_t)sane_size / TASK_MEMORY;
++	uint64_t threads = (uint64_t)sane_size / THREAD_MEMORY;
++
++#ifdef maxAdrSp
++	if (tasks > maxAdrSp - 1024)
++		tasks = maxAdrSp - 1024;	/* Each has an address space, and one more while it execs; the kernel and free pmaps have some */
++#endif
++	if (threads > COUNT_MAX)
++		threads = COUNT_MAX;
++	if (tasks > (uint64_t)task_max)
++		task_max = (int)tasks;
++	if (threads > (uint64_t)thread_max)
++		thread_max = (int)threads;
++	task_threadmax = thread_max;
++
+ 	/* if memory is more than 16G, then apply rules for processes */
+ 	if ((srv != 0) && ((uint64_t)sane_size >= (uint64_t)(16 * 1024 * 1024 *1024ULL))) {
+ 		scale = (int)((uint64_t)sane_size / (uint64_t)(8 * 1024 * 1024 *1024ULL));
+ 		/* limit to 128 G */
+ 		if (scale > 16)
+ 			scale = 16;
+-		task_max = 2500 * scale;
+-		task_threadmax = task_max;
+-		thread_max = task_max * 5;
+ 	} else
+ 		scale = 0;
+ #endif
+diff --git a/osfmk/kern/wait_queue.c b/osfmk/kern/wait_queue.c
+index 6763ac6..f769318 100644
+--- a/osfmk/kern/wait_queue.c
++++ b/osfmk/kern/wait_queue.c
+@@ -86,8 +86,8 @@ static void wait_queues_init(void) __attribute__((section("__TEXT, initcode")));
+ 
+ 
+ #define WAIT_QUEUE_MAX thread_max
+-#define WAIT_QUEUE_SET_MAX task_max * 3
+-#define WAIT_QUEUE_LINK_MAX PORT_MAX / 2 + (WAIT_QUEUE_MAX * WAIT_QUEUE_SET_MAX) / 64
++#define WAIT_QUEUE_SET_MAX ((vm_size_t)task_max * 3)
++#define WAIT_QUEUE_LINK_MAX ((vm_size_t)PORT_MAX)	/* A port is seldom in more than one set */
+ 
+ static zone_t _wait_queue_link_zone;
+ static zone_t _wait_queue_set_zone;

@@ -1,0 +1,636 @@
+Address space numbers of 17 bits. xnu makes the number of a segment from the number of its address space and gives the latter 16
+bits, what a G5's addresses have room for. A virtual address of POWER8 has 68 bits; the 51 bits of one space leave 17 for its
+number, so 131072 spaces can live at a time. The number of a segment (VSID) grows from 37 bits to 40, and its lower bits still mix
+the space and the segment as before, so that the hash table fills evenly.
+
+A mapping holds the number of its space in 16 bits. The three high bits, of which one is in use, go to bits of its flags that
+nothing used; mapping_space and mapping_set_space put the halves together. A processor whose virtual addresses are shorter is
+refused in mapping_init. The paths for guests of the G5's virtual machine monitor, which is not part of this kernel, still load 16
+bits.
+
+diff --git a/osfmk/ppc/cpu.c b/osfmk/ppc/cpu.c
+index 9831c66..6981f8e 100644
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -495,7 +495,7 @@ cpu_start(
+ 		proc_info->pms.pmsCSetCmd = pmsCInit;							/* Set dummy initial hardware state */
+ 		mp = (mapping_t *)(&proc_info->ppUMWmp);
+ 		mp->mpFlags = 0x01000000 | mpLinkage | mpPerm | 1;
+-		mp->mpSpace = invalSpace;
++		mapping_set_space(mp, invalSpace);
+ 
+ 		/* A POWER8's threads start at an address of their own (ml_processor_register), as many at a time as are asked for */
+ 		if (proc_info->start_paddr == EXCEPTION_VECTOR(T_RESET)) {
+diff --git a/osfmk/ppc/cswtch.s b/osfmk/ppc/cswtch.s
+index 7359573..ef5e724 100644
+--- a/osfmk/ppc/cswtch.s
++++ b/osfmk/ppc/cswtch.s
+@@ -147,7 +147,10 @@ notonintstack:
+ 
+ 			lwz		r7,ACT_MACT_SPF(r5)				; Get the special flags
+ 			
++			lwz		r0,ppUMWmp+mpFlags(r12)			; Get the flags of the window's mapping
+ 			sth		r9,ppUMWmp+mpSpace(r12)			; Save the space
++			rlwimi	r0,r9,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
++			stw		r0,ppUMWmp+mpFlags(r12)			; And save them
+ 			std		r6,ppUMWmp+mpNestReloc(r12)		; Save top part of physical address
+ 			stw		r11,ppbbTaskEnv(r12)			; Save the bb task env
+ 			lwz		r2,traceMask(0)					; Get the enabled traces
+diff --git a/osfmk/ppc/db_low_trace.c b/osfmk/ppc/db_low_trace.c
+index 85cd753..ad039ec 100644
+--- a/osfmk/ppc/db_low_trace.c
++++ b/osfmk/ppc/db_low_trace.c
+@@ -348,10 +348,9 @@ db_display_hash(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 		return;
+ 	}
+ 
+-	hash = (uint64_t)pmap->space | ((uint64_t)pmap->space << maxAdrSpb) | ((uint64_t)pmap->space << (2 * maxAdrSpb));	/* Get hash value */
+-	hash = hash & 0x0000001FFFFFFFFF;						/* Make sure we stay within supported ranges */
++	hash = VSID_SPACE(pmap->space);							/* Get hash value */
+ 	
+-	esid = ((llva >> 14) & -maxAdrSp) ^ hash;				/* Get ESID */
++	esid = ((llva >> 28) << VSID_ESID_SHIFT) ^ hash;			/* Get ESID */
+ 	llva = ((llva >> 12) & 0xFFFF) ^ esid;					/* Get index into hash table */
+ 
+ 	if(s4bit) htsize = hash_table_size >> 7;				/* Get number of entries in hash table for 64-bit */
+@@ -475,10 +474,10 @@ void db_dumpmapping(struct mapping *mp) { 					/* Dump out a mapping */
+ 	pmap_t pmap;
+ 	int i;
+ 
+-	db_printf("Dump of mapping block: %p,  pmap: %016llX (%016llX)\n", mp, (unsigned long long)pmapTrans[mp->mpSpace].pmapVAddr, 
+-		pmapTrans[mp->mpSpace].pmapPAddr);			/* Header */
++	db_printf("Dump of mapping block: %p,  pmap: %016llX (%016llX)\n", mp, (unsigned long long)pmapTrans[mapping_space(mp)].pmapVAddr, 
++		pmapTrans[mapping_space(mp)].pmapPAddr);			/* Header */
+ 	db_printf("              mpFlags: %08X\n", mp->mpFlags);                 
+-	db_printf("              mpSpace: %04X\n", mp->mpSpace);                 
++	db_printf("              mpSpace: %05X\n", mapping_space(mp));                 
+ 	db_printf("              mpBSize: %04X\n", mp->u.mpBSize);                 
+ 	db_printf("                mpPte: %016llX\n", mp->mpPte);                 
+ 	db_printf("              mpPAddr: %016llX\n", (unsigned long long)mp->mpPAddr);                 
+@@ -525,12 +524,12 @@ void db_dumppca(unsigned int ptegindex) {
+ 			if(xpteg[i] & 0x80000000) db_printf("  valid - ");	/* Is it valid? */
+ 			else db_printf("invalid - ");					/* Nope, invalid */
+ 		
+-			space = (xpteg[i] >> 7) & (maxAdrSp - 1);		/* Extract the space */
+-			hash = space | (space << maxAdrSpb) | (space << (2 * maxAdrSpb));	/* Get the hash */
++			space = VSID_TO_SPACE(xpteg[i] >> 7);		/* Extract the space */
++			hash = (unsigned int)VSID_SPACE(space);	/* Get the hash */
+ 			pva =  ptegindex ^ hash;						/* Get part of the vaddr */
+ 			seg = (xpteg[i] >> 7) ^ hash;					/* Get the segment number */
+ 			api = (xpteg[i] & 0x3F);						/* Get the API */
+-			va = ((seg << (28 - maxAdrSpb)) & 0xF0000000) | (api << 22) | ((pva << 12) & 0x003FF000);	/* Get the vaddr */
++			va = ((seg << (28 - VSID_ESID_SHIFT)) & 0xF0000000) | (api << 22) | ((pva << 12) & 0x003FF000);	/* Get the vaddr */
+ 			db_printf("va = %08X\n", va);
+ 		}
+ 	}
+@@ -545,13 +544,12 @@ void db_dumppca(unsigned int ptegindex) {
+ 			else db_printf("invalid - ");					/* Nope, invalid */
+ 
+ 			llslot = ((long long)xpteg[i] << 32) | (long long)xpteg[i + 1];	/* Make a long long version of this */ 
+-			space = (llslot >> 12) & (maxAdrSp - 1);		/* Extract the space */
+-			llhash = (unsigned long long)space | ((unsigned long long)space << maxAdrSpb) | ((unsigned long long)space << (2 * maxAdrSpb));	/* Get the hash */
+-			llhash = llhash & 0x0000001FFFFFFFFFULL;		/* Make sure we stay within supported ranges */
++			space = VSID_TO_SPACE(llslot >> 12);		/* Extract the space */
++			llhash = VSID_SPACE(space);	/* Get the hash */
+ 			pva =  (unsigned long long)ptegindex ^ llhash;	/* Get part of the vaddr */
+ 			llseg = (llslot >> 12) ^ llhash;				/* Get the segment number */
+ 			api = (llslot >> 7) & 0x1F;						/* Get the API */
+-			llva = ((llseg << (28 - maxAdrSpb)) & 0xFFFFFFFFF0000000ULL) | (api << 23) | ((pva << 12) & 0x007FF000);	/* Get the vaddr */
++			llva = ((llseg << (28 - VSID_ESID_SHIFT)) & 0xFFFFFFFFF0000000ULL) | (api << 23) | ((pva << 12) & 0x007FF000);	/* Get the vaddr */
+ 			db_printf("va = %016llX\n", llva);
+ 		}
+ 	}
+@@ -936,12 +934,12 @@ db_check_mappings(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 				}	
+ 				else {										/* Slot is valid, check mapping */
+ 					if(!s4bit) {							/* Not Hagfish? */
+-						space = (xpteg[slot] >> 7) & (maxAdrSp - 1);	/* Extract the space */
+-						hash = space | (space << maxAdrSpb) | (space << (2 * maxAdrSpb));	/* Get the hash */
++						space = VSID_TO_SPACE(xpteg[slot] >> 7);	/* Extract the space */
++						hash = (unsigned int)VSID_SPACE(space);	/* Get the hash */
+ 						pva =  i ^ hash;					/* Get part of the vaddr */
+ 						seg = (xpteg[slot] >> 7) ^ hash;	/* Get the segment number */
+ 						api = (xpteg[slot] & 0x3F);			/* Get the API */
+-						va = ((seg << (28 - maxAdrSpb)) & 0xF0000000) | (api << 22) | ((pva << 12) & 0x003FF000);	/* Get the vaddr */
++						va = ((seg << (28 - VSID_ESID_SHIFT)) & 0xF0000000) | (api << 22) | ((pva << 12) & 0x003FF000);	/* Get the vaddr */
+ 						llva = (addr64_t)va;				/* Make this a long long */
+ 						wimgxx = xpteg[slot + 1] & 0x7F;	/* Get the wimg and pp */
+ 						ppn = xpteg[slot + 1] >> 12;		/* Get physical page number */
+@@ -949,13 +947,12 @@ db_check_mappings(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 					}
+ 					else {									/* Yes, Hagfish */
+ 						llslot = ((long long)xpteg[slot] << 32) | (long long)xpteg[slot + 1];	/* Make a long long version of this */ 
+-						space = (llslot >> 12) & (maxAdrSp - 1);	/* Extract the space */
+-						llhash = (unsigned long long)space | ((unsigned long long)space << maxAdrSpb) | ((unsigned long long)space << (2 * maxAdrSpb));	/* Get the hash */
+-						llhash = llhash & 0x0000001FFFFFFFFFULL;	/* Make sure we stay within supported ranges */
++						space = VSID_TO_SPACE(llslot >> 12);	/* Extract the space */
++						llhash = VSID_SPACE(space);	/* Get the hash */
+ 						pva =  i ^ llhash;					/* Get part of the vaddr */
+ 						llseg = ((llslot >> 12) ^ llhash);	/* Get the segment number */
+ 						api = (llslot >> 7) & 0x1F;			/* Get the API */
+-						llva = ((llseg << (28 - maxAdrSpb)) & 0xFFFFFFFFF0000000ULL) | (api << 23) | ((pva << 12) & 0x007FF000);	/* Get the vaddr */
++						llva = ((llseg << (28 - VSID_ESID_SHIFT)) & 0xFFFFFFFFF0000000ULL) | (api << 23) | ((pva << 12) & 0x007FF000);	/* Get the vaddr */
+ 						wimgxx = xpteg[slot + 3] & 0x7F;	/* Get the wimg and pp */
+ 						ppn =  (xpteg[slot + 2] << 20) | (xpteg[slot + 3] >> 12);	/* Get physical page number */
+ 						slotoff = (i * 128) + (j * 16) | 1;		/* Get offset to slot and valid bit */
+diff --git a/osfmk/ppc/genassym.c b/osfmk/ppc/genassym.c
+index b5bb2c8..5d31f87 100644
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -898,6 +898,8 @@ int main(int argc, char *argv[])
+ 
+ 	DECLARE("maxAdrSp",				maxAdrSp);
+ 	DECLARE("maxAdrSpb",			maxAdrSpb);
++	DECLARE("vsidBits",				VSID_BITS);
++	DECLARE("vsidEsidb",			VSID_ESID_SHIFT);
+ 	
+ 	DECLARE("cppvPsnkb",			cppvPsnkb);
+ 	DECLARE("cppvPsrcb",			cppvPsrcb);
+@@ -1074,6 +1076,8 @@ int main(int argc, char *argv[])
+ 	DECLARE("mpgDormant",	mpgDormant);
+ 
+ 	DECLARE("mpSpace",		offsetof(struct mapping *, mpSpace));
++	DECLARE("mpSpaceHib",	mpSpaceHib);
++	DECLARE("mpSpaceHie",	mpSpaceHie);
+ 	DECLARE("mpBSize",		offsetof(struct mapping *, u.mpBSize));
+ 	DECLARE("mpgCursor",	offsetof(struct mapping *, u.mpgCursor));
+ 	DECLARE("mpPte",		offsetof(struct mapping *, mpPte));
+diff --git a/osfmk/ppc/hw_vm.s b/osfmk/ppc/hw_vm.s
+index 6b94c01..c72cd98 100644
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -37,7 +37,6 @@
+ #include <ppc/Performance.h>
+ #include <ppc/exception.h>
+ #include <mach/ppc/vm_param.h>
+-#define vsidBits 37 /* bits of a VSID that are used: the ESIDs of 2**51 bytes, and 14 bits below for the space */
+ 
+ ;
+ ;			tlbie as POWER8 has it: RB names the page, RS the partition (Power ISA 2.07 B,
+@@ -317,6 +316,7 @@ hamGotX:	mr		r3,r28						; Get the pmap to insert into
+ 
+ 			rlwinm	r11,r24,mpPcfgb+2,mpPcfg>>6	; Get the index into the page config table
+ 			lhz		r8,mpSpace(r31)				; Get the address space
++			rlwimi	r8,r24,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			lwz		r11,lgpPcfg(r11)			; Get the page config
+ 			mfsdr1	r7							; Get the hash table base/bounds
+ 
+@@ -331,9 +331,9 @@ hamGotX:	mr		r3,r28						; Get the pmap to insert into
+ hamSkipMax:		andi.	r0,r24,mpType				; Is this a normal mapping?
+ 
+ 			rldicr	r10,r30,0,35				; Isolate the segment number
+-			rldimi	r8,r8,14,36					; Make a second copy of the space ID
+-			srdi	r10,r10,14					; Shift the segment number to its spot in the VSID
+-			rldimi	r8,r8,28,22					; And a third
++			rldimi	r8,r8,23,24					; Make a second copy of the space ID, high up
++			srdi	r10,r10,28-vsidEsidb		; Shift the segment number to its spot in the VSID
++			rldimi	r8,r8,17,41					; And its low 6 bits between them
+ 			rlwinm	r9,r30,0,4,31				; Clear segment
+ 			rlwinm	r7,r7,0,27,31				; Isolate the size of the table
+ 			xor		r10,r10,r8					; Calculate the VSID
+@@ -942,13 +942,14 @@ hrmBlock32:	lis		r29,0xD000					; Get shift to 32MB bsu
+ 			rlwinm	r24,r20,mpBSub+1+2,29,29	; Rotate to get 0 if 4K bsu or 13 if 32MB bsu
+ 			lhz		r25,mpBSize(r31)			; Get the number of pages in block
+ 			lhz		r23,mpSpace(r31)			; Get the address space hash
++			rlwimi	r23,r20,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			lwz		r9,mpBlkRemCur(r31)			; Get our current remove position
+ 			rlwnm	r29,r29,r24,28,31			; Rotate to get 0 or 13
+ 			addi	r25,r25,1					; Account for zero-based counting
+ 			ori		r0,r20,mpRIP				; Turn on the remove in progress flag
+ 			slw		r25,r25,r29					; Adjust for 32MB if needed
+ 			mfsdr1	r29							; Get the hash table base and size
+-			rlwinm	r24,r23,maxAdrSpb,32-maxAdrSpb-maxAdrSpb,31-maxAdrSpb	; Get high order of hash
++			rlwinm	r24,r23,vsidEsidb,32-vsidEsidb-vsidEsidb,31-vsidEsidb	; Get high order of hash
+ 			subi	r25,r25,1					; Convert back to zero-based counting
+ 			lwz		r27,mpVAddr+4(r31)			; Get the base vaddr
+ 			sub		r4,r25,r9					; Get number of pages left
+@@ -973,7 +974,7 @@ hrmBlock32:	lis		r29,0xD000					; Get shift to 32MB bsu
+ 			stw		r10,mpBlkRemCur(r31)		; Set next chunk to do (note: this may indicate after end)
+ 			bl		sxlkUnlock					; Unlock the search list while we are invalidating
+ 			
+-			rlwinm	r8,r27,4+maxAdrSpb,31-maxAdrSpb-3,31-maxAdrSpb	; Isolate the segment
++			rlwinm	r8,r27,4+vsidEsidb,31-vsidEsidb-3,31-vsidEsidb	; Isolate the segment
+ 			rlwinm	r30,r27,26,6,25				; Shift vaddr to PTEG offset (and remember VADDR in R27)
+ 			xor		r24,r24,r8					; Get the proper VSID
+ 			rlwinm	r21,r27,26,10,25			; Shift page index to PTEG offset (and remember VADDR in R27)
+@@ -1281,6 +1282,7 @@ hrmRetn64:	rldicr	r8,r31,0,51					; Find start of page
+ hrmBlock64:	lis		r29,0xD000					; Get shift to 32MB bsu			
+ 			rlwinm	r10,r20,mpBSub+1+2,29,29	; Rotate to get 0 if 4K bsu or 13 if 32MB bsu
+ 			lhz		r24,mpSpace(r31)			; Get the address space hash
++			rlwimi	r24,r20,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			lhz		r25,mpBSize(r31)			; Get the number of pages in block
+ 			lwz		r9,mpBlkRemCur(r31)			; Get our current remove position
+ 			rlwnm	r29,r29,r10,28,31			; Rotate to get 0 or 13
+@@ -1310,9 +1312,9 @@ hrmBlock64:	lis		r29,0xD000					; Get shift to 32MB bsu
+ 			stw		r10,mpBlkRemCur(r31)		; Set next chunk to do (note: this may indicate after end)
+ 			bl		sxlkUnlock					; Unlock the search list while we are invalidating
+ 			
+-			rldimi	r24,r24,14,36				; Insert a copy of space hash
++			rldimi	r24,r24,23,24				; Insert a copy of the space, high up
+ 			eqv		r26,r26,r26					; Get all foxes here
+-			rldimi	r24,r24,28,22				; Make another copy up higher
++			rldimi	r24,r24,17,41				; And its low 6 bits between them
+ 			rldicr	r29,r29,0,45				; Isolate just the hash table base
+ 			subfic	r5,r5,46					; Get number of leading zeros
+ 			srd		r26,r26,r5					; Shift the size bits over		
+@@ -1410,7 +1412,7 @@ hrmBTLBlcl:	lwarx	r2,0,r7						; Get the TLBIE lock
+ 			ptesync								; The PTEs must be seen invalid before the tlbie
+ hrmBTLBp8:	rldicr	r2,r27,0,35					; Isolate the segment number
+ 			addic.	r5,r5,-1					; See if we did them all
+-			sldi	r2,r2,maxAdrSpb				; Move to make room for address space ID
++			sldi	r2,r2,vsidEsidb				; Move to make room for address space ID
+ 			xor		r2,r2,r24					; Make the VSID
+ 			rldimi	r2,r27,0,36					; Insert the page portion of the VPN
+ 			rldicr	r2,r2,0,51					; RB is VA 14:65 and zeros for a 4 KB page in a 256 MB segment
+@@ -1419,8 +1421,8 @@ hrmBTLBp8:	rldicr	r2,r27,0,35					; Isolate the segment number
+ 			bge++	hrmBTLBp8					; Make sure we have done it all...
+ 			b		hrmBTLBdn
+ 
+-hrmBTLBj:	sldi	r2,r27,maxAdrSpb			; Move to make room for address space ID
+-			rldicr	r2,r2,0,35-maxAdrSpb		; Clear out the extra
++hrmBTLBj:	sldi	r2,r27,vsidEsidb			; Move to make room for address space ID
++			rldicr	r2,r2,0,35-vsidEsidb		; Clear out the extra
+ 			addic.	r5,r5,-1					; See if we did them all
+ 			xor		r2,r2,r24					; Make the VSID
+ 			rldimi	r2,r27,0,36					; Insert the page portion of the VPN
+@@ -1838,6 +1840,8 @@ hppJoin:	andc.	r12,r12,r0					; Clean and test link
+ 			
+ 			lis		r28,hi16(EXT(pmapTrans))	; Get the top of the start of the pmap hash to pmap translate table
+ 			lhz		r7,mpSpace(r12)			; Get the address space hash
++			lwz		r0,mpFlags(r12)				; And the flags
++			rlwimi	r7,r0,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			ori		r28,r28,lo16(EXT(pmapTrans))	; Get the top of the start of the pmap hash to pmap translate table
+ 			ld		r4,mpVAddr(r12)				; Get the vaddr
+ 			sldi	r7,r7,pmapTransShift		; Get displacement into translate table
+@@ -2074,6 +2078,8 @@ hpsSrc32:	rlwinm.	r12,r12,0,~ppFlags			; Clean and test mapping address
+ 			beq		hpsNone						; Did not find one...
+ 			
+ 			lhz		r10,mpSpace(r12)			; Get the space
++			lwz		r9,mpFlags(r12)				; And the flags
++			rlwimi	r10,r9,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			
+ 			cmplw	r10,r8						; Is this one of ours?
+ 			beq		hpsFnd						; Yes...
+@@ -2091,6 +2097,8 @@ hpsSrc64:	andc.	r12,r12,r0					; Clean and test mapping address
+ 			beq		hpsNone						; Did not find one...
+ 			
+ 			lhz		r10,mpSpace(r12)			; Get the space
++			lwz		r9,mpFlags(r12)				; And the flags
++			rlwimi	r10,r9,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			
+ 			cmplw	r10,r8						; Is this one of ours?
+ 			beq		hpsFnd						; Yes...
+@@ -2211,6 +2219,7 @@ hsg32Loop:	rlwinm.	r12,r12,0,~ppFlags			; Clean and test mapping address
+ 			beq		hsg32Miss					; Did not find one...
+ 			lwz		r8,mpFlags(r12)				; Get mapping's flags
+ 			lhz		r7,mpSpace(r12)				; Get mapping's space id
++			rlwimi	r7,r8,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			rlwinm	r8,r8,0,mpType				; Extract mapping's type code
+ 			lis		r28,hi16(EXT(pmapTrans))	; Get the top of the start of the pmap hash to pmap translate table
+ 			xori	r8,r8,mpGuest				; Is it a guest mapping?
+@@ -2247,6 +2256,7 @@ hsg64Loop:	andc.	r12,r12,r6					; Clean and test mapping address
+ 			beq		hsg64Miss					; Did not find one...
+ 			lwz		r8,mpFlags(r12)				; Get mapping's flags
+ 			lhz		r7,mpSpace(r12)				; Get mapping's space id
++			rlwimi	r7,r8,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			rlwinm	r8,r8,0,mpType				; Extract mapping's type code
+ 			lis		r28,hi16(EXT(pmapTrans))	; Get the top of the start of the pmap hash to pmap translate table
+ 			xori	r8,r8,mpGuest				; Is it a guest mapping?
+@@ -2310,6 +2320,8 @@ hfsSrc32:	rlwinm.	r12,r12,0,~ppFlags			; Clean and test mapping address
+ 			beq		hfsNone						; Did not find one...
+ 			
+ 			lhz		r10,mpSpace(r12)			; Get the space
++			lwz		r9,mpFlags(r12)				; And the flags
++			rlwimi	r10,r9,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			
+ 			cmplw	r10,r8						; Is this one of ours?
+ 			beq		hfsFnd						; Yes...
+@@ -2327,6 +2339,8 @@ hfsSrc64:	andc.	r12,r12,r0					; Clean and test mapping address
+ 			beq		hfsNone						; Did not find one...
+ 			
+ 			lhz		r10,mpSpace(r12)			; Get the space
++			lwz		r9,mpFlags(r12)				; And the flags
++			rlwimi	r10,r9,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			
+ 			cmplw	r10,r8						; Is this one of ours?
+ 			beq		hfsFnd						; Yes...
+@@ -3850,6 +3864,7 @@ hpfNest:	la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			mr		r26,r7						; Get the flags for this mapping (passed back from search call)
+ 			
+ 			lhz		r21,mpSpace(r31)			; Get the space
++			rlwimi	r21,r7,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 
+ 			bne++	hpfFoundIt					; No, we found our guy...
+ 			
+@@ -3862,6 +3877,8 @@ hpfNest:	la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			beq--	hpfSpclNest					; Do we need to do special handling?
+ 
+ hpfCSrch:	lhz		r21,mpSpace(r31)			; Get the space
++			lwz		r11,mpFlags(r31)			; And the flags
++			rlwimi	r21,r11,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			ld		r8,mpNestReloc(r31)			; Get the vaddr relocation
+ 			la		r3,pmapSXlk(r28)			; Point to the old pmap search lock
+ 			lis		r10,hi16(EXT(pmapTrans))	; Get the translate table
+@@ -3965,18 +3982,18 @@ hpfSpclNest:
+ ;			
+ 
+ ;
+-;			Here we go about calculating what the VSID should be. We concatanate
+-;			the space ID (14 bits wide) 3 times.  We then slide the vaddr over
+-;			so that bits 0:35 are in 14:49 (leaves a hole for one copy of the space ID).
+-;			Then we XOR and expanded space ID and the shifted vaddr.  This gives us
++;			Here we go about calculating what the VSID should be. We take the space ID
++;			(17 bits wide) twice, its low 6 bits between the two (VSID_SPACE in pmap.h).
++;			We then slide the vaddr over so that bits 0:35 are in 14:49.
++;			Then we XOR the expanded space ID and the shifted vaddr.  This gives us
+ ;			the VSID.  
+ ;
+ ;			This is used both for segment handling and PTE handling
+ ;
+ 
+ 
+-#if maxAdrSpb != 14
+-#error maxAdrSpb (address space id size) is not 14 bits!!!!!!!!!!!!
++#if maxAdrSpb != 17
++#error maxAdrSpb (address space id size) is not 17 bits!!!!!!!!!!!!
+ #endif
+ 
+ ;			Important non-volatile registers at this point ('home' means the final pmap/mapping found
+@@ -3994,10 +4011,10 @@ hpfSpclNest:
+ hpfFoundIt:	lwz		r12,pmapFlags(r28)			; Get the pmap flags so we can find the keys for this segment
+ hpfGVfound:	rlwinm.	r0,r27,0,dsiMissb,dsiMissb	; Did we actually miss the segment?
+ 			rldicr	r15,r23,0,35				; Get the ESID of the relocated vaddr
+-			rldimi	r21,r21,14,36				; Make a second copy of space above first
++			rldimi	r21,r21,23,24				; Make a second copy of the space, high up
+ 			rlwinm	r0,r27,0,dsiLinkageb,dsiLinkageb	; Isolate linkage mapping flag
+-			rldimi	r21,r21,28,22				; Make a third copy above those
+-			srdi	r15,r15,14					; Slide the ESID to just above the lowest copy of the space
++			rldimi	r21,r21,17,41				; And its low 6 bits between them
++			srdi	r15,r15,28-vsidEsidb		; Slide the ESID to its place in the VSID
+ 			cmplwi	cr5,r0,0					; Did we just do a special nesting?
+ 			xor		r15,r15,r21					; Calculate the VSID
+ 			crorc	cr0_eq,cr0_eq,cr5_eq		; Force outselves through the seg load code if special nest
+@@ -4398,6 +4415,8 @@ hpfFPnch:	rlwinm.	r7,r7,0,~ppFlags			; Clean and test mapping address
+ 			beq-	hpfLostPhys					; We could not find our mapping.  Kick the bucket...
+ 			
+ 			lhz		r10,mpSpace(r7)				; Get the space
++			lwz		r0,mpFlags(r7)				; And the flags
++			rlwimi	r10,r0,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			lwz		r9,mpVAddr+4(r7)			; And the vaddr
+ 			cmplw	cr1,r10,r8					; Is this one of ours?
+ 			xor		r9,r12,r9					; Compare virtual address
+@@ -4542,7 +4561,7 @@ hpfTLBIE64:	lwarx	r0,0,r9						; Get the TLBIE lock
+ 			
+ 			stwcx.	r0,0,r9						; Try to get it
+ 			rldimi	r12,r11,0,41				; Stick the low part of the page number into the AVPN
+-			rldicl	r8,r6,52,50					; Isolate the address space ID
++			rldicl	r8,r6,52,50					; Isolate the low 14 bits of the address space ID
+ 			bne--	hpfTLBIE64					; We was beat...
+ 			addi	r10,r10,1					; Bump the steal count
+ 			
+@@ -4560,12 +4579,15 @@ hpfTLB970:	rldicl	r11,r12,0,16				; Clear cause the book says so
+ 
+ hpfTLBdn:
+ 
+-			mr		r7,r8						; Get a copy of the space ID
++			srdi	r7,r6,12+37					; The other 3 bits of the space ID are the top of the VSID
+ 			eieio								; Make sure that the tlbie happens first
+-			rldimi	r7,r7,14,36					; Copy address space to make hash value
++			rldimi	r8,r7,14,47					; Now we have the space ID
++			mr		r7,r8						; Get a copy of it
+ 			tlbsync								; Wait for everyone to catch up
+-			rldimi	r7,r7,28,22					; Add in a 3rd copy of the hash up top
+-			srdi	r2,r6,26					; Shift original segment down to bottom
++			rldimi	r7,r7,23,24					; Copy address space to make hash value
++			srdi	r2,r6,12+vsidEsidb			; Shift original segment down to bottom
++			rldimi	r7,r7,17,41					; And its low 6 bits between them
++			srdi	r7,r7,vsidEsidb				; What of it is on top of the segment
+ 			
+ 			ptesync								; Make sure of it all
+ 			xor		r7,r7,r2					; Compute original segment
+@@ -4594,6 +4616,8 @@ hpfFPnchx:	andc.	r7,r7,r12					; Clean and test mapping address
+ 			beq--	hpfLostPhys					; We could not find our mapping.  Kick the bucket...
+ 			
+ 			lhz		r10,mpSpace(r7)				; Get the space
++			lwz		r0,mpFlags(r7)				; And the flags
++			rlwimi	r10,r0,0,mpSpaceHib,mpSpaceHie	; Put in the high bits of the space
+ 			ld		r9,mpVAddr(r7)				; And the vaddr
+ 			cmplw	cr1,r10,r8					; Is this one of ours?
+ 			xor		r9,r4,r9					; Compare virtual address
+@@ -5242,17 +5266,17 @@ LEXT(hw_map_seg)
+ ; Here we enter with the space in r0, the segment (ESID) in r4 and the
+ ; vaddr that the VSID is made from in r5.
+ ;
+-; The VSID is the ESID, shifted to just above one copy of the space ID (14 bits),
+-; exclusive-ored with three copies of the space ID, and trimmed to vsidBits
++; The VSID is the ESID, shifted by vsidEsidb, exclusive-ored with two copies of the
++; space ID and its low 6 bits between them (pmap.h, VSID_SPACE), and trimmed to vsidBits
+ ; when it is put into the entry.  handlePF makes it in the same way.
+ ;
+ 			mtcrf	0x02,r10					; Move pf64Bit and pfNoMSRirb to cr5 and 6
+ 			rldicr	r8,r5,0,35					; Get the ESID of the vaddr
+ 			mr		r2,r0						; Copy the space ID
+-			srdi	r8,r8,14					; Slide it to just above one space ID
+-			rldimi	r2,r2,14,36					; Make a second copy of the space above the first
++			srdi	r8,r8,28-vsidEsidb			; Slide it to its place in the VSID
++			rldimi	r2,r2,23,24					; Make a second copy of the space, high up
+ 			rldicr	r4,r4,0,35					; Clean up the segment
+-			rldimi	r2,r2,28,22					; Make a third copy above those
++			rldimi	r2,r2,17,41					; And its low 6 bits between them
+ 
+ 			xor		r8,r8,r2					; Calculate VSID
+ 			
+@@ -5308,7 +5332,7 @@ LEXT(hw_map_seg)
+ hmsFreeSeg:	subi	r2,r7,1						; Adjust for skipped slb 0
+ 			rldimi	r4,r7,0,58					; Copy in the SLB entry selector
+ 			srd		r0,r0,r2					; Set bit mask for allocation
+-			rldicl	r5,r5,0,15					; Clean out the unsupported bits
++			rldicl	r5,r5,0,64-vsidBits-12		; Clean out the unsupported bits
+ 			or		r6,r6,r0					; Turn on the allocation flag
+ 			
+ 			slbmte	r5,r4						; Make that SLB entry
+diff --git a/osfmk/ppc/mappings.c b/osfmk/ppc/mappings.c
+index ae6f69d..468c247 100644
+--- a/osfmk/ppc/mappings.c
++++ b/osfmk/ppc/mappings.c
+@@ -179,7 +179,9 @@ void mapping_init(void) {
+ 	ppc_max_adrsp = maxAdrSp;									/* Set maximum address spaces */			
+ 	
+ 	rwidth = PerProcTable[0].ppe_vaddr->pf.pfMaxVAddr - maxAdrSpb;		/* Reduce address width by width of address space ID */
+-	if(rwidth > VM_MAX_ADDRESS_BITS) rwidth = VM_MAX_ADDRESS_BITS;	/* No more than have a segment number of their own */
++	if(rwidth < VM_MAX_ADDRESS_BITS)							/* The kernel's own map and the hash need all of them */
++		panic("mapping_init: %d bits of virtual address are too few for a space of %d\n", rwidth + maxAdrSpb, VM_MAX_ADDRESS_BITS);
++	rwidth = VM_MAX_ADDRESS_BITS;								/* No more than have a segment number of their own */
+ 	
+ 	vm_max_address = 0xFFFFFFFFFFFFFFFFULL >> (64 - rwidth);		/* Get maximum effective address supported */
+ 	vm_max_physical = 0xFFFFFFFFFFFFFFFFULL >> (64 - PerProcTable[0].ppe_vaddr->pf.pfMaxPAddr);	/* Get maximum physical address supported */
+@@ -368,7 +370,7 @@ addr64_t mapping_make(pmap_t pmap, addr64_t va, ppnum_t pa, unsigned int flags,
+ 
+                                                                 /* the mapping is zero except that the mpLists field is set */
+ 	mp->mpFlags |= mflags;										/* Add in the rest of the flags to mpLists */
+-	mp->mpSpace = pmap->space;									/* Set the address space/pmap lookup ID */
++	mapping_set_space(mp, pmap->space);								/* Set the address space/pmap lookup ID */
+ 	mp->u.mpBSize = size;										/* Set the size */
+ 	mp->mpPte = 0;												/* Set the PTE invalid */
+ 	mp->mpPAddr = pa;											/* Set the physical page number */
+@@ -459,7 +461,7 @@ mapping_t *mapping_find(pmap_t pmap, addr64_t va, addr64_t *nextva, int full) {
+ 		}
+ 		
+ 		curva = curva + mp->mpNestReloc;						/* Relocate va to new pmap */
+-		curpmap = (pmap_t) pmapTrans[mp->mpSpace].pmapVAddr;	/* Get the address of the nested pmap */
++		curpmap = (pmap_t) pmapTrans[mapping_space(mp)].pmapVAddr;	/* Get the address of the nested pmap */
+ 		mapping_drop_busy(mp);									/* We have everything we need from the mapping */
+ 		
+ 	}
+diff --git a/osfmk/ppc/mappings.h b/osfmk/ppc/mappings.h
+index 8b531ac..7ea2131 100644
+--- a/osfmk/ppc/mappings.h
++++ b/osfmk/ppc/mappings.h
+@@ -197,7 +197,9 @@ typedef struct mapping {
+ #define	mpBusy				0xFF000000	/*         Busy count */
+ #define mpPrevious			0x00800000	/*		   A previous mapping exists in a composite */
+ #define mpNext				0x00400000	/*		   A next mapping exist in a composite */
+-/*							0x003F0000	Reserved.  The bank of the page is found from mpPAddr */
++#define mpSpaceHi			0x003F0000	/*		   Bits 16 to 21 of the address space ID, at their own places; the rest is in mpSpace */
++#define mpSpaceHib			10			/*		   The first and the last of them, for rlwimi */
++#define mpSpaceHie			15
+ #define mpType				0x0000F000	/*		   Mapping type: */
+ #define mpNormal			0x00000000	/*			Normal logical page - backed by RAM, RC maintained, logical page size == physical page size */
+ 										/*			DO NOT CHANGE THIS CODE */
+@@ -225,7 +227,7 @@ typedef struct mapping {
+ #define mpgFree				0x00000002	/*		   Mapping is free */
+ #define mpgDormant			0x00000001	/*		   Mapping is dormant */
+ 
+-	unsigned short		mpSpace;		/* 0x004 - Address space hash */
++	unsigned short		mpSpace;		/* 0x004 - Address space ID, its low 16 bits; see mpSpaceHi */
+ 	union {	
+ 		unsigned short	mpBSize;		/* 0x006 - Block size - 1 in pages - max block size 256MB */
+ 		unsigned char	mpgCursor;		/* 0x006 - Shadow-cache group allocation cursor (first mapping in the group) */
+@@ -494,6 +496,22 @@ extern unsigned int	mappingdeb0;								/* (TEST/DEBUG) */
+ extern unsigned int	incrVSID;									/* VSID increment value */
+ 
+ extern int mapSetLists(pmap_t);
++
++/* The address space ID of a mapping has 22 bits, in two places */
++
++static __inline__ unsigned int mapping_space(const mapping_t *mp)
++{
++	return mp->mpSpace | (mp->mpFlags & mpSpaceHi);
++}
++
++/* For a mapping that nobody else can find yet, or that belongs to this processor alone */
++
++static __inline__ void mapping_set_space(mapping_t *mp, unsigned int space)
++{
++	mp->mpFlags = (mp->mpFlags & ~mpSpaceHi) | (space & mpSpaceHi);
++	mp->mpSpace = (unsigned short)space;
++}
++
+ extern void consider_mapping_adjust(void);
+ 
+ #endif /* _PPC_MAPPINGS_H_ */
+diff --git a/osfmk/ppc/pcb.c b/osfmk/ppc/pcb.c
+index 7efdade..e8dcdc3 100644
+--- a/osfmk/ppc/pcb.c
++++ b/osfmk/ppc/pcb.c
+@@ -608,7 +608,7 @@ machine_stack_handoff(
+ 	
+ 	old->machine.umwSpace |= umwSwitchAway;			/* Show we switched away from this guy */
+ 	mp = (mapping_t *)&ppinfo->ppUMWmp;
+-	mp->mpSpace = invalSpace;						/* Since we can't handoff in the middle of copy in/out, just invalidate */
++	mapping_set_space(mp, invalSpace);						/* Since we can't handoff in the middle of copy in/out, just invalidate */
+ 
+ 	if(trcWork.traceMask) dbgTrace(0x9903, (uintptr_t)old, (uintptr_t)new, 0, 0);	/* Cut trace entry if tracing */    
+     
+diff --git a/osfmk/ppc/pmap.c b/osfmk/ppc/pmap.c
+index 094aa14..b7bbca1 100644
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -1895,7 +1895,7 @@ kern_return_t pmap_nest(pmap_t grand, pmap_t subord, addr64_t vstart, addr64_t n
+ 	
+ 	mp->mpFlags = 0x01000000 | mpNest | mpPerm | mpBSu | nlists;	/* Make this a permanent nested pmap with a 32MB basic size unit */
+ 														/* Set the flags. Make sure busy count is 1 */
+-	mp->mpSpace = subord->space;						/* Set the address space/pmap lookup ID */
++	mapping_set_space(mp, subord->space);					/* Set the address space/pmap lookup ID */
+ 	mp->u.mpBSize = msize;								/* Set the size */
+ 	mp->mpPte = 0;										/* Set the PTE invalid */
+ 	mp->mpPAddr = 0;									/* Set the physical page number */
+@@ -2042,7 +2042,7 @@ void MapUserMemoryWindowInit(void) {
+ 
+ 	mp->mpFlags = 0x01000000 | mpLinkage | mpPerm | mpBSu | nlists;	/* Make this a permanent nested pmap with a 32MB basic size unit */
+ 														/* Set the flags. Make sure busy count is 1 */
+-	mp->mpSpace = kernel_pmap->space;					/* Set the address space/pmap lookup ID */
++	mapping_set_space(mp, kernel_pmap->space);				/* Set the address space/pmap lookup ID */
+ 	mp->u.mpBSize = 15;									/* Set the size to 2 segments in 32MB chunks - 1 */
+ 	mp->mpPte = 0;										/* Means nothing */
+ 	mp->mpPAddr = 0;									/* Means nothing */
+@@ -2131,7 +2131,7 @@ addr64_t MapUserMemoryWindow(
+ 	mp->mpNestReloc = reladd;							/* Relocation from user to kernel */
+ 	
+ 	thread->machine.umwSpace = map->pmap->space;		/* Set the address space/pmap lookup ID */
+-	mp->mpSpace = map->pmap->space;						/* Set the address space/pmap lookup ID */
++	mapping_set_space(mp, map->pmap->space);					/* Set the address space/pmap lookup ID */
+ 	
+ /*
+  *	Here we make an assumption that we are going to be using the base pmap's address space.
+diff --git a/osfmk/ppc/pmap.h b/osfmk/ppc/pmap.h
+index 7528072..e13f48e 100644
+--- a/osfmk/ppc/pmap.h
++++ b/osfmk/ppc/pmap.h
+@@ -253,8 +253,19 @@ extern pmapTransTab *pmapTrans;			/* Space to pmap translate table */
+ 
+ #define	PPC_SID_KERNEL  0       /* Must change KERNEL_SEG_REG0_VALUE if !0 */
+ 
+-#define maxAdrSp 16384
+-#define maxAdrSpb 14
++/*
++ * The processor has 68 bits of virtual address: a space takes VM_MAX_ADDRESS_BITS, 51, and the number of the space
++ * the other 17.  A VSID has 40 bits, the ESID at VSID_ESID_SHIFT exclusive-ored with VSID_SPACE(number): the whole
++ * number in bits 0 to 16, its low 6 bits in 17 to 22, the whole again in 23 to 39.  No two pairs of number and ESID
++ * give the same VSID: bits 0 to 13 are the number's own, bits 37 to 39 are bits 14 to 16 of it, and what is left
++ * after the number is taken away is the ESID.  VSID_TO_SPACE() reads it back.
++ */
++#define maxAdrSpb 17
++#define maxAdrSp (1 << maxAdrSpb)
++#define VSID_BITS 40
++#define VSID_ESID_SHIFT 14
++#define VSID_SPACE(space)	((uint64_t)(space) | ((uint64_t)(space) & 0x3F) << 17 | (uint64_t)(space) << 23)
++#define VSID_TO_SPACE(vsid)	((unsigned int)(((vsid) & 0x3FFF) | ((vsid) >> 37 & 7) << 14))
+ 
+ /*
+  * The kernel's addresses.  A segment number of its own has every address below 2^VM_MAX_ADDRESS_BITS.  The upper half
+diff --git a/osfmk/ppc/ppc_init.c b/osfmk/ppc/ppc_init.c
+index d92aaa7..3ec344c 100644
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -211,7 +211,7 @@ ppc_init(
+ 	
+ 	mp = (mapping_t *)BootProcInfo.ppUMWmp;
+ 	mp->mpFlags = 0x01000000 | mpLinkage | mpPerm | 1;
+-	mp->mpSpace = invalSpace;
++	mapping_set_space(mp, invalSpace);
+ 
+ 	pmsInit();											/* Initialize the stepper */
+ 
+diff --git a/osfmk/ppc/start.s b/osfmk/ppc/start.s
+index 2411182..c91ea05 100644
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -1376,7 +1376,7 @@ processor_types:
+ 			.long	32*1024
+ 			.long	64*1024
+ 			.long	128
+-			.long	65				; What the VSIDs made here are trimmed to, the processor has 68
++			.long	68
+ 			.long	50
+ 
+ ;	POWER8 (Venice)
+@@ -1395,7 +1395,7 @@ processor_types:
+ 			.long	32*1024
+ 			.long	64*1024
+ 			.long	128
+-			.long	65				; What the VSIDs made here are trimmed to, the processor has 68
++			.long	68
+ 			.long	50
+ 
+ ;	All other processors are not supported

@@ -1,0 +1,60 @@
+As many port names in a task as a name can tell apart. The table of a task's port names grows in steps of 32 KiB at most and ends
+after 512 steps, at some 640000 names. The steps now go on doubling until the table has all 24-bit indices.
+
+diff --git a/osfmk/ipc/ipc_table.c b/osfmk/ipc/ipc_table.c
+index bfbac61..6ce36ed 100644
+--- a/osfmk/ipc/ipc_table.c
++++ b/osfmk/ipc/ipc_table.c
+@@ -93,6 +93,9 @@ unsigned int ipc_table_entries_size = 512;
+ ipc_table_size_t ipc_table_dnrequests;
+ unsigned int ipc_table_dnrequests_size = 64;
+ 
++/* The index of a port name has 24 bits; the last one belongs to MACH_PORT_DEAD */
++#define ITS_ELEMS_MAX	((vm_size_t)MACH_PORT_INDEX(MACH_PORT_DEAD))
++
+ void
+ ipc_table_fill(
+ 	ipc_table_size_t	its,	     /* array to fill */
+@@ -116,7 +119,10 @@ ipc_table_fill(
+ 		}
+ 	}
+ 
+-	/* then increments of a page, then two pages, etc. */
++	/*
++	 * then increments of a page, then two pages, etc., until a table has all the
++	 * indices that a port name can hold.  The sizes that are left over repeat the last one.
++	 */
+ 
+ 	for (incrsize = PAGE_SIZE; index < num;) {
+ 		unsigned int period;
+@@ -124,12 +130,14 @@ ipc_table_fill(
+ 		for (period = 0;
+ 		     (period < 15) && (index < num);
+ 		     period++, size += incrsize) {
++			if (size / elemsize > ITS_ELEMS_MAX)
++				size = ITS_ELEMS_MAX * elemsize;
+ 			if (size >= minsize) {
+ 				its[index].its_size = (ipc_table_elems_t)(size / elemsize);
+ 				index++;
+ 			}
+ 		}
+-		if (incrsize < (PAGE_SIZE << 3))
++		if (size / elemsize < ITS_ELEMS_MAX)
+ 			incrsize <<= 1;
+ 	}
+ }
+diff --git a/osfmk/ipc/ipc_table.h b/osfmk/ipc/ipc_table.h
+index 1c5eb1b..45fe029 100644
+--- a/osfmk/ipc/ipc_table.h
++++ b/osfmk/ipc/ipc_table.h
+@@ -78,8 +78,8 @@
+  *	an ipc_table_size structure.  These structures must
+  *	be elements of an array, ipc_table_entries.
+  *
+- *	The array must end with two elements with the same its_size value.
+- *	Except for the terminating element, the its_size values must
++ *	The array must end with two or more elements with the same its_size
++ *	value.  Up to the first of them the its_size values must
+  *	be strictly increasing.  The largest (last) its_size value
+  *	must be less than or equal to MACH_PORT_INDEX(MACH_PORT_DEAD).
+  *	This ensures that

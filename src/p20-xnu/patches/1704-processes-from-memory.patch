@@ -1,0 +1,68 @@
+As many processes as tasks. xnu starts with a limit of 532 processes that can be raised to 2500. The limit is now the count of tasks,
+which follows from the size of memory; users other than root have three quarters of it. Process IDs end at 99999 as before
+where the limit is below half of that, and at 999999 on larger machines; the kernel's event filters have room for 1048575.
+
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+index 4ec5487..8c1b8b8 100644
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -289,6 +289,7 @@ done:
+ 	return (mbuf_poolsz);
+ }
+ #if defined(__LP64__)
++extern int task_max;
+ extern int tcp_tcbhashsize;
+ extern int max_cached_sock_count;
+ void IOSleep(int);
+@@ -299,12 +300,14 @@ void
+ bsd_srv_setup(int scale)
+ {
+ #if defined(__LP64__)
++	/* As many processes as tasks, which are counted out from the size of memory */
++	maxproc = task_max;
++	hard_maxproc = maxproc;
++	/* no fp usage */
++	maxprocperuid = maxproc - maxproc / 4;
++
+ 	/* if memory is more than 16G, then apply rules for processes */
+ 	if (scale >  0) {
+-		maxproc = 2500 * scale;
+-		hard_maxproc = maxproc;
+-		/* no fp usage */
+-		maxprocperuid = (maxproc*3)/4;
+ 		maxfiles = (150000 * scale);
+ 		maxfilesperproc = maxfiles/2;
+ 		desiredvnodes = maxfiles;
+diff --git a/bsd/kern/kern_fork.c b/bsd/kern/kern_fork.c
+index a5b1350..46f2070 100644
+--- a/bsd/kern/kern_fork.c
++++ b/bsd/kern/kern_fork.c
+@@ -1123,7 +1123,7 @@ retry:
+ 	 * restart somewhat above 0, as the low-numbered procs
+ 	 * tend to include daemons that don't exit.
+ 	 */
+-	if (nextpid >= PID_MAX) {
++	if (nextpid >= (hard_maxproc > PID_MAX_FEW / 2 ? PID_MAX : PID_MAX_FEW)) {
+ 		nextpid = 100;
+ 		pidwrap = 1;
+ 	}
+diff --git a/bsd/sys/proc_internal.h b/bsd/sys/proc_internal.h
+index 52e4197..804958d 100644
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -574,8 +574,13 @@ extern int maxprocperuid;		/* Current number of procs per uid */
+ __private_extern__ int hard_maxproc;	/* hard limit */
+ extern unsigned int proc_shutdown_exitcount;
+ 
+-#define	PID_MAX		99999
+-#define	NO_PID		100000
++#define	PID_MAX		999999
++#define	NO_PID		(PID_MAX + 1)
++/*
++ * The process IDs in use end at PID_MAX_FEW as long as there can not be more than half as many processes;
++ * programs print them in columns of five digits.
++ */
++#define	PID_MAX_FEW	99999
+ extern lck_mtx_t * proc_list_mlock;
+ extern lck_mtx_t * proc_klist_mlock;
+ 

@@ -1,0 +1,242 @@
+Free address space numbers from a bit map. pmap_create walked the list of all address spaces from a place that hardly ever moved, so
+that the walk grew with their count, and stopped the kernel when it found no free number. A bit now stands for each number; the
+search begins after the number given last, so that one given back rests as long as possible. When all are in use, pmap_create
+returns nothing and the fork or exec fails with an error.
+
+pmap_destroy gave the lock back before it cleared the space's entry in the table of address spaces: another processor could
+receive the number in between and lose its own entry. The entry is cleared and the number given back under the lock. pmap_create
+checks that the number it gives belongs to no other space.
+
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index a6a0ab7..91681fe 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -312,6 +312,8 @@ load_machfile(
+ 
+ 	if (create_map) {
+ 		pmap = pmap_create((vm_map_size_t) 0, (imgp->ip_flags & IMGPF_IS_64BIT));
++		if (pmap == PMAP_NULL)
++			return(LOAD_RESOURCE);
+ 		map = vm_map_create(pmap,
+ 				0,
+ 				vm_compute_max_offset((imgp->ip_flags & IMGPF_IS_64BIT)),
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 6697ae6..c3c653c 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -388,10 +388,17 @@ task_create_internal(
+ 	/* if inherit_memory is true, parent_task MUST not be NULL */
+ 	if (inherit_memory)
+ 		new_task->map = vm_map_fork(parent_task->map);
+-	else
+-		new_task->map = vm_map_create(pmap_create(0, is_64bit),
++	else {
++		pmap_t	new_pmap = pmap_create(0, is_64bit);
++
++		new_task->map = new_pmap == PMAP_NULL ? VM_MAP_NULL : vm_map_create(new_pmap,
+ 					(vm_map_offset_t)(VM_MIN_ADDRESS),
+ 					(vm_map_offset_t)(VM_MAX_ADDRESS), TRUE);
++	}
++	if (new_task->map == VM_MAP_NULL) {		/* no address space is free */
++		zfree(task_zone, new_task);
++		return(KERN_RESOURCE_SHORTAGE);
++	}
+ 
+ 	/* Inherit memlock limit from parent */
+ 	if (parent_task)
+diff --git a/osfmk/ppc/mappings.c b/osfmk/ppc/mappings.c
+index 468c247..7dd9223 100644
+--- a/osfmk/ppc/mappings.c
++++ b/osfmk/ppc/mappings.c
+@@ -117,15 +117,9 @@ vm_prot_t getProtPPC(int key, boolean_t disable_NX) {
+ /*
+  *			About PPC VSID generation:
+  *
+- *			This function is called to generate an address space ID. This space ID must be unique within
+- *			the system.  For the PowerPC, it is used to build the VSID.  We build a VSID in the following
+- *			way:  space ID << 4 | segment.  Since a VSID is 24 bits, and out of that, we reserve the last
+- *			4, so, we can have 2^20 (2M) unique IDs.  Each pmap has a unique space ID, so we should be able
+- *			to have 2M pmaps at a time, which we couldn't, we'd run out of memory way before then.  The 
+- *			problem is that only a certain number of pmaps are kept in a free list and if that is full,
+- *			they are release.  This causes us to lose track of what space IDs are free to be reused.
+- *			We can do 4 things: 1) not worry about it, 2) keep all free pmaps, 3) rebuild all mappings
+- *			when the space ID wraps, or 4) scan the list of pmaps and find a free one.
++ *			Each pmap has an address space ID that no other pmap has while it lives.  The VSID is made of it and
++ *			of the segment (pmap.h, VSID_SPACE).  An ID has 17 bits, what the 68 bit addresses of POWER8 leave of
++ *			a space of 51 bits, so 2^17 (131072) pmaps can live at a time.
+  *
+  *			Yet another consideration is the hardware use of the VSID.  It is used as part of the hash
+  *			calculation for virtual address lookup.  An improperly chosen value could potentially cause
+@@ -148,17 +142,12 @@ vm_prot_t getProtPPC(int key, boolean_t disable_NX) {
+  *			I don't think that it is as signifigant as the other, so, I'll make the space ID
+  *			with segment first.
+  *
+- *			The final, and biggest problem is the wrap, which will happen every 2^20 space IDs.
+- *			While this is a problem that should only happen in periods counted in weeks, it can and
+- *			will happen.  This is assuming a monotonically increasing space ID. If we were to search
+- *			for an inactive space ID, there could not be a wrap until there was 2^20 concurrent space IDs.
+- *			That's pretty unlikely to happen.  There couldn't be enough storage to support a million tasks.
++ *			The IDs come in a sequence that wraps, so a new one is searched among those that no pmap has.  A bit for
++ *			each tells that (space_nums in pmap.c).  The search begins after the last one given, so that one that is
++ *			given back rests as long as it can.  When all are in use, pmap_create returns PMAP_NULL.
+  *
+- *			So, what we do is to keep all active pmaps in a chain (anchored from kernel_pmap and
+- *			locked by free_pmap_lock) that is sorted in VSID sequence order.
+- *
+- *			Whenever we need a VSID, we walk the list looking for the next in the sequence from
+- *			the last that was freed.  The we allocate that.
++ *			All active pmaps are also in a chain (anchored from kernel_pmap and locked by free_pmap_lock) that is
++ *			sorted in sequence order, for the search of mappings to steal.
+  *
+  *			NOTE: We must be called with interruptions off and free_pmap_lock held.
+  *
+diff --git a/osfmk/ppc/pmap.c b/osfmk/ppc/pmap.c
+index b7bbca1..4508abd 100644
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -148,7 +148,7 @@ extern void hw_hash_init(void);
+ extern struct pmap	kernel_pmap_store;
+ pmap_t		kernel_pmap;			/* Pointer to kernel pmap and anchor for in-use pmaps */		
+ addr64_t	kernel_pmap_phys;		/* Pointer to kernel pmap and anchor for in-use pmaps, physical address */		
+-pmap_t		cursor_pmap;			/* Pointer to last pmap allocated or previous if removed from in-use list */
++pmap_t		cursor_pmap;			/* Where the search for mappings to steal begins: the kernel's */
+ pmap_t		sharedPmap;				/* Pointer to common pmap for 64-bit address spaces */
+ struct zone	*pmap_zone;				/* zone of pmap structures */
+ boolean_t	pmap_initialized = FALSE;
+@@ -173,6 +173,53 @@ int		free_pmap_count;
+ pmap_t	free_pmap_list;
+ decl_simple_lock_data(,free_pmap_lock)
+ 
++/*
++ *	The numbers in use of the sequence that the address space IDs are made from (mappings.c, mapping_init), a bit each,
++ *	and the one given last.  Under free_pmap_lock.  A number that is given back waits until the sequence comes round.
++ */
++static uint64_t		space_nums[maxAdrSp / 64];
++static unsigned int	space_num_last;
++
++static unsigned int __attribute__((noinline))
++space_of_num(unsigned int num)
++{
++	return (num * incrVSID) & (maxAdrSp - 1);
++}
++
++/*
++ *	space_num_next(num, want)
++ *
++ *	The next number after num that is in use (want 1) or free (want 0), round the end; num itself comes last.
++ *	maxAdrSp when there is none.
++ */
++static unsigned int
++space_num_next(unsigned int num, int want)
++{
++	unsigned int	i, at;
++	uint64_t		bits;
++
++	num = (num + 1) & (maxAdrSp - 1);
++	for (i = 0; i <= maxAdrSp / 64; i++) {						/* The first word comes a second time for what is below num */
++		at = (num / 64 + i) & (maxAdrSp / 64 - 1);
++		bits = want ? space_nums[at] : ~space_nums[at];
++		if (i == 0) bits &= ~0ULL << (num & 63);
++		if (bits) return at * 64 + __builtin_ctzll(bits);
++	}
++	return maxAdrSp;
++}
++
++/*
++ *	space_check_free(space)
++ *
++ *	Two spaces of one ID would see each other's pages.
++ */
++static void __attribute__((noinline))
++space_check_free(unsigned int space)
++{
++	if (pmapTrans[space].pmapVAddr != 0 && pmapTrans[space].pmapVAddr != (vm_offset_t)-1)
++		panic("pmap_create: address space %X is given a second time, it belongs to %p\n", space, (void *)pmapTrans[space].pmapVAddr);
++}
++
+ /*
+  * kern_return_t
+  * pmap_add_physical_memory(vm_offset_t spa, vm_offset_t epa,
+@@ -811,7 +858,7 @@ void
+ pmap_init(void)
+ {
+ 
+-	pmap_zone = zinit(pmapSize, 400 * pmapSize, 4096, "pmap");
++	pmap_zone = zinit(pmapSize, maxAdrSp * pmapSize, 4096, "pmap");
+ #if	ZONE_DEBUG
+ 	zone_debug_disable(pmap_zone);		/* Can't debug this one 'cause it messes with size and alignment */
+ #endif	/* ZONE_DEBUG */
+@@ -824,6 +871,7 @@ pmap_init(void)
+ 	free_pmap_list = NULL;					/* Set that there are no free pmaps */
+ 	free_pmap_count = 0;
+ 	simple_lock_init(&free_pmap_lock, 0);
++	space_nums[0] = 1;						/* The kernel has the first number */
+ 	
+ }
+ 
+@@ -920,27 +968,24 @@ pmap_create(vm_map_size_t size, __unused boolean_t is_64bit)
+ 		s = splhigh();
+ 		simple_lock(&free_pmap_lock);				/* Lock it back up	*/
+ 		
+-		ckpmap = cursor_pmap;						/* Get starting point for free ID search */
+-		currSID = ckpmap->spaceNum;					/* Get the actual space ID number */
+-
+-		while(1) {									/* Keep trying until something happens */
+-		
+-			currSID = (currSID + 1) & (maxAdrSp - 1);	/* Get the next in the sequence */
+-			if(((currSID * incrVSID) & (maxAdrSp - 1)) == invalSpace) continue;	/* Skip the space we have reserved */
+-			ckpmap = (pmap_t)ckpmap->pmap_link.next;	/* On to the next in-use pmap */
+-	
+-			if(ckpmap->spaceNum != currSID) break;	/* If we are out of sequence, this is free */
+-			
+-			if(ckpmap == cursor_pmap) {				/* See if we have 2^20 already allocated */
+-				panic("pmap_create: Maximum number (%d) active address spaces reached\n", maxAdrSp);	/* Die pig dog */
+-			}
++		currSID = space_num_next(space_num_last, 0);	/* Get the next free one in the sequence */
++		if(currSID < maxAdrSp && space_of_num(currSID) == invalSpace) currSID = space_num_next(currSID, 0);	/* Skip the space we have reserved */
++		if(currSID == maxAdrSp || space_of_num(currSID) == invalSpace) {	/* All are in use, the caller has to do without */
++			simple_unlock(&free_pmap_lock);
++			splx(s);
++			zfree(pmap_zone, pmap);
++			return(PMAP_NULL);
+ 		}
+ 
+-		pmap->space = (currSID * incrVSID) & (maxAdrSp - 1);	/* Calculate the actual VSID */
++		pmap->space = space_of_num(currSID);		/* Calculate the actual VSID */
+ 		pmap->spaceNum = currSID;					/* Set the space ID number */
++		space_check_free(pmap->space);
+ /*
+- *		Now we link into the chain just before the out of sequence guy.
++ *		Now we link into the chain just before the next number in use.  The kernel's 0 always is.
+  */
++		ckpmap = (pmap_t)pmapTrans[space_of_num(space_num_next(currSID, 1))].pmapVAddr;
++		space_nums[currSID / 64] |= 1ULL << (currSID & 63);
++		space_num_last = currSID;
+ 
+ 		fore = (pmap_t)ckpmap->pmap_link.prev;		/* Get the current's previous */
+ 		pmap->pmap_link.next = (queue_t)ckpmap;		/* My next points to the current */
+@@ -1030,9 +1075,10 @@ pmap_destroy(pmap_t pmap)
+ 		aft  = (pmap_t)pmap->pmap_link.next;
+ 		fore->pmap_link.next = pmap->pmap_link.next;	/* My previous's next is my next */
+ 		aft->pmap_link.prev = pmap->pmap_link.prev;		/* My next's previous is my previous */	
+-		simple_unlock(&free_pmap_lock);
+ 		pmapTrans[pmap->space].pmapPAddr = -1;			/* Invalidate the translate table physical */
+ 		pmapTrans[pmap->space].pmapVAddr = -1;			/* Invalidate the translate table virtual */
++		space_nums[pmap->spaceNum / 64] &= ~(1ULL << (pmap->spaceNum & 63));	/* Only now may another have the number */
++		simple_unlock(&free_pmap_lock);
+ 		zfree(pmap_zone, pmap);
+ 	}
+ 	splx(s);
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index c89fa3b..25e0954 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -8101,6 +8101,8 @@ vm_map_fork(
+ 			       0
+ #endif
+ 			       );
++	if (new_pmap == PMAP_NULL)
++		return VM_MAP_NULL;
+ #if defined(__i386__)
+ 	if (old_map->pmap->pm_task_map == TASK_MAP_64BIT_SHARED)
+ 		pmap_set_4GB_pagezero(new_pmap);
