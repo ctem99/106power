@@ -463,6 +463,12 @@ outcome x87_unit::lift() {
         end(nullptr, bits(status, no_c1), [&](Value *s) { set_status(moved_top(s, i.op == op_fincstp ? 1 : -1)); });
         break;
     case op_ffree: end(nullptr, status, [&](Value *) { set_tag(tagged(tag, o.reg, false)); }); break;
+    case op_ffreep:                                      // ffree and a pop
+        end(nullptr, status, [&](Value *s) {
+            tag = tagged(tag, o.reg, false);
+            finish_pops(s, 1);
+        });
+        break;
     case op_fnop: end(nullptr, status, [](Value *) {}); break;
 
     case op_fldcw: {
@@ -481,22 +487,14 @@ outcome x87_unit::lift() {
             f.set_field(at, number(0));
         break;
     case op_fnstenv: case op_fnsave:
-        f.call_with_state("p18_x87_save", ir.getVoidTy(), {f.address(o), number(i.op == op_fnsave)}, false);
+        f.call_with_state("p18_x87_save", ir.getVoidTy(), {f.address(o), number(i.op == op_fnsave), number(o.size == 112 || o.size == 752)}, false);
         break;
     case op_fldenv: case op_frstor:
-        f.call_with_state("p18_x87_restore", ir.getVoidTy(), {f.address(o), number(i.op == op_frstor)}, false);
+        f.call_with_state("p18_x87_restore", ir.getVoidTy(), {f.address(o), number(i.op == op_frstor), number(o.size == 112 || o.size == 752)}, false);
         break;
     default: llvm::report_fatal_error("the x87 has no such operation");
     }
     return outcome::translated;
-}
-
-bool is_known(const insn &i) {
-    switch (i.op) {
-    case op_fnstenv: case op_fldenv: return i.operands[0].size == 224;           // the 16-bit format is not done
-    case op_fnsave: case op_frstor: return i.operands[0].size == 864;
-    default: return true;
-    }
 }
 
 bool is_waiting(u16 op) {                                // p. 232
@@ -506,8 +504,6 @@ bool is_waiting(u16 op) {                                // p. 232
 }  // namespace
 
 outcome lift_x87(frame &f, const insn &i) {
-    if (!is_known(i))
-        return outcome::not_translated;
     x87_unit unit(f, i);
     if (is_waiting(i.op))
         unit.wait();

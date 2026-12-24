@@ -7,8 +7,8 @@
 //   - the entry, the target of each direct call, the instruction after each system call, and the guesses: a whole region,
 //     with all that is reached from there by jumps;
 //   - the instruction after each call. It is asked for only when the host's stack was dropped or the program came back
-//     another way than by returning, so a region from there ends before the next one of its kind, and the program's
-//     whole code is not made again for every call.
+//     another way than by returning, so a region from there ends where another one begins, and the program's whole code is
+//     not made again for every call. The targets of jump tables get such regions too, for these to end at.
 #pragma once
 #include <map>
 #include <set>
@@ -25,7 +25,13 @@ struct translation {
     std::set<u64> open_jumps;                         // indirect jumps of which no target is known before the program runs
 };
 
-// Writes the regions of the program and p18_program, which is all of it that the runtime needs, into the module.
-translation translate(llvm::Module &module, options opt, const elf_program &program);
+// A share of the program's regions, for one of `count` objects that are made at the same time and linked together.
+struct program_part {
+    u64 number = 0, count = 1;
+};
+
+// Writes the regions of the program, or a part of them, into the module, and with part 0 p18_program, which is all of it that
+// the runtime needs. The report is of the whole program.
+translation translate(llvm::Module &module, options opt, const elf_program &program, const program_part &part = {});
 
 }  // namespace p18

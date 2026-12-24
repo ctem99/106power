@@ -21,7 +21,6 @@ struct thread {
 };
 constexpr u64 host_stack = 8 << 20, host_stack_reserve = 64 << 10;     // the reserve is for the runtime and the routines
 constexpr u64 guest_stack = 8 << 20;
-constexpr u64 guest_page = 4096;
 
 static bool strong_order() { return p18_program.order == u64(order::sao); }
 
@@ -275,6 +274,8 @@ static u64 make_stack(const start_values &v, u64 features) {
 
 void start(const start_values &v) {
     map_program(v.page);
+    const guest_segment &last = p18_program.segment[p18_program.segments - 1];
+    start_memory(v.page, last.address + last.size);
     const u64 size = host_stack + sizeof(thread), at = system_memory(size);
     if (!at)
         (say() << "no memory for a thread, " << size << " bytes").end();

@@ -1,0 +1,550 @@
+Nodes, packages, chips, cores and threads are counted.  A thread was a processor, a core and a package at once: hw.physicalcpu and
+hw.packages were the number of the threads.  The processor table now keeps the package, the chip and the core of each processor, as
+the firmware layer's tree names them (powernv,package, ibm,chip-id, powernv,core), and counts each of them among the processors in
+use.  hw.physicalcpu is cores, a core counted from its first running thread to its last; hw.packages is CPUs, the new hw.chips the
+chips in them; hw.nodes and hw.node say that this kernel is one machine by itself.  hw.cacheconfig has the threads that share the
+memory, L1, L2 and L3: the last three belong to a core of a POWER8, and its 8 MB of L3 are now told as well.  hw.ncpu, hw.activecpu
+and hw.logicalcpu stay threads.  The boot argument cpus takes the first processors by number, whatever order they come in.
+
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -129,6 +129,9 @@
+ static int	cputype, cpusubtype, cputhreadtype, cpufamily, cpu64bit;
+ static uint64_t	cacheconfig[10], cachesize[10];
+ static int	packages;
++#ifdef __ppc__
++static int	chips;
++#endif
+ 
+ SYSCTL_NODE(, 0,	  sysctl, CTLFLAG_RW|CTLFLAG_LOCKED, 0,
+ 	"Sysctl internal magic");
+@@ -377,6 +380,12 @@
+ SYSCTL_QUAD    (_hw, HW_MEMSIZE, memsize, CTLFLAG_RD | CTLFLAG_KERN, &max_mem, "");
+ #endif
+ SYSCTL_INT     (_hw, OID_AUTO, packages, CTLFLAG_RD | CTLFLAG_KERN, &packages, 0, "");
++#ifdef __ppc__
++/* This kernel is a node by itself; the numbers are the kernel's own, not those firmware has for its boards and chips */
++SYSCTL_INT     (_hw, OID_AUTO, nodes, CTLFLAG_RD | CTLFLAG_KERN, (int *)NULL, 1, "");
++SYSCTL_INT     (_hw, OID_AUTO, node, CTLFLAG_RD | CTLFLAG_KERN, (int *)NULL, 0, "");
++SYSCTL_INT     (_hw, OID_AUTO, chips, CTLFLAG_RD | CTLFLAG_KERN, &chips, 0, "");
++#endif
+ 
+ /*
+  * Optional features can register nodes below hw.optional.
+@@ -587,14 +596,6 @@
+ 	ml_cpu_info_t cpu_info;
+ 	ml_cpu_get_info(&cpu_info);
+ 
+-	host_basic_info_data_t hinfo;
+-	mach_msg_type_number_t count = HOST_BASIC_INFO_COUNT;
+-	kern_return_t kret = host_info((host_t)BSD_HOST, HOST_BASIC_INFO, (host_info_t)&hinfo, &count);
+-	if(kret != KERN_SUCCESS)
+-	{
+-		hinfo.max_cpus = 1;
+-	}
+-
+ 	/* hw.cachesize */
+ 	cachesize[0] = max_mem;
+ 	cachesize[1] = cpu_info.l1_dcache_size;
+@@ -603,19 +604,15 @@
+ 	cachesize[4] = 0;
+ 	
+ 	/* hw.cacheconfig */
+-	cacheconfig[0] = hinfo.max_cpus;
+-	cacheconfig[1] = 1;
+-	cacheconfig[2] = cachesize[2] ? 1 : 0;
+-	cacheconfig[3] = cachesize[3] ? 1 : 0;
++	cacheconfig[0] = ml_cpu_cache_sharing(0);
++	cacheconfig[1] = ml_cpu_cache_sharing(1);
++	cacheconfig[2] = ml_cpu_cache_sharing(2);
++	cacheconfig[3] = ml_cpu_cache_sharing(3);
+ 	cacheconfig[4] = 0;
+ 
+-	/* hw.packages */
+-	if (cpusubtype == CPU_SUBTYPE_POWERPC_970 && 
+-	    cpu_info.l2_cache_size == 1 * 1024 * 1024)
+-		/* The signature of the dual-core G5 */
+-		packages = roundup(hinfo.max_cpus, 2) / 2;
+-	else
+-		packages = hinfo.max_cpus;
++	/* hw.chips, hw.packages */
++	chips = ml_get_max_chips();
++	packages = ml_get_max_packages();
+ 
+ #elif defined (__i386__) || defined (__x86_64__)
+ 	mmx_flag = ((_get_cpu_capabilities() & kHasMMX) == kHasMMX)? 1 : 0;
+--- a/bsd/sys/sysctl.h
++++ b/bsd/sys/sysctl.h
+@@ -964,6 +964,10 @@
+  *   hw.l3cachesize            -
+  *
+  *   hw.packages               - Gives the number of processor packages.
++ *   hw.chips                  - Gives the number of processor chips.  A package can hold more than one.
++ *
++ *   hw.nodes                  - Gives the number of machines that are joined into one system, and which of them this one is, from 0.
++ *   hw.node                   - The processors, cores, chips and packages above are those of this one.
+  *
+  * These are the selectors for optional processor features for specific processors.  Selectors that return errors are not support 
+  * on the system.  Supported features will return 1 if they are recommended or 0 if they are supported but are not expected to help .
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -76,6 +76,8 @@
+ static unsigned int			cpu_numbers = 1;		/* Entries of PerProcTable */
+ static unsigned int			cpu_first = 1;			/* The number of the first processor after the boot processor */
+ static struct per_proc_info	cpu_absent __attribute__((aligned(4096)));	/* For the numbers without a processor */
++static struct cpu_place		*cpu_places;			/* By the processor's number */
++static uint32_t				*cpu_core_running;		/* By the core's number: its threads that run */
+ 
+ /* A physical write of the size of an address */
+ #ifdef __ppc64__
+@@ -323,7 +325,7 @@
+ 
+ /*
+  *	Routine:	cpu_table_size
+- *	Function:	The room of the processor table and the map of the PIRs, for the threads of the device tree.  The boot argument
++ *	Function:	The room of the processor table and what belongs to it, for the threads of the device tree.  The boot argument
+  *				"cpubase" gives the processors after the boot processor their numbers from there on: so a kernel on a small machine
+  *				can be seen with the numbers of a large one.
+  */
+@@ -337,7 +339,8 @@
+ 	if (cpu_tree.threads)
+ 		max_ncpus = cpu_tree.threads;
+ 	cpu_numbers = cpu_first + cpu_tree.threads;		/* One more than needed: where the tree does not name the boot thread */
+-	return round_page(cpu_numbers * sizeof (struct per_proc_entry)) + round_page(cpu_tree.pirs * sizeof (unsigned short));
++	return round_page(cpu_numbers * sizeof (struct per_proc_entry)) + round_page(cpu_tree.pirs * sizeof (unsigned short))
++	    + round_page(cpu_numbers * sizeof (struct cpu_place)) + round_page(cpu_numbers * sizeof (uint32_t));
+ }
+ 
+ 
+@@ -362,6 +365,7 @@
+ 	vm_offset_t	room)
+ {
+ 	struct per_proc_entry	*table = (struct per_proc_entry *)room;
++	unsigned short			*map;
+ 	unsigned int			i;
+ 
+ 	cpu_absent.cpu_flags = SleepState;				/* Never runs, never answers and has nothing to say */
+@@ -372,12 +376,22 @@
+ 	}
+ 	table[0] = PerProcTable[0];
+ 
++	room += round_page(cpu_numbers * sizeof (struct per_proc_entry));
++	map = (unsigned short *)room;
++	room += round_page(cpu_tree.pirs * sizeof (unsigned short));
++	cpu_places = (struct cpu_place *)room;
++	room += round_page(cpu_numbers * sizeof (struct cpu_place));
++	cpu_core_running = (uint32_t *)room;
++	for (i = 0; i < cpu_numbers; i++)
++		cpu_core_running[i] = 0;
++
+ 	if (cpu_tree.pirs) {
+-		cpu_pir_map = (unsigned short *)(room + round_page(cpu_numbers * sizeof (struct per_proc_entry)));
++		cpu_pir_map = map;
+ 		cpu_pir_count = cpu_tree.pirs;
+ 		__asm__ volatile("mfspr %0,1023" : "=r" (BootProcInfo.ppPIR));
+ 		cpu_numbers = cpu_tree_number(&cpu_tree, BootProcInfo.ppPIR, cpu_first, cpu_pir_map);
+ 	}
++	cpu_tree_places(&cpu_tree, cpu_first, cpu_pir_map, cpu_places, cpu_numbers);
+ 
+ 	PerProcTable = table;
+ 	lowGlo.lgPPStart = (uintptr_t)table;
+@@ -386,6 +400,62 @@
+ 
+ 
+ /*
++ *	Routine:	cpu_table_count
++ *	Function:	How many cores, chips or packages (ppc/cpu_table.h) the processors are in that the kernel uses.  "cpus" takes the first
++ *				ones by number: the boot processor, then the others in the order of their PIRs.
++ */
++static unsigned int
++cpu_table_used(void)
++{
++	unsigned int	there = cpu_numbers > cpu_first ? cpu_numbers - cpu_first + 1 : 1;
++
++	return MIN(there, max_ncpus);
++}
++
++unsigned int
++cpu_table_count(
++	unsigned int	level)
++{
++	return cpu_places_count(cpu_places, cpu_first, cpu_table_used(), level);
++}
++
++
++/*
++ *	Routine:	cpu_table_core_threads
++ *	Function:	The processors a core has: with cores of unequal size, the core with the most
++ */
++unsigned int
++cpu_table_core_threads(void)
++{
++	return cpu_places_threads(cpu_places, cpu_first, cpu_table_used());
++}
++
++
++/*
++ *	Routine:	cpu_core_up
++ *	Function:	A processor runs.  TRUE when it is the first of its core
++ */
++boolean_t
++cpu_core_up(
++	unsigned int	cpu)
++{
++	return hw_atomic_add(&cpu_core_running[cpu_places[cpu].number[CPU_CORE]], 1) == 1;
++}
++
++
++/*
++ *	Routine:	cpu_core_down
++ *	Function:	A processor runs no more.  TRUE when it was the last of its core
++ */
++boolean_t
++cpu_core_down(
++	unsigned int	cpu)
++{
++	return hw_atomic_sub(&cpu_core_running[cpu_places[cpu].number[CPU_CORE]], 1) == 0;
++}
++
++
++/*
+  *	Routine:	cpu_enter_sets
+  *	Function:	Tells the scheduler where a processor is.  Threads of a chip share a processor set, so that work first moves where the
+  *				caches are near; threads of a core share a processor_meta, so that an idle core is taken before the second thread of
+@@ -432,20 +502,20 @@
+ 
+ /*
+  *	Routine:	cpu_per_proc_register
+- *	Function:	Enters a processor in the table, under the number its PIR has.  The callers come one at a time.
++ *	Function:	Enters a processor in the table, under the number its PIR has.  The callers come one at a time, in any order; those
++ *				past the number that "cpus" allows are refused.
+  */
+ kern_return_t
+ cpu_per_proc_register(
+ 	struct per_proc_info	*proc_info
+ )
+ {
+-	static unsigned int	count = 1;
+ 	unsigned int		cpu;
+ 
+-	if (count >= max_ncpus || proc_info->ppPIR >= cpu_pir_count)
++	if (proc_info->ppPIR >= cpu_pir_count)
+ 		return KERN_FAILURE;
+ 	cpu = cpu_pir_map[proc_info->ppPIR];
+-	if (cpu == 0 || cpu >= cpu_numbers || PerProcTable[cpu].ppe_vaddr != &cpu_absent)
++	if (cpu == 0 || cpu >= cpu_numbers || cpu - cpu_first + 1 >= max_ncpus || PerProcTable[cpu].ppe_vaddr != &cpu_absent)
+ 		return KERN_FAILURE;
+ 
+ 	proc_info->cpu_number = cpu;
+@@ -456,7 +526,6 @@
+ 	eieio();
+ 	if (cpu >= real_ncpus)
+ 		real_ncpus = cpu + 1;							/* What the loops go by: numbers in use, not a count */
+-	count++;
+ 	return KERN_SUCCESS;
+ }
+ 
+--- a/osfmk/ppc/cpu_table.c
++++ b/osfmk/ppc/cpu_table.c
+@@ -2,7 +2,8 @@
+  * The kernel's processors, from the device tree (ppc/cpu_table.h).
+  *
+  * Firmware knows a thread by its PIR: chip, core and thread in one number, with gaps where a chip has no core.  The kernel numbers
+- * the threads itself, so that its tables have no gaps; the map leads from the one to the other.
++ * the threads itself, so that its tables have no gaps; the map leads from the one to the other.  The cores, chips and packages the
++ * threads are in have names in the tree as well, and are numbered in the same way.
+  */
+ 
+ #include <pexpert/pexpert.h>
+@@ -68,4 +69,113 @@
+ 		top = next;
+ 	}
+ 	return top;
++}
++
++#define NO_NAME		0xFFFFFFFF						/* The tree does not tell */
++
++struct placing {
++	const struct cpu_tree	*tree;
++	const uint16_t			*map;
++	struct cpu_place		*place;
++	unsigned int			numbers;
++};
++
++/* The i-th processor's number */
++#define NUMBER(first, i)	((i) ? (first) + (i) - 1 : 0)
++
++static uint32_t
++cpu_tree_name(DTEntry node, const char *property)
++{
++	uint32_t		*name;
++	unsigned int	size;
++
++	if (DTGetProperty(node, property, (void **)&name, &size) != kSuccess || size != sizeof (*name))
++		return NO_NAME;
++	return *name;
++}
++
++static int
++cpu_tree_place(DTEntry node, void *with)
++{
++	const struct placing	*p = with;
++	uint32_t				pir = cpu_tree_name(node, "ibm,pir");
++	unsigned int			cpu;
++
++	if (pir >= p->tree->pirs || (cpu = p->map[pir]) >= p->numbers)
++		return kSuccess;
++	p->place[cpu].name[CPU_CORE] = cpu_tree_name(node, "powernv,core");
++	p->place[cpu].name[CPU_CHIP] = cpu_tree_name(node, "ibm,chip-id");
++	p->place[cpu].name[CPU_PACKAGE] = cpu_tree_name(node, "powernv,package");
++	return kSuccess;
++}
++
++/* Are two threads in the same core, chip or package? */
++static int
++cpu_places_share(const struct cpu_place *a, const struct cpu_place *b, unsigned int level)
++{
++	for (;; level--) {
++		if (a->name[level] != b->name[level])
++			return 0;
++		if (a->name[level] != NO_NAME)
++			return 1;
++		if (level == CPU_CORE)
++			return 0;
++	}
++}
++
++void
++cpu_tree_places(const struct cpu_tree *tree, unsigned int first, const uint16_t *map, struct cpu_place *place, unsigned int numbers)
++{
++	struct placing		with = { tree, map, place, numbers };
++	struct cpu_place	*p, *q = NULL;
++	unsigned int		i, j, level, next[CPU_LEVELS];
++	DTEntry				cpus;
++
++	for (i = 0; i < numbers; i++) {
++		for (level = 0; level < CPU_LEVELS; level++) {
++			place[i].name[level] = NO_NAME;
++			place[i].number[level] = CPU_NO_NUMBER;
++		}
++		place[i].thread = 0;
++	}
++	if (tree->pirs && DTLookupEntry(NULL, "/cpus", &cpus) == kSuccess)
++		(void)DTEachChild(cpus, cpu_tree_place, &with);
++
++	for (level = 0; level < CPU_LEVELS; level++)
++		next[level] = 0;
++	for (i = 0; NUMBER(first, i) < numbers; i++) {
++		p = &place[NUMBER(first, i)];
++		for (level = 0; level < CPU_LEVELS; level++) {
++			for (j = i; j; j--) {						/* Mostly the one before it */
++				q = &place[NUMBER(first, j - 1)];
++				if (cpu_places_share(p, q, level))
++					break;
++			}
++			p->number[level] = j ? q->number[level] : next[level]++;
++			if (level == CPU_CORE && j)
++				p->thread = q->thread + 1;
++		}
++	}
++}
++
++unsigned int
++cpu_places_count(const struct cpu_place *place, unsigned int first, unsigned int count, unsigned int level)
++{
++	unsigned int i, n = 0;
++
++	for (i = 0; i < count; i++)
++		if (place[NUMBER(first, i)].number[level] >= n)
++			n = place[NUMBER(first, i)].number[level] + 1;
++	return n;
++}
++
++unsigned int
++cpu_places_threads(const struct cpu_place *place, unsigned int first, unsigned int count)
++{
++	unsigned int i, n = 0;
++
++	for (i = 0; i < count; i++)
++		if (place[NUMBER(first, i)].thread >= n)
++			n = place[NUMBER(first, i)].thread + 1;
++	return n;
+ }
+--- a/osfmk/ppc/cpu_table.h
++++ b/osfmk/ppc/cpu_table.h
+@@ -14,6 +14,20 @@
+ 	unsigned int	pirs;							/* The largest of their PIRs, and one */
+ };
+ 
++/* What a thread is part of.  A package, the CPU that is put in a socket, can hold more than one chip */
++enum {
++	CPU_CORE,
++	CPU_CHIP,
++	CPU_PACKAGE,
++	CPU_LEVELS
++};
++
++struct cpu_place {
++	uint32_t		name[CPU_LEVELS];				/* The device tree's: any number, with gaps */
++	uint16_t		number[CPU_LEVELS];				/* The kernel's: from 0 over the whole machine, without gaps, as the processors come */
++	uint16_t		thread;							/* From 0 in its core */
++};
++
+ /* Reads the device tree, without memory of its own */
+ void			cpu_tree_measure(struct cpu_tree *tree);
+ 
+@@ -22,5 +36,18 @@
+  * With first 1 no number is left out.  Returns the largest number, and one.
+  */
+ unsigned int	cpu_tree_number(const struct cpu_tree *tree, unsigned int boot, unsigned int first, uint16_t *map);
++
++/*
++ * Fills place, which has numbers places, one for each number up to the largest: those of the map, and 0 also where the tree does not
++ * name the boot thread.  What the tree does not tell is taken as not shared: a thread is a core, a core a chip, a chip a package.
++ */
++void			cpu_tree_places(const struct cpu_tree *tree, unsigned int first, const uint16_t *map,
++					struct cpu_place *place, unsigned int numbers);
++
++/* The first count of the processors, 0 and those from first on: how many cores, chips or packages they are in */
++unsigned int	cpu_places_count(const struct cpu_place *place, unsigned int first, unsigned int count, unsigned int level);
++
++/* and how many of them the core has that has most */
++unsigned int	cpu_places_threads(const struct cpu_place *place, unsigned int first, unsigned int count);
+ 
+ #endif /* _PPC_CPU_TABLE_H_ */
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -608,6 +608,10 @@
+ extern	vm_size_t	cpu_table_size(void);
+ extern	unsigned int	cpu_table_numbers(void);
+ extern	void		cpu_table_make(vm_offset_t room);
++extern	unsigned int	cpu_table_count(unsigned int level);
++extern	unsigned int	cpu_table_core_threads(void);
++extern	boolean_t	cpu_core_up(unsigned int cpu);
++extern	boolean_t	cpu_core_down(unsigned int cpu);
+ 
+ 
+ extern const char *trap_type[];
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -30,6 +30,7 @@
+ 
+ #include <ppc/machine_routines.h>
+ #include <ppc/cpu_internal.h>
++#include <ppc/cpu_table.h>
+ #include <ppc/exception.h>
+ #include <ppc/io_map_entries.h>
+ #include <ppc/misc_protos.h>
+@@ -540,8 +541,8 @@
+ 			 * boot-arg has set. Here we take int minimum.
+ 			 */
+ 			machine_info.max_cpus = MIN(max_cpus, max_ncpus);
+-			machine_info.physical_cpu_max = max_cpus;
+-			machine_info.logical_cpu_max = max_cpus;
++			machine_info.physical_cpu_max = ml_get_max_cores();
++			machine_info.logical_cpu_max = machine_info.max_cpus;
+ 		}
+ 		if (max_cpus_initialized == MAX_CPUS_WAIT)
+ 			thread_wakeup((event_t)&max_cpus_initialized);
+@@ -596,24 +597,66 @@
+ }
+ 
+ /*
++ *	Routine:        ml_get_max_cores, ml_get_max_chips, ml_get_max_packages
++ *	Function:	What the CPUs are in that this kernel uses.  Known as soon as the "cpus=" boot-arg is read.
++ */
++unsigned int
++ml_get_max_cores(void)
++{
++	return cpu_table_count(CPU_CORE);
++}
++
++unsigned int
++ml_get_max_chips(void)
++{
++	return cpu_table_count(CPU_CHIP);
++}
++
++unsigned int
++ml_get_max_packages(void)
++{
++	return cpu_table_count(CPU_PACKAGE);
++}
++
++/*
++ *	Routine:        ml_cpu_cache_sharing
++ *	Function:	The CPUs that share the memory or a cache.  Each core of a POWER8 has its own L1, L2 and 8 MB of L3 (the other cores
++ *				of the chip can use them for lines they cast out); so has a core before it, of one thread, what caches it has.
++ */
++unsigned int
++ml_cpu_cache_sharing(unsigned int level)
++{
++	ml_cpu_info_t	info;
++
++	if (level == 0)
++		return ml_get_max_cpus();
++	ml_cpu_get_info(&info);
++	if (level > 3 || (level == 2 && !info.l2_settings) || (level == 3 && !info.l3_settings))
++		return 0;
++	return cpu_table_core_threads();
++}
++
++/*
+  * This is called from the machine-independent routine cpu_up()
+- * to perform machine-dependent info updates.
++ * to perform machine-dependent info updates, on the processor that comes.
+  */
+ void
+ ml_cpu_up(void)
+ {
+-	(void)hw_atomic_add(&machine_info.physical_cpu, 1);
++	if (cpu_core_up(cpu_number()))
++		(void)hw_atomic_add(&machine_info.physical_cpu, 1);
+ 	(void)hw_atomic_add(&machine_info.logical_cpu, 1);
+ }
+ 
+ /*
+  * This is called from the machine-independent routine cpu_down()
+- * to perform machine-dependent info updates.
++ * to perform machine-dependent info updates, on the processor that goes.
+  */
+ void
+ ml_cpu_down(void)
+ {
+-	(void)hw_atomic_sub(&machine_info.physical_cpu, 1);
++	if (cpu_core_down(cpu_number()))
++		(void)hw_atomic_sub(&machine_info.physical_cpu, 1);
+ 	(void)hw_atomic_sub(&machine_info.logical_cpu, 1);
+ }
+ 
+@@ -644,6 +687,9 @@
+   if (proc_info->pf.Available & pfL3) {
+     ml_cpu_info->l3_settings = proc_info->pf.l3cr;
+     ml_cpu_info->l3_cache_size = proc_info->pf.l3Size;
++  } else if (proc_info->pf.Available & pfPower8) {
++    ml_cpu_info->l3_settings = 0x80000000;	/* On; like the L2 it has no register that says so */
++    ml_cpu_info->l3_cache_size = 8 * 1024 * 1024;	/* The core's own part */
+   } else {
+     ml_cpu_info->l3_settings = 0;
+     ml_cpu_info->l3_cache_size = 0xFFFFFFFF;
+--- a/osfmk/ppc/machine_routines.h
++++ b/osfmk/ppc/machine_routines.h
+@@ -291,6 +291,18 @@
+ extern unsigned int		ml_get_cpu_slots(
+ 							void);
+ 
++/* Return how many cores, chips and packages the CPUs are in that this kernel uses; a package can hold more than one chip */
++extern unsigned int		ml_get_max_cores(
++							void);
++extern unsigned int		ml_get_max_chips(
++							void);
++extern unsigned int		ml_get_max_packages(
++							void);
++
++/* Return how many CPUs share the memory (level 0) or a cache (1 to 3), 0 when there is no such cache */
++extern unsigned int		ml_cpu_cache_sharing(
++							unsigned int		level);
++
+ extern void			ml_cpu_up(void);
+ extern void			ml_cpu_down(void);
+ 

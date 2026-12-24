@@ -2,6 +2,7 @@
 // the guest's memory and stack, goes from region to region, and does what the guest asks of its system. It has no C library
 // and is built for a big-endian and for a little-endian host.
 #pragma once
+#include "calls.h"
 #include "program.h"
 #include "system.h"
 
@@ -24,6 +25,13 @@ private:
     u64 length = 0;
 };
 
-const char *call_name(u64 number);                    // of a system call of the guest; null when it has none (syscalls.cpp)
+constexpr u64 guest_page = 4096;
+
+// The parts of a system call. `argument`: its six arguments. Each gives RAX: the result, or an error's number, negative.
+s64 memory_call(u64 number, u64 (&argument)[6]);      // brk, mmap, munmap, mprotect, mremap (memory.cpp)
+s64 signal_call(u64 number, u64 (&argument)[6]);      // rt_sigaction, sigaltstack, rt_sigsuspend, pause (signals.cpp)
+void start_memory(u64 host_page, u64 program_end);    // where brk begins, and the size of the host's pages
+
+[[noreturn]] void refuse(const char *what);           // ends the program: it asks for `what`, which the runtime does not have
 
 }  // namespace p18
