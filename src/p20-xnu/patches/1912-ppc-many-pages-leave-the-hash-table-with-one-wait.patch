@@ -1,0 +1,562 @@
+Programs that ended at the same time waited for one another. Every page that hw_vm.s takes out of the hash table needs a tlbie, and one lock
+for the whole machine, tlbieLock, stood around each, with interruptions off: with 16 or 32 programs ending on 32 processors most of their
+time went to waiting for it, and a processor could be deaf to the others for seconds.
+A POWER8 needs no such lock: "The POWER8 core supports lockless TLBIE operations. The architectural requirement that only one thread at a
+time can execute tlbie/tlbsync instructions during a page table modification (section Page Table Updates of Power ISA Book III) need not be
+followed" (POWER8 User's Manual 1.3, page 104). What stays forbidden there, two changes of one PTE at a time, the lock of the PTEG prevents
+as before. So the four places that serve 64-bit processors, the removal of a page and of a block, a PTE stolen for another page, and
+mapInvPte64, take the lock on a 970 only. The order is that of the Power ISA 2.07 B, Book III-S, 5.10.1.3 (page 936): the PTE made invalid,
+ptesync, tlbie, eieio, tlbsync, ptesync.
+"Only one tlbsync instruction is required to synchronize the completion of a group of tlbie instructions" (User's Manual, page 109). The new
+hw_rem_ptes() takes up to 16 pages of an address space out of the hash table that way: it locks their PTEGs, waiting for the first one only,
+makes the PTEs invalid, issues the tlbies and waits once, then reads the reference and change bits, which are final only now, and gives the
+slots back. The mappings stay, as when a PTE is stolen, so that a use meanwhile faults the page in again. vm_map_delete() calls it for its
+whole range, through pmap_remove_ptes(), before it goes through the entries, which have a few pages each; hw_rem_map() then finds no PTE and
+needs no tlbie.
+
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -1153,7 +1153,17 @@
+ 			
+ 			std		r5,0(r26)					; Invalidate the PTE
+ 
+-			li		r9,tlbieLock				; Get the TLBIE lock
++			bf--	pfPower8b,hrmPtlb970		; Older machines let one processor at a time do this...
++			mfspr	r2,lpidr					; Name the partition we are in
++			rldicr	r23,r23,0,51				; RB is VA 14:65 and zeros for a 4 KB page in a 256 MB segment
++			ptesync								; The PTE must be seen invalid before the tlbie
++			TLBIE_P8(23,2)						; Invalidate all corresponding TLB entries
++			eieio								; Make sure that the tlbie happens first
++			tlbsync								; Wait for everyone to catch up
++			ptesync								; Make sure of it all
++			b		hrmPtlbDone
++
++hrmPtlb970:	li		r9,tlbieLock				; Get the TLBIE lock
+ 
+ 			sync								; Make sure the invalid PTE is actually in memory
+ 
+@@ -1164,27 +1174,20 @@
+ 			stwcx.	r5,0,r9						; Try to get it
+ 			bne--	hrmPtlb64					; We was beat...
+ 
+-			bf--	pfPower8b,hrmPtlb970		; Older machines have the simpler tlbie...
+-			mfspr	r2,lpidr					; Name the partition we are in
+-			rldicr	r23,r23,0,51				; RB is VA 14:65 and zeros for a 4 KB page in a 256 MB segment
+-			ptesync								; The PTE must be seen invalid before the tlbie
+-			TLBIE_P8(23,2)						; Invalidate all corresponding TLB entries
+-			b		hrmPtlbDone
+-
+-hrmPtlb970:	rldicl	r23,r23,0,16				; Clear bits 0:15 cause they say to
++			rldicl	r23,r23,0,16				; Clear bits 0:15 cause they say to
+ 			tlbie	r23							; Invalidate all corresponding TLB entries
+-
+-hrmPtlbDone:
+ 			
+ 			eieio								; Make sure that the tlbie happens first
+ 			tlbsync								; Wait for everyone to catch up
+ 			
+ 			ptesync								; Make sure of it all
+ 			li		r0,0						; Clear this 
+-			rlwinm	r2,r21,28,29,31				; Get slot number (16 byte entries)
+ 			stw		r0,tlbieLock(0)				; Clear the tlbie lock
+-			oris	r0,r0,0x8000				; Assume slot 0
+ 
++hrmPtlbDone:
++			rlwinm	r2,r21,28,29,31				; Get slot number (16 byte entries)
++			lis		r0,0x8000					; Assume slot 0
++
+ 			srw		r0,r0,r2					; Get slot mask to deallocate
+ 
+ 			lwz		r22,12(r26)					; Get the latest reference and change bits
+@@ -1400,6 +1403,7 @@
+ 			or		r5,r5,r6					; Get number of TLBIEs needed
+ 			bf--	pfPower8b,hrmBTLBlcl		; Older machines need no more than that...
+ 			mr		r5,r25						; A POWER8 has more TLB entries and a tlbie names one page: do all pages
++			b		hrmBTLBp8					; Its processors need no lock for it
+ 			
+ hrmBTLBlcl:	lwarx	r2,0,r7						; Get the TLBIE lock
+ 			mr.		r2,r2						; Is it locked?
+@@ -1407,20 +1411,6 @@
+ 			bne--	hrmBTLBlcm					; It is locked, go wait...
+ 			stwcx.	r2,0,r7						; Try to get it
+ 			bne--	hrmBTLBlcl					; We was beat...
+-			bf--	pfPower8b,hrmBTLBj			; Older machines have the simpler tlbie...
+-
+-			mfspr	r4,lpidr					; Name the partition we are in
+-			ptesync								; The PTEs must be seen invalid before the tlbie
+-hrmBTLBp8:	rldicr	r2,r27,0,35					; Isolate the segment number
+-			addic.	r5,r5,-1					; See if we did them all
+-			sldi	r2,r2,vsidEsidb				; Move to make room for address space ID
+-			xor		r2,r2,r24					; Make the VSID
+-			rldimi	r2,r27,0,36					; Insert the page portion of the VPN
+-			rldicr	r2,r2,0,51					; RB is VA 14:65 and zeros for a 4 KB page in a 256 MB segment
+-			TLBIE_P8(2,4)						; Invalidate it everywhere
+-			addi	r27,r27,0x1000				; Up to the next page
+-			bge++	hrmBTLBp8					; Make sure we have done it all...
+-			b		hrmBTLBdn
+ 
+ hrmBTLBj:	sldi	r2,r27,vsidEsidb			; Move to make room for address space ID
+ 			rldicr	r2,r2,0,35-vsidEsidb		; Clear out the extra
+@@ -1441,8 +1431,25 @@
+ 			ptesync								; Wait for quiet again
+ 
+ 			stw		r2,tlbieLock(0)				; Clear the tlbie lock
++			b		hrmBTLBout
++
++hrmBTLBp8:	mfspr	r4,lpidr					; Name the partition we are in
++			ptesync								; The PTEs must be seen invalid before the tlbie
++hrmBTLBp8a:	rldicr	r2,r27,0,35					; Isolate the segment number
++			addic.	r5,r5,-1					; See if we did them all
++			sldi	r2,r2,vsidEsidb				; Move to make room for address space ID
++			xor		r2,r2,r24					; Make the VSID
++			rldimi	r2,r27,0,36					; Insert the page portion of the VPN
++			rldicr	r2,r2,0,51					; RB is VA 14:65 and zeros for a 4 KB page in a 256 MB segment
++			TLBIE_P8(2,4)						; Invalidate it everywhere
++			addi	r27,r27,0x1000				; Up to the next page
++			bge++	hrmBTLBp8a					; Make sure we have done it all...
++
++			eieio								; Make sure that the tlbies happen first
++			tlbsync								; One waits for all of them
++			ptesync								; Wait for quiet again
+ 			
+-			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
++hrmBTLBout:	la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			bl		sxlkShared					; Go get a shared lock on the mapping lists
+ 			mr.		r3,r3						; Did we get the lock?
+ 			bne-	hrmPanic					; Nope...
+@@ -1764,6 +1771,250 @@
+ 
+ 
+ /*
++ *			addr64_t hw_rem_ptes(pmap, vaddr, eva) - take the PTEs of many pages out of the hash table at once
++ *
++ *			Upon entry, R3 contains a pointer to a pmap, R4 the vaddr to begin at and R5 the one to end before.
++ *
++ *			We return in R3 the vaddr to go on at with the next call, or 0 when there is no mapping left to look at.
++ *			A call does no more than hrpMax PTEs, for it runs with interruptions off.
++ *
++ *			hw_rem_map takes the PTE of its mapping with a tlbie, an eieio, a tlbsync and a ptesync.  The tlbsync waits
++ *			until all other processors have done with the tlbie, and one tlbsync does for all tlbies before it.  So who
++ *			is about to remove many mappings calls this first: what hw_rem_map finds then has no PTE and needs no tlbie.
++ *
++ *			The mappings stay, as when a PTE is stolen: who touches such a page meanwhile faults it in again.
++ *
++ *			This is for a processor that lets many issue tlbie at a time, a POWER8.  Do not call it for a guest
++ *			with shadow assist, which has no mappings in its pmap.  Blocks, special and permanent mappings are left alone.
++ *
++ *  1) lock pmap share, so that no mapping goes away and the list stays as it is
++ *  2) for each page with a PTE: lock its PTEG and invalidate the PTE.  Only the first PTEG may be waited for, because
++ *     another processor may do the same with the same PTEGs in another order.  The run ends before one that is locked
++ *  3) ptesync, a tlbie for each, eieio, tlbsync, ptesync
++ *  4) for each: atomic merge rc into physent (only now it is final), forget the PTE, free its slot and unlock the PTEG
++ *  5) unlock pmap
++ *
++ *	The run is kept as a bit for each mapping from its first one on, because the stack can not be reached with translation off.
++ */
++
++#define hrpMax 16
++
++			.align	5
++			.globl	EXT(hw_rem_ptes)
++
++LEXT(hw_rem_ptes)
++
++#define hrpStackSize ((31-21+1)*8)+8
++			stdu	r1,-(FM_ALIGN(hrpStackSize)+FM_SIZE)(r1)	; Make some space on the stack
++			mflr	r0							; Save the link register
++			std		r21,FM_ARG0+0x00(r1)		; Save a register
++			std		r22,FM_ARG0+0x08(r1)		; Save a register
++			std		r23,FM_ARG0+0x10(r1)		; Save a register
++			std		r24,FM_ARG0+0x18(r1)		; Save a register
++			std		r25,FM_ARG0+0x20(r1)		; Save a register
++			std		r26,FM_ARG0+0x28(r1)		; Save a register
++			std		r27,FM_ARG0+0x30(r1)		; Save a register
++			std		r28,FM_ARG0+0x38(r1)		; Save a register
++			std		r29,FM_ARG0+0x40(r1)		; Save a register
++			std		r30,FM_ARG0+0x48(r1)		; Save a register
++			std		r31,FM_ARG0+0x50(r1)		; Save a register
++			std		r0,(FM_ALIGN(hrpStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Save the return
++
++			ld		r9,pmapvr(r3)				; Get conversion mask
++			mr		r30,r4						; The vaddr to begin at
++			mr		r26,r5						; The vaddr to end before
++			bl		EXT(mapSetUp)				; Turn off interrupts, translation, and enter 64-bit
++			xor		r28,r3,r9					; Convert the pmap to physical addressing
++			mr		r25,r11						; Save the MSR
++
++			li		r22,0						; Assume there is nothing to go on at
++			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
++			bl		sxlkShared					; Go get a shared lock on the mapping lists
++			mr.		r3,r3						; Did we get the lock?
++			bne--	hrpPanic					; Nope...
++
++hrpFind:	mr		r3,r28						; Pass in pmap to search
++			mr		r4,r30						; Address
++			bl		EXT(mapSearch)				; Go see if there is a mapping
++			mr.		r31,r3						; Is there one?
++			bne++	hrpFound					; Yes...
++			mr.		r30,r4						; Is there any behind it?
++			cmpld	cr1,r30,r26					; And does it lie before the end?
++			beq--	hrpDone						; No more mappings...
++			blt++	cr1,hrpFind					; Go get that one...
++			b		hrpDone						; All behind the end...
++
++hrpFound:	mfsdr1	r29							; Get the hash table base and size
++			mr		r30,r31						; Remember the first mapping of the run
++			rldicr	r29,r29,0,45				; Isolate just the hash table base
++			li		r27,0						; We have no PTE yet
++			li		r24,1						; The bit of the first mapping
++			li		r23,hrpMax					; We take this many
++
++;
++;			Lock the PTEGs and invalidate the PTEs
++;
++
++hrpTake:	ld		r5,mpVAddr(r31)				; Get the vaddr of the mapping
++			lwz		r4,mpFlags(r31)				; And its flags
++			rldicr	r22,r5,0,51					; This is where we go on if we stop here
++			mr.		r23,r23						; Have we got all we take?
++			cmpld	cr1,r22,r26					; Are we at the end?
++			beq--	hrpTaken					; We have them all...
++			mr.		r24,r24						; Have we run out of bits?
++			bge--	cr1,hrpLast					; Nothing more in the range...
++			beq--	hrpTaken					; No bit for this one...
++			andi.	r0,r4,lo16(mpType|mpPerm)	; Is it a normal page that may be removed?
++			ld		r8,mpPte(r31)				; Get the offset to the PTE
++			bne--	hrpNext						; No, leave it alone...
++			andi.	r0,r8,mpHValid				; Has it a PTE?
++			srdi	r7,r8,5						; Convert to PCA units
++			rldicr	r7,r7,0,61					; Clean up PCA
++			beq--	hrpNext						; No, nothing to do...
++			subfic	r7,r7,-4					; Convert to -4 based negative index
++			mr.		r27,r27						; Do we hold any PTEG?
++			add		r7,r29,r7					; Point to the PCA directly
++			beq--	hrpWait						; No, we may wait for this one...
++
++hrpTry:		lwarx	r6,0,r7						; Pick up the PCA
++			andi.	r0,r6,PCAlock				; Is the PTEG locked?
++			ori		r0,r6,PCAlock				; Set the lock bit
++			bne--	hrpHeld						; It is, do not wait...
++			stwcx.	r0,0,r7						; Try to lock the PTEG
++			bne--	hrpTry						; We collided...
++			isync								; Clear any speculations
++
++hrpHave:	ld		r8,mpPte(r31)				; Get the offset to the PTE again
++			andi.	r0,r8,mpHValid				; Is it still there?
++			rldicr	r8,r8,0,62					; Clear out valid bit
++			beq--	hrpGone						; Someone took it while we were getting the lock...
++			ldx		r4,r8,r29					; Get the top of the PTE
++			subi	r23,r23,1					; One less to take
++			rldicr	r4,r4,0,62					; Clear the valid bit
++			or		r27,r27,r24					; Remember that we have this one
++			stdx	r4,r8,r29					; Invalidate the PTE
++
++hrpNext:	ld		r31,mpList0(r31)			; Get the next mapping
++			sldi	r24,r24,1					; And its bit
++			mr.		r31,r31						; Is there one?
++			bne++	hrpTake						; Yes...
++
++hrpLast:	li		r22,0						; There is nothing to go on at
++			b		hrpTaken					; Do those we have...
++
++hrpWait:	bl		mapLockPteg					; Go lock up the PTEG
++			b		hrpHave						; Got it...
++
++hrpGone:	eieio								; Make sure all updates come first
++			stw		r6,0(r7)					; Unlock the PTEG
++			b		hrpNext						; Next one...
++
++hrpHeld:	li		r6,lgKillResv				; Get killing field
++			stwcx.	r6,0,r6						; Kill the reservation
++
++;
++;			Invalidate the TLB entries of all we have
++;
++
++hrpTaken:	mr.		r24,r27						; Have we got any?
++			beq--	hrpDone						; No, all done...
++			mfspr	r2,lpidr					; Name the partition we are in
++			mr		r31,r30						; Start with the first mapping again
++			ptesync								; The PTEs must be seen invalid before the tlbies
++
++hrpInv:		andi.	r0,r24,1					; Did we take the PTE of this one?
++			srdi	r24,r24,1					; Get to the bit of the next one
++			beq--	hrpInvNx					; No...
++			ld		r8,mpPte(r31)				; Get the offset to the PTE
++			ld		r5,mpVAddr(r31)				; Get the vaddr
++			rldicr	r8,r8,0,62					; Clear out valid bit
++			ldx		r4,r8,r29					; Get the top of the PTE
++			sldi	r4,r4,16					; Shift AVPN up to EA format
++			rldimi	r4,r5,0,36					; Insert the page portion of the VPN
++			rldicr	r4,r4,0,51					; RB is VA 14:65 and zeros for a 4 KB page in a 256 MB segment
++			TLBIE_P8(4,2)						; Invalidate it everywhere
++hrpInvNx:	mr.		r24,r24						; Are there more?
++			ld		r31,mpList0(r31)			; Get the next mapping
++			bne++	hrpInv						; Yes, do it...
++
++			eieio								; Make sure that the tlbies happen first
++			tlbsync								; One waits for all of them
++			ptesync								; Make sure of it all
++
++;
++;			Nobody uses the PTEs any more: get what they have collected and give them back
++;
++
++			mr		r24,r27						; Get the bits of those we have
++			mr		r31,r30						; Start with the first mapping again
++
++hrpFree:	andi.	r0,r24,1					; Did we take the PTE of this one?
++			srdi	r24,r24,1					; Get to the bit of the next one
++			beq--	hrpFreNx					; No...
++			ld		r21,mpPte(r31)				; Get the offset to the PTE
++			rldicr	r21,r21,0,62				; Clear out valid bit
++			add		r9,r21,r29					; Point to the PTE
++			ld		r5,8(r9)					; Get the latest reference and change bits
++			rldicl	r10,r5,52,16				; Change physical address to a ppnum
++			FIND_BANK	r10,r2,r8,r11,hrp,hrpNoPP	; Find the bank of the page
++			ld		r2,mrPhysTab(r2)			; Pointer: get its table of physents
++			sldi	r11,r11,physEntryShift		; Get offset to the physent
++			addi	r2,r2,ppLink+4				; Offset to last half of field
++			rlwinm	r5,r5,27,ppRb-32,ppCb-32	; Position the new RC
++
++hrpMrgRC:	lwarx	r10,r11,r2					; Get the master RC
++			or		r0,r5,r10					; Merge in the new RC
++			stwcx.	r0,r11,r2					; Try to stick it back
++			bne--	hrpMrgRC					; Try again if we collided...
++
++hrpNoPP:	srdi	r7,r21,5					; Convert to PCA units
++			lis		r0,0x8000					; Assume slot 0
++			rldicr	r7,r7,0,61					; Clean up PCA
++			rlwinm	r2,r21,28,29,31				; Get slot number (16 byte entries)
++			subfic	r7,r7,-4					; Convert to -4 based negative index
++			srw		r0,r0,r2					; Get slot mask to deallocate
++			add		r7,r29,r7					; Point to the PCA directly
++			eieio								; The RC must be in the physent before the PTE is forgotten
++			lwz		r6,0(r7)					; Pick up the PCA
++			std		r21,mpPte(r31)				; There is no PTE any more, but keep pointing to the PTEG
++			rlwinm	r6,r6,0,0,PCAlockb-1		; Clear the lock bit
++			or		r6,r6,r0					; Make the slot free
++			eieio								; Make sure all updates come first
++			stw		r6,0(r7)					; Unlock and change the PCA
++hrpFreNx:	mr.		r24,r24						; Are there more?
++			ld		r31,mpList0(r31)			; Get the next mapping
++			bne++	hrpFree						; Yes, do it...
++
++hrpDone:	la		r3,pmapSXlk(r28)			; Point to the pmap search lock
++			bl		sxlkUnlock					; Unlock the search list
++
++			mr		r3,r22						; Tell where to go on
++			mtmsrd	r25							; Restore enables/translation/etc.
++			isync
++
++			ld		r0,(FM_ALIGN(hrpStackSize)+FM_SIZE+FM_LR_SAVE)(r1)	; Restore the return
++			ld		r21,FM_ARG0+0x00(r1)		; Restore a register
++			ld		r22,FM_ARG0+0x08(r1)		; Restore a register
++			ld		r23,FM_ARG0+0x10(r1)		; Restore a register
++			ld		r24,FM_ARG0+0x18(r1)		; Restore a register
++			mtlr	r0							; Restore the return
++			ld		r25,FM_ARG0+0x20(r1)		; Restore a register
++			ld		r26,FM_ARG0+0x28(r1)		; Restore a register
++			ld		r27,FM_ARG0+0x30(r1)		; Restore a register
++			ld		r28,FM_ARG0+0x38(r1)		; Restore a register
++			ld		r29,FM_ARG0+0x40(r1)		; Restore a register
++			ld		r30,FM_ARG0+0x48(r1)		; Restore a register
++			ld		r31,FM_ARG0+0x50(r1)		; Restore a register
++			ld		r1,0(r1)					; Pop the stack
++			blr									; Leave...
++
++hrpPanic:	lis		r0,hi16(Choke)				; System abend
++			ori		r0,r0,lo16(Choke)			; System abend
++			li		r3,failMapping				; Show that we failed some kind of mapping thing
++			sc
++
++
++/*
+  *			mapping *hw_purge_phys(physent) - remove a mapping from the system
+  *
+  *			Upon entry, R3 contains a pointer to a physent.  
+@@ -4562,10 +4813,11 @@
+ 			mfsprg	r4,0						; Get the per_proc
+ 			lwz		r10,hwSteals(r4)			; Get the steal count
+ 			xor		r11,r11,r19					; Hash backwards to get low bits of VPN
+-			sync								; Make sure the invalid is stored
+ 			
+ 			sldi	r12,r6,16					; Move AVPN to EA position
+ 			sldi	r11,r11,5					; Move this to the page position
++			bt++	pfPower8b,hpfTLBp8			; A POWER8 needs no lock for this...
++			sync								; Make sure the invalid is stored
+ 			
+ hpfTLBIE64:	lwarx	r0,0,r9						; Get the TLBIE lock 
+ 			mr.		r0,r0						; Is it locked? 
+@@ -4578,18 +4830,19 @@
+ 			bne--	hpfTLBIE64					; We was beat...
+ 			addi	r10,r10,1					; Bump the steal count
+ 			
+-			bf--	pfPower8b,hpfTLB970			; Not a POWER8, go the old way...
++			rldicl	r11,r12,0,16				; Clear cause the book says so
++			li		r0,0						; Lock clear value
++			tlbie	r11							; Invalidate it everywhere
++			b		hpfTLBdn					; Done with it...
++
++hpfTLBp8:	rldimi	r12,r11,0,41				; Stick the low part of the page number into the AVPN
++			rldicl	r8,r6,52,50					; Isolate the low 14 bits of the address space ID
++			addi	r10,r10,1					; Bump the steal count
+ 			mfspr	r7,lpidr					; The partition is named by a register
+ 			rldicr	r11,r12,0,51				; The page, and what says that it is one of 4 KB in 256 MB
+-			li		r0,0						; Lock clear value
+ 			ptesync								; The invalid PTE has to be seen first
+ 			TLBIE_P8(11,7)						; Invalidate it everywhere
+-			b		hpfTLBdn					; Done with it...
+ 
+-hpfTLB970:	rldicl	r11,r12,0,16				; Clear cause the book says so
+-			li		r0,0						; Lock clear value
+-			tlbie	r11							; Invalidate it everywhere
+-
+ hpfTLBdn:
+ 
+ 			srdi	r7,r6,12+37					; The other 3 bits of the space ID are the top of the VSID
+@@ -4604,8 +4857,10 @@
+ 			
+ 			ptesync								; Make sure of it all
+ 			xor		r7,r7,r2					; Compute original segment
++			bt++	pfPower8b,hpfTLBnl			; There was no lock...
+ 			stw		r0,tlbieLock(0)				; Clear the tlbie lock
+ 
++hpfTLBnl:
+ 			stw		r10,hwSteals(r4)			; Save the steal count
+ 			bgt		cr5,hpfInser64				; We just stole a block mapping...
+ 			
+@@ -8330,13 +8585,24 @@
+ 			add		r3,r3,r10					; Point to the actual PTE
+ 			ld		r4,0(r3)					; Get the top of the PTE
+ 
+-			li		r8,tlbieLock				; Get the TLBIE lock
+ 			rldicr	r0,r4,0,62					; Clear the valid bit
+ 			std		r0,0(r3)					; Invalidate the PTE
+ 			
+ 			rldicr	r2,r4,16,35					; Shift the AVPN over to match VPN
+-			sync								; Make sure everyone sees the invalidate
+ 			rldimi	r2,r5,0,36					; Cram in the page portion of the EA
++
++			bf--	pfPower8b,mITLB970			; Older machines let one processor at a time do this...
++			mfspr	r10,lpidr					; The partition is named by a register
++			rldicr	r2,r2,0,51					; The page, and what says that it is one of 4 KB in 256 MB
++			ptesync								; The invalid PTE has to be seen first
++			TLBIE_P8(2,10)						; Invalidate it everywhere
++			eieio								; Make sure that the tlbie happens first
++			tlbsync								; Wait for everyone to catch up
++			ptesync								; Wait for quiet again
++			b		mITLBdn						; Done with it...
++
++mITLB970:	li		r8,tlbieLock				; Get the TLBIE lock
++			sync								; Make sure everyone sees the invalidate
+ 			
+ mITLBIE64:	lwarx	r0,0,r8						; Get the TLBIE lock 
+ 			mr.		r0,r0						; Is it locked? 
+@@ -8347,18 +8613,9 @@
+ 			bne--	mITLBIE64					; We was beat...
+ 
+ 			li		r0,0						; Lock clear value
+-			bf--	pfPower8b,mITLB970			; Not a POWER8, go the old way...
+-			mfspr	r10,lpidr					; The partition is named by a register
+-			rldicr	r2,r2,0,51					; The page, and what says that it is one of 4 KB in 256 MB
+-			ptesync								; The invalid PTE has to be seen first
+-			TLBIE_P8(2,10)						; Invalidate it everywhere
+-			b		mITLBdn						; Done with it...
+-
+-mITLB970:	rldicl	r2,r2,0,16					; Clear bits 0:15 because we are under orders
++			rldicl	r2,r2,0,16					; Clear bits 0:15 because we are under orders
+ 
+ 			tlbie	r2							; Invalidate it everywhere
+-
+-mITLBdn:
+ 
+ 			eieio								; Make sure that the tlbie happens first 
+ 			tlbsync								; Wait for everyone to catch up 
+@@ -8366,7 +8623,7 @@
+ 
+ 			stw		r0,tlbieLock(0)				; Clear the tlbie lock
+ 
+-			ld		r5,8(r3)					; Get the real part
++mITLBdn:	ld		r5,8(r3)					; Get the real part
+ 			rldicl	r10,r5,52,16				; Change physical address to a ppnum
+ 			b		mINmerge					; Join the common 32-64-bit code...
+ 
+--- a/osfmk/ppc/mappings.h
++++ b/osfmk/ppc/mappings.h
+@@ -424,6 +424,7 @@
+ 						int *exhaustable);
+ 
+ extern mapping_t 	*hw_rem_map(pmap_t pmap, addr64_t va, addr64_t *next);	/* Remove a mapping from the system */
++extern addr64_t		hw_rem_ptes(pmap_t pmap, addr64_t va, addr64_t eva);	/* Take the PTEs of many mappings out of the hash table at once */
+ extern mapping_t	*hw_purge_map(pmap_t pmap, addr64_t va, addr64_t *next);	/* Remove a regular mapping from the system */
+ extern mapping_t	*hw_purge_space(struct phys_entry *pp, pmap_t pmap);	/* Remove the first mapping for a specific pmap from physentry */
+ extern mapping_t	*hw_purge_phys(struct phys_entry *pp);		/* Remove the first mapping for a physentry */
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -1203,6 +1203,37 @@
+ }
+ 
+ /*
++ *	pmap_remove_ptes(pmap, s, e)
++ *	takes the PTEs of all pages in [s, e) out of the hash table, and leaves the mappings.
++ *
++ *	For who is about to call pmap_remove for the pieces of that range one after another: a page that has no PTE any
++ *	more costs no tlbie and no wait for the other processors, and here one such wait does for many pages.  Who uses a
++ *	page meanwhile faults it in again, so this changes nothing but the time it takes.
++ *
++ *	Only a processor that lets many issue a tlbie at a time can do it.
++ */
++void
++pmap_remove_ptes(
++	    pmap_t pmap,
++	    addr64_t sva,
++	    addr64_t eva)
++{
++	addr64_t		va;
++
++	if (pmap == PMAP_NULL) return;					/* Leave if software pmap */
++	if (!(PerProcTable[0].ppe_vaddr->pf.Available & pfPower8)) return;	/* Not on this one */
++	if (pmap->pmapFlags & pmapVMgsaa) return;		/* The mappings of a shadow assist guest are elsewhere */
++
++	va = sva & -4096LL;								/* Round start down to a page */
++	eva = eva & -4096LL;							/* Round end down to a page */
++	if (eva <= va + 4096LL) return;					/* Nothing to gain with one page */
++
++	do {
++		va = hw_rem_ptes(pmap, va, eva);			/* Do some of them and see where to go on */
++	} while (va && (va < eva));
++}
++
++/*
+  *	Routine:
+  *		pmap_page_protect
+  *
+--- a/osfmk/ppc/pmap.h
++++ b/osfmk/ppc/pmap.h
+@@ -340,6 +340,7 @@
+ extern void pmap_map_block(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, vm_prot_t prot, int attr, unsigned int flags);
+ extern int pmap_map_block_rc(pmap_t pmap, addr64_t va, ppnum_t pa, ppnum_t size, vm_prot_t prot, int attr, unsigned int flags);
+ 
++extern void pmap_remove_ptes(pmap_t pmap, addr64_t sva, addr64_t eva);	/* Take the PTEs of a range out of the hash table at once */
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void MapUserMemoryWindowInit(void);
+ extern addr64_t MapUserMemoryWindow(vm_map_t map, addr64_t va);
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -4864,6 +4864,15 @@
+ 	if (entry->superpage_size)
+ 		end = SUPERPAGE_ROUND_UP(end);
+ 
++#ifdef __ppc__
++	/*
++	 * The loop below calls pmap_remove for each entry, often for a
++	 * page or two.  Get the whole range out of the hash table first,
++	 * many pages with one wait for the other processors.
++	 */
++	pmap_remove_ptes(map->pmap, (addr64_t)start, (addr64_t)end);
++#endif /* __ppc__ */
++
+ 	need_wakeup = FALSE;
+ 	/*
+ 	 *	Step through all entries in this region
