@@ -1,0 +1,271 @@
+A program with several threads could outlive a kill that met one of them ending, or the kernel could stop. psignal_internal() chose a
+thread, let go of the process, and put the signal into the thread's list later. A thread that had left the process in between took the signal
+with it, into memory that is freed, and the sender then locked what was no thread any more: "attempt to interlock mutex failed on mutex lock"
+in thread_abort(). One that was ending but still there kept it as well: a thread that ends takes no signal any more, and uthread_cleanup()
+moved what was in its list to p_siglist, which only an exec reads. The same happened to a signal that every thread blocks, when the thread
+that held it ended.
+The process now stays locked from the choice of the thread until the signal is in its list, as in xnu-3248.60.10 and later, and the sender
+holds a reference to the thread. A thread leaves the process under the same lock and hands the signals in its list to another thread, chosen
+and woken as for a new signal; p_siglist gets only what no thread can take. Apple's later kernels up to xnu-12377.121.6 still lose the signal
+here ("What if the thread goes inactive after the thread passes bsd ast point?", psignal_internal()).
+A signal sent to one thread, by pthread_kill() or by a trap, still ends with it: uu_procsigs says which of a thread's signals were sent to the
+process.
+
+--- a/bsd/kern/kern_fork.c
++++ b/bsd/kern/kern_fork.c
+@@ -1521,12 +1521,14 @@
+ 		}
+ 		/*
+ 		 * Remove the thread from the process list and
+-		 * transfer [appropriate] pending signals to the process.
++		 * transfer [appropriate] pending signals to another
++		 * thread, or to the process for an exec.
+ 		 */
+ 		if (get_bsdtask_info(task) == p) { 
+ 			proc_lock(p);
+ 			TAILQ_REMOVE(&p->p_uthlist, uth, uu_list);
+-			p->p_siglist |= (uth->uu_siglist & execmask & (~p->p_sigignore | sigcantmask));
++			if (uth->uu_siglist)
++				psignal_handover(p, uth);
+ 			proc_unlock(p);
+ 		}
+ #if CONFIG_DTRACE
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -690,6 +690,7 @@
+ 	 * only accessed by threads inside the process.
+ 	 */
+ 	ut->uu_siglist |= p->p_siglist;
++	ut->uu_procsigs |= p->p_siglist;
+ 	p->p_siglist = 0;
+ 
+ 	/*
+@@ -1654,6 +1655,8 @@
+ 		return;
+ 	}
+ 
++	if ((uth->uu_siglist & mask) == 0)
++		uth->uu_procsigs &= ~mask;	/* this thread's own */
+ 	uth->uu_siglist |= mask;
+ 	uth->uu_code = code;
+ 	proc_unlock(p);
+@@ -1662,6 +1665,10 @@
+ 	signal_setast(sig_actthread);
+ }
+ 
++/*
++ * Called with the process locked. The thread chosen cannot get past
++ * uthread_cleanup() before the lock is released.
++ */
+ static kern_return_t
+ get_signalthread(proc_t p, int signum, thread_t * thr)
+ {
+@@ -1683,18 +1690,15 @@
+ 			return(KERN_FAILURE);
+ 	} 
+ 
+-	proc_lock(p);
+ 	TAILQ_FOREACH(uth, &p->p_uthlist, uu_list) {
+ 		if(((uth->uu_flag & UT_NO_SIGMASK)== 0) && 
+ 			(((uth->uu_sigmask & mask) == 0) || (uth->uu_sigwait & mask))) {
+ 			if (check_actforsig(p->task, uth->uu_context.vc_thread, 1) == KERN_SUCCESS) {
+ 				*thr = uth->uu_context.vc_thread;
+-				proc_unlock(p);
+ 				return(KERN_SUCCESS);
+ 			}
+ 		}
+ 	}
+-	proc_unlock(p);
+ 	if (get_signalact(p->task, thr, 1) == KERN_SUCCESS) {
+ 		return(KERN_SUCCESS);
+ 	}
+@@ -1703,6 +1707,59 @@
+ }
+ 
+ /*
++ * Called with the process locked by a thread that ends, when it is no
++ * longer in the process's list of threads: the signals it has not taken
++ * go to another thread, if they were sent to the process. What sending
++ * them does to the process itself was done when they were sent.
++ * What no thread can take any more is kept for execsigs().
++ */
++void
++psignal_handover(proc_t p, struct uthread *uth)
++{
++	struct uthread *next;
++	thread_t thread;
++	sigset_t pending;
++	int signum, mask;
++
++	pending = uth->uu_siglist;
++	if ((p->p_lflag & P_LTRACED) == 0)
++		pending &= (~p->p_sigignore | sigcantmask);
++	uth->uu_siglist = 0;
++
++	while (pending) {
++		signum = ffs((int)pending);
++		mask = sigmask(signum);
++		pending &= ~mask;
++
++		if ((uth->uu_procsigs & mask) == 0 || (p->p_lflag & P_LEXIT) ||
++		    get_signalthread(p, signum, &thread) != KERN_SUCCESS) {
++			p->p_siglist |= mask & execmask & (~p->p_sigignore | sigcantmask);
++			continue;
++		}
++
++		next = get_bsdthread_info(thread);
++		if (next->uu_sigwait & mask) {
++			next->uu_sigwait = mask;
++			wakeup(&next->uu_sigwait);
++			continue;
++		}
++		next->uu_siglist |= mask;
++		next->uu_procsigs |= mask;
++		act_set_astbsd(thread);
++		if (next->uu_sigmask & mask)
++			continue;
++
++		/* wake it as psignal_internal() does */
++		if ((p->p_lflag & P_LTRACED) == 0 && (p->p_sigcatch & mask) == 0 &&
++		    (sigprop[signum] & SA_KILL)) {
++			p->p_stat = SRUN;
++			thread_abort(thread);
++		} else if (p->p_stat != SSTOP)
++			thread_abort_safely(thread);
++	}
++}
++
++/*
+  * Send the signal to the process.  If the signal has an action, the action
+  * is usually performed by the target process rather than the caller; we add
+  * the signal to the set of pending signals for the process.
+@@ -1729,6 +1786,8 @@
+ 	uid_t r_uid;
+ 	proc_t pp;
+ 	kauth_cred_t my_cred;
++	thread_t	referenced = THREAD_NULL;
++	int orphaned = 0;
+ 
+ 	if ((u_int)signum >= NSIG || signum == 0)
+ 		panic("psignal signal number");
+@@ -1796,6 +1855,22 @@
+ 		goto psigout;
+ 	}
+ 
++	if (prop & SA_TTYSTOP) {
++		struct pgrp *pg = proc_pgrp(sig_proc);
++
++		orphaned = (pg->pg_jobc == 0);
++		pg_rele(pg);
++	}
++
++	/*
++	 * The process stays locked from the choice of a thread until the
++	 * signal is in its list: a thread that ends takes itself off the
++	 * process under the same lock, and hands on what is in its list
++	 * then. The reference keeps the thread for what is done to it
++	 * after the lock is released.
++	 */
++	proc_lock(sig_proc);
++
+ 	if (flavor & PSIG_VFORK) {
+ 		action = SIG_DFL;
+ 		act_set_astbsd(sig_thread);
+@@ -1811,10 +1886,12 @@
+ #if SIGNAL_DEBUG
+        		ram_printf(1);
+ #endif /* SIGNAL_DEBUG */
++		proc_unlock(sig_proc);
+ 		goto psigout;
+ 	}
++	thread_reference(sig_thread);
++	referenced = sig_thread;
+ 
+-
+ 	uth = get_bsdthread_info(sig_thread);
+ 
+ 	/*
+@@ -1832,8 +1909,10 @@
+ 			 * and if it is set to SIG_IGN,
+ 			 * action will be SIG_DFL here.)
+ 			 */
+-			if (sig_proc->p_sigignore & mask)
++			if (sig_proc->p_sigignore & mask) {
++				proc_unlock(sig_proc);
+ 				goto psigout;
++			}
+ 			if (uth->uu_sigwait & mask)
+ 				action = KERN_SIG_WAIT;
+ 			else if (uth->uu_sigmask & mask)
+@@ -1845,9 +1924,6 @@
+ 		}
+ 	}
+ 
+-
+-	proc_lock(sig_proc);
+-
+ 	if (sig_proc->p_nice > NZERO && action == SIG_DFL && (prop & SA_KILL) &&
+ 		(sig_proc->p_lflag & P_LTRACED) == 0)
+ 			sig_proc->p_nice = NZERO;
+@@ -1856,25 +1932,23 @@
+ 		uth->uu_siglist &= ~stopsigmask;
+ 
+ 	if (prop & SA_STOP) {
+-		struct pgrp *pg;
+ 		/*
+ 		 * If sending a tty stop signal to a member of an orphaned
+ 		 * process group, discard the signal here if the action
+ 		 * is default; don't stop the process below if sleeping,
+ 		 * and don't clear any pending SIGCONT.
+ 		 */
+-		proc_unlock(sig_proc);
+-		pg = proc_pgrp(sig_proc);
+-		if (prop & SA_TTYSTOP && pg->pg_jobc == 0 &&
+-			action == SIG_DFL) {
+-			pg_rele(pg);
++		if (orphaned && action == SIG_DFL) {
++			proc_unlock(sig_proc);
+ 			goto psigout;
+ 		}
+-		pg_rele(pg);
+-		proc_lock(sig_proc);
+ 		uth->uu_siglist &= ~contsigmask;
+ 	}
+ 
++	if ((flavor & (PSIG_VFORK | PSIG_THREAD)) == 0)
++		uth->uu_procsigs |= mask;
++	else if ((uth->uu_siglist & mask) == 0)
++		uth->uu_procsigs &= ~mask;
+ 	uth->uu_siglist |= mask;
+ 	/* 
+ 	 * Repost AST incase sigthread has processed 
+@@ -2167,6 +2241,8 @@
+ 	if ((flavor & PSIG_LOCKED)== 0) {
+ 		proc_signalend(sig_proc, 0);
+ 	}
++	if (referenced != THREAD_NULL)
++		thread_deallocate(referenced);
+ }
+ 
+ void
+--- a/bsd/sys/signalvar.h
++++ b/bsd/sys/signalvar.h
+@@ -212,6 +212,8 @@
+ 
+ void	psignal(struct proc *p, int sig);
+ void	psignal_locked(struct proc *, int);
++struct uthread;
++void	psignal_handover(struct proc *p, struct uthread *uth);
+ void	pgsignal(struct pgrp *pgrp, int sig, int checkctty);
+ void	tty_pgsignal(struct tty * tp, int sig, int checkctty);
+ void	threadsignal(thread_t sig_actthread, int signum, 
+--- a/bsd/sys/user.h
++++ b/bsd/sys/user.h
+@@ -236,6 +236,7 @@
+ 	uint32_t	uu_lockseq;		/* seq on arrival */
+ 	uint32_t	uu_psynchretval;	/* pmtx retval */
+ 	void *		uu_kwqqueue;		/* queue blocked on */
++	sigset_t	uu_procsigs;		/* of uu_siglist: sent to the process, not to this thread */
+ };
+ 
+ typedef struct uthread * uthread_t;
