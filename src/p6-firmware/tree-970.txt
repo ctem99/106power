@@ -133,6 +133,10 @@
 #                   ibm,vmx is not 0 (2 on qemu powernv8: VMX and VSX)
 #   64-bit          empty                                ROM 34002-34004; POWER8: FDT 64-bit
 #   ibm,vmx, ibm,chip-id                                 FDT, as skiboot gives them
+#   powernv,core                                         the thread's core, counted from 0 over the whole machine
+#   powernv,package                                      the CPU its chip is in, counted from 0: chips with the same
+#                                                        ibm,ccm-node-id, ibm,hw-card-id and ibm,hw-module-id on
+#                                                        /xscom@*; without a module number a chip by itself
 #   ibm,pir, ibm,ppc-interrupt-server#s                  the thread's PIR and server number: thread i of
 #                   an FDT core node (device_type "cpu", status "okay") has PIR ibm,pir + i and server
 #                   entry i of ibm,ppc-interrupt-server#s (skiboot core/cpu.c 1293-1310, 1351-1361)

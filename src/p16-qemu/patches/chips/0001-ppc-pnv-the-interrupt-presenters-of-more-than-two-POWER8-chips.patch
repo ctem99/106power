@@ -1,0 +1,53 @@
+From: 106power
+Subject: [PATCH] ppc/pnv: the interrupt presenters of more than two POWER8 chips
+
+Origin: 106power P20
+
+Each chip has a window of 1 MiB for the presentation registers of its threads,
+a page of 4 KiB each. The page was taken by the whole PIR, whose bits from 7 on
+are the chip's number: for chip 2 and above it lay outside the window, and
+skiboot took a machine check in icp_prep_for_pm on every thread there. The page
+is now taken by the PIR's lower 7 bits, as on a real POWER8: in skiboot's
+hdata/test/p81-811.spira.dts the thread 0xa8 of chip 1 has 0x3ffff80128000.
+---
+--- a/hw/ppc/pnv.c
++++ b/hw/ppc/pnv.c
+@@ -285,7 +285,7 @@
+     int offset;
+ 
+     pcc->get_pir_tir(chip, hwid, 0, &pir, NULL);
+-    addr = PNV_ICP_BASE(chip) | (pir << 12);
++    addr = PNV_ICP_BASE(chip) + PNV_ICP_OFFSET(pir);
+ 
+     irange[0] = cpu_to_be32(pir);
+     irange[1] = cpu_to_be32(nr_threads);
+@@ -294,7 +294,7 @@
+     reg = g_malloc(rsize);
+     for (i = 0; i < nr_threads; i++) {
+         /* We know P8 PIR is linear with thread id */
+-        reg[i * 2] = cpu_to_be64(addr | ((pir + i) * 0x1000));
++        reg[i * 2] = cpu_to_be64(addr + i * 0x1000);
+         reg[i * 2 + 1] = cpu_to_be64(0x1000);
+     }
+ 
+@@ -1713,7 +1713,8 @@
+             pcc->get_pir_tir(chip, core_hwid, j, &pir, NULL);
+             icp = PNV_ICP(xics_icp_get(chip8->xics, pir));
+ 
+-            memory_region_add_subregion(&chip8->icp_mmio, pir << 12,
++            memory_region_add_subregion(&chip8->icp_mmio,
++                                        PNV_ICP_OFFSET(pir),
+                                         &icp->mmio);
+         }
+     }
+--- a/include/hw/ppc/pnv.h
++++ b/include/hw/ppc/pnv.h
+@@ -160,6 +160,8 @@
+ #define PNV_ICP_SIZE         0x0000000000100000ull
+ #define PNV_ICP_BASE(chip)                                              \
+     (0x0003ffff80000000ull + (uint64_t) (chip)->chip_id * PNV_ICP_SIZE)
++/* A thread's page in the window of its chip: the PIR without the chip's bits */
++#define PNV_ICP_OFFSET(pir)  ((uint64_t) ((pir) & 0x7f) << 12)
+ 
+ 
+ #define PNV_PSIHB_SIZE       0x0000000000100000ull
