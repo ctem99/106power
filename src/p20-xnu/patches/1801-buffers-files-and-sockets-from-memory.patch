@@ -1,0 +1,185 @@
+Buffer headers, vnodes, files and listening sockets from the size of memory. xnu gives 2% of the pages a buffer header but stops
+at 16384 or, with the boot argument srv, at values of a table that ends at 128 GiB, and the count is an int. Now the headers are
+2% of the pages at any size, the hash table and the headers for input and output follow from them, and vnodes, open files,
+waiting connections, the table of TCP connections, the cached sockets and the argument space of new programs are counted for each
+8 GiB. The old values are the least. Sizes are calculated in 64 bits.
+
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+index 8c1b8b8..b74bfe5 100644
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -95,6 +95,9 @@ static int vnodes_sized = 0;
+ 
+ extern void     bsd_startupearly(void) __attribute__((section("__TEXT, initcode")));
+ 
++/* Keeps the counts below, and the hash tables made for them, in an int */
++#define	BUF_COUNT_MAX	(1 << 28)
++
+ void
+ bsd_startupearly(void)
+ {
+@@ -102,30 +105,38 @@ bsd_startupearly(void)
+ 	vm_size_t       size;
+ 	kern_return_t   ret;
+ 
+-	/* clip the number of buf headers upto 16k */
++	/* a buf header for each 50 pages of memory */
+ 	if (max_nbuf_headers == 0)
+-		max_nbuf_headers = atop_kernel(sane_size / 50);	/* Get 2% of ram, but no more than we can map */
++		max_nbuf_headers = (int)MIN(atop_64(sane_size / 50), BUF_COUNT_MAX);
++#if !defined(__LP64__)
+ 	if ((customnbuf == 0) && (max_nbuf_headers > 16384))
+ 		max_nbuf_headers = 16384;
++#endif
+ 	if (max_nbuf_headers < CONFIG_MIN_NBUF)
+ 		max_nbuf_headers = CONFIG_MIN_NBUF;
+ 
+-	/* clip the number of hash elements  to 200000 */
+ 	if ( (customnbuf == 0 ) && nbuf_hashelements == 0) {
+-		nbuf_hashelements = atop_kernel(sane_size / 50);
++		nbuf_hashelements = (int)MIN(atop_64(sane_size / 50), BUF_COUNT_MAX);
++#if !defined(__LP64__)
+ 		if (nbuf_hashelements > 200000)
+ 			nbuf_hashelements = 200000;
++#endif
+ 	} else
+ 		nbuf_hashelements = max_nbuf_headers;
+ 
+ 	if (niobuf_headers == 0)
+ 		niobuf_headers = max_nbuf_headers;
++	/* up to 4096 as many as buf headers, then a quarter of them */
+ 	if (niobuf_headers > 4096)
++#if defined(__LP64__)
++		niobuf_headers = MAX(4096, max_nbuf_headers / 4);
++#else
+ 		niobuf_headers = 4096;
++#endif
+ 	if (niobuf_headers < CONFIG_MIN_NIOBUF)
+ 		niobuf_headers = CONFIG_MIN_NIOBUF;
+ 
+-	size = (max_nbuf_headers + niobuf_headers) * sizeof(struct buf);
++	size = ((vm_size_t)max_nbuf_headers + niobuf_headers) * sizeof(struct buf);
+ 	size = round_page(size);
+ 
+ 	ret = kmem_suballoc(kernel_map,
+@@ -180,14 +191,16 @@ bsd_startupearly(void)
+ 	 * Size vnodes based on memory 
+ 	 * Number vnodes  is (memsize/64k) + 1024 
+ 	 * This is the calculation that is used by launchd in tiger
+-	 * we are clipping the max based on 16G 
+-	 * ie ((16*1024*1024*1024)/(64 *1024)) + 1024 = 263168;
+-	 * CONFIG_VNODES is set to 263168 for "medium" configurations (the default)
+-	 * but can be smaller or larger. 
++	 * A 32-bit kernel clips it at CONFIG_VNODES, which is 263168 for
++	 * "medium" configurations (the default), the number for 16G
+ 	 */
++#if defined(__LP64__)
++	desiredvnodes  = (int)MIN((sane_size/65536) + 1024, BUF_COUNT_MAX);
++#else
+ 	desiredvnodes  = (sane_size/65536) + 1024;
+ 	if (desiredvnodes > CONFIG_VNODES)
+ 		desiredvnodes = CONFIG_VNODES;
++#endif
+ 	}
+ }
+ 
+@@ -306,29 +319,18 @@ bsd_srv_setup(int scale)
+ 	/* no fp usage */
+ 	maxprocperuid = maxproc - maxproc / 4;
+ 
+-	/* if memory is more than 16G, then apply rules for processes */
++	/* scale is the number of 8G in memory: open files, vnodes and sockets grow with it */
+ 	if (scale >  0) {
+ 		maxfiles = (150000 * scale);
+ 		maxfilesperproc = maxfiles/2;
+-		desiredvnodes = maxfiles;
++		desiredvnodes = MAX(maxfiles, (int)MIN((sane_size/65536) + 1024, BUF_COUNT_MAX));
+ 		vnodes_sized = 1;
+-		if (scale > 4) {
+-			/* clip them at 32G level */
+-			somaxconn = 2048;
+-			/* 64G or more the hash size is 32k */
+-			if (scale > 7) {
+-				/* clip at 64G level */
+-				tcp_tcbhashsize = 16 *1024;
+-				max_cached_sock_count = 165000;
+-			} else {
+-				tcp_tcbhashsize = 32 *1024;
+-				max_cached_sock_count = 60000 + ((scale-1) * 15000);
+-			}
+-		} else {
+-			somaxconn = 512*scale;
+-			tcp_tcbhashsize = 4*1024*scale;
+-			max_cached_sock_count = 60000 + ((scale-1) * 15000);
+-		}
++		/* a program's backlog, not a table: clipped at the 32G level */
++		somaxconn = (scale > 4) ? 2048 : 512*scale;
++		/* tcp_init() wants a power of two */
++		for (tcp_tcbhashsize = 4*1024; tcp_tcbhashsize <= 2*1024*scale; tcp_tcbhashsize *= 2)
++			continue;
++		max_cached_sock_count = 60000 + ((scale-1) * 15000);
+ 	}
+ #endif
+ 	bsd_exec_setup(scale);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index e2868a4..a6ba086 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -250,7 +250,7 @@ vm_map_t	bsd_pageable_map;
+ vm_map_t	mb_map;
+ 
+ static  int bsd_simul_execs = BSD_SIMUL_EXECS;
+-static int bsd_pageable_map_size = BSD_PAGABLE_MAP_SIZE;
++static vm_size_t bsd_pageable_map_size = BSD_PAGABLE_MAP_SIZE;
+ __private_extern__ int execargs_cache_size = BSD_SIMUL_EXECS;
+ __private_extern__ int execargs_free_count = BSD_SIMUL_EXECS;
+ __private_extern__ vm_offset_t * execargs_cache = NULL;
+@@ -1161,11 +1161,11 @@ bsd_exec_setup(int scale)
+ 			bsd_simul_execs = 257;
+ 			break;
+ 		default:
+-			bsd_simul_execs = 513;
++			bsd_simul_execs = 64 * scale + 1;
+ 			break;
+ 			
+ 	}
+-	bsd_pageable_map_size = (bsd_simul_execs * (NCARGS + PAGE_SIZE));
++	bsd_pageable_map_size = ((vm_size_t)bsd_simul_execs * (NCARGS + PAGE_SIZE));
+ }
+ 
+ #if !NFSCLIENT
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 7f7e9b6..21f3906 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -486,6 +486,13 @@ load_context(
+ #define THREAD_MEMORY	(64 * 1024)
+ #define COUNT_MAX	(1 << 28)
+ 
++/*
++ *	The tables of open files, vnodes and sockets grow by one step for each so many bytes.
++ *	SCALE_MAX keeps the largest of them, 150000 a step, in an int.
++ */
++#define SCALE_MEMORY	(8 * 1024 * 1024 * 1024ULL)
++#define SCALE_MAX	(1 << 12)
++
+ void
+ srv_setup()
+ {
+@@ -506,14 +513,8 @@ srv_setup()
+ 		thread_max = (int)threads;
+ 	task_threadmax = thread_max;
+ 
+-	/* if memory is more than 16G, then apply rules for processes */
+-	if ((srv != 0) && ((uint64_t)sane_size >= (uint64_t)(16 * 1024 * 1024 *1024ULL))) {
+-		scale = (int)((uint64_t)sane_size / (uint64_t)(8 * 1024 * 1024 *1024ULL));
+-		/* limit to 128 G */
+-		if (scale > 16)
+-			scale = 16;
+-	} else
+-		scale = 0;
++	/* every 8G of memory brings its open files, vnodes and sockets */
++	scale = (int)MIN((uint64_t)sane_size / SCALE_MEMORY, SCALE_MAX);
+ #endif
+ 	bsd_srv_setup(scale);
+ 	

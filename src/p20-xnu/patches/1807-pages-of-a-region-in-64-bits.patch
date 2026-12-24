@@ -1,0 +1,347 @@
+Pages of a region in 64 bits. The walks of vm_region, vm_region_recurse and proc_info count in the 32-bit structures. Now they count
+in 64 bits; the old forms show UINT32_MAX for a larger number, and the new flavors VM_REGION_EXTENDED_INFO_64 and
+VM_REGION_TOP_INFO_64 give the whole one. proc_info called vm_map_region_walk without its last argument; it now gives TRUE.
+
+diff --git a/bsd/sys/bsdtask_info.h b/bsd/sys/bsdtask_info.h
+index 7b7b566..3a28b6f 100644
+--- a/bsd/sys/bsdtask_info.h
++++ b/bsd/sys/bsdtask_info.h
+@@ -98,8 +98,8 @@ struct proc_regioninfo_internal {
+ #define PROC_REGION_SUBMAP	1
+ #define PROC_REGION_SHARED	2
+ 
+-void  vm_map_region_top_walk(vm_map_entry_t entry, vm_region_top_info_t top);
+-void vm_map_region_walk(vm_map_t map, vm_map_offset_t a, vm_map_entry_t entry, vm_object_offset_t offset, vm_object_size_t range, vm_region_extended_info_t extended);
++void  vm_map_region_top_walk(vm_map_entry_t entry, vm_region_top_info_64_t top);
++void vm_map_region_walk(vm_map_t map, vm_map_offset_t a, vm_map_entry_t entry, vm_object_offset_t offset, vm_object_size_t range, vm_region_extended_info_64_t extended, boolean_t look_for_pages);
+ kern_return_t vnode_pager_get_object_vnode(memory_object_t mem_obj, uintptr_t * vnodeaddr, uint32_t * vid);
+ extern uint32_t vnode_vid(void *vp);
+ 
+diff --git a/osfmk/mach/vm_region.h b/osfmk/mach/vm_region.h
+index ceb42b7..bf3e1ff 100644
+--- a/osfmk/mach/vm_region.h
++++ b/osfmk/mach/vm_region.h
+@@ -171,6 +171,43 @@ typedef struct vm_region_top_info		 vm_region_top_info_data_t;
+ #define VM_REGION_TOP_INFO_COUNT ((mach_msg_type_number_t) \
+ 	(sizeof(vm_region_top_info_data_t)/sizeof(int)))
+ 
++/*
++ * The numbers of pages of the two flavors above in 64 bits; above, a number
++ * that 32 bits cannot hold shows UINT32_MAX.  vm_region_info_t is at most ten
++ * ints, so protection and user_tag are only in vm_region_extended_info.
++ */
++#define VM_REGION_EXTENDED_INFO_64	0x100
++struct vm_region_extended_info_64 {
++	uint64_t		pages_resident;
++	uint64_t		pages_shared_now_private;
++	uint64_t		pages_swapped_out;
++	uint64_t		pages_dirtied;
++	unsigned int		ref_count;
++	unsigned short		shadow_depth;
++	unsigned char		external_pager;
++	unsigned char		share_mode;
++};
++
++typedef struct vm_region_extended_info_64	*vm_region_extended_info_64_t;
++typedef struct vm_region_extended_info_64	 vm_region_extended_info_data_64_t;
++
++#define VM_REGION_EXTENDED_INFO_COUNT_64	((mach_msg_type_number_t) \
++	(sizeof(vm_region_extended_info_data_64_t)/sizeof(int)))
++
++#define VM_REGION_TOP_INFO_64		0x101
++struct vm_region_top_info_64 {
++	uint64_t		private_pages_resident;
++	uint64_t		shared_pages_resident;
++	unsigned int		obj_id;
++	unsigned int		ref_count;
++	unsigned char		share_mode;
++};
++
++typedef struct vm_region_top_info_64		*vm_region_top_info_64_t;
++typedef struct vm_region_top_info_64		 vm_region_top_info_data_64_t;
++
++#define VM_REGION_TOP_INFO_COUNT_64		((mach_msg_type_number_t) \
++	(sizeof(vm_region_top_info_data_64_t)/sizeof(int)))
+ 
+ 
+ /* 
+diff --git a/osfmk/vm/bsd_vm.c b/osfmk/vm/bsd_vm.c
+index 64e5ac3..d21016c 100644
+--- a/osfmk/vm/bsd_vm.c
++++ b/osfmk/vm/bsd_vm.c
+@@ -1186,8 +1186,8 @@ fill_procregioninfo(task_t task, uint64_t arg, struct proc_regioninfo_internal *
+ 	vm_map_entry_t		tmp_entry;
+ 	vm_map_entry_t		entry;
+ 	vm_map_offset_t		start;
+-	vm_region_extended_info_data_t extended;
+-	vm_region_top_info_data_t top;
++	vm_region_extended_info_data_64_t extended;
++	vm_region_top_info_data_64_t top;
+ 
+ 	    task_lock(task);
+ 	    map = task->map;
+@@ -1230,8 +1230,6 @@ fill_procregioninfo(task_t task, uint64_t arg, struct proc_regioninfo_internal *
+ 	    }
+ 
+ 
+-	    extended.protection = entry->protection;
+-	    extended.user_tag = entry->alias;
+ 	    extended.pages_resident = 0;
+ 	    extended.pages_swapped_out = 0;
+ 	    extended.pages_shared_now_private = 0;
+@@ -1239,7 +1237,7 @@ fill_procregioninfo(task_t task, uint64_t arg, struct proc_regioninfo_internal *
+ 	    extended.external_pager = 0;
+ 	    extended.shadow_depth = 0;
+ 
+-	    vm_map_region_walk(map, start, entry, entry->offset, entry->vme_end - start, &extended);
++	    vm_map_region_walk(map, start, entry, entry->offset, entry->vme_end - start, &extended, TRUE);
+ 
+ 	    if (extended.external_pager && extended.ref_count == 2 && extended.share_mode == SM_SHARED)
+ 	            extended.share_mode = SM_PRIVATE;
+@@ -1249,16 +1247,16 @@ fill_procregioninfo(task_t task, uint64_t arg, struct proc_regioninfo_internal *
+ 	    vm_map_region_top_walk(entry, &top);
+ 
+ 	
+-	    pinfo->pri_pages_resident = extended.pages_resident;
+-	    pinfo->pri_pages_shared_now_private = extended.pages_shared_now_private;
+-	    pinfo->pri_pages_swapped_out = extended.pages_swapped_out;
+-	    pinfo->pri_pages_dirtied = extended.pages_dirtied;
++	    pinfo->pri_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_resident);
++	    pinfo->pri_pages_shared_now_private = VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_shared_now_private);
++	    pinfo->pri_pages_swapped_out = VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_swapped_out);
++	    pinfo->pri_pages_dirtied = VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_dirtied);
+ 	    pinfo->pri_ref_count = extended.ref_count;
+ 	    pinfo->pri_shadow_depth = extended.shadow_depth;
+ 	    pinfo->pri_share_mode = extended.share_mode;
+ 
+-	    pinfo->pri_private_pages_resident = top.private_pages_resident;
+-	    pinfo->pri_shared_pages_resident = top.shared_pages_resident;
++	    pinfo->pri_private_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(top.private_pages_resident);
++	    pinfo->pri_shared_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(top.shared_pages_resident);
+ 	    pinfo->pri_obj_id = top.obj_id;
+ 		
+ 	    pinfo->pri_address = (uint64_t)start;
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index f234b44..2fb76d6 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -197,7 +197,7 @@ static boolean_t	vm_map_fork_copy(
+ 
+ void		vm_map_region_top_walk(
+ 	vm_map_entry_t		   entry,
+-	vm_region_top_info_t       top);
++	vm_region_top_info_64_t    top);
+ 
+ void		vm_map_region_walk(
+ 	vm_map_t		   map,
+@@ -205,7 +205,7 @@ void		vm_map_region_walk(
+ 	vm_map_entry_t		   entry,
+ 	vm_object_offset_t	   offset,
+ 	vm_object_size_t	   range,
+-	vm_region_extended_info_t  extended,
++	vm_region_extended_info_64_t extended,
+ 	boolean_t		   look_for_pages);
+ 
+ static kern_return_t	vm_map_wire_nested(
+@@ -263,7 +263,7 @@ static void		vm_map_region_look_for_page(
+ 	vm_object_offset_t	   offset,
+ 	int                        max_refcnt,
+ 	int                        depth,
+-	vm_region_extended_info_t  extended);
++	vm_region_extended_info_64_t extended);
+ 
+ static int		vm_map_region_count_obj_refs(
+ 	vm_map_entry_t    	   entry,
+@@ -8792,7 +8792,7 @@ vm_map_region_recurse_64(
+ 	vm_region_submap_info_64_t	submap_info,	/* IN/OUT */
+ 	mach_msg_type_number_t	*count)	/* IN/OUT */
+ {
+-	vm_region_extended_info_data_t	extended;
++	vm_region_extended_info_data_64_t extended;
+ 	vm_map_entry_t			tmp_entry;
+ 	vm_map_offset_t			user_address;
+ 	unsigned int			user_max_depth;
+@@ -9087,11 +9087,14 @@ vm_map_region_recurse_64(
+ 	}
+ 
+ 	if (look_for_pages) {
+-		submap_info->pages_resident = extended.pages_resident;
+-		submap_info->pages_swapped_out = extended.pages_swapped_out;
++		submap_info->pages_resident =
++			VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_resident);
++		submap_info->pages_swapped_out =
++			VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_swapped_out);
+ 		submap_info->pages_shared_now_private =
+-			extended.pages_shared_now_private;
+-		submap_info->pages_dirtied = extended.pages_dirtied;
++			VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_shared_now_private);
++		submap_info->pages_dirtied =
++			VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_dirtied);
+ 		submap_info->external_pager = extended.external_pager;
+ 		submap_info->shadow_depth = extended.shadow_depth;
+ 		submap_info->share_mode = extended.share_mode;
+@@ -9232,15 +9235,16 @@ vm_map_region(
+ 		return(KERN_SUCCESS);
+ 	}
+ 	case VM_REGION_EXTENDED_INFO:
++	case VM_REGION_EXTENDED_INFO_64:
+ 	{
+-		vm_region_extended_info_t	extended;
++		vm_region_extended_info_data_64_t	pages;
++		vm_region_extended_info_64_t		extended = &pages;
+ 
+-		if (*count < VM_REGION_EXTENDED_INFO_COUNT)
++		if (*count < (flavor == VM_REGION_EXTENDED_INFO ?
++			      VM_REGION_EXTENDED_INFO_COUNT :
++			      VM_REGION_EXTENDED_INFO_COUNT_64))
+ 			return(KERN_INVALID_ARGUMENT);
+ 
+-		extended = (vm_region_extended_info_t) info;
+-		*count = VM_REGION_EXTENDED_INFO_COUNT;
+-
+ 		vm_map_lock_read(map);
+ 
+ 		start = *address;
+@@ -9254,8 +9258,6 @@ vm_map_region(
+ 		}
+ 		start = entry->vme_start;
+ 
+-		extended->protection = entry->protection;
+-		extended->user_tag = entry->alias;
+ 		extended->pages_resident = 0;
+ 		extended->pages_swapped_out = 0;
+ 		extended->pages_shared_now_private = 0;
+@@ -9268,6 +9270,25 @@ vm_map_region(
+ 		if (extended->external_pager && extended->ref_count == 2 && extended->share_mode == SM_SHARED)
+ 			extended->share_mode = SM_PRIVATE;
+ 
++		if (flavor == VM_REGION_EXTENDED_INFO_64) {
++			*(vm_region_extended_info_64_t) info = pages;
++			*count = VM_REGION_EXTENDED_INFO_COUNT_64;
++		} else {
++			vm_region_extended_info_t	out = (vm_region_extended_info_t) info;
++
++			out->protection = entry->protection;
++			out->user_tag = entry->alias;
++			out->pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(pages.pages_resident);
++			out->pages_shared_now_private = VM_STATISTICS_TRUNCATE_TO_32_BIT(pages.pages_shared_now_private);
++			out->pages_swapped_out = VM_STATISTICS_TRUNCATE_TO_32_BIT(pages.pages_swapped_out);
++			out->pages_dirtied = VM_STATISTICS_TRUNCATE_TO_32_BIT(pages.pages_dirtied);
++			out->ref_count = pages.ref_count;
++			out->shadow_depth = pages.shadow_depth;
++			out->external_pager = pages.external_pager;
++			out->share_mode = pages.share_mode;
++			*count = VM_REGION_EXTENDED_INFO_COUNT;
++		}
++
+ 		if (object_name)
+ 			*object_name = IP_NULL;
+ 		*address = start;
+@@ -9277,15 +9298,16 @@ vm_map_region(
+ 		return(KERN_SUCCESS);
+ 	}
+ 	case VM_REGION_TOP_INFO:
++	case VM_REGION_TOP_INFO_64:
+ 	{   
+-		vm_region_top_info_t	top;
++		vm_region_top_info_data_64_t	pages;
++		vm_region_top_info_64_t		top = &pages;
+ 
+-		if (*count < VM_REGION_TOP_INFO_COUNT)
++		if (*count < (flavor == VM_REGION_TOP_INFO ?
++			      VM_REGION_TOP_INFO_COUNT :
++			      VM_REGION_TOP_INFO_COUNT_64))
+ 			return(KERN_INVALID_ARGUMENT);
+ 
+-		top = (vm_region_top_info_t) info;
+-		*count = VM_REGION_TOP_INFO_COUNT;
+-
+ 		vm_map_lock_read(map);
+ 
+ 		start = *address;
+@@ -9300,11 +9322,24 @@ vm_map_region(
+ 		}
+ 		start = entry->vme_start;
+ 
+-		top->private_pages_resident = 0;
+-		top->shared_pages_resident = 0;
++		bzero(top, sizeof (*top));
+ 
+ 		vm_map_region_top_walk(entry, top);
+ 
++		if (flavor == VM_REGION_TOP_INFO_64) {
++			*(vm_region_top_info_64_t) info = pages;
++			*count = VM_REGION_TOP_INFO_COUNT_64;
++		} else {
++			vm_region_top_info_t	out = (vm_region_top_info_t) info;
++
++			out->obj_id = pages.obj_id;
++			out->ref_count = pages.ref_count;
++			out->private_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(pages.private_pages_resident);
++			out->shared_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(pages.shared_pages_resident);
++			out->share_mode = pages.share_mode;
++			*count = VM_REGION_TOP_INFO_COUNT;
++		}
++
+ 		if (object_name)
+ 			*object_name = IP_NULL;
+ 		*address = start;
+@@ -9319,16 +9354,15 @@ vm_map_region(
+ }
+ 
+ #define OBJ_RESIDENT_COUNT(obj, entry_size)				\
+-	VM_STATISTICS_TRUNCATE_TO_32_BIT(					\
+ 	MIN((entry_size),						\
+-	    ((obj)->all_reusable ?					\
++	    (uint64_t) ((obj)->all_reusable ?				\
+ 	     (obj)->wired_page_count :					\
+-	     (obj)->resident_page_count - (obj)->reusable_page_count)))
++	     (obj)->resident_page_count - (obj)->reusable_page_count))
+ 
+ void
+ vm_map_region_top_walk(
+         vm_map_entry_t		   entry,
+-	vm_region_top_info_t       top)
++	vm_region_top_info_64_t    top)
+ {
+ 
+ 	if (entry->object.vm_object == 0 || entry->is_sub_map) {
+@@ -9342,7 +9376,6 @@ vm_map_region_top_walk(
+ 	        struct	vm_object *obj, *tmp_obj;
+ 		int		ref_count;
+ 		uint64_t	entry_size;
+-		uint64_t	shared_pages = 0;
+ 
+ 		entry_size = ((entry->vme_end - entry->vme_start) / PAGE_SIZE_64);
+ 
+@@ -9373,11 +9406,8 @@ vm_map_region_top_walk(
+ 					ref_count--;
+ 
+ 				assert(obj->reusable_page_count <= obj->resident_page_count);
+-				/* a sum may not pass what the structure can show */
+-				shared_pages = (uint64_t) top->shared_pages_resident +
++				top->shared_pages_resident +=
+ 					OBJ_RESIDENT_COUNT(obj, entry_size);
+-				top->shared_pages_resident =
+-					VM_STATISTICS_TRUNCATE_TO_32_BIT(shared_pages);
+ 				top->ref_count += ref_count - 1;
+ 			}
+ 		} else {
+@@ -9415,7 +9445,7 @@ vm_map_region_walk(
+ 	vm_map_entry_t			entry,
+ 	vm_object_offset_t		offset,
+ 	vm_object_size_t		range,
+-	vm_region_extended_info_t	extended,
++	vm_region_extended_info_64_t	extended,
+ 	boolean_t			look_for_pages)
+ {
+         register struct vm_object *obj, *tmp_obj;
+@@ -9538,7 +9568,7 @@ vm_map_region_look_for_page(
+ 	vm_object_offset_t		offset,
+ 	int				max_refcnt,
+ 	int				depth,
+-	vm_region_extended_info_t	extended)
++	vm_region_extended_info_64_t	extended)
+ {
+         register vm_page_t	p;
+         register vm_object_t	shadow;

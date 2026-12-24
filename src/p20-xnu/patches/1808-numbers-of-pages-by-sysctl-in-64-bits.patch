@@ -1,0 +1,73 @@
+Numbers of pages by sysctl in 64 bits. The page counts below vm are int. Beside them stand now, a quad each, vm.pages, free_pages,
+active_pages, inactive_pages, wire_pages, purgeable_pages, speculative_pages, throttled_pages, purgeable_wired_pages,
+reusable_pages and free_target_pages.
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 82efd86..25562d2 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -78,6 +78,7 @@
+ #include <security/audit/audit.h>
+ #include <bsm/audit_kevents.h>
+ 
++#include <kern/host.h>
+ #include <kern/kalloc.h>
+ #include <vm/vm_map.h>
+ #include <vm/vm_kern.h>
+@@ -1275,6 +1276,48 @@ extern uint64_t	vm_page_free_target;
+ SYSCTL_PROC(_vm, OID_AUTO, vm_page_free_target, CTLTYPE_INT | CTLFLAG_RD,
+ 	    &vm_page_free_target, 0, vm_page_count_sysctl, "I", "Pageout daemon free target");
+ 
++/*
++ * The same numbers, and those of vm_statistics64, in 64 bits: vm.free_pages,
++ * vm.active_pages and so on, a quad each.
++ */
++extern kern_return_t	host_statistics64(host_t host, host_flavor_t flavor,
++				host_info64_t info, mach_msg_type_number_t *count);
++
++static int
++vm_statistics64_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1)
++	vm_statistics64_data_t	vm_stat;
++	mach_msg_type_number_t	count = HOST_VM_INFO64_COUNT;
++
++	if (host_statistics64(host_priv_self(), HOST_VM_INFO64,
++			      (host_info64_t) &vm_stat, &count) != KERN_SUCCESS)
++		return (EINVAL);
++
++	return SYSCTL_OUT(req, (char *) &vm_stat + arg2, sizeof (uint64_t));
++}
++
++#define VM_STATISTICS64_SYSCTL(field, text)					\
++	SYSCTL_PROC(_vm, OID_AUTO, field, CTLTYPE_QUAD | CTLFLAG_RD, 0,		\
++		    offsetof(struct vm_statistics64, field),			\
++		    vm_statistics64_sysctl, "Q", text)
++
++VM_STATISTICS64_SYSCTL(free_pages, "Free pages, speculative ones included");
++VM_STATISTICS64_SYSCTL(active_pages, "Active pages");
++VM_STATISTICS64_SYSCTL(inactive_pages, "Inactive pages");
++VM_STATISTICS64_SYSCTL(wire_pages, "Wired pages");
++VM_STATISTICS64_SYSCTL(purgeable_pages, "Purgeable pages");
++VM_STATISTICS64_SYSCTL(speculative_pages, "Speculative pages");
++
++extern uint64_t	vm_page_pages;
++extern uint64_t	vm_page_throttled_count;
++extern uint64_t	vm_page_purgeable_wired_count;
++SYSCTL_QUAD(_vm, OID_AUTO, pages, CTLFLAG_RD, &vm_page_pages, "Pages the kernel manages");
++SYSCTL_QUAD(_vm, OID_AUTO, free_target_pages, CTLFLAG_RD, &vm_page_free_target, "Pageout daemon free target");
++SYSCTL_QUAD(_vm, OID_AUTO, throttled_pages, CTLFLAG_RD, &vm_page_throttled_count, "Throttled pages");
++SYSCTL_QUAD(_vm, OID_AUTO, purgeable_wired_pages, CTLFLAG_RD, &vm_page_purgeable_wired_count, "Wired purgeable pages");
++SYSCTL_QUAD(_vm, OID_AUTO, reusable_pages, CTLFLAG_RD, &vm_page_stats_reusable.reusable_count, "Reusable pages");
++
+ extern unsigned int	vm_memory_pressure;
+ SYSCTL_INT(_vm, OID_AUTO, memory_pressure, CTLFLAG_RD,
+ 	   &vm_memory_pressure, 0, "Memory pressure indicator");
+@@ -1296,7 +1339,6 @@ extern uint64_t	vm_page_purgeable_count;
+ SYSCTL_PROC(_vm, OID_AUTO, page_purgeable_count, CTLTYPE_INT | CTLFLAG_RD,
+ 	    &vm_page_purgeable_count, 0, vm_page_count_sysctl, "I", "Purgeable page count");
+ 
+-extern uint64_t	vm_page_purgeable_wired_count;
+ SYSCTL_PROC(_vm, OID_AUTO, page_purgeable_wired_count, CTLTYPE_INT | CTLFLAG_RD,
+ 	    &vm_page_purgeable_wired_count, 0, vm_page_count_sysctl, "I", "Wired purgeable page count");
+ 

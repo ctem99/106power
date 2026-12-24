@@ -1,0 +1,218 @@
+Resident pages of a task in 64 bits. The pmap counts them in int, which 8 TiB pass. Now they are 64 bits wide on ppc, in the
+assembly that counts them also. task_info shows UINT32_MAX in the 32-bit forms where a size does not fit, instead of its lower bits.
+
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index c3c653c..139de62 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -1308,6 +1308,7 @@ task_info(
+ 	{
+ 		task_basic_info_32_t	basic_info;
+ 		vm_map_t				map;
++		uint64_t				size;
+ 		clock_sec_t				secs;
+ 		clock_usec_t			usecs;
+ 
+@@ -1319,17 +1320,19 @@ task_info(
+ 		basic_info = (task_basic_info_32_t)task_info_out;
+ 
+ 		map = (task == kernel_task)? kernel_map: task->map;
+-		basic_info->virtual_size = (typeof(basic_info->virtual_size))map->size;
++		/* what 32 bits cannot hold shows their largest value */
++		basic_info->virtual_size = (typeof(basic_info->virtual_size))MIN(map->size, UINT32_MAX);
+ 		if (flavor == TASK_BASIC2_INFO_32) {
+ 			/*
+ 			 * The "BASIC2" flavor gets the maximum resident
+ 			 * size instead of the current resident size...
+ 			 */
+-			basic_info->resident_size = pmap_resident_max(map->pmap);
++			size = pmap_resident_max(map->pmap);
+ 		} else {
+-			basic_info->resident_size = pmap_resident_count(map->pmap);
++			size = pmap_resident_count(map->pmap);
+ 		}
+-		basic_info->resident_size *= PAGE_SIZE;
++		size *= PAGE_SIZE_64;
++		basic_info->resident_size = (typeof(basic_info->resident_size))MIN(size, UINT32_MAX);
+ 
+ 		basic_info->policy = ((task != kernel_task)?
+ 										  POLICY_TIMESHARE: POLICY_RR);
+diff --git a/osfmk/mach/vm_statistics.h b/osfmk/mach/vm_statistics.h
+index 87a1be7..77bbd3b 100644
+--- a/osfmk/mach/vm_statistics.h
++++ b/osfmk/mach/vm_statistics.h
+@@ -201,10 +201,16 @@ typedef struct vm_statistics64	vm_statistics64_data_t;
+  *	in the following structure.
+  */
+ 
++#if defined(__i386__) || defined(__x86_64__)
++typedef integer_t	pmap_count_t;	/* counted with OSAddAtomic() */
++#else
++typedef uint64_t	pmap_count_t;
++#endif
++
+ struct pmap_statistics {
+-	integer_t	resident_count;	/* # of pages mapped (total)*/
+-	integer_t	resident_max;	/* # of pages mapped (peak) */
+-	integer_t	wired_count;	/* # of pages wired */
++	pmap_count_t	resident_count;	/* # of pages mapped (total)*/
++	pmap_count_t	resident_max;	/* # of pages mapped (peak) */
++	pmap_count_t	wired_count;	/* # of pages wired */
+ };
+ 
+ typedef struct pmap_statistics	*pmap_statistics_t;
+diff --git a/osfmk/ppc/db_low_trace.c b/osfmk/ppc/db_low_trace.c
+index ad039ec..3faa55c 100644
+--- a/osfmk/ppc/db_low_trace.c
++++ b/osfmk/ppc/db_low_trace.c
+@@ -378,10 +378,10 @@ db_display_pmap(db_expr_t addr, boolean_t have_addr, db_expr_t count,
+ 	pmap = (pmap_t)addr;
+ 	if(!have_addr) pmap = kernel_pmap;						/* Start at the beginning */
+ 	
+-	db_printf("PMAP     (real)            Next     Prev     Space    Flags    Ref      spaceNum Resident Wired\n"); 
+-//	           xxxxxxxx rrrrrrrrrrrrrrrr  xxxxxxxx pppppppp ssssssss cccccccc vvvvvvvv nnnnnnnn rrrrrrrr wwwwwwwww
++	db_printf("PMAP     (real)            Next     Prev     Space    Flags    Ref      spaceNum Resident         Wired\n"); 
++//	           xxxxxxxx rrrrrrrrrrrrrrrr  xxxxxxxx pppppppp ssssssss cccccccc vvvvvvvv nnnnnnnn rrrrrrrrrrrrrrrr wwwwwwwwwwwwwwww
+ 	while(1) {												/* Do them all */
+-		db_printf("%p %016llX  %p %p %08X %08X %08X %08X %08X %08X\n",
++		db_printf("%p %016llX  %p %p %08X %08X %08X %08X %016llX %016llX\n",
+ 			pmap, (addr64_t)pmap ^ pmap->pmapvr,
+ 			pmap->pmap_link.next,  pmap->pmap_link.prev,
+ 			pmap->space, pmap->pmapFlags, pmap->ref_count, pmap->spaceNum,
+diff --git a/osfmk/ppc/genassym.c b/osfmk/ppc/genassym.c
+index 5d31f87..9c5faa1 100644
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -141,7 +141,8 @@ HOLDS(pmap_size,		sizeof(struct pmap) <= pmapSize && (pmapSize & (pmapSize - 1))
+ HOLDS(pmap_places,		AT8(pmap, pmapvr) && AT8(pmap, freepmap) && AT8(pmap, pmapVmmExt) && AT8(pmap, pmapVmmExtPhys) &&
+ 	AT8(pmap, pmapSCSubTag) && (offsetof(struct pmap *, pmapSegCache) & 15) == 0 &&
+ 	AT8(pmap, pmapSkipLists[0]) && AT8(pmap, pmapSearchVisits));
+-HOLDS(pmap_counts,		sizeof(((struct pmap *)0)->stats.resident_count) == 4);
++HOLDS(pmap_counts,		sizeof(((struct pmap *)0)->stats.resident_count) == 8 &&
++	AT8(pmap, stats.resident_count) && AT8(pmap, stats.resident_max));
+ HOLDS(sgc_places,		sizeof(struct sgc) == 16 && AT8(sgc, sgcESID) && AT8(sgc, sgcVSID));
+ HOLDS(pmapTrans_places,	sizeof(struct pmapTransTab) == (1 << pmapTransShift) && AT8(pmapTransTab, pmapPAddr) &&
+ 	AT8(pmapTransTab, pmapVAddr));
+diff --git a/osfmk/ppc/hw_vm.s b/osfmk/ppc/hw_vm.s
+index c72cd98..a4249e4 100644
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -320,13 +320,13 @@ hamGotX:	mr		r3,r28						; Get the pmap to insert into
+ 			lwz		r11,lgpPcfg(r11)			; Get the page config
+ 			mfsdr1	r7							; Get the hash table base/bounds
+ 
+-			lwz		r4,pmapResidentCnt(r28)		; Get the mapped page count 
+-			lwz	r12,pmapResidentMax(r28)		; r12 = pmap->stats.resident_max
++			ld		r4,pmapResidentCnt(r28)		; Get the mapped page count 
++			ld	r12,pmapResidentMax(r28)		; r12 = pmap->stats.resident_max
+ 			addi	r4,r4,1						; Bump up the mapped page count
+-			stw		r4,pmapResidentCnt(r28)		; Set the mapped page count
+-			cmplw	r12,r4					; if pmap->stats.resident_max >= pmap->stats.resident_count
++			std		r4,pmapResidentCnt(r28)		; Set the mapped page count
++			cmpld	r12,r4					; if pmap->stats.resident_max >= pmap->stats.resident_count
+ 			bge+	hamSkipMax				;	goto hamSkipResMax
+-			stw	r4,pmapResidentMax(r28)			; pmap->stats.resident_max = pmap->stats.resident_count
++			std	r4,pmapResidentMax(r28)			; pmap->stats.resident_max = pmap->stats.resident_count
+ 			
+ hamSkipMax:		andi.	r0,r24,mpType				; Is this a normal mapping?
+ 
+@@ -783,12 +783,12 @@ hrmPysDQ32:	mr		r3,r31						; Point to the mapping
+ 			mr		r4,r31						; Point to the mapping
+ 			bl		EXT(mapRemove)				; Remove the mapping from the list			
+ 
+-			lwz		r4,pmapResidentCnt(r28)		; Get the mapped page count 
++			ld		r4,pmapResidentCnt(r28)		; Get the mapped page count 
+ 			rlwinm	r0,r20,0,mpType				; Isolate mapping type
+ 			cmplwi	cr1,r0,mpMinSpecial			; cr1_lt <- not a special mapping type
+ 			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			subi	r4,r4,1						; Drop down the mapped page count
+-			stw		r4,pmapResidentCnt(r28)		; Set the mapped page count 
++			std		r4,pmapResidentCnt(r28)		; Set the mapped page count 
+ 			bl		sxlkUnlock					; Unlock the search list
+ 
+ 			bf--	cr1_lt,hrmRetn32			; This one has no real memory associated with it so we are done...
+@@ -1117,10 +1117,10 @@ hrmBDone1:	bl		mapDrainBusy				; Go wait until mapping is unused
+ 			mr		r4,r31						; Point to the mapping
+ 			bl		EXT(mapRemove)				; Remove the mapping from the list	
+ 					
+-			lwz		r4,pmapResidentCnt(r28)		; Get the mapped page count 
++			ld		r4,pmapResidentCnt(r28)		; Get the mapped page count 
+ 			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			subi	r4,r4,1						; Drop down the mapped page count
+-			stw		r4,pmapResidentCnt(r28)		; Set the mapped page count 
++			std		r4,pmapResidentCnt(r28)		; Set the mapped page count 
+ 			bl		sxlkUnlock					; Unlock the search list
+ 		
+ 			b		hrmRetn32					; We are all done, get out...
+@@ -1204,10 +1204,10 @@ hrmPysDQ64:	mr		r3,r31						; Point to the mapping
+ 
+ 			rlwinm	r0,r20,0,mpType				; Isolate mapping type
+ 			cmplwi	cr1,r0,mpMinSpecial			; cr1_lt <- not a special mapping type
+-			lwz		r4,pmapResidentCnt(r28)		; Get the mapped page count 
++			ld		r4,pmapResidentCnt(r28)		; Get the mapped page count 
+ 			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			subi	r4,r4,1						; Drop down the mapped page count
+-			stw		r4,pmapResidentCnt(r28)		; Set the mapped page count 
++			std		r4,pmapResidentCnt(r28)		; Set the mapped page count 
+ 			bl		sxlkUnlock					; Unlock the search list
+ 		
+ 			bf--	cr1_lt,hrmRetn64			; This one has no real memory associated with it so we are done...
+@@ -1483,10 +1483,10 @@ hrmBDone2:	bl		mapDrainBusy				; Go wait until mapping is unused
+ 			mr		r4,r31						; Point to the mapping
+ 			bl		EXT(mapRemove)				; Remove the mapping from the list	
+ 					
+-			lwz		r4,pmapResidentCnt(r28)		; Get the mapped page count 
++			ld		r4,pmapResidentCnt(r28)		; Get the mapped page count 
+ 			la		r3,pmapSXlk(r28)			; Point to the pmap search lock
+ 			subi	r4,r4,1						; Drop down the mapped page count
+-			stw		r4,pmapResidentCnt(r28)		; Set the mapped page count 
++			std		r4,pmapResidentCnt(r28)		; Set the mapped page count 
+ 			bl		sxlkUnlock					; Unlock the search list
+ 		
+ 			b		hrmRetn64					; We are all done, get out...
+diff --git a/osfmk/ppc/skiplists.s b/osfmk/ppc/skiplists.s
+index 5005681..b406f97 100644
+--- a/osfmk/ppc/skiplists.s
++++ b/osfmk/ppc/skiplists.s
+@@ -780,14 +780,14 @@ mapRem32b:
+ 			.globl	EXT(mapSetLists)
+ LEXT(mapSetLists)
+             lwz		r5,pmapRandNum(r3)		; get the per-pmap counter of mapping creates
+-            lwz		r4,pmapResidentCnt(r3)	; get number of mappings in this pmap
++            ld		r4,pmapResidentCnt(r3)	; get number of mappings in this pmap
+ 			lis		r11,hi16(0xA7CBF5B9)	; Get polynomial (I just made this up...)
+ 			li		r0,-1					; get a mask of 1s
+ 			ori		r11,r11,lo16(0xA7CBF5B9)	; Get polynomial (I just made this up...)
+ 			rlwinm	r5,r5,1,0,31			; Rotate
+-			cntlzw	r7,r4					; get magnitude of pmapResidentCnt
++			cntlzd	r7,r4					; get magnitude of pmapResidentCnt
+ 			xor		r5,r5,r11				; Munge with poly
+-			srw		r7,r0,r7				; r7 <- mask for magnitude of pmapResidentCnt
++			srd		r7,r0,r7				; r7 <- mask for magnitude of pmapResidentCnt
+ 			addi	r6,r5,1					; increment pmapRandNum non-atomically
+             andc	r8,r5,r6				; get a mask for trailing zeroes in pmapRandNum
+             stw		r6,pmapRandNum(r3)		; update "random number"
+@@ -1027,7 +1027,7 @@ mslvAnyway:
+             mfsprg	r23,2					; get the feature flags
+             mtcrf	0x02,r23				; put pf64Bit where we can test it
+             lbz		r26,pmapCurLists(r20)	; get #lists that are in use
+-            lwz		r21,pmapResidentCnt(r20); get #mappings in this pmap
++            ld		r21,pmapResidentCnt(r20); get #mappings in this pmap
+             cmpwi	r26,kSkipListMaxLists	; in range?
+             bgtl--	mapVerifyDie			; pmapCurLists is too big
+             
+diff --git a/osfmk/vm/pmap.h b/osfmk/vm/pmap.h
+index 1234c5c..ecd56fa 100644
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -286,8 +286,8 @@ extern boolean_t	pmap_verify_free(ppnum_t pn);
+ /*
+  *	Statistics routines
+  */
+-extern int		(pmap_resident_count)(pmap_t pmap);
+-extern int		(pmap_resident_max)(pmap_t pmap);
++extern uint64_t		(pmap_resident_count)(pmap_t pmap);
++extern uint64_t		(pmap_resident_max)(pmap_t pmap);
+ 
+ /*
+  *	Sundry required (internal) routines
