@@ -270,7 +270,8 @@ bool org_106power_PowerNVAHCIDisk::prepare(org_106power_PowerNVAHCI *itsControll
         return false;
 
     lock = IOSimpleLockAlloc();
-    shared = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, SHARED, 4096);
+    /* one piece of real memory: a command table is longer than a page, and QEMU refuses a list of pieces that is not in one */
+    shared = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryPhysicallyContiguous, SHARED, 4096);
     sharedMap = controller->command(true);
     if (!lock || !shared || !sharedMap || sharedMap->setMemoryDescriptor(shared) != kIOReturnSuccess ||
         sharedMap->genIOVMSegments(&done, &piece, &count) != kIOReturnSuccess || count != 1 || piece.fLength != SHARED) {
