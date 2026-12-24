@@ -1,0 +1,48 @@
+An affinity set for each chip.
+THREAD_AFFINITY_POLICY was accepted and had no effect: there was one set for the whole machine, and every tag got the boot
+processor's. The sets are now the scheduler's processor sets, one for each chip, so the threads of one tag are sent to one chip and
+those of another tag to another. It stays a hint, and what the scheduler makes of it is not changed: a thread that wakes while no
+core of its chip is idle takes an idle core of another chip before a second thread of a busy one, and stays there until it blocks.
+diff --git a/osfmk/ppc/cpu_affinity.h b/osfmk/ppc/cpu_affinity.h
+index 2e0ae7c..6cd9bb4 100644
+--- a/osfmk/ppc/cpu_affinity.h
++++ b/osfmk/ppc/cpu_affinity.h
+@@ -30,22 +30,30 @@
+ #define _PPC_CPU_AFFINITY_H_
+ 
+ /*
+- * Just one hardware affinity set - the whole machine.
+- * This allows us to give the pretense that PPC supports the affinity policy
+- * SPI. The kernel will accept affinity hints but effectively ignore them. 
+- * Hence Universal Apps can use platform-independent code.
++ * A hardware affinity set is a processor set of the scheduler's: the processors of a chip, which share its caches
++ * (cpu_enter_sets(), ppc/cpu.c).  A machine whose processors are all in one set has one.  The numbers are the order in the
++ * list of sets, the boot processor's first; a set enters at the end of it and never leaves, so a number keeps its set.
+  */
+ static inline int ml_get_max_affinity_sets(void)
+ {
+-	return 1;
++	processor_set_t	pset;
++	int				count = 0;
++
++	for (pset = pset_node_root()->psets; pset != PROCESSOR_SET_NULL; pset = pset->pset_list)
++		count++;
++	return count;
+ }
+ 
+ /*
+- * Return the single processor set.
++ * Return the processor set of a number, none for a number no set has.
+  */
+-static inline processor_set_t ml_affinity_to_pset(__unused int affinity_num)
++static inline processor_set_t ml_affinity_to_pset(uint32_t affinity_num)
+ {
+-	return processor_pset(master_processor);
++	processor_set_t	pset;
++
++	for (pset = pset_node_root()->psets; pset != PROCESSOR_SET_NULL && affinity_num != 0; pset = pset->pset_list)
++		affinity_num--;
++	return pset;
+ }
+ 
+ #endif /* _I386_CPU_AFFINITY_H_ */

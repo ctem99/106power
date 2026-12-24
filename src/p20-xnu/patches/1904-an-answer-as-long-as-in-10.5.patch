@@ -1,0 +1,116 @@
+A call to the kernel whose answer has become longer since 10.5. io_service_get_state (device/device.defs) answers with the state in
+xnu-1228.15.4, and in 1504 also with the busy state and the time spent busy: 56 bytes and not 44. The library of 10.5 receives 44 and
+got MACH_RCV_TOO_LARGE: Leopard's ioreg ended with "can't obtain state". The request is the same in both.
+A message that is a call, sent and answered in one trap, now says how many bytes its sender takes as the answer. An answer that is
+larger is cut to that of 10.5 where a table in ipc_kobject.c has it: the older values come first in it. A library of 10.6 has the room
+and gets all three.
+
+--- a/osfmk/ipc/ipc_kmsg.h
++++ b/osfmk/ipc/ipc_kmsg.h
+@@ -100,6 +100,7 @@
+ 	struct ipc_kmsg *ikm_prev;
+ 	ipc_port_t ikm_prealloc;	/* port we were preallocated from */
+ 	mach_msg_size_t ikm_size;
++	mach_msg_size_t ikm_reply_room;	/* bytes the sender takes as the answer, 0: not known */
+ 	struct ipc_labelh *ikm_sender;
+ 	mach_msg_header_t *ikm_header;
+ };
+@@ -150,6 +151,7 @@
+ #define	ikm_init(kmsg, size)						\
+ MACRO_BEGIN								\
+ 	(kmsg)->ikm_size = (size);					\
++	(kmsg)->ikm_reply_room = 0;					\
+ 	(kmsg)->ikm_prealloc = IP_NULL;					\
+         (kmsg)->ikm_sender = NULL;					\
+ 	assert((kmsg)->ikm_prev = (kmsg)->ikm_next = IKM_BOGUS);	\
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -619,6 +619,7 @@
+ 			cache->avail = i;
+ 			enable_preemption();
+ 			ikm_check_init(kmsg, max_expanded_size);
++			kmsg->ikm_reply_room = 0;
+ 			ikm_set_header(kmsg, msg_and_trailer_size);
+ 			return (kmsg);
+ 		}
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -489,6 +489,16 @@
+ 
+ 		if (mr != MACH_MSG_SUCCESS)
+ 			return mr;
++
++		/*
++		 * A call: the answer comes to the port this same trap receives
++		 * from.  A caller that asks for the size of a message too large
++		 * for it (MACH_RCV_LARGE) can receive it again.
++		 */
++		if ((option & (MACH_RCV_MSG|MACH_RCV_LARGE)) == MACH_RCV_MSG &&
++		    CAST_MACH_PORT_TO_NAME(kmsg->ikm_header->msgh_local_port) == rcv_name &&
++		    rcv_size > REQUESTED_TRAILER_SIZE(option))
++			kmsg->ikm_reply_room = rcv_size - REQUESTED_TRAILER_SIZE(option);
+ 
+ 		if (option & MACH_SEND_CANCEL) {
+ 			if (notify == MACH_PORT_NULL)
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -254,8 +254,51 @@
+     }
+     printf("mig_table_max_displ = %d\n", mig_table_max_displ);
+ }
++
++/*
++ *	Answers that have become longer since 10.5: the values its libraries
++ *	know come first, and the new ones behind them.  A library of 10.5
++ *	has room for the first alone and takes no other size.
++ */
++static const struct {
++	mach_msg_id_t	id;		/* of the request */
++	mach_msg_size_t	size;		/* of the answer in 10.5 */
++} ipc_kobject_older_replies[] = {
++	{ 2856, sizeof(mig_reply_error_t) + sizeof(uint64_t) },	/* io_service_get_state: state */
++};
++
++/*
++ *	Routine:	ipc_kobject_fit_reply
++ *	Purpose:
++ *		Cut an answer the caller has no room for to that of 10.5.
++ *	Conditions:
++ *		Nothing locked.  The answer carries no rights and no memory.
++ */
++static void
++ipc_kobject_fit_reply(
++	ipc_kmsg_t		reply,
++	mach_msg_id_t		id,
++	mach_msg_size_t		room)
++{
++	mach_msg_header_t *head = reply->ikm_header;
++	unsigned int i;
+ 
++	if (room == 0 || (head->msgh_bits & MACH_MSGH_BITS_COMPLEX))
++		return;
+ 
++	/* sizes here are with the kernel's header, longer than the caller's */
++	room += head->msgh_size - ipc_kmsg_copyout_size(reply, current_map());
++	if (head->msgh_size <= room)
++		return;
++
++	for (i = 0; i < sizeof(ipc_kobject_older_replies) / sizeof(ipc_kobject_older_replies[0]); i++)
++		if (ipc_kobject_older_replies[i].id == id) {
++			if (ipc_kobject_older_replies[i].size <= room)
++				head->msgh_size = ipc_kobject_older_replies[i].size;
++			return;
++		}
++}
++
+ /*
+  *	Routine:	ipc_kobject_server
+  *	Purpose:
+@@ -337,6 +380,7 @@
+ 	{
+ 	    if (ptr) {	
+ 		(*ptr->routine)(request->ikm_header, reply->ikm_header);
++		ipc_kobject_fit_reply(reply, ptr->num, request->ikm_reply_room);
+ 		kernel_task->messages_received++;
+ 	    }
+ 	    else {
