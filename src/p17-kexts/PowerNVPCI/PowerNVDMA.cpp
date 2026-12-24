@@ -24,7 +24,6 @@
 #define super IOMapper
 OSDefineMetaClassAndStructors(org_106power_PowerNVDMA, IOMapper)
 
-#define ENDPOINT	0ULL
 #define WINDOW		0x80000000ULL			/* bus addresses of the table */
 #define TCE_SHIFT	12
 #define PAGES		((UInt32)(WINDOW >> TCE_SHIFT))
@@ -60,7 +59,7 @@ OSDefineMetaClassAndStructors(org_106power_PowerNVDMA, IOMapper)
 /* ci.s */
 extern "C" void powernv_ci_write(UInt32 high, UInt32 low, UInt32 dataHigh, UInt32 data, int size);
 
-static bool opal(UInt32 token, UInt64 arguments[8])
+bool org_106power_PowerNVDMA::opal(UInt32 token, UInt64 arguments[8])
 {
     static const OSSymbol *call;
     SInt64 result = -1;

@@ -1,0 +1,69 @@
+The stack at a static probe. The 64-bit macros lower r1 by 8 for each argument and so leave it, for every odd number of them, off
+the 16 bytes at which the handlers of exceptions want it (hw_exception.s, kernelStackUnaligned): an interrupt at the probe's nop, as
+in buf_biodone, was a panic, "Unaligned stack".
+
+--- a/osfmk/mach/ppc/sdt_isa.h
++++ b/osfmk/mach/ppc/sdt_isa.h
+@@ -282,5 +282,5 @@
+ 	asm volatile ("ld r3,0x0(%0)"							"\n\t"	\
+-	              "subi r1,r1,0x38"							"\n\t"	\
+-	              DTRACE_CALL(provider, name)						\
+-                      "addi r1,r1,0x38"								\
++	              "subi r1,r1,0x40"							"\n\t"	\
++	              DTRACE_CALL(provider, name)						\
++                      "addi r1,r1,0x40"								\
+ 	              :										\
+@@ -302,8 +302,8 @@
+ #define DTRACE_CALL3ARGS(provider, name)							\
+-	asm volatile ("subi r1,r1,0x48"							"\n\t"	\
+-	              "ld r3,0x0(%0)"							"\n\t"	\
+-	              "ld r4,0x8(%0)"							"\n\t"	\
+-	              "ld r5,0x10(%0)"							"\n\t"	\
+-	              DTRACE_CALL(provider, name)						\
+-	              "addi r1,r1,0x48"								\
++	asm volatile ("subi r1,r1,0x50"							"\n\t"	\
++	              "ld r3,0x0(%0)"							"\n\t"	\
++	              "ld r4,0x8(%0)"							"\n\t"	\
++	              "ld r5,0x10(%0)"							"\n\t"	\
++	              DTRACE_CALL(provider, name)						\
++	              "addi r1,r1,0x50"								\
+ 	              :										\
+@@ -327,10 +327,10 @@
+ #define DTRACE_CALL5ARGS(provider, name)							\
+-	asm volatile ("subi r1,r1,0x58"							"\n\t"	\
+-	              "ld r3,0x0(%0)"							"\n\t"	\
+-	              "ld r4,0x8(%0)"							"\n\t"	\
+-	              "ld r5,0x10(%0)"							"\n\t"	\
+-	              "ld r6,0x18(%0)"							"\n\t"	\
+-	              "ld r7,0x20(%0)"							"\n\t"	\
+-	              DTRACE_CALL(provider, name)						\
+-	              "addi r1,r1,0x58"								\
++	asm volatile ("subi r1,r1,0x60"							"\n\t"	\
++	              "ld r3,0x0(%0)"							"\n\t"	\
++	              "ld r4,0x8(%0)"							"\n\t"	\
++	              "ld r5,0x10(%0)"							"\n\t"	\
++	              "ld r6,0x18(%0)"							"\n\t"	\
++	              "ld r7,0x20(%0)"							"\n\t"	\
++	              DTRACE_CALL(provider, name)						\
++	              "addi r1,r1,0x60"								\
+ 	              :										\
+@@ -356,3 +356,3 @@
+ #define DTRACE_CALL7ARGS(provider, name)							\
+-	asm volatile ("subi r1,r1,0x68"							"\n\t"	\
++	asm volatile ("subi r1,r1,0x70"							"\n\t"	\
+ 	              "ld r3,0x0(%0)"							"\n\t"	\
+@@ -365,3 +365,3 @@
+ 	              DTRACE_CALL(provider, name)						\
+-	              "addi r1,r1,0x68"								\
++	              "addi r1,r1,0x70"								\
+ 	              :										\
+@@ -389,3 +389,3 @@
+ #define DTRACE_CALL9ARGS(provider, name)							\
+-	asm volatile ("subi r1,r1,0x78"							"\n\t"	\
++	asm volatile ("subi r1,r1,0x80"							"\n\t"	\
+ 	              "ld r3,0x0(%0)"							"\n\t"	\
+@@ -401,3 +401,3 @@
+ 	              DTRACE_CALL(provider, name)						\
+-	              "addi r1,r1,0x78"								\
++	              "addi r1,r1,0x80"								\
+ 	              :										\

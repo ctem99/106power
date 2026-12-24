@@ -34,7 +34,11 @@
  * the presenter of a thread and two functions for it: open, which the new thread itself calls, and send. In exchange it
  * gives the kernel's handler of signals.
  *
- * Not here: message signalled interrupts; devices' interrupts on more than one thread.
+ * Messages. On the 64-bit kernel PCI devices may send their interrupts as messages (PowerNVPCI.cpp). The handlers are then with
+ * IOPCIFamily's IOPCIMessagedInterruptController, whose vector n is the n-th number of the bridge's "ibm,opal-msi-ranges"; so such
+ * a number is no source here but handed on to it. A message is the device's own and says it once, so there is nothing to hold.
+ *
+ * Not here: messages on the 32-bit kernel; devices' interrupts on more than one thread.
  */
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -214,6 +218,9 @@ bool org_106power_PowerNVXICS::start(IOService *provider)
         IOLog("PowerNVXICS: no presenters or no memory\n");
         return false;
     }
+#ifdef __LP64__
+    findMessages();
+#endif
     /* a processor driver's controller that is there already is joined here, before the first interrupt can come */
     addNotification(gIOPublishNotification, serviceMatching("IOCPUInterruptController"), cpusPublished, this, 0);
 
@@ -344,7 +351,7 @@ bool org_106power_PowerNVXICS::vectorCanBeShared(XICSVectorNumber, IOInterruptVe
     return true;
 }
 
-/* the legacy lines of PCI, all there is until message signalled interrupts come */
+/* the legacy lines of PCI; messages have IOPCIFamily's controller */
 int org_106power_PowerNVXICS::getVectorType(XICSVectorNumber, IOInterruptVector *)
 {
     return kIOInterruptTypeLevel;
@@ -405,6 +412,66 @@ IOReturn org_106power_PowerNVXICS::callPlatformFunction(const OSSymbol *name, bo
     return kIOReturnSuccess;
 }
 
+#ifdef __LP64__
+/* ---- messages ---------------------------------------------------------------------------------------------------------- */
+
+#define OPAL_PCI_MSI_EOI	63		/* skiboot include/opal-api.h */
+
+void org_106power_PowerNVXICS::findMessages(void)
+{
+    IORegistryIterator *nodes = IORegistryIterator::iterateOver(gIODTPlane, kIORegistryIterateRecursively);
+    IORegistryEntry *node;
+    const UInt32 *range, *id;
+    UInt32 rangeCells, idCells;
+
+    while (nodes && bridgeCount < kMaxBridges && (node = nodes->getNextObject())) {
+        range = cells(node, "ibm,opal-msi-ranges", &rangeCells);
+        id = cells(node, "ibm,opal-phbid", &idCells);
+        if (rangeCells < 2 || idCells < 2)
+            continue;
+        messages[bridgeCount].first = range[0];
+        messages[bridgeCount].count = range[1];
+        messages[bridgeCount++].bridge = (UInt64)id[0] << 32 | id[1];
+    }
+    if (nodes)
+        nodes->release();
+    opalCall = OSSymbol::withCStringNoCopy("ml_opal_call");
+    /* it comes with the first device that can send messages, before that device's driver */
+    addNotification(gIOPublishNotification, serviceMatching("IOPCIMessagedInterruptController"), messagedPublished, this, 0);
+}
+
+bool org_106power_PowerNVXICS::messagedPublished(void *target, void *, IOService *service)
+{
+    org_106power_PowerNVXICS *self = (org_106power_PowerNVXICS *)target;
+    IOInterruptController *controller = OSDynamicCast(IOInterruptController, service);
+
+    if (controller && !self->messaged) {
+        controller->retain();
+        self->messaged = controller;
+    }
+    return true;
+}
+
+/* false when the number is no message's. The bridge sends a message's interrupt again only when it is told of the end of this one,
+   and then does so by itself when the device has sent another meanwhile */
+bool org_106power_PowerNVXICS::handleMessage(UInt32 number)
+{
+    UInt32 i;
+    SInt64 result;
+
+    for (i = 0; i < bridgeCount && number - messages[i].first >= messages[i].count; i++)
+        ;
+    if (i == bridgeCount)
+        return false;
+    if (messaged)
+        messaged->handleInterrupt(0, 0, (int)(number - messages[i].first));
+    sync();
+    UInt64 arguments[8] = { messages[i].bridge, number };
+    getPlatform()->callPlatformFunction(opalCall, false, (void *)OPAL_PCI_MSI_EOI, arguments, &result, 0);
+    return true;
+}
+#endif
+
 /* ---- an interrupt ------------------------------------------------------------------------------------------------------ */
 
 /* one a call: when another waits, the thread is interrupted again as soon as this one is done */
@@ -428,6 +495,12 @@ IOReturn org_106power_PowerNVXICS::handleInterrupt(void *, IOService *, int)
         return kIOReturnSuccess;
     }
     if ((place = find(number)) < 0) {
+#ifdef __LP64__
+        if (handleMessage(number)) {
+            powernv_ci_write(at->high, at->low + ICP_XIRR, 0, xirr, 4);
+            return kIOReturnSuccess;
+        }
+#endif
         /* left taken for good, so that it cannot stop the machine */
         powernv_ci_write(at->high, at->low + ICP_XIRR, 0, CPPR(xirr), 1);
         IOLog("PowerNVXICS: interrupt 0x%lx, which no node of the tree names\n", (unsigned long)number);
