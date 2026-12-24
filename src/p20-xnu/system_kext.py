@@ -7,8 +7,8 @@ usage: system_kext.py -o <folder> [-x <name> ...] <source of xnu> <kernel>
 libkern/c++/OSKext.cpp refuses com.apple.kernel.* on LP64), each with its symbol set, and <plug-in>.missing, the names its lists
 have and the kernel has not. -x is one more name for Unsupported.kext: a symbol of a test.
 
-The lists of xnu-1504.15.3 are config/<plug-in>.exports for every processor and one more for each processor; for ppc64 there is
-Private.ppc64.exports and Unsupported.ppc64.exports of the patches alone. A C++ name says the width of its arguments, so that those of ppc and of x86_64 are both taken, and of all of them what the
+The lists of xnu-1504.15.3 are config/<plug-in>.exports for every processor and one more for each processor; for ppc64 there are
+IOKit.ppc64.exports, Private.ppc64.exports and Unsupported.ppc64.exports of the patches alone. A C++ name says the width of its arguments, so that those of ppc and of x86_64 are both taken, and of all of them what the
 kernel has. Apple's kextsymboltool puts the short header of a 32-bit file before every processor but x86_64, which the loader of a
 64-bit kernel refuses; the file is made here. A name without its kernel's symbol therefore fails no build: it stands in <plug-in>.missing, and a kext that needs it
 is refused by the kernel's loader by name.

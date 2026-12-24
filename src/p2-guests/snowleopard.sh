@@ -1,6 +1,6 @@
 #!/bin/bash
 # P2: makes work/p2-guests/snowleopard-<build>.qcow2, the guest with an Apple Snow Leopard build for PowerPC on mac99.
-#   usage: snowleopard.sh <build>            10A96
+#   usage: snowleopard.sh <build>            10A96 or 10A190
 # 1. Apple's system: a Leopard 10.5.8 guest that reaches no other machine gets a blank 40 GB disk and the build's DVD, makes
 #    the disk an Apple partition map with one Journaled HFS+ volume and installs the DVD's packages on it, unchanged, with
 #    /usr/sbin/installer; each file of the packages' bills of materials is compared with the volume. The commands are in
@@ -8,15 +8,16 @@
 #    used again when it is there, as this takes hours.
 # 2. The adapted parts: the drivers of a G4 Mac that the build lacks (src/p2-snowleopard/parts.tsv), made there from Apple's
 #    published source or by changing the binary, and made now when work/p2-snowleopard/<build>/ has them not. A Leopard guest
-#    puts them into the volume beside the build's own kexts, blesses the volume with the build's own BootX, and makes the
-#    Leopard guest's `user`, with its password and ssh key, a user of it: Remote Login on, Setup Assistant done.
+#    puts them into the volume beside the build's own kexts, blesses the volume with the build's own BootX, or, as 10A190 has
+#    none, with the one src/p2-snowleopard/bootx.sh makes from Apple's source, and makes the Leopard guest's `user`, with its
+#    password and ssh key, a user of it: Remote Login on, Setup Assistant done.
 # 3. The new system starts for the first time, in the same way as the guest will be used, and makes its caches; its power,
 #    screen saver and Software Update settings are made as the Leopard guest's, and it is shut down when Spotlight's index
 #    is done.
 # 4. The disk becomes one read-only file, whose sha256 is printed; it belongs in src/p2-guests/images.sha256, which
 #    tests/p2/snowleopard.sh reads. Beside it lies snowleopard-<build>.adapted.txt, a line per adapted part, tab-separated:
-#    its place in /System/Library/Extensions, its way ("source" with tag, commit and patches, or "binary" with the changes),
-#    its version, the sha256 of its binary.
+#    its place in /System/Library/Extensions, or from / on for one that is no kext, its way ("source" with tag, commit and
+#    patches, or "binary" with the changes), its version, the sha256 of its binary.
 # No file of a Leopard system goes into the volume, except the account's own records.
 # Records runs/P2/snowleopard-<build>-system/<UTC time>/ (update.txt, installer.txt, compare.txt) and
 # runs/P2/snowleopard-<build>-parts/<UTC time>/ (update.txt, parts.txt, adapted.txt) and
@@ -26,13 +27,18 @@
 source "$(dirname "$0")/leopard.sh"
 
 build=${1:-}
+bootx=  # the folder of the BootX that is put in, when the build has none
 case $build in
   10A96)
     disc=/Volumes/osport/resources/os/install/macosx/MacOSX-10.6-10A96/10.6_snowleopard_DP_10A96_clientdvd.iso
     disc_name="/Volumes/Mac OS X Install DVD" ;;
-  *) echo "usage: $0 10A96" >&2; exit 2 ;;
+  10A190)
+    disc=/Volumes/osport/resources/os/install/macosx/MacOSX-10.6-10A190/10.6_snowleopard_10a190_clientdvd.iso
+    disc_name="/Volumes/Mac OS X Install DVD"
+    bootx=$main/work/p2-snowleopard/BootX ;;
+  *) echo "usage: $0 10A96|10A190" >&2; exit 2 ;;
 esac
-[ $# -eq 1 ] || { echo "usage: $0 10A96" >&2; exit 2; }
+[ $# -eq 1 ] || { echo "usage: $0 10A96|10A190" >&2; exit 2; }
 image=$images/snowleopard-$build.qcow2
 system=$images/overlays/snowleopard-$build-system.qcow2
 parts=$main/work/p2-snowleopard/$build
@@ -98,6 +104,22 @@ collect() {
         "$(openssl dgst -sha256 -r "$(dirname "$info")/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$info")" | cut -d' ' -f1)"
     fi
   done > "$1/adapted.txt"
+  [ -z "$bootx" ] || collect_bootx "$1"
+}
+
+# collect_bootx <folder>: the built BootX as <folder>/bootx.bootinfo, and its line in <folder>/adapted.txt
+collect_bootx() {
+  local patch sum names=
+  [ -s "$bootx/bootx.bootinfo" ] || "$adapt/bootx.sh" -o "$bootx" > /dev/null || die "BootX is not built"
+  for patch in "$adapt"/patches/bootx/*.patch; do
+    sum=$(openssl dgst -sha256 -r "$patch" | cut -d' ' -f1)
+    grep -qF "/$(basename "$patch") sha256 $sum" "$bootx/sources.txt" || die "$bootx is made without $(basename "$patch") as it is now"
+    names="$names $(basename "$patch")"
+  done
+  cp "$bootx/bootx.bootinfo" "$1/bootx.bootinfo"
+  awk -v OFS='\t' -v names="${names# }" -v sum="$(openssl dgst -sha256 -r "$1/bootx.bootinfo" | cut -d' ' -f1)" \
+    '$2 ~ /^BootX-/ { print "/usr/standalone/ppc/bootx.bootinfo", "source " $2 " " $3 ", patches: " names, substr($2, 7), sum }' \
+    "$bootx/sources.txt" >> "$1/adapted.txt"
 }
 
 # changes <kext>: the changes applepmu.py makes to the binary, said by itself, in one line
