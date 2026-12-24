@@ -12,7 +12,8 @@
 #         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
 #         drivers of src/p20-xnu/drivers.sh, on the card bochs-display unless --card names another. It has a
-#         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image
+#         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image; a
+#         disk that is there is not changed: kexts newer than it come with a fresh one
 # stop    shuts Mac OS X down, which ends QEMU: what "Shut Down" in the guest's Apple menu does too. --now ends QEMU at once, as
 #         if the plug were pulled: for a guest that does not answer
 # ssh     a shell in the guest, or one command
@@ -129,7 +130,7 @@ layer=$("$here/layer.sh" "$folder/layer.txt" 8>&-) || fail "no firmware"
 python3 -I "$root/src/p6-firmware/bundle.py" -o "$tmp/bundle" --drivers "$drivers" "$kernel" > "$tmp/bundle.txt" || fail "no bundle"
 mv -f "$tmp/bundle" "$folder/bundle"
 if [ ! -e "$disk" ]; then
-  base=$("$here/disk.sh" ${bits:+--kernel64} 8>&-) || fail "no disk"
+  base=$("$here/disk.sh" ${bits:+--kernel64 "$tmp/kexts"} 8>&-) || fail "no disk"
   "$install/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$base" "$tmp/disk"
   mv -n "$tmp/disk" "$disk"
 fi
