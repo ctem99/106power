@@ -1,0 +1,338 @@
+The read-write locks try before they sleep.
+A thread that found a read-write lock held slept at once: the eight waits of lck_rw_lock_exclusive, lck_rw_lock_shared and
+lck_rw_lock_shared_to_exclusive, in their plain form and in the one that keeps statistics, turned lock_wait_time[1] times, and that
+is 0 in Apple's source.  They now last up to MutexSpin (10 microseconds, boot argument mtxspin), the time a mutex is tried for, as
+Intel's kernel of the same tag does (lck_rw_deadline_for_spin, osfmk/i386/locks_i386.c), and still at low priority.
+
+The lock is not tried when threads sleep on it already, when as many threads read it as processors run (Intel compares with the
+processors there are; here one can be stopped), when only one processor runs, or with mtxspin=0.  The deadline is taken from the
+time base, so a thread that is preempted while it tries, or moved from a processor that stops, tries no longer than that.
+Intel's case of a lock that may not sleep does not exist here: lock_init panics for one.
+diff --git a/osfmk/ppc/locks.h b/osfmk/ppc/locks.h
+index 098a383..83fd035 100644
+--- a/osfmk/ppc/locks.h
++++ b/osfmk/ppc/locks.h
+@@ -38,6 +38,7 @@
+ #ifdef	MACH_KERNEL_PRIVATE
+ 
+ extern	unsigned int	LcksOpts;
++extern	unsigned int	MutexSpin;			/* How long a lock is tried before the thread sleeps */
+ 
+ #define enaLkDeb		0x00000001	/* Request debug in default attribute */
+ #define enaLkStat		0x00000002	/* Request statistic in default attribute */
+diff --git a/osfmk/ppc/locks_ppc.c b/osfmk/ppc/locks_ppc.c
+index d0593ed..2479665 100644
+--- a/osfmk/ppc/locks_ppc.c
++++ b/osfmk/ppc/locks_ppc.c
+@@ -112,8 +112,6 @@
+ 
+ #define	ANY_LOCK_DEBUG	(USLOCK_DEBUG || LOCK_DEBUG || MUTEX_DEBUG)
+ 
+-unsigned int lock_wait_time[2] = { (unsigned int)-1, 0 } ;
+-
+ /* Forwards */
+ 
+ 
+@@ -974,6 +972,42 @@ lck_rw_try_lock(
+ 
+ 
+ 
++/*
++ *	Until when a thread that finds a read-write lock held tries before it sleeps: for MutexSpin, like a mutex, and as
++ *	osfmk/i386/locks_i386.c does it.  0, not at all, when threads sleep on the lock already, since they have tried for as long
++ *	in vain, or when its holders cannot all run beside this thread.  Every lock here may sleep: lock_init takes no other.
++ */
++static inline uint64_t
++lck_rw_deadline_for_spin(
++	lck_rw_t	*lck)
++{
++	unsigned int	holders = lck->lck_rw_shared_cnt != 0 ? lck->lck_rw_shared_cnt : 1;
++
++	if (MutexSpin == 0 || lck->lck_rw_waiting || holders >= processor_avail_count)
++		return (0);
++	return (mach_absolute_time() + MutexSpin);
++}
++
++/*
++ *	Tries while the lock is held and its time is not over.  Comes and goes with the interlock taken, so what the caller finds
++ *	then is certain; between, the interlock is free and preemption and interruptions are as they were before it was taken.
++ *	When another thread is quicker to take a lock seen free, the rest of the time is used too.
++ */
++#define	LCK_RW_TRY_WHILE(lck, held)									\
++MACRO_BEGIN													\
++	uint64_t	deadline = lck_rw_deadline_for_spin(lck);					\
++													\
++	while ((held) && mach_absolute_time() < deadline) {						\
++		lck_rw_ilk_unlock(lck);									\
++		cpu_wait_begin();									\
++		while ((held) && mach_absolute_time() < deadline)					\
++			continue;									\
++		cpu_wait_end();										\
++		lck_rw_ilk_lock(lck);									\
++	}												\
++MACRO_END
++
++
+ /*
+  *      Routine:        lck_rw_lock_exclusive_gen
+  */
+@@ -981,7 +1015,6 @@ void
+ lck_rw_lock_exclusive_gen(
+ 	lck_rw_t	*lck)
+ {
+-	int	   i;
+ 	wait_result_t	res;
+ #if	CONFIG_DTRACE
+ 	uint64_t wait_interval = 0;
+@@ -1008,15 +1041,7 @@ lck_rw_lock_exclusive_gen(
+ 		}
+ #endif
+ 
+-		i = lock_wait_time[1];
+-		if (i != 0) {
+-			lck_rw_ilk_unlock(lck);
+-			cpu_wait_begin();
+-			while (--i != 0 && lck->lck_rw_want_excl)
+-				continue;
+-			cpu_wait_end();
+-			lck_rw_ilk_lock(lck);
+-		}
++		LCK_RW_TRY_WHILE(lck, lck->lck_rw_want_excl);
+ 
+ 		if (lck->lck_rw_want_excl) {
+ 			lck->lck_rw_waiting = TRUE;
+@@ -1038,10 +1063,8 @@ lck_rw_lock_exclusive_gen(
+ 
+ 	while ((lck->lck_rw_shared_cnt != 0) || lck->lck_rw_want_upgrade) {
+ 
+-		i = lock_wait_time[1];
+-
+ 		KERNEL_DEBUG(MACHDBG_CODE(DBG_MACH_LOCKS, LCK_RW_LCK_EXCLUSIVE1_CODE) | DBG_FUNC_START,
+-			     (int)lck, lck->lck_rw_shared_cnt, lck->lck_rw_want_upgrade, i, 0);
++			     (int)lck, lck->lck_rw_shared_cnt, lck->lck_rw_want_upgrade, MutexSpin, 0);
+ #if	CONFIG_DTRACE
+ 		if ((lockstat_probemap[LS_LCK_RW_LOCK_EXCL_SPIN] || lockstat_probemap[LS_LCK_RW_LOCK_EXCL_BLOCK]) && wait_interval == 0) {
+ 			wait_interval = mach_absolute_time();
+@@ -1050,15 +1073,8 @@ lck_rw_lock_exclusive_gen(
+ 		}
+ #endif
+ 
+-		if (i != 0) {
+-			lck_rw_ilk_unlock(lck);
+-			cpu_wait_begin();
+-			while (--i != 0 && (lck->lck_rw_shared_cnt != 0 ||
+-					    lck->lck_rw_want_upgrade))
+-				continue;
+-			cpu_wait_end();
+-			lck_rw_ilk_lock(lck);
+-		}
++		LCK_RW_TRY_WHILE(lck, lck->lck_rw_shared_cnt != 0 ||
++				 lck->lck_rw_want_upgrade);
+ 
+ 		if (lck->lck_rw_shared_cnt != 0 || lck->lck_rw_want_upgrade) {
+ 			lck->lck_rw_waiting = TRUE;
+@@ -1160,7 +1176,6 @@ void
+ lck_rw_lock_shared_gen(
+ 	lck_rw_t	*lck)
+ {
+-	int		i;
+ 	wait_result_t      res;
+ #if	CONFIG_DTRACE
+ 	uint64_t wait_interval = 0;
+@@ -1175,10 +1190,8 @@ lck_rw_lock_shared_gen(
+ 
+ 	while ((lck->lck_rw_want_excl || lck->lck_rw_want_upgrade) &&
+ 	        ((lck->lck_rw_shared_cnt == 0) || (lck->lck_rw_priv_excl))) {
+-		i = lock_wait_time[1];
+-
+ 		KERNEL_DEBUG(MACHDBG_CODE(DBG_MACH_LOCKS, LCK_RW_LCK_SHARED_CODE) | DBG_FUNC_START,
+-			     (int)lck, lck->lck_rw_want_excl, lck->lck_rw_want_upgrade, i, 0);
++			     (int)lck, lck->lck_rw_want_excl, lck->lck_rw_want_upgrade, MutexSpin, 0);
+ #if	CONFIG_DTRACE
+ 		if ((lockstat_probemap[LS_LCK_RW_LOCK_SHARED_SPIN] || lockstat_probemap[LS_LCK_RW_LOCK_SHARED_BLOCK]) && wait_interval == 0) {
+ 			wait_interval = mach_absolute_time();
+@@ -1187,16 +1200,8 @@ lck_rw_lock_shared_gen(
+ 		}
+ #endif
+ 
+-		if (i != 0) {
+-			lck_rw_ilk_unlock(lck);
+-			cpu_wait_begin();
+-			while (--i != 0 && 
+-			       (lck->lck_rw_want_excl || lck->lck_rw_want_upgrade) &&
+-			       ((lck->lck_rw_shared_cnt == 0) || (lck->lck_rw_priv_excl)))
+-				continue;
+-			cpu_wait_end();
+-			lck_rw_ilk_lock(lck);
+-		}
++		LCK_RW_TRY_WHILE(lck, (lck->lck_rw_want_excl || lck->lck_rw_want_upgrade) &&
++				 ((lck->lck_rw_shared_cnt == 0) || (lck->lck_rw_priv_excl)));
+ 
+ 		if ((lck->lck_rw_want_excl || lck->lck_rw_want_upgrade) &&
+ 		    ((lck->lck_rw_shared_cnt == 0) || (lck->lck_rw_priv_excl))) {
+@@ -1248,7 +1253,6 @@ boolean_t
+ lck_rw_lock_shared_to_exclusive_gen(
+ 	lck_rw_t	*lck)
+ {
+-	int	    i;
+ 	boolean_t	    do_wakeup = FALSE;
+ 	wait_result_t      res;
+ #if	CONFIG_DTRACE
+@@ -1289,10 +1293,8 @@ lck_rw_lock_shared_to_exclusive_gen(
+ 	lck->lck_rw_want_upgrade = TRUE;
+ 
+ 	while (lck->lck_rw_shared_cnt != 0) {
+-		i = lock_wait_time[1];
+-
+ 		KERNEL_DEBUG(MACHDBG_CODE(DBG_MACH_LOCKS, LCK_RW_LCK_SH_TO_EX1_CODE) | DBG_FUNC_START,
+-			     (int)lck, lck->lck_rw_shared_cnt, i, 0, 0);
++			     (int)lck, lck->lck_rw_shared_cnt, MutexSpin, 0, 0);
+ 
+ #if	CONFIG_DTRACE
+ 		readers_at_sleep = lck->lck_rw_shared_cnt;
+@@ -1302,14 +1304,7 @@ lck_rw_lock_shared_to_exclusive_gen(
+ 			wait_interval = (unsigned) -1;
+ 		}
+ #endif
+-		if (i != 0) {
+-			lck_rw_ilk_unlock(lck);
+-			cpu_wait_begin();
+-			while (--i != 0 && lck->lck_rw_shared_cnt != 0)
+-				continue;
+-			cpu_wait_end();
+-			lck_rw_ilk_lock(lck);
+-		}
++		LCK_RW_TRY_WHILE(lck, lck->lck_rw_shared_cnt != 0);
+ 
+ 		if (lck->lck_rw_shared_cnt != 0) {
+ 			lck->lck_rw_waiting = TRUE;
+@@ -1478,7 +1473,6 @@ lck_rw_lock_exclusive_ext(
+ 	lck_rw_ext_t	*lck,
+ 	lck_rw_t	*rlck)
+ {
+-	int				i;
+ 	wait_result_t	res;
+ 	boolean_t		lock_miss = FALSE;
+ 	boolean_t		lock_wait = FALSE;
+@@ -1523,15 +1517,7 @@ lck_rw_lock_exclusive_ext(
+ 		}
+ #endif
+ 
+-		i = lock_wait_time[1];
+-		if (i != 0) {
+-			lck_rw_ilk_unlock(&lck->lck_rw);
+-			cpu_wait_begin();
+-			while (--i != 0 && lck->lck_rw.lck_rw_want_excl)
+-				continue;
+-			cpu_wait_end();
+-			lck_rw_ilk_lock(&lck->lck_rw);
+-		}
++		LCK_RW_TRY_WHILE(&lck->lck_rw, lck->lck_rw.lck_rw_want_excl);
+ 
+ 		if (lck->lck_rw.lck_rw_want_excl) {
+ 			lck->lck_rw.lck_rw_waiting = TRUE;
+@@ -1556,10 +1542,8 @@ lck_rw_lock_exclusive_ext(
+ 	/* Wait for readers (and upgrades) to finish */
+ 
+ 	while ((lck->lck_rw.lck_rw_shared_cnt != 0) || lck->lck_rw.lck_rw_want_upgrade) {
+-		i = lock_wait_time[1];
+-
+ 		KERNEL_DEBUG(MACHDBG_CODE(DBG_MACH_LOCKS, LCK_RW_LCK_EXCLUSIVE1_CODE) | DBG_FUNC_START,
+-			     (int)rlck, lck->lck_rw.lck_rw_shared_cnt, lck->lck_rw.lck_rw_want_upgrade, i, 0);
++			     (int)rlck, lck->lck_rw.lck_rw_shared_cnt, lck->lck_rw.lck_rw_want_upgrade, MutexSpin, 0);
+ #if	CONFIG_DTRACE
+ 		if ((lockstat_probemap[LS_LCK_RW_LOCK_EXCL_SPIN] || lockstat_probemap[LS_LCK_RW_LOCK_EXCL_BLOCK]) && wait_interval == 0) {
+ 			wait_interval = mach_absolute_time();
+@@ -1573,15 +1557,8 @@ lck_rw_lock_exclusive_ext(
+ 			lck->lck_rw_grp->lck_grp_stat.lck_grp_rw_stat.lck_grp_rw_miss_cnt++;
+ 		}
+ 
+-		if (i != 0) {
+-			lck_rw_ilk_unlock(&lck->lck_rw);
+-			cpu_wait_begin();
+-			while (--i != 0 && (lck->lck_rw.lck_rw_shared_cnt != 0 ||
+-					    lck->lck_rw.lck_rw_want_upgrade))
+-				continue;
+-			cpu_wait_end();
+-			lck_rw_ilk_lock(&lck->lck_rw);
+-		}
++		LCK_RW_TRY_WHILE(&lck->lck_rw, lck->lck_rw.lck_rw_shared_cnt != 0 ||
++				 lck->lck_rw.lck_rw_want_upgrade);
+ 
+ 		if (lck->lck_rw.lck_rw_shared_cnt != 0 || lck->lck_rw.lck_rw_want_upgrade) {
+ 			lck->lck_rw.lck_rw_waiting = TRUE;
+@@ -1710,7 +1687,6 @@ lck_rw_lock_shared_ext(
+ 	lck_rw_ext_t	*lck,
+ 	lck_rw_t	*rlck)
+ {
+-	int				i;
+ 	wait_result_t	res;
+ 	boolean_t		lock_miss = FALSE;
+ 	boolean_t		lock_wait = FALSE;
+@@ -1735,10 +1711,8 @@ lck_rw_lock_shared_ext(
+ 
+ 	while ((lck->lck_rw.lck_rw_want_excl || lck->lck_rw.lck_rw_want_upgrade) &&
+ 	       ((lck->lck_rw.lck_rw_shared_cnt == 0) || (lck->lck_rw.lck_rw_priv_excl))) {
+-		i = lock_wait_time[1];
+-
+ 		KERNEL_DEBUG(MACHDBG_CODE(DBG_MACH_LOCKS, LCK_RW_LCK_SHARED_CODE) | DBG_FUNC_START,
+-			     (int)rlck, lck->lck_rw.lck_rw_want_excl, lck->lck_rw.lck_rw_want_upgrade, i, 0);
++			     (int)rlck, lck->lck_rw.lck_rw_want_excl, lck->lck_rw.lck_rw_want_upgrade, MutexSpin, 0);
+ #if	CONFIG_DTRACE
+ 		if ((lockstat_probemap[LS_LCK_RW_LOCK_SHARED_SPIN] || lockstat_probemap[LS_LCK_RW_LOCK_SHARED_BLOCK]) && wait_interval == 0) {
+ 			wait_interval = mach_absolute_time();
+@@ -1752,16 +1726,8 @@ lck_rw_lock_shared_ext(
+ 			lck->lck_rw_grp->lck_grp_stat.lck_grp_rw_stat.lck_grp_rw_miss_cnt++;
+ 		}
+ 
+-		if (i != 0) {
+-			lck_rw_ilk_unlock(&lck->lck_rw);
+-			cpu_wait_begin();
+-			while (--i != 0 && 
+-			       (lck->lck_rw.lck_rw_want_excl || lck->lck_rw.lck_rw_want_upgrade) &&
+-	       		       ((lck->lck_rw.lck_rw_shared_cnt == 0) || (lck->lck_rw.lck_rw_priv_excl)))
+-				continue;
+-			cpu_wait_end();
+-			lck_rw_ilk_lock(&lck->lck_rw);
+-		}
++		LCK_RW_TRY_WHILE(&lck->lck_rw, (lck->lck_rw.lck_rw_want_excl || lck->lck_rw.lck_rw_want_upgrade) &&
++				 ((lck->lck_rw.lck_rw_shared_cnt == 0) || (lck->lck_rw.lck_rw_priv_excl)));
+ 
+ 		if ((lck->lck_rw.lck_rw_want_excl || lck->lck_rw.lck_rw_want_upgrade)  &&
+ 		   ((lck->lck_rw.lck_rw_shared_cnt == 0) || (lck->lck_rw.lck_rw_priv_excl))) {
+@@ -1818,7 +1784,6 @@ lck_rw_lock_shared_to_exclusive_ext(
+ 	lck_rw_ext_t	*lck,
+ 	lck_rw_t	*rlck)
+ {
+-	int	    i;
+ 	boolean_t	    do_wakeup = FALSE;
+ 	wait_result_t      res;
+ 	boolean_t		lock_miss = FALSE;
+@@ -1871,10 +1836,8 @@ lck_rw_lock_shared_to_exclusive_ext(
+ 	lck->lck_rw.lck_rw_want_upgrade = TRUE;
+ 
+ 	while (lck->lck_rw.lck_rw_shared_cnt != 0) {
+-		i = lock_wait_time[1];
+-
+ 		KERNEL_DEBUG(MACHDBG_CODE(DBG_MACH_LOCKS, LCK_RW_LCK_SH_TO_EX1_CODE) | DBG_FUNC_START,
+-			     (int)rlck, lck->lck_rw.lck_rw_shared_cnt, i, 0, 0);
++			     (int)rlck, lck->lck_rw.lck_rw_shared_cnt, MutexSpin, 0, 0);
+ 
+ 		if (lock_stat && !lock_miss) {
+ 			lock_miss = TRUE;
+@@ -1888,14 +1851,7 @@ lck_rw_lock_shared_to_exclusive_ext(
+ 		}
+ #endif
+ 
+-		if (i != 0) {
+-			lck_rw_ilk_unlock(&lck->lck_rw);
+-			cpu_wait_begin();
+-			while (--i != 0 && lck->lck_rw.lck_rw_shared_cnt != 0)
+-				continue;
+-			cpu_wait_end();
+-			lck_rw_ilk_lock(&lck->lck_rw);
+-		}
++		LCK_RW_TRY_WHILE(&lck->lck_rw, lck->lck_rw.lck_rw_shared_cnt != 0);
+ 
+ 		if (lck->lck_rw.lck_rw_shared_cnt != 0) {
+ 			lck->lck_rw.lck_rw_waiting = TRUE;
