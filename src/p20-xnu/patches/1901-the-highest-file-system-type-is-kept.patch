@@ -1,0 +1,14 @@
+The highest type number of a file system, which vfs.generic.maxtypenum names. vfs_fsadd() lowered it to the number after that of
+the file system it added: after cd9660, type 14, it was 15, and a program's getvfsbyname() found neither hfs, type 17, nor devfs.
+
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -1161,7 +1161,7 @@
+ 	
+ 	*handle = vfstable_add(newvfstbl);
+ 
+-	if (newvfstbl->vfc_typenum <= maxvfsconf )
++	if (newvfstbl->vfc_typenum >= maxvfsconf )
+ 			maxvfsconf = newvfstbl->vfc_typenum + 1;
+ 
+ 	if (newvfstbl->vfc_vfsops->vfs_init) {
