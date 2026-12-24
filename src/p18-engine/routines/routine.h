@@ -5,7 +5,9 @@
 //   - called by frame::call: a function of its arguments. By frame::call_with_state: the state block comes first and holds
 //     the whole state, rip being the instruction.
 //   - guest memory only through load<T>, store<T> and assembly with P18_MAPPED, so that a fault there finds the state.
+//     load and store keep x86's order as the program's option has it; assembly calls before_load, before_store itself.
 #pragma once
+#include "order.h"
 #include "state.h"
 
 namespace p18 {
@@ -29,7 +31,22 @@ template <class T> inline T turned(T v) {         // between a number and how it
         return T(__builtin_bswap64(v));
 }
 
+extern "C" const order p18_order;                     // the translator's option, a constant once a routine is linked in
+
+inline void before_load() {
+    if (p18_order == order::barrier)
+        asm volatile("lwsync" : : : "memory");
+    else if (p18_order == order::barrier_strict)
+        asm volatile("sync" : : : "memory");
+}
+
+inline void before_store() {
+    if (p18_order != order::sao)
+        asm volatile("lwsync" : : : "memory");
+}
+
 template <class T> inline T load(u64 at) {
+    before_load();
     u64 v;
     if constexpr (sizeof(T) == 1)
         asm volatile("1:\tlbzx %0,0,%1" P18_MAPPED("1b") : "=r"(v) : "r"(at) : "memory");
@@ -43,6 +60,7 @@ template <class T> inline T load(u64 at) {
 }
 
 template <class T> inline void store(u64 at, T value) {
+    before_store();
     u64 v = turned(value);
     if constexpr (sizeof(T) == 1)
         asm volatile("1:\tstbx %0,0,%1" P18_MAPPED("1b") : : "r"(v), "r"(at) : "memory");
