@@ -1,0 +1,46 @@
+The architecture of the running kernel is asked of the kernel, also on 10.5: the I/O registry of xnu-1504 names it, while
+hw.cputype names the processor as 32-bit programs see it.
+
+diff --git a/IOKitUser/kext.subproj/OSKext.c b/IOKitUser/kext.subproj/OSKext.c
+index 277abb0..7b63c2c 100644
+--- a/IOKitUser/kext.subproj/OSKext.c
++++ b/IOKitUser/kext.subproj/OSKext.c
+@@ -1132,7 +1132,6 @@ const NXArchInfo * OSKextGetRunningKernelArchitecture(void)
+      * XXX: This needs to be a runtime check and do the right thing based on
+      * XXX: current OS (maybe check registry and fall back to cputype)?
+      */
+-#if defined(MAC_OS_X_VERSION_10_6) && MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_6
+     ioRegRoot = IORegistryGetRootEntry(kIOMasterPortDefault);
+     if (ioRegRoot == IO_OBJECT_NULL) {
+         goto finish;
+@@ -1152,18 +1151,6 @@ const NXArchInfo * OSKextGetRunningKernelArchitecture(void)
+ 
+         goto finish;
+     }
+-#else
+-    size_t size;
+-    
+-    size = sizeof(kernelCPUType);
+-    if (sysctlbyname("hw.cputype", &kernelCPUType, &size, NULL, 0) != 0) {
+-        goto finish;
+-    }
+-    size = sizeof(kernelCPUSubtype);
+-    if (sysctlbyname("hw.cpusubtype", &kernelCPUSubtype, &size, NULL, 0) != 0) {
+-        goto finish;
+-    }
+-#endif
+ 
+     result = NXGetArchInfoFromCpuType(kernelCPUType, kernelCPUSubtype);
+     if (result) {
+@@ -1173,11 +1160,9 @@ const NXArchInfo * OSKextGetRunningKernelArchitecture(void)
+     }
+ 
+ finish:
+-#if defined(MAC_OS_X_VERSION_10_6) && MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_10_6
+     if (ioRegRoot) {
+         IOObjectRelease(ioRegRoot);
+     }
+-#endif
+     if (!result) {
+         OSKextLog(/* kext */ NULL,
+             kOSKextLogErrorLevel |

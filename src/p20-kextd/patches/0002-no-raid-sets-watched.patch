@@ -1,0 +1,27 @@
+No RAID set is watched: its boot caches are not kextd's to keep here (volumes.c).
+
+diff --git a/kext_tools/kextd_main.c b/kext_tools/kextd_main.c
+index ffe7d37..eb93b08 100644
+--- a/kext_tools/kextd_main.c
++++ b/kext_tools/kextd_main.c
+@@ -627,20 +627,6 @@ ExitStatus setUpServer(KextdArgs * toolArgs)
+     CFRunLoopAddSource(CFRunLoopGetCurrent(), sSignalRunLoopSource,
+         kCFRunLoopDefaultMode);
+ 
+-   /* Watch for RAID changes so we can forcibly update their boot partitions.
+-    */
+-    CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(),
+-        NULL, // const void *observer
+-        updateRAIDSet,
+-        CFSTR(kAppleRAIDNotificationSetChanged),
+-        NULL, // const void *object
+-        CFNotificationSuspensionBehaviorHold);
+-    kernelResult = AppleRAIDEnableNotifications();
+-    if (kernelResult != KERN_SUCCESS) {
+-        OSKextLog(/* kext */ NULL, kOSKextLogErrorLevel | kOSKextLogGeneralFlag,
+-            "Failed to register for RAID notifications.");
+-    }
+-
+ #ifndef NO_CFUserNotification
+     result = startMonitoringConsoleUser(toolArgs, &sourcePriority);
+     if (result != EX_OK) {
