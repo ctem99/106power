@@ -1,0 +1,81 @@
+Mac OS X 10.5's cddafs.util (cddafs-230.0.5), a 32-bit program, passes the arguments of a mount in another structure than that of
+cddafs-243.0.2: the number of tracks is a byte, the sizes come before the pointers, and these have 32 bits. Both are taken; the first
+byte tells them apart.
+
+--- a/AppleCDDAFileSystemDefines.h
++++ b/AppleCDDAFileSystemDefines.h
+@@ -313,7 +313,27 @@
+ 
+ 
+ #if KERNEL
++
++//-----------------------------------------------------------------------------
++//	AppleCDDAArguments105 - The arguments as the 32-bit cddafs.util of
++//							Mac OS X 10.5 passes them (cddafs-230.0.5). Its
++//							first byte is the number of tracks; that of the
++//							structure above is 0, since the number is <= 99.
++//-----------------------------------------------------------------------------
++
++struct AppleCDDAArguments105
++{
++	UInt8			numTracks;
++	UInt32			nameDataSize;
++	UInt32			nameData;		// Pointers of 32 bits
++	UInt32			xmlFileSize;
++	UInt32			xmlData;
++	UInt32			fileType;
++	UInt32			fileCreator;
++};
++typedef struct AppleCDDAArguments105 AppleCDDAArguments105;
+ 
++
+ //-----------------------------------------------------------------------------
+ //	AppleCDDANodeInfo - 	Structure used to store node information
+ //-----------------------------------------------------------------------------
+--- a/AppleCDDAFileSystemVFSOps.c
++++ b/AppleCDDAFileSystemVFSOps.c
+@@ -120,6 +120,8 @@
+ 	void *					xmlData			= NULL;
+ 	int						error			= 0;
+ 	AppleCDDAArguments		cddaArgs;
++	AppleCDDAArguments105	cddaArgs105;
++	UInt8					firstByte		= 0;
+ 	struct timeval			now;
+ 	struct timespec			timespec;
+ 	
+@@ -134,7 +136,34 @@
+ 	DebugAssert ( ( mountPtr != NULL ) );
+ 	DebugAssert ( ( context != NULL ) );
+ 	
+-	error = copyin ( data, ( caddr_t ) &cddaArgs, sizeof ( cddaArgs ) );
++	error = copyin ( data, ( caddr_t ) &firstByte, sizeof ( firstByte ) );
++	if ( ( error == 0 ) && ( firstByte != 0 ) )
++	{
++		
++		// The 32-bit program of Mac OS X 10.5
++		error = copyin ( data, ( caddr_t ) &cddaArgs105, sizeof ( cddaArgs105 ) );
++		if ( error == 0 )
++		{
++			
++			cddaArgs.numTracks		= cddaArgs105.numTracks;
++			cddaArgs.nameData		= cddaArgs105.nameData;
++			cddaArgs.nameDataSize	= cddaArgs105.nameDataSize;
++			cddaArgs.xmlData		= cddaArgs105.xmlData;
++			cddaArgs.xmlFileSize	= cddaArgs105.xmlFileSize;
++			cddaArgs.fileType		= cddaArgs105.fileType;
++			cddaArgs.fileCreator	= cddaArgs105.fileCreator;
++			
++		}
++		
++	}
++	
++	else if ( error == 0 )
++	{
++		
++		error = copyin ( data, ( caddr_t ) &cddaArgs, sizeof ( cddaArgs ) );
++		
++	}
++	
+ 	if ( error != 0 )
+ 	{
+ 		
