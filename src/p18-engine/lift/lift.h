@@ -92,6 +92,8 @@ public:
 
     // Guest memory: 8, 16, 32, 64 bits as a number, 128 as <2 x i64> like an XMM register. No alignment is asked or tested.
     value guest_load(value at, u32 bits);
+    // 128 bits that all processors see read at one time, `at` being a multiple of 16. The other one may be two of 64.
+    value guest_load_whole(value at);
     void guest_store(value at, value v);
     // The barriers x86's order asks for are put before them where the option `order` has them; a family adds none.
     value guest_exchange(value at, value v); // locked, with full barriers, at any alignment; gives what was there
