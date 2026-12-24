@@ -1,0 +1,240 @@
+An extension whose program is not for the running kernel is refused: its personalities do not reach the kernel, and kextd
+says what it refuses, for which architectures that is, and whether the kernel runs a driver of that name.
+
+diff --git a/kext_tools/kextd_personalities.c b/kext_tools/kextd_personalities.c
+index 201bf25..54ae09f 100644
+--- a/kext_tools/kextd_personalities.c
++++ b/kext_tools/kextd_personalities.c
+@@ -47,6 +47,16 @@ OSReturn sendCachedPersonalitiesToKernel(
+     CFURLRef           folderURL,
+     const NXArchInfo * arch);
+ 
++static CFDictionaryRef copyRefusal(OSKextRef aKext);
++static void logRefusals(
++    CFArrayRef         refusals,
++    const char       * folderPath,
++    const NXArchInfo * arch);
++
++#define kRefusedCacheName  "KextsRefused"
++#define kRefusedPathKey    "Path"
++#define kRefusedArchsKey   "Architectures"
++
+ /*******************************************************************************
+ *******************************************************************************/
+ OSReturn sendPersonalitiesToKernel(void)
+@@ -87,6 +97,8 @@ OSReturn sendDirectoryPersonaltiesToKernel(
+     char              directoryPath[PATH_MAX] = "";
+     CFArrayRef        kexts                   = NULL;  // must release
+     CFMutableArrayRef authenticKexts          = NULL;  // must release
++    CFMutableArrayRef refusals                = NULL;  // must release
++    CFArrayRef        cachedRefusals          = NULL;  // must release
+     CFIndex    count, i;
+ 
+     if (!CFURLGetFileSystemRepresentation(directoryURL,
+@@ -96,18 +108,30 @@ OSReturn sendDirectoryPersonaltiesToKernel(
+         goto finish;
+     }
+ 
++   /* The caches count as one: without the list of refused kexts the
++    * personalities are gathered again.
++    */
++    if (!_OSKextReadCache(directoryURL, CFSTR(kRefusedCacheName), arch,
++        _kOSKextCacheFormatCFXML, /* parseXML? */ true,
++        (CFPropertyListRef *)&cachedRefusals)) {
++
++        goto read_kexts;
++    }
++
+    /* Note that we are going to finish on success here! If we
+     * sent personalities we are done.
+     * sendCachedPersonalitiesToKernel() logs a msg on failure.
+     */
+     result = sendCachedPersonalitiesToKernel(directoryURL, arch);
+     if (result == kOSReturnSuccess) {
++        logRefusals(cachedRefusals, directoryPath, arch);
+         goto finish;
+     }
+     // not sure we should try to rebuild the cache if the send to kernel fails
+     // sendCachedPersonalitiesToKernel logged a msg
+     // do not goto finish, try to send from kexts
+ 
++read_kexts:
+    /* If we didn't send from cache, send from the kexts. This will cause
+     * lots of I/O.
+     */
+@@ -119,7 +143,8 @@ OSReturn sendDirectoryPersonaltiesToKernel(
+         goto finish;
+     }
+ 
+-    if (!createCFMutableArray(&authenticKexts, &kCFTypeArrayCallBacks)) {
++    if (!createCFMutableArray(&authenticKexts, &kCFTypeArrayCallBacks) ||
++        !createCFMutableArray(&refusals, &kCFTypeArrayCallBacks)) {
+         OSKextLogMemError();
+         goto finish;
+     }
+@@ -132,10 +157,26 @@ OSReturn sendDirectoryPersonaltiesToKernel(
+     count = CFArrayGetCount(kexts);
+     for (i = 0; i < count; i++) {
+         OSKextRef aKext = (OSKextRef)CFArrayGetValueAtIndex(kexts, i);
++        CFDictionaryRef refusal = NULL;  // must release
++
++       /* A kext whose program is not for the running kernel cannot be loaded.
++        * Its personalities stay out of the catalogue: a device that matched
++        * one would wait for a driver that never comes.
++        */
++        if (!OSKextSupportsArchitecture(aKext, arch)) {
++            if (!OSKextIsKernelComponent(aKext) &&
++                (refusal = copyRefusal(aKext))) {
++
++                CFArrayAppendValue(refusals, refusal);
++                CFRelease(refusal);
++            }
++            continue;
++        }
+         if (OSKextIsAuthentic(aKext)) {
+             CFArrayAppendValue(authenticKexts, aKext);
+         }
+     }
++    logRefusals(refusals, directoryPath, arch);
+ 
+     result = OSKextSendPersonalitiesOfKextsToKernel(authenticKexts);
+     if (result != kOSReturnSuccess) {
+@@ -148,14 +189,138 @@ OSReturn sendDirectoryPersonaltiesToKernel(
+     */
+     writePersonalitiesCache(authenticKexts, /* arch */ gKernelArchInfo,
+         directoryURL);
++    _OSKextWriteCache(refusals, directoryURL, CFSTR(kRefusedCacheName),
++        gKernelArchInfo, _kOSKextCacheFormatCFXML);
+ 
+ finish:
++    SAFE_RELEASE(refusals);
++    SAFE_RELEASE(cachedRefusals);
+     SAFE_RELEASE(kexts);
+     SAFE_RELEASE(authenticKexts);
+ 
+     return result;
+ }
+ 
++/*******************************************************************************
++* What is told of a kext that is refused: its identifier and version, where it
++* lies and the architectures its program is for.
++*******************************************************************************/
++static CFDictionaryRef copyRefusal(OSKextRef aKext)
++{
++    CFMutableDictionaryRef result    = NULL;
++    CFMutableStringRef     archNames = NULL;  // must release
++    const NXArchInfo    ** archs     = NULL;  // must free
++    CFStringRef            path      = NULL;  // must release
++    CFTypeRef              value     = NULL;  // do not release
++    int                    i;
++
++    archNames = CFStringCreateMutable(kCFAllocatorDefault, 0);
++    result = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    if (!archNames || !result) {
++        OSKextLogMemError();
++        SAFE_RELEASE_NULL(result);
++        goto finish;
++    }
++
++    archs = OSKextCopyArchitectures(aKext);
++    for (i = 0; archs && archs[i]; i++) {
++        CFStringAppendFormat(archNames, NULL, CFSTR("%s%s"),
++            i ? ", " : "", archs[i]->name);
++    }
++    CFDictionarySetValue(result, CFSTR(kRefusedArchsKey), archNames);
++
++    if ((value = OSKextGetIdentifier(aKext))) {
++        CFDictionarySetValue(result, kCFBundleIdentifierKey, value);
++    }
++    value = OSKextGetValueForInfoDictionaryKey(aKext, kCFBundleVersionKey);
++    if (value) {
++        CFDictionarySetValue(result, kCFBundleVersionKey, value);
++    }
++    if (OSKextGetURL(aKext) &&
++        (path = CFURLCopyFileSystemPath(OSKextGetURL(aKext),
++        kCFURLPOSIXPathStyle))) {
++
++        CFDictionarySetValue(result, CFSTR(kRefusedPathKey), path);
++    }
++
++finish:
++    SAFE_RELEASE(path);
++    SAFE_RELEASE(archNames);
++    SAFE_FREE(archs);
++    return result;
++}
++
++/*******************************************************************************
++* Say which kexts are refused and why, and whether the kernel already runs a
++* driver of the same name of its own.
++*******************************************************************************/
++static void logRefusals(
++    CFArrayRef         refusals,
++    const char       * folderPath,
++    const NXArchInfo * arch)
++{
++    CFArrayRef             loadedInfo = NULL;  // must release
++    CFMutableDictionaryRef loaded     = NULL;  // must release
++    CFIndex                count, i;
++
++    if (!refusals || CFGetTypeID(refusals) != CFArrayGetTypeID() ||
++        !(count = CFArrayGetCount(refusals))) {
++
++        goto finish;
++    }
++
++    loaded = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    loadedInfo = OSKextCreateLoadedKextInfo(NULL);
++    for (i = 0; loaded && loadedInfo && i < CFArrayGetCount(loadedInfo); i++) {
++        CFDictionaryRef info    = CFArrayGetValueAtIndex(loadedInfo, i);
++        CFTypeRef       name    = CFDictionaryGetValue(info,
++            kCFBundleIdentifierKey);
++        CFTypeRef       version = CFDictionaryGetValue(info,
++            kCFBundleVersionKey);
++
++        if (name && version) {
++            CFDictionarySetValue(loaded, name, version);
++        }
++    }
++
++    OSKextLog(/* kext */ NULL,
++        kOSKextLogWarningLevel | kOSKextLogGeneralFlag,
++        "%d extensions of %s are refused: their programs are not for this "
++        "kernel, which is %s.", (int)count, folderPath, arch->name);
++
++    for (i = 0; i < count; i++) {
++        CFDictionaryRef refusal = CFArrayGetValueAtIndex(refusals, i);
++        CFTypeRef       name    = CFDictionaryGetValue(refusal,
++            kCFBundleIdentifierKey);
++        CFTypeRef       own     = (loaded && name) ?
++            CFDictionaryGetValue(loaded, name) : NULL;
++        CFStringRef     line    = NULL;  // must release
++        char          * cString = NULL;  // must free
++
++        line = CFStringCreateWithFormat(kCFAllocatorDefault, NULL,
++            CFSTR("Refused %@ %@ (%@): for %@ only; the kernel runs %@%@."),
++            name, CFDictionaryGetValue(refusal, kCFBundleVersionKey),
++            CFDictionaryGetValue(refusal, CFSTR(kRefusedPathKey)),
++            CFDictionaryGetValue(refusal, CFSTR(kRefusedArchsKey)),
++            own ? CFSTR("its own, version ") : CFSTR("none"),
++            own ? own : CFSTR(""));
++        cString = line ? createUTF8CStringForCFString(line) : NULL;
++        if (cString) {
++            OSKextLog(/* kext */ NULL,
++                kOSKextLogWarningLevel | kOSKextLogGeneralFlag, "%s", cString);
++        }
++        SAFE_FREE(cString);
++        SAFE_RELEASE(line);
++    }
++
++finish:
++    SAFE_RELEASE(loadedInfo);
++    SAFE_RELEASE(loaded);
++    return;
++}
++
+ /*******************************************************************************
+ *******************************************************************************/
+ OSReturn sendCachedPersonalitiesToKernel(

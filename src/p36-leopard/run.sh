@@ -2,7 +2,7 @@
 # Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
 # with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window.
 #
-#   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--kernel <mach_kernel>] [--card <card>] [--folder <folder>]
+#   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--kernel <kernel>] [--card <card>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
 #   src/p36-leopard/run.sh status [--folder <folder>]
@@ -10,6 +10,9 @@
 # start   returns once the kernel starts; the guest runs on in the background, and its desktop comes one to three minutes
 #         later. The network leads to this Mac's end of the ssh connection only. --no-window: the same machine without a window.
 #         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws
+#         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
+#         drivers of src/p20-xnu/drivers.sh, on the card bochs-display, for there is no 64-bit driver of the Radeon 9700. It has a
+#         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image
 # stop    shuts Mac OS X down, which ends QEMU: what "Shut Down" in the guest's Apple menu does too. --now ends QEMU at once, as
 #         if the plug were pulled: for a guest that does not answer
 # ssh     a shell in the guest, or one command
@@ -20,8 +23,9 @@
 #                   QEMU's when it is not there
 #   serial.txt      what the firmware said at the last start      machine.json   QEMU's process and the ssh port, a free one each time
 #   lock, qmp       held and served by the QEMU that runs: a second start on the same disk is refused
-#   bundle          kernel and drivers, made afresh at each start: src/p6-xnu/build.sh patched (or --kernel), drivers.sh --desktop
+#   bundle          kernel and drivers, made afresh at each start: src/p6-xnu/build.sh patched and drivers.sh --desktop, or as --kernel says
 # FAST_INSTALL=<folder>   another QEMU than the project's, work/p16-qemu/<architecture>/install
+# P20_KERNEL=<folder>     where the 64-bit kernel is built: work/p20-xnu/kernel, or kernel-<name> for a worktree, when not given
 # Exits 0 when it is done; 1 when not, or when status finds no guest running; 2 on a usage error. ssh gives the command's status.
 set -euo pipefail
 
@@ -33,9 +37,9 @@ root=$(cd "$here/../.." && pwd)
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
 login=$main/work/p2-guests/ssh
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
-folder=$main/work/p36/leopard
+folder=''
 
-action=start window=1 memory=16G kernel='' card=ati-radeon-9700 now=''
+action=start window=1 memory=16G kernel='' card='' now=''
 case ${1:-} in start | stop | ssh | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
@@ -51,6 +55,10 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+bits=''
+[ "$kernel" != 64 ] || bits=64 kernel=''
+folder=${folder:-$main/work/p36/leopard$bits}
+[ -n "$bits" ] && card=${card:-bochs-display} || card=${card:-ati-radeon-9700}
 
 value() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$folder/machine.json" "$1"; }
 runs() { [ -e "$folder/lock" ] && ! /usr/bin/lockf -s -k -t 0 "$folder/lock" /usr/bin/true 2> /dev/null; }
@@ -105,13 +113,23 @@ trap 'exit 1' INT TERM
 # what is built must not hold the lock: 8 is closed for it
 echo "leopard: preparing kernel, drivers and firmware" >&2
 rm -f "$folder/machine.json" "$folder/qmp"
-[ -n "$kernel" ] || kernel=$("$root/src/p6-xnu/build.sh" patched 8>&-)/mach_kernel || fail "no kernel"
+drivers=$tmp/drivers net=(-device xio3130-downstream,id=d4,bus=up,addr=3,chassis=4,slot=4 -device e1000-82545em,netdev=n0,bus=d4,addr=0)
+if [ -n "$bits" ]; then
+  name=kernel
+  [ "$root" = "$main" ] || name=kernel-$(basename "$root")
+  build=$(XNU_BUILD_KERNEL=1 XNU_BUILD_DIR=${P20_KERNEL:-$main/work/p20-xnu/$name} "$root/src/p20-xnu/build.sh" 8>&-) || fail "no kernel"
+  kernel=$build/xnu-1504.15.3.obj/RELEASE_PPC/mach_kernel
+  drivers=$("$root/src/p20-xnu/drivers.sh" "$build" "$kernel" "$tmp/kexts" 8>&-) || fail "no driver package"
+  net=(-device e1000e,netdev=n0,bus=pcie.1,addr=0)
+else
+  [ -n "$kernel" ] || kernel=$("$root/src/p6-xnu/build.sh" patched 8>&-)/mach_kernel || fail "no kernel"
+  "$here/drivers.sh" --desktop "$drivers" > "$tmp/drivers.txt" 8>&- || fail "no driver package"
+fi
 layer=$("$here/layer.sh" "$folder/layer.txt" 8>&-) || fail "no firmware"
-"$here/drivers.sh" --desktop "$tmp/drivers" > "$tmp/drivers.txt" 8>&- || fail "no driver package"
-python3 -I "$root/src/p6-firmware/bundle.py" -o "$tmp/bundle" --drivers "$tmp/drivers" "$kernel" > "$tmp/bundle.txt" || fail "no bundle"
+python3 -I "$root/src/p6-firmware/bundle.py" -o "$tmp/bundle" --drivers "$drivers" "$kernel" > "$tmp/bundle.txt" || fail "no bundle"
 mv -f "$tmp/bundle" "$folder/bundle"
 if [ ! -e "$disk" ]; then
-  base=$("$here/disk.sh" 8>&-) || fail "no disk"
+  base=$("$here/disk.sh" ${bits:+--kernel64} 8>&-) || fail "no disk"
   "$install/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$base" "$tmp/disk"
   mv -n "$tmp/disk" "$disk"
 fi
@@ -138,7 +156,7 @@ python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on
   -drive "file=${folder//,/,,}/nvram.pnor,format=raw,if=mtd" \
   -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=3,slot=3 -device pci-ohci,id=usb0,bus=d3,addr=0 \
   -device usb-kbd,bus=usb0.0,port=1 -device usb-tablet,bus=usb0.0,port=2,edge-inset=15 \
-  -device xio3130-downstream,id=d4,bus=up,addr=3,chassis=4,slot=4 -device e1000-82545em,netdev=n0,bus=d4,addr=0 \
+  "${net[@]}" \
   -netdev "user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:$P36_PORT-:22" -qmp "unix:${folder//,/,,}/qmp,server=on,wait=off" \
   -display "$display" -serial stdio -monitor none ||
   { tail -5 "$folder/serial.txt" >&2; fail "the kernel was not started: $folder/serial.txt"; }
