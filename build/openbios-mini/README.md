@@ -53,7 +53,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0030` | PCI host bridges, their devices and a display device (`pci.c`): bus numbers, base addresses and bridge windows, which skiboot leaves unset on `powernv8`, and the nodes `/pciex`, `/pciex/pci` and those of the devices |
 | `patches/powernv/0031` | DMA and interrupts of PCI devices: one endpoint for each bridge, with a DMA window that shows all RAM at equal bus addresses, and the four legacy interrupts of the bridge routed to the thread that starts the kernel. The kernel starts with LPCR[LPES] = 1, by which external interrupts use SRR0 and SRR1 |
 | `patches/powernv/0040` | Room for 64 reserved ranges, where the entry table held eight. A running skiboot, with a HOMER image per chip and its allocations per memory node, reports more. The list lies in `.data`; the entry table, version 3, gives its address and room |
-| `patches/powernv/0041` | `reg` of `/memory` holds 4 TiB, before 512 GiB; memory that has no room is named on the console |
+| `patches/powernv/0041` | `reg` of `/memory` holds 4 TiB, before 512 GiB; memory that has no room is named on the console. `0150` removes the limit |
 | `patches/powernv/0070` | OPAL's clock, `/ibm,opal/rtc`, as skiboot describes it. `src/p17-kexts/PowerNVClock` reads and sets the date through it |
 | `patches/powernv/0080` | The window of the PCI bridge is not moved when a start before a restart has moved it already. QEMU otherwise loses the window, and the restart ends in a checkstop |
 | `patches/powernv/0090` | OPAL's NVRAM, `/ibm,opal/nvram`, as skiboot describes it, and under QEMU with the empty property `os-may-write`. `src/p17-kexts/PowerNVNVRAM` keeps Mac OS X's variables in a partition of its own there, and writes only where the node has that property |
@@ -61,6 +61,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0110` | A 64-bit kernel gets all memory: its banks and the ranges in use in `/chosen/powernv,memory` (`handover.c`, `handover.h`), driver package, disk image and frame buffer at the top of memory; see [Start of a kernel](#start-of-a-kernel). The list of reserved ranges has no fixed length: the entry table, version 4, gives the address of a list that the payload makes |
 | `patches/powernv/0120` | A 64-bit kernel gets the whole address of the display's frame buffer, also where the window of its bridge lies above 4 GiB; see [Start of a kernel](#start-of-a-kernel) |
 | `patches/powernv/0130` | The node of every Ethernet card has the empty property `built-in`. Mac OS X counts only such a card as its own and makes the machine's UUID, `IOPlatformUUID`, from its address |
+| `patches/powernv/0150` | Memory without a limit, and its slots. The root has two size cells, where a G5 has one, so `reg` of `/memory` has one entry for each range of skiboot's memory nodes, and `reg` of the other children of the root is as long as skiboot's. `/memory` has `ram-layout-architecture`, `bank-sizes` and `slot-names`, from which System Profiler shows the slots: one for each memory module that skiboot found, with its place, size, kind, part number and serial number. If skiboot names no modules, as under QEMU, each memory node is one slot |
 
 Not taken from the branches for the G5:
 

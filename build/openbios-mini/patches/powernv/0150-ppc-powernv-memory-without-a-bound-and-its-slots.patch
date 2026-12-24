@@ -1,0 +1,489 @@
+From: 106power <106power@local>
+Date: Thu, 24 Dec 2026 21:30:00 +0300
+Subject: [PATCH 150] ppc/powernv: memory without a bound, and its slots
+
+The root counts a size in two cells, so reg of /memory has one entry for each
+range of skiboot's memory nodes, as large as it is, and reg of every other
+root child one for each of skiboot's. Before, a size had one cell: ranges
+were cut into pieces of 2 GiB, and the reg of a root child other than /memory
+held 64 of them.
+
+/memory names its slots, from which System Profiler of Mac OS X shows the
+memory: ram-layout-architecture 2, bank-sizes and slot-names, with a slot for
+each memory module in skiboot's tree, its size and place, and in dimm-types,
+dimm-part-number and dimm-serial-number what skiboot knows of it. Where
+skiboot names no modules, as on QEMU, each memory node is a slot.
+---
+--- a/arch/ppc/powernv/macosx.c
++++ b/arch/ppc/powernv/macosx.c
+@@ -504,6 +504,8 @@
+ };
+ 
+ #define MAX_BANKS	64
++/* where the 32-bit page numbers of boot_args end */
++#define BOOT_ARGS_END	(1ULL << 44)
+ 
+ /* takes [start, end) out of the n banks, in whole pages; the new count */
+ static int
+@@ -592,7 +594,7 @@
+ }
+ 
+ /*
+- * The RAM a kernel may have, its number of banks: the RAM of /memory reg (two address cells and one size cell,
++ * The RAM a kernel may have, its number of banks: the RAM of /memory reg (two address cells and two size cells,
+  * in address order, tree970.c), banks that touch joined (BootX-81 main.c
+  * lines 984-995). Left out are the ranges of the entry table (skiboot, its
+  * tree, the payload), OpenBIOS, which a kernel that returns comes back to,
+@@ -611,16 +613,23 @@
+     int len, n = 0, i;
+ 
+     reg = (const uint32_t *)get_property(find_dev("/memory"), "reg", &len);
+-    for (; reg && len >= 12; reg += 3, len -= 12) {
++    for (; reg && len >= 16; reg += 4, len -= 16) {
+         uint64_t start = ((uint64_t)reg[0] << 32) | reg[1];
++        uint64_t size = ((uint64_t)reg[2] << 32) | reg[3];
+ 
+-        if (!reg[2])
++        if (!size)
+             continue;
++        if (start + size > BOOT_ARGS_END) {
++            printk("macosx: bank left out: memory from 16 TiB on\n");
++            if (start >= BOOT_ARGS_END)
++                break;
++            size = BOOT_ARGS_END - start;
++        }
+         if (n && b[n - 1].end == start) {
+-            b[n - 1].end += reg[2];
++            b[n - 1].end += size;
+         } else if (n < MAX_BANKS) {
+             b[n].start = start;
+-            b[n++].end = start + reg[2];
++            b[n++].end = start + size;
+         }
+     }
+     for (i = 0; i < (int)powernv_table.nr_reserved; i++)
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -110,8 +110,8 @@
+  * are the platform name, PowerMac7,2 for this ROM's machine
+  * (Macintosh_CPUs-G5/PowerMacG5_Aug03 "Computer Identification": "the
+  * value of the model property is PowerMac7,2"), then MacRISC4 and Power
+- * Macintosh; two address cells and one size cell; clock-frequency the
+- * bus clock. name "device-tree" and device_type "bootrom" are tree.fs's.
++ * Macintosh; two address cells, and two size cells where a G5 has one, for
++ * sizes of 4 GiB and more; clock-frequency the bus clock. name "device-tree" and device_type "bootrom" are tree.fs's.
+  */
+ void
+ powernv_tree970_root(void)
+@@ -123,7 +123,7 @@
+     set_property(root, "model", "PowerMac7,2", sizeof("PowerMac7,2"));
+     set_property(root, "compatible", compatible, sizeof(compatible));
+     set_int_property(root, "#address-cells", 2);
+-    set_int_property(root, "#size-cells", 1);
++    set_int_property(root, "#size-cells", 2);
+     if (bus)
+         set_int_property(root, "clock-frequency", bus);
+     else
+@@ -350,137 +350,308 @@
+     printk("tree970: %d CPU node(s), boot thread PIR 0x%x\n", n, boot_pir);
+ }
+ 
+-/* append one bank of the 970-class /memory reg: two address cells, one
+-   size cell (Part2.of 112166-112211, encode-2ints and encode-int); only
+-   count its pieces when reg is NULL */
+-static int
+-add_bank(uint32_t *reg, int n, int max, uint64_t base, uint64_t size)
++/* one entry of a root child's reg: two address cells and two size cells */
++#define REG_CELLS		4
++
++static void
++put_reg(uint32_t *reg, uint64_t base, uint64_t size)
+ {
+-    /* pieces of at most 2 GiB: a size fits the one size cell */
+-    while (size && n < max) {
+-        uint64_t piece = size > 0x80000000ULL ? 0x80000000ULL : size;
++    reg[0] = base >> 32;
++    reg[1] = (uint32_t)base;
++    reg[2] = size >> 32;
++    reg[3] = (uint32_t)size;
++}
+ 
+-        if (reg) {
+-            reg[3 * n] = base >> 32;
+-            reg[3 * n + 1] = (uint32_t)base;
+-            reg[3 * n + 2] = (uint32_t)piece;
+-        }
+-        n++;
+-        base += piece;
+-        size -= piece;
+-    }
+-    if (size)
+-        printk("tree970: no room for memory from 0x%x%08x on, 0x%x%08x bytes\n",
+-               (uint32_t)(base >> 32), (uint32_t)base,
+-               (uint32_t)(size >> 32), (uint32_t)size);
+-    return n;
++static uint64_t
++reg_base(const uint32_t *reg)
++{
++    return ((uint64_t)reg[0] << 32) | reg[1];
+ }
+ 
+ /*
+- * /memory (Part2.of 35238-35250: name and device_type memory; reg made by
+- * make-memory-"reg" with two address cells and one size cell) with the
+- * RAM of skiboot's memory nodes: every (address, size) pair of the reg of
+- * each root child with device_type "memory", in skiboot's root cells, in
+- * address order. Without a tree, the entry table's ram_size from 0. This
+- * writes them to reg, or only counts them when reg is NULL.
++ * reg of a root child of skiboot's tree with the 970-class root's cells, an
++ * entry for each of skiboot's, as large as it is there. Writes them to reg
++ * unless that is NULL; their number.
+  */
+ static int
+-memory_pieces(const void *fdt, uint32_t *reg, int max)
++root_reg(const void *fdt, int node, uint32_t *reg)
+ {
+     uint32_t ac = 2, sc = 2;
+-    int root, m, len, n = 0;
+     const unsigned char *p;
++    int root = pnv_fdt_root(fdt), len, n = 0;
+ 
+-    if (fdt) {
+-        root = pnv_fdt_root(fdt);
+-        pnv_fdt_u32(fdt, root, "#address-cells", &ac);
+-        pnv_fdt_u32(fdt, root, "#size-cells", &sc);
+-        for (m = pnv_fdt_first_child(fdt, root); m >= 0 && ac <= 2 && sc <= 2;
+-             m = pnv_fdt_next_sibling(fdt, m)) {
+-            if (!pnv_fdt_streq(fdt, m, "device_type", "memory") ||
+-                !(p = pnv_fdt_prop(fdt, m, "reg", &len)))
+-                continue;
+-            for (; len >= (int)(4 * (ac + sc)); len -= 4 * (ac + sc),
+-                 p += 4 * (ac + sc))
+-                n = add_bank(reg, n, max, pnv_fdt_cells(p, ac),
+-                             pnv_fdt_cells(p + 4 * ac, sc));
+-        }
+-    }
+-    if (!n) {
+-        if (!reg)
+-            printk("tree970: no memory in a skiboot tree, ram_size from 0\n");
+-        n = add_bank(reg, 0, max, 0, powernv_table.ram_size);
++    pnv_fdt_u32(fdt, root, "#address-cells", &ac);
++    pnv_fdt_u32(fdt, root, "#size-cells", &sc);
++    p = pnv_fdt_prop(fdt, node, "reg", &len);
++    if (!p || ac > 2 || sc > 2 || ac + sc == 0)
++        return 0;
++    for (; len >= (int)(4 * (ac + sc)); len -= 4 * (ac + sc),
++         p += 4 * (ac + sc), n++)
++        if (reg)
++            put_reg(reg + REG_CELLS * n, pnv_fdt_cells(p, ac),
++                    pnv_fdt_cells(p + 4 * ac, sc));
++    return n;
++}
++
++/* skiboot's memory node after m, a root child with device_type "memory", or
++   the first when m is -1; -1 past the last */
++static int
++next_memory(const void *fdt, int m)
++{
++    m = m < 0 ? pnv_fdt_first_child(fdt, pnv_fdt_root(fdt))
++              : pnv_fdt_next_sibling(fdt, m);
++    while (m >= 0 && !pnv_fdt_streq(fdt, m, "device_type", "memory"))
++        m = pnv_fdt_next_sibling(fdt, m);
++    return m;
++}
++
++/*
++ * The memory slots. Mac OS X's System Profiler takes them from /memory:
++ * with ram-layout-architecture 2 it adds up two banks of bank-sizes, each of
++ * the root's #size-cells, for a slot; slot-names has a mask of the slots in
++ * four bytes, then their names; dimm-types, dimm-part-number and
++ * dimm-serial-number have a text for each slot. Without them it takes every
++ * second word of reg for the size of a slot.
++ */
++
++/* the memory modules skiboot found, nodes ms-dimm@<number> anywhere below
++   node (hdata/memory.c vpd_add_ram_area, 298; hdata/vpd.c 135), into list
++   from entry n on unless it is NULL; the number of entries then */
++static int
++find_modules(const void *fdt, int node, int *list, int n)
++{
++    int c;
++
++    for (c = pnv_fdt_first_child(fdt, node); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c)) {
++        if (!strncmp(pnv_fdt_name(fdt, c), "ms-dimm@", 8)) {
++            if (list)
++                list[n] = c;
++            n++;
++        }
++        n = find_modules(fdt, c, list, n);
+     }
+     return n;
+ }
+ 
++/* bytes of a module, "size" a decimal string in MB (hdata/memory.c
++   add_size_to_ram_area, 281), or of a memory node; 0 when not known */
++static uint64_t
++slot_size(const void *fdt, int node, int module)
++{
++    uint64_t size = 0;
++    uint32_t *reg;
++    const char *s;
++    int len, n;
++
++    if (module) {
++        s = pnv_fdt_prop(fdt, node, "size", &len);
++        for (; s && len > 0 && *s >= '0' && *s <= '9'; s++, len--)
++            size = size * 10 + (*s - '0');
++        return size << 20;
++    }
++    n = root_reg(fdt, node, NULL);
++    if (!n || !(reg = malloc(n * 4 * REG_CELLS)))
++        return 0;
++    root_reg(fdt, node, reg);
++    while (n--)
++        size += ((uint64_t)reg[REG_CELLS * n + 2] << 32) |
++                reg[REG_CELLS * n + 3];
++    free(reg);
++    return size;
++}
++
++/* the name of a slot: where the module sits, the end of ibm,loc-code
++   without the enclosure's number before it (P1-C16 of
++   U78C9.001.<number>-P1-C16), else the node's name */
++static const char *
++slot_name(const void *fdt, int node)
++{
++    int len, i;
++    const char *s = pnv_fdt_prop(fdt, node, "ibm,loc-code", &len);
++
++    if (s && len > 0 && !s[len - 1])
++        for (i = len - 3; i > 0; i--)
++            if (s[i - 1] == '-' && s[i] == 'P' && s[i + 1] >= '0' &&
++                s[i + 1] <= '9')
++                return s + i;
++    return pnv_fdt_name(fdt, node);
++}
++
++/* a module's text for one of the lists, "" when skiboot has none */
++static const char *
++module_text(const void *fdt, int node, const char *from)
++{
++    int len, i;
++    const char *s = pnv_fdt_prop(fdt, node, from, &len);
++
++    if (!s || len <= 0 || s[len - 1])
++        return "";
++    /* the kind of module, "16GB CDIMM"; some have another text there */
++    if (!strcmp(from, "description")) {
++        for (i = 0; s[i] && strncmp(s + i, "DIMM", 4); i++)
++            ;
++        if (!s[i])
++            return "";
++    }
++    return s;
++}
++
++/* the property name of /memory, a text for each slot: the modules' property
++   from, or the slots' names after their mask when from is NULL. System
++   Profiler splits a list at commas, and shows one with other than printable
++   characters, or with nothing but empty texts, as a number: no comma goes
++   in, and no list of which nothing is known. */
++static void
++slot_texts(phandle_t memory, const void *fdt, const int *slots, int n,
++           const char *name, const char *from)
++{
++    uint32_t mask = n < 32 ? (1U << n) - 1 : 0xffffffff;
++    const char *s;
++    char *list = NULL;
++    int pass, i, len = 0, known = 0;
++
++    /* counted first, then written */
++    for (pass = 0; pass < 2; pass++) {
++        for (len = 0; !from && len < 4; len++)
++            if (list)
++                list[len] = mask >> (24 - 8 * len);
++        for (i = 0; i < n; i++) {
++            s = from ? module_text(fdt, slots[i], from)
++                     : slot_name(fdt, slots[i]);
++            for (; *s; s++, len++, known = 1)
++                if (list)
++                    list[len] = *s < ' ' || *s > '~' || *s == ',' ? ' ' : *s;
++            if (list)
++                list[len] = 0;
++            len++;
++        }
++        if (!known)
++            return;
++        if (!list && !(list = malloc(len)))
++            return;
++    }
++    set_property(memory, name, list, len);
++    free(list);
++}
++
++/* a slot for each module; where skiboot names none (QEMU), or one without
++   its size, which would be shown as an empty slot, for each memory node */
++static void
++memory_slots(phandle_t memory, const void *fdt)
++{
++    int *slots = NULL, vpd, n = 0, i, m, module;
++    uint32_t *banks;
++
++    vpd = pnv_fdt_child(fdt, pnv_fdt_root(fdt), "vpd");
++    if (vpd >= 0 && (n = find_modules(fdt, vpd, NULL, 0))) {
++        if (!(slots = malloc(n * sizeof(*slots))))
++            return;
++        find_modules(fdt, vpd, slots, 0);
++        for (i = 0; i < n && slot_size(fdt, slots[i], 1); i++)
++            ;
++        if (i < n) {
++            free(slots);
++            slots = NULL;
++        }
++    }
++    module = slots != NULL;
++    if (!module) {
++        for (n = 0, m = next_memory(fdt, -1); m >= 0; m = next_memory(fdt, m))
++            n++;
++        if (!n || !(slots = malloc(n * sizeof(*slots))))
++            return;
++        for (n = 0, m = next_memory(fdt, -1); m >= 0; m = next_memory(fdt, m))
++            slots[n++] = m;
++    }
++    banks = malloc(n * 4 * REG_CELLS);
++    if (banks) {
++        /* two banks a slot, the second empty */
++        for (i = 0; i < n; i++)
++            put_reg(banks + REG_CELLS * i, slot_size(fdt, slots[i], module), 0);
++        set_int_property(memory, "ram-layout-architecture", 2);
++        set_property(memory, "bank-sizes", (char *)banks, n * 4 * REG_CELLS);
++        slot_texts(memory, fdt, slots, n, "slot-names", NULL);
++        if (module) {
++            slot_texts(memory, fdt, slots, n, "dimm-types", "description");
++            slot_texts(memory, fdt, slots, n, "dimm-part-number",
++                       "part-number");
++            slot_texts(memory, fdt, slots, n, "dimm-serial-number",
++                       "serial-number");
++        }
++        free(banks);
++        printk("tree970: %d memory slot(s), %s\n", n,
++               module ? "skiboot's modules" : "one a memory node");
++    }
++    free(slots);
++}
++
++/*
++ * /memory (Part2.of 35238-35250: name and device_type memory; reg made by
++ * make-memory-"reg") with the RAM of skiboot's memory nodes: every entry of
++ * the reg of each, uncut, in address order. A G5 gives a size in one cell;
++ * here the root has two, for a range may have 4 GiB and more. Without a
++ * tree, the entry table's ram_size from 0.
++ */
+ void
+ powernv_tree970_memory(void)
+ {
+     const void *fdt = powernv_fdt();
+-    uint32_t *reg, tmp[3];
+-    int n, i, j;
++    phandle_t memory = find_dev("/memory");
++    uint32_t *reg, tmp[REG_CELLS];
++    int n = 0, i, j, m;
+ 
+     /* counted first, then listed */
+-    n = memory_pieces(fdt, NULL, 0x7fffffff);
+-    reg = malloc(n * 12);
++    for (m = fdt ? next_memory(fdt, -1) : -1; m >= 0; m = next_memory(fdt, m))
++        n += root_reg(fdt, m, NULL);
++    reg = malloc((n ? n : 1) * sizeof(tmp));
+     if (!reg) {
+-        printk("tree970: no room for %d pieces of memory\n", n);
++        printk("tree970: no room for %d ranges of memory\n", n);
+         return;
+     }
+-    memory_pieces(fdt, reg, n);
++    if (n) {
++        for (n = 0, m = next_memory(fdt, -1); m >= 0; m = next_memory(fdt, m))
++            n += root_reg(fdt, m, reg + REG_CELLS * n);
++    } else {
++        printk("tree970: no memory in a skiboot tree, ram_size from 0\n");
++        put_reg(reg, 0, powernv_table.ram_size);
++        n = 1;
++    }
+ 
+     /* address order */
+     for (i = 1; i < n; i++) {
+-        for (j = i; j > 0 && (((uint64_t)reg[3 * j - 3] << 32) |
+-                              reg[3 * j - 2]) >
+-                             (((uint64_t)reg[3 * j] << 32) | reg[3 * j + 1]);
+-             j--) {
+-            memcpy(tmp, &reg[3 * j - 3], sizeof(tmp));
+-            memcpy(&reg[3 * j - 3], &reg[3 * j], sizeof(tmp));
+-            memcpy(&reg[3 * j], tmp, sizeof(tmp));
+-        }
++        memcpy(tmp, reg + REG_CELLS * i, sizeof(tmp));
++        for (j = i; j > 0 && reg_base(reg + REG_CELLS * (j - 1)) >
++                             reg_base(tmp); j--)
++            memcpy(reg + REG_CELLS * j, reg + REG_CELLS * (j - 1),
++                   sizeof(tmp));
++        memcpy(reg + REG_CELLS * j, tmp, sizeof(tmp));
+     }
+-    set_property(find_dev("/memory"), "reg", (char *)reg, n * 12);
++    set_property(memory, "reg", (char *)reg, n * sizeof(tmp));
+     free(reg);
+-    printk("tree970: /memory, %d bank(s)\n", n);
++    printk("tree970: /memory, %d range(s)\n", n);
++    if (fdt)
++        memory_slots(memory, fdt);
+ }
+ 
+-/* the cells of one root child's reg as the 970-class root counts them */
+-#define TREE970_MAX_REG		64
+-
+-/*
+- * reg of a root child of skiboot's tree, re-encoded with the 970-class
+- * root's two address cells and one size cell; a size over 2 GiB is cut into
+- * pieces, as in /memory's reg.
+- */
++/* reg of a root child of skiboot's tree in this root's cells; an address
++   without a size, the interrupt sources, keeps the size 0 */
+ static void
+ copy_reg(const void *fdt, int node, phandle_t ph)
+ {
+-    uint32_t reg[3 * TREE970_MAX_REG], ac = 2, sc = 2;
+-    const unsigned char *p;
+-    int root = pnv_fdt_root(fdt), len, n = 0;
++    int n = root_reg(fdt, node, NULL);
++    uint32_t *reg;
+ 
+-    pnv_fdt_u32(fdt, root, "#address-cells", &ac);
+-    pnv_fdt_u32(fdt, root, "#size-cells", &sc);
+-    p = pnv_fdt_prop(fdt, node, "reg", &len);
+-    if (!p || ac > 2 || sc > 2 || ac + sc == 0)
++    if (!pnv_fdt_prop(fdt, node, "reg", NULL))
+         return;
+-    for (; len >= (int)(4 * (ac + sc)); len -= 4 * (ac + sc),
+-         p += 4 * (ac + sc)) {
+-        uint64_t base = pnv_fdt_cells(p, ac), size = pnv_fdt_cells(p + 4 * ac, sc);
+-
+-        if (size) {
+-            n = add_bank(reg, n, TREE970_MAX_REG, base, size);
+-        } else if (n < TREE970_MAX_REG) {
+-            /* an address without a size: the interrupt sources, 0 */
+-            reg[3 * n] = base >> 32;
+-            reg[3 * n + 1] = (uint32_t)base;
+-            reg[3 * n + 2] = 0;
+-            n++;
+-        }
++    reg = malloc((n ? n : 1) * 4 * REG_CELLS);
++    if (!reg) {
++        printk("tree970: no room for the reg of %s\n", pnv_fdt_name(fdt, node));
++        return;
+     }
+-    set_property(ph, "reg", (char *)reg, n * 12);
++    root_reg(fdt, node, reg);
++    set_property(ph, "reg", (char *)reg, n * 4 * REG_CELLS);
++    free(reg);
+ }
+ 
+ /*

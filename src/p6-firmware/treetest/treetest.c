@@ -14,8 +14,8 @@
  *
  * What is not the layer's here: the Forth words that make nodes (below), and powernv_fdt(), which on the
  * machine only checks that the tree lies below 4 GiB. On a little-endian machine the tree's header, the one
- * part the code reads as whole words, is turned round first; "reg", which tree970.c builds as an array of
- * words, and handover.c's lists, of 64-bit numbers, are turned round in the output. pci.c, which needs the machine, is left out.
+ * part the code reads as whole words, is turned round first; "reg" and "bank-sizes", which tree970.c builds as
+ * arrays of words, and handover.c's lists, of 64-bit numbers, are turned round in the output. pci.c, which needs the machine, is left out.
  * Exits 0 when all ran, 3 when the layer stops, 4 when it gives the kernel no banks.
  */
 #include <stdlib.h>
@@ -123,7 +123,7 @@ static struct prop *put_prop(phandle_t ph, const char *name, const void *val, in
 
 void set_property(phandle_t ph, const char *name, const char *val, int len)
 {
-	put_prop(ph, name, val, len)->words = !strcmp(name, "reg") ? 4 :
+	put_prop(ph, name, val, len)->words = !strcmp(name, "reg") || !strcmp(name, "bank-sizes") ? 4 :
 		ph == find_dev("/chosen/powernv,memory") || ph == find_dev("/chosen/memory-map") ? 8 : 0;
 }
 

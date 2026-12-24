@@ -83,16 +83,21 @@ static const UInt32 *cells(IORegistryEntry *node, const char *name, UInt32 *coun
 
 /* ---- finding what is there --------------------------------------------------------------------------------------------- */
 
-/* the nodes of the presenters: ibm,interrupt-server-ranges has the first thread and their number, reg a page for each, two
-   cells of address and one of size */
+/* the nodes of the presenters: ibm,interrupt-server-ranges has the first thread and their number, reg a page for each, in
+   the root's cells: two of address, and one or two of size */
 bool org_106power_PowerNVXICS::findPresenters(IOService *provider)
 {
     static const char type[] = "PowerPC-External-Interrupt-Presentation";
     IORegistryEntry *root = provider->getParentEntry(gIODTPlane), *node;
-    const UInt32 *range, *reg;
-    UInt32 rangeCells, regCells, i, pass, end;
+    const UInt32 *range, *reg, *count;
+    UInt32 rangeCells, regCells, i, pass, end, step = 3;
     OSIterator *nodes;
 
+    if (root) {
+        count = cells(root, "#size-cells", &i);
+        if (i == 1)
+            step = 2 + count[0];
+    }
     for (pass = 0; root && pass < 2; pass++) {
         if (!(nodes = root->getChildIterator(gIODTPlane)))
             return false;
@@ -111,9 +116,9 @@ bool org_106power_PowerNVXICS::findPresenters(IOService *provider)
                     presenterCount = end;
                 continue;
             }
-            for (i = 0; i < range[1] && 3 * i + 2 < regCells; i++) {
-                presenters[range[0] + i].high = reg[3 * i];
-                presenters[range[0] + i].low = reg[3 * i + 1];
+            for (i = 0; i < range[1] && step * (i + 1) <= regCells; i++) {
+                presenters[range[0] + i].high = reg[step * i];
+                presenters[range[0] + i].low = reg[step * i + 1];
             }
         }
         nodes->release();
