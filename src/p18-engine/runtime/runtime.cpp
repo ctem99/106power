@@ -307,6 +307,7 @@ void start(const start_values &given) {
     s.lookup = reinterpret_cast<u64>(t.table);
     s.scratch[0] = at + host_stack;
     s.host_stack_limit = at + host_stack_reserve;
+    s.alone = 1;                                      // until it maps what others may write (syscalls.cpp)
 
     s.gpr[0] = 1;                                     // AT_HWCAP is EDX of cpuid's leaf 1 (Linux arch/x86/include/asm/elf.h:240)
     p18_cpuid(&s);
