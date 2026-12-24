@@ -1,0 +1,54 @@
+A program could outlive a kill. psignal_internal() chooses a thread and sets its AST, and only then puts the signal into the thread's list.
+A thread that took the AST in between found the list empty, and for a signal without a handler nothing set the AST again: the program ran
+on with the signal pending, until a second one came. On 32 processors in QEMU the first kill of a group of 4 to 16 busy programs left one
+of them in each of three boots. The AST is now set again after the signal is in the list for every signal, not only for one with a handler:
+SIGKILL, a signal whose default is to end the program, one for a traced process, one sent to a single thread, and one that the thread takes
+out of its mask just then. xnu-2782.40.9 does so for SIGKILL.
+bsd_ast() looks at the list under the process's lock, as in xnu-2050.7.9 and later. The signal is added and the AST set under that lock, so
+a thread that has cleared the AST sees the signal, also where a processor's stores become visible in another order.
+
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -1878,10 +1878,12 @@
+ 	uth->uu_siglist |= mask;
+ 	/* 
+ 	 * Repost AST incase sigthread has processed 
+-	 * ast and missed signal post.
++	 * ast and missed signal post, whatever the action
++	 * is: nothing below sets it for a signal that kills,
++	 * for a traced process or for a thread that takes
++	 * the signal out of its mask meanwhile.
+ 	 */
+-	if (action == KERN_SIG_CATCH)
+-		act_set_astbsd(sig_thread);
++	act_set_astbsd(sig_thread);
+ 
+ 	
+ 	/*
+@@ -2875,7 +2877,7 @@
+ {
+ 	proc_t p = current_proc();
+ 	struct uthread *ut = get_bsdthread_info(thread);
+-	int	signum;
++	int	signum, pending;
+ 	user_addr_t pc;
+ 	static int bsd_init_done = 0;
+ 
+@@ -2951,7 +2953,16 @@
+ 	}
+ #endif /* CONFIG_DTRACE */
+ 
+-	if (CHECK_SIGNALS(p, current_thread(), ut)) {
++	/*
++	 * Looked at under the lock in which a sender adds the signal
++	 * and then sets the AST: whoever has cleared that AST sees the
++	 * signal, also where a processor's loads and stores pass each
++	 * other.
++	 */
++	proc_lock(p);
++	pending = CHECK_SIGNALS(p, current_thread(), ut);
++	proc_unlock(p);
++	if (pending) {
+ 		while ( (signum = issignal(p)) )
+ 			postsig(signum);
+ 	}
