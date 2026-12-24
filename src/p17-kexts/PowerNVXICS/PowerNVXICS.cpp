@@ -312,7 +312,7 @@ bool org_106power_PowerNVXICS::cpusPublished(void *target, void *, IOService *se
         while (!org_106power_PowerNVXICSPeek::registered(cpus, i))
             IOSleep(1);
     }
-    IOLog("PowerNVXICS: joined the processor driver's controller, %d processor(s)\n", i);
+    IOLog("PowerNVXICS: joined the processor driver's controller, %d thread(s)\n", i);
     return true;
 }
 

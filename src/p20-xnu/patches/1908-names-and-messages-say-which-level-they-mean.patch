@@ -1,0 +1,489 @@
+Names and messages say which level they mean: CPUs, chips, cores or threads.
+A processor of the kernel is a hardware thread, and the headers called it a CPU, a physical CPU or a processor by turns.  Their
+comments now name the level: ncpu, activecpu, logicalcpu, max_cpus, avail_cpus and the number in the common page are hardware
+threads, physicalcpu is cores, packages are CPUs.  The common page's byte for the number holds 255 at most and has 255 for more;
+hw.logicalcpu and _COMM_PAGE_CPU_COUNT have it in full.
+
+The start says once what the kernel runs on, each level by itself: "This kernel runs on 1 node, 2 CPUs, 2 chips, 4 cores, 16 threads".
+
+CPU_THREADTYPE_POWERPC_SMT, 2, is new beside Intel's 1: host_info and hw.cputhreadtype give it where a core has more than one thread.
+The boot processor's cpu_init runs before the processor table is made, so cpu_table_make enters its type.
+
+The CHUD calls that take a processor's number compared it with the count of processors.  With cpubase= or cpus= a number can be larger
+than the count, or belong to no processor: they now ask whether there is a processor of that number.  chudxnu_phys_cpu_count, which
+nothing else calls, returns cores as its name says.
+
+--- a/bsd/sys/sysctl.h
++++ b/bsd/sys/sysctl.h
+@@ -917,18 +917,18 @@
+  *
+  *   hw.memsize                - The number of bytes of physical memory in the system.
+  *
+- *   hw.ncpu                   - The maximum number of processors that could be available this boot.
+- *                               Use this value for sizing of static per processor arrays; i.e. processor load statistics.
++ *   hw.ncpu                   - The maximum number of hardware threads that could be available this boot.
++ *                               Use this value for sizing of static per hardware thread arrays; i.e. processor load statistics.
+  *
+- *   hw.activecpu              - The number of processors currently available for executing threads.
++ *   hw.activecpu              - The number of hardware threads currently available for executing threads.
+  *                               Use this number to determine the number threads to create in SMP aware applications.
+  *                               This number can change when power management modes are changed.
+  *
+- *   hw.physicalcpu            - The number of physical processors available in the current power management mode.
+- *   hw.physicalcpu_max        - The maximum number of physical processors that could be available this boot
++ *   hw.physicalcpu            - The number of cores available in the current power management mode.
++ *   hw.physicalcpu_max        - The maximum number of cores that could be available this boot
+  *
+- *   hw.logicalcpu             - The number of logical processors available in the current power management mode.
+- *   hw.logicalcpu_max         - The maximum number of logical processors that could be available this boot
++ *   hw.logicalcpu             - The number of hardware threads available in the current power management mode.
++ *   hw.logicalcpu_max         - The maximum number of hardware threads that could be available this boot
+  *
+  *   hw.tbfrequency            - This gives the time base frequency used by the OS and is the basis of all timing services.
+  *                               In general is is better to use mach's or higher level timing services, but this value
+@@ -963,11 +963,11 @@
+  *   hw.l2cachesize            -
+  *   hw.l3cachesize            -
+  *
+- *   hw.packages               - Gives the number of processor packages.
++ *   hw.packages               - Gives the number of processor packages, the CPUs that are put in sockets.
+  *   hw.chips                  - Gives the number of processor chips.  A package can hold more than one.
+  *
+  *   hw.nodes                  - Gives the number of machines that are joined into one system, and which of them this one is, from 0.
+- *   hw.node                   - The processors, cores, chips and packages above are those of this one.
++ *   hw.node                   - The hardware threads, cores, chips and packages above are those of this one.
+  *
+  * These are the selectors for optional processor features for specific processors.  Selectors that return errors are not support 
+  * on the system.  Supported features will return 1 if they are recommended or 0 if they are supported but are not expected to help .
+--- a/libkern/libkern/sysctl.h
++++ b/libkern/libkern/sysctl.h
+@@ -41,18 +41,18 @@
+  *
+  *   hw.memsize                - The number of bytes of physical memory in the system.
+  *
+- *   hw.ncpu                   - The maximum number of processors that could be available this boot.
+- *                               Use this value for sizing of static per processor arrays; i.e. processor load statistics.
++ *   hw.ncpu                   - The maximum number of hardware threads that could be available this boot.
++ *                               Use this value for sizing of static per hardware thread arrays; i.e. processor load statistics.
+  *
+- *   hw.activecpu              - The number of processors currently available for executing threads.
++ *   hw.activecpu              - The number of hardware threads currently available for executing threads.
+  *                               Use this number to determine the number threads to create in SMP aware applications.
+  *                               This number can change when power management modes are changed.
+  *
+- *   hw.physicalcpu            - The number of physical processors available in the current power management mode.
+- *   hw.physicalcpu_max        - The maximum number of physical processors that could be available this boot
++ *   hw.physicalcpu            - The number of cores available in the current power management mode.
++ *   hw.physicalcpu_max        - The maximum number of cores that could be available this boot
+  *
+- *   hw.logicalcpu             - The number of logical processors available in the current power management mode.
+- *   hw.logicalcpu_max         - The maximum number of logical processors that could be available this boot
++ *   hw.logicalcpu             - The number of hardware threads available in the current power management mode.
++ *   hw.logicalcpu_max         - The maximum number of hardware threads that could be available this boot
+  *
+  *   hw.tbfrequency            - This gives the time base frequency used by the OS and is the basis of all timing services.
+  *                               In general is is better to use mach's or higher level timing services, but this value
+--- a/osfmk/chud/chud_cpu.c
++++ b/osfmk/chud/chud_cpu.c
+@@ -57,7 +57,7 @@
+ 
+     kr = host_info(host_self(), HOST_BASIC_INFO, (integer_t *)&hinfo, &count);
+     if(kr == KERN_SUCCESS) {
+-        return hinfo.max_cpus;
++        return hinfo.physical_cpu_max;
+     } else {
+         return 1;  // fall back to 1, 0 doesn't make sense at all
+     }
+--- a/osfmk/chud/ppc/chud_cpu_ppc.c
++++ b/osfmk/chud/ppc/chud_cpu_ppc.c
+@@ -57,6 +57,14 @@
+ #define mtsr(sr, reg) __asm__ volatile("sync" "@" "mtsr sr%0, %1 " "@" "isync" : : "i" (sr), "r" (reg)); 
+ #define mfsr(reg, sr) __asm__ volatile("mfsr %0, sr%1" : "=r" (reg) : "i" (sr));
+ 
++/* Is there a processor of this number?  The numbers can have gaps, and then the largest is above the count of the processors.  All
++ * numbers without a processor lead to one and the same per_proc_info, in which the number is 0. */
++static boolean_t
++chud_cpu_there(int cpu)
++{
++    return cpu>=0 && (unsigned int)cpu<ml_get_cpu_slots() && PerProcTable[cpu].ppe_vaddr->cpu_number==cpu;
++}
++
+ #if 0
+ #pragma mark **** cpu enable/disable ****
+ #endif
+@@ -69,7 +77,7 @@
+ {
+     chudxnu_unbind_thread(current_thread(), 0);
+ 
+-    if(cpu<0 || cpu>=chudxnu_phys_cpu_count()) { // check sanity of cpu argument
++    if(!chud_cpu_there(cpu)) { // check sanity of cpu argument
+         return KERN_FAILURE;
+     }
+ 
+@@ -93,7 +101,7 @@
+ __private_extern__
+ kern_return_t chudxnu_enable_cpu_nap(int cpu, boolean_t enable)
+ {
+-    if(cpu<0 || cpu>=chudxnu_phys_cpu_count()) { // check sanity of cpu argument
++    if(!chud_cpu_there(cpu)) { // check sanity of cpu argument
+         return KERN_FAILURE;
+     }
+ 
+@@ -110,7 +118,7 @@
+ {
+     boolean_t prev;
+ 
+-    if(cpu<0 || cpu>=chudxnu_phys_cpu_count()) { // check sanity of cpu argument
++    if(!chud_cpu_there(cpu)) { // check sanity of cpu argument
+         cpu = 0;
+     }
+ 
+@@ -133,7 +141,7 @@
+     struct per_proc_info *per_proc;
+     boolean_t didBind = FALSE;
+ 
+-    if(cpu>=chudxnu_phys_cpu_count()) { // check sanity of cpu argument
++    if(cpu>=0 && !chud_cpu_there(cpu)) { // check sanity of cpu argument
+         return KERN_FAILURE;
+     }
+ 
+@@ -273,7 +281,7 @@
+     struct per_proc_info *per_proc;
+     boolean_t didBind = FALSE;
+ 
+-    if(cpu>=chudxnu_phys_cpu_count()) { // check sanity of cpu argument
++    if(cpu>=0 && !chud_cpu_there(cpu)) { // check sanity of cpu argument
+         return KERN_FAILURE;
+     }
+ 
+@@ -352,7 +360,7 @@
+ __private_extern__
+ uint32_t chudxnu_get_orig_cpu_l2cr(int cpu)
+ {
+-    if(cpu<0 || cpu>=chudxnu_phys_cpu_count()) { // check sanity of cpu argument
++    if(!chud_cpu_there(cpu)) { // check sanity of cpu argument
+         cpu = 0;
+     }
+     return PerProcTable[cpu].ppe_vaddr->pf.l2crOriginal;
+@@ -361,7 +369,7 @@
+ __private_extern__
+ uint32_t chudxnu_get_orig_cpu_l3cr(int cpu)
+ {
+-    if(cpu<0 || cpu>=chudxnu_phys_cpu_count()) { // check sanity of cpu argument
++    if(!chud_cpu_there(cpu)) { // check sanity of cpu argument
+         cpu = 0;
+     }
+     return PerProcTable[cpu].ppe_vaddr->pf.l3crOriginal;
+@@ -1116,7 +1124,7 @@
+ __private_extern__
+ kern_return_t chudxnu_get_cpu_interrupt_counters(int cpu, interrupt_counters_t *rupts)
+ {
+-    if(cpu<0 || cpu>=chudxnu_phys_cpu_count()) { // check sanity of cpu argument
++    if(!chud_cpu_there(cpu)) { // check sanity of cpu argument
+         return KERN_FAILURE;
+     }
+ 
+@@ -1158,7 +1166,7 @@
+ __private_extern__
+ kern_return_t chudxnu_clear_cpu_interrupt_counters(int cpu)
+ {
+-    if(cpu<0 || cpu>=chudxnu_phys_cpu_count()) { // check sanity of cpu argument
++    if(!chud_cpu_there(cpu)) { // check sanity of cpu argument
+         return KERN_FAILURE;
+     }
+ 
+--- a/osfmk/mach/host_info.h
++++ b/osfmk/mach/host_info.h
+@@ -102,8 +102,8 @@
+ 
+ #ifdef MACH_KERNEL_PRIVATE
+ struct host_basic_info_old {
+-	integer_t	max_cpus;	/* max number of cpus possible */
+-	uint32_t	avail_cpus;	/* number of cpus now available */
++	integer_t	max_cpus;	/* max number of hardware threads possible */
++	uint32_t	avail_cpus;	/* number of hardware threads now available */
+ 	natural_t	memory_size;	/* size of memory in bytes */
+ 	cpu_type_t	cpu_type;	/* cpu type */
+ 	cpu_subtype_t	cpu_subtype;	/* cpu subtype */
+@@ -118,16 +118,16 @@
+ #pragma pack(4)
+ 
+ struct host_basic_info {
+-	integer_t		max_cpus;		/* max number of CPUs possible */
+-	integer_t		avail_cpus;		/* number of CPUs now available */
++	integer_t		max_cpus;		/* max number of hardware threads possible */
++	integer_t		avail_cpus;		/* number of hardware threads now available */
+ 	natural_t		memory_size;		/* size of memory in bytes, capped at 2 GB */
+ 	cpu_type_t		cpu_type;		/* cpu type */
+ 	cpu_subtype_t		cpu_subtype;		/* cpu subtype */
+ 	cpu_threadtype_t	cpu_threadtype;		/* cpu threadtype */
+-	integer_t		physical_cpu;		/* number of physical CPUs now available */
+-	integer_t		physical_cpu_max;	/* max number of physical CPUs possible */
+-	integer_t		logical_cpu;		/* number of logical cpu now available */
+-	integer_t		logical_cpu_max;	/* max number of physical CPUs possible */
++	integer_t		physical_cpu;		/* number of cores now available */
++	integer_t		physical_cpu_max;	/* max number of cores possible */
++	integer_t		logical_cpu;		/* number of hardware threads now available */
++	integer_t		logical_cpu_max;	/* max number of hardware threads possible */
+ 	uint64_t		max_mem;		/* actual size of physical memory */
+ };
+ 
+--- a/osfmk/mach/machine.h
++++ b/osfmk/mach/machine.h
+@@ -92,13 +92,13 @@
+ struct machine_info {
+ 	integer_t	major_version;		/* kernel major version id */
+ 	integer_t	minor_version;		/* kernel minor version id */
+-	integer_t	max_cpus;			/* max number of CPUs possible */
++	integer_t	max_cpus;			/* max number of hardware threads possible */
+ 	uint32_t	memory_size;		/* size of memory in bytes, capped at 2 GB */
+ 	uint64_t	max_mem;			/* actual size of physical memory */
+-	uint32_t	physical_cpu;		/* number of physical CPUs now available */
+-	integer_t	physical_cpu_max;	/* max number of physical CPUs possible */
+-	uint32_t	logical_cpu;		/* number of logical cpu now available */
+-	integer_t	logical_cpu_max;	/* max number of physical CPUs possible */
++	uint32_t	physical_cpu;		/* number of cores now available */
++	integer_t	physical_cpu_max;	/* max number of cores possible */
++	uint32_t	logical_cpu;		/* number of hardware threads now available */
++	integer_t	logical_cpu_max;	/* max number of hardware threads possible */
+ };
+ 
+ typedef struct machine_info	*machine_info_t;
+@@ -338,6 +338,8 @@
+ #define CPU_SUBTYPE_POWERPC_7400	((cpu_subtype_t) 10)
+ #define CPU_SUBTYPE_POWERPC_7450	((cpu_subtype_t) 11)
+ #define CPU_SUBTYPE_POWERPC_970		((cpu_subtype_t) 100)
++
++#define CPU_THREADTYPE_POWERPC_SMT	((cpu_threadtype_t) 2)	/* a core runs several threads at once, as a POWER8's does up to 8 */
+ 
+ /*
+  *	ARM subtypes
+--- a/osfmk/ppc/commpage/commpage.c
++++ b/osfmk/ppc/commpage/commpage.c
+@@ -261,7 +261,7 @@
+ }
+ 
+ 
+-/* Determine number of CPUs on this system.  We cannot rely on
++/* Determine number of hardware threads on this system.  We cannot rely on
+  * machine_info.max_cpus this early in the boot.
+  */
+ static int
+@@ -298,9 +298,9 @@
+         _cpu_capabilities |= commpage_time_dcba();	// ...and set kDcbaRecomended if it helps.
+     }
+ 
+-    cpus = commpage_cpus();                         // how many CPUs do we have
++    cpus = commpage_cpus();                         // how many hardware threads do we have
+     if (cpus == 1) _cpu_capabilities |= kUP;
+-    _cpu_capabilities |= ((cpus > 0xFF ? 0xFF : cpus) << kNumCPUsShift);	// a byte, which old programs read
++    _cpu_capabilities |= ((cpus > 0xFF ? 0xFF : cpus) << kNumCPUsShift);	// a byte, which old programs read: 255 also for more
+ 
+     if (_cpu_capabilities & k64Bit)                 // 64-bit processors use SPRG3 for TLS
+         _cpu_capabilities |= kFastThreadLocalStorage;
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -79,6 +79,13 @@
+ static struct cpu_place		*cpu_places;			/* By the processor's number */
+ static uint32_t				*cpu_core_running;		/* By the core's number: its threads that run */
+ 
++/* How many hardware threads the table has, those that "cpus" leaves out as well */
++static unsigned int
++cpu_table_there(void)
++{
++	return cpu_numbers > cpu_first ? cpu_numbers - cpu_first + 1 : 1;
++}
++
+ /* A physical write of the size of an address */
+ #ifdef __ppc64__
+ #define ml_phys_write_vm(paddr, data)	ml_phys_write_double((paddr), (data))
+@@ -130,6 +137,18 @@
+ 
+ 
+ /*
++ *	Routine:	cpu_table_threadtype
++ *	Function:	Have the machine's cores more than one thread?  Not known before the processor table is made (cpu_table_make)
++ */
++static cpu_threadtype_t
++cpu_table_threadtype(void)
++{
++	if (cpu_places == NULL || cpu_places_threads(cpu_places, cpu_first, cpu_table_there()) < 2)
++		return CPU_THREADTYPE_NONE;
++	return CPU_THREADTYPE_POWERPC_SMT;
++}
++
++/*
+  *	Routine:	cpu_init
+  *	Function:
+  */
+@@ -157,7 +176,7 @@
+ 
+ 	proc_info->cpu_type = CPU_TYPE_POWERPC;
+ 	proc_info->cpu_subtype = (cpu_subtype_t)proc_info->pf.rptdProc;
+-	proc_info->cpu_threadtype = CPU_THREADTYPE_NONE;
++	proc_info->cpu_threadtype = cpu_table_threadtype();	/* The boot processor comes here before there is a table */
+ 	proc_info->running = TRUE;
+ 
+ }
+@@ -399,6 +418,7 @@
+ 		cpu_numbers = cpu_tree_number(&cpu_tree, BootProcInfo.ppPIR, cpu_first, cpu_pir_map);
+ 	}
+ 	cpu_tree_places(&cpu_tree, cpu_first, cpu_pir_map, cpu_places, cpu_numbers);
++	BootProcInfo.cpu_threadtype = cpu_table_threadtype();
+ 
+ 	PerProcTable = table;
+ 	lowGlo.lgPPStart = (uintptr_t)table;
+@@ -414,9 +434,7 @@
+ static unsigned int
+ cpu_table_used(void)
+ {
+-	unsigned int	there = cpu_numbers > cpu_first ? cpu_numbers - cpu_first + 1 : 1;
+-
+-	return MIN(there, max_ncpus);
++	return MIN(cpu_table_there(), max_ncpus);
+ }
+ 
+ unsigned int
+@@ -429,7 +447,7 @@
+ 
+ /*
+  *	Routine:	cpu_table_core_threads
+- *	Function:	The processors a core has: with cores of unequal size, the core with the most
++ *	Function:	The hardware threads a core has: with cores of unequal size, the core with the most
+  */
+ unsigned int
+ cpu_table_core_threads(void)
+--- a/osfmk/ppc/cpu_capabilities.h
++++ b/osfmk/ppc/cpu_capabilities.h
+@@ -59,7 +59,7 @@
+ #define	kFastThreadLocalStorage	0x00000800	// TLS ptr is kept in a user-mode-readable register
+ 
+ #define	kUP						0x00008000	// set if (kNumCPUs == 1)
+-#define	kNumCPUs				0x00FF0000	// number of CPUs (see _NumCPUs() below)
++#define	kNumCPUs				0x00FF0000	// number of hardware threads, 255 also for more (see _NumCPUs() below)
+ 
+ #define	kNumCPUsShift			16			// see _NumCPUs() below
+ 
+@@ -149,12 +149,12 @@
+ #define	_COMM_PAGE_THIS_VERSION			2								// this is version 2 of the commarea format
+   
+ #define _COMM_PAGE_CPU_CAPABILITIES		(_COMM_PAGE_BASE_ADDRESS+0x020)	// mirror of extern int _cpu_capabilities
+-#define _COMM_PAGE_NCPUS				(_COMM_PAGE_BASE_ADDRESS+0x021)	// number of configured CPUs
++#define _COMM_PAGE_NCPUS				(_COMM_PAGE_BASE_ADDRESS+0x021)	// number of hardware threads (8 bits: 255 also for more)
+ #define _COMM_PAGE_ALTIVEC				(_COMM_PAGE_BASE_ADDRESS+0x024)	// nonzero if Altivec available
+ #define _COMM_PAGE_64_BIT				(_COMM_PAGE_BASE_ADDRESS+0x025)	// nonzero if 64-bit processor
+ #define _COMM_PAGE_CACHE_LINESIZE		(_COMM_PAGE_BASE_ADDRESS+0x026)	// cache line size (16-bit field)
+  
+-#define _COMM_PAGE_CPU_COUNT			(_COMM_PAGE_BASE_ADDRESS+0x028)	// number of configured CPUs, where _COMM_PAGE_NCPUS cannot show it (32 bits)
++#define _COMM_PAGE_CPU_COUNT			(_COMM_PAGE_BASE_ADDRESS+0x028)	// number of hardware threads in full, as hw.logicalcpu_max has it (32 bits)
+ #define _COMM_PAGE_UNUSED1				(_COMM_PAGE_BASE_ADDRESS+0x02C)	// 20 unused bytes
+  
+ #define _COMM_PAGE_2_TO_52				(_COMM_PAGE_BASE_ADDRESS+0x040)	// double float constant 2**52
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -524,13 +524,29 @@
+ }
+ 
+ /*
++ *	Routine:        ml_print_levels
++ *	Function:	Says what this kernel runs on, each level counted by itself.  A kernel is a node by itself.
++ */
++static void
++ml_print_levels(void)
++{
++	unsigned int	packages = ml_get_max_packages(), chips = ml_get_max_chips(), cores = ml_get_max_cores();
++
++#define S(count)	((count) == 1 ? "" : "s")
++	printf("This kernel runs on 1 node, %u CPU%s, %u chip%s, %u core%s, %u thread%s\n",
++	    packages, S(packages), chips, S(chips), cores, S(cores),
++	    machine_info.max_cpus, S(machine_info.max_cpus));
++#undef S
++}
++
++/*
+  *	Routine:        ml_init_max_cpus
+- *	Function:
++ *	Function:	Sets the number of hardware threads
+  */
+ void
+ ml_init_max_cpus(unsigned int max_cpus)
+ {
+-	boolean_t current_state;
++	boolean_t current_state, first = FALSE;
+ 
+ 	current_state = ml_set_interrupts_enabled(FALSE);
+ 	if (max_cpus_initialized != MAX_CPUS_SET) {
+@@ -547,6 +563,7 @@
+ 		if (max_cpus_initialized == MAX_CPUS_WAIT)
+ 			thread_wakeup((event_t)&max_cpus_initialized);
+ 		max_cpus_initialized = MAX_CPUS_SET;
++		first = TRUE;
+ 	}
+ 	
+ 	if (machine_info.logical_cpu_max == 1) {
+@@ -564,6 +581,9 @@
+ 	}
+ 	
+ 	(void) ml_set_interrupts_enabled(current_state);	
++
++	if (first)
++		ml_print_levels();
+ }
+ 
+ /*
+@@ -598,7 +618,7 @@
+ 
+ /*
+  *	Routine:        ml_get_max_cores, ml_get_max_chips, ml_get_max_packages
+- *	Function:	What the CPUs are in that this kernel uses.  Known as soon as the "cpus=" boot-arg is read.
++ *	Function:	What the hardware threads are in that this kernel uses.  Known as soon as the "cpus=" boot-arg is read.
+  */
+ unsigned int
+ ml_get_max_cores(void)
+@@ -620,8 +640,8 @@
+ 
+ /*
+  *	Routine:        ml_cpu_cache_sharing
+- *	Function:	The CPUs that share the memory or a cache.  Each core of a POWER8 has its own L1, L2 and 8 MB of L3 (the other cores
+- *				of the chip can use them for lines they cast out); so has a core before it, of one thread, what caches it has.
++ *	Function:	The hardware threads that share the memory or a cache.  Each core of a POWER8 has its own L1, L2 and 8 MB of L3 (the
++ *				other cores of the chip can use them for lines they cast out); so has a core before it, of one thread, what caches it has.
+  */
+ unsigned int
+ ml_cpu_cache_sharing(unsigned int level)
+--- a/osfmk/ppc/machine_routines.h
++++ b/osfmk/ppc/machine_routines.h
+@@ -279,19 +279,20 @@
+ #define MACHINE_NETWORK_WORKLOOP	0x00000001
+ #define MACHINE_NETWORK_NETISR		0x00000002
+ 
+-/* Initialize the maximum number of CPUs */
++/* Initialize the maximum number of hardware threads */
+ extern void				ml_init_max_cpus(
+ 							unsigned int		max_cpus);
+ 
+-/* Return the maximum number of CPUs set by ml_init_max_cpus() */
++/* Return the maximum number of hardware threads set by ml_init_max_cpus() */
+ extern unsigned int		ml_get_max_cpus(
+ 							void);
+ 
+-/* Return what a table needs that is read by cpu_number(): the largest number and one, which can be more than there are CPUs */
++/* Return what a table needs that is read by cpu_number(): the largest number and one, which can be more than there are hardware threads */
+ extern unsigned int		ml_get_cpu_slots(
+ 							void);
+ 
+-/* Return how many cores, chips and packages the CPUs are in that this kernel uses; a package can hold more than one chip */
++/* Return how many cores, chips and packages the hardware threads are in that this kernel uses; a package, the CPU in a socket, can hold
++ * more than one chip */
+ extern unsigned int		ml_get_max_cores(
+ 							void);
+ extern unsigned int		ml_get_max_chips(
+@@ -299,7 +300,7 @@
+ extern unsigned int		ml_get_max_packages(
+ 							void);
+ 
+-/* Return how many CPUs share the memory (level 0) or a cache (1 to 3), 0 when there is no such cache */
++/* Return how many hardware threads share the memory (level 0) or a cache (1 to 3), 0 when there is no such cache */
+ extern unsigned int		ml_cpu_cache_sharing(
+ 							unsigned int		level);
+ 
