@@ -38,9 +38,9 @@ done
 for p in "$here"/*.patch; do
   patch -s -p1 -F0 -d "$source/$scsi" < "$p"
 done
-ln -s "$storage"/*.h "$source"/IOCDStorageFamily/*.h "$source"/IODVDStorageFamily/*.h "$source/include/IOKit/storage/"
+cp "$storage"/*.h "$source"/IOCDStorageFamily/*.h "$source"/IODVDStorageFamily/*.h "$source/include/IOKit/storage/"
 # every one of the tag's: one that is missing would come from the later system's headers the compiler finds behind these
-ln -s "$source/$scsi"/IOSCSI*/*.h "$source/$scsi"/UserClient/*.h "$source/$scsi"/UserClientLib/*.h "$source/include/IOKit/scsi/"
+cp "$source/$scsi"/IOSCSI*/*.h "$source/$scsi"/UserClient/*.h "$source/$scsi"/UserClientLib/*.h "$source/include/IOKit/scsi/"
 
 kext() { # name, its folder, its property list, options and files
   local name=$1 folder=$2 plist=$3; shift 3

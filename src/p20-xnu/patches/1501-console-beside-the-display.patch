@@ -1,0 +1,54 @@
+The console after a program has opened the display. The kernel gives the screen away and stops all output, unless its console is the
+serial line instead of the screen. OPAL's console is written beside the screen: it goes on, and a shell on it is not left without
+its answers.
+
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -127,6 +127,9 @@
+ 
+  
+ extern int       disableConsoleOutput;
++#ifdef __ppc__
++extern int       opal_console;		/* ppc/opal.h */
++#endif
+ static boolean_t gc_enabled     = FALSE;
+ static boolean_t gc_initialized = FALSE;
+ static boolean_t vm_initialized = FALSE;
+@@ -351,6 +354,19 @@
+ 	}
+ 
+ 	gc_ops.clear_screen(xx, yy, top, bottom, which);
++}
++
++/*
++ * OPAL's console gets all output beside the screen (serial_console.c): it goes on there when the screen is given away
++ */
++static boolean_t
++console_has_serial_line( void )
++{
++#ifdef __ppc__
++	if ( opal_console )
++		return TRUE;
++#endif
++	return console_is_serial();
+ }
+ 
+ static void
+@@ -368,7 +384,7 @@
+ 	if ( enable == FALSE )
+ 	{
+ 		// only disable console output if it goes to the graphics console
+-		if ( console_is_serial() == FALSE )
++		if ( console_has_serial_line() == FALSE )
+ 			disableConsoleOutput = TRUE;
+ 		gc_enabled           = FALSE;
+ 		gc_ops.enable(FALSE);
+@@ -2349,7 +2365,7 @@
+ 	s = splhigh( );
+ 	VCPUTC_LOCK_LOCK( );
+ 
+-    disableConsoleOutput = (pause && !console_is_serial());
++    disableConsoleOutput = (pause && !console_has_serial_line());
+     gc_enabled           = (!pause && !graphics_now);
+ 
+     VCPUTC_LOCK_UNLOCK( );
