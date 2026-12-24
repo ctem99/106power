@@ -6,6 +6,8 @@
 namespace p18 {
 
 extern "C" u64 p18_flags(u64 kind, u64 result, u64 operand, u64 bits);
+extern "C" void p18_mxcsr_enter(const state *);
+extern "C" u64 p18_mxcsr_leave(const state *);
 
 struct bench_code {
     u64 address, length;
@@ -82,6 +84,7 @@ u64 p18_untranslated(state *s) {
     for (u64 k = 0; k < code->length; k++)           // the case before had other code there
         table[(code->address + k) % lookup_entries].address = code->address + k + 1;
     table[0].address = 1;
+    p18_mxcsr_enter(&s);
     if (__builtin_setjmp(buffer))
         rip = s.scratch[2];
     while (rip - code->address < code->length && !s.scratch[0]) {
@@ -98,7 +101,7 @@ u64 p18_untranslated(state *s) {
     b->rflags = s.other_flags | p18_flags(s.flag_kind, s.flag_result, s.flag_operand, s.flag_bits);
     b->fs_base = s.fs_base;
     b->gs_base = s.gs_base;
-    b->mxcsr = u32(s.mxcsr);
+    b->mxcsr = u32(p18_mxcsr_leave(&s));
     b->x87cw = u16(s.x87_control);
     b->x87sw = u16(s.x87_status);
     b->x87tw = u16(s.x87_tag);
