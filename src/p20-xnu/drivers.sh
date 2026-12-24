@@ -4,8 +4,8 @@
 # interrupts, clock, power and NVRAM, IOPCIFamily (src/p17-kexts/IOPCIFamily) and the PCI host bridge, IOStorageFamily
 # (src/p17-kexts/IOStorageFamily) and the AHCI controller with its disks, IOGraphicsFamily and IONDRVSupport
 # (src/p17-kexts/IOGraphicsFamily) for the display the firmware set up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for keyboards and
-# mice and IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI controller they are on. They are built against the headers of the very
-# kernel they are for.
+# mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI controller they are on, and IONetworkingFamily
+# (src/p17-kexts/IONetworkingFamily) with the driver of a network card. They are built against the headers of the very kernel they are for.
 #
 # Usage: src/p20-xnu/drivers.sh <build folder> <mach_kernel> <out folder>
 #   <build folder>  what src/p20-xnu/build.sh printed: the kernel's source, and beside it what was built of it
@@ -71,5 +71,11 @@ for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM I
   IOUSBUserClient AppleUSBOHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver IOUSBHIDDriverSafeBoot; do
   packed+=("$out/$name.kext")
 done
+# the network: its family and the driver of a card
+rm -rf "$out/IONetworkingFamily.source"
+"$kexts/IONetworkingFamily/build.sh" -K "$headers" -o "$out" -s "$out/IONetworkingFamily.source" > "$out/IONetworkingFamily.txt" 2>&1 ||
+  { tail -20 "$out/IONetworkingFamily.txt" >&2; echo 'drivers: IONetworkingFamily does not build' >&2; exit 1; }
+kext PowerNVE1000e -I "$out/IONetworkingFamily.source" PowerNVE1000e.cpp
+packed+=("$out/IONetworkingFamily.kext" "$out/PowerNVE1000e.kext")
 python3 -I "$root/src/p6-firmware/mkext.py" -o "$out/drivers.mkext" --arch ppc64 "${packed[@]}" "$out"/System.kext/PlugIns/*.kext > "$out/package.txt"
 echo "$out/drivers.mkext"
