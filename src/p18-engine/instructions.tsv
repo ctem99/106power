@@ -1757,6 +1757,7 @@ x87	fst	DD D0+i	st(i)	80	fst st(2)	C0 C2 C3	1090	1090	own case
 x87	fstp	DD D8+i	st(i)	80	fstp st(2)	C0 C2 C3	1090	1090	own case
 x87	fxch	D9 C8+i	st(i)	80	fxch st(2)	C0 C2 C3	1111	1111	i7-920 358H i7-8700K 9950X3D
 x87	ffree	DD C0+i	st(i)	80	ffree st(2)	C0 C1 C2 C3	1043	1043	own case
+x87	ffreep	DF C0+i	st(i)	80	ffreep st(2)	C0 C1 C2 C3	1043	3004	own case
 x87	fchs	D9 E0		80	fchs	C0 C2 C3	1022	1022	i7-920 358H i7-8700K 9950X3D
 x87	fabs	D9 E1		80	fabs	C0 C2 C3	1013	1013	i7-920 358H i7-8700K 9950X3D
 x87	ftst	D9 E4		80	ftst			1104	i7-920 358H i7-8700K 9950X3D
@@ -1784,9 +1785,13 @@ x87	fnstcw	D9 /7	m16	16	fnstcw word ptr [rsi + 16]	C0 C1 C2 C3	1092	1092	own cas
 x87	fnstsw	DD /7	m16	16	fnstsw word ptr [rsi + 16]	C0 C1 C2 C3	1096	1096	own case
 x87	fnstsw	DF E0	ax	16	fnstsw ax	C0 C1 C2 C3	1096	1096	i7-920 358H i7-8700K 9950X3D
 x87	fldenv	D9 /4	m28byte	224	fldenv [rsi + 16]			1062	own case
+x87	fldenv	66 D9 /4	m14byte	112	data16 fldenv [rsi + 16]			1062	own case
 x87	fnstenv	D9 /6	m28byte	224	fnstenv [rsi + 16]	C0 C1 C2 C3	1094	1094	own case
+x87	fnstenv	66 D9 /6	m14byte	112	data16 fnstenv [rsi + 16]	C0 C1 C2 C3	1094	1094	own case
 x87	frstor	DD /4	m108byte	864	frstor [rsi + 16]			1077	own case
+x87	frstor	66 DD /4	m94byte	752	data16 frstor [rsi + 16]			1077	own case
 x87	fnsave	DD /6	m108byte	864	fnsave [rsi + 16]			1079	own case
+x87	fnsave	66 DD /6	m94byte	752	data16 fnsave [rsi + 16]			1079	own case
 x87	fwait	9B		-	wait	C0 C1 C2 C3	2834	2834	own case
 x87_trans	f2xm1	D9 F0		80	f2xm1	C0 C2 C3	1011	1011	i7-920 358H i7-8700K 9950X3D
 x87_trans	fyl2x	D9 F1		80	fyl2x	C0 C2 C3	1126	1126	own case

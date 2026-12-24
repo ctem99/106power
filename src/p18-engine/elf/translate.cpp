@@ -14,10 +14,14 @@ constexpr u64 most_at_once = 1 << 30;                 // of the program that a f
 
 class finder {
 public:
-    finder(llvm::Module &m, const options &o, const elf_program &p) : module(m), opt(o), program(p) {
+    finder(llvm::Module &m, const options &o, const elf_program &p, const program_part &which) : module(m), opt(o), program(p), part(which) {
         opt.region = [this](u64 at) { return want(at) ? name(at) : std::string(); };
         opt.first = [this](frame &f, const insn &i) { look(f, i); return outcome::not_translated; };
         opt.tables = &tables;
+        opt.places = &places;
+        for (const elf_segment &s : program.segments)
+            if (program.code_at(s.address))
+                find_places(s);
         const elf_segment &last = program.segments.back();
         low = program.segments.front().address;
         const u64 size = last.address + last.bytes.size() - low;
@@ -41,7 +45,9 @@ public:
             if (program.code_at(at) && (regions.count(at) || want(at)))
                 make(at);
         }
-        opt.cut = [this](u64 at) { return after_calls.count(at) != 0; };
+        for (const auto &[at, targets] : tables)      // so that not every region after a call of a function has its whole table
+            after_calls.insert(targets.begin(), targets.end());
+        opt.cut = [this](u64 at) { return after_calls.count(at) || regions.count(at); };
         for (u64 at : after_calls)
             if (!regions.count(at) && program.code_at(at)) {
                 regions[at] = nullptr;
@@ -61,9 +67,9 @@ public:
 private:
     static std::string name(u64 at) { return "x" + llvm::utohexstr(at, true); }
 
-    static u64 number(const std::string &bytes, u64 at) {
+    static u64 number(const std::string &bytes, u64 at, u32 size = 8) {
         u64 v = 0;
-        for (u32 k = 0; k < 8; k++)
+        for (u32 k = 0; k < size; k++)
             v |= u64{u8(bytes[at + k])} << 8 * k;
         return v;
     }
@@ -85,6 +91,13 @@ private:
         return true;
     }
 
+    // What looks like a lea of an address relative to the instruction, 8D and a ModRM byte of mod 0 and rm 5.
+    void find_places(const elf_segment &s) {
+        for (u64 at = 0; at + 6 <= s.bytes.size(); at++)
+            if (u8(s.bytes[at]) == 0x8D && (u8(s.bytes[at + 1]) & 0xC7) == 5)
+                places.insert(s.address + at + 6 + u64(s64(int(u32(number(s.bytes, at + 2, 4))))));
+    }
+
     void guess(u64 at) {
         if (program.code_at(at) && !regions.count(at))
             guesses.push_back(at);
@@ -101,6 +114,8 @@ private:
             code = {reinterpret_cast<const u8 *>(image.data()), u32(image.size()), low, s.address, s.address + s.bytes.size()};
         frame f(module, opt, name(at), code, at);
         regions[at] = f.function;
+        if (made++ % part.count != part.number)
+            f.function->deleteBody();                 // another object has it
         for (auto [where, family] : f.untranslated)
             result.untranslated.emplace(where, translation::lack{family, certain});
     }
@@ -132,20 +147,25 @@ private:
     llvm::Module &module;
     options opt;
     const elf_program &program;
+    const program_part part;
+    u64 made = 0;
     translation result;
     std::string image;                                // the program from its first address on, as the file has it
     u64 low;
     std::deque<u64> found, guesses;
     std::set<u64> after_calls;
     std::map<u64, std::vector<u64>> tables;
+    std::set<u64> places;
     bool certain = true;
 };
 
 }  // namespace
 
-translation translate(llvm::Module &module, options opt, const elf_program &program) {
-    finder f(module, opt, program);
+translation translate(llvm::Module &module, options opt, const elf_program &program, const program_part &part) {
+    finder f(module, opt, program, part);
     translation result = f.run();
+    if (part.number)
+        return result;
 
     llvm::LLVMContext &context = module.getContext();
     llvm::Type *i64 = llvm::Type::getInt64Ty(context);

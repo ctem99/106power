@@ -1,9 +1,9 @@
 // The opcode maps, written from Intel's manual (R/docs/x86/325462-sdm-combined.pdf, "SDM"; pages are those of the PDF
 // file): Tables A-2 to A-6, pp. 2995-3008, and A-7 to A-22, pp. 3009-3017, with the pages of the single instructions
 // for operand sizes and for "NP" (p. 688: 66, F2, F3 not allowed). One line for each opcode with its form. What the
-// presented processor lacks and what the maps leave blank has no line and is #UD; so are the instructions that raise
-// #UD for a program there: ud1, ud0 (p. 2026), rsm (outside SMM), those of VMX, SMX and MONITOR, which CPUID does not
-// name.
+// presented processor lacks and what the maps leave blank, but for ffreep, has no line and is #UD; so are the
+// instructions that raise #UD for a program there: ud1, ud0 (p. 2026), rsm (outside SMM), those of VMX, SMX and MONITOR,
+// which CPUID does not name.
 #pragma once
 #include "insn.h"
 
@@ -454,6 +454,7 @@ constexpr entry x87_map[] = {
     FARITHMETIC(0xDE, i, Mw),
     F2(0xDE, reg_n(0), faddp, STi, ST), F2(0xDE, reg_n(1), fmulp, STi, ST), F0(0xDE, 0xD9, fcompp), F2(0xDE, reg_n(4), fsubrp, STi, ST),
     F2(0xDE, reg_n(5), fsubp, STi, ST), F2(0xDE, reg_n(6), fdivrp, STi, ST), F2(0xDE, reg_n(7), fdivp, STi, ST),
+    F1(0xDF, reg_n(0), ffreep, STi),                       // a blank of Table A-22; QEMU 11.1.4 has it as ffree and a pop
     F1(0xDF, mem_n(0), fild, Mw), F1(0xDF, mem_n(1), fisttp, Mw), F1(0xDF, mem_n(2), fist, Mw), F1(0xDF, mem_n(3), fistp, Mw),
     F1(0xDF, mem_n(4), fbld, Mt), F1(0xDF, mem_n(5), fild, Mq), F1(0xDF, mem_n(6), fbstp, Mt), F1(0xDF, mem_n(7), fistp, Mq),
     F1(0xDF, is(0xE0), fnstsw, AX), F2(0xDF, reg_n(5), fucomip, ST, STi), F2(0xDF, reg_n(6), fcomip, ST, STi),
