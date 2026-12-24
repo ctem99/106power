@@ -9,7 +9,19 @@
 // movs and stos upwards go in blocks of 64 and 16 bytes where nobody can tell: no block has a byte in two pages, of either
 // operand, so that when one faults its first element would have; and source and destination are so far apart that no byte
 // of a block is read after one of the same block was written.
+//
+// scas and cmps upwards go in blocks of 16 bytes, compared at once; the first element that ends the search is found from the
+// mask. x86 reads the elements one after another, and no other processor may see them read in another order (p. 3472; what
+// p. 3476 leaves open is for stores):
+//   - scas reads a block by one access, as if all its elements were read at the same moment. The address has to be a
+//     multiple of 16 for that, so the elements before go singly, and all do that do not lie at a multiple of their size.
+//   - cmps reads by turns from two places, and no access of the host does that: one block after the other would read the
+//     second element of RSI's before the first of RDI's. It goes in blocks only while the thread is `alone` (state.h).
+// What a block reads behind the element that ends the search is in the same page, and nobody sees it read.
+// Downwards every element goes singly: a fault has to show the highest address of a block, not its first.
 #include "lift.h"
+
+#include <llvm/IR/IntrinsicsPowerPC.h>
 
 namespace p18 {
 
@@ -134,6 +146,100 @@ void in_blocks(const string &s, BasicBlock *singly, BasicBlock *after) {
     ir.CreateCondBr(ir.CreateICmpEQ(s.reg(rcx), s.number(0)), after, next);
 }
 
+// The end of a repeated scas or cmps: each place that comes to it brings the last two numbers compared.
+struct ending {
+    BasicBlock *block;
+    llvm::PHINode *a, *b;
+
+    ending(frame &f, llvm::Type *type) : block(f.new_block()) {
+        a = llvm::PHINode::Create(type, 3, "", block);
+        b = llvm::PHINode::Create(type, 3, "", block);
+    }
+    void with(BasicBlock *from, const compared &c) const {
+        a->addIncoming(c.a, from);
+        b->addIncoming(c.b, from);
+    }
+};
+
+// One element of scas or cmps with its count, then the end or, if there is more to do, `next`.
+void one_compared(const string &s, const ending &over, BasicBlock *next) {
+    llvm::IRBuilder<> &ir = s.f.ir;
+    compared c = element(s);
+    s.move(rcx, s.number(~u64{0}));
+    Value *equal = ir.CreateICmpEQ(c.a, c.b);            // ZF: repe goes on while it is 1, repne while it is 0, p. 1855, 1857
+    Value *found = s.i.prefixes & prefix_repne ? equal : ir.CreateNot(equal);
+    over.with(ir.GetInsertBlock(), c);
+    ir.CreateCondBr(ir.CreateOr(ir.CreateICmpEQ(s.reg(rcx), s.number(0)), found), over.block, next);
+}
+
+// The way in blocks for scas and cmps, for a count that is not 0; goes to `singly` with a count that is not 0 either.
+void compared_in_blocks(const string &s, const ending &over, BasicBlock *singly) {
+    using namespace llvm::Intrinsic;
+    frame &f = s.f;
+    llvm::IRBuilder<> &ir = f.ir;
+    const bool scans = is_scas(s.i.op), for_equal = s.i.prefixes & prefix_repne;
+    const u32 bits = s.i.size, bytes = bits / 8;
+    auto enough = [&] { return ir.CreateICmpUGE(s.reg(rcx), s.number(small / bytes)); };
+    auto as_lanes = [&](Value *v) { return f.as(v, ir.getIntNTy(bits)); };
+    Value *use = ir.CreateAnd(ir.CreateICmpEQ(s.step, s.number(bytes)), enough());
+    use = ir.CreateAnd(use, scans ? f.test_aligned(f.address(s.i.operands[1]), bytes)
+                                  : ir.CreateIsNotNull(f.field(offsetof(state, alone), ir.getInt64Ty())));
+    Value *pattern = scans ? ir.CreateVectorSplat(small / bytes, f.gpr(rax, bits)) : nullptr;
+    BasicBlock *next = f.new_block(), *place = f.new_block(), *single = f.new_block();
+    BasicBlock *whole = f.new_block(), *none = f.new_block(), *more = f.new_block(), *ends = f.new_block();
+    ir.CreateCondBr(use, next, singly);
+
+    ir.SetInsertPoint(next);                             // the count is not 0
+    ir.CreateCondBr(enough(), place, singly);
+    ir.SetInsertPoint(place);
+    Value *fits = scans ? f.test_aligned(f.address(s.i.operands[1]), small)
+                        : ir.CreateICmpUGE(ir.CreateBinaryIntrinsic(umin, room(s, rsi), room(s, rdi)), s.number(small));
+    ir.CreateCondBr(fits, whole, single);
+    ir.SetInsertPoint(single);
+    one_compared(s, over, next);
+
+    ir.SetInsertPoint(whole);
+    Value *a = scans ? pattern : as_lanes(f.guest_load(f.address(s.i.operands[0]), 128));
+    Value *b = as_lanes(scans ? f.guest_load_whole(f.address(s.i.operands[1])) : f.guest_load(f.address(s.i.operands[1]), 128));
+    const ID compare = bits == 8    ? ppc_altivec_vcmpequb_p
+                       : bits == 16 ? ppc_altivec_vcmpequh_p
+                       : bits == 32 ? ppc_altivec_vcmpequw_p
+                                    : ppc_altivec_vcmpequd_p;
+    const u32 asks = for_equal ? 1 : 3;                  // whether one is equal, or one not
+    Value *found = ir.CreateIsNotNull(ir.CreateIntrinsic(compare, {f.number(32, asks), a, b}));
+    ir.CreateCondBr(found, ends, none);
+    ir.SetInsertPoint(none);
+    ir.CreateCondBr(ir.CreateICmpEQ(s.reg(rcx), s.number(small / bytes)), ends, more);
+
+    auto go_on = [&](Value *by) {                        // by bytes
+        s.move(rcx, ir.CreateNeg(ir.CreateUDiv(by, s.number(bytes))));
+        if (!scans)
+            s.move(rsi, by);
+        s.move(rdi, by);
+    };
+    ir.SetInsertPoint(more);
+    go_on(s.number(small));
+    if (scans)                                           // still a multiple of 16
+        ir.CreateCondBr(enough(), whole, singly);
+    else
+        ir.CreateBr(next);
+
+    // The search ends in this block: with the first element of the mask or, since the count does, with the last of all.
+    ir.SetInsertPoint(ends);
+    Value *mask = f.as_xmm(ir.CreateSExt(for_equal ? ir.CreateICmpEQ(a, b) : ir.CreateICmpNE(a, b), a->getType()));
+    Value *low = f.extract(mask, 0), *in_low = ir.CreateIsNotNull(low);
+    Value *half = ir.CreateSelect(in_low, low, ir.CreateOr(f.extract(mask, 1), f.number(64, u64{1} << 63)));
+    Value *at = ir.CreateAnd(ir.CreateBinaryIntrinsic(cttz, half, ir.getTrue()), f.number(64, -u64{bits}));      // in the half, in bits
+    auto last = [&](Value *v) {
+        v = f.as_xmm(v);
+        return ir.CreateTrunc(ir.CreateLShr(ir.CreateSelect(in_low, f.extract(v, 0), f.extract(v, 1)), at), ir.getIntNTy(bits));
+    };
+    over.with(ends, {scans ? f.gpr(rax, bits) : last(a), last(b)});
+    Value *done = ir.CreateAdd(ir.CreateLShr(at, 3), ir.CreateSelect(in_low, f.number(64, bytes), f.number(64, 8 + bytes)));
+    go_on(ir.CreateTrunc(done, s.number(0)->getType()));
+    ir.CreateBr(over.block);
+}
+
 void repeated(const string &s) {
     frame &f = s.f;
     llvm::IRBuilder<> &ir = f.ir;
@@ -142,26 +248,30 @@ void repeated(const string &s) {
     BasicBlock *some = f.new_block(), *singly = f.new_block(), *after = f.new_block();
     ir.CreateCondBr(ir.CreateICmpEQ(s.reg(rcx), s.number(0)), after, some);      // "WHILE CountReg != 0", p. 1853
     ir.SetInsertPoint(some);
-    // with a base in FS or GS the registers do not tell the page and the distance
-    const bool plain = is_stos(i.op) || (is_movs(i.op) && i.operands[1].segment != seg_fs && i.operands[1].segment != seg_gs);
-    if (plain)
-        in_blocks(s, singly, after);
-    else
-        ir.CreateBr(singly);
-
-    ir.SetInsertPoint(singly);
-    compared c = element(s);
-    s.move(rcx, s.number(~u64{0}));
-    Value *end = ir.CreateICmpEQ(s.reg(rcx), s.number(0));
-    if (!compares) {
-        ir.CreateCondBr(end, after, singly);
-    } else {
-        BasicBlock *over = f.new_block();
-        Value *equal = ir.CreateICmpEQ(c.a, c.b);        // ZF: repe goes on while it is 1, repne while it is 0, p. 1855, 1857
-        ir.CreateCondBr(ir.CreateOr(end, i.prefixes & prefix_repne ? equal : ir.CreateNot(equal)), over, singly);
-        ir.SetInsertPoint(over);
-        f.set_flags_sub(c.a, c.b, ir.CreateSub(c.a, c.b));
+    f.settle(1u << rcx | (is_stos(i.op) || is_scas(i.op) ? 0 : 1u << rsi) | (is_lods(i.op) ? 1u << rax : 1u << rdi));
+    // with a base in FS or GS, which RDI never has, the registers do not tell the page and the distance
+    const operand *from = is_movs(i.op) ? &i.operands[1] : is_cmps(i.op) ? &i.operands[0] : nullptr;
+    const bool plain = !is_lods(i.op) && !(from && (from->segment == seg_fs || from->segment == seg_gs));
+    if (compares) {
+        const ending over(f, ir.getIntNTy(i.size));
+        if (plain)
+            compared_in_blocks(s, over, singly);
+        else
+            ir.CreateBr(singly);
+        ir.SetInsertPoint(singly);
+        one_compared(s, over, singly);
+        ir.SetInsertPoint(over.block);
+        f.set_flags_sub(over.a, over.b, ir.CreateSub(over.a, over.b));
         ir.CreateBr(after);
+    } else {
+        if (plain)
+            in_blocks(s, singly, after);
+        else
+            ir.CreateBr(singly);
+        ir.SetInsertPoint(singly);
+        element(s);
+        s.move(rcx, s.number(~u64{0}));
+        ir.CreateCondBr(ir.CreateICmpEQ(s.reg(rcx), s.number(0)), after, singly);
     }
     ir.SetInsertPoint(after);
 }
