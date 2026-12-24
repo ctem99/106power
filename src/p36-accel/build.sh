@@ -3,13 +3,13 @@
 # before it: OUT/RadeonAccel.kext and its 2D plug-in OUT/RadeonAccelGA.plugin. Both belong in /System/Library/Extensions, owned by
 # root:wheel.
 #
-# build.sh OUT          a folder outside the sources; ACCEL_SDK: Apple's 10.5 SDK, default work/p36/MacOSX10.5.sdk of the checkout
+# build.sh OUT          a folder outside the sources; ACCEL_SDK: Apple's 10.5 SDK, default src/p2-kextbuild/sdk.sh's
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 main=$(cd "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
-sdk=${ACCEL_SDK:-$main/work/p36/MacOSX10.5.sdk}
+sdk=${ACCEL_SDK:-$("$repo/src/p2-kextbuild/sdk.sh")}
 [ $# = 1 ] || { sed -n '6p' "$0" >&2; exit 2; }
 mkdir -p "$1/made"
 out=$(cd "$1" && pwd)

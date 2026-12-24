@@ -1,6 +1,6 @@
 #!/bin/bash
 # P36: the driver package with which Leopard 10.5.8 starts from its disk on qemu powernv8: PowerDarwin's own package
-# (tests/fast/boot.sh keeps it) with
+# (tools/fast/boot.sh keeps it) with
 #   src/p17-kexts/PowerNVPCI, PowerNVXICS, PowerNVClock, PowerNVPower, PowerNVNVRAM
 #                                               the PCI host bridge, the interrupt controller, OPAL's clock, its power switch and its NVRAM,
 #                                               built for ppc by src/p2-kextbuild/kext.sh
@@ -114,7 +114,7 @@ if [ -n "$desktop" ]; then
          "$extensions/IOGraphicsFamily.kext" "$extensions/IONDRVSupport.kext")
 else
   package=$main/work/fast/PowerDarwin-9L30-1.mkext
-  [ -s "$package" ] || fail "no $package: tests/fast/boot.sh makes it"
+  [ -s "$package" ] || fail "no $package: tools/fast/boot.sh makes it"
   kexts=("$own/PowerNVPCI.kext" "$own/PowerNVXICS.kext" "$own/PowerNVClock.kext" "$own/PowerNVPower.kext" "$own/PowerNVNVRAM.kext" "$apple/AppleAHCIPort.kext"
          "$apple/IOAHCIFamily.kext" "$apple/IOAHCIFamily.kext/Contents/PlugIns/IOAHCIBlockStorage.kext")
 fi

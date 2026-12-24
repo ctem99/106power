@@ -4,7 +4,7 @@
 # its patches are FrostByte's (toolchain/darwin-cross/build-toolchain.sh, --mode=cross); this script gives them the archives of
 # the resources folder instead of downloads, an automake (macOS and Homebrew have none here) and GNU sed.
 #   from      R/soft/macosx/ppc/frostbyte, R/sdk/macosx/gcc-15.3.0-darwin9 (R: /Volumes/osport/resources; _SOURCE.md beside them)
-#   SDK       a copy of Apple's MacOSX10.5.sdk (tests/p36/DrawSpeed/build.sh unpacks it from Xcode 3.1.4) as <prefix>/sdk
+#   SDK       a copy of Apple's MacOSX10.5.sdk (src/p2-kextbuild/sdk.sh) as <prefix>/sdk
 #   prefix    /Volumes/osport/common/gcc-darwin9-$(uname -m), with BUILD.txt
 # Needs: Xcode's command line tools; from Homebrew autoconf, libtool, gnu-sed.
 # Usage: src/p36-gl/toolchain.sh WORK      (WORK: a folder for the build, some 6 GB; P36_JOBS: compile jobs at once, 6 if not set)
@@ -17,7 +17,7 @@ main=$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-d
 resources=/Volumes/osport/resources
 frostbyte=$resources/soft/macosx/ppc/frostbyte
 archives=$resources/sdk/macosx/gcc-15.3.0-darwin9
-sdk=$main/work/p36/MacOSX10.5.sdk
+sdk=$("$here/../p2-kextbuild/sdk.sh")
 prefix=/Volumes/osport/common/gcc-darwin9-$(uname -m)
 if [ -f "$prefix/BUILD.txt" ]; then echo "$prefix"; exit 0; fi
 for f in "$frostbyte/toolchain/darwin-cross/build-toolchain.sh" "$archives/gcc-15.3.0.tar.xz" "$sdk/SDKSettings.plist"; do

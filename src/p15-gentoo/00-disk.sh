@@ -9,7 +9,7 @@
 # on.
 # Usage: 00-disk.sh [--dry-run] [address]   (address 0:2:2 when not given; --dry-run lists and checks, writes nothing)
 # P15_LSBLK=<file> reads the disk listing from <file> (the output of the lsblk command below) instead of running lsblk;
-# it is meant for --dry-run in tests/p15/scripts.sh. Exit: 0 done, 1 failed, 2 usage, 3 refused.
+# it is meant for --dry-run on another machine. Exit: 0 done, 1 failed, 2 usage, 3 refused.
 set -Eeuo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)

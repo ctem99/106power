@@ -14,7 +14,7 @@
 #   file      the overlay becomes the raw image, read-only, when the guest ended by its own power-off and the volume's header
 #             says it was unmounted; its sha256 is printed. An image made again has another one (times)
 # --commands makes work/p6-root/root-commands.img from root.img: the same volume with commands/ beside this script added, so
-# that the single-user shell runs a list of commands at its start and prints them with their answers (tests/p6/md0_prompt.sh):
+# that the single-user shell runs a list of commands at its start and prints them with their answers:
 #   /private/var/root/.profile    commands/profile.sh, which the login shell reads after /etc/profile
 #   /private/var/root/commands    commands/list.txt, a command a line; no answer is on the volume
 #   /usr/local/bin/               the programs commands/*.c, compiled in the guest by its gcc
@@ -22,13 +22,11 @@
 # --vectors makes work/p6-root/root-vectors.img in the same way, with the list and the programs of vectors/ (and commands/'s
 # profile.sh): what interrupts in ways of its own on a POWER8, first of all a program that compares denormalized numbers.
 # --remap makes work/p6-root/root-remap.img so, with those of remap/: a program that looks for old contents behind addresses mapped
-# again (tests/p6/xnu_strict.sh).
-# --dcbz makes work/p6-root/root-dcbz.img so, with those of dcbz/: what a program's 32-byte dcbz clears (tests/p6/dcbz_programs.sh).
-# --state makes work/p6-root/root-state.img so, with those of state/: what a program finds of its registers (tests/p6/thread_state.sh).
-# --shell makes work/p6-root/root-shell.img so, with those of shell/: commands/'s and cksum, for commands typed at the prompt
-# (tests/p20/shell64.sh).
-# --network makes work/p6-root/root-network.img so, with those of network/: an interface's name and address, and files over TCP
-# (tests/p20/network64.sh).
+# again.
+# --dcbz makes work/p6-root/root-dcbz.img so, with those of dcbz/: what a program's 32-byte dcbz clears.
+# --state makes work/p6-root/root-state.img so, with those of state/: what a program finds of its registers.
+# --shell makes work/p6-root/root-shell.img so, with those of shell/: commands/'s and cksum, for commands typed at the prompt.
+# --network makes work/p6-root/root-network.img so, with those of network/: an interface's name and address, and files over TCP.
 # A program whose name ends in 64 is compiled for ppc64, any other for ppc. A first line "/* gcc: ... */" has
 # further arguments for the compiler.
 # In the guest root.img's own files are compared before and after; the volume holds these and nothing more, every library the

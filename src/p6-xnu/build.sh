@@ -13,8 +13,8 @@
 #   XNU_BUILD_PATCHES=<dir>  another folder than src/p6-xnu/patches
 #   XNU_BUILD_DIR=<dir>      another folder than the one below
 #   XNU_BUILD_OWN=yes        in a git worktree: a plain folder of its own too, plain-<name of the worktree>
-# Prints the folder of the build and nothing else on stdout, so that a test can say
-#   MD0_KERNEL=$(src/p6-xnu/build.sh patched)/mach_kernel tests/p6/md0_prompt.sh
+# Prints the folder of the build and nothing else on stdout, so that one can say
+#   tools/fast/boot.sh --kernel "$(src/p6-xnu/build.sh patched)/mach_kernel"
 # Exits 0 when the kernel there is that of the sources and patches of now; 1 when a step fails; 2 on a usage error.
 #
 # The folder is work/p6-xnu/plain or work/p6-xnu/patched of the main checkout, side by side; a git worktree has a patched one
@@ -38,7 +38,7 @@
 #   - a changed file of another kind (makefiles, conf/files*, MASTER*, *.defs, *.exports, scripts) or a header that a *.defs
 #     includes: the makefiles do not know all that depends on them
 # When make stopped at an error, the dependencies of what it had compiled are put into Makedep before the next build; the
-# makefiles do that only after a link. tests/p6/xnu_build.sh compares a kernel built after a change with one built whole.
+# makefiles do that only after a link.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)

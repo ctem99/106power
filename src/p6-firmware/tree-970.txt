@@ -9,13 +9,13 @@
 #   Q37   R/docs/macintosh/Apple-Developer-Notes/Developer_Notes/Macintosh_CPUs-G5/PowerMacG5_Aug03/, the
 #         developer note of that machine (each page holds its text on line 100; places by section heading)
 #   FDT   the flattened tree skiboot hands the payload on qemu-system-ppc64 -M powernv8 (QEMU 11.1.4, Homebrew
-#         skiboot.lid), dumped by tests/p6/devtree.sh into runs/P6/devtree/<UTC time>/fdt.dtb from the address
+#         skiboot.lid), dumped with the monitor's pmemsave from the address
 #         skiboot's console line "INIT: Starting kernel at ..., fdt at <address> <size> bytes" gives
 #   skiboot R/tools/ibmpower/skiboot (0c32c70b9), how it reads its CPU nodes
 #
 # The tree is made by build/openbios-mini/patches/powernv/0007-0011, for the interrupt controllers 0014
 # (arch/ppc/powernv/fdt.c, tree970.c, tree.fs) and for PCI 0030 (pci.c).
-# The "check" lines at the end are what tests/p6/devtree.sh reads; everything else is for the reader.
+# The "check" lines at the end are for a program that compares; everything else is for the reader.
 
 ## 1. What xnu-1228.15.4 reads from the device tree on its 970 path up to StartIOKit
 
@@ -208,7 +208,7 @@
 #     space is left out, a PHB3 has none), compatible, vendor-id, device-id, revision-id, class-code,
 #     subsystem-vendor-id, subsystem-id, interrupts (the pin). The display the console is on has AAPL,boot-display
 #     (IONDRVFramebuffer, IOBootFramebuffer); 1002:4e44 also has the Mac card's VRAM,totalsize, model, ATY,Rom#,
-#     ATY,Card#, ATY,Fcode. Checked by tests/p4/emulated_cards.sh, through what the kernel's drivers find
+#     ATY,Card#, ATY,Fcode.
 #
 # /chosen  (ROM 35155-35214)
 #   stdin, stdout, memory, mmu  ihandles                 ROM 35168-35189; OpenBIOS's, plus its cpu

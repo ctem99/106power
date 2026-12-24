@@ -1,8 +1,8 @@
 #!/bin/bash
-# Boots a kernel, 32-bit or 64-bit, on qemu powernv8 as tests/fast/boot.sh does and says which functions it ran last and which it reached at all.
+# Boots a kernel, 32-bit or 64-bit, on qemu powernv8 as tools/fast/boot.sh does and says which functions it ran last and which it reached at all.
 #
-#   trace.sh [--until <function>|<0x address>] [--last <n>] [--cost] [--record <folder>] [<option of tests/fast/boot.sh> ...]
-#            <kernel> [<option of tests/fast/boot.py> ...]
+#   trace.sh [--until <function>|<0x address>] [--last <n>] [--cost] [--record <folder>] [<option of tools/fast/boot.sh> ...]
+#            <kernel> [<option of tools/fast/boot.py> ...]
 #
 # QEMU's plugins execlog and drcov (src/p16-qemu/plugins.sh builds them for the QEMU that is used) watch the kernel's code
 # from its first instruction on: not the firmware's, not that of programs, whose addresses are the same. The run ends where
@@ -65,7 +65,7 @@ trap 'exit 1' INT TERM
 
 boot() { # record's name, QEMU's arguments, boot.py's options
   local name=$1 arguments=$2; shift 2
-  local command=("$root/tests/fast/boot.sh" --record "$out/$name" ${pass[@]+"${pass[@]}"} --qemu "$arguments" "$kernel" "$@")
+  local command=("$root/tools/fast/boot.sh" --record "$out/$name" ${pass[@]+"${pass[@]}"} --qemu "$arguments" "$kernel" "$@")
   { printf '%q ' "${command[@]}"; echo; } >> "$out/trace.txt"
   python3 -I "$here/trace.py" timed "$tmp/$name.time" "${command[@]}" > "$tmp/$name.said" 2>&1 &
   pid=$!

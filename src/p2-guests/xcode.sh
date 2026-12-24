@@ -6,8 +6,7 @@
 # src/p2-guests/leopard-update.sh, sent over ssh, makes of the disc's XcodeTools.mpkg one with the packages below only, as the
 # choices of the original bring 1 GB of documentation and examples along, and installs it with /usr/sbin/installer. Each file
 # of the packages' bills of materials is then compared with the disk; when Spotlight's index is done the guest is shut down and
-# its disk made one read-only file, whose sha256 is printed; it belongs in src/p2-guests/images.sha256, which
-# tests/p2/xcode.sh reads.
+# its disk made one read-only file, whose sha256 is printed; it belongs in src/p2-guests/images.sha256.
 #   in /Developer   Xcode and its tools, gcc 4.0.1 and 4.2.1, the 10.5 SDK, the command line tools
 #   in /            the same compilers and command line tools (/usr/bin), the headers and link files of the system
 #                   (/usr/include, Kernel.framework's Headers), of X11 and of OpenGL, xcodebuild and xcode-select

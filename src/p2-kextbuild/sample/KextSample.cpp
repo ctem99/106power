@@ -1,4 +1,4 @@
-// The kext tests/p2/kextload.sh loads to show that what kext.sh builds runs: a driver that matches IOResources by a
+// A kext to load in a guest, to show that what kext.sh builds runs: a driver that matches IOResources by a
 // personality of its own, calls the kernel's C and C++ functions from where the kernel puts it, allocates and takes a lock.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>

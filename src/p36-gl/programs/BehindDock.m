@@ -1,7 +1,7 @@
 /*
  * P36: a window as wide as the screen is shown behind the Dock and taken away again, so that the window server draws all of the Dock
  * anew, in one go. Runs in the guest: BehindDock [times], once without a number. It says "NUMBER of TIMES" after each, when the Dock
- * has had three seconds to be whole again, and leaves it so for five more. Always exits 0: tests/p36/opengl.sh, which starts it, looks at the Dock.
+ * has had three seconds to be whole again, and leaves it so for five more. Always exits 0; who starts it looks at the Dock.
  */
 #import <Cocoa/Cocoa.h>
 #include <stdio.h>

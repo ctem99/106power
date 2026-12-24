@@ -1,5 +1,5 @@
 /*
- * An ordinary OpenGL program with a window, for tests/p36/opengl.sh: an NSOpenGLView with a double buffer and a depth buffer.
+ * An ordinary OpenGL program with a window: an NSOpenGLView with a double buffer and a depth buffer.
  *   GLWindow card|soft <out.ppm> [<x> <y>] [hold]
  * card asks for an accelerated renderer, soft for Apple's software renderer by its id.  The picture is a lit cube with a texture
  * and perspective, a triangle through it that the depth test cuts, a blended one over both, and a strip of a vertex buffer.

@@ -19,7 +19,7 @@
 #                            screen saver, no scheduled Software Update), and the shutdown. Record runs/P2/leopard-setup/
 #               A run in which a picture does not show in time is ended and tried again, up to three times in all.
 #               The disk of the two is made one read-only qcow2 file, whose sha256 is printed; it belongs in
-#               src/p2-guests/images.sha256, which tests/p2/leopard.sh reads.
+#               src/p2-guests/images.sha256.
 #     setup     the second run alone, on <disk>, what an "install" run left in work/p2-guests/overlays/
 #     update    work/p2-guests/leopard-10.5.8.qcow2, from leopard-10.5.4.qcow2 and Apple's combo update: the update's disk
 #               image, made raw, is the guest's CD, and src/p2-guests/leopard-update.sh, sent over ssh, installs its package

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P6: has the volume of a folder been there all the time? For src/p6-xnu/build.sh and tests/p6/xnu_build.sh.
+"""P6: has the volume of a folder been there all the time? For src/p6-xnu/build.sh.
 
   volume.py id PATH      one line for the mount PATH lies on: its device, when that device's node was made (another disk image
                          attached), and the inode of the folder it is mounted over, which macOS makes anew under /Volumes at each

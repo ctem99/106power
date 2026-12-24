@@ -1,5 +1,5 @@
 /*
- * DrawSpeed, for tests/p36/speed.sh: makes three drawings on the desktop of Mac OS X 10.5 and times them with the guest's clock.
+ * DrawSpeed: makes three drawings on the desktop of Mac OS X 10.5 and times them with the guest's clock.
  *
  *   window  a window of 400 x 300 points with a title bar and a shadow is moved over the desktop's picture. The next move is made
  *           when the window server says that the screen has changed where the window went: a count is a move that was shown
@@ -15,7 +15,7 @@
  * Each drawing goes on for <seconds>, at least three times. The system chooses OpenGL's renderer; its name is printed. At the end of
  * a drawing one certain step of it stays on the screen: "hold <drawing> <x> <y> <width> <height>" says where, from the top left of the
  * screen, and it goes away when a line comes on the standard input. The picture is taken from outside, as the screen has it;
- * whether glReadPixels gives the same is tests/p36/ReadBack's to say.
+ * whether glReadPixels gives the same is not looked at here.
  *
  * "begin <drawing>", "drawn <drawing>", then "end <drawing> <times> <seconds> <own> <window server> <kernel>": the time from the
  * first to the last, and the processor seconds this program, the window server and the kernel's threads had in it.

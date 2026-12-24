@@ -23,8 +23,8 @@
 //      instruction itself decides on (alignment, division) is trap_if() before anything is written; it ends with every
 //      register as it was.
 //
-// lift/moves.cpp is an example for numbers, tests/p18/frame/probe.cpp for flags, conditions, control, XMM registers and
-// x87 fields. A family's test: tests/p18/<family>.sh, made with tests/p18/family.sh as tests/p18/moves.sh is; it needs
+// lift/moves.cpp is an example for numbers, bench/probe.cpp for flags, conditions, control, XMM registers and
+// x87 fields. A family is held against captured processor states by tools/p18-engine/family.sh; it needs
 // nothing of another family. Cases that jump or mix families run through p18-probe or once those families are there.
 #pragma once
 #include <llvm/IR/IRBuilder.h>

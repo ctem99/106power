@@ -1,7 +1,7 @@
 #!/bin/bash
 # P6: builds the kernel of tag xnu-1228.15.4 with Apple's compilers of its time: gcc 4.0.1, as and ld64 of Xcode 3.1.4 in the
-# Leopard 10.5.8 guest on qemu's mac99. It is the reference the kernel of src/p6-xnu/build.sh is held against
-# (tests/p6/xnu_reference.sh). build.sh --host guest calls it.
+# Leopard 10.5.8 guest on qemu's mac99. It is the reference the kernel of src/p6-xnu/build.sh is held against.
+# build.sh --host guest calls it.
 #   plain    the tag as it is, the makefiles too: what the guest lacks (relpath, seg_hack, the CTF tools, kextsymboltool and
 #            libkld.a) is built there from the tool sources src/p6-xnu/tools.sh names and lies where the makefiles look for it.
 #            WERROR= alone is given, as there

@@ -30,7 +30,7 @@
 # the docker image's id and the installed openbios-ppc's sha256; with g5, the G5 OpenBIOS commit and the installed
 # openbios-ppc-g5's sha256.
 # Environment: P16_TARBALL names another tarball (still checked against TARBALL_SHA256), P16_SERIES another series file
-# (its folders under patches/ beside it); both for tests/p16/build.sh. P16_WORK names another work folder in place of
+# (its folders under patches/ beside it). P16_WORK names another work folder in place of
 # work/p16-qemu/$(uname -m) (src/p2-guests/run.sh in a worktree builds into the main checkout's). P16_JOBS sets how many
 # compile jobs run at once (default: one per processor of this Mac).
 # Needs: Xcode command line tools, Python 3.9 or later (QEMU's configure), and from Homebrew glib, pixman, pkgconf,

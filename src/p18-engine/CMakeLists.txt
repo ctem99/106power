@@ -1,8 +1,8 @@
 # The translation engine: the decoder, a library that needs nothing, and with P18_TRANSLATOR the translator, which needs LLVM.
-#   cmake -G Ninja -S src/p18-engine -B <dir> [-DP18_TESTS=ON] [-DP18_TRANSLATOR=ON [-DP18_BENCH=<directory of the bench's state.h>]]
+#   cmake -G Ninja -S src/p18-engine -B <dir> [-DP18_TRANSLATOR=ON [-DP18_BENCH=<directory of the bench's state.h>]]
 #   cmake --build <dir> -j ${P18_JOBS:-4}
 # LLVM's directory: -DCMAKE_PREFIX_PATH=<Homebrew>/opt/llvm
-# Languages: Homebrew's LLVM 23.1.7 CMake files, which P18_TESTS reads, need both C and CXX.
+# Languages: Homebrew's LLVM 23.1.7 CMake files need both C and CXX.
 cmake_minimum_required(VERSION 3.24)
 project(p18-engine LANGUAGES C CXX)
 
@@ -16,21 +16,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(p18_decode STATIC decode/decode.cpp decode/names.cpp)
 target_include_directories(p18_decode PUBLIC decode)
 target_compile_options(p18_decode PRIVATE -Wall -Wextra -ffreestanding -fno-exceptions -fno-rtti)
-
-option(P18_TESTS "the programs of tests/p18/decoder.sh" OFF)
-if(P18_TESTS)
-  # LLVM's directory: -DCMAKE_PREFIX_PATH=<Homebrew>/opt/llvm
-  find_package(LLVM CONFIG REQUIRED)
-  set(P18_TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/p18/decoder CACHE PATH "where check.cpp is")
-  set(tests ${P18_TEST_SOURCES})
-  add_executable(check ${tests}/check.cpp)
-  target_include_directories(check SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-  target_compile_options(check PRIVATE -Wall -Wextra)
-  target_link_libraries(check PRIVATE p18_decode LLVM)
-  add_executable(records ${tests}/records.cpp)
-  target_compile_options(records PRIVATE -Wall -Wextra)
-  target_link_libraries(records PRIVATE p18_decode)
-endif()
 
 option(P18_TRANSLATOR "the translator from x86 code to POWER8 objects" OFF)
 if(P18_TRANSLATOR)
@@ -70,7 +55,7 @@ if(P18_TRANSLATOR)
   file(GLOB routines CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/routines/*.cpp)
   p18_bitcode(routines "" ${routines})
 
-  set(P18_BENCH "" CACHE PATH "where the state.h of the test bench is; its adapter p18-bench is built when given")
+  set(P18_BENCH "" CACHE PATH "where the state.h of tools/p18-engine/bench is; its adapter p18-bench is built when given")
   if(P18_BENCH)
     p18_bitcode(bench "-DP18_BENCH_STATE=\"${P18_BENCH}/state.h\"" ${CMAKE_CURRENT_SOURCE_DIR}/bench/runtime.cpp)
     set(P18_PROBE "" CACHE FILEPATH "a source with instructions a test of the frame does by itself; p18-probe is the adapter with it")

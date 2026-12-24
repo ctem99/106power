@@ -13,8 +13,8 @@
 # Each item is written even when another fails. Fails (exit 1) when a command fails, when no kvm_pr line is among the
 # kvm lines, when a step of 00-04 has no log with its DONE line, or when the stage3's sha256 differs from 01-stage3.sh's
 # STAGE3_SHA256. Run as user or as root; as root the record is given to user, as 02-04.sh do with runs/.
-# Usage: 05-record.sh (no arguments). P15_CMDLINE=<file> reads the kernel options from <file> in place of /proc/cmdline
-# (tests/p15/scripts.sh record). Exit: 0 done, 1 failed, 2 usage, 3 refused.
+# Usage: 05-record.sh (no arguments). P15_CMDLINE=<file> reads the kernel options from <file> in place of /proc/cmdline.
+# Exit: 0 done, 1 failed, 2 usage, 3 refused.
 set -Eeuo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)

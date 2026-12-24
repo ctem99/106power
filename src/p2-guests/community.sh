@@ -7,7 +7,7 @@
 # src/p2-guests/community-restore.sh gives the disk an Apple partition map with one Journaled HFS+ volume, restores the image to
 # that volume with /usr/sbin/asr (imagescan, then restore with --erase), and blesses the volume with its own BootX.
 # Each file of the volume is then compared with the image on this Mac (src/p2-guests/volume_compare.py), and the disk becomes one
-# read-only file, whose sha256 is printed; it belongs in src/p2-guests/images.sha256, which tests/p2/community.sh reads.
+# read-only file, whose sha256 is printed; it belongs in src/p2-guests/images.sha256.
 # Record runs/P2/community-10.6.8-B1-restore/<UTC time>/: update.txt (what the guest said, with the time), source.txt (the image
 # and its sha256), asr.txt, bless.txt, compare.txt.
 # An image that is there already is not made again: move it away first. When a step fails the guest's overlay stays, and the

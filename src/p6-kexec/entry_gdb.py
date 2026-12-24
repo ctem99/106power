@@ -6,7 +6,7 @@ QEMU's stub has, and <layer|kernel>.monitor.txt QEMU's own view of the processor
 devices may be masters of the bus. Between the two, dma.json: the processor that enters the layer runs in a loop of 3000
 million instructions and nothing else runs, so what differs afterwards in the RAM was written by a device or by a
 thread waiting in OPAL; the 64-KiB blocks that differ are listed, with QEMU's RAM (a file) read before and after.
-At the kernel's entry also what tests/p6/kernel_entry_check.py reads: registers.txt, monitor.txt, low.bin, fb.bin.
+At the kernel's entry also: registers.txt, monitor.txt, low.bin, fb.bin.
 gdb.ready, layer.done and kernel.done say how far it is. Then gdb lets go of the machine, which runs on.
 """
 import hashlib

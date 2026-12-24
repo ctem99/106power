@@ -5,7 +5,7 @@ made in xnu's source (src/p6-xnu/patches/).
 usage: trialpatch.py [--pvr VERSION] [--without CHANGE] <kernel> <copy>
        trialpatch.py --undo segesid <kernel> <copy>
 
-<kernel> is a thin 32-bit ppc Mach-O (a fat file's slice: tests/p6/kernel_entry_check.py slice). VERSION is the
+<kernel> is a thin 32-bit ppc Mach-O (a fat file's slice: lipo -thin ppc). VERSION is the
 upper half of the POWER8's PVR, 0x004D unless given (skiboot include/processor.h lines 208-210: 0x004b Murano,
 0x004d Venice, 0x004c Naples). --without leaves one change out, for a test that shows what it is for. The first
 five changes are those src/sl-powernv8/main.c makes in memory to the 10A190 kernel, each explained there above its

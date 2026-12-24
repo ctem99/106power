@@ -403,7 +403,7 @@ static int nsegs;
 /*
  * Patches of the kernel image in memory, chosen with sl.patch=<name>[,<name>...] in bootargs (QEMU
  * -append); the rest of bootargs is the kernel command line. pvr970, dcbz32, hvrfid, noscc and dseg
- * are described above their functions; tests/sl-powernv8/boot.sh runs with all five.
+ * are described above their functions; the trial uses all five.
  */
 static char opt_patch[128];
 static char kernel_cmdline[256];

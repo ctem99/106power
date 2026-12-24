@@ -1,16 +1,31 @@
-# P36: what accel.sh, r300_guest.sh and opengl.sh share, read by them with `.`: a Leopard 10.5.4 on mac99 with the emulated Radeon 9700, on an
-# overlay of the test's own, into which src/p36-accel's kext and 2D plug-in are put. No test by itself.
-# The test sets repo and main (the checkout and the main checkout), record (the folder of its record) and tmp (one of its own).
+#!/bin/bash
+# Starts Leopard 10.5.4 on mac99 with the emulated Radeon 9700 (src/p4-cards/mac99_radeon.sh), on an overlay of its own, with
+# src/p36-accel's kext and 2D plug-in and build.sh's RadeonAccelGL.bundle in place of Apple's drivers, which stay installed.
+# The programs of programs/ (DrawSpeed, GLWindow, BehindDock) are put into the guest's folder made/. When the desktop is there
+# the command to reach the guest is printed, screen.png is taken, and the guest runs until it is shut down or this is ended.
+# Usage: src/p36-gl/guest.sh [apple]
+#   apple                 the unchanged system with the programs alone, to compare with
+#   P4_INSTALL=<folder>   a QEMU of src/p16-qemu/build.sh with card-system-blit in its series; default the project's
+#   GUEST_KEEP=1          the overlay stays in the record
+# Record: the main checkout's runs/P36/guest/<UTC time>/: build.txt, runner.txt, restarts.txt, screen.png, guest/.
+# Exits 0 when the guest ended after its desktop was there; 1 when a step fails; 2 on a usage or read error.
+set -euo pipefail
+
+case "$#${1:-}" in 0) kind=ours ;; 1apple) kind=apple ;; *) sed -n 's/^# Usage: /usage: /p' "$0" >&2; exit 2 ;; esac
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+main=$(dirname "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)")
+command -v magick > /dev/null || { echo "guest: no magick" >&2; exit 2; }
+record=$main/runs/P36/guest/$(date -u +%Y%m%dT%H%M%SZ)
 base=$main/work/p2-guests/leopard-10.5.4.qcow2
 sshconfig=$main/work/p2-guests/ssh/config
 password=$main/work/p2-guests/ssh/password
 for f in "$base" "$sshconfig" "$password"; do [ -s "$f" ] || { echo "$(basename "$0"): cannot read $f" >&2; exit 2; }; done
 guest=$record/guest runner= port=
 
-yes() { if "$@" > /dev/null 2>&1; then echo yes; else echo no; fi; }
 guest_start() {
   port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-  # the guest's clock starts at 9 in the morning: iCal's icon in the Dock shows the day, which must not change while the test runs
+  # the guest's clock starts at 9 in the morning: iCal's icon in the Dock shows the day, which must not change meanwhile
   "$repo/src/p4-cards/mac99_radeon.sh" "$base" "$guest" "$port" 43200 -- -rtc "base=$(date -u +%Y-%m-%dT17:00:00)" > "$record/runner.txt" 2>&1 &
   runner=$!
 }
@@ -20,7 +35,7 @@ guest_end() {
     kill "$(cat "$guest/pid" 2>/dev/null)" 2>/dev/null || true
     wait "$runner" 2>/dev/null || true
   fi
-  [ -n "${ACCEL_KEEP:-}" ] || rm -f "$guest/disk.qcow2"
+  [ -n "${GUEST_KEEP:-}" ] || rm -f "$guest/disk.qcow2"
 }
 # One connection carries all that is asked until the next start: on a busy host the guest takes minutes for a new one's keys, and its
 # sshd gives up after two
@@ -31,7 +46,7 @@ ask() {
 hang_up() { ssh -F "$sshconfig" -o ControlPath="$tmp/ssh" -O exit leopard > /dev/null 2>&1 || true; }
 root() { { cat "$password"; echo; } | ask "sudo -k; sudo -S -p '' sh -c '$1'"; }
 waited() { # seconds, command: until it holds or the guest ends. The seconds are those of a free host; one with other work is given
-  # six times as many, as they only end a test that hangs
+  # six times as many, as they only end a guest that hangs
   local end=$((SECONDS + 6 * $1)); shift
   until "$@"; do
     [ $SECONDS -lt $end ] && kill -0 "$runner" 2>/dev/null || return 1
@@ -52,7 +67,7 @@ anew() { local now; now=$(ask 'sysctl -n kern.boottime') && [ -n "$now" ] && [ "
 display() { ask 'ioreg -l -w 0 -r -c IOFramebuffer' | grep -q IOFramebufferUserClient; }
 restarted() { # one start of the guest, until the desktop is there again
   started=$(ask 'sysctl -n kern.boottime') && [ -n "$started" ] || return 1
-  # shutdown and reboot wait for kextcache, on a busy host longer than the rest of the test takes; the system call does not, and
+  # shutdown and reboot wait for kextcache, on a busy host very long; the system call does not, and
   # without a new cache the loader reads the kexts from their folder
   root 'sync; sync; (sleep 3; perl -e "syscall(55, 0)") > /dev/null 2>&1 < /dev/null &' > /dev/null 2>&1 || true
   hang_up
@@ -60,7 +75,7 @@ restarted() { # one start of the guest, until the desktop is there again
 }
 guest_restart() { # until the desktop is there again and on the display
   # Without a cache of the kexts a slow guest starts its window server before the display's driver is there. It then runs without a
-  # display until the next start. That is Leopard's own order of starting and none of what is tested, so the guest is started
+  # display until the next start. That is Leopard's own order of starting and no fault of the drivers, so the guest is started
   # again, once its cache is made or 20 minutes have gone, three times at most; restarts.txt tells how often.
   local n
   for n in 1 2 3; do
@@ -89,17 +104,37 @@ s.sendall(b'screendump "%s"\n' % path.encode())
 prompt()
 P
 }
-still() { # picture: two screendumps two guest seconds apart that are the same, but for the clock
-  shot "$1" || return 1
-  ask 'sleep 2' || return 1
-  shot "$tmp/again.png" && [ "$(other "$1" "$tmp/again.png" 1024x746+0+22)" -eq 0 ]
-}
-other() { # two pictures, region: how many pixels in 1000 are others
-  magick "$1" "$2" -alpha off -crop "$3" +repage -compose difference -composite -separate -evaluate-sequence max \
-    -threshold 5% -format '%[fx:ceil(1000*mean)]' info: 2>/dev/null || echo 1000
-}
-window() { # a Finder window, moved four times
-  ask "osascript -e 'tell application \"Finder\"' -e 'close windows' -e 'open folder \"Applications\" of startup disk' \
-    -e 'set bounds of window 1 to {60, 200, 660, 560}' -e 'delay 3' -e 'repeat with x in {100, 150, 220, 300}' \
-    -e 'set position of window 1 to {x, 200}' -e 'delay 1' -e 'end repeat' -e 'end tell'" > /dev/null
-}
+exec 3>&2        # what the user sees while the builds write into build.txt
+fail() { echo "guest: $*; record: $record" >&3; exit 1; }
+
+mkdir -p "$(dirname "$record")"
+mkdir "$record"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/p36g.XXXXXX")        # short: a unix socket path has at most 104 bytes
+cleanup() { guest_end; rm -rf "$tmp"; }
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+mkdir "$tmp/made"
+programs=(DrawSpeed GLWindow BehindDock)
+{
+  for p in "${programs[@]}"; do "$here/programs/build.sh" "$tmp/made/$p" "$here/programs/$p.m" || fail "$p does not build"; done
+  if [ "$kind" = ours ]; then
+    "$repo/src/p36-accel/build.sh" "$tmp/made" || fail "the kext does not build"
+    bundle=$("$here/build.sh" bundle fat | tail -1) && [ -d "$bundle" ] || fail "the bundle does not build"
+    cp -R "$bundle" "$tmp/made/RadeonAccelGL.bundle"
+  fi
+} > "$record/build.txt" 2>&1
+
+guest_start
+waited 2400 desktop || fail "no desktop"
+if [ "$kind" = ours ]; then
+  guest_install "$tmp/made" "${programs[@]}" || fail "the drivers are not installed"
+  guest_restart || fail "no desktop with our drivers"
+else
+  tar -C "$tmp/made" -cf - "${programs[@]}" | ask 'mkdir -p made && cd made && tar xf -' || fail "the programs are not in the guest"
+fi
+shot "$record/screen.png" || fail "no picture"
+echo "the desktop is there; record: $record"
+echo "ssh -F $sshconfig -p $port leopard"
+wait "$runner" || true
+runner=

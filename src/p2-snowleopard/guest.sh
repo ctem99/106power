@@ -1,7 +1,7 @@
 #!/bin/bash
 # P2: builds the kernel extensions of every file of sets/ here for 10A96 and 10A190 with Apple's compilers of their time: gcc 4.0.1,
 # as and ld of Xcode 3.1.4 in the Leopard 10.5.8 guest on qemu's mac99. They are the reference the kexts of build.sh on this Mac
-# are held against (tests/p2/sl_reference.sh). build.sh --host guest calls it.
+# are held against. build.sh --host guest calls it.
 # The sources, patched as for this Mac's build, the options and the headers of each build's 10.6 SDK (build.sh -S) go to a
 # case-sensitive disk image, the second disk of the guest, where guest-build.sh compiles and links them, one compiler at a time;
 # the guest writes to overlays of both images, never to them. It is reached over ssh alone, no other machine from it.

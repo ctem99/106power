@@ -14,8 +14,8 @@
 # 3. The new system starts for the first time, in the same way as the guest will be used, and makes its caches; its power,
 #    screen saver and Software Update settings are made as the Leopard guest's, and it is shut down when Spotlight's index
 #    is done.
-# 4. The disk becomes one read-only file, whose sha256 is printed; it belongs in src/p2-guests/images.sha256, which
-#    tests/p2/snowleopard.sh reads. Beside it lies snowleopard-<build>.adapted.txt, a line per adapted part, tab-separated:
+# 4. The disk becomes one read-only file, whose sha256 is printed; it belongs in src/p2-guests/images.sha256.
+#    Beside it lies snowleopard-<build>.adapted.txt, a line per adapted part, tab-separated:
 #    its place in /System/Library/Extensions, or from / on for one that is no kext, its way ("source" with tag, commit and
 #    patches, or "binary" with the changes), its version, the sha256 of its binary.
 # No file of a Leopard system goes into the volume, except the account's own records.

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds a program or a bundle for Mac OS X 10.5 on PowerPC on this Mac, with the tools of src/p2-kextbuild/toolchain.sh and the
-# MacOSX10.5.sdk of Xcode 3.1.4 (tests/p36/DrawSpeed/build.sh unpacks it into work/p36/MacOSX10.5.sdk).
+# MacOSX10.5.sdk of Xcode 3.1.4 (src/p2-kextbuild/sdk.sh).
 # Usage: src/p36-accel/user.sh <out> program|bundle <source.c> [<framework>...]     AccelUser.h is found
 # KEXTBUILD_DIR names another copy of the tools. Exits 0 when <out> is written, 1 when a step fails, 2 on a usage error.
 set -euo pipefail
@@ -9,11 +9,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 main=$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)")
 tools=${KEXTBUILD_DIR:-$main/work/p2-kextbuild}
-sdk=$main/work/p36/MacOSX10.5.sdk
 out=$1 kind=$2 source=$3
 shift 3
 fail() { echo "user.sh: $*" >&2; exit 1; }
-[ -d "$sdk" ] || fail "no $sdk"
+sdk=$("$here/../p2-kextbuild/sdk.sh") || fail "no SDK"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/p36user.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' INT TERM

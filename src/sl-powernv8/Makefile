@@ -6,7 +6,7 @@
 # $(O)/sl-loader.elf is the file to boot (-kernel); $(O)/p32.elf is its 32-bit part, whose bytes
 # ($(O)/p32.bin) p32.S includes at P32_BASE (p32-base.ld). exc-vecs.S, opal.S, opal32.S, ld.script,
 # p32.ld, p32-base.ld and p32.S are the P13 payload's files unchanged, and their comments and symbols
-# keep its name (p13_*). Run and check: tests/sl-powernv8/boot.sh.
+# keep its name (p13_*).
 
 O ?= out
 ifeq ($(shell uname -m),arm64)
