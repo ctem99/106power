@@ -42,8 +42,9 @@ struct state {
     u64 x87_ip, x87_dp, x87_opcode;
     x87_value x87[8];     // by register, not from the top
     alignas(16) u64 xmm[16][2];               // the low half first
+    alignas(16) u16 selector[6];              // ES, CS, SS, DS, FS, GS; the bases are fs_base and gs_base
 };
-static_assert(sizeof(state) == 0x40 + 32 * 8 + 128 + 256 && __builtin_offsetof(state, xmm) % 16 == 0);
+static_assert(sizeof(state) == 0x40 + 32 * 8 + 128 + 256 + 16 && __builtin_offsetof(state, xmm) % 16 == 0);
 
 // A region: runs from its entry until control leaves it, and returns the guest address to go on at.
 using region = u64 (*)(state *);
@@ -59,6 +60,18 @@ constexpr u64 lookup_entries = 65536;
 extern "C" {
 region p18_find(state *, u64 address);                    // the region there, of which the table has none; enters it
 [[noreturn]] void p18_drop_stack(state *, u64 address);   // starts the host's stack again and goes on at the address
+
+// What the system that runs the guest does. p18_syscall: the instruction's own part is done, RCX being the address after it
+// and R11 the flags, and state::rip is the instruction; gives the address to go on at. p18_load_segment: a
+// selector into FS or GS (4, 5) with its base, or the exception that this raises.
+u64 p18_syscall(state *);
+void p18_load_segment(state *, u64 which, u64 selector);
+
+// The host as the guest sees it: which of its threads runs this, how many it has, and how many a core has (a power of 2).
+struct host_threads {
+    u64 number, all, per_core;
+};
+void p18_host_threads(host_threads *);
 }
 
 }  // namespace p18
