@@ -1,0 +1,145 @@
+vm_statistics64 in 64 bits. Its numbers of pages are natural_t, and on ppc it was the 32-bit structure. Now it has the 64-bit form
+everywhere, with the numbers of free, active, inactive, wired, purgeable and speculative pages in 64 bits at its end. The fields
+before keep their places and show UINT32_MAX for a larger number. A caller with the count of an older form gets that form.
+
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index 383bcc4..621e213 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -448,7 +448,11 @@ host_statistics64(
+ 			vm_statistics64_data_t		host_vm_stat;
+ 			uint64_t			active_count;
+ 
+-			if (*count < HOST_VM_INFO64_COUNT)
++			/* the form that 32-bit ppc programs had: the 32-bit one */
++			if (*count == HOST_VM_INFO_COUNT)
++				return (host_statistics(host, HOST_VM_INFO, (host_info_t) info, count));
++
++			if (*count < HOST_VM_INFO64_REV3_COUNT)
+ 				return (KERN_FAILURE);
+ 
+ 			processor = processor_list;
+@@ -506,11 +510,28 @@ host_statistics64(
+ 		
+ 			/* rev1 added "purgable" info */
+ 			stat->purgeable_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purgeable_count);
+-			stat->purges = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_purged_count);
++			stat->purges = vm_page_purged_count;
+ 		
+ 			/* rev2 added "speculative" info */
+ 			stat->speculative_count = VM_STATISTICS_TRUNCATE_TO_32_BIT(vm_page_speculative_count);
+ 
++			if (*count < HOST_VM_INFO64_COUNT) {
++				*count = HOST_VM_INFO64_REV3_COUNT;
++				return(KERN_SUCCESS);
++			}
++
++			/* rev4 added the numbers of pages in 64 bits */
++			stat->free_pages = vm_page_free_count + vm_page_speculative_count;
++			stat->active_pages = active_count;
++			stat->inactive_pages = vm_page_inactive_count;
++#if CONFIG_EMBEDDED
++			stat->wire_pages = vm_page_wire_count;
++#else
++			stat->wire_pages = vm_page_wire_count + vm_page_throttled_count + vm_lopage_free_count;
++#endif
++			stat->purgeable_pages = vm_page_purgeable_count;
++			stat->speculative_pages = vm_page_speculative_count;
++
+ 			*count = HOST_VM_INFO64_COUNT;	
+ 
+ 			return(KERN_SUCCESS);
+diff --git a/osfmk/kern/host_statistics.h b/osfmk/kern/host_statistics.h
+index a1471c6..faf63be 100644
+--- a/osfmk/kern/host_statistics.h
++++ b/osfmk/kern/host_statistics.h
+@@ -43,16 +43,16 @@
+ #include <kern/processor.h>
+ 
+ 
+-#if defined(__ppc__) /* On ppc, vm statistics are still 32-bit */
++#if defined(__ppc__) && !defined(__LP64__) /* no 64-bit atomic addition there */
+ #define	VM_STAT_INCR(event)									\
+ MACRO_BEGIN 											\
+ 	OSAddAtomic(1, (SInt32 *) (&(PROCESSOR_DATA(current_processor(), vm_stat).event)));	\
+ MACRO_END
+-#else /* !(defined(__ppc__)) */
++#else /* !(defined(__ppc__) && !defined(__LP64__)) */
+ #define VM_STAT_INCR(event)									\
+ MACRO_BEGIN											\
+ 	OSAddAtomic64(1, (SInt64 *) (&(PROCESSOR_DATA(current_processor(), vm_stat).event)));	\
+ MACRO_END
+-#endif /* !(defined(__ppc__)) */
++#endif /* !(defined(__ppc__) && !defined(__LP64__)) */
+ 
+ #endif	/* _KERN_HOST_STATISTICS_H_ */
+diff --git a/osfmk/mach/host_info.h b/osfmk/mach/host_info.h
+index 3bd96bf..2eb3d7e 100644
+--- a/osfmk/mach/host_info.h
++++ b/osfmk/mach/host_info.h
+@@ -203,6 +203,10 @@ typedef struct host_load_info	*host_load_info_t;
+ 
+ /* size of the latest version of the structure */
+ #define HOST_VM_INFO64_LATEST_COUNT HOST_VM_INFO64_COUNT
++/* previous versions: adjust the size according to what was added each time */
++#define	HOST_VM_INFO64_REV3_COUNT /* added the 64-bit numbers of pages (6 long longs) */ \
++	((mach_msg_type_number_t) \
++	 (HOST_VM_INFO64_LATEST_COUNT - 12))
+ 
+ 
+ /* vm_statistics */
+diff --git a/osfmk/mach/vm_statistics.h b/osfmk/mach/vm_statistics.h
+index 6808509..87a1be7 100644
+--- a/osfmk/mach/vm_statistics.h
++++ b/osfmk/mach/vm_statistics.h
+@@ -113,13 +113,6 @@ struct vm_statistics {
+ typedef struct vm_statistics	*vm_statistics_t;
+ typedef struct vm_statistics	vm_statistics_data_t;
+ 
+-#if defined(__ppc__) /* On ppc, vm statistics are still 32-bit */
+-
+-typedef struct vm_statistics	*vm_statistics64_t;
+-typedef struct vm_statistics	vm_statistics64_data_t;
+-
+-#else /* !(defined(__ppc__))  */
+-
+ /* 
+  * vm_statistics64
+  *
+@@ -129,9 +122,12 @@ typedef struct vm_statistics	vm_statistics64_data_t;
+  *	rev2 - 	added speculative_count.
+  *	   ----
+  *	rev3 - 	changed name to vm_statistics64.
+- *		changed some fields in structure to 64-bit on 
+- *		arm, i386 and x86_64 architectures.
++ *		changed some fields in structure to 64-bit.
++ *	rev4 -	added the numbers of pages in 64 bits.  The
++ *		32-bit ones show UINT32_MAX for a larger number.
+  *
++ * On ppc this was struct vm_statistics: host_statistics64() still gives
++ * that one to a caller whose count is HOST_VM_INFO_COUNT.
+  */
+ 
+ struct vm_statistics64 {
+@@ -161,14 +157,19 @@ struct vm_statistics64 {
+ 	 */
+ 	natural_t	speculative_count;	/* # of pages speculative */
+ 
++	/* added for rev4 */
++	uint64_t	free_pages;		/* free_count */
++	uint64_t	active_pages;		/* active_count */
++	uint64_t	inactive_pages;		/* inactive_count */
++	uint64_t	wire_pages;		/* wire_count */
++	uint64_t	purgeable_pages;	/* purgeable_count */
++	uint64_t	speculative_pages;	/* speculative_count */
+ }
+ ;
+ 
+ typedef struct vm_statistics64	*vm_statistics64_t;
+ typedef struct vm_statistics64	vm_statistics64_data_t;
+ 
+-#endif /* !(defined(__ppc__)) */
+-
+ /* 
+  * VM_STATISTICS_TRUNCATE_TO_32_BIT
+  *

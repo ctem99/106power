@@ -1,0 +1,175 @@
+The mbuf pool from the size of memory. xnu takes a table of 64 to 128 MB for the pool, holds it below 1 GB and calculates its size in
+int. Now it is a 128th of the memory, with the table as the least and half of the memory as the most, and the sizes are calculated
+in 64 bits. The largest socket buffer, which is an int, stays at the most an int holds.
+
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+index b74bfe5..0566c5f 100644
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -61,7 +61,7 @@ extern uint32_t   tcp_recvspace;
+ void            bsd_bufferinit(void) __attribute__((section("__TEXT, initcode")));
+ extern void     md_prepare_for_shutdown(int, int, char *);
+ 
+-unsigned int	bsd_mbuf_cluster_reserve(boolean_t *);
++vm_size_t	bsd_mbuf_cluster_reserve(boolean_t *);
+ void bsd_srv_setup(int);
+ void bsd_exec_setup(int);
+ 
+@@ -87,7 +87,7 @@ SYSCTL_INT (_kern, OID_AUTO, maxnbuf, CTLFLAG_RW, &max_nbuf_headers, 0, "");
+ __private_extern__ int customnbuf = 0;
+ int             srv = 0;	/* Flag indicates a server boot when set */
+ int             ncl = 0;
+-static unsigned int mbuf_poolsz;
++static vm_size_t mbuf_poolsz;
+ 
+ vm_map_t        buffer_map;
+ vm_map_t        bufferhdr_map;
+@@ -219,7 +219,7 @@ bsd_bufferinit(void)
+ #if SOCKETS
+ 	ret = kmem_suballoc(kernel_map,
+ 			    (vm_offset_t *) & mbutl,
+-			    (vm_size_t) (nmbclusters * MCLBYTES),
++			    (vm_size_t) nmbclusters * MCLBYTES,
+ 			    FALSE,
+ 			    VM_FLAGS_ANYWHERE,
+ 			    &mb_map);
+@@ -234,11 +234,11 @@ bsd_bufferinit(void)
+ 	bufinit();
+ }
+ 
+-/* 512 MB (K32) or 2 GB (K64) hard limit on size of the mbuf pool */
++/* 512 MB (K32) or half of memory (K64) hard limit on size of the mbuf pool */
+ #if !defined(__LP64__)
+ #define	MAX_MBUF_POOL	(512 << MBSHIFT)
+ #else
+-#define	MAX_MBUF_POOL	(2ULL << GBSHIFT)
++#define	MAX_MBUF_POOL	(sane_size / 2)
+ #endif /* !__LP64__ */
+ #define	MAX_NCL		(MAX_MBUF_POOL >> MCLSHIFT)
+ 
+@@ -249,7 +249,7 @@ bsd_bufferinit(void)
+  * DMA hardware that can't fully address all of the physical
+  * memory that is present.
+  */
+-unsigned int
++vm_size_t
+ bsd_mbuf_cluster_reserve(boolean_t *overridden)
+ {
+ 	int mbuf_pool = 0;
+@@ -274,7 +274,7 @@ bsd_mbuf_cluster_reserve(boolean_t *overridden)
+ 	 * equivalent to "ncl", except that it uses different unit.
+ 	 */
+ 	if (mbuf_pool != 0)
+-		ncl = (mbuf_pool << MBSHIFT) >> MCLSHIFT;
++		ncl = mbuf_pool << (MBSHIFT - MCLSHIFT);
+ 
+         if (sane_size > (64 * 1024 * 1024) || ncl != 0) {
+ 
+@@ -294,7 +294,7 @@ bsd_mbuf_cluster_reserve(boolean_t *overridden)
+ 				nmbclusters = MAX_NCL;
+ 		}
+ 	}
+-	mbuf_poolsz = nmbclusters << MCLSHIFT;
++	mbuf_poolsz = (vm_size_t)nmbclusters << MCLSHIFT;
+ done:
+ 	if (overridden)
+ 		*overridden = was_overridden;
+diff --git a/bsd/kern/uipc_mbuf.c b/bsd/kern/uipc_mbuf.c
+index 5cdec48..af3b043 100644
+--- a/bsd/kern/uipc_mbuf.c
++++ b/bsd/kern/uipc_mbuf.c
+@@ -1095,10 +1095,12 @@ mbuf_default_ncl(int srv, uint64_t mem)
+         if ((n = ((mem / 16) / MCLBYTES)) > 32768)
+ 	        n = 32768;
+ #else
+-	unsigned int n, i;
++	uint64_t n;
++	unsigned int i;
+ 	ncl_tbl_t *tbl = (srv ? ncl_table_srv : ncl_table);
+ 	/*
+-	 * 64-bit kernel (mbuf pool size based on table).
++	 * 64-bit kernel (mbuf pool size based on table, then one
++	 * 128th of memory where that is more).
+ 	 */
+ 	n = tbl[0].nt_mbpool;
+ 	for (i = 0; tbl[i].nt_mbpool != 0; i++) {
+@@ -1106,9 +1108,13 @@ mbuf_default_ncl(int srv, uint64_t mem)
+ 			break;
+ 		n = tbl[i].nt_mbpool;
+ 	}
++	if (n < mem / 128)
++		n = mem / 128;
+ 	n >>= MCLSHIFT;
++	/* the whole pool is made of pairs of clusters, counted in an int */
++	n = MIN(n, INT_MAX) & ~1ULL;
+ #endif /* !__LP64__ */
+-	return (n);
++	return ((unsigned int)n);
+ }
+ 
+ __private_extern__ void
+@@ -1152,7 +1158,7 @@ mbinit(void)
+ 	}
+ 
+ 	/* Calculate the number of pages assigned to the cluster pool */
+-	mcl_pages = (nmbclusters * MCLBYTES) / CLBYTES;
++	mcl_pages = (int)(((uint64_t)nmbclusters * MCLBYTES) / CLBYTES);
+ 	MALLOC(mcl_paddr, ppnum_t *, mcl_pages * sizeof (ppnum_t),
+ 	    M_TEMP, M_WAITOK);
+ 	VERIFY(mcl_paddr != NULL);
+@@ -1162,7 +1168,7 @@ mbinit(void)
+ 	bzero((char *)mcl_paddr, mcl_pages * sizeof (ppnum_t));
+ 
+ 	embutl = (union mcluster *)
+-	    ((unsigned char *)mbutl + (nmbclusters * MCLBYTES));
++	    ((unsigned char *)mbutl + ((size_t)nmbclusters * MCLBYTES));
+ 
+ 	PE_parse_boot_argn("initmcl", &initmcl, sizeof (initmcl));
+ 
+@@ -1231,13 +1237,13 @@ mbinit(void)
+ 	 * Set the max limit on sb_max to be 1/16 th of the size of 
+ 	 * memory allocated for mbuf clusters.
+ 	 */
+-	high_sb_max = (nmbclusters << (MCLSHIFT - 4)); 
++	high_sb_max = (u_int32_t)MIN((uint64_t)nmbclusters << (MCLSHIFT - 4), INT_MAX);
+ 	if (high_sb_max < sb_max) {
+ 		/* sb_max is too large for this configuration, scale it down */
+ 		if (high_sb_max > (1 << MBSHIFT)) { 
+ 			/* We have atleast 16 M of mbuf pool */
+ 			sb_max = high_sb_max;
+-		} else if ((nmbclusters << MCLSHIFT) > (1 << MBSHIFT)) {
++		} else if (((uint64_t)nmbclusters << MCLSHIFT) > (1 << MBSHIFT)) {
+ 			/* If we have more than 1M of mbufpool, cap the size of
+ 			 * max sock buf at 1M
+ 			 */ 
+@@ -1248,7 +1254,7 @@ mbinit(void)
+ 	}
+ 
+ 	printf("mbinit: done (%d MB memory set for mbuf pool)\n",
+-	    (nmbclusters << MCLSHIFT) >> MBSHIFT);
++	    nmbclusters >> (MBSHIFT - MCLSHIFT));
+ }
+ 
+ /*
+diff --git a/osfmk/i386/i386_vm_init.c b/osfmk/i386/i386_vm_init.c
+index 301d022..44b7812 100644
+--- a/osfmk/i386/i386_vm_init.c
++++ b/osfmk/i386/i386_vm_init.c
+@@ -110,7 +110,7 @@ uint32_t pmap_reserved_pages_allocated = 0;
+ uint32_t pmap_last_reserved_range = 0xFFFFFFFF;
+ uint32_t pmap_reserved_ranges = 0;
+ 
+-extern unsigned int bsd_mbuf_cluster_reserve(boolean_t *);
++extern vm_size_t bsd_mbuf_cluster_reserve(boolean_t *);
+ 
+ pmap_paddr_t     avail_start, avail_end;
+ vm_offset_t	virtual_avail, virtual_end;
+@@ -545,7 +545,7 @@ i386_vm_init(uint64_t	maxmem,
+ 			else
+ 				maxloreserve = MAXLORESERVE / PAGE_SIZE;
+ 
+-			mbuf_reserve = bsd_mbuf_cluster_reserve(&mbuf_override) / PAGE_SIZE;
++			mbuf_reserve = (uint32_t)(bsd_mbuf_cluster_reserve(&mbuf_override) / PAGE_SIZE);
+ 		} else
+ 			maxloreserve = (maxloreserve * (1024 * 1024)) / PAGE_SIZE;
+ 

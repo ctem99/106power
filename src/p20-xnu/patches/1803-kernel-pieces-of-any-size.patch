@@ -1,0 +1,63 @@
+One piece of kernel memory of any size. kernel_memory_allocate refuses more than 1 GiB, to stop a request larger than the memory
+before it takes all pages. Now it refuses only what is larger than the memory that is not wired, less the pages the pageout
+daemon keeps free. Pages are counted in 64 bits.
+
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index aa0dbaf..55073ad 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -241,8 +241,9 @@ kernel_memory_allocate(
+ 	vm_page_t		guard_page_list = NULL;
+ 	vm_page_t		wired_page_list = NULL;
+ 	int			guard_page_count = 0;
+-	int			wired_page_count = 0;
+-	int			i;
++	uint64_t		wired_page_count = 0;
++	uint64_t		i;
++	uint64_t		wired_size;
+ 	int			vm_alloc_flags;
+ 
+ 	if (! vm_kernel_ready) {
+@@ -259,13 +260,14 @@ kernel_memory_allocate(
+ 
+ 
+ 	/*
+-	 * limit the size of a single extent of wired memory
+-	 * to try and limit the damage to the system if
+-	 * too many pages get wired down
++	 * An extent of wired memory may have any size that the
++	 * memory not wired yet can hold: what cannot come is
++	 * refused here, before any page is taken for it.
+ 	 */
+-        if (map_size > (1 << 30)) {
+-                return KERN_RESOURCE_SHORTAGE;
+-        }
++	wired_size = ((uint64_t) vm_page_wire_count + vm_page_free_target) * PAGE_SIZE_64;
++	if (wired_size > max_mem || map_size > max_mem - wired_size) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
+ 
+ 	/*
+ 	 * Guard pages:
+@@ -306,10 +308,10 @@ kernel_memory_allocate(
+ 		}
+ 		guard_page_count++;
+ 	}
+-	wired_page_count = (int) (fill_size / PAGE_SIZE_64);
++	wired_page_count = fill_size / PAGE_SIZE_64;
+ 	assert(wired_page_count * PAGE_SIZE_64 == fill_size);
+ 
+-	for (i = 0; i < guard_page_count; i++) {
++	for (i = 0; i < (uint64_t) guard_page_count; i++) {
+ 		for (;;) {
+ 			mem = vm_page_grab_guard();
+ 
+@@ -345,7 +347,7 @@ kernel_memory_allocate(
+ 				kr = KERN_RESOURCE_SHORTAGE;
+ 				goto out;
+ 			}
+-			unavailable = (vm_page_wire_count + vm_page_free_target) * PAGE_SIZE;
++			unavailable = ((uint64_t) vm_page_wire_count + vm_page_free_target) * PAGE_SIZE_64;
+ 
+ 			if (unavailable > max_mem || map_size > (max_mem - unavailable)) {
+ 				kr = KERN_RESOURCE_SHORTAGE;

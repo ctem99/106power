@@ -1,0 +1,541 @@
+Paging out of objects of 4 GiB and more. The default pager keeps offsets and sizes in 32 bits (dp_offset_t), refuses such an object,
+and vm_object_pager_create stops the kernel. Now the offsets, the sizes, the cluster maps and the counts of a backing store are
+64 bits wide and the checks are gone. One object of anonymous memory may now have 16 TiB (ANON_MAX_SIZE), not 4 GiB less a page.
+An entry of a cluster map keeps its layout, with 23 bits for the place in a paging file: of a file larger than that reaches,
+128 GiB with clusters of four pages, the rest is not used.
+
+diff --git a/osfmk/default_pager/default_pager_internal.h b/osfmk/default_pager/default_pager_internal.h
+index 22695bf..eb5ea2c 100644
+--- a/osfmk/default_pager/default_pager_internal.h
++++ b/osfmk/default_pager/default_pager_internal.h
+@@ -195,9 +195,14 @@ extern mach_port_t	default_pager_external_set;
+ extern mach_port_t	default_pager_default_set;
+ #endif
+ 
+-typedef vm32_offset_t dp_offset_t;
+-typedef vm32_size_t dp_size_t;
+-typedef vm32_address_t dp_address_t;
++/*
++ * Offsets and sizes in objects and paging files, in bytes, and the
++ * numbers of clusters made from them: an object or a paging file
++ * may be larger than 4GB.
++ */
++typedef vm_object_offset_t dp_offset_t;
++typedef vm_object_size_t dp_size_t;
++typedef vm_object_offset_t dp_address_t;
+ 
+ typedef struct default_pager_thread {
+ #ifndef MACH_KERNEL
+@@ -468,10 +473,10 @@ typedef struct vs_map *vs_map_t;
+  */
+ #define CLMAP_THRESHOLD	512 	/* bytes */
+ #define	CLMAP_ENTRIES		(CLMAP_THRESHOLD/(int)sizeof(struct vs_map))
+-#define	CLMAP_SIZE(ncls)	(ncls*(int)sizeof(struct vs_map))
++#define	CLMAP_SIZE(ncls)	((vm_size_t)(ncls)*sizeof(struct vs_map))
+ 
+-#define	INDIRECT_CLMAP_ENTRIES(ncls) (((ncls-1)/CLMAP_ENTRIES) + 1)
+-#define INDIRECT_CLMAP_SIZE(ncls) (INDIRECT_CLMAP_ENTRIES(ncls) * (int)sizeof(struct vs_map *))
++#define	INDIRECT_CLMAP_ENTRIES(ncls) ((((vm_size_t)(ncls)-1)/CLMAP_ENTRIES) + 1)
++#define INDIRECT_CLMAP_SIZE(ncls) (INDIRECT_CLMAP_ENTRIES(ncls) * sizeof(struct vs_map *))
+ #define INDIRECT_CLMAP(size)	(CLMAP_SIZE(size) > CLMAP_THRESHOLD)
+ 
+ #define RMAPSIZE(blocks) 	(howmany(blocks,NBBY))
+@@ -570,7 +575,7 @@ typedef struct vstruct {
+ 	queue_chain_t		vs_links;	/* Link in pager-wide list */
+ 
+ 	unsigned int		vs_clshift;	/* Bit shift: clusters->pages */
+-	unsigned int		vs_size;	/* Object size in clusters */
++	dp_size_t		vs_size;	/* Object size in clusters */
+ 	lck_mtx_t		vs_map_lock;	/* to protect map below */
+ 	union {
+ 		struct vs_map	*vsu_dmap;	/* Direct map of clusters */
+diff --git a/osfmk/default_pager/dp_backing_store.c b/osfmk/default_pager/dp_backing_store.c
+index 8f8dfa8..e885615 100644
+--- a/osfmk/default_pager/dp_backing_store.c
++++ b/osfmk/default_pager/dp_backing_store.c
+@@ -284,17 +284,17 @@ bs_no_paging_space(
+ 	panic("bs_no_paging_space: NOT ENOUGH PAGING SPACE");
+ }
+ 
+-void bs_more_space(int);	/* forward */
+-void bs_commit(int);		/* forward */
++void bs_more_space(int64_t);	/* forward */
++void bs_commit(int64_t);	/* forward */
+ 
+ boolean_t	user_warned = FALSE;
+-unsigned int	clusters_committed = 0;
+-unsigned int	clusters_available = 0;
+-unsigned int	clusters_committed_peak = 0;
++uint64_t	clusters_committed = 0;
++uint64_t	clusters_available = 0;
++uint64_t	clusters_committed_peak = 0;
+ 
+ void
+ bs_more_space(
+-	int	nclusters)
++	int64_t	nclusters)
+ {
+ 	BSL_LOCK();
+ 	/*
+@@ -304,7 +304,7 @@ bs_more_space(
+ 
+ 	if (clusters_available >= clusters_committed) {
+ 		if (verbose && user_warned) {
+-			printf("%s%s - %d excess clusters now.\n",
++			printf("%s%s - %llu excess clusters now.\n",
+ 			       my_name,
+ 			       "paging space is OK now",
+ 			       clusters_available - clusters_committed);
+@@ -313,7 +313,7 @@ bs_more_space(
+ 		}
+ 	} else {
+ 		if (verbose && user_warned) {
+-			printf("%s%s - still short of %d clusters.\n",
++			printf("%s%s - still short of %llu clusters.\n",
+ 			       my_name,
+ 			       "WARNING: paging space over-committed",
+ 			       clusters_committed - clusters_available);
+@@ -327,14 +327,14 @@ bs_more_space(
+ 
+ void
+ bs_commit(
+-	int	nclusters)
++	int64_t	nclusters)
+ {
+ 	BSL_LOCK();
+ 	clusters_committed += nclusters;
+ 	if (clusters_committed > clusters_available) {
+ 		if (verbose && !user_warned) {
+ 			user_warned = TRUE;
+-			printf("%s%s - short of %d clusters.\n",
++			printf("%s%s - short of %llu clusters.\n",
+ 			       my_name,
+ 			       "WARNING: paging space over-committed",
+ 			       clusters_committed - clusters_available);
+@@ -344,7 +344,7 @@ bs_commit(
+ 		}
+ 	} else {
+ 		if (verbose && user_warned) {
+-			printf("%s%s - was short of up to %d clusters.\n",
++			printf("%s%s - was short of up to %llu clusters.\n",
+ 			       my_name,
+ 			       "paging space is OK now",
+ 			       clusters_committed_peak - clusters_available);
+@@ -390,7 +390,7 @@ bs_global_info(
+ 	*freep = pages_free;
+ 	if (verbose && user_warned && default_pager_info_verbose) {
+ 		if (clusters_available < clusters_committed) {
+-			printf("%s %d clusters committed, %d available.\n",
++			printf("%s %llu clusters committed, %llu available.\n",
+ 			       my_name,
+ 			       clusters_committed,
+ 			       clusters_available);
+@@ -1325,7 +1325,7 @@ ps_vstruct_create(
+ 	vs->vs_errors = 0;
+ 
+ 	vs->vs_clshift = local_log2(bs_get_global_clsize(0));
+-	vs->vs_size = ((atop_32(round_page_32(size)) - 1) >> vs->vs_clshift) + 1;
++	vs->vs_size = ((atop_64(round_page_64(size)) - 1) >> vs->vs_clshift) + 1;
+ 	vs->vs_async_pending = 0;
+ 
+ 	/*
+@@ -1757,7 +1757,7 @@ ps_deallocate_cluster(
+ 	 * less than the current hint.
+ 	 */
+ 	if ((cluster/NBBY) < ps->ps_hint) {
+-		ps->ps_hint = (cluster/NBBY);
++		ps->ps_hint = (unsigned int)(cluster/NBBY);
+ 	}
+ 
+ 
+@@ -1779,7 +1779,7 @@ ps_dealloc_vsmap(
+ 	struct vs_map	*vsmap,
+ 	dp_size_t	size)
+ {
+-	unsigned int i;
++	dp_size_t i;
+ 	for (i = 0; i < size; i++)
+ 		if (!VSM_ISCLR(vsmap[i]) && !VSM_ISERR(vsmap[i]))
+ 			ps_deallocate_cluster(VSM_PS(vsmap[i]),
+@@ -1790,7 +1790,7 @@ void
+ ps_vstruct_dealloc(
+ 	vstruct_t vs)
+ {
+-	unsigned int	i;
++	dp_size_t	i;
+ //	spl_t	s;
+ 
+ 	VS_MAP_LOCK(vs);
+@@ -1821,23 +1821,23 @@ ps_vstruct_dealloc(
+ 	}
+ 	VS_MAP_UNLOCK(vs);
+ 
+-	bs_commit(- vs->vs_size);
++	bs_commit(- (int64_t) vs->vs_size);
+ 
+ 	zfree(vstruct_zone, vs);
+ }
+ 
+-int ps_map_extend(vstruct_t, unsigned int);	/* forward */
++int ps_map_extend(vstruct_t, dp_size_t);	/* forward */
+ 
+ int ps_map_extend(
+ 	vstruct_t	vs,
+-	unsigned int	new_size)
++	dp_size_t	new_size)
+ {
+ 	struct vs_map	**new_imap;
+ 	struct vs_map	*new_dmap = NULL;
+-	int		newdsize;
+-	int		i;
++	dp_size_t	newdsize;
++	dp_size_t	i;
+ 	void		*old_map = NULL;
+-	int		old_map_size = 0;
++	vm_size_t	old_map_size = 0;
+ 
+ 	if (vs->vs_size >= new_size) {
+ 		/*
+@@ -1863,7 +1863,7 @@ int ps_map_extend(
+ 	 * pageout path.
+ 	 */
+ 	if (INDIRECT_CLMAP(new_size)) {
+-		int new_map_size = INDIRECT_CLMAP_SIZE(new_size);
++		vm_size_t new_map_size = INDIRECT_CLMAP_SIZE(new_size);
+ 
+ 		/*
+ 		 * Get a new indirect map and zero it.
+@@ -1955,7 +1955,7 @@ ps_clmap(
+ 	VS_MAP_LOCK(vs);
+ 
+ 	ASSERT(vs->vs_dmap);
+-	cluster = atop_32(offset) >> vs->vs_clshift;
++	cluster = atop_64(offset) >> vs->vs_clshift;
+ 
+ 	/*
+ 	 * Initialize cluster error value
+@@ -2071,7 +2071,7 @@ ps_clmap(
+ 	 * relatively quick.
+ 	 */
+ 	ASSERT(trunc_page(offset) == offset);
+-	newcl = ptoa_32(newcl) << vs->vs_clshift;
++	newcl = ptoa_64(newcl) << vs->vs_clshift;
+ 	newoff = offset & ((1<<(vm_page_shift + vs->vs_clshift)) - 1);
+ 	if (flag == CL_ALLOC) {
+ 		/*
+@@ -2167,7 +2167,7 @@ ps_clunmap(
+ 		dp_offset_t 	newoff;
+ 		unsigned int	i;
+ 
+-		cluster = atop_32(offset) >> vs->vs_clshift;
++		cluster = atop_64(offset) >> vs->vs_clshift;
+ 		if (vs->vs_indirect)	/* indirect map */
+ 			vsmap = vs->vs_imap[cluster/CLMAP_ENTRIES];
+ 		else
+@@ -2272,7 +2272,7 @@ vs_cl_write_complete(
+ 	if (async) {
+ 		VS_LOCK(vs);
+ 		ASSERT(vs->vs_async_pending > 0);
+-		vs->vs_async_pending -= size;
++		vs->vs_async_pending -= (unsigned int)size;
+ 		if (vs->vs_async_pending == 0 && vs->vs_waiting_async) {
+ 			vs->vs_waiting_async = FALSE;
+ 			VS_UNLOCK(vs);
+@@ -2717,7 +2717,7 @@ pvs_cluster_read(
+ #else
+ 	request_flags = UPL_NO_SYNC |  UPL_CLEAN_IN_PLACE | UPL_RET_ONLY_ABSENT | UPL_SET_LITE;
+ #endif
+-	cl_index = (vs_offset & cl_mask) / vm_page_size;
++	cl_index = (int)((vs_offset & cl_mask) / vm_page_size);
+ 
+         if ((ps_clmap(vs, vs_offset & ~cl_mask, &clmap, CL_FIND, 0, 0) == (dp_offset_t)-1) ||
+ 	    !CLMAP_ISSET(clmap, cl_index)) {
+@@ -2810,11 +2810,11 @@ pvs_cluster_read(
+ 
+ 		if ((vs_offset & cl_mask) && (cnt > (VM_SUPER_CLUSTER - (vs_offset & cl_mask)))) {
+ 			size = VM_SUPER_CLUSTER;
+-			size -= vs_offset & cl_mask;
++			size -= (unsigned int)(vs_offset & cl_mask);
+ 	        } else if (cnt > VM_SUPER_CLUSTER)
+ 		        size = VM_SUPER_CLUSTER;
+ 		else
+-		        size = cnt;
++		        size = (unsigned int)cnt;
+ 
+ 		cnt -= size;
+ 
+@@ -2837,7 +2837,7 @@ pvs_cluster_read(
+ 			 * skip over unallocated physical segments 
+ 			 */
+ 			if (ps_offset[seg_index] == (dp_offset_t) -1) {
+-				abort_size = cl_size - (vs_offset & cl_mask);
++				abort_size = cl_size - (int)(vs_offset & cl_mask);
+ 				abort_size = MIN(abort_size, size);
+ 
+ 				size      -= abort_size;
+@@ -2848,7 +2848,7 @@ pvs_cluster_read(
+ 
+ 				continue;
+ 			}
+-			cl_index = (vs_offset & cl_mask) / vm_page_size;
++			cl_index = (int)((vs_offset & cl_mask) / vm_page_size);
+ 
+ 			for (abort_size = 0; cl_index < pages_in_cl && abort_size < size; cl_index++) {
+ 			        /*
+@@ -3087,7 +3087,7 @@ vs_cluster_write(
+ 	unsigned int	cl_size;
+ 	int             base_index;
+ 	unsigned int	seg_size;
+-	unsigned int	upl_offset_in_object;
++	dp_offset_t	upl_offset_in_object;
+ 	boolean_t	minimal_clustering = FALSE;
+ 	boolean_t	found_dirty;
+ 
+@@ -3150,19 +3150,12 @@ vs_cluster_write(
+ 				&upl, NULL, &page_list_count,
+ 				request_flags | UPL_FOR_PAGEOUT);
+ 
+-		/*
+-		 * The default pager does not handle objects larger than
+-		 * 4GB, so it does not deal with offset that don't fit in
+-		 * 32-bit.  Cast down upl->offset now and make sure we
+-		 * did not lose any valuable bits.
+-		 */
+-		upl_offset_in_object = (unsigned int) upl->offset;
+-		assert(upl->offset == upl_offset_in_object);
++		upl_offset_in_object = upl->offset;
+ 
+ 		pl = UPL_GET_INTERNAL_PAGE_LIST(upl);
+ 
+-		seg_size = cl_size - (upl_offset_in_object % cl_size);
+-		upl_offset_aligned = upl_offset_in_object & ~(cl_size - 1);
++		seg_size = cl_size - (unsigned int) (upl_offset_in_object % cl_size);
++		upl_offset_aligned = upl_offset_in_object & ~((dp_offset_t) cl_size - 1);
+ 		page_index = 0;
+ 		page_max_index = (unsigned int) (upl->size / PAGE_SIZE);
+ 		found_dirty = TRUE;
+@@ -3222,7 +3215,7 @@ vs_cluster_write(
+ 				break;
+ 		num_of_pages = page_index + 1;
+ 
+-		base_index = (upl_offset_in_object % cl_size) / PAGE_SIZE;
++		base_index = (int)((upl_offset_in_object % cl_size) / PAGE_SIZE);
+ 
+ 		for (page_index = 0; page_index < num_of_pages; ) {
+ 			/*
+@@ -3312,11 +3305,11 @@ vs_cluster_write(
+ 
+ 				while (transfer_size) {
+ 
+-					if ((seg_size = cl_size - 
++					if ((seg_size = cl_size - (unsigned int)
+ 						((upl_offset_in_object +
+ 						  upl_offset) % cl_size)) 
+ 							> transfer_size)
+-					        seg_size = transfer_size;
++					        seg_size = (unsigned int)transfer_size;
+ 
+ 					ps_vs_write_complete(
+ 						vs, 
+@@ -3354,7 +3347,7 @@ vs_cluster_write(
+ 
+ 	} else {
+ 		assert(cnt <= (unsigned) (vm_page_size << vs->vs_clshift));
+-		list_size = cnt;
++		list_size = (unsigned int)cnt;
+ 
+ 		page_index = 0;
+ 		/* The caller provides a mapped_data which is derived  */
+@@ -3409,9 +3402,10 @@ vm_size_t
+ ps_vstruct_allocated_size(
+ 	vstruct_t	vs)
+ {
+-	int		num_pages;
++	vm_size_t	num_pages;
+ 	struct vs_map	*vsmap;
+-	unsigned int	i, j, k;
++	dp_size_t	i;
++	unsigned int	j, k;
+ 
+ 	num_pages = 0;
+ 	if (vs->vs_indirect) {
+@@ -3449,7 +3443,7 @@ ps_vstruct_allocated_size(
+ 		}
+ 	}
+ 
+-	return ptoa_32(num_pages);
++	return (vm_size_t) ptoa_64(num_pages);
+ }
+ 
+ unsigned int
+@@ -3461,7 +3455,8 @@ ps_vstruct_allocated_pages(
+ 	unsigned int	num_pages;
+ 	struct vs_map	*vsmap;
+ 	dp_offset_t	offset;
+-	unsigned int	i, j, k;
++	dp_size_t	i;
++	unsigned int	j, k;
+ 
+ 	num_pages = 0;
+ 	offset = 0;
+@@ -3553,7 +3548,7 @@ ps_vstruct_transfer_from_segment(
+ vs_changed:
+ 	if (vs->vs_indirect) {
+ 		unsigned int	vsmap_size;
+-		int		clmap_off;
++		dp_offset_t	clmap_off;
+ 		/* loop on indirect maps */
+ 		for (i = 0; i < INDIRECT_CLMAP_ENTRIES(vs->vs_size); i++) {
+ 			vsmap = vs->vs_imap[i];
+@@ -3563,7 +3558,7 @@ vs_changed:
+ 			clmap_off = (vm_page_size * CLMAP_ENTRIES *
+ 					   VSCLSIZE(vs) * i);
+ 			if(i+1 == INDIRECT_CLMAP_ENTRIES(vs->vs_size))
+-				vsmap_size = vs->vs_size - (CLMAP_ENTRIES * i);
++				vsmap_size = (unsigned int) (vs->vs_size - ((dp_size_t) CLMAP_ENTRIES * i));
+ 			else
+ 				vsmap_size = CLMAP_ENTRIES;
+ 			for (j = 0; j < vsmap_size; j++) {
+@@ -3658,7 +3653,7 @@ vs_get_map_entry(
+ 	struct vs_map	*vsmap;
+ 	dp_offset_t	cluster;
+ 
+-	cluster = atop_32(offset) >> vs->vs_clshift;
++	cluster = atop_64(offset) >> vs->vs_clshift;
+ 	if (vs->vs_indirect) {
+ 		long	ind_block = cluster/CLMAP_ENTRIES;
+ 
+@@ -3736,9 +3731,9 @@ vs_cluster_transfer(
+ 
+ 			clsize = vm_page_size << vs->vs_clshift;
+ 			clmask = clsize - 1;
+-			local_size = clsize - (offset & clmask);
++			local_size = clsize - (unsigned int)(offset & clmask);
+ 			ASSERT(local_size);
+-			local_size = MIN(local_size, cnt);
++			local_size = (unsigned int)MIN(local_size, cnt);
+ 
+ 			/* This cluster has no data in it beyond what may */
+ 			/* have been found on a previous iteration through */
+@@ -3969,11 +3964,19 @@ default_pager_add_file(
+ 	ps->ps_record_shift = local_log2(vm_page_size / record_size);
+ 	assert((dp_size_t) size == size);
+ 	ps->ps_recnum = (dp_size_t) size;
+-	ps->ps_pgnum = ((dp_size_t) size) >> ps->ps_record_shift;
++	ps->ps_pgnum = (unsigned int) (((dp_size_t) size) >> ps->ps_record_shift);
+ 
+ 	ps->ps_pgcount = ps->ps_pgnum;
+ 	ps->ps_clshift = local_log2(bs->bs_clsize);
+ 	ps->ps_clcount = ps->ps_ncls = ps->ps_pgcount >> ps->ps_clshift;
++	if (ps->ps_ncls > VSM_ENTRY_NULL) {
++		/*
++		 * A map entry has 23 bits for the cluster's number:
++		 * what a larger file has beyond them stays unused.
++		 */
++		ps->ps_clcount = ps->ps_ncls = VSM_ENTRY_NULL;
++		ps->ps_pgcount = ps->ps_ncls << ps->ps_clshift;
++	}
+ 	ps->ps_special_clusters = 0;
+ 	ps->ps_hint = 0;
+ 
+diff --git a/osfmk/default_pager/dp_memory_object.c b/osfmk/default_pager/dp_memory_object.c
+index 796c378..8eaacca 100644
+--- a/osfmk/default_pager/dp_memory_object.c
++++ b/osfmk/default_pager/dp_memory_object.c
+@@ -843,11 +843,6 @@ default_pager_memory_object_create(
+ 
+ 	assert(dmm == default_pager_object);
+ 
+-	if ((dp_size_t) new_size != new_size) {
+-		/* 32-bit overflow */
+-		return KERN_INVALID_ARGUMENT;
+-	}
+-
+ 	vs = vs_object_create((dp_size_t) new_size);
+ 	if (vs == VSTRUCT_NULL)
+ 		return KERN_RESOURCE_SHORTAGE;
+@@ -886,11 +881,6 @@ default_pager_object_create(
+ 	if (default_pager != default_pager_object)
+ 		return KERN_INVALID_ARGUMENT;
+ 
+-	if ((dp_size_t) size != size) {
+-		/* 32-bit overflow */
+-		return KERN_INVALID_ARGUMENT;
+-	}
+-
+ 	vs = vs_object_create((dp_size_t) size);
+ 	if (vs == VSTRUCT_NULL)
+ 		return KERN_RESOURCE_SHORTAGE;
+diff --git a/osfmk/mach/vm_param.h b/osfmk/mach/vm_param.h
+index 1e107df..08c55bf 100644
+--- a/osfmk/mach/vm_param.h
++++ b/osfmk/mach/vm_param.h
+@@ -222,12 +222,12 @@ extern vm_size_t	mem_size;		/* 32-bit size of memory - limited by maxmem - depre
+ extern uint64_t		max_mem;		/* 64-bit size of memory - limited by maxmem */
+ 
+ /*
+- * The default pager does not handle 64-bit offsets inside its objects,
+- * so this limits the size of anonymous memory objects to 4GB minus 1 page.
+- * When we need to allocate a chunk of anonymous memory over that size,
+- * we have to allocate more than one chunk.
++ * The largest anonymous memory object, 16 TiB. The table the default pager
++ * keeps for an object grows with the size of the object: for one of this size
++ * it takes 128 MiB. A chunk of anonymous memory over that size is allocated as
++ * more than one object.
+  */
+-#define ANON_MAX_SIZE	0xFFFFF000ULL
++#define ANON_MAX_SIZE	0x100000000000ULL
+ /*
+  * Work-around for <rdar://problem/6626493>
+  * Break large anonymous memory areas into 128MB chunks to alleviate
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index 25e0954..f234b44 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -1674,14 +1674,13 @@ vm_map_enter(
+ 
+ 	/*
+ 	 * Only zero-fill objects are allowed to be purgable.
+-	 * LP64todo - limit purgable objects to 32-bits for now
+ 	 */
+ 	if (purgable &&
+ 	    (offset != 0 ||
+ 	     (object != VM_OBJECT_NULL &&
+ 	      (object->size != size ||
+ 	       object->purgable == VM_PURGABLE_DENY))
+-	     || size > ANON_MAX_SIZE)) /* LP64todo: remove when dp capable */
++	     || size > ANON_MAX_SIZE))
+ 		return KERN_INVALID_ARGUMENT;
+ 
+ 	if (!anywhere && overwrite) {
+diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
+index d9b338f..3fc5197 100644
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -4102,11 +4102,6 @@ vm_object_pager_create(
+ 	vm_object_unlock(object);
+ #endif	/* MACH_PAGEMAP */
+ 
+-	if ((uint32_t) object->size != object->size) {
+-		panic("vm_object_pager_create(): object size 0x%llx >= 4GB\n",
+-		      (uint64_t) object->size);
+-	}
+-
+ 	/*
+ 	 *	Create the [internal] pager, and associate it with this object.
+ 	 *
+diff --git a/osfmk/vm/vm_user.c b/osfmk/vm/vm_user.c
+index 582e51f..1b8459f 100644
+--- a/osfmk/vm/vm_user.c
++++ b/osfmk/vm/vm_user.c
+@@ -1905,9 +1905,7 @@ mach_make_memory_entry_64(
+ 		 */
+ 		if (map_size > (vm_map_size_t) ANON_MAX_SIZE) {
+ 			/*
+-			 * LP64todo - for now, we can only allocate 4GB-4096
+-			 * internal objects because the default pager can't
+-			 * page bigger ones.  Remove this when it can.
++			 * A larger one is not made: see ANON_MAX_SIZE.
+ 			 */
+ 			kr = KERN_FAILURE;
+ 			goto make_mem_done;
