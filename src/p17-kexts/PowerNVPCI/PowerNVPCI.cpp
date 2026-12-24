@@ -19,6 +19,9 @@
  * bus addresses equal to its own, so IOKit's physical addresses go into a device as they are. With more, the system mapper
  * enters the pages in the bridge's table (0050) and IOKit gives the drivers bus addresses. The legacy interrupts are
  * PowerNVXICS's.
+ *
+ * Built for the 64-bit kernel the window may lie anywhere, IOPCIFamily gives the devices' memory at its real address, and
+ * every bridge has a mapper of its own for DMA, PowerNVDMA.
  * Not here: MSI, error (EEH) handling.
  */
 #include <IOKit/IOLib.h>
@@ -26,6 +29,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/OSByteOrder.h>
 #include "PowerNVPCI.h"
+#ifdef __LP64__
+#include "PowerNVDMA.h"
+#endif
 
 #define super IOPCIBridge
 OSDefineMetaClassAndStructors(org_106power_PowerNVPCI, IOPCIBridge)
@@ -54,12 +60,16 @@ static const UInt32 *cells(IOService *provider, const char *name, unsigned int c
 /* PCI memory from bus on is what the kernel maps when a driver asks for these addresses */
 static bool reached(UInt32 high, UInt32 low, UInt32 bus)
 {
+#ifdef __LP64__
+    return true;
+#else
     if (low != bus)
         return false;
     if (!high)
         return true;
     IOMapper::checkForSystemMapper();
     return IOMapper::gSystem && IOMapper::gSystem->mapAddr(bus) == ((addr64_t)high << 32 | low);
+#endif
 }
 
 bool org_106power_PowerNVPCI::start(IOService *provider)
@@ -80,7 +90,7 @@ bool org_106power_PowerNVPCI::start(IOService *provider)
               (unsigned long)regsHigh, (unsigned long)regsLow, (unsigned long)ranges[3], (unsigned long)ranges[4]);
         return false;
     }
-    windowStart = ranges[4];
+    windowStart = ranges[2];
     windowLength = ranges[6];
     firstBus = buses[0];
     lastBus = buses[1];
@@ -90,6 +100,12 @@ bool org_106power_PowerNVPCI::start(IOService *provider)
     IOLog("PowerNVPCI: bridge at 0x%lx%08lx, buses %d to %d, window 0x%08lx + 0x%lx at 0x%lx%08lx\n",
           (unsigned long)regsHigh, (unsigned long)regsLow, firstBus, lastBus, (unsigned long)windowStart,
           (unsigned long)windowLength, (unsigned long)ranges[3], (unsigned long)ranges[4]);
+#ifdef __LP64__
+    if (!org_106power_PowerNVDMA::startForBridge(this, provider, (UInt64)regsHigh << 32 | regsLow)) {
+        IOLog("PowerNVPCI: no DMA, the bridge is left alone\n");
+        return false;
+    }
+#endif
     if (!super::start(provider)) {
         IOLog("PowerNVPCI: IOPCIBridge did not start\n");
         return false;
@@ -108,6 +124,7 @@ bool org_106power_PowerNVPCI::publishNub(IOPCIDevice *nub, UInt32 index)
 
 bool org_106power_PowerNVPCI::configure(IOService *provider)
 {
+#ifndef __LP64__
     /* the platform expert has given 0xff000000 to the end to a Mac's ROM (xnu-1228.15.4 ApplePlatformExpert.cpp line 81),
        and a range that overlaps is refused whole */
     if (windowStart < ROM_START && windowLength > ROM_START - windowStart)
@@ -116,6 +133,7 @@ bool org_106power_PowerNVPCI::configure(IOService *provider)
         IOLog("PowerNVPCI: the window's addresses are taken\n");
         return false;
     }
+#endif
     return super::configure(provider);
 }
 

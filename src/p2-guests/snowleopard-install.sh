@@ -12,7 +12,8 @@
 #   messages          the installer's messages, package by package
 #   parts <folder>    puts the kexts of <folder>/Extensions, where each lies as in /System/Library/Extensions, into the volume,
 #                     owner root:wheel; a kext that is there already is left and refused. Removes every kernel cache and mkext
-#                     (made for another set of kexts), and blesses the volume with its own BootX
+#                     (made for another set of kexts), and blesses the volume with its own BootX, or, when it has none, with
+#                     <folder>/bootx.bootinfo, which is refused when it has one
 #   account <folder>  makes `user` of this Leopard guest a user of the volume, with its password, its automatic login and the
 #                     key <folder>/authorized_keys, Remote Login on, and Setup Assistant marked as done
 #   compare <DVD>     compares each file that the packages' bills of materials list with the volume, by its size and CRC, and
@@ -91,9 +92,18 @@ parts)
   touch "$ext"
   rm -rf "$volume/System/Library/Extensions.mkext"* "$volume/System/Library/Caches/com.apple.kernelcaches" \
     "$volume/System/Library/Caches/com.apple.kext"* "$volume/System/Library/Caches/com.apple.bootstamps"
-  bless --folder "$volume/System/Library/CoreServices" --bootinfo "$volume/usr/standalone/ppc/bootx.bootinfo" \
+  own="$volume/usr/standalone/ppc/bootx.bootinfo"
+  if [ -f "$2/bootx.bootinfo" ]; then
+    if [ -e "$own" ]; then
+      echo "there already: /usr/standalone/ppc/bootx.bootinfo"
+    else
+      mkdir -p "$volume/usr/standalone/ppc" && install -m 644 -o root -g wheel "$2/bootx.bootinfo" "$own" \
+        && echo "put in: /usr/standalone/ppc/bootx.bootinfo"
+    fi
+  fi
+  bless --folder "$volume/System/Library/CoreServices" --bootinfo "$own" \
     --label "Snow Leopard" 2> /dev/null || fail "the volume is not blessed"
-  cmp "$volume/usr/standalone/ppc/bootx.bootinfo" "$volume/System/Library/CoreServices/BootX" || fail "BootX is not the build's own"
+  cmp "$own" "$volume/System/Library/CoreServices/BootX" || fail "BootX is not that of /usr/standalone/ppc"
   bless --info "$volume" 2> /dev/null
   ;;
 account)
