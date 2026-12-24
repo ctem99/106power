@@ -16,7 +16,7 @@
 set -euo pipefail
 
 programs=''
-extensions=(autofs.kext)
+extensions=(autofs.kext msdosfs.kext cddafs.kext)
 case "$#:${1:-}" in 0:) ;; 2:--kernel64) programs=1 kexts=$2 ;; *) echo "usage: $0 [--kernel64 <folder>]" >&2; exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 main=$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)")

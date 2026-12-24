@@ -263,6 +263,11 @@ begin=c_start end=c_stop
 if grep -qxF .constructors_used "$tmp/undefined"; then begin=cplus_start; fi
 if grep -qxF .destructors_used "$tmp/undefined"; then end=cplus_stop; fi
 kmod_info > "$work/kmod_info.c"
+# a kext that counts its uses itself asks for its own number; libkmod answers in the later kernels only (libkern/kmod/c_start.c)
+if grep -qxF _OSKextGetCurrentLoadTag "$tmp/undefined"; then
+  echo '#include <libkern/OSKextLib.h>
+__private_extern__ OSKextLoadTag OSKextGetCurrentLoadTag(void) { return (OSKextLoadTag)KMOD_INFO_NAME.id; }' >> "$work/kmod_info.c"
+fi
 options=()
 for f in "$tools/kmod/$begin.c" "$tools/kmod/$end.c" "$work/kmod_info.c"; do
   object=$work/$(basename "$f" .c).o
