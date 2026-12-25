@@ -94,8 +94,8 @@ PowerDarwin's xnu-1228.15.4.
 The translation engine (`src/p18-engine`) shall run programs for x86 processors on Mac OS X for PowerPC. It
 shall translate x86 code to POWER8 code ahead of time and store the result on disk. A second stage shall add arm64 code, which
 macOS 27 requires. State: static x86-64 programs for Linux run translated, with the translation kept on disk. Code that a
-program writes or changes while it runs is translated at that moment. Threads, signals, 32-bit x86 programs and programs for
-Mac OS X are missing.
+program writes or changes while it runs is translated at that moment. Programs with threads run. Signals, 32-bit x86 programs
+and programs for Mac OS X are missing.
 
 ## macOS 27
 
@@ -162,8 +162,8 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches |
 | Strict POWER8 mode of the project's QEMU | Shown | Keeps an old address translation until the correct instruction removes it, and reports instructions that POWER8 executes differently. Raises the interrupt of POWER8 at an instruction that does not accept a single-precision denormal |
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
-| Translation of x86-64 programs ahead of time | Shown in part | Static Linux programs, among them busybox and bash, give the same output as in QEMU's x86-64 emulation. A second start uses the translation kept on disk. No threads. Shown in emulation, not on a real POWER8 |
-| Translation while a program runs | Shown in part | Single instructions, x87, MMX and SSE to SSE4.2 included, give the results captured on x86 processors. Programs that write, change and compile x86 code while they run give the same output as in QEMU's x86-64 emulation. One thread only |
+| Translation of x86-64 programs ahead of time | Shown in part | Static Linux programs, among them busybox and bash, give the same output as in QEMU's x86-64 emulation. A second start uses the translation kept on disk. Programs with 8 threads run. Shown in emulation, not on a real POWER8: the order in which its processors see the accesses of others is not shown |
+| Translation while a program runs | Shown in part | Single instructions, x87, MMX and SSE to SSE4.2 included, give the results captured on x86 processors. Programs that write, change and compile x86 code while they run give the same output as in QEMU's x86-64 emulation. Several threads make code at the same time, and one changes code that others run |
 | Update of the Leopard guest to 10.5.8 | In progress | |
 | Leopard 10.5.8 from its own disk on `powernv8` | Shown | Apple's AHCI driver runs an emulated AHCI disk. The single-user prompt appears, and a file written there is still there after a new start |
 | Leopard's desktop on `powernv8` | Shown | Started with one command, on the emulated Radeon 9700 with 1 thread and 16 GB. Programs open and take input. Restart and shutdown work, and the disk keeps its contents. In some starts most icons of the Dock are not drawn |

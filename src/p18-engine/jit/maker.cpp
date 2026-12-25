@@ -735,9 +735,9 @@ void maker::read_code(u32 most, watched watch) {
                 span = u32(at - address) + have;
             return;
         }
-        if (x.op == op_jmp || x.op == op_call || x.op == op_ret || ends_region(x.op))
-            more = false;
-        if ((watch != watched::no && x.op == op_cpuid) || (watch == watched::at_stores && may_write(x)))
+        if (x.op == op_jmp || x.op == op_call || x.op == op_ret || x.op == op_cpuid || ends_region(x.op))
+            more = false;                                // cpuid: behind it a program finds code that another thread has written
+        if (watch == watched::at_stores && may_write(x))
             more = false;
         if (is_condition(x))
             last_condition = count;

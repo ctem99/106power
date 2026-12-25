@@ -7,8 +7,8 @@
 namespace p18 {
 
 enum call : u64 {
-    call_exit = 1, call_read = 3, call_write = 4, call_open = 5, call_close = 6, call_mmap = 90, call_mprotect = 125,
-    call_sched_getaffinity = 223, call_exit_group = 234, call_getcpu = 302,
+    call_exit = 1, call_read = 3, call_write = 4, call_open = 5, call_close = 6, call_mmap = 90, call_munmap = 91,
+    call_mprotect = 125, call_futex = 221, call_sched_getaffinity = 223, call_exit_group = 234, call_getcpu = 302,
 };
 
 // asm-generic/mman-common.h, but for strong and no_reserve, which are powerpc's own (arch/powerpc/include/uapi/asm/mman.h:14, 17)
@@ -235,6 +235,8 @@ u64 system_memory(u64 size) {
 
 bool system_protect(u64 at, u64 size, bool write, bool strong) { return ask_linux(call_mprotect, at, size, rights(write, strong)) == 0; }
 
+bool system_hide(u64 at, u64 size, bool hidden) { return ask_linux(call_mprotect, at, size, hidden ? 0 : readable) == 0; }
+
 bool system_run(u64 at, u64 size, bool write) { return ask_linux(call_mprotect, at, size, readable | runnable | (write ? writable : 0)) == 0; }
 
 u64 system_code_memory(u64 size) {
@@ -288,9 +290,38 @@ fault_setting system_catch_faults(bool (*handler)(system_fault &)) {
     return {before[0] == ignore, (blocked & bit) != 0};
 }
 
+// linux/futex.h: FUTEX_WAIT, FUTEX_WAKE, FUTEX_PRIVATE_FLAG
+void system_wait(u32 *at, u32 value) { ask_linux(call_futex, reinterpret_cast<u64>(at), 0 | 128, value); }
+void system_wake(u32 *at, u32 count) { ask_linux(call_futex, reinterpret_cast<u64>(at), 1 | 128, count); }
+
+// linux/sched.h: CLONE_SETTLS (r13 on 64 bits: arch/powerpc/kernel/process.c, copy_thread), CLONE_PARENT_SETTID, which is written
+// before the new thread runs (kernel/fork.c, kernel_clone), CLONE_CHILD_CLEARTID
+s64 system_start_thread(u64 flags, u64 stack, void *own, u32 *number, u64 clear) {
+    register u64 r0 asm("r0") = host_call.of[linux_clone];
+    register u64 r3 asm("r3") = flags | 0x80000 | 0x100000 | (clear ? 0x200000 : 0);
+    register u64 r4 asm("r4") = stack - 128;          // a frame whose back chain is 0, as new memory is
+    register u64 r5 asm("r5") = reinterpret_cast<u64>(number);
+    register u64 r6 asm("r6") = reinterpret_cast<u64>(own);
+    register u64 r7 asm("r7") = clear;
+    asm volatile("sc\n\tbns+ 0,1f\n\tneg 3,3\n1:\tcmpdi 0,3,0\n\tbne 0,2f\n\t"
+                 "mtlr 3\n\tmr 3,13\n\tbl p18_thread_begin\n\tnop\n\ttrap\n2:"
+                 : "+r"(r0), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
+                 : : "r8", "r9", "r10", "r11", "r12", "cr0", "ctr", "lr", "xer", "memory");
+    return s64(r3);
+}
+
 s64 system_write(u64 file, u64 at, u64 count) { return ask_linux(call_write, file, at, count); }
 
-void system_exit_thread(u64 status) {
+// Between the two calls there is no stack, so no signal may come (SIG_SETMASK).
+void system_exit_thread(u64 status, u64 at, u64 size) {
+    if (size) {
+        const u64 all = ~u64{0};
+        ask_linux(host_call.of[linux_rt_sigprocmask], 2, reinterpret_cast<u64>(&all), 0, 8);
+        register u64 r3 asm("r3") = at;
+        register u64 r4 asm("r4") = size;
+        register u64 r14 asm("r14") = status;
+        asm volatile("li 0,%0\n\tsc\n\tmr 3,14\n\tli 0,%1\n\tsc\n\ttrap" : : "i"(u64(call_munmap)), "i"(u64(call_exit)), "r"(r3), "r"(r4), "r"(r14) : "r0", "memory");
+    }
     ask_linux(call_exit, status);
     __builtin_trap();
 }

@@ -238,7 +238,8 @@ static const fault_point *fault_at(const jit *j, u64 pc) {
     if (!jit_has(j, pc))
         return nullptr;
     const u32 word = u32((pc - reinterpret_cast<u64>(j->out.base)) / 4);
-    u32 low = 0, high = j->nfaults;
+    const u32 all = __atomic_load_n(&j->known_faults, __ATOMIC_ACQUIRE);
+    u32 low = 0, high = all;
     while (low < high) {
         const u32 middle = (low + high) / 2;
         if (j->faults[middle].word < word)
@@ -246,7 +247,7 @@ static const fault_point *fault_at(const jit *j, u64 pc) {
         else
             high = middle;
     }
-    return low == j->nfaults || j->faults[low].word != word ? nullptr : &j->faults[low];
+    return low == all || j->faults[low].word != word ? nullptr : &j->faults[low];
 }
 
 u64 jit_rip(const jit *j, u64 pc) {
@@ -260,7 +261,8 @@ bool jit_fault(const jit *j, u64 pc, const u64 *registers, state *s) {
         return false;
     for (u32 k = 0; k < 16; k++)
         s->gpr[k] = registers[host_of(k)];
-    s->rip = f->rip;
+    if (f->rip)
+        s->rip = f->rip;
     const record &r = j->records[f->record];
     if (r.kind == made::in_state || r.stored)
         return true;

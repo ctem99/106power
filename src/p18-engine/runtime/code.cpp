@@ -6,6 +6,11 @@
 // The next region made of it takes the right away once more. Two kinds of pages stay writable, and their regions compare their
 // bytes when they are entered (jit.h `watched`): shared memory, which may be written at another address or by another program,
 // and pages that were written often.
+//
+// Several threads: all of this is done with the lock held (threads.cpp). A region of the JIT that is dropped may go on in another
+// thread until it leaves it, as x86 lets a processor go on in old code until it does what makes it look again (cpuid ends a
+// region); the jumps to it are led away at once. The translator's regions hold loops and come back to their frames, and their
+// first instruction is none that may be changed while others run it: all threads are stopped and leave such code first.
 #include "../jit/jit.h"
 #include "../order.h"
 #include "../routines/sse_fp.h"
@@ -13,12 +18,11 @@
 
 namespace p18 {
 
-bool drop_stack_soon;
 const u8 *report_file;
+u64 rights_age;
 
 static jit engine;
 static bool jit_ready, jit_alone;
-static state *guest;                                  // of the only thread there is
 static u64 unit;                                      // the host's page, by which rights go
 
 constexpr u64 area_bytes = 32 << 20, table_bytes = 16 << 20;
@@ -87,8 +91,26 @@ static bool guest_writes(u64 at) {                    // anywhere on the host's 
 
 // The host may refuse to take the right away: it keeps a list of places with the same rights, whose length has a limit. Then the
 // page is one that was written often.
+// So it is where another thread's system call writes, which would fail, and where one has a locked instruction across 16 bytes,
+// which may not stop half way. The call has said so with the lock held. The instruction says so without it and tests the right
+// after (routines/locked.cpp): so here the right is taken first, and given back when there is one.
 static bool guard(code_page &p) {
-    p.guarded = system_protect(p.number * unit, unit, false, strong_order());
+    const u64 from = p.number * unit, to = from + unit;
+    bool written = false;
+    for (const thread *t = several ? threads : nullptr; t; t = t->next)
+        written |= __atomic_load_n(&t->writes_to, __ATOMIC_RELAXED) > from && t->writes_from < to;
+    p.guarded = !written && system_protect(from, unit, false, strong_order());
+    if (several && p.guarded) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (const thread *t = threads; t; t = t->next) {
+            const u64 at = __atomic_load_n(&t->guest.scratch[2], __ATOMIC_RELAXED);
+            written |= at && at < to && at + 8 > from;
+        }
+        if (written && !system_protect(from, unit, true, strong_order()))
+            (say() << "the program's code at " << hex{from} << " cannot be written").end();
+        p.guarded = !written;
+    }
+    rights_age++;
     p.guarded ? void(guarded_pages++) : void(p.changes = most_changes);
     p.live = p.guarded;
     return p.guarded;
@@ -99,6 +121,7 @@ static void open_page(code_page &p) {
         (say() << "the program's code at " << hex{p.number * unit} << " cannot be written").end();
     p.guarded = false;
     guarded_pages--;
+    rights_age++;
 }
 
 // ---- the translator's regions
@@ -129,14 +152,15 @@ static u64 first_code_page(u64 address) {
     return jit_alone ? program.pages : first_from(address, program.pages, [](u64 n) { return program.page[n].address; });
 }
 
-static void forget_address(void *, u64 address) {     // an empty entry has the address of another place
-    lookup_entry &e = reinterpret_cast<lookup_entry *>(guest->lookup)[address % lookup_entries];
-    if (e.address == address)
-        e.address = address + 1;
+// An empty entry has the address of another place. The thread itself may be reading it.
+static void forget_address(void *, u64 address) {
+    for (thread *t = threads; t; t = t->next)
+        if (u64 &whose = t->table[address % lookup_entries].address; __atomic_load_n(&whose, __ATOMIC_RELAXED) == address)
+            __atomic_store_n(&whose, address + 1, __ATOMIC_RELAXED);
 }
 
 // One instruction of the host, a branch, is put into the engine's own code. Power ISA 2.07B Book II 1.9.1: it may be, while
-// others run that code, if there was a branch or a nop before; there is not, but nobody else runs it yet.
+// others run that code, if there was a branch or a nop before; there is not, so the others are stopped.
 static void put_branch(u32 *at, u32 *to) {
     const u64 page = reinterpret_cast<u64>(at) & -unit;
     if (!system_run(page, unit, true))
@@ -146,7 +170,7 @@ static void put_branch(u32 *at, u32 *to) {
     system_run(page, unit);
 }
 
-// Calls by its name come to its first instruction, or in ELFv2 to the third when the first two make r2.
+// Calls by its name come to its first instruction, or in ELFv2 to the third when the first two make r2. The others are stopped.
 static void drop_translated(u64 number) {
     if (is_gone(number))
         return;
@@ -154,7 +178,7 @@ static void drop_translated(u64 number) {
         (say() << "no memory for the list of the regions that are gone").end();
     gone[number / 64] |= u64{1} << number % 64;
     gone_count++;
-    drop_stack_soon = true;
+    current().leaves = true;
     const u64 address = region_address(number);
     forget_address(nullptr, address);
 #if _CALL_ELF == 2
@@ -225,42 +249,84 @@ static void start_jit() {
         !jit_start(&engine, o, host(), {reinterpret_cast<void *>(code), area_bytes, reinterpret_cast<void *>(tables), table_bytes},
                    {guest_bytes, nullptr, watch_region, guard_code, forget_address}))
         (say() << "no memory for the JIT, " << area_bytes + table_bytes << " bytes").end();
+    engine.several = several;
     jit_ready = true;
 }
 
-extern "C" u64 p18_jit_changed(state *, u64 address) {
+extern "C" u64 p18_jit_changed(state *s, u64 address) {
+    lock();
     jit_forget(&engine, address);
+    unlock();
+    if (current().leaves)
+        p18_drop_stack(s, address);
     return address;
+}
+
+void more_threads(bool more) {
+    engine.several = more;
+    if (jit_ready && !more) {                         // nobody is left to wait for
+        jit_turn(&engine);
+        jit_link(&engine);
+    }
+}
+
+// Every thread has made an isync since the last jit_turn, or will before it runs code again.
+void all_passed() {
+    if (!jit_ready)
+        return;
+    jit_link(&engine);
+    if (!engine.waiting)
+        return;
+    jit_turn(&engine);                                // regions made meanwhile
+    stopping ? jit_link(&engine) : ask_others();
 }
 
 // ---- which region goes with an address
 
-region region_at(state *s, u64 address, bool one_instruction) {
-    if (!jit_alone && !one_instruction) {
-        const u64 n = first_from(address, program.regions, region_address);
-        if (n < program.regions && region_address(n) == address && !is_gone(n))
-            return region_code(n);
-    }
+// The translator's need no lock: where one is dropped, all threads are away from here.
+static region translated_at(u64 address) {
+    if (jit_alone)
+        return nullptr;
+    const u64 n = first_from(address, program.regions, region_address);
+    return n < program.regions && region_address(n) == address && !is_gone(n) ? region_code(n) : nullptr;
+}
+
+region code_at(state *s, u64 address, bool one_instruction) {
+    lookup_entry &entry = current().table[address % lookup_entries];
+    if (!one_instruction)
+        if (const region code = translated_at(address)) {
+            entry = {address, code};
+            return code;
+        }
+    lock();
     const area *a = area_at(address);
     if (!a || !(a->rights & may_run))
         (say() << "the program goes to " << hex{address} << (a ? ", which it has no right to run" : ", where nothing is")).end();
     if (!jit_ready)
         start_jit();
     const bool usual = (s->mxcsr & mxcsr_mode) == mxcsr_ordinary;
-    if (const region r = one_instruction ? jit_once(&engine, address, usual) : jit_find(&engine, address, usual))
-        return r;
-    // it is full. All of its code goes, so nothing on the host's stack may be returned to
-    lookup_entry *const table = reinterpret_cast<lookup_entry *>(s->lookup);
-    for (u64 k = 0; k < lookup_entries; k++)
-        table[k].address = k + 1;
-    jit_empty(&engine);
-    s->scratch[1] = one_instruction;
-    p18_drop_stack(s, address);
+    const region code = one_instruction ? jit_once(&engine, address, usual) : jit_find(&engine, address, usual);
+    if (code && !one_instruction)
+        entry = {address, code};
+    if (!code) {                                      // it is full. All of its code goes, so no thread may return into it
+        const others_stopped now;
+        for (thread *t = threads; t; t = t->next)
+            for (u64 k = 0; k < lookup_entries; k++)
+                if (t->table[k].address)              // memory that was never written stays so: 0 is an address of another place too
+                    t->table[k].address = k + 1;
+        jit_empty(&engine);
+    } else if (engine.waiting && !others_asked()) {
+        jit_turn(&engine);
+        ask_others();
+    }
+    unlock();
+    return code;
 }
 
 extern "C" region p18_find(state *s, u64 address) {
-    const region code = region_at(s, address);
-    reinterpret_cast<lookup_entry *>(s->lookup)[address % lookup_entries] = {address, code};
+    const region code = code_at(s, address, false);
+    if (!code || current().leaves)
+        p18_drop_stack(s, address);
     return code;
 }
 
@@ -285,11 +351,15 @@ void code_changes(u64 from, u64 to) {
         return;
     from &= -unit;                                    // the right to write is given back by whole pages
     to = (to + unit - 1) & -unit;
-    for (u64 n = first_code_page(from); n < program.pages && program.page[n].address < to; n++)
-        for (u64 k = 0; k < program.page[n].count; k++)
-            drop_translated(program.page_region[program.page[n].first + k]);
+    if (has_translated(from, to)) {
+        const others_stopped now;
+        for (u64 n = first_code_page(from); n < program.pages && program.page[n].address < to; n++)
+            for (u64 k = 0; k < program.page[n].count; k++)
+                drop_translated(program.page_region[program.page[n].first + k]);
+    }
     if (jit_ready)
         jit_drop(&engine, from, to);
+    asm volatile("sync" : : : "memory");              // before anybody writes there: who sees that finds no old region
     for_pages(from, to, [](code_page &p) {
         p.live = false;
         if (p.guarded)
@@ -313,8 +383,17 @@ void rights_changed(u64 from, u64 to) {
     });
 }
 
+// Until the call is over no page of these is guarded again (writes_from, writes_to; p18_syscall ends that).
 void going_to_write(u64 at, u64 bytes) {
-    if (!guarded_pages || !bytes || at + bytes < at)
+    if (!bytes || at + bytes < at)
+        return;
+    const held all;
+    if (several) {
+        thread &t = current();
+        t.writes_from = t.writes_to && t.writes_from < at ? t.writes_from : at;
+        __atomic_store_n(&t.writes_to, t.writes_to > at + bytes ? t.writes_to : at + bytes, __ATOMIC_RELAXED);
+    }
+    if (!guarded_pages)
         return;
     u64 first = 0, end = 0;
     for_pages(at, at + bytes, [&](const code_page &p) {
@@ -327,6 +406,12 @@ void going_to_write(u64 at, u64 bytes) {
         code_changes(first * unit, end * unit);
 }
 
+void never_guard(u64 at) {
+    code_changes(at, at + 1);
+    if (code_page *p = find_page(at / unit))
+        p->changes = most_changes;
+}
+
 // ---- faults
 
 // The fault map of the translator's code (lift/memory.cpp) and of the routines: the guest's instruction, 0 when state.rip has
@@ -337,8 +422,8 @@ extern const char p18_take_vectors[];
 }
 
 struct mapped {
-    u64 guest;
-    const u8 *values;                                 // null: no guest access is there
+    u64 guest;                                        // of a poll how far away the region leaves
+    const u8 *values;                                 // null: no guest access is there. The first byte: 1 for a poll
 };
 
 template <class T> static T number_at(const u8 *p) {
@@ -362,8 +447,6 @@ static mapped map_of(u64 pc) {
 
 // For values in vector registers. The program goes on in p18_take_vectors with all registers as they were at the fault, but
 // r1 to r3; what a signal's frame has of them is laid out in another way by each kernel.
-static u64 vectors[64][2];
-static const u8 *vector_values;
 
 asm(R"(
 	.text
@@ -381,81 +464,135 @@ p18_take_vectors:
 )");
 
 extern "C" [[noreturn, gnu::used]] void p18_vectors_taken() {
-    for (u32 k = 0; k < vector_values[1]; k++) {
-        const u8 *pair = vector_values + 2 + 2 * k;
+    thread &t = current();
+    for (u32 k = 0; k < t.vector_values[1]; k++) {
+        const u8 *pair = t.vector_values + 2 + 2 * k;
         if (pair[0] >= 32) {
-            guest->xmm[pair[0] - 32][0] = vectors[pair[1]][0];       // the low half is on the left
-            guest->xmm[pair[0] - 32][1] = vectors[pair[1]][1];
+            t.guest.xmm[pair[0] - 32][0] = t.vectors[pair[1]][0];       // the low half is on the left
+            t.guest.xmm[pair[0] - 32][1] = t.vectors[pair[1]][1];
         }
     }
-    p18_drop_stack(guest, guest->rip);
+    p18_drop_stack(&t.guest, t.guest.rip);
 }
 
 static bool near(u64 rip, u64 page) { return rip + most_region_bytes > page && rip < page + unit + most_region_bytes; }
 
-// A store into a guarded page: everything made of it goes, and the store is made again. If the region that stores may be made of
-// that page itself, or regions of the translator are gone, which may have frames on the host's stack, the guest goes on from
-// the state before the instruction instead: that instruction alone, and then whatever region belongs behind it.
-bool on_fault(system_fault &f) {
-    code_page *const p = f.sent ? nullptr : find_page(f.address / unit);
-    if (!p || !p->guarded || !guest_writes(f.address))
-        return guest_fault(f);
-    p->changes++;
-    const u64 page = f.address & -unit;
-    code_changes(page, page + unit);
+// The guest's state before the instruction that faulted.
+struct before {
+    bool known;
+    bool in_jit;
+    mapped map;                                       // of other code
+    state exact;                                      // of the JIT's: all but the XMM registers, which are in the block
+};
 
-    mapped m{};
-    const bool in_jit = jit_ready && jit_has(&engine, f.pc);
-    if (in_jit) {
-        if (!drop_stack_soon && !near(jit_rip(&engine, f.pc), page))
-            return true;
-        if (!jit_fault(&engine, f.pc, f.registers, guest))
-            return true;
+static void look_before(before &b, const system_fault &f, const state &guest) {
+    b.map = {};
+    b.in_jit = jit_ready && jit_has(&engine, f.pc);
+    if (b.in_jit) {
+        b.exact = guest;
+        b.known = jit_fault(&engine, f.pc, f.registers, &b.exact);
     } else {
-        // Nothing of the translator's is gone, so its regions go on; but the JIT's may have called a routine.
-        const bool in_translated = f.pc - kept_base < kept_end - kept_base && kept_end;
-        if (!drop_stack_soon && (in_translated || !near(guest->rip, page)))
-            return true;
-        m = map_of(f.pc);
-        if (!m.values || (!drop_stack_soon && m.guest))
-            return true;                              // the runtime itself in a system call: it sees to drop_stack_soon
-        if (m.guest)
-            guest->rip = m.guest;
-        for (u32 k = 0; k < m.values[1]; k++) {
-            const u8 *pair = m.values + 2 + 2 * k;
+        b.map = map_of(f.pc);
+        b.known = b.map.values != nullptr;
+    }
+}
+
+// The thread goes on from that state with its host stack dropped.
+static void leave_from(system_fault &f, const before &b, thread &t) {
+    state &guest = t.guest;
+    if (!b.in_jit && b.map.values[0] == 1) {          // the region has a way out of its own (lift/frame.cpp, poll)
+        f.pc += b.map.guest;
+        return;
+    }
+    bool of_vectors = false;
+    if (b.in_jit) {
+        guest = b.exact;
+    } else {
+        if (b.map.guest)
+            guest.rip = b.map.guest;
+        for (u32 k = 0; k < b.map.values[1]; k++) {
+            const u8 *pair = b.map.values + 2 + 2 * k;
             if (pair[0] < 16)
-                guest->gpr[pair[0]] = f.registers[pair[1]];
+                guest.gpr[pair[0]] = f.registers[pair[1]];
             else if (pair[0] < 32)
-                (&guest->flag_kind)[pair[0] - 16] = f.registers[pair[1]];
+                (&guest.flag_kind)[pair[0] - 16] = f.registers[pair[1]];
+            else
+                of_vectors = true;
         }
     }
-    guest->scratch[1] = 1;                            // p18_run: one instruction first
-    bool of_vectors = false;
-    for (u32 k = 0; m.values && k < m.values[1]; k++)
-        of_vectors |= m.values[2 + 2 * k] >= 32;
+    guest.scratch[2] = 0;                             // of a locked instruction that has done nothing yet
     asm volatile("mr %0,2" : "=r"(f.registers[2]));
-    f.registers[1] = guest->scratch[0] - 128;
+    f.registers[1] = guest.scratch[0] - 128;
     *reinterpret_cast<u64 *>(f.registers[1]) = 0;
     if (of_vectors) {
-        vector_values = m.values;
-        f.registers[3] = reinterpret_cast<u64>(vectors);
+        t.vector_values = b.map.values;
+        f.registers[3] = reinterpret_cast<u64>(t.vectors);
         f.pc = reinterpret_cast<u64>(p18_take_vectors);
-        return true;
+        return;
     }
-    f.registers[3] = reinterpret_cast<u64>(guest);
-    f.registers[4] = guest->rip;
+    f.registers[3] = reinterpret_cast<u64>(&guest);
+    f.registers[4] = guest.rip;
 #if _CALL_ELF == 2
     f.pc = f.registers[12] = reinterpret_cast<u64>(p18_drop_stack);
 #else
     f.pc = *reinterpret_cast<const u64 *>(p18_drop_stack);
 #endif
+}
+
+// Another thread may have changed the rights since: then the access is made again, but no second time when nothing has changed.
+static bool is_stale(thread &t, u64 address) {
+    const area *a = area_at(address);
+    if (!several || !a || !a->rights || (t.stale_fault == address && t.stale_age == rights_age))
+        return false;
+    t.stale_fault = address;
+    t.stale_age = rights_age;
+    return true;
+}
+
+// A store into a guarded page: everything made of it goes, and the store is made again. If the region that stores may be made of
+// that page itself the guest goes on from the state before the instruction instead: that instruction alone, and then whatever
+// region belongs behind it. It goes on from there too when it has to leave the regions on its host stack, after this or a stop
+// by another thread; so a read of the poll page comes here.
+bool on_fault(system_fault &f) {
+    if (f.sent)
+        return guest_fault(f);
+    thread &t = current();
+    if (!t.guest.scratch[3]) {
+        t.tries = 0;
+    } else if (t.tries++ < 100000) {                  // between the bytes of a locked instruction: `guard` gives the right back at once
+        system_call(linux_sched_yield);
+        return true;
+    }
+    before b;                                         // now, since the JIT's tables may be other ones once this has waited for the lock
+    look_before(b, f, t.guest);
+    bool alone = false, opened = false;
+    lock();
+    if (f.address - t.guest.poll_page >= unit) {
+        code_page *const p = find_page(f.address / unit);
+        opened = p && p->guarded && guest_writes(f.address);
+        if (opened) {
+            p->changes++;
+            const u64 page = f.address & -unit;
+            code_changes(page, page + unit);
+            // the translator's regions go on if none is gone; but the JIT's may have called a routine
+            const bool in_kept = f.pc - kept_base < kept_end - kept_base && kept_end;
+            alone = b.in_jit ? near(b.exact.rip, page) : !in_kept && !b.map.guest && near(t.guest.rip, page);
+        } else if (!is_stale(t, f.address)) {
+            unlock();
+            return guest_fault(f);
+        }
+    }
+    unlock();
+    if (!b.known || !(alone || t.leaves))
+        return true;                                  // also the runtime itself in a system call, whose end sees to `leaves`
+    leave_from(f, b, t);
+    t.guest.scratch[1] = opened;                      // p18_run: one instruction first
     return true;
 }
 
 // ----
 
-void start_code(state *s, u64 host_page, bool alone) {
-    guest = s;
+void start_code(u64 host_page, bool alone) {
     unit = host_page;
     jit_alone = alone;
     start_faults(system_catch_faults(on_fault));
@@ -476,7 +613,8 @@ void report_code() {
         often += code_pages[k].number && code_pages[k].changes >= most_changes;
     (message() << "p18: the JIT made " << engine.count.made << " regions, entered " << (jit_ready ? jit_entered(&engine) : 0) << " times; dropped "
                << engine.count.dropped << ", found the same again " << engine.count.woken << ", emptied " << engine.count.emptied
-               << " times; pages written often " << u64{often} << "; of the translator's " << program.regions << " regions gone " << gone_count)
+               << " times; pages written often " << u64{often} << "; of the translator's " << program.regions << " regions gone " << gone_count
+               << "; jumps linked for several threads " << engine.count.linked << ", threads stopped " << stops << " times")
         .write(u64(file));
     system_call(linux_close, u64(file));
 }
