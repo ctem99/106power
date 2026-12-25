@@ -3,9 +3,12 @@
 # boot entry names. The Linux is that of src/p6-kexec/skiroot.sh; it has the files on a disk behind an AHCI controller and
 # an Intel 82574L network card with an address of QEMU's own network.
 #   kexec.sh [-m | -d] [-g [-k kernel]] [-a boot-args] [-u regex] [-U command] [-b command]... -o dir <layer.elf> <kernel or bundle> [-- QEMU argument...]
+#   kexec.sh -s <startup disk> [-u regex] [-U command] -o dir [-- QEMU argument...]
 # The default is a start typed in petitboot's shell with the calls petitboot makes.
-# -m  by petitboot's menu instead: the disk has a grub.cfg with an entry for the two files, and the entry is taken there
+# -m  by petitboot's menu instead: the disk has a grub.cfg with an entry for the two files, which petitboot starts when its countdown is over
 # -d  by skiboot instead, without the Linux, on the same machine: to compare with
+# -s  from a startup disk (src/p35-startup/set.sh) in the other disk's place, as the machine starts by itself: nothing is typed, and petitboot
+#     takes the menu's default entry. What petitboot notes on the disk stays there, so a disk that is to be kept is cloned before
 # -g  the state at the layer's and at the kernel's first instruction is kept, and what devices write into memory in between is
 #     looked for (src/p6-kexec/entry_gdb.py). The guest's RAM is a file in the temporary folder then
 # -k  the kernel in the bundle, for -g; without it the second file is the kernel
@@ -25,11 +28,13 @@ esac
 gdb=$gdb/bin/powerpc64-linux-gnu-gdb
 readelf=$binutils/bin/powerpc64-linux-gnu-readelf
 
-title='Mac OS X on POWER8' how=command watch=0 bootargs=-v until='' untilrun='' kernel='' out='' before=()
-while getopts mdga:u:U:b:k:o: o; do
+title='Mac OS X on POWER8' how=command watch=0 bootargs=-v until='' untilrun='' kernel='' out='' disk='' before=()
+usage() { sed -n '5,6s/^# *//p' "$0" >&2; exit 2; }
+while getopts mds:ga:u:U:b:k:o: o; do
   case $o in
     m) how=menu ;;
     d) how=direct ;;
+    s) how=menu disk=$OPTARG ;;
     g) watch=1 ;;
     a) bootargs=$OPTARG ;;
     u) until=$OPTARG ;;
@@ -37,15 +42,22 @@ while getopts mdga:u:U:b:k:o: o; do
     b) before+=("$OPTARG") ;;
     k) kernel=$OPTARG ;;
     o) out=$OPTARG ;;
-    *) sed -n '5s/^# *//p' "$0" >&2; exit 2 ;;
+    *) usage ;;
   esac
 done
 shift $((OPTIND - 1))
-[ $# -ge 2 ] && [ -n "$out" ] || { sed -n '5s/^# *//p' "$0" >&2; exit 2; }
-layer=$1 file=$2; shift 2
+[ -n "$out" ] || usage
+if [ -n "$disk" ]; then
+  [ $watch = 0 ] || usage
+  need=("$disk")
+else
+  [ $# -ge 2 ] || usage
+  layer=$1 file=$2; shift 2
+  [ -n "$kernel" ] || kernel=$file
+  need=("$layer" "$file" "$kernel")
+fi
 [ "${1:-}" != -- ] || shift
-[ -n "$kernel" ] || kernel=$file
-for f in "$layer" "$file" "$kernel"; do [ -s "$f" ] || { echo "kexec: cannot read $f or it is empty" >&2; exit 2; }; done
+for f in "${need[@]}"; do [ -s "$f" ] || { echo "kexec: cannot read $f or it is empty" >&2; exit 2; }; done
 [ ! -e "$out/console.txt" ] || { echo "kexec: $out has a run already" >&2; exit 2; }
 
 export SKIROOT_SMP=${KEXEC_SMP:-16,cores=2,threads=8} SKIROOT_MEM=${KEXEC_MEM:-4G}
@@ -54,22 +66,28 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$out"
 free_port() { python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 
-cp "$layer" "$tmp/layer.elf"
-cp "$file" "$tmp/kernel.file"
-shasum -a 256 "$layer" "$file" "$kernel" "$here"/*.* > "$out/sha256.txt"
-files=(-f "$tmp/layer.elf" -f "$tmp/kernel.file")
-words=("--how=$how" "--title=$title" "--args=$bootargs")
+words=("--how=$how")
+if [ -n "$disk" ]; then
+  shasum -a 256 "$here"/*.* > "$out/sha256.txt"      # the sets on the disk have theirs from set.sh list
+  files=(-d "$disk")
+else
+  cp "$layer" "$tmp/layer.elf"
+  cp "$file" "$tmp/kernel.file"
+  shasum -a 256 "$layer" "$file" "$kernel" "$here"/*.* > "$out/sha256.txt"
+  files=(-f "$tmp/layer.elf" -f "$tmp/kernel.file")
+  words+=("--args=$bootargs")
+fi
 for b in ${before[@]+"${before[@]}"}; do words+=("--before=$b"); done
 udp=$(free_port)
 devices=(-device e1000e,netdev=lan,bus=pcie.1,addr=0 -netdev "user,id=lan,hostfwd=udp:127.0.0.1:$udp-10.0.2.15:9" "$@")
-if [ "$how" = menu ]; then
+if [ "$how" = menu ] && [ -z "$disk" ]; then
   printf 'menuentry "%s" {\n  linux /layer.elf\n  initrd /kernel.file\n}\n' "$title" > "$tmp/grub.cfg"
   cp "$tmp/grub.cfg" "$out/grub.cfg"
   files+=(-f "$tmp/grub.cfg")
 fi
 if [ "$how" = direct ]; then
   export SKIROOT_IMAGE=$tmp/layer.elf
-  devices+=(-initrd "$tmp/kernel.file")
+  devices+=(-initrd "$tmp/kernel.file" -append '')      # with the Linux's words the layer would start the kernel without its prompt
 fi
 if [ $watch = 1 ]; then
   # where the layer is entered: at its p_paddr by skiboot; Linux rounds that up to p_align (kernel/kexec_elf.c)

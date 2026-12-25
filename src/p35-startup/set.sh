@@ -14,6 +14,8 @@
 # list   every file on the disk that is not Apple's, with why it is there (src/p35-startup/files.py)
 # The menu tries a new set once: petitboot notes "tried" in grubenv when it reads the menu, and with that note there the next
 # start takes the previous set, until good is said. Both sets can be chosen by hand each time.
+# It notes it ten times over: petitboot v1.12 writes to a copy in memory and gives up bringing it to the disk when udev holds the copy for half
+# a second (discover/devmapper.c destroy_device), without a word to the menu; the next save_env brings it there.
 # <disk> is a raw image file with a GUID partition table, not a device. Only its FAT partition is attached to be written, the part of the
 # file where it lies; the volume is attached with what this Mac writes to it going to a temporary file. A disk that is cut
 # short or in use is refused. Nothing needs root rights. A set is copied and compared before anything there is changed.
@@ -109,6 +111,15 @@ load_env
 if [ "$state" = "new" ]; then
   set default="current"
   set state="tried"
+  save_env state
+  save_env state
+  save_env state
+  save_env state
+  save_env state
+  save_env state
+  save_env state
+  save_env state
+  save_env state
   save_env state
 elif [ "$state" = "tried" ]; then
   set default="previous"
