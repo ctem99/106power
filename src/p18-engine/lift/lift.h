@@ -64,8 +64,8 @@ struct options {
 
 enum class flag { cf, pf, af, zf, sf, of };
 
-// What an access is to the order of accesses. fence: it has sync on both sides, or is one. inside: a part of a fence.
-enum class effect { load, store, both, fence, inside };
+// What an access is to the order of accesses. fence: it has sync on both sides, or is one.
+enum class effect { load, store, both, fence };
 
 class frame {
 public:
@@ -214,9 +214,8 @@ private:
     llvm::BasicBlock *block(u64 at);
     value region_at(value at);
     void boundary() { boundaries.push_back(ir.CreateCall(boundary_mark)); }
-    value load_number(value at, u32 bits, effect what);
     value update_aligned(value at, update how, value v, value expected);
-    value compare_loop(value at, update how, value v);
+    value found(value same, value expected, llvm::function_ref<value()> other);
     void fill();
     void put_barriers();
     void finish();

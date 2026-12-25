@@ -55,7 +55,13 @@ static char letter(u32 bits) { return bits == 8 ? 'b' : bits == 16 ? 'h' : bits 
 Value *frame::guest_load(Value *at, u32 bits) {
     if (bits == 128)
         return reversed(access("1:\tlxvd2x ${0:x},0,$1", "=^wa,r", "", xmm_type, {at}, 1, effect::load));
-    return load_number(at, bits, effect::load);
+    std::string name = std::string("l") + letter(bits) + (bits == 8 ? "zx" : !opt.little ? "brx" : bits == 64 ? "x" : "zx");
+    Value *v = access("1:\t" + name + " $0,0,$1", "=r,r", "", ir.getInt64Ty(), {at}, 1, effect::load);
+    if (bits == 64)
+        return v;
+    llvm::cast<llvm::CallInst>(v)->addRetAttr(                              // the load clears the bits above
+        llvm::Attribute::get(ir.getContext(), llvm::Attribute::Range, llvm::ConstantRange(llvm::APInt(64, 0), llvm::APInt(64, u64{1} << bits))));
+    return ir.CreateTrunc(v, ir.getIntNTy(bits));
 }
 
 // lq is one access when it is aligned (ISA p. 768), which is not said of a VSX load. It fills a pair of registers: the low
@@ -65,16 +71,6 @@ Value *frame::guest_load_whole(Value *at) {
     Value *pair = access("1:\tlq 8,0($2)", "=&{r8},=&{r9},b", "", llvm::StructType::get(i64, i64), {at}, 1, effect::load);
     Value *low = ir.CreateExtractValue(pair, opt.little ? 1 : 0), *high = ir.CreateExtractValue(pair, opt.little ? 0 : 1);
     return reversed(insert(insert(llvm::PoisonValue::get(xmm_type), low, 0), high, 1));
-}
-
-Value *frame::load_number(Value *at, u32 bits, effect what) {
-    std::string name = std::string("l") + letter(bits) + (bits == 8 ? "zx" : !opt.little ? "brx" : bits == 64 ? "x" : "zx");
-    Value *v = access("1:\t" + name + " $0,0,$1", "=r,r", "", ir.getInt64Ty(), {at}, 1, what);
-    if (bits == 64)
-        return v;
-    llvm::cast<llvm::CallInst>(v)->addRetAttr(                              // the load clears the bits above
-        llvm::Attribute::get(ir.getContext(), llvm::Attribute::Range, llvm::ConstantRange(llvm::APInt(64, 0), llvm::APInt(64, u64{1} << bits))));
-    return ir.CreateTrunc(v, ir.getIntNTy(bits));
 }
 
 void frame::guest_store(Value *at, Value *v) {
@@ -120,15 +116,39 @@ Value *frame::guest_update(Value *at, update how, Value *v, Value *expected) {
     return old;
 }
 
-// One loop of larx, the operation and stcx. on numbers as they lie in memory. add and negate need them turned: where the
-// host's order is the other one they go another way.
+// Assembly that puts the number in register `from` into `to` with its bytes turned and the bits above it clear. r0 is lost.
+static std::string turned(u32 bits, const std::string &to, const std::string &from) {
+    auto word = [](const std::string &t, const std::string &f) {
+        return "rotlwi " + t + "," + f + ",8\n\trlwimi " + t + "," + f + ",24,0,7\n\trlwimi " + t + "," + f + ",24,16,23\n\t";
+    };
+    if (bits == 16)
+        return "rlwinm " + to + "," + from + ",8,16,23\n\trlwimi " + to + "," + from + ",24,24,31\n\t";
+    if (bits == 32)
+        return word(to, from);
+    return "srdi 0," + from + ",32\n\t" + word(to, "0") + word("0", from) + "rldimi " + to + ",0,32,0\n\t";
+}
+
+// One loop of larx, the operation and stcx. on numbers as they lie in memory. add and negate need them turned: on a host
+// of the other byte order the number is loaded and turned by one instruction, and it and its successor are turned back
+// before the reservation, which then lasts for a compare only; when the number has changed meanwhile, all is done again.
+// Loading it turned under the reservation would save one of the two, and the ISA allows it (p. 774 "guarantees that the
+// accesses are performed in program order", p. 778 "always lost if the word is modified"); but QEMU's stcx. asks only
+// whether the number larx gave is there again, and what was loaded between the two may have been another one.
 Value *frame::update_aligned(Value *at, update how, Value *v, Value *expected) {
     u32 bits = v->getType()->getIntegerBitWidth();
-    if ((how == update::add || how == update::negate) && !opt.little && bits > 8)
-        return compare_loop(at, how, v);
+    const bool turn = !opt.little && bits > 8;
+    const std::string name(1, letter(bits));
+    llvm::Type *i64 = ir.getInt64Ty();
+    if (turn && (how == update::add || how == update::negate)) {
+        Value *all = access("sync\n1:\tl" + name + "brx $0,0,$4\n\t" + (how == update::add ? "add $2,$0,$5" : "neg $2,$0") + "\n\t" +
+                                turned(bits, "$1", "$0") + turned(bits, "$3", "$2") + "\n2:\tl" + name + "arx 0,0,$4\n\tcmpd 0,$1\n\tbne- 1b\n3:\tst" +
+                                name + "cx. $3,0,$4\n\tbne- 2b\n\tsync",
+                            "=&r,=&r,=&r,=&r,r,r", "~{cr0},~{r0}", llvm::StructType::get(i64, i64, i64, i64), {at, wide(v)}, 3, effect::fence);
+        return ir.CreateTrunc(ir.CreateExtractValue(all, 0), v->getType());
+    }
     static const char *const made[] = {"", "add 0,$0,$2", "and 0,$0,$2", "or 0,$0,$2", "xor 0,$0,$2", "neg 0,$0",
                                        "cmpd $0,$3\n\tisel 0,$2,$0,2"};           // compare: `v` when equal, else the old one
-    std::string name(1, letter(bits)), text = "sync\n1:\tl" + name + "arx $0,0,$1\n\t", constraints = "=&r,r,r";
+    std::string text = "sync\n1:\tl" + name + "arx $0,0,$1\n\t", constraints = "=&r,r,r";
     std::vector<Value *> operands{at, wide(reversed(v))};
     if (how == update::put) {
         text += "\n2:\tst" + name + "cx. $2,0,$1";
@@ -137,34 +157,27 @@ Value *frame::update_aligned(Value *at, update how, Value *v, Value *expected) {
     }
     if (how == update::compare) {
         constraints = "=&r,r,b,r";                       // isel takes register 0 for the number 0
-        operands.push_back(ir.CreateZExt(reversed(expected), ir.getInt64Ty()));      // larx clears the bits above
+        operands.push_back(ir.CreateZExt(reversed(expected), i64));      // larx clears the bits above
     }
-    Value *old = access(text + "\n\tbne- 1b\n\tsync", constraints, how == update::put ? "~{cr0}" : "~{cr0},~{r0}", ir.getInt64Ty(), operands, 2,
-                        effect::fence);
-    return reversed(ir.CreateTrunc(old, v->getType()));
+    Value *old = access(text + "\n\tbne- 1b\n\tsync", constraints, how == update::put ? "~{cr0}" : "~{cr0},~{r0}", i64, operands, 2, effect::fence);
+    auto number = [&] { return reversed(ir.CreateTrunc(old, v->getType())); };
+    if (turn && how == update::compare)
+        return found(ir.CreateICmpEQ(old, operands[2]), expected, number);
+    return number();
 }
 
-// add and negate on a host of the other byte order. The number is loaded and turned by one instruction and its successor
-// turned back before the reservation, which then lasts for a compare only; when another processor was faster, the number it
-// put there is the next to go by.
-Value *frame::compare_loop(Value *at, update how, Value *v) {
-    llvm::Type *type = v->getType();
-    std::string name(1, letter(type->getIntegerBitWidth()));
-    llvm::BasicBlock *loop = new_block(), *done = new_block();
-    guest_fence();
-    Value *first = load_number(at, type->getIntegerBitWidth(), effect::inside);
-    llvm::BasicBlock *before = ir.GetInsertBlock();
-    ir.CreateBr(loop);
-    ir.SetInsertPoint(loop);
-    llvm::PHINode *old = ir.CreatePHI(type, 2);
-    Value *next = how == update::add ? ir.CreateAdd(old, v) : ir.CreateNeg(old), *raw = ir.CreateZExt(reversed(old), ir.getInt64Ty());
-    Value *seen = access("1:\tl" + name + "arx $0,0,$1\n\tcmpd $0,$2\n\tbne- 3f\n2:\tst" + name + "cx. $3,0,$1\n\tbne- 1b\n3:", "=&r,r,r,r",
-                         "~{cr0}", ir.getInt64Ty(), {at, raw, wide(reversed(next))}, 2, effect::inside);
-    old->addIncoming(first, before);
-    old->addIncoming(reversed(ir.CreateTrunc(seen, type)), loop);
-    ir.CreateCondBr(ir.CreateICmpEQ(seen, raw), done, loop, llvm::MDBuilder(ir.getContext()).createLikelyBranchWeights());
+// What a compare found in memory: where that is what it expected, `expected`, and `other` has nothing to turn.
+Value *frame::found(Value *same, Value *expected, llvm::function_ref<Value *()> other) {
+    llvm::BasicBlock *before = ir.GetInsertBlock(), *differs = new_block(), *done = new_block();
+    ir.CreateCondBr(same, done, differs, llvm::MDBuilder(ir.getContext()).createLikelyBranchWeights());
+    ir.SetInsertPoint(differs);
+    Value *v = other();
+    llvm::BasicBlock *end = ir.GetInsertBlock();
+    ir.CreateBr(done);
     ir.SetInsertPoint(done);
-    guest_fence();
+    llvm::PHINode *old = ir.CreatePHI(expected->getType(), 2);
+    old->addIncoming(expected, before);
+    old->addIncoming(v, end);
     return old;
 }
 
@@ -172,13 +185,19 @@ Value *frame::compare_loop(Value *at, update how, Value *v) {
 Value *frame::guest_compare_128(Value *at, Value *v, Value *expected) {
     llvm::Type *i64 = ir.getInt64Ty();
     auto part = [&](Value *of, bool even) { return reversed(extract(of, even == opt.little ? 1 : 0)); };
+    Value *even = part(expected, true), *odd = part(expected, false);
     Value *old = access("sync\n1:\tlqarx 8,0,$2\n\txor 10,8,$5\n\txor 11,9,$6\n\tor. 10,10,11\n\tisel 10,$3,8,2\n\tisel 11,$4,9,2\n"
                         "2:\tstqcx. 10,0,$2\n\tbne- 1b\n\tsync",
                         "=&{r8},=&{r9},r,b,b,r,r", "~{cr0},~{r10},~{r11}", llvm::StructType::get(i64, i64),
-                        {at, part(v, true), part(v, false), part(expected, true), part(expected, false)}, 2, effect::fence);
-    Value *even = reversed(ir.CreateExtractValue(old, 0)), *odd = reversed(ir.CreateExtractValue(old, 1));
-    Value *both = insert(llvm::PoisonValue::get(xmm_type), opt.little ? odd : even, 0);
-    return insert(both, opt.little ? even : odd, 1);
+                        {at, part(v, true), part(v, false), even, odd}, 2, effect::fence);
+    Value *old_even = ir.CreateExtractValue(old, 0), *old_odd = ir.CreateExtractValue(old, 1);
+    auto number = [&] {
+        Value *low = insert(llvm::PoisonValue::get(xmm_type), reversed(opt.little ? old_odd : old_even), 0);
+        return insert(low, reversed(opt.little ? old_even : old_odd), 1);
+    };
+    if (opt.little)
+        return number();
+    return found(ir.CreateAnd(ir.CreateICmpEQ(old_even, even), ir.CreateICmpEQ(old_odd, odd)), expected, number);
 }
 
 void frame::guest_fence() {
@@ -209,8 +228,6 @@ void frame::put_barriers() {
         if (access == access_of.end() && known == effects.end())
             return c->doesNotAccessMemory() || llvm::isa<llvm::IntrinsicInst>(c) ? open : u32{all};
         effect what = access != access_of.end() ? access->second->what : known->second;
-        if (what == effect::inside)
-            return open;
         if (what == effect::fence)
             return 0;
         if (what != effect::store && opt.order == order::barrier_strict && open & loads_no_sync) {
