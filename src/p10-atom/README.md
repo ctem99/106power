@@ -17,6 +17,7 @@ Linux's callers of them do the work; a file of registers stands in for the card.
 | `extract.sh` | what is taken from Linux's radeon driver |
 | `answers.tsv` | what the card is made to answer where a program waits for it, with the reason |
 | `registers.tsv` | the registers used, with counts; made from the log by `registers.awk` |
+| `model.py` | the registers of both lists as the C tables of the model of the card in `src/p16-qemu/patches/r7430` |
 | `stages.tsv` | what a driver touches from the PCI match to the ROM's start-up program: see below |
 
 ## What a driver's start touches

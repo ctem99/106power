@@ -33,7 +33,7 @@ No picture, no interrupt and no engine yet.
      default y if PCI_DEVICES
 --- /dev/null
 +++ b/hw/display/ati_r7430.c
-@@ -0,0 +1,537 @@
+@@ -0,0 +1,539 @@
 +/*
 + * AMD Radeon R7 430 (Oland, a Southern Islands GPU, PCI 1002:6611), as far
 + * as a driver's start needs it: configuration space, the BARs, the card's own
@@ -60,7 +60,9 @@ No picture, no interrupt and no engine yet.
 + * names of their bits in Linux's headers for this family say (radeon/sid.h,
 + * amd/include/asic_reg). Not known, for no document tells it: what the real
 + * card's registers hold after power on, the size of its register BAR, its
-+ * revision, and what a bus sees of it during a reset.
++ * revision, and what a bus sees of it during a reset. That BAR 0 and BAR 2
++ * take 64 bits is concluded from drivers, which use no BAR 1 or 3. The I/O
++ * BAR and the card's second function, for sound, are left out.
 + *
 + * Copyright (c) 2026 106power
 + *
