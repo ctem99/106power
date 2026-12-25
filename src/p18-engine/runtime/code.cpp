@@ -310,7 +310,8 @@ region code_at(state *s, u64 address, bool one_instruction) {
         const others_stopped now;
         for (thread *t = threads; t; t = t->next)
             for (u64 k = 0; k < lookup_entries; k++)
-                t->table[k].address = k + 1;
+                if (t->table[k].address)              // memory that was never written stays so: 0 is an address of another place too
+                    t->table[k].address = k + 1;
         jit_empty(&engine);
     } else if (engine.waiting && !others_asked()) {
         jit_turn(&engine);

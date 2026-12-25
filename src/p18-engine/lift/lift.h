@@ -191,6 +191,7 @@ private:
         u32 labels;
         u64 pc;
         effect what;
+        bool without_flags = false;          // nobody asks for the six flags there
     };
     llvm::Module &module;
     code source;
@@ -220,6 +221,7 @@ private:
     value wide(value v);
     llvm::BasicBlock *block(u64 at);
     void poll(u64 to);
+    bool replaces_flags(u64 at) const;
     llvm::BasicBlock *turn(u64 to);
     value region_at(value at);
     void boundary() { boundaries.push_back(ir.CreateCall(boundary_mark)); }

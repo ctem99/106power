@@ -23,6 +23,7 @@ template <class T> static void to_guest(u64 at, T value) { *reinterpret_cast<T *
 extern "C" {
 extern u32 p18_across;
 void p18_mxcsr_enter(const state *);
+u64 p18_mxcsr_leave(const state *);
 }
 
 thread *threads;
@@ -241,6 +242,7 @@ static s64 make_thread(state *s, u64 flags, u64 stack, u64 parent, u64 child, u6
     t->guest.scratch[0] = own.scratch[0];
     t->guest.scratch[1] = reinterpret_cast<u64>(&me);
     t->guest.gpr[0] = 0;
+    t->guest.mxcsr = p18_mxcsr_leave(s);              // with the exceptions that are in the host's register yet
     if (stack)
         t->guest.gpr[4] = stack;
     if (flags & sets_area)

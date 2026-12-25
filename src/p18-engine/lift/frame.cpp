@@ -278,7 +278,7 @@ void frame::finish() {
             u32 next_operand = constraints.empty() ? 0 : 1 + u32(std::count(constraints.begin(), constraints.end(), ',')), numbers = 0;
             std::vector<std::pair<u32, std::string>> registers;
             for (u32 n = 0; n < slots; n++) {
-                if (!changed[n])
+                if (!changed[n] || (a.without_flags && n >= slot_flags && n < slot_flags + 4))
                     continue;
                 if (n < slot_xmm && numbers++ >= mapped_numbers) {       // no register left for it: from here on it is in the block
                     slot_to_state(n);
@@ -515,6 +515,27 @@ void frame::set_flag(flag which, Value *v) {
 
 // control
 
+// Whether the code there writes all six flags before it reads one or makes an access, which would show them if it faulted.
+bool frame::replaces_flags(u64 at) const {
+    for (u32 n = 0; n < 8 && holds_code(at); n++) {
+        insn i;
+        decode(guest_bytes(at, 1), u32(source.length - (at - source.address)), opt.guest, &i);
+        const bool accesses = std::any_of(i.operands, i.operands + i.count, [](const operand &o) { return o.kind == memory; });
+        if (i.exception != none || (accesses && i.op != op_lea))
+            return false;
+        switch (i.op) {
+        case op_add: case op_sub: case op_cmp: case op_and: case op_or: case op_xor: case op_test: case op_neg:
+            return true;
+        case op_mov: case op_movzx: case op_movsx: case op_movsxd: case op_lea: case op_nop: case op_not: case op_bswap:
+            break;
+        default:
+            return false;
+        }
+        at += i.length;
+    }
+    return false;
+}
+
 // Reads the thread's poll page, where the runtime can stop it; `to` is where the guest goes on, 0 when state.rip has it. It
 // stands before each jump that may close a loop, so that no thread goes on for ever without one: in the region a jump
 // backwards, else every one whose address is not known before, and a call that came back somewhere else.
@@ -522,6 +543,7 @@ void frame::poll(u64 to) {
     const u64 here = pc;
     pc = to;
     access("1:\tlbz $0,0($1)", "=r,b", "", ir.getInt64Ty(), {poll_page}, 1, effect::none);
+    accesses.back().without_flags = to && replaces_flags(to);
     pc = here;
 }
 
