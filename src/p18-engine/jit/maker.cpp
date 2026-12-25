@@ -307,8 +307,8 @@ void maker::order_access(bool store_) {
 void maker::fault() {
     auto same = [](const record &a, const record &b_) {
         auto equal = [](const source &x, const source &y) { return x.reg == y.reg && x.number == y.number; };
-        return a.kind == b_.kind && (a.kind == made::in_state || (a.size == b_.size && a.has_result == b_.has_result && equal(a.result, b_.result) &&
-               equal(a.operand, b_.operand) && equal(a.bits, b_.bits) && equal(a.first, b_.first)));
+        return a.kind == b_.kind && (a.kind == made::in_state || (a.size == b_.size && a.has_result == b_.has_result && a.stored == b_.stored &&
+               equal(a.result, b_.result) && equal(a.operand, b_.operand) && equal(a.bits, b_.bits) && equal(a.first, b_.first)));
     };
     if (!j.nrecords || !same(j.records[j.nrecords - 1], flags)) {
         if (j.nrecords == j.most_records) {
