@@ -66,6 +66,7 @@ void report_code();
 // The parts of a system call. `argument`: its six arguments. Each gives RAX: the result, or an error's number, negative.
 s64 memory_call(u64 number, u64 (&argument)[6]);      // brk, mmap, munmap, mprotect, mremap (memory.cpp)
 s64 signal_call(u64 number, u64 (&argument)[6]);      // rt_sigaction, rt_sigprocmask, sigaltstack, rt_sigsuspend, pause (signals.cpp)
+void start_faults(const fault_setting &);
 s64 with_guest_faults(s64 (*start_program)(u64 (&)[6]), u64 (&argument)[6]);
 bool guest_fault(const system_fault &);               // a fault that the guest itself made, or was sent. False: it ends the program
 void start_memory(u64 host_page, u64 program_end);    // where brk begins, and the size of the host's pages

@@ -248,9 +248,10 @@ u64 system_code_memory(u64 size) {
     return at;
 }
 
-// What a handler with SA_SIGINFO gets. asm-generic/siginfo.h: from its 16th byte on the address; the code is 1 (SEGV_MAPERR) or 2
-// (SEGV_ACCERR) for an access. Which of the two says nothing under qemu-ppc64, that has 1 for both (linux-user/ppc/cpu_loop.c). arch/powerpc/include/uapi/asm/
-// ucontext.h, sigcontext.h, elf.h: the registers are gp_regs, of which the 32nd is the instruction (ptrace.h, PT_NIP).
+// What a handler with SA_SIGINFO gets. asm-generic/siginfo.h: from its 16th byte on the address; the code is 1 (SEGV_MAPERR) or
+// 2 (SEGV_ACCERR) for an access. Which of the two is not asked: qemu-ppc64 has 1 for both (linux-user/ppc/cpu_loop.c).
+// arch/powerpc/include/uapi/asm/ucontext.h, sigcontext.h, elf.h: the registers are gp_regs, of which number 32 is the
+// instruction (ptrace.h, PT_NIP).
 struct signal_information {
     int number, error, code, room;
     u64 address;
@@ -277,10 +278,14 @@ extern "C" void p18_linux_fault(int number, const signal_information *i, signal_
         ask_linux(host_call.of[linux_tgkill], u64(ask_linux(host_call.of[linux_getpid])), u64(ask_linux(host_call.of[linux_gettid])), u64(number));
 }
 
-void system_catch_faults(bool (*handler)(system_fault &)) {
+fault_setting system_catch_faults(bool (*handler)(system_fault &)) {
+    enum : u64 { unblock = 1, ignore = 1 };           // SIG_UNBLOCK, SIG_IGN
     handle_fault = handler;
-    const u64 action[4] = {reinterpret_cast<u64>(p18_linux_fault), with_information, 0, 0};
-    ask_linux(host_call.of[linux_rt_sigaction], fault_signal, reinterpret_cast<u64>(action), 0, 8);
+    const u64 action[4] = {reinterpret_cast<u64>(p18_linux_fault), with_information, 0, 0}, bit = u64{1} << (fault_signal - 1);
+    u64 before[4] = {}, blocked = 0;
+    ask_linux(host_call.of[linux_rt_sigaction], fault_signal, reinterpret_cast<u64>(action), reinterpret_cast<u64>(before), 8);
+    ask_linux(host_call.of[linux_rt_sigprocmask], unblock, reinterpret_cast<u64>(&bit), reinterpret_cast<u64>(&blocked), 8);
+    return {before[0] == ignore, (blocked & bit) != 0};
 }
 
 s64 system_write(u64 file, u64 at, u64 count) { return ask_linux(call_write, file, at, count); }

@@ -34,8 +34,10 @@ struct system_fault {
     u64 address;
     u64 pc, *registers;                               // the host's instruction and its 32 registers. It goes on with what is here then
 };
-// Has every fault handled by `handler`, which gives false when the program is to end as the system ends one.
-void system_catch_faults(bool (*handler)(system_fault &));
+// Has every fault handled by `handler`, which gives false when the program is to end as the system ends one. Returns what
+// whoever started this program had set for that signal.
+struct fault_setting { bool ignored, blocked; };
+fault_setting system_catch_faults(bool (*handler)(system_fault &));
 
 // What x86-64 Linux's system call `number` asks for, asked of this system. Numbers, flags, structures and results are those
 // of x86-64 Linux, but what lies in memory is in the host's byte order. Signal handlers are the host's functions.

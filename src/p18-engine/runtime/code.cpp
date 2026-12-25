@@ -458,7 +458,7 @@ void start_code(state *s, u64 host_page, bool alone) {
     guest = s;
     unit = host_page;
     jit_alone = alone;
-    system_catch_faults(on_fault);
+    start_faults(system_catch_faults(on_fault));
     for (u64 n = first_code_page(0); n < program.pages; n++)            // where the program may write its own code
         if (guest_writes(program.page[n].address))
             rights_changed(program.page[n].address, program.page[n].address + guest_page);

@@ -79,13 +79,23 @@ static s64 set_mask(u64 how, u64 wanted, u64 old, u64 size) {
     return 0;
 }
 
-// A program that is started has the signals ignored that this one ignored.
+void start_faults(const fault_setting &found) {
+    on_faults.handler = found.ignored ? ignored : ordinary;
+    faults_blocked = found.blocked;
+}
+
+// A program that is started finds a signal ignored or blocked as this one has left it.
 s64 with_guest_faults(s64 (*start_program)(u64 (&)[6]), u64 (&argument)[6]) {
     const action ignore = {ignored, 0, 0, 0};
+    const u64 bit = fault_bit;
     action ours{};
     if (on_faults.handler == ignored)
         system_call(linux_rt_sigaction, fault_signal, reinterpret_cast<u64>(&ignore), reinterpret_cast<u64>(&ours), 8);
+    if (faults_blocked)
+        system_call(linux_rt_sigprocmask, 0, reinterpret_cast<u64>(&bit), 0, 8);
     const s64 r = start_program(argument);
+    if (faults_blocked)
+        system_call(linux_rt_sigprocmask, 1, reinterpret_cast<u64>(&bit), 0, 8);
     if (on_faults.handler == ignored)
         system_call(linux_rt_sigaction, fault_signal, reinterpret_cast<u64>(&ours), 0, 8);
     return r;
