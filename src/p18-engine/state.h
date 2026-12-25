@@ -28,7 +28,8 @@ struct state {
     u64 lookup;           // the thread's table of regions: lookup_entry[lookup_entries]
     u64 poll_page;
     u64 host_stack_limit;
-    u64 scratch[5];       // the runtime's; no region touches them
+    u64 scratch[4];       // the runtime's; no region touches them
+    u64 alone;            // not 0: nobody but this thread can write its memory, so nobody sees in which order it reads
     // the guest's
     u64 gpr[16];          // in the order of the encodings
     u64 rip;              // set before a trap or a call of a routine: the instruction. A region returns where to go on

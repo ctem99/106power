@@ -100,6 +100,7 @@ void p18_host_threads(host_threads *h) { *h = {13, 160, 8}; }
     s.scratch[3] = reinterpret_cast<u64>(buffer);
     s.lookup = reinterpret_cast<u64>(table);
     s.host_stack_limit = reinterpret_cast<u64>(__builtin_frame_address(0)) - stack_room;
+    s.alone = 1;
     for (u64 k = 0; k < code->length; k++)           // the case before had other code there
         table[(code->address + k) % lookup_entries].address = code->address + k + 1;
     table[0].address = 1;

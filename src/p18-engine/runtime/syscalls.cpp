@@ -365,7 +365,11 @@ static s64 answer(state *s) {
     switch (number) {
     case linux_exit: system_exit_thread(a[0]);
     case linux_exit_group: system_exit(a[0]);
-    case linux_brk: case linux_mmap: case linux_munmap: case linux_mprotect: case linux_mremap: return memory_call(number, a);
+    case linux_mmap:
+        if ((a[3] & 0x22) != 0x22)                    // asm-generic/mman-common.h: not MAP_PRIVATE and MAP_ANONYMOUS, so others
+            s->alone = 0;                             // may write it, a private one's file too
+        return memory_call(number, a);
+    case linux_brk: case linux_munmap: case linux_mprotect: case linux_mremap: return memory_call(number, a);
     case linux_rt_sigaction: case linux_sigaltstack: case linux_rt_sigsuspend: case linux_pause: return signal_call(number, a);
     case linux_arch_prctl: return segment_base(s, a[0], a[1]);
     case linux_fork: return fork(s, 17, 0, 0, 0, 0);  // SIGCHLD

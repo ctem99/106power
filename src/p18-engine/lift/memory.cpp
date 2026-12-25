@@ -58,6 +58,15 @@ Value *frame::guest_load(Value *at, u32 bits) {
     return load_number(at, bits, effect::load);
 }
 
+// lq is one access when it is aligned (ISA p. 768), which is not said of a VSX load. It fills a pair of registers: the low
+// half, which lies first, is in the even one on a big host, in the odd one on a little one (ISA p. 89).
+Value *frame::guest_load_whole(Value *at) {
+    llvm::Type *i64 = ir.getInt64Ty();
+    Value *pair = access("1:\tlq 8,0($2)", "=&{r8},=&{r9},b", "", llvm::StructType::get(i64, i64), {at}, 1, effect::load);
+    Value *low = ir.CreateExtractValue(pair, opt.little ? 1 : 0), *high = ir.CreateExtractValue(pair, opt.little ? 0 : 1);
+    return reversed(insert(insert(llvm::PoisonValue::get(xmm_type), low, 0), high, 1));
+}
+
 Value *frame::load_number(Value *at, u32 bits, effect what) {
     std::string name = std::string("l") + letter(bits) + (bits == 8 ? "zx" : !opt.little ? "brx" : bits == 64 ? "x" : "zx");
     Value *v = access("1:\t" + name + " $0,0,$1", "=r,r", "", ir.getInt64Ty(), {at}, 1, what);
@@ -192,7 +201,8 @@ void frame::put_barriers() {
     // the state after an instruction; `barrier` becomes what has to stand before it
     auto step = [&](const llvm::Instruction &i, u32 open, const char *&barrier) -> u32 {
         const auto *c = llvm::dyn_cast<llvm::CallInst>(&i);
-        if (!c || c->getCalledOperand() == boundary_mark.getCallee() || c->getCalledOperand() == reload_mark.getCallee())
+        if (!c || c->getCalledOperand() == boundary_mark.getCallee() || c->getCalledOperand() == reload_mark.getCallee() ||
+            c->getCalledOperand() == settle_mark.getCallee())
             return open;
         auto access = access_of.find(c);
         auto known = effects.find(c);
