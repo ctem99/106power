@@ -92,9 +92,9 @@ bool maker::arithmetic() {
         place p{};
         source a;
         if (to.kind == memory) {
-            p = address_of(to);
+            p = update_at(to);
             a = source::of(temporary(), true);
-            guest_load(to.size, a.reg, p);
+            update_load(to.size, a.reg, p);
         } else {
             a = read(to);
         }
@@ -127,7 +127,7 @@ bool maker::arithmetic() {
                 clear_above(c, target, target, 32);
             used_as(size, target);
         } else if (to.kind == memory) {
-            guest_store(size, r, p);
+            update_store(size, r, p);
             replace();
         } else {
             replace();
@@ -168,9 +168,9 @@ bool maker::arithmetic() {
         place p{};
         source a;
         if (to.kind == memory) {
-            p = address_of(to);
+            p = update_at(to);
             a = source::of(i->op == op_neg ? slot_or_temporary() : temporary(), true);
-            guest_load(to.size, a.reg, p);
+            update_load(to.size, a.reg, p);
         } else {
             a = read(to, i->op == op_neg ? place_for(to) : 0);
         }
@@ -194,7 +194,7 @@ bool maker::arithmetic() {
             used_as(size, target);
         } else {
             if (to.kind == memory)
-                guest_store(size, r, p);
+                update_store(size, r, p);
             if (i->op != op_not)
                 replace();
             if (to.kind != memory)

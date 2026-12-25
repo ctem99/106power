@@ -370,9 +370,10 @@ static void bit(maker &m, const insn &i) {
     code &c = m.c;
     const operand &to = i.operands[0], &by = i.operands[1];
     const u32 size = i.size, log = size == 64 ? 6 : size == 32 ? 5 : 4;
-    if (m.others_live())
+    const bool locked = i.prefixes & prefix_lock;
+    if (locked || m.others_live())
         m.spill();
-    const u32 carry_bit = m.live_after ? m.slot() : m.temporary();
+    const u32 carry_bit = m.live_after ? m.slot() : m.temporary(), kept = m.temporaries;
     const u32 n = u32(by.value) & (size - 1);
     const bool constant_ = by.kind == immediate;
     place p{};
@@ -400,8 +401,10 @@ static void bit(maker &m, const insn &i) {
                 p = {u8(t), u8(distance), false, 0};
             }
         }
+        if (locked)
+            m.hold(p, size, kept);
         v = m.temporary();
-        m.guest_load(size, v, p);
+        m.update_load(size, v, p);
     }
     u32 r = v;
     if (i.op != op_bt)
@@ -429,7 +432,7 @@ static void bit(maker &m, const insn &i) {
             i.op == op_bts ? or_(c, r, v, r) : i.op == op_btr ? andc(c, r, v, r) : xor_(c, r, v, r);
         }
         if (to.kind == memory)
-            m.guest_store(size, r, p);
+            m.update_store(size, r, p);
         else
             m.write(to, r);
     }

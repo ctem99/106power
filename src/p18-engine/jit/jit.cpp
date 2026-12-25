@@ -1,5 +1,6 @@
 // The JIT's tables, the code all regions share, and how regions become reachable and unreachable while threads run.
 #include "maker.h"
+#include "whole.h"
 
 namespace p18 {
 
@@ -101,7 +102,8 @@ static void make_shared(jit &j) {
         u32 *at;
         u64 code;
     } const routines[] = {{&j.at.find, j.host.find}, {&j.at.trap, j.host.trap}, {&j.at.untranslated, j.host.untranslated},
-                          {&j.at.update, j.host.update}, {&j.at.string, j.host.string}, {&j.at.divide, j.host.divide}};
+                          {&j.at.update, j.host.update}, {&j.at.string, j.host.string}, {&j.at.divide, j.host.divide},
+                          {&j.at.whole, j.host.whole}};
     for (const auto &r : routines) {
         *r.at = c.at;
         constant(c, 12, r.code);
@@ -111,6 +113,35 @@ static void make_shared(jit &j) {
     mr(c, 4, 3);
     constant(c, 12, j.host.drop_stack);
     b(c, j.at.call_state);
+
+    // An instruction by the routine that does it whole (whole.h), its words at r4. The region has stored the flags; it goes on
+    // behind the bl, or it is left when there is an exception, which comes in r3.
+    j.at.instruction = c.at;
+    mflr(c, 0);
+    std(c, 0, frame_other, 1);
+    ld(c, 0, __builtin_offsetof(whole_instruction, pc), 4);
+    std(c, 0, __builtin_offsetof(state, rip), state_register);
+    bl(c, j.at.whole);
+    cmpldi(c, 0, 3, 0);
+    const u32 raised = c.at;
+    bc(c, is_eq, false, c.at + 4);
+    ld(c, 0, frame_other, 1);
+    mtlr(c, 0);
+    blr(c);
+    if (!c.full)
+        c.base[raised] = condition_word(raised, c.at, is_eq, false);
+    rldicl(c, 4, 3, 0, 32);
+    rldicl(c, 5, 3, 32, 32);
+    bl(c, j.at.trap);
+    b(c, j.at.leave);
+    // the same for a rare case of an instruction that the region has code for: the guest goes on in the region after it
+    j.at.seldom = c.at;
+    std(c, 4, frame_free, 1);
+    bl(c, j.at.instruction);
+    ld(c, 4, frame_free, 1);
+    ld(c, 3, __builtin_offsetof(whole_instruction, next), 4);
+    const u32 on = c.at;
+    b(c, c.at);                                          // to jump_address, further on
 
     // a guest call to the address in r3, reached by bl: the region returns to where the bl is
     j.at.call_address = c.at;
@@ -145,6 +176,8 @@ static void make_shared(jit &j) {
 
     // a guest jump to the address in r3
     j.at.jump_address = c.at;
+    if (!c.full)
+        c.base[on] = branch_word(on, c.at, false);
     look_up(j);
     bc(c, is_eq, false, j.at.leave);                     // the translator's: from whoever called this one's
     addi(c, 4, 4, to_polled);
@@ -281,8 +314,9 @@ struct in_turn {
     ~in_turn() { __atomic_store_n(&lock, 0, __ATOMIC_RELEASE); }
 };
 
-region jit_find(jit *j, u64 address) {
+region jit_find(jit *j, u64 address, bool usual) {
     const in_turn alone(j->lock);
+    j->usual = usual;
     const bool plain = ++j->crossings > j->opt.whole && j->opt.halve;
     code &c = j->out;
     block *k = block_at(*j, address, plain);
@@ -342,6 +376,7 @@ void jit_empty(jit *j) {
     j->nfaults = j->nrecords = 0;
     j->out.at = j->at.end;
     j->out.full = false;
+    j->out.literals = j->out.room;
 }
 
 bool jit_has(const jit *j, u64 pc) {
@@ -368,7 +403,7 @@ bool jit_start(jit *j, const jit_options &opt, const jit_host &host, const jit_m
     *j = {};
     j->opt = opt;
     j->host = host;
-    j->out = {static_cast<u32 *>(m.area), 0, u32(m.area_bytes / 4), opt.little, false};
+    j->out = {static_cast<u32 *>(m.area), 0, u32(m.area_bytes / 4), opt.little, false, u32(m.area_bytes / 4)};
     j->guest = guest;
     j->guest_context = context;
     j->lacks = families;

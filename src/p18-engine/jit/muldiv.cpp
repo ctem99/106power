@@ -105,6 +105,7 @@ static void divide(maker &m, const insn &i) {
         } else {
             cmpdi(c, 0, rdx, 0);
         }
+        m.forget_vectors();
         stub &s = m.otherwise(stub::divide, is_eq, false);
         s.value = u8(d);
         s.size = is_signed;

@@ -25,11 +25,13 @@ const u8 *read(void *context, u64 at, u32 *available) {
     return g.bytes + (at - g.address);
 }
 
-// The routine that a place of the code shared by all regions stands for.
+// The routine that a place of the code shared by all regions stands for; "seldom" is the whole instruction's too, for the rare
+// cases of one that the region has code for.
 const char *name_of(const jit &j, u32 at) {
     const auto &p = j.at;
     return at == p.trap ? "p18_trap" : at == p.untranslated ? "p18_untranslated" : at == p.flags || at == p.carry ? "p18_flags" :
            at == p.update ? "p18_update" : at == p.string ? "p18_jit_string" : at == p.divide ? "p18_divide" :
+           at == p.whole || at == p.instruction ? "p18_jit_instruction" : at == p.seldom ? "seldom" :
            at == p.drop ? "p18_drop_stack" : "p18_find";
 }
 

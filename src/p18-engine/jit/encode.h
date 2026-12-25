@@ -11,12 +11,13 @@ struct code {
     u32 at, room;            // the next word, and how many there are
     bool little;             // the host is little-endian: what guest_load and guest_store of the maker ask
     bool full;               // a word had no room any more; what was written is of no use
+    u32 literals;            // where the numbers begin that literal() has put at the end of the room
 };
 
 // Every instruction goes through here. A word is stored as the processor that runs this stores a number of 32 bits,
 // which in either byte order is how it fetches an instruction.
 inline void emit_word(code &c, u32 word) {
-    if (c.at < c.room)
+    if (c.at < c.literals)
         c.base[c.at++] = word;
     else
         c.full = true;
@@ -47,8 +48,23 @@ inline void emit_word(code &c, u32 word) {
 #define F_A_U(n, w) F_A_I(n, w)
 #define T_A_B_C(n, w) inline void n(code &c, u32 t, u32 a, u32 b, u32 bit) { emit_word(c, w | P18_REGISTERS(t, a, b) | bit << 6); }
 #define C_C_C(n, w) T_A_B(n, w)
+#define T_B(n, w) inline void n(code &c, u32 t, u32 b) { emit_word(c, w | P18_REGISTERS(t, 0, b)); }
+#define T_B_N(n, w) inline void n(code &c, u32 t, u32 b, u32 lane) { emit_word(c, w | P18_REGISTERS(t, lane, b)); }
+#define T_N(n, w) inline void n(code &c, u32 t, s64 i) { emit_word(c, w | P18_REGISTERS(t, u32(i) & 31, 0)); }
+#define T_A_B_H(n, w) inline void n(code &c, u32 t, u32 a, u32 b, u32 h) { emit_word(c, w | P18_REGISTERS(t, a, b) | h << 8); }
 #define ONE_T(n, w) inline void n(code &c, u32 t) { emit_word(c, w | t << 21); }
 #define WHOLE(n, w) inline void n(code &c) { emit_word(c, w); }
+#define P18_VSX(t, a, b) (P18_REGISTERS(t & 31, a & 31, b & 31) | (a >> 5) << 2 | (b >> 5) << 1 | t >> 5)
+#define X_T_A_B(n, w) inline void n(code &c, u32 t, u32 a, u32 b) { emit_word(c, w | P18_VSX(t, a, b)); }
+#define X_T_A_B_H(n, w) inline void n(code &c, u32 t, u32 a, u32 b, u32 h) { emit_word(c, w | P18_VSX(t, a, b) | h << 8); }
+#define X_T_A_B_C(n, w) \
+    inline void n(code &c, u32 t, u32 a, u32 b, u32 by) { emit_word(c, w | P18_VSX(t, a, b) | (by & 31) << 6 | (by >> 5) << 3); }
+#define X_T_B(n, w) inline void n(code &c, u32 t, u32 b) { emit_word(c, w | P18_VSX(t, 0u, b)); }
+#define X_T_B_N(n, w) inline void n(code &c, u32 t, u32 b, u32 lane) { emit_word(c, w | P18_VSX(t, lane, b)); }
+#define X_F_A_B(n, w) inline void n(code &c, u32 f, u32 a, u32 b) { emit_word(c, w | P18_VSX(0u, a, b) | f << 23); }
+#define X_F_B(n, w) inline void n(code &c, u32 f, u32 b) { emit_word(c, w | P18_VSX(0u, 0u, b) | f << 23); }
+#define X_T_B_A(n, w) inline void n(code &c, u32 t, u32 a) { emit_word(c, w | P18_VSX(t, a, 0u)); }
+#define X_A_T(n, w) inline void n(code &c, u32 a, u32 t) { emit_word(c, w | P18_VSX(t, a, 0u)); }
 #include "forms.inc"
 #undef T_A_I
 #undef A_S_I
@@ -69,8 +85,21 @@ inline void emit_word(code &c, u32 word) {
 #undef F_A_U
 #undef T_A_B_C
 #undef C_C_C
+#undef T_B
+#undef T_B_N
+#undef T_N
+#undef T_A_B_H
 #undef ONE_T
 #undef WHOLE
+#undef X_T_A_B
+#undef X_T_A_B_H
+#undef X_T_A_B_C
+#undef X_T_B
+#undef X_T_B_N
+#undef X_F_A_B
+#undef X_F_B
+#undef X_T_B_A
+#undef X_A_T
 
 // Branches, from word to word: b and bl reach 32 MB, bc 32 KB.
 constexpr u32 branch_word(u32 from, u32 to, bool link) { return 0x48000000 | ((to - from) << 2 & 0x03FFFFFC) | (link ? 1 : 0); }
@@ -114,6 +143,26 @@ inline void constant(code &c, u32 t, u64 v) {
     }
     if (low & 0xFFFF)
         ori(c, t, t, low & 0xFFFF);
+}
+
+// Numbers of 64 bits that code loads, at the end of the room; those that stand near the last ones are used again.
+inline u64 literal(code &c, const u64 *v, u32 n) {
+    auto *all = reinterpret_cast<u64 *>(c.base);
+    const u32 end = c.room / 2, begin = c.literals / 2, last = end - begin < 256 ? end : begin + 256;
+    for (u32 at = begin, k; at + n <= last; at++) {
+        for (k = 0; k < n && all[at + k] == v[k];)
+            k++;
+        if (k == n)
+            return u64(reinterpret_cast<__UINTPTR_TYPE__>(all + at));
+    }
+    if (c.full || c.at + 2 * n > c.literals) {
+        c.full = true;
+        return 0;
+    }
+    c.literals -= 2 * n;
+    for (u32 k = 0; k < n; k++)
+        all[c.literals / 2 + k] = v[k];
+    return u64(reinterpret_cast<__UINTPTR_TYPE__>(c.base + c.literals));
 }
 
 }  // namespace p18

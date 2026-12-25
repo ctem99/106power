@@ -2,6 +2,7 @@
 // calls (jit.h), the addresses of the runtime's, and the guest's state after a fault.
 #include "../routines/routine.h"
 #include "maker.h"
+#include "whole.h"
 
 namespace p18 {
 
@@ -218,6 +219,7 @@ jit_host host() {
     h.update = code_of(p18_update, h.toc);
     h.string = code_of(p18_jit_string, h.toc);
     h.divide = code_of(p18_jit_divide, h.toc);
+    h.whole = code_of(p18_jit_instruction, h.toc);
     return h;
 }
 

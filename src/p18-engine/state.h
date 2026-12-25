@@ -64,7 +64,7 @@ region p18_find(state *, u64 address);                    // the region there, o
 
 // What the system that runs the guest does. p18_syscall: the instruction's own part is done, RCX being the address after it
 // and R11 the flags, and state::rip is the instruction; gives the address to go on at. p18_load_segment: a
-// selector into FS or GS (4, 5) with its base, or the exception that this raises.
+// selector into a segment register, FS and GS (4, 5) with the base, or the exception that this raises.
 u64 p18_syscall(state *);
 void p18_load_segment(state *, u64 which, u64 selector);
 

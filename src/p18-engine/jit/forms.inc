@@ -22,6 +22,9 @@ T_A_B(lhbrx, 0x7C00062C) T_A_B(lwbrx, 0x7C00042C) T_A_B(ldbrx, 0x7C000428)
 T_A_B(stbx, 0x7C0001AE) T_A_B(sthx, 0x7C00032E) T_A_B(stwx, 0x7C00012E) T_A_B(stdx, 0x7C00012A)
 T_A_B(sthbrx, 0x7C00072C) T_A_B(stwbrx, 0x7C00052C) T_A_B(stdbrx, 0x7C000528)
 T_A_B(lbarx, 0x7C000068) T_A_B(lharx, 0x7C0000E8) T_A_B(lwarx, 0x7C000028) T_A_B(ldarx, 0x7C0000A8)
+T_A_B(lqarx, 0x7C000228) T_A_B(stqcx_, 0x7C00016D)
+// the cache line at A + B; T is the kind of access that is foretold
+T_A_B(dcbt, 0x7C00022C) T_A_B(dcbtst, 0x7C0001EC) T_A_B(dcbf, 0x7C0000AC)
 T_A_B(stbcx_, 0x7C00056D) T_A_B(sthcx_, 0x7C0005AD) T_A_B(stwcx_, 0x7C00012D) T_A_B(stdcx_, 0x7C0001AD)
 // T, A
 T_A(neg, 0x7C0000D0)
@@ -45,8 +48,71 @@ F_A_I(cmpdi, 0x2C200000) F_A_I(cmpwi, 0x2C000000) F_A_U(cmpldi, 0x28200000) F_A_
 T_A_B_C(isel, 0x7C00001E)
 // three bits of the condition register
 C_C_C(crxor, 0x4C000182) C_C_C(cror, 0x4C000382) C_C_C(crorc, 0x4C000342)
-// a register: the link and count registers are the special registers 8 and 9
-ONE_T(mflr, 0x7C0802A6) ONE_T(mtlr, 0x7C0803A6) ONE_T(mtctr, 0x7C0903A6)
+// a register: the link and count registers are the special registers 8 and 9, the time base is 268
+ONE_T(mflr, 0x7C0802A6) ONE_T(mtlr, 0x7C0803A6) ONE_T(mtctr, 0x7C0903A6) ONE_T(mftb, 0x7C0C42A6)
 // nothing
 WHOLE(sync, 0x7C0004AC) WHOLE(lwsync, 0x7C2004AC) WHOLE(blr, 0x4E800020) WHOLE(bctr, 0x4E800420)
 WHOLE(bctrl, 0x4E800421)
+// Vector registers, by the numbers VMX has for them: the words of the forms of VSX have the bits set that say so.
+// T, A, B
+T_A_B(vaddubm, 0x10000000) T_A_B(vadduhm, 0x10000040) T_A_B(vadduwm, 0x10000080) T_A_B(vaddudm, 0x100000C0)
+T_A_B(vsububm, 0x10000400) T_A_B(vsubuhm, 0x10000440) T_A_B(vsubuwm, 0x10000480) T_A_B(vsubudm, 0x100004C0)
+T_A_B(vaddsbs, 0x10000300) T_A_B(vaddshs, 0x10000340) T_A_B(vaddubs, 0x10000200) T_A_B(vadduhs, 0x10000240)
+T_A_B(vsubsbs, 0x10000700) T_A_B(vsubshs, 0x10000740) T_A_B(vsububs, 0x10000600) T_A_B(vsubuhs, 0x10000640)
+T_A_B(vminub, 0x10000202) T_A_B(vminuh, 0x10000242) T_A_B(vminuw, 0x10000282) T_A_B(vminsb, 0x10000302)
+T_A_B(vminsh, 0x10000342) T_A_B(vminsw, 0x10000382) T_A_B(vmaxub, 0x10000002) T_A_B(vmaxuh, 0x10000042)
+T_A_B(vmaxuw, 0x10000082) T_A_B(vmaxsb, 0x10000102) T_A_B(vmaxsh, 0x10000142) T_A_B(vmaxsw, 0x10000182)
+T_A_B(vavgub, 0x10000402) T_A_B(vavguh, 0x10000442) T_A_B(vcmpequb, 0x10000006) T_A_B(vcmpequh, 0x10000046)
+T_A_B(vcmpequw, 0x10000086) T_A_B(vcmpequd, 0x100000C7) T_A_B(vcmpgtsb, 0x10000306) T_A_B(vcmpgtsh, 0x10000346)
+T_A_B(vcmpgtsw, 0x10000386) T_A_B(vcmpgtsd, 0x100003C7) T_A_B(vcmpequw_, 0x10000486) T_A_B(vmulesh, 0x10000348)
+T_A_B(vmulosh, 0x10000148) T_A_B(vmuleuh, 0x10000248) T_A_B(vmulouh, 0x10000048) T_A_B(vmulouw, 0x10000088)
+T_A_B(vmulosw, 0x10000188) T_A_B(vmuluwm, 0x10000089) T_A_B(vsum4ubs, 0x10000608) T_A_B(vsum2sws, 0x10000688)
+T_A_B(vbpermq, 0x1000054C) T_A_B(vslh, 0x10000144) T_A_B(vslw, 0x10000184) T_A_B(vsld, 0x100005C4)
+T_A_B(vsrh, 0x10000244) T_A_B(vsrw, 0x10000284) T_A_B(vsrd, 0x100006C4) T_A_B(vsrab, 0x10000304)
+T_A_B(vsrah, 0x10000344) T_A_B(vsraw, 0x10000384) T_A_B(vmrghb, 0x1000000C) T_A_B(vmrghh, 0x1000004C)
+T_A_B(vmrghw, 0x1000008C) T_A_B(vmrglb, 0x1000010C) T_A_B(vmrglh, 0x1000014C) T_A_B(vmrglw, 0x1000018C) T_A_B(vmrgew, 0x1000078C) T_A_B(vmrgow, 0x1000068C) T_A_B(vpkshss, 0x1000018E)
+T_A_B(vpkshus, 0x1000010E) T_A_B(vpkswss, 0x100001CE) T_A_B(vpkswus, 0x1000014E) T_A_B(vpkuwum, 0x1000004E)
+T_A_B(vpkudum, 0x1000044E) T_A_B(lvsl, 0x7C00000C) T_A_B(lxvd2x, 0x7C000699) T_A_B(stxvd2x, 0x7C000799)
+T_A_B(lxsdx, 0x7C000499) T_A_B(stxsdx, 0x7C000599) T_A_B(xxland, 0xF0000417) T_A_B(xxlandc, 0xF0000457)
+T_A_B(xxlor, 0xF0000497) T_A_B(xxlorc, 0xF0000557) T_A_B(xxlxor, 0xF00004D7)
+// T, B; T, B, the number of a lane
+T_B(vupkhsb, 0x1000020E) T_B(vupkhsh, 0x1000024E) T_B(vupkhsw, 0x1000064E)
+T_B_N(vsplth, 0x1000024C) T_B_N(vspltw, 0x1000028C) T_B_N(xxspltw, 0xF0000293)
+// T, signed 5 bits
+T_N(vspltisb, 0x1000030C) T_N(vspltish, 0x1000034C) T_N(vspltisw, 0x1000038C)
+// T, A, B, a third register or a number
+T_A_B_C(vperm, 0x1000002B) T_A_B_C(vsldoi, 0x1000002C) T_A_B_C(vmladduhm, 0x10000022) T_A_B_C(vmsumshm, 0x10000028)
+T_A_B_C(vmhraddshs, 0x10000021) T_A_B_C(xxsel, 0xF000003F)
+T_A_B_H(xxpermdi, 0xF0000057) T_A_B_H(xxsldwi, 0xF0000017)
+// between a general register and the left half of a vector register
+A_S(mfvsrd, 0x7C000067)
+T_A(mtvsrd, 0x7C000167)
+// Registers of VSX by their numbers there: the vector register n is 32 + n, the floating-point register n is n.
+namespace vsx {
+// T, A, B
+X_T_A_B(xvadddp, 0xF0000300) X_T_A_B(xvsubdp, 0xF0000340) X_T_A_B(xvmuldp, 0xF0000380) X_T_A_B(xvdivdp, 0xF00003C0)
+X_T_A_B(xvaddsp, 0xF0000200) X_T_A_B(xvsubsp, 0xF0000240) X_T_A_B(xvmulsp, 0xF0000280) X_T_A_B(xvdivsp, 0xF00002C0)
+X_T_A_B(xsadddp, 0xF0000100) X_T_A_B(xssubdp, 0xF0000140) X_T_A_B(xsmuldp, 0xF0000180) X_T_A_B(xsdivdp, 0xF00001C0)
+X_T_A_B(xvcmpeqdp, 0xF0000318) X_T_A_B(xvcmpgtdp, 0xF0000358) X_T_A_B(xvcmpgedp, 0xF0000398)
+X_T_A_B(xvcmpeqsp, 0xF0000218) X_T_A_B(xvcmpgtsp, 0xF0000258) X_T_A_B(xvcmpgesp, 0xF0000298)
+X_T_A_B(xxmrghw, 0xF0000090) X_T_A_B(xxmrglw, 0xF0000190) X_T_A_B(xxlor, 0xF0000490) X_T_A_B(xxlxor, 0xF00004D0) X_T_A_B(xxlnor, 0xF0000510)
+// T, A, B, a number; T, A, B, the register of the choice
+X_T_A_B_H(xxpermdi, 0xF0000050) X_T_A_B_H(xxsldwi, 0xF0000010)
+X_T_A_B_C(xxsel, 0xF0000030)
+// T, B; T, B, the number of a lane
+X_T_B(xvsqrtdp, 0xF000032C) X_T_B(xvsqrtsp, 0xF000022C) X_T_B(xssqrtdp, 0xF000012C)
+X_T_B(xvcvsxwdp, 0xF00003E0) X_T_B(xvcvsxwsp, 0xF00002E0) X_T_B(xscvsxddp, 0xF00005E0) X_T_B(xscvdpspn, 0xF000042C)
+X_T_B(fcfids, 0xEC00069C)                        // of registers 0 to 31 alone
+X_T_B(xscvspdpn, 0xF000052C) X_T_B(xscvdpsp, 0xF0000424) X_T_B(xvcvspdp, 0xF0000724)
+X_T_B(xvcvdpsp, 0xF0000624) X_T_B(xvcvspsxws, 0xF0000260) X_T_B(xvcvdpsxws, 0xF0000360) X_T_B(xscvdpsxds, 0xF0000560)
+X_T_B(xvrspic, 0xF00002AC) X_T_B(xvrdpic, 0xF00003AC) X_T_B(xsrdpic, 0xF00001AC)
+X_T_B_N(xxspltw, 0xF0000290)
+// F, A, B; F, B
+X_F_A_B(xstdivdp, 0xF00001E8) X_F_A_B(xvtdivdp, 0xF00003E8) X_F_A_B(xvtdivsp, 0xF00002E8) X_F_A_B(xscmpudp, 0xF0000118)
+X_F_B(xstsqrtdp, 0xF00001A8) X_F_B(xvtsqrtdp, 0xF00003A8) X_F_B(xvtsqrtsp, 0xF00002A8)
+// between a general register and the left half
+X_T_B_A(mtvsrd, 0x7C000166) X_A_T(mfvsrd, 0x7C000066)
+}  // namespace vsx
+T_B(vrefp, 0x1000010A) T_B(vrsqrtefp, 0x1000014A)
+// field 6 of the condition register, at its place among the lower 32 bits; the others are undefined
+ONE_T(mfocrf_6, 0x7C102026)

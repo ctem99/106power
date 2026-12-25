@@ -120,10 +120,10 @@ constexpr unsigned char engine_version[32] = {@version@};
   if(P18_BENCH)
     p18_bitcode(bench "-DP18_BENCH_STATE=\"${P18_BENCH}/state.h\"" ${CMAKE_CURRENT_SOURCE_DIR}/bench/runtime.cpp)
     set(P18_PROBE "" CACHE FILEPATH "a source with instructions a test of the frame does by itself; p18-probe is the adapter with it")
-    file(GLOB jits CONFIGURE_DEPENDS jit/*.cpp)          # the JIT, for the program and, but for host.cpp, for its listing
+    file(GLOB jits CONFIGURE_DEPENDS jit/*.cpp)          # the JIT, for the program and, but for its routines, for its listing
     p18_bitcode(jit "-DP18_BENCH_STATE=\"${P18_BENCH}/state.h\";-DP18_BENCH_JIT" ${CMAKE_CURRENT_SOURCE_DIR}/bench/runtime.cpp ${jits}
       ${CMAKE_CURRENT_SOURCE_DIR}/decode/decode.cpp)
-    list(FILTER jits EXCLUDE REGEX "/host\\.cpp$")
+    list(FILTER jits EXCLUDE REGEX "/(host|whole[a-z0-9_]*)\\.cpp$")
     add_library(p18_jit STATIC bench/listing.cpp ${jits})
     target_compile_options(p18_jit PRIVATE -Wall -Wextra)
     target_link_libraries(p18_jit PUBLIC p18_translate)

@@ -31,8 +31,7 @@ bool maker::strings() {
         set_rip(pc);
         constant(c, 4, string_word(*i, segment));
         bl(c, j.at.string);
-        short_registers = zero_registers = extended = 0;
-        open = open_all;
+        forget();
         return true;
     }
     // the operands: which is where RSI points, and which where RDI does
