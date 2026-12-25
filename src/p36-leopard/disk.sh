@@ -196,8 +196,13 @@ put="launchctl unload $daemon && install -o root -g wheel -m 644 types /mach_ker
   touch /System/Library/Extensions && (cd /System/Library/Extensions && cksum ${files//$'\n'/ } && find *.kext/Contents/Resources -perm -100 -type f | xargs ls -l)"
 if [ -n "$build" ]; then
   cp "$profile" "$tmp/new/profile"
-  # without this folder, which 10A96 lacks, the build's kextd keeps nothing of what it reads and reads every kext anew at each start
-  layer "$disk" "$upper" "snowleopard-$build-kexts" is_upper "$put && mkdir -p /System/Library/Caches/com.apple.kext.caches &&
+  # without the folder of caches, which 10A96 lacks, the build's kextd keeps nothing of what it reads and reads every kext anew at each
+  # start. The package and the kernel with drivers that the build makes for its own kernel are taken for up to date when they are a
+  # second younger than the folder of the extensions; else it makes them again, and its first shutdown waits for that
+  layer "$disk" "$upper" "snowleopard-$build-kexts" is_upper "$put && mkdir -p /System/Library/Caches/com.apple.kext.caches/System/Library/Extensions &&
+    then=\$(date -r \$((\$(stat -f %m /System/Library/Extensions) + 1)) +%Y%m%d%H%M.%S) &&
+    for f in /System/Library/Extensions.mkext /System/Library/Caches/com.apple.kext.caches/Startup/*; do
+      [ ! -f \$f ] || touch -t \$then \$f || exit 1; done &&
     install -o root -g wheel -m 644 profile /private/var/root/.profile && cksum /private/var/root/.profile"
 else
   layer "$disk" "$upper" leopard-10.5.8-kexts is_upper "$put &&
