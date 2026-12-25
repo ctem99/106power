@@ -338,7 +338,7 @@ The compiler paths are those of the development Mac. `CROSS=<prefix>` selects an
 - The driver for the R7 430 contains the hardware library of [Firebrand](https://github.com/jbettcher-wg/firebrand) (MIT). The build
   takes it from its repository. The ROM of the card is not included, nor is the microcode of AMD that the driver loads into the
   memory controller: `oland_mc.bin` and `si58_mc.bin` from the folder `amdgpu` of
-  [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git), named with `MICROCODE`.
+  [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware), named with `MICROCODE`.
 - The repository has no licence file.
 
 ## Terms
