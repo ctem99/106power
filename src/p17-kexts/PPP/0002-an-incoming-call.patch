@@ -1,0 +1,99 @@
+A PPPoE call can be answered. The socket of an incoming call is made by sonewconn with the domain's mutex held, and pppoe_attach took it
+again: the thread waited for itself, and with it all of PPP and what else needed the network. And before accept gives the call to the
+listener the kernel asks for the address of the other side (mac_socket_check_accepted), without which it ends the call.
+
+--- a/Drivers/PPPoE/PPPoE-extension/pppoe_proto.c
++++ b/Drivers/PPPoE/PPPoE-extension/pppoe_proto.c
+@@ -70,6 +70,7 @@
+                struct sockaddr *nam, struct mbuf *control, struct proc *p);
+ int pppoe_bind(struct socket *so, struct sockaddr *nam, struct proc *p);
+ int pppoe_accept(struct socket *so, struct sockaddr **nam);
++int pppoe_peeraddr(struct socket *so, struct sockaddr **nam);
+ int pppoe_listen(struct socket *so, struct proc *p);
+ 
+ // callback from rfc layer
+@@ -117,7 +118,7 @@
+     pppoe_usr.pru_detach 	= pppoe_detach;
+     pppoe_usr.pru_disconnect 	= pppoe_disconnect;
+     pppoe_usr.pru_listen 	= pppoe_listen;
+-    pppoe_usr.pru_peeraddr 	= pru_peeraddr_notsupp;
++    pppoe_usr.pru_peeraddr 	= pppoe_peeraddr;
+     pppoe_usr.pru_rcvd 		= pru_rcvd_notsupp;
+     pppoe_usr.pru_rcvoob 	= pru_rcvoob_notsupp;
+     pppoe_usr.pru_send 		= pppoe_send;
+@@ -366,12 +367,16 @@
+     unit = 0;
+    
+     // call pppoe init with the rfc specific structure
+-	lck_mtx_lock(ppp_domain_mutex);
++    // sonewconn, for the socket of an incoming call, comes without a process and with the domain locked by pppoe_event
++	if (p)
++		lck_mtx_lock(ppp_domain_mutex);
+     if (pppoe_rfc_new_client(so, (void**)&(so->so_pcb), pppoe_input, pppoe_event)) {
+-		lck_mtx_unlock(ppp_domain_mutex);
++		if (p)
++			lck_mtx_unlock(ppp_domain_mutex);
+         return ENOMEM;
+     }
+-	lck_mtx_unlock(ppp_domain_mutex);
++	if (p)
++		lck_mtx_unlock(ppp_domain_mutex);
+ 	
+     return 0;
+ }
+@@ -490,6 +495,25 @@
+         error = EINVAL; // XXX ???
+ 
+     return error;
++}
++
++/* -----------------------------------------------------------------------------
++Called by socket layer for the address of the other side, which accept has checked
++before it gives a call to the listener
++----------------------------------------------------------------------------- */
++int pppoe_peeraddr(struct socket *so, struct sockaddr **nam)
++{
++    struct sockaddr_pppoe *addr;
++
++    addr = (struct sockaddr_pppoe *)_MALLOC(sizeof (struct sockaddr_pppoe), M_SONAME, M_WAITOK);
++    if (addr == 0)
++        return ENOMEM;
++    bzero(addr, sizeof(struct sockaddr_pppoe));
++    addr->ppp.ppp_len = sizeof(struct sockaddr_pppoe);
++    addr->ppp.ppp_family = AF_PPP;
++    addr->ppp.ppp_proto = PPPPROTO_PPPOE;
++    *nam = (struct sockaddr *)addr;
++    return 0;
+ }
+ 
+ /* -----------------------------------------------------------------------------
+@@ -498,7 +522,6 @@
+ int pppoe_accept(struct socket *so, struct sockaddr **nam)
+ {
+     int 		error = 0;
+-    struct sockaddr_pppoe *addr;
+ 
+     //IOLog("pppoe_accept, so = %p\n", so);
+ 	
+@@ -507,19 +530,8 @@
+     *nam = 0;
+     if (pppoe_rfc_accept(so->so_pcb))
+         error = EINVAL; // XXX ???
+-    else {
+-        // pppoe_rfc_getboundaddr(pcb->rfc, addr.ac_name, addr.service);
+-        addr = (struct sockaddr_pppoe *)_MALLOC(sizeof (struct sockaddr_pppoe), M_SONAME, M_WAITOK);
+-        if (addr) {
+-            addr->ppp.ppp_len = sizeof(struct sockaddr_pppoe);
+-            addr->ppp.ppp_family = AF_PPP;
+-            addr->ppp.ppp_proto = PPPPROTO_PPPOE;
+-            addr->ppp.ppp_cookie = 0;
+-            addr->pppoe_ac_name[0] = 0;
+-            addr->pppoe_service[0] = 0;
+-            *nam = (struct sockaddr *)addr;
+-        }
+-    }
++    else
++        pppoe_peeraddr(so, nam);
+ 
+     return error;
+ }

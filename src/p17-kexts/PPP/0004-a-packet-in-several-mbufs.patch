@@ -1,0 +1,19 @@
+L2TP read the flags of a packet, which say how long its header is, before it had the header in one piece. When the first mbuf holds the
+headers of IP and UDP alone, as for a packet the machine sends to itself, the flags were what lay behind them, and the packet was dropped.
+
+--- a/Drivers/L2TP/L2TP-extension/l2tp_rfc.c
++++ b/Drivers/L2TP/L2TP-extension/l2tp_rfc.c
+@@ -1130,6 +1130,13 @@
+     
+     //IOLog("L2TP inputdata\n");
+ 
++	/* the first mbuf can be empty, with the packet in the next */
++	if (mbuf_len(m) < sizeof(hdr->flags_vers)) {
++		if (mbuf_pullup(&m, sizeof(hdr->flags_vers)))
++			return 0;
++		hdr = mbuf_data(m);
++	}
++
+     flags = ntohs(hdr->flags_vers);
+ 
+     if (flags & L2TP_VERSION_MASK != L2TP_VERSION)

@@ -1,0 +1,58 @@
+A serial line that carries much in both directions no longer stops for ever. The thread that serves the lines opens the domain's mutex while
+it writes to a terminal; a request that came in then found it not asleep, and it went to sleep without looking again. With the queues of
+the lines full by then nothing woke it any more: ping and TCP got "No buffer space available" until the end of the connection.
+A line that is closed while the thread waits for its terminal's lock is no longer written to: it is freed by then. The thread takes the
+mutex before it gives up the terminal, so that the line stays until its state has been read.
+
+--- a/Family/ppp_serial.c
++++ b/Family/ppp_serial.c
+@@ -508,6 +508,8 @@
+ 
+             pppnetisr = 0;
+             pppserial_intr();
++            /* the mutex was open meanwhile: look again before sleeping */
++            continue;
+         }
+ 
+         msleep(&pppsoft_net_wakeup, ppp_domain_mutex, PZERO+1, 0, 0);
+@@ -950,6 +952,12 @@
+ 	lck_mtx_unlock(ppp_domain_mutex);
+ 	tty_lock(tp);
+ 	lck_mtx_lock(ppp_domain_mutex);
++
++	/* the line was closed in that window, and ld is freed. It stays as long as the tty is locked */
++	if (tp->t_sc != (void *)ld) {
++		tty_unlock(tp);
++		return ENXIO;
++	}
+ 
+     idle = 0;
+ 
+@@ -1136,8 +1144,8 @@
+     if (tp->t_oproc != NULL)
+         (*tp->t_oproc)(tp);
+ 
+-	tty_unlock(tp);
+ 	lck_mtx_lock(ppp_domain_mutex);
++	tty_unlock(tp);
+ 	
+     return 0;
+ }
+@@ -1393,6 +1401,7 @@
+ 
+ 	lck_mtx_assert(ppp_domain_mutex, LCK_MTX_ASSERT_OWNED);
+ 
++again:
+     TAILQ_FOREACH(ld, &pppserial_head, next) {
+ 
+         // try to output data
+@@ -1400,7 +1409,8 @@
+             && (ld->outq.head || ld->oobq.head || ld->outm)) {
+             
+             ld->state |= STATE_TBUSY;
+-            pppserial_ouput(ld);
++            if (pppserial_ouput(ld))
++                goto again;
+             
+             link = (struct ppp_link *)ld;
+             if (link->lk_flags & SC_XMIT_FULL
