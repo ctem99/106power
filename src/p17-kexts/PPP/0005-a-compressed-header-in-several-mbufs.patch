@@ -4,7 +4,7 @@ as if all of it lay in that mbuf. Such a packet is now copied into one mbuf firs
 
 --- a/Family/ppp_if.c
 +++ b/Family/ppp_if.c
-@@ -558,27 +558,25 @@
+@@ -558,27 +558,28 @@
              inlen = mbuf_pkthdr_len(m);
  
              /*
@@ -25,19 +25,22 @@ as if all of it lay in that mbuf. Such a packet is now copied into one mbuf firs
 -                if (mbuf_pulldown(m, &offset, len, &new_m) != 0) {
 -                    LOGDBG(ifp, ("ppp%d: mbuf_pulldown failed\n", ifnet_unit(ifp)));
 -                    goto end;
-+
-+                if (mbuf_getpacket(MBUF_DONTWAIT, &new_m) != 0)
-+                    goto free;
-+                if (inlen > mbuf_maxlen(new_m) - 4) {
-+                    mbuf_freem(new_m);
-+                    goto free;
-                 }
+-                }
 -                if (new_m != m) {
 -                    m = new_m;
 -#ifdef LOGDATA
 -                    log_mbuf(ifp, m, "pulled-down");
 -#endif
--                }
++
++                if (mbuf_getpacket(MBUF_WAITOK, &new_m) != 0) {
++                    LOGDBG(ifp, ("ppp%d: no mbuf for a VJ packet\n", ifnet_unit(ifp)));
++                    goto free;
++                }
++                if (inlen > mbuf_maxlen(new_m) - 4) {
++                    LOGDBG(ifp, ("ppp%d: VJ packet too long (%d)\n", ifnet_unit(ifp), inlen));
++                    mbuf_freem(new_m);
++                    goto free;
+                 }
 +                mbuf_setdata(new_m, (u_char *)mbuf_datastart(new_m) + 4, inlen);
 +                mbuf_pkthdr_setlen(new_m, inlen);
 +                mbuf_copydata(m, 0, inlen, mbuf_data(new_m));
@@ -48,7 +51,7 @@ as if all of it lay in that mbuf. Such a packet is now copied into one mbuf firs
              }
              if (proto == PPP_VJC_COMP) {
  
-@@ -685,7 +683,6 @@
+@@ -685,7 +686,6 @@
      
  free:
      mbuf_freem(m);
