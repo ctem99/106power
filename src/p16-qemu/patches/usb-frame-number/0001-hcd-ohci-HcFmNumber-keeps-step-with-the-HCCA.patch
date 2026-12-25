@@ -1,0 +1,93 @@
+From: 106power
+Subject: [PATCH] hw/usb/hcd-ohci: HcFmNumber keeps step with the HCCA
+
+Origin: 106power P36
+
+Both show the frame number, and a controller changes them together: the number
+is counted up at the frame boundary and written to the HCCA right after. Since
+"show the due frame number while catching up" the register was worked out from
+the virtual clock at each read, the HCCA only at a frame boundary, which the
+main loop runs. When this computer is busy the main loop comes late, by 5 ms and
+more, while a processor of the guest reads the register: the register is then
+ahead of the HCCA by as many frames.
+
+AppleUSBOHCI of Mac OS X compares the two once a second. More than 5 frames
+between them are "Watchdog detected dead controller", and it resets the
+controller, 28 times in 14 minutes on a Mac with a load of 86 to 198.
+
+The register now returns what the HCCA was given last. Both still pass over
+the frames missed at the first boundary after a hold-up, as an audio stream
+timed by the HCCA needs it.
+---
+--- a/hw/usb/hcd-ohci.c
++++ b/hw/usb/hcd-ohci.c
+@@ -365,6 +365,7 @@
+     ohci->fit = 0;
+     ohci->frt = 0;
+     ohci->frame_number = 0;
++    ohci->hcca_frame = 0;
+     ohci->pstart = 0;
+     ohci->lst = OHCI_LS_THRESH;
+ }
+@@ -1311,6 +1312,11 @@
+  * Mac OS X does to time isochronous streams: it is shown the frame due
+  * now, not the one being caught up, but not past a FrameNumberOverflow
+  * that has not been raised yet.
++ *
++ * Only ohci_frame_boundary() asks for it, as it writes the HCCA. HcFmNumber
++ * returns the number written there: the clock runs on while the main loop
++ * is late for a frame, and a register that followed it would leave the HCCA
++ * behind, which a driver takes for a controller that has stopped.
+  */
+ static uint16_t ohci_due_frame(OHCIState *ohci)
+ {
+@@ -1365,7 +1371,8 @@
+ 
+     /* Increment frame number and take care of endianness. */
+     ohci->frame_number = (ohci->frame_number + 1) & 0xffff;
+-    hcca.frame = cpu_to_le16(ohci_due_frame(ohci));
++    ohci->hcca_frame = ohci_due_frame(ohci);
++    hcca.frame = cpu_to_le16(ohci->hcca_frame);
+     /* When the HC updates frame number, set pad to 0. Ref OHCI Spec 4.4.1*/
+     hcca.pad = 0;
+     /* FrameNumberOverflow happens when bit 15 of frame number changes */
+@@ -1706,7 +1713,7 @@
+             break;
+ 
+         case 15: /* HcFmNumber */
+-            retval = ohci_due_frame(ohci);
++            retval = ohci->hcca_frame;
+             break;
+ 
+         case 16: /* HcPeriodicStart */
+@@ -2124,10 +2131,20 @@
+     },
+ };
+ 
++/* hcca_frame is not in the stream: the next frame boundary, 1 ms on, sets it */
++static int ohci_post_load(void *opaque, int version_id)
++{
++    OHCIState *ohci = opaque;
++
++    ohci->hcca_frame = ohci->frame_number;
++    return 0;
++}
++
+ const VMStateDescription vmstate_ohci_state = {
+     .name = "ohci-core",
+     .version_id = 2,
+     .minimum_version_id = 2,
++    .post_load = ohci_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_INT64(sof_time, OHCIState),
+         VMSTATE_UINT32(ctl, OHCIState),
+--- a/hw/usb/hcd-ohci.h
++++ b/hw/usb/hcd-ohci.h
+@@ -75,6 +75,7 @@
+     uint16_t fi;
+     uint8_t frt;
+     uint16_t frame_number;
++    uint16_t hcca_frame; /* the number last written to the HCCA */
+     uint16_t padding;
+     uint32_t pstart;
+     uint32_t lst;
