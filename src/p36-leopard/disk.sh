@@ -26,7 +26,8 @@
 set -euo pipefail
 
 bits='' kexts=''
-extensions=(autofs.kext msdosfs.kext cddafs.kext ntfs.kext smbfs.kext webdav_fs.kext System.kext/PlugIns/Private.kext)
+extensions=(autofs.kext msdosfs.kext cddafs.kext ntfs.kext smbfs.kext webdav_fs.kext PPP.kext L2TP.ppp/Contents/PlugIns/L2TP.kext
+  PPPoE.ppp/Contents/PlugIns/PPPoE.kext PPTP.ppp/Contents/PlugIns/PPTP.kext System.kext/PlugIns/Private.kext)
 case "$#:${1:-}" in 0:) ;; 1:--kernel64) bits=64 ;; 3:--kernel64) bits=64 kexts=$2 types=$3 ;;
   *) echo "usage: $0 [--kernel64 [<folder> <types>]]" >&2; exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
