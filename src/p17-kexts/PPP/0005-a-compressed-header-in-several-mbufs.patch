@@ -1,0 +1,58 @@
+A TCP packet whose header is compressed (Van Jacobson) can come through a tunnel in several mbufs. Its first bytes were pulled into one mbuf,
+which then was taken for the packet although it was not the first of the chain: the kernel stopped at address 0. And the data was moved
+as if all of it lay in that mbuf. Such a packet is now copied into one mbuf first.
+
+--- a/Family/ppp_if.c
++++ b/Family/ppp_if.c
+@@ -558,27 +558,25 @@
+             inlen = mbuf_pkthdr_len(m);
+ 
+             /*
+-             * We should make sure the header is contiguous in the mbuf of the compress/decompress routines
+-             * Do not ask more than the mbuf contains
++             * What follows wants the packet in one piece, with room behind it for the header it had.
++             * The protocol stands right before it, where the frame header points.
+              */
+-            if (mbuf_len(m) < MIN(inlen, sizeof(struct ip) + sizeof(struct tcphdr))) {
++            if (mbuf_next(m) != NULL) {
+                 mbuf_t      new_m = NULL;
+-                size_t      offset = 0;
+-                size_t      len = MIN(inlen, sizeof(struct ip) + sizeof(struct tcphdr));
+-                
+-#ifdef LOGDATA
+-                log_mbuf(ifp, m, proto == PPP_VJC_COMP ? "PPP_VJC_COMP" : "PPP_VJC_UNCOMP");
+-#endif                    
+-                if (mbuf_pulldown(m, &offset, len, &new_m) != 0) {
+-                    LOGDBG(ifp, ("ppp%d: mbuf_pulldown failed\n", ifnet_unit(ifp)));
+-                    goto end;
++
++                if (mbuf_getpacket(MBUF_DONTWAIT, &new_m) != 0)
++                    goto free;
++                if (inlen > mbuf_maxlen(new_m) - 4) {
++                    mbuf_freem(new_m);
++                    goto free;
+                 }
+-                if (new_m != m) {
+-                    m = new_m;
+-#ifdef LOGDATA
+-                    log_mbuf(ifp, m, "pulled-down");
+-#endif
+-                }
++                mbuf_setdata(new_m, (u_char *)mbuf_datastart(new_m) + 4, inlen);
++                mbuf_pkthdr_setlen(new_m, inlen);
++                mbuf_copydata(m, 0, inlen, mbuf_data(new_m));
++                mbuf_freem(m);
++                m = new_m;
++                p = mbuf_data(m);
++                mbuf_pkthdr_setheader(m, p - 1);
+             }
+             if (proto == PPP_VJC_COMP) {
+ 
+@@ -685,7 +683,6 @@
+     
+ free:
+     mbuf_freem(m);
+-end:
+ 	bzero(&statsinc, sizeof(statsinc));
+ 	statsinc.errors_in = 1;
+ 	ifnet_stat_increment(ifp, &statsinc);		
