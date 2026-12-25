@@ -66,6 +66,7 @@ struct thread {
     u64 memory, size;                                 // its own, with all of this
     u64 writes_from, writes_to;                       // where the system writes for it now
     u64 stale_fault, stale_age;                       // the last fault that found nothing to do, and rights_age then
+    u32 tries;                                        // of a store that is part of a locked instruction
     u64 stack_at, stack_flags, stack_size;            // sigaltstack
     bool faults_blocked;                              // the guest has blocked SIGSEGV
     u64 robust;                                       // the guest's address of its list of robust locks, or 0

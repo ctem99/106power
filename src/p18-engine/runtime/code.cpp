@@ -551,14 +551,11 @@ bool on_fault(system_fault &f) {
     if (f.sent)
         return guest_fault(f);
     thread &t = current();
-    if (t.guest.scratch[3]) {                         // between the bytes of a locked instruction: `guard` gives the right back at once
-        if (t.stale_fault != f.address)
-            t.stale_age = 0;
-        t.stale_fault = f.address;
-        if (t.stale_age++ < 100000) {
-            system_call(linux_sched_yield);
-            return true;
-        }
+    if (!t.guest.scratch[3]) {
+        t.tries = 0;
+    } else if (t.tries++ < 100000) {                  // between the bytes of a locked instruction: `guard` gives the right back at once
+        system_call(linux_sched_yield);
+        return true;
     }
     before b;                                         // now, since the JIT's tables may be other ones once this has waited for the lock
     look_before(b, f, t.guest);
