@@ -1,0 +1,25 @@
+Two sizes in file name attributes, little-endian on the disk, were used without conversion: a directory listing gave short symbolic
+links the type of a file, and the entry of a new device file got a wrong size.
+
+--- a/kext/ntfs_dir.c
++++ b/kext/ntfs_dir.c
+@@ -764,7 +764,7 @@
+ 		 * all relevant system files so we do not need to check for
+ 		 * them specifically here.
+ 		 */
+-		if (ie->key.filename.data_size > MAXPATHLEN)
++		if (sle64_to_cpu(ie->key.filename.data_size) > MAXPATHLEN)
+ 			de->d_type = DT_REG;
+ 		else
+ 			de->d_type = DT_UNKNOWN;
+--- a/kext/ntfs_vnops.c
++++ b/kext/ntfs_vnops.c
+@@ -1314,7 +1314,7 @@
+ 	 * created ntfs inode.  This will not be zero for fifos and block and
+ 	 * character device special files for example.
+ 	 */
+-	fn->data_size = ni->data_size;
++	fn->data_size = cpu_to_sle64(ni->data_size);
+ 	/*
+ 	 * Copy the created filename attribute into place in the attribute
+ 	 * record.
