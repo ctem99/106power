@@ -116,8 +116,8 @@ struct unit {
             rldicl(c, 7, 5, 12, 53);
         addi(c, 7, 7, -1);
         cmplwi(c, 0, 7, single ? 0xFE : 0x7FE);
-        const u32 zero = m.nstubs;
         m.seldom(stub::loaded_zero, is_lt, false).size = u8(bits);
+        const u32 zero = m.nstubs - 1;
         sldi(c, 6, 5, single ? 40 : 11);
         li(c, 0, 1);
         rldimi(c, 6, 0, 63, 0);
@@ -228,8 +228,8 @@ struct unit {
         add(c, 7, 7, 8);
         not_exact(8, 6);
         cmpdi(c, 0, 4, 0);
-        const u32 zero = m.nstubs;
         m.seldom(stub::stored_zero, is_lt, false).size = o.size;
+        const u32 zero = m.nstubs - 1;
         rlwinm(c, 8, 5, 0, 17, 31);
         addi(c, 8, 8, -(bias - (single ? 127 : 1023)) - 1);
         cmplwi(c, 0, 8, single ? 253 : 2045);            // the greatest exponent is left out: it could go over
@@ -248,11 +248,11 @@ struct unit {
         rlwinm(c, 3, 5, 0, 17, 31);
         subfic(c, 3, 3, bias + 63);                      // so many bits are behind the point
         cmpdi(c, 0, 4, 0);
-        const u32 zero = m.nstubs;
         m.seldom(stub::stored_zero, is_lt, false).size = 0;
+        const u32 zero = m.nstubs - 1;
         cmplwi(c, 0, 3, 64);
-        const u32 small = m.nstubs;
         m.seldom(stub::small, is_gt, true);
+        const u32 small = m.nstubs - 1;
         srd(c, 6, 4, 3);
         subfic(c, 0, 3, 64);
         sld(c, 7, 4, 0);

@@ -268,17 +268,13 @@ u64 unit::pairs(u32 bits, bool subtract, bool alternate) const {
         }
         return end(p18_sse_exact(&s, what | (subtract ? sse_sub : sse_add), x, y));
     }
-    // each lane once, so that no other's exception is seen
-    lanes even_a = a, even_b = b, odd_a = a, odd_b = b;
-    for (u32 k = 0; k < n; k++) {
-        (k & 1 ? even_a : odd_a).set(k, bits, 0);
-        (k & 1 ? even_b : odd_b).set(k, bits, 0);
-    }
-    const lanes even = p18_sse_exact(&s, what | sse_sub, even_a, even_b), odd = p18_sse_exact(&s, what | sse_add, odd_a, odd_b);
-    lanes r = even;
-    for (u32 k = 1; k < n; k += 2)
-        r.set(k, bits, odd.lane(k, bits));
-    return end(r);
+    // All lanes at once, since #I and #D of one keep back what the others find, p. 290: a difference is the sum with the sign
+    // of the second number turned, but for a NaN, which the result shows as it was.
+    const u64 sign = u64{1} << (bits - 1), infinity = bits == 64 ? 0x7FF0000000000000 : 0x7F800000;
+    for (u32 k = 0; k < n; k += 2)
+        if (const u64 v = b.lane(k, bits); (v & ~sign) <= infinity)
+            y.set(k, bits, v ^ sign);
+    return end(p18_sse_exact(&s, what | sse_add, x, y));
 }
 
 u64 unit::smallest() const {                             // phminposuw

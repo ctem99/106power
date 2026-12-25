@@ -71,6 +71,8 @@ void maker::set_xmm(u32 n, u32 v) {
 // the bytes of each half round.
 u32 maker::byte_turner() {
     if (!turner_known) {
+        wrong |= vectors_taken >> turner & 1;            // the instruction has the register for something else
+        vectors_taken |= 1u << turner;
         const u32 v = vector();
         lvsl(c, turner, 0, state_register);
         vspltisb(c, v, 7);
