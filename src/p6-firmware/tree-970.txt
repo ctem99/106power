@@ -221,8 +221,8 @@
 #   pci@<device>  a PCI-to-PCI bridge (the root port, a switch's ports): compatible pci<vendor>,<device>,
 #     pciclass,<class>, pci-bridge; bus-range, ranges (its window), interrupt-map and interrupt-map-mask by device
 #     number and pin, in place of skiboot's by pin alone
-#   display@<device>, pci<vendor>,<device>@<device>  a device: reg, assigned-addresses (its BARs as placed; one in I/O
-#     space is left out, a PHB3 has none), compatible, vendor-id, device-id, revision-id, class-code,
+#   display@<device>, pci<vendor>,<device>@<device>  a device: reg, assigned-addresses (its BARs as placed, its
+#     ROM's last and closed; one in I/O space is left out, a PHB3 has none), compatible, vendor-id, device-id, revision-id, class-code,
 #     subsystem-vendor-id, subsystem-id, interrupts (the pin). The display the console is on has AAPL,boot-display
 #     (IONDRVFramebuffer, IOBootFramebuffer); 1002:4e44 also has the Mac card's VRAM,totalsize, model, ATY,Rom#,
 #     ATY,Card#, ATY,Fcode. An Ethernet card (class 0200xx) has the empty built-in: IONetworkingFamily's IOBuiltin,

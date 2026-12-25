@@ -172,7 +172,7 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | File systems of the 64-bit kernel | Shown | Leopard reads and writes HFS+, FAT and NTFS disks, mounts audio CDs, attaches disk images, and mounts Windows shares and WebDAV folders. An NTFS disk is mounted read-only until it is mounted again for writing. The shares came from servers in the guest itself |
 | OpenGL driver of the project for the Radeon 9700 | Shown | A 64-bit program draws through Mesa in Leopard on the emulated G5 machine. Not in use on `powernv8` |
 | Programs in the ROM of the R7 430 | Shown | The start of the card and the tables of one mode set, 1024x768, run to their end as a program on the Mac, with no card. A big-endian build writes the same log. The answers of the card are invented where a program waits |
-| Driver for the R7 430 | Not started | |
+| Driver for the R7 430 | Shown in part | In Leopard on the 64-bit kernel the driver finds a model of the card in QEMU, reads the card's own ROM and runs the ROM's start-up program. A damaged ROM is refused. No picture yet, and not tried on a real card |
 | Start on the S822 | Not started | |
 | macOS 27 | Not started | |
 
@@ -289,6 +289,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p2-guests` | Start, recording and unattended installation of Mac OS X guests |
 | `src/p10-atom` | The programs in the ROM of the Radeon R7 430, run without the card; list of the registers they use |
 | `src/p4-cards` | Start of Leopard with the emulated Radeon 9700 |
+| `src/p4-r7430` | The driver for the Radeon R7 430, made on the hardware library of Firebrand. The model of the card is in `src/p16-qemu/patches/r7430` |
 | `src/p36-leopard` | `run.sh`, which starts Leopard on `powernv8` with one command; its disk and driver package; a QEMU plugin that finds each 32-byte `dcbz` a guest executes |
 | `src/p36-accel`, `src/p36-gl`, `src/p36-r300` | The project's driver for the emulated Radeon 9700: kernel extension, OpenGL bundle made from Mesa, and a trial of Mesa's r300 driver on the card's model |
 | `src/p2-snowleopard` | List of the PowerPC parts that Snow Leopard needs, with their state in each build, the adaptation of `ApplePMU.kext`, and `build.sh`, which builds the missing kernel extensions from Apple's source with the patches here |
@@ -334,6 +335,8 @@ The compiler paths are those of the development Mac. `CROSS=<prefix>` selects an
 - Apple's software is not included. The scripts read it from the installation discs. `src/p2-guests/leopard-screens`
   contains small screen images of the installer, by which the unattended installation recognises its steps.
 - Patches for QEMU and OpenBIOS name the project and commit of their origin and remain under the licences of those projects.
+- The driver for the R7 430 contains the hardware library of [Firebrand](https://github.com/jbettcher-wg/firebrand) (MIT). The build
+  takes it from its repository. The ROM of the card is not included.
 - The repository has no licence file.
 
 ## Terms
