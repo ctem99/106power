@@ -1,0 +1,583 @@
+From: 106power
+Subject: [PATCH] hw/display: ati-r7-430, an AMD Radeon R7 430 up to its posting
+
+Origin: 106power P4
+
+A new device, -device ati-r7-430,romfile=<the card's ROM>: the Oland chip of
+the Southern Islands family (1002:6611) as a driver meets it after power on.
+It has the card's configuration space with the reset by the word at 0x7C, the
+video memory's window in BAR 0, the registers in BAR 2, little-endian, and the
+card's own ROM behind the ROM BAR. The registers are those the ROM's ASIC_Init
+and a driver's way to it use, as src/p10-atom found them. They hold what is
+written to them, and the ones the ROM waits for answer. An access to any
+other register is reported on stderr and in the log, never answered in
+silence. log=<file> writes down each access in the form of src/p10-atom's log,
+so that a driver's posting can be compared with the ROM's programs run alone.
+used=on starts the card as an earlier driver leaves it, which takes the reset.
+
+No picture, no interrupt and no engine yet.
+---
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -160,6 +160,11 @@
+     depends on MAC_PVG && PCI
+     default y if PCI_DEVICES
+ 
++config ATI_R7430
++    bool
++    default y if PCI_DEVICES
++    depends on PCI
++
+ config PPC_MAC_GPU
+     bool
+     default y if PCI_DEVICES
+--- /dev/null
++++ b/hw/display/ati_r7430.c
+@@ -0,0 +1,537 @@
++/*
++ * AMD Radeon R7 430 (Oland, a Southern Islands GPU, PCI 1002:6611), as far
++ * as a driver's start needs it: configuration space, the BARs, the card's own
++ * ROM and the registers that lie on the way from power on to the end of the
++ * ROM's ASIC_Init. There is no picture yet and nothing that computes.
++ *
++ *   -device ati-r7-430,romfile=<the card's ROM>[,log=<file>][,used=on]
++ *
++ * romfile  the ROM as read from such a card; it is the card maker's and not
++ *          part of QEMU. The driver reads it through the ROM BAR, unchanged
++ * log      each access to a register, a line with tabs: read or write, the
++ *          register, the value. 0x0004[0x2988] is the data register 0x0004
++ *          while its index register names 0x2988
++ * used     the card as a driver leaves it that ran before: posted, its
++ *          command processor running
++ *
++ * A register that is not modelled answers 0 and keeps nothing, and each
++ * access to one is reported, on stderr and in the log.
++ *
++ * Which registers there are was found by running the ROM's programs outside
++ * any machine and by reading a driver (106power, src/p10-atom: registers.tsv
++ * and stages.tsv). They hold what is written to them; all are 0 after power
++ * on, but for CP_ME_CNTL. Those the ROM or a driver waits for answer as the
++ * names of their bits in Linux's headers for this family say (radeon/sid.h,
++ * amd/include/asic_reg). Not known, for no document tells it: what the real
++ * card's registers hold after power on, the size of its register BAR, its
++ * revision, and what a bus sees of it during a reset.
++ *
++ * Copyright (c) 2026 106power
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/cutils.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/pci/msi.h"
++#include "hw/pci/pci_device.h"
++#include "hw/pci/pcie.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define PCI_VENDOR_ID_ATI   0x1002
++
++#define TYPE_ATI_R7_430 "ati-r7-430"
++OBJECT_DECLARE_SIMPLE_TYPE(ATIR7430State, ATI_R7_430)
++
++/* the CPU's window to the video memory, BAR 0; the registers, BAR 2 */
++#define APERTURE_SIZE       (256 * MiB)
++#define REGS_SIZE           (256 * KiB)
++
++/*
++ * Configuration space: the capabilities lie where the RV630, an older card of
++ * AMD's, has them (AMD's document 42589, pages 2-78 to 2-85). There 0x7C is a
++ * word for reading; RESET_KEY written to it resets the card (Linux amdgpu,
++ * si_gpu_pci_config_reset).
++ */
++#define CFG_PM              0x50
++#define CFG_EXPRESS         0x58
++#define CFG_RESET           0x7c
++#define CFG_MSI             0xa0
++#define RESET_KEY           0x39d5e86b
++
++#define MM_INDEX            0x0000  /* names the register behind MM_DATA */
++#define MM_DATA             0x0004
++#define   MM_INDEX_MEMORY   0x80000000  /* video memory instead */
++#define PCIE_INDEX          0x0030
++#define PCIE_DATA           0x0034
++#define CG_SPLL_FUNC_CNTL_2 0x0604
++#define   SPLL_CTLREQ_CHG   0x00800000
++#define   SCLK_MUX_UPDATE   0x01000000
++#define CG_SPLL_STATUS      0x0614
++#define   SPLL_CHG_STATUS   0x00000002
++#define PLL_COMMAND         0x0728  /* a word with bit 0 set is a command */
++#define   PLL_COMMAND_BUSY  0x00000001
++#define MC_VM_FB_LOCATION   0x2024
++#define MC_SEQ_IO_DEBUG_INDEX 0x2a44
++#define MC_SEQ_IO_DEBUG_DATA  0x2a48
++#define MPLL_CNTL_MODE      0x2bb0
++#define   MPLL_CTLREQ       0x00004000
++#define   MPLL_CHG_STATUS   0x00010000
++#define CONFIG_MEMSIZE      0x5428  /* in MiB; 0 until the card is posted */
++#define GENERIC_I2C_CONTROL 0x60d0
++#define   GENERIC_I2C_GO    0x00000001
++#define GENERIC_I2C_INTERRUPT_CONTROL 0x60d4
++#define   GENERIC_I2C_DONE_ACK 0x00000002
++#define GENERIC_I2C_STATUS  0x60d8
++#define   GENERIC_I2C_DONE  0x00000010
++#define CP_ME_CNTL          0x86d8
++#define   CP_ME_CNTL_HALTED 0x15000000  /* the three engines' halt bits */
++
++/* registers without an address of their own, reached by index and data */
++#define SPACE_SIZE          0x200
++
++struct ATIR7430State {
++    PCIDevice parent_obj;
++
++    MemoryRegion aperture;
++    MemoryRegion mmio;
++    uint32_t regs[REGS_SIZE / 4];
++    uint32_t pcie[SPACE_SIZE];
++    uint32_t mc_debug[SPACE_SIZE];
++
++    char *log_name;
++    FILE *log;
++    bool used;
++
++    /* the last access to a register that is not modelled, and how often */
++    char unknown[80];
++    uint64_t unknown_again;
++};
++
++typedef struct Range16 {
++    uint16_t first, last;
++} Range16;
++
++/* those that are there: up to the end of ASIC_Init, and a reset */
++static const Range16 modelled[] = {
++    { 0x0000, 0x0018 }, { 0x0030, 0x003c }, { 0x0100, 0x0104 },
++    { 0x010c, 0x010c }, { 0x0150, 0x0150 }, { 0x0174, 0x0178 },
++    { 0x0310, 0x0310 }, { 0x0324, 0x0324 }, { 0x0350, 0x0350 },
++    { 0x03f0, 0x03f0 }, { 0x04a0, 0x04a0 }, { 0x04c0, 0x04c4 },
++    { 0x04ec, 0x04ec }, { 0x04f8, 0x04f8 }, { 0x0600, 0x0608 },
++    { 0x0610, 0x0618 }, { 0x0620, 0x0620 }, { 0x0660, 0x066c },
++    { 0x0700, 0x0700 }, { 0x0708, 0x0708 }, { 0x0710, 0x0710 },
++    { 0x071c, 0x0728 }, { 0x0754, 0x075c }, { 0x0770, 0x0770 },
++    { 0x079c, 0x07a0 }, { 0x07a8, 0x07a8 }, { 0x081c, 0x081c },
++    { 0x0828, 0x0828 }, { 0x0bd8, 0x0bd8 }, { 0x0be0, 0x0bec },
++    { 0x0c64, 0x0c68 }, { 0x0c74, 0x0c74 }, { 0x0e50, 0x0e50 },
++    { 0x1600, 0x1600 }, { 0x1724, 0x1740 }, { 0x17cc, 0x17d0 },
++    { 0x17dc, 0x17dc }, { 0x2000, 0x2014 }, { 0x201c, 0x2024 },
++    { 0x20a0, 0x20a0 }, { 0x20ac, 0x20ac }, { 0x20b4, 0x20c0 },
++    { 0x20ec, 0x20ec }, { 0x20fc, 0x20fc }, { 0x2110, 0x2110 },
++    { 0x2144, 0x2150 }, { 0x217c, 0x217c }, { 0x218c, 0x218c },
++    { 0x2198, 0x21a0 }, { 0x21c0, 0x21c0 }, { 0x21fc, 0x21fc },
++    { 0x2478, 0x2478 }, { 0x253c, 0x253c }, { 0x25c0, 0x25c4 },
++    { 0x25d4, 0x25d4 }, { 0x25e0, 0x25e4 }, { 0x2614, 0x2614 },
++    { 0x2620, 0x2620 }, { 0x2628, 0x262c }, { 0x2648, 0x2650 },
++    { 0x2740, 0x2748 }, { 0x2754, 0x2764 }, { 0x2774, 0x2780 },
++    { 0x2794, 0x2798 }, { 0x27ac, 0x27b8 }, { 0x27c8, 0x27d0 },
++    { 0x27d8, 0x27dc }, { 0x27ec, 0x27ec }, { 0x2808, 0x2808 },
++    { 0x2878, 0x2878 }, { 0x2888, 0x2888 }, { 0x2894, 0x28c4 },
++    { 0x28d4, 0x28d8 }, { 0x28e8, 0x28f4 }, { 0x28fc, 0x2900 },
++    { 0x2924, 0x29d4 }, { 0x29dc, 0x29e0 }, { 0x29f8, 0x29f8 },
++    { 0x2a00, 0x2a10 }, { 0x2a24, 0x2a24 }, { 0x2a2c, 0x2a30 },
++    { 0x2a44, 0x2a68 }, { 0x2a8c, 0x2aac }, { 0x2adc, 0x2ae0 },
++    { 0x2b10, 0x2b10 }, { 0x2b30, 0x2b38 }, { 0x2b50, 0x2b54 },
++    { 0x2b74, 0x2b88 }, { 0x2b9c, 0x2bc8 }, { 0x2bd4, 0x2bd4 },
++    { 0x2c00, 0x2c04 }, { 0x2f4c, 0x2f4c }, { 0x3370, 0x3370 },
++    { 0x5308, 0x5308 }, { 0x53f4, 0x53f4 }, { 0x5428, 0x5428 },
++    { 0x5444, 0x5444 }, { 0x5490, 0x5490 }, { 0x5564, 0x5564 },
++    { 0x5c1c, 0x5c1c }, { 0x5c64, 0x5c64 }, { 0x5ee8, 0x5ee8 },
++    { 0x60d0, 0x60ec }, { 0x6120, 0x6120 }, { 0x6220, 0x6228 },
++    { 0x6270, 0x6278 }, { 0x62c0, 0x62c8 }, { 0x6320, 0x6328 },
++    { 0x6370, 0x6378 }, { 0x63c0, 0x63c8 }, { 0x6410, 0x6410 },
++    { 0x641c, 0x641c }, { 0x6428, 0x6430 }, { 0x64b8, 0x64b8 },
++    { 0x6500, 0x6500 }, { 0x65d0, 0x65d0 }, { 0x65ec, 0x65ec },
++    { 0x65fc, 0x65fc }, { 0x6790, 0x6790 }, { 0x67cc, 0x67d4 },
++    { 0x67f4, 0x67f8 }, { 0x69f4, 0x69f4 }, { 0x6a44, 0x6a44 },
++    { 0x6b00, 0x6b00 }, { 0x6bd8, 0x6bd8 }, { 0x6cc4, 0x6cc4 },
++    { 0x6ccc, 0x6cd0 }, { 0x6df0, 0x6df0 }, { 0x6e18, 0x6e18 },
++    { 0x6e70, 0x6e70 }, { 0x6ea4, 0x6ea4 }, { 0x6ed8, 0x6ed8 },
++    { 0x6ef8, 0x6ef8 }, { 0x6f14, 0x6f14 }, { 0x75f4, 0x75f4 },
++    { 0x7644, 0x7644 }, { 0x7700, 0x7700 }, { 0x77d8, 0x77d8 },
++    { 0x78c4, 0x78c4 }, { 0x78cc, 0x78d0 }, { 0x79f0, 0x79f0 },
++    { 0x7a18, 0x7a18 }, { 0x7a70, 0x7a70 }, { 0x7aa4, 0x7aa4 },
++    { 0x7ad8, 0x7ad8 }, { 0x7af8, 0x7af8 }, { 0x7b14, 0x7b14 },
++    { 0x86d8, 0x86d8 },
++};
++
++static const Range16 modelled_pcie[] = {
++    { 0x02, 0x02 }, { 0x10, 0x10 }, { 0x21, 0x21 }, { 0x40, 0x40 },
++};
++
++static const Range16 modelled_mc_debug[] = {
++    { 0x000, 0x005 }, { 0x009, 0x00f }, { 0x09f, 0x1fc },
++};
++
++static unsigned long is_modelled[BITS_TO_LONGS(REGS_SIZE / 4)];
++static unsigned long is_modelled_pcie[BITS_TO_LONGS(SPACE_SIZE)];
++static unsigned long is_modelled_mc_debug[BITS_TO_LONGS(SPACE_SIZE)];
++
++static void mark(unsigned long *map, const Range16 *r, size_t n, int step)
++{
++    for (; n--; r++) {
++        bitmap_set(map, r->first / step, (r->last - r->first) / step + 1);
++    }
++}
++
++/* ---- what was asked, for the reader ---- */
++
++static void log_line(ATIR7430State *s, const char *what, const char *name,
++                     uint32_t value)
++{
++    if (s->log) {
++        fprintf(s->log, "%s\t%s\t0x%08X\n", what, name, value);
++    }
++}
++
++static void unknown_repeated(ATIR7430State *s)
++{
++    if (s->unknown_again) {
++        warn_report("ati-r7-430: %s: %" PRIu64 " times more", s->unknown,
++                    s->unknown_again);
++        s->unknown_again = 0;
++    }
++}
++
++/* each access is reported; the same one in a row is counted */
++static void unknown(ATIR7430State *s, bool write, const char *name,
++                    uint32_t value)
++{
++    char text[sizeof(s->unknown)];
++
++    if (write) {
++        snprintf(text, sizeof(text), "register %s, not modelled: 0x%08X "
++                 "written", name, value);
++    } else {
++        snprintf(text, sizeof(text), "register %s, not modelled: read as 0",
++                 name);
++    }
++    log_line(s, write ? "unknown write" : "unknown read", name, value);
++    if (!strcmp(text, s->unknown)) {
++        s->unknown_again++;
++        return;
++    }
++    unknown_repeated(s);
++    pstrcpy(s->unknown, sizeof(s->unknown), text);
++    warn_report("ati-r7-430: %s", text);
++}
++
++/* ---- registers ---- */
++
++/*
++ * The word a register stands for, NULL for one that is not modelled; its name
++ * for the log. *at is the register's address, that of the register behind
++ * MM_DATA included, and ~0 for one without an address.
++ */
++static uint32_t *cell(ATIR7430State *s, uint32_t addr, uint32_t *at,
++                      char *name, size_t size)
++{
++    uint32_t index;
++
++    *at = addr;
++    switch (addr) {
++    case MM_DATA:
++        index = s->regs[MM_INDEX / 4];
++        snprintf(name, size, "0x%04X[0x%04X]", addr, index);
++        *at = index;
++        if ((index & MM_INDEX_MEMORY) || index >= REGS_SIZE || (index & 3) ||
++            index == MM_DATA) {
++            return NULL;
++        }
++        addr = index;
++        break;
++    case PCIE_DATA:
++        index = s->regs[PCIE_INDEX / 4];
++        snprintf(name, size, "0x%04X[0x%04X]", addr, index);
++        *at = ~0;
++        return index < SPACE_SIZE && test_bit(index, is_modelled_pcie) ?
++               &s->pcie[index] : NULL;
++    case MC_SEQ_IO_DEBUG_DATA:
++        index = s->regs[MC_SEQ_IO_DEBUG_INDEX / 4];
++        snprintf(name, size, "0x%04X[0x%04X]", addr, index);
++        *at = ~0;
++        return index < SPACE_SIZE && test_bit(index, is_modelled_mc_debug) ?
++               &s->mc_debug[index] : NULL;
++    default:
++        snprintf(name, size, "0x%04X", addr);
++        break;
++    }
++    return test_bit(addr / 4, is_modelled) ? &s->regs[addr / 4] : NULL;
++}
++
++/* the bits in which the card says how far it is with what it was told */
++static uint32_t card_says(ATIR7430State *s, uint32_t addr, uint32_t value)
++{
++    switch (addr) {
++    case CG_SPLL_STATUS:
++        /* a change asked for is taken at once */
++        value &= ~SPLL_CHG_STATUS;
++        if (s->regs[CG_SPLL_FUNC_CNTL_2 / 4] &
++            (SPLL_CTLREQ_CHG | SCLK_MUX_UPDATE)) {
++            value |= SPLL_CHG_STATUS;
++        }
++        break;
++    case MPLL_CNTL_MODE:
++        value &= ~MPLL_CHG_STATUS;
++        if (value & MPLL_CTLREQ) {
++            value |= MPLL_CHG_STATUS;
++        }
++        break;
++    }
++    return value;
++}
++
++static uint64_t regs_read(void *opaque, hwaddr addr, unsigned size)
++{
++    ATIR7430State *s = opaque;
++    char name[32];
++    uint32_t at, value, *word;
++
++    if (size != 4) {
++        snprintf(name, sizeof(name), "0x%04X, %u byte(s) of it",
++                 (uint32_t)addr, size);
++        unknown(s, false, name, 0);
++        return 0;
++    }
++    word = cell(s, addr, &at, name, sizeof(name));
++    if (!word) {
++        unknown(s, false, name, 0);
++        return 0;
++    }
++    value = card_says(s, at, *word);
++    log_line(s, "read", name, value);
++    return value;
++}
++
++static void regs_write(void *opaque, hwaddr addr, uint64_t data, unsigned size)
++{
++    ATIR7430State *s = opaque;
++    uint32_t at, *word, value = data;
++    char name[32];
++
++    if (size != 4) {
++        snprintf(name, sizeof(name), "0x%04X, %u byte(s) of it",
++                 (uint32_t)addr, size);
++        unknown(s, true, name, value);
++        return;
++    }
++    word = cell(s, addr, &at, name, sizeof(name));
++    if (!word) {
++        unknown(s, true, name, value);
++        return;
++    }
++    log_line(s, "write", name, value);
++    switch (at) {
++    case CG_SPLL_STATUS:
++    case GENERIC_I2C_STATUS:
++        return;                         /* the card's to say */
++    case PLL_COMMAND:
++        value &= ~PLL_COMMAND_BUSY;     /* done at once */
++        break;
++    case GENERIC_I2C_CONTROL:
++        /* the bytes go out at once, and some chip takes them */
++        if (value & GENERIC_I2C_GO) {
++            s->regs[GENERIC_I2C_STATUS / 4] |= GENERIC_I2C_DONE;
++        }
++        break;
++    case GENERIC_I2C_INTERRUPT_CONTROL:
++        if (value & GENERIC_I2C_DONE_ACK) {
++            s->regs[GENERIC_I2C_STATUS / 4] &= ~GENERIC_I2C_DONE;
++        }
++        break;
++    }
++    *word = value;
++}
++
++static const MemoryRegionOps regs_ops = {
++    .read = regs_read,
++    .write = regs_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void power_on(ATIR7430State *s)
++{
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->pcie, 0, sizeof(s->pcie));
++    memset(s->mc_debug, 0, sizeof(s->mc_debug));
++    s->regs[CP_ME_CNTL / 4] = CP_ME_CNTL_HALTED;
++}
++
++/* ---- the device ---- */
++
++static void ati_r7_430_reset(DeviceState *dev)
++{
++    ATIR7430State *s = ATI_R7_430(dev);
++
++    power_on(s);
++    if (s->used) {
++        /* the two as the ROM's MemoryControllerInit writes them */
++        s->regs[CONFIG_MEMSIZE / 4] = 2048;
++        s->regs[MC_VM_FB_LOCATION / 4] = 0xf47ff400;
++        s->regs[CP_ME_CNTL / 4] = 0;
++    }
++    log_line(s, "reset", "bus", 0);
++}
++
++static void ati_r7_430_config_write(PCIDevice *dev, uint32_t addr,
++                                    uint32_t value, int len)
++{
++    ATIR7430State *s = ATI_R7_430(dev);
++
++    pci_default_write_config(dev, addr, value, len);
++    if (addr == CFG_RESET && len == 4 && value == RESET_KEY) {
++        /* the registers alone: a driver goes on without setting the BARs */
++        log_line(s, "reset", "0x7C", value);
++        power_on(s);
++    }
++}
++
++static void ati_r7_430_realize(PCIDevice *dev, Error **errp)
++{
++    ATIR7430State *s = ATI_R7_430(dev);
++    Object *obj = OBJECT(dev);
++
++    if (!dev->romfile || !*dev->romfile) {
++        error_setg(errp, "ati-r7-430 needs the card's ROM: romfile=<file>");
++        return;
++    }
++    dev->config[PCI_INTERRUPT_PIN] = 1;
++    if (pci_pm_init(dev, CFG_PM, errp) < 0) {
++        return;
++    }
++    if (pci_bus_is_express(pci_get_bus(dev))) {
++        if (pcie_endpoint_cap_init(dev, CFG_EXPRESS) < 0) {
++            error_setg(errp, "ati-r7-430: no PCI Express capability");
++            return;
++        }
++    } else {
++        dev->cap_present &= ~QEMU_PCI_CAP_EXPRESS;
++    }
++    if (msi_init(dev, CFG_MSI, 1, true, false, errp) < 0) {
++        return;
++    }
++    if (!memory_region_init_ram(&s->aperture, obj, "ati-r7-430-aperture",
++                                APERTURE_SIZE, errp)) {
++        goto fail;
++    }
++    memory_region_init_io(&s->mmio, obj, &regs_ops, s, "ati-r7-430-registers",
++                          REGS_SIZE);
++    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                     PCI_BASE_ADDRESS_MEM_PREFETCH, &s->aperture);
++    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_TYPE_64, &s->mmio);
++    if (s->log_name) {
++        s->log = fopen(s->log_name, "w");
++        if (!s->log) {
++            error_setg_file_open(errp, errno, s->log_name);
++            goto fail;
++        }
++        setvbuf(s->log, NULL, _IOLBF, 0);
++    }
++    return;
++
++fail:
++    msi_uninit(dev);
++}
++
++static void ati_r7_430_exit(PCIDevice *dev)
++{
++    ATIR7430State *s = ATI_R7_430(dev);
++
++    unknown_repeated(s);
++    if (s->log) {
++        fclose(s->log);
++        s->log = NULL;
++    }
++    msi_uninit(dev);
++}
++
++static const VMStateDescription vmstate_ati_r7_430 = {
++    .name = TYPE_ATI_R7_430,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, ATIR7430State),
++        VMSTATE_UINT32_ARRAY(regs, ATIR7430State, REGS_SIZE / 4),
++        VMSTATE_UINT32_ARRAY(pcie, ATIR7430State, SPACE_SIZE),
++        VMSTATE_UINT32_ARRAY(mc_debug, ATIR7430State, SPACE_SIZE),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property ati_r7_430_properties[] = {
++    DEFINE_PROP_STRING("log", ATIR7430State, log_name),
++    DEFINE_PROP_BOOL("used", ATIR7430State, used, false),
++};
++
++static void ati_r7_430_init(Object *obj)
++{
++    PCI_DEVICE(obj)->cap_present |= QEMU_PCI_CAP_EXPRESS;
++}
++
++static void ati_r7_430_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    mark(is_modelled, modelled, ARRAY_SIZE(modelled), 4);
++    mark(is_modelled_pcie, modelled_pcie, ARRAY_SIZE(modelled_pcie), 1);
++    mark(is_modelled_mc_debug, modelled_mc_debug,
++         ARRAY_SIZE(modelled_mc_debug), 1);
++
++    k->vendor_id = PCI_VENDOR_ID_ATI;
++    k->device_id = 0x6611;
++    /* HP's card, as its ROM has it */
++    k->subsystem_vendor_id = PCI_VENDOR_ID_HP;
++    k->subsystem_id = 0x3376;
++    k->class_id = PCI_CLASS_DISPLAY_VGA;
++    k->realize = ati_r7_430_realize;
++    k->exit = ati_r7_430_exit;
++    k->config_write = ati_r7_430_config_write;
++    dc->desc = "AMD Radeon R7 430 (Oland), up to its posting";
++    dc->vmsd = &vmstate_ati_r7_430;
++    device_class_set_legacy_reset(dc, ati_r7_430_reset);
++    device_class_set_props(dc, ati_r7_430_properties);
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++}
++
++static const TypeInfo ati_r7_430_info = {
++    .name = TYPE_ATI_R7_430,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(ATIR7430State),
++    .instance_init = ati_r7_430_init,
++    .class_init = ati_r7_430_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_PCIE_DEVICE },
++        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { },
++    },
++};
++
++static void ati_r7_430_register_types(void)
++{
++    type_register_static(&ati_r7_430_info);
++}
++
++type_init(ati_r7_430_register_types)
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -23,6 +23,7 @@
+ system_ss.add(when: 'CONFIG_VGA_MMIO', if_true: files('vga-mmio.c'))
+ system_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: files('vmware_vga.c'))
+ system_ss.add(when: 'CONFIG_BOCHS_DISPLAY', if_true: files('bochs-display.c'))
++system_ss.add(when: 'CONFIG_ATI_R7430', if_true: files('ati_r7430.c'))
+ 
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_fimd.c'))
+ system_ss.add(when: 'CONFIG_FRAMEBUFFER', if_true: files('framebuffer.c'))

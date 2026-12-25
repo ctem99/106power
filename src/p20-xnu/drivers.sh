@@ -8,8 +8,8 @@
 # (src/p17-kexts/webdav) and the automounter's file system (src/p17-kexts/autofs), the disks of disk images
 # (src/p17-kexts/DiskImages), IOGraphicsFamily and IONDRVSupport (src/p17-kexts/IOGraphicsFamily) for the display the firmware set
 # up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for keyboards and mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI
-# controller they are on, and IONetworkingFamily (src/p17-kexts/IONetworkingFamily) with the driver of a network card. They are
-# built against the headers of the kernel they are for.
+# controller they are on, IONetworkingFamily (src/p17-kexts/IONetworkingFamily) with the driver of a network card, and the driver
+# of the Radeon R7 430 (src/p4-r7430). They are built against the headers of the kernel they are for.
 #
 # Usage: src/p20-xnu/drivers.sh <build folder> <mach_kernel> <out folder>
 #   <build folder>  what src/p20-xnu/build.sh printed: the kernel's source, and beside it what was built of it
@@ -103,5 +103,9 @@ rm -rf "$out/IONetworkingFamily.source"
   { tail -20 "$out/IONetworkingFamily.txt" >&2; echo 'drivers: IONetworkingFamily does not build' >&2; exit 1; }
 kext PowerNVE1000e -I "$out/IONetworkingFamily.source" PowerNVE1000e.cpp
 packed+=("$out/IONetworkingFamily.kext" "$out/PowerNVE1000e.kext")
+# the driver of the Radeon R7 430, which is brought up as far as its posting
+KERNEL_HEADERS=$headers "$root/src/p4-r7430/build.sh" -K "$out" "$out" > "$out/RadeonOland.txt" 2>&1 ||
+  { tail -20 "$out/RadeonOland.txt" >&2; echo 'drivers: RadeonOland does not build' >&2; exit 1; }
+packed+=("$out/RadeonOland.kext")
 python3 -I "$root/src/p6-firmware/mkext.py" -o "$out/drivers.mkext" --arch ppc64 "${packed[@]}" "$out"/System.kext/PlugIns/*.kext > "$out/package.txt"
 echo "$out/drivers.mkext"

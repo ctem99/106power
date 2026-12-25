@@ -1,0 +1,72 @@
+From: 106power <106power@local>
+Date: Fri, 25 Dec 2026 22:00:00 +0300
+Subject: [PATCH 180] ppc/powernv: a card's own ROM gets an address
+
+The BAR at 0x30, behind which a card has its own ROM, was not placed, so that
+no driver could read it: a graphics card's driver needs the tables in there.
+It now lies in the window like the other BARs, closed (bit 0), and stands
+behind them in the node's "reg" and "assigned-addresses", as the PCI binding
+of Open Firmware has it. A driver opens it, reads and closes it again.
+---
+--- a/arch/ppc/powernv/pci.c
++++ b/arch/ppc/powernv/pci.c
+@@ -82,6 +82,7 @@
+ #define CFG_PREF_BASE_HI	0x28
+ #define CFG_PREF_LIMIT_HI	0x2c
+ #define CFG_SUBSYSTEM		0x2c
++#define CFG_ROM			0x30
+ #define CFG_CAPABILITIES	0x34
+ #define CFG_INT_PIN		0x3d
+ #define CMD_MEMORY		0x0002
+@@ -110,7 +111,7 @@
+     uint32_t bus, bdfn, id, class_rev;
+     int bridge, nbars;
+     uint32_t secondary, subordinate;
+-    struct bar bar[6];		/* those with a size */
++    struct bar bar[7];		/* those with a size, the ROM's last */
+     struct bar window;		/* a bridge's memory window */
+ };
+ 
+@@ -201,6 +202,24 @@
+     f->nbars++;
+ }
+ 
++/* the BAR of a card's own ROM, which bit 0 opens: left closed, whoever reads
++   the ROM opens it */
++static void
++probe_rom(const struct phb *phb, struct fn *f)
++{
++    struct bar *b = &f->bar[f->nbars];
++    uint32_t mask;
++
++    cfg_write(phb, f->bdfn, CFG_ROM, 4, 0xfffff800);
++    mask = cfg_read(phb, f->bdfn, CFG_ROM, 4) & 0xfffff800;
++    cfg_write(phb, f->bdfn, CFG_ROM, 4, 0);
++    if (!mask)
++        return;
++    b->reg = CFG_ROM;
++    b->size = ~mask + 1;
++    f->nbars++;
++}
++
+ /* 1 for a bridge with one device alone behind it: the PCI Express port type
+    (capability 0x10, bits 4:7 of the word at 2) is root port, 4, or
+    downstream port of a switch, 6. No other device number is asked for there */
+@@ -250,6 +269,8 @@
+     end = CFG_BAR0 + (f->bridge ? 8 : 24);
+     for (reg = CFG_BAR0; reg < end; reg += is64 ? 8 : 4)
+         probe_bar(phb, f, reg, &is64);
++    if (!(cfg_read(phb, bdfn, CFG_HEADER, 1) & 0x7f))
++        probe_rom(phb, f);
+ 
+     if (f->bridge) {
+         f->secondary = ++*last_bus;
+@@ -603,7 +624,7 @@
+     uint32_t vendor = f->id & 0xffff, device = f->id >> 16;
+     uint32_t class = f->class_rev >> 8, v;
+     uint32_t unit = f->bus << 16 | (f->bdfn & 0xff) << 8;
+-    uint32_t reg[5 * 7], assigned[5 * 6];
++    uint32_t reg[5 * 8], assigned[5 * 7];
+     char name[24], compatible[96];
+     phandle_t ph;
+     int i, n;
