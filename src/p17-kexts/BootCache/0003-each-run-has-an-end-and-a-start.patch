@@ -3,6 +3,8 @@ call that tells its size and the one that fetches it, which then failed with "In
 also after the kext was unloaded. Now "stop", the timeout, the end of the root file system and the unloading end the recording in every
 case, no request is recorded after that, and the unloading waits for those that are still in BC_strategy. The count of these no longer
 falls by two when the cache gives up, and the sizes of batches after the fifth are added to the fifth, not to what lies behind them.
+The readahead is told to end and then waited for; before, a test the wrong way round took it for ended already, so that a "stop" while
+it was still running ended neither the cache nor the recording and failed in the same way.
 A second "start" after a run with a list found the number of that list's extents, but no extents: without a list of its own its "stop"
 took a lock at address 0. It now begins with nothing of the last run, its statistics and flags included.
 
@@ -47,7 +49,40 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  			}
  		}
  	}
-@@ -1423,6 +1425,7 @@ BC_terminate_cache(void)
+@@ -1297,7 +1299,7 @@ BC_terminate_readahead(void)
+ static int
+ BC_terminate_readahead(void)
+ {
+-	int error;
++	int retry;
+ 
+ 	/*
+ 	 * If readahead is still in progress, we have to shut it down
+@@ -1318,19 +1320,12 @@ BC_terminate_readahead(void)
+ 		 * Signal the readahead thread to terminate, and wait for
+ 		 * it to comply.  If this takes > 10 seconds, give up.
+ 		 */
+-		if (!BC_set_flag(BC_FLAG_SHUTDOWN)) { 
+-			/* lost the race, so we're done here */
+-			debug("readahead already shut down");
+-			return 0;
+-		}
+-
+-		error = tsleep(&BC_cache->c_flags, PRIBIO, "BC_terminate_readahead", 1000);
+-		if (error == EWOULDBLOCK) {
++		BC_set_flag(BC_FLAG_SHUTDOWN);
++		for (retry = 0; (retry < 100) && (BC_cache->c_flags & BC_FLAG_IOBUSY); retry++)
++			tsleep(&BC_cache->c_flags, PRIBIO, "BC_terminate_readahead", 10);
++		if (BC_cache->c_flags & BC_FLAG_IOBUSY) {
+ 		
+ 			debug("timed out waiting for I/O to stop");
+-			if (!(BC_cache->c_flags & BC_FLAG_IOBUSY)) {
+-				debug("but I/O has stopped!");
+-			} 
+ #ifdef DEBUG
+  			Debugger("I/O Kit wedged on us");
+ #endif
+@@ -1423,6 +1418,7 @@ BC_terminate_cache(void)
  	
  	/* free memory held by extents */
  	_FREE_ZERO(BC_cache->c_extents, M_TEMP);
@@ -55,7 +90,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  
  	return(0);
  }
-@@ -1433,11 +1436,17 @@ BC_terminate_cache(void)
+@@ -1433,11 +1429,17 @@ BC_terminate_cache(void)
   * This stops us recording any further history events, as well
   * as disabling the cache.
   *
@@ -74,7 +109,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  	debug("terminating history collection...");
  	/* disconnect the strategy routine */
  	if ((BC_cache->c_devsw != NULL) &&
-@@ -1461,6 +1470,22 @@ BC_terminate_history(void)
+@@ -1461,6 +1463,22 @@ BC_terminate_history(void)
  
  	
  	return(0);
@@ -97,7 +132,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  }
  
  static u_int64_t 
-@@ -1678,8 +1703,23 @@ BC_init_cache(size_t length, user_addr_t uptr, u_int64
+@@ -1678,6 +1696,21 @@ BC_init_cache(size_t length, user_addr_t uptr, u_int64
  		debug("cache already started");
  		return(EBUSY);
  	}
@@ -105,8 +140,8 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
 +		debug("the last run could not be ended");
 +		return(EBUSY);
 +	}
- 
- 	/*
++
++	/*
 +	 * This run counts for itself.
 +	 */
 +	BC_clear_flag(BC_FLAG_SHUTDOWN | BC_FLAG_HTRUNCATED);
@@ -116,12 +151,10 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
 +	bzero(BC_cache->c_batch_time, sizeof(BC_cache->c_batch_time));
 +	bzero(&BC_cache->c_stoptime, sizeof(BC_cache->c_stoptime));
 +	BC_cache->c_wait_msec = 0;
-+
-+	/*
+ 
+ 	/*
  	 * If we have less than the minimum supported physical memory,
- 	 * bail immediately.  With too little memory, the cache will
- 	 * become polluted with nondeterministic pagein activity, leaving
-@@ -1757,8 +1797,6 @@ BC_init_cache(size_t length, user_addr_t uptr, u_int64
+@@ -1757,8 +1790,6 @@ BC_init_cache(size_t length, user_addr_t uptr, u_int64
  	BC_cache->c_stats.ss_blocksize = (u_int) BC_cache->c_blocksize;
  	debug("blocksize %lu bytes, filesystem %lu bytes",
  	    (unsigned long)BC_cache->c_blocksize, (unsigned long)BC_cache->c_devsize);
@@ -130,7 +163,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  
  	/*
  	 * If we have playlist data, fetch it.
-@@ -1823,6 +1861,7 @@ BC_init_cache(size_t length, user_addr_t uptr, u_int64
+@@ -1823,6 +1854,7 @@ BC_init_cache(size_t length, user_addr_t uptr, u_int64
  	 * Take over the strategy routine for our device; we are now
  	 * recording read operations and filling them from the cache.
  	 */
@@ -138,7 +171,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  	BC_cache->c_devsw->d_strategy = BC_strategy;
  
  	/* cache is now active */
-@@ -1842,10 +1881,7 @@ BC_timeout_cache(void *junk)
+@@ -1842,10 +1874,7 @@ BC_timeout_cache(void *junk)
  BC_timeout_cache(void *junk)
  {
  	/* shut the cache down */
@@ -150,7 +183,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  }
  
  /*
-@@ -1860,8 +1896,11 @@ BC_add_history(u_int64_t offset, u_int64_t length, int
+@@ -1860,8 +1889,11 @@ BC_add_history(u_int64_t offset, u_int64_t length, int
  	struct BC_history_entry *he;
  
  	LOCK_HISTORY();
@@ -164,7 +197,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  		goto out;
  
  	/*
-@@ -1910,6 +1949,8 @@ BC_add_history(u_int64_t offset, u_int64_t length, int
+@@ -1910,6 +1942,8 @@ BC_add_history(u_int64_t offset, u_int64_t length, int
  			BC_set_flag(BC_FLAG_HTRUNCATED);
  			goto out;
  		}
@@ -173,7 +206,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  
  		/* verify that we still need a new cluster */
  		hc = BC_cache->c_history;
-@@ -2100,10 +2141,7 @@ BC_unmount_hook(void)
+@@ -2100,10 +2134,7 @@ BC_unmount_hook(void)
  	 * If the cache is running, stop it.  If it's already stopped
  	 * (it may have stopped itself), that's OK.
  	 */
@@ -185,7 +218,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  }
  
  
-@@ -2172,9 +2210,7 @@ BC_sysctl SYSCTL_HANDLER_ARGS
+@@ -2172,9 +2203,7 @@ BC_sysctl SYSCTL_HANDLER_ARGS
  		 * If the cache is running, stop it.  If it's already stopped
  		 * (it may have stopped itself), that's OK.
  		 */
@@ -196,7 +229,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  
  		/* return the size of the history buffer */
  		LOCK_HISTORY();
-@@ -2360,13 +2396,15 @@ BC_load(void)
+@@ -2360,13 +2389,15 @@ BC_load(void)
  	int			has64bitness, error;
  	size_t			sysctlsize = sizeof(int);
  	char			*plsection = "playlist";
@@ -215,7 +248,7 @@ took a lock at address 0. It now begins with nothing of the last run, its statis
  	/*
  	 * Find the preload section and its size.  If it's not empty
  	 * we have a preloaded playlist, so prepare for an early
-@@ -2442,11 +2480,14 @@ BC_unload(void)
+@@ -2442,11 +2473,14 @@ BC_unload(void)
  	 * If the cache is running, stop it.  If it's already stopped
  	 * (it may have stopped itself), that's OK.
  	 */
