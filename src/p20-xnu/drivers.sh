@@ -4,7 +4,8 @@
 # interrupts, clock, power and NVRAM, IOPCIFamily (src/p17-kexts/IOPCIFamily) and the PCI host bridge, IOStorageFamily
 # (src/p17-kexts/IOStorageFamily) and the AHCI controller with its disks, the SCSI family (src/p17-kexts/IOSCSIArchitectureModelFamily)
 # with the CD and DVD drives on that controller, the file systems of their discs (src/p17-kexts/cd9660, and src/p17-kexts/cddafs for
-# audio CDs), FAT (src/p17-kexts/msdosfs) and the automounter's file system (src/p17-kexts/autofs), IOGraphicsFamily and IONDRVSupport
+# audio CDs), FAT (src/p17-kexts/msdosfs) and the automounter's file system (src/p17-kexts/autofs), the disks of disk images
+# (src/p17-kexts/DiskImages), IOGraphicsFamily and IONDRVSupport
 # (src/p17-kexts/IOGraphicsFamily) for the display the firmware set up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for keyboards and mice,
 # IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI controller they are on, and IONetworkingFamily
 # (src/p17-kexts/IONetworkingFamily) with the driver of a network card. They are built against the headers of the kernel they are for.
@@ -67,6 +68,7 @@ kext PowerNVXICS -C -Wno-deprecated-declarations PowerNVXICS.cpp pir.s ../PowerN
 kext PowerNVClock PowerNVClock.cpp opalclock.cpp
 kext PowerNVPower PowerNVPower.cpp
 kext PowerNVNVRAM PowerNVNVRAM.cpp opalnvram.cpp
+kext DiskImages DiskImages.cpp
 kext PowerNVATAPI -I "$out/IOSCSIArchitectureModelFamily.source/include" PowerNVATAPI.cpp
 "$kexts/cd9660/build.sh" -K "$headers" -o "$out" > "$out/cd9660.txt" 2>&1 ||
   { tail -20 "$out/cd9660.txt" >&2; echo 'drivers: cd9660 does not build' >&2; exit 1; }
@@ -84,7 +86,7 @@ for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM I
   packed+=("$out/$name.kext")
 done
 for name in IOCDStorageFamily IODVDStorageFamily IOSCSIArchitectureModelFamily IOSCSIBlockCommandsDevice IOSCSIMultimediaCommandsDevice \
-    IOSCSIReducedBlockCommandsDevice SCSITaskUserClient PowerNVATAPI cd9660 autofs msdosfs cddafs; do
+    IOSCSIReducedBlockCommandsDevice SCSITaskUserClient PowerNVATAPI DiskImages cd9660 autofs msdosfs cddafs; do
   packed+=("$out/$name.kext")
 done
 # the network: its family and the driver of a card
