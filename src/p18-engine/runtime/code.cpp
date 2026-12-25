@@ -85,11 +85,20 @@ static bool guest_writes(u64 at) {                    // anywhere on the host's 
     return false;
 }
 
-static void set_guard(code_page &p, bool on) {
-    if (!system_protect(p.number * unit, unit, !on, strong_order()))
-        (say() << "the program's code at " << hex{p.number * unit} << " cannot be " << (on ? "protected" : "opened")).end();
-    p.guarded = on;
-    on ? guarded_pages++ : guarded_pages--;
+// The host may refuse to take the right away: it keeps a list of places with the same rights, whose length has a limit. Then the
+// page is one that was written often.
+static bool guard(code_page &p) {
+    p.guarded = system_protect(p.number * unit, unit, false, strong_order());
+    p.guarded ? void(guarded_pages++) : void(p.changes = most_changes);
+    p.live = p.guarded;
+    return p.guarded;
+}
+
+static void open_page(code_page &p) {
+    if (!system_protect(p.number * unit, unit, true, strong_order()))
+        (say() << "the program's code at " << hex{p.number * unit} << " cannot be written").end();
+    p.guarded = false;
+    guarded_pages--;
 }
 
 // ---- the translator's regions
@@ -195,15 +204,16 @@ static watched watch_region(void *, u64 address) {
     return first > last ? first : last;
 }
 
-static void guard_code(void *, u64 from, u64 to) {
+static bool guard_code(void *, u64 from, u64 to) {
+    bool all = true;
     for (u64 at = from; at < to; at = (at & -unit) + unit) {
-        if (!area_at(at) || way_of(at) != watched::no)
+        if (!area_at(at))
             continue;
         code_page &p = page_of(at / unit);
         p.live = true;
-        if (!p.guarded && guest_writes(at))
-            set_guard(p, true);
+        all &= p.guarded || !guest_writes(at) || (way_of(at) == watched::no && guard(p));
     }
+    return all;
 }
 
 static void start_jit() {
@@ -283,7 +293,7 @@ void code_changes(u64 from, u64 to) {
     for_pages(from, to, [](code_page &p) {
         p.live = false;
         if (p.guarded)
-            set_guard(p, false);
+            open_page(p);
     });
 }
 
@@ -298,8 +308,8 @@ void rights_changed(u64 from, u64 to) {
             p.guarded = false;
             guarded_pages--;
         }
-        if (p.live && guest_writes(p.number * unit))
-            set_guard(p, true);
+        if (p.live && guest_writes(p.number * unit) && !guard(p))
+            code_changes(p.number * unit, (p.number + 1) * unit);
     });
 }
 

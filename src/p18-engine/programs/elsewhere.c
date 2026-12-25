@@ -1,6 +1,7 @@
 /* Code that changes without a store to its address: written at another address of the same memory, into the file it is mapped
- * from, or by a system call. qemu-x86_64 11.1.4 does not see the first two, and gives EFAULT for a call that writes into two
- * pages with code; so what is right is said here. The exit status is the number of results that are not. */
+ * from, or by a system call. A processor runs what is in memory once an instruction like cpuid stands between; qemu-x86_64
+ * 11.1.4 runs the old code for the first two, and gives EFAULT for a call that writes into two pages with code. So the numbers
+ * that are right are here. The exit status is the number of results that are not. */
 #include "patch.h"
 
 enum { call_read = 0, call_pwrite64 = 18, call_pipe = 22, call_madvise = 28, call_ftruncate = 77, call_memfd_create = 319 };

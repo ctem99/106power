@@ -325,10 +325,12 @@ struct in_turn {
     ~in_turn() { __atomic_store_n(&lock, 0, __ATOMIC_RELEASE); }
 };
 
+static watched watch_of(const jit &j, u64 address) { return j.guest.watch ? j.guest.watch(j.guest.context, address) : watched::no; }
+
 // Whether the guest still has the bytes that a region was made of. They are guarded first, so that they stay what they are.
 static bool unchanged(const jit &j, const block &k) {
-    if (k.watch == watched::no)
-        j.guest.guard(j.guest.context, k.address, k.address + k.length);
+    if (k.watch == watched::no && !j.guest.guard(j.guest.context, k.address, k.address + k.length))
+        return false;
     const u8 *const made_of = reinterpret_cast<const u8 *>(j.out.base + k.bytes);
     for (u32 done = 0; done < k.length;) {
         u32 available = 0;
@@ -351,16 +353,15 @@ region jit_find(jit *j, u64 address, bool usual) {
     if (!k)
         return nullptr;
     if (!k->code) {
-        const watched watch = j->guest.watch ? j->guest.watch(j->guest.context, address) : watched::no;
         const u32 from = c.at;
-        if (k->asleep && k->watch == watch && unchanged(*j, *k)) {
+        if (k->asleep && k->watch == watch_of(*j, address) && unchanged(*j, *k)) {
             k->code = k->asleep;
             j->count.woken++;
         } else {
             do {
                 if (c.full)
                     return nullptr;
-                k->watch = watch;
+                k->watch = watch_of(*j, address);
                 j->make->run(*k);
                 if (c.full || !add_sites(*j)) {
                     c.full = true;
@@ -368,7 +369,7 @@ region jit_find(jit *j, u64 address, bool usual) {
                     return nullptr;
                 }
                 j->count.made++;
-            } while (k->bytes && !unchanged(*j, *k));    // another thread was writing there meanwhile
+            } while (k->bytes && !unchanged(*j, *k));    // another thread wrote there meanwhile, or there is no guard
             publish(c, from, c.at);
         }
         for (u32 n = k->jumps; n && !j->several; n = j->sites[n].next)

@@ -62,7 +62,8 @@ struct jit_guest {
     void *context = nullptr;
     // These may be left out; then nobody drops a region, and none keeps the bytes it was made of.
     watched (*watch)(void *, u64 address) = nullptr;           // for a region that begins there, 960 bytes long at most
-    void (*guard)(void *, u64 from, u64 to) = nullptr;         // from now on jit_drop is called before these bytes change
+    // From now on jit_drop is called before these bytes change. False: that is not to be had, and `watch` says so from now on.
+    bool (*guard)(void *, u64 from, u64 to) = nullptr;
     void (*dropped)(void *, u64 address) = nullptr;            // the region there is to leave the threads' lookup tables
 };
 constexpr u32 most_region_bytes = 960;
