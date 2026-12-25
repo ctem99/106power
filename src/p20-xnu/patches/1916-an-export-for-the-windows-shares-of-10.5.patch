@@ -1,0 +1,16 @@
+mach_gss_init_sec_context_older for the kexts of the 64-bit kernel. The kext of Windows shares asks gssd for a server's Kerberos ticket
+with it: Mac OS X 10.5's gssd knows its messages in the older form only, and answers nothing more once it has been given the other
+one (1909 brought the older form for NFS).
+
+--- a/config/Unsupported.ppc64.exports
++++ b/config/Unsupported.ppc64.exports
+@@ -2,7 +2,9 @@
+ # com.apple.kpi.private is for Apple's kexts alone.
+ # IODBDMAMemoryCursor::outputSegment is IONetworkingFamily's
+ # bsd_set_dependency_capable is the DiskImages kext's
++# mach_gss_init_sec_context_older is smbfs's
+ _bsd_set_dependency_capable
++_mach_gss_init_sec_context_older
+ __ZN19IODBDMAMemoryCursor13outputSegmentEN14IOMemoryCursor15PhysicalSegmentEPvj
+ __ZN5IOCPU*
+ __ZNK5IOCPU*

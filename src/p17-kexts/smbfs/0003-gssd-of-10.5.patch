@@ -1,0 +1,47 @@
+Kerberos through Mac OS X 10.5's gssd: the kernel's call in the older form of the messages (mach_gss_init_sec_context_older), the only one
+that gssd knows, with that form's flags. vm_map_copyin has freed the token it was given already; the second kmem_free, which Apple's
+later source has not either, is left out.
+
+--- a/kext/kernel/netsmb/smb_gss.c
++++ b/kext/kernel/netsmb/smb_gss.c
+@@ -46,7 +46,19 @@
+ #include <fs/smbfs/smbfs.h>
+ 
+ #include <gssd/gssd_mach_types.h>
+-#include <gssd/gssd_mach.h>
++#include <gssd/gssd_mach_older.h>
++
++/*
++ * Mac OS X 10.5's gssd is spoken to in its own form of the message, and
++ * knows these flags 16 bits higher than the kernel's header has them
++ * (osfmk/gssd/gssd_mach_types.h of xnu-1228.15.4).
++ */
++#undef GSSD_NO_HOME_ACCESS
++#undef GSSD_NO_UI
++#undef GSSD_WIN2K_HACK
++#define GSSD_NO_HOME_ACCESS	(4 << 16)	/* Don't access the home directory */
++#define GSSD_NO_UI		(8 << 16)	/* Don't bring up UI */
++#define GSSD_WIN2K_HACK		(128 << 16)	/* Hack for Win2K */
+ 
+ #define GSS_MACH_MAX_RETRIES 3
+ #define SKEYLEN 8
+@@ -547,9 +559,7 @@ gss_mach_alloc_buffer(u_char *buf, uint32_t buflen, vm_map_copy_t *addr)
+ 		SMBERROR("gss_mach_alloc_buffer: vm_map_copyin failed\n");
+ 		return;
+ 	}
+-	
+-	if (buflen != tbuflen)
+-		kmem_free(ipc_kernel_map, kmem_buf + buflen, tbuflen - buflen);
++	/* vm_map_copyin gave back the whole page: nothing is left to free */
+ }
+ 
+ /*
+@@ -609,7 +619,7 @@ smb_gss_init(struct smb_vc *vcp, uid_t uid)
+ 	}
+ 	
+ retry:
+-	kr = mach_gss_init_sec_context(
++	kr = mach_gss_init_sec_context_older(
+ 		cp->gss_mp,
+ 		SPNEGO_MECH,
+ 		(byte_buffer) itoken, (mach_msg_type_number_t) cp->gss_tokenlen,

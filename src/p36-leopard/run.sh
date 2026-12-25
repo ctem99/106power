@@ -14,8 +14,8 @@
 #         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
 #         drivers of src/p20-xnu/drivers.sh, on the card bochs-display unless --card names another. It has a
-#         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image; a
-#         disk that is there is not changed: kexts newer than it come with a fresh one
+#         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image, the one
+#         with the kexts of drivers.sh; a disk that is there is not changed: kexts newer than it come with a fresh one
 # stop    shuts Mac OS X down, which ends QEMU: what "Shut Down" in the guest's Apple menu does too. --now ends QEMU at once, as
 #         if the plug were pulled: for a guest that does not answer
 # ssh     a shell in the guest, or one command
@@ -92,9 +92,15 @@ case $action in
     exit ;;
   stop)
     if [ -z "$now" ]; then
-      guest -o ConnectTimeout=60 leopard true 2> /dev/null || fail "Mac OS X does not answer over ssh: wait until it is up, shut it down in its window, or $me stop --now"
-      # the connection can be cut off by the shutdown: only the end of QEMU counts
-      { cat "$login/password"; echo; } | guest leopard 'sudo -k; sudo -S -p "" shutdown -h now' > /dev/null 2>&1 || true
+      # one connection asks whether the guest answers and gives the shutdown, and the guest says that it has taken it: on a busy Mac
+      # another login could be cut off with nothing said. The shutdown can cut the answer off too: then the end of QEMU counts
+      said=''
+      for _ in 1 2 3; do
+        said+=$({ cat "$login/password"; echo; } | guest -o ConnectTimeout=60 leopard \
+          'echo up; sudo -k; sudo -S -p "" shutdown -h now > /dev/null 2>&1 && echo taken' 2> /dev/null) || true
+        [[ $said != *taken* ]] && runs || break
+      done
+      [ -n "$said" ] || ! runs || fail "Mac OS X does not answer over ssh: wait until it is up, shut it down in its window, or $me stop --now"
     fi
     python3 -I "$here/machine.py" stop "$folder" $now || fail "the guest has not ended; $me stop --now ends it at once"
     echo "leopard: the guest has ended"

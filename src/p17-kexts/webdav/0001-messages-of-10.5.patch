@@ -1,0 +1,332 @@
+The messages and mount arguments of Mac OS X 10.5's mount_webdav (webdavfs-252.8, version 2) in place of version 4. The program has 32 bits:
+its pointers, size_t, long and time_t have four bytes, and its 64-bit numbers stand on multiples of four. The attributes and the file
+system's numbers come as its struct stat and struct statfs. A file that is announced to be written from start to end can be
+4 GB - 1 long in such a message; a longer one is not taken in that way and written as any other.
+
+--- a/kext/webdav.h
++++ b/kext/webdav.h
+@@ -138,10 +138,16 @@ typedef uint32_t opaque_id;
+  * either the WebDAV file system's kernel or user-land code which require both
+  * executables to be released as a set.
+  */
+-#define kCurrentWebdavArgsVersion 4
++/*
++ * This is version 2, that of Mac OS X 10.5's mount_webdav (webdavfs-252.8), a 32-bit program. What it and the kernel hand each
++ * other is laid out as it is there: 64-bit numbers on a multiple of 4, and 32 bits for what is a pointer, size_t, long or time_t there.
++ */
++#define kCurrentWebdavArgsVersion 2
+ 
+-#pragma options align=packed
+ 
++#pragma pack(4)
++
++/* the first fields of 10.5's struct vfsstatfs, the last member of the arguments; the kernel uses none of the others */
+ struct webdav_vfsstatfs
+ {
+ 	uint32_t	f_bsize;	/* fundamental file system block size */
+@@ -149,6 +155,7 @@ struct webdav_vfsstatfs
+ 	uint64_t	f_blocks;	/* total data blocks in file system */
+ 	uint64_t	f_bfree;	/* free blocks in fs */
+ 	uint64_t	f_bavail;	/* free blocks avail to non-superuser */
++	uint64_t	f_bused;	/* used blocks */
+ 	uint64_t	f_files;	/* total file nodes in file system */
+ 	uint64_t	f_ffree;	/* free file nodes in fs */
+ };
+@@ -161,7 +168,6 @@ struct user_webdav_args
+ 	user_addr_t pa_socket_name;					/* Socket to server name */
+ 	user_addr_t pa_vol_name;					/* volume name */
+ 	u_int32_t pa_flags;							/* flag bits for mount */
+-	u_int32_t pa_server_ident;					/* identifies some (not all) types of servers we are connected to */
+ 	opaque_id pa_root_id;						/* root opaque_id */
+ 	webdav_ino_t pa_root_fileid;				/* root fileid */
+ 	off_t pa_dir_size;							/* size of directories */
+@@ -178,13 +184,12 @@ struct user_webdav_args
+ 
+ struct webdav_args
+ {
+-	char *pa_mntfromname;						/* mntfromname */
++	user32_addr_t pa_mntfromname;					/* mntfromname */
+ 	int	pa_version;								/* argument struct version */
+ 	int pa_socket_namelen;						/* Socket to server name length */
+-	struct sockaddr *pa_socket_name;			/* Socket to server name */
+-	char *pa_vol_name;							/* volume name */
++	user32_addr_t pa_socket_name;			/* Socket to server name */
++	user32_addr_t pa_vol_name;						/* volume name */
+ 	u_int32_t pa_flags;							/* flag bits for mount */
+-	u_int32_t pa_server_ident;					/* identifies some (not all) types of servers we are connected to */
+ 	opaque_id pa_root_id;						/* root opaque_id */
+ 	webdav_ino_t pa_root_fileid;				/* root fileid */
+ 	off_t pa_dir_size;							/* size of directories */
+@@ -225,20 +230,28 @@ struct webdav_request_lookup
+ 	char			name[];				/* filename to find */
+ };
+ 
++/* a time in the kernel's nodes */
+ struct webdav_timespec64
+ {
+ 	uint64_t	tv_sec;
+ 	uint64_t	tv_nsec;
+ };
+ 
++/* a time in a message */
++struct webdav_timespec32
++{
++	int32_t		tv_sec;
++	int32_t		tv_nsec;
++};
++
+ struct webdav_reply_lookup
+ {
+ 	opaque_id		obj_id;				/* opaque_id of object corresponding to name */
+ 	webdav_ino_t	obj_fileid;			/* object's file ID number */
+ 	webdav_filetype_t obj_type;			/* WEBDAV_FILE_TYPE or WEBDAV_DIR_TYPE */
+-	struct webdav_timespec64 obj_atime;		/* time of last access */
+-	struct webdav_timespec64 obj_mtime;		/* time of last data modification */
+-	struct webdav_timespec64 obj_ctime;		/* time of last file status change */
++	struct webdav_timespec32 obj_atime;		/* time of last access */
++	struct webdav_timespec32 obj_mtime;		/* time of last data modification */
++	struct webdav_timespec32 obj_ctime;		/* time of last file status change */
+ 	off_t			obj_filesize;		/* filesize of object */
+ };	
+ 
+@@ -299,6 +312,7 @@ struct webdav_reply_close
+ {
+ };
+ 
++/* 10.5's struct stat */
+ struct webdav_stat {
+ 	dev_t	 	st_dev;		/* [XSI] ID of device containing file */
+ 	webdav_ino_t st_ino;	/* [XSI] File serial number */
+@@ -307,14 +321,16 @@ struct webdav_stat {
+ 	uid_t		st_uid;		/* [XSI] User ID of the file */
+ 	gid_t		st_gid;		/* [XSI] Group ID of the file */
+ 	dev_t		st_rdev;	/* [XSI] Device ID */
+-	struct	webdav_timespec64 st_atimespec;	/* time of last access */
+-	struct	webdav_timespec64 st_mtimespec;	/* time of last data modification */
+-	struct	webdav_timespec64 st_ctimespec;	/* time of last status change */
++	struct	webdav_timespec32 st_atimespec;	/* time of last access */
++	struct	webdav_timespec32 st_mtimespec;	/* time of last data modification */
++	struct	webdav_timespec32 st_ctimespec;	/* time of last status change */
+ 	off_t		st_size;	/* [XSI] file size, in bytes */
+ 	blkcnt_t	st_blocks;	/* [XSI] blocks allocated for file */
+ 	blksize_t	st_blksize;	/* [XSI] optimal blocksize for I/O */
+ 	uint32_t	st_flags;	/* user defined flags for file */
+ 	uint32_t	st_gen;		/* file generation number */
++	int32_t		st_lspare;
++	int64_t		st_qspare[2];
+ };
+ 
+ /* WEBDAV_GETATTR */
+@@ -347,7 +363,7 @@ struct webdav_request_read
+ 	struct webdav_cred pcr;				/* user and groups */
+ 	opaque_id		obj_id;				/* opaque_id of file object */
+ 	off_t			offset;				/* position within the file object at which the read is to begin */
+-	uint64_t		count;				/* number of bytes of data to be read (limited to WEBDAV_MAX_IO_BUFFER_SIZE (8000-bytes)) */
++	uint32_t		count;				/* number of bytes of data to be read (limited to WEBDAV_MAX_IO_BUFFER_SIZE (8000-bytes)) */
+ };
+ 
+ struct webdav_reply_read
+@@ -360,13 +376,13 @@ struct webdav_request_write
+ 	struct webdav_cred pcr;				/* user and groups */
+ 	opaque_id		obj_id;				/* opaque_id of file object */
+ 	off_t			offset;				/* position within the file object at which the write is to begin */
+-	uint64_t		count;				/* number of bytes of data to be written (limited to WEBDAV_MAX_IO_BUFFER_SIZE (8000-bytes)) */
++	uint32_t		count;				/* number of bytes of data to be written (limited to WEBDAV_MAX_IO_BUFFER_SIZE (8000-bytes)) */
+ 	char			data[];				/* data to be written to the file object */
+ };
+ 
+ struct webdav_reply_write
+ {
+-	uint64_t		count;				/* number of bytes of data written to the file */
++	uint32_t		count;				/* number of bytes of data written to the file */
+ };
+ 
+ /* WEBDAV_FSYNC */
+@@ -432,14 +448,28 @@ struct webdav_reply_readdir
+ 
+ /* WEBDAV_STATFS */
+ 
++/* 10.5's struct statfs */
+ struct webdav_statfs {
+-	uint64_t	f_bsize;		/* fundamental file system block size */
+-	uint64_t	f_iosize;		/* optimal transfer block size */
+-	uint64_t	f_blocks;		/* total data blocks in file system */
+-	uint64_t	f_bfree;		/* free blocks in fs */
+-	uint64_t	f_bavail;		/* free blocks avail to non-superuser */
+-	uint64_t	f_files;		/* total file nodes in file system */
+-	uint64_t	f_ffree;		/* free file nodes in fs */
++	int16_t		f_otype;
++	int16_t		f_oflags;
++	uint32_t	f_bsize;		/* fundamental file system block size */
++	uint32_t	f_iosize;		/* optimal transfer block size */
++	uint32_t	f_blocks;		/* total data blocks in file system */
++	uint32_t	f_bfree;		/* free blocks in fs */
++	uint32_t	f_bavail;		/* free blocks avail to non-superuser */
++	uint32_t	f_files;		/* total file nodes in file system */
++	uint32_t	f_ffree;		/* free file nodes in fs */
++	int32_t		f_fsid[2];
++	uint32_t	f_owner;
++	int16_t		f_reserved1;
++	int16_t		f_type;
++	int32_t		f_flags;
++	int32_t		f_reserved2[2];
++	char		f_fstypename[15];
++	char		f_mntonname[90];
++	char		f_mntfromname[90];
++	char		f_reserved3;
++	int32_t		f_reserved4[4];
+ };
+ 
+ struct webdav_request_statfs
+@@ -484,14 +514,14 @@ struct webdav_request_writeseq
+ 	struct webdav_cred pcr;				/* user and groups */
+ 	opaque_id		obj_id;				/* opaque_id of file object */
+ 	off_t			offset;				/* position within the file object at which the write is to begin */
+-	off_t			count;				/* number of bytes of data to be written (limited to WEBDAV_MAX_IO_BUFFER_SIZE (8000-bytes)) */
+-	uint64_t		file_len;			/* length of the file after all sequential writes are done */
++	uint32_t		count;				/* number of bytes of data to be written (limited to WEBDAV_MAX_IO_BUFFER_SIZE (8000-bytes)) */
++	uint32_t		file_len;			/* length of the file after all sequential writes are done */
+ 	uint32_t		is_retry;			/* non-zero indicates this request is a retry due to an EPIPE */
+ };
+ 
+ struct webdav_reply_writeseq
+ {
+-	uint64_t		count;				/* number of bytes of data written to the file */
++	uint32_t		count;				/* number of bytes of data written to the file */
+ };
+ 
+ union webdav_request
+@@ -534,6 +564,8 @@ union webdav_reply
+ 	struct webdav_reply_writeseq	writeseq;
+ };
+ 
++#pragma pack()
++
+ #define UNKNOWNUID ((uid_t)99)
+ 
+ /*
+@@ -582,7 +614,6 @@ struct WebdavWriteSequential {
+ 		uint64_t file_len;
+ };
+ 
+-#pragma options align=reset
+ 
+ #define WEBDAVIOC_WRITE_SEQUENTIAL	_IOW('z', 19, struct WebdavWriteSequential)
+ #define WEBDAV_WRITE_SEQUENTIAL		IOCBASECMD(WEBDAVIOC_WRITE_SEQUENTIAL)
+--- a/kext/webdav_utils.c
++++ b/kext/webdav_utils.c
+@@ -71,4 +71,22 @@ void webdav_timespec64_to_timespec(struct webdav_timespec64 wts, struct timespec
+ 	ts->tv_sec = (uint32_t)wts.tv_sec;
+ 	ts->tv_nsec = (uint32_t)wts.tv_nsec;	
+ #endif
+-}
+\ No newline at end of file
++}
++
++struct webdav_timespec64 webdav_time_from_message(struct webdav_timespec32 ts)
++{
++	struct webdav_timespec64 wts;
++
++	wts.tv_sec = ts.tv_sec;
++	wts.tv_nsec = ts.tv_nsec;
++	return (wts);
++}
++
++struct webdav_timespec32 webdav_time_for_message(struct webdav_timespec64 wts)
++{
++	struct webdav_timespec32 ts;
++
++	ts.tv_sec = (int32_t)wts.tv_sec;
++	ts.tv_nsec = (int32_t)wts.tv_nsec;
++	return (ts);
++}
+--- a/kext/webdav_utils.h
++++ b/kext/webdav_utils.h
+@@ -36,5 +36,8 @@ void webdav_unlock(struct webdavnode *pt);
+ void timespec_to_webdav_timespec64(struct timespec ts, struct webdav_timespec64 *wts);
+ // convert webdav_timespec64 to standard timespec
+ void webdav_timespec64_to_timespec(struct webdav_timespec64 wts, struct timespec *ts);
++// convert the time of a message to that of a node, and back
++struct webdav_timespec64 webdav_time_from_message(struct webdav_timespec32 ts);
++struct webdav_timespec32 webdav_time_for_message(struct webdav_timespec64 ts);
+ 
+ #endif
+\ No newline at end of file
+--- a/kext/webdav_vfsops.c
++++ b/kext/webdav_vfsops.c
+@@ -258,7 +258,6 @@ static int webdav_mount(struct mount *mp, vnode_t devvp, user_addr_t data, vfs_c
+ 		args.pa_socket_name			= CAST_USER_ADDR_T(args_32.pa_socket_name);
+ 		args.pa_vol_name			= CAST_USER_ADDR_T(args_32.pa_vol_name);
+ 		args.pa_flags				= args_32.pa_flags;
+-		args.pa_server_ident		= args_32.pa_server_ident;
+ 		args.pa_root_id				= args_32.pa_root_id;
+ 		args.pa_root_fileid			= args_32.pa_root_fileid;
+ 		args.pa_dir_size			= args_32.pa_dir_size;
+@@ -305,7 +304,7 @@ static int webdav_mount(struct mount *mp, vnode_t devvp, user_addr_t data, vfs_c
+ 		fmp->pm_status |= WEBDAV_MOUNT_SECURECONNECTION;
+ 	}
+ 	
+-	fmp->pm_server_ident = args.pa_server_ident;
++	fmp->pm_server_ident = 0;	/* 10.5's mount_webdav does not say which server it is */
+ 	
+ 	fmp->pm_mountp = mp;
+ 	
+@@ -881,7 +880,7 @@ static int webdav_sysctl(int *name, u_int namelen, user_addr_t oldp, size_t *old
+ 	#pragma unused(oldlenp, newp)
+ 	int error;
+ 	struct sysctl_req *req;
+-	struct vfsidctl vc;
++	struct user32_vfsidctl vc;
+ 	struct user_vfsidctl user_vc;
+ 	struct mount *mp;
+ 	struct webdavmount *fmp;
+--- a/kext/webdav_vnops.c
++++ b/kext/webdav_vnops.c
+@@ -749,11 +749,11 @@ static int webdav_getattr_common(vnode_t vp, struct vnode_attr *vap, vfs_context
+ 				/* use the server times if they were returned (if the getlastmodified
+ 				 * property isn't returned by the server, reply_getattr.obj_attr.va_atime will be 0)
+ 				 */
+-				webdav_timespec64_to_timespec(reply_getattr.obj_attr.st_atimespec, &ts);
++				webdav_timespec64_to_timespec(webdav_time_from_message(reply_getattr.obj_attr.st_atimespec), &ts);
+ 				VATTR_RETURN(vap, va_access_time, ts);
+-				webdav_timespec64_to_timespec(reply_getattr.obj_attr.st_mtimespec, &ts);
++				webdav_timespec64_to_timespec(webdav_time_from_message(reply_getattr.obj_attr.st_mtimespec), &ts);
+ 				VATTR_RETURN(vap, va_modify_time, ts);
+-				webdav_timespec64_to_timespec(reply_getattr.obj_attr.st_ctimespec, &ts);
++				webdav_timespec64_to_timespec(webdav_time_from_message(reply_getattr.obj_attr.st_ctimespec), &ts);
+ 				VATTR_RETURN(vap, va_change_time, ts);
+ 			}
+ 			else
+@@ -1072,9 +1072,9 @@ static int webdav_vnop_lookup(struct vnop_lookup_args *ap)
+ 					reply_lookup.obj_id = pt->pt_obj_id;
+ 					reply_lookup.obj_fileid = pt->pt_fileid;
+ 					reply_lookup.obj_type = WEBDAV_DIR_TYPE;
+-					reply_lookup.obj_atime = pt->pt_atime;
+-					reply_lookup.obj_mtime = pt->pt_mtime;
+-					reply_lookup.obj_ctime = pt-> pt_ctime;
++					reply_lookup.obj_atime = webdav_time_for_message(pt->pt_atime);
++					reply_lookup.obj_mtime = webdav_time_for_message(pt->pt_mtime);
++					reply_lookup.obj_ctime = webdav_time_for_message(pt->pt_ctime);
+ 					reply_lookup.obj_filesize = pt->pt_filesize;
+ 				}
+ 				else
+@@ -1187,7 +1187,8 @@ static int webdav_vnop_lookup(struct vnop_lookup_args *ap)
+ 					
+ 					error = webdav_get(vnode_mount(dvp), dvp, 0, cnp, reply_lookup.obj_id, reply_lookup.obj_fileid,
+ 						(reply_lookup.obj_type == WEBDAV_FILE_TYPE) ? VREG : VDIR,
+-						reply_lookup.obj_atime, reply_lookup.obj_mtime, reply_lookup.obj_ctime,
++						webdav_time_from_message(reply_lookup.obj_atime), webdav_time_from_message(reply_lookup.obj_mtime),
++						webdav_time_from_message(reply_lookup.obj_ctime),
+ 						reply_lookup.obj_filesize, vpp);
+ 						
+ 					if ( error == 0)
+@@ -4328,6 +4329,9 @@ static int webdav_vnop_ioctl(struct vnop_ioctl_args *ap)
+ 				printf("KWRITESEQ: webdav_ioctl: pt_opencount_write too high: %u\n", pt->pt_opencount_write);
+ #endif
+ 				error = EBUSY;
++			} else if (wrseq_ptr->file_len > UINT32_MAX) {
++				/* the message has 32 bits for the length; the file is written as without this mode */
++				error = ENOTSUP;
+ 			} else {
+ #if DEBUG
+ 				printf("KWRITESEQ: webdav_ioctl: writesequential mode enabled, file_len %llu\n", wrseq_ptr->file_len);
