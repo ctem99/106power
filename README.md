@@ -273,7 +273,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p20-xnu` | The 64-bit kernel: patches for xnu-1504.15.3, `build.sh`, and `drivers.sh`, which builds and packs its kernel extensions |
 | `src/p20-kextd` | `kextd`, `kextload`, `kextunload` and `kextstat` for Leopard on the 64-bit kernel, and two reports of System Profiler |
 | `src/p6-gdb` | gdb commands for 32-bit and 64-bit xnu: function names, back trace, panic, registers. `trace.sh`: the last functions that a kernel ran, and the functions that it reached |
-| `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller. `PowerNVPower` restarts the machine and switches it off. `AppleMacRISC4PE` is Apple's platform driver with patches for POWER8. `PowerNVAHCI` drives AHCI disks. For the 64-bit kernel: Apple's driver families and file systems, built from their source with patches, and an own `DiskImages` |
+| `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller. `PowerNVPower` restarts the machine and switches it off. `AppleMacRISC4PE` is Apple's platform driver with patches for POWER8. `PowerNVAHCI` drives AHCI disks. For the 64-bit kernel: Apple's driver families, file systems and `BootCache`, built from their source with patches, and an own `DiskImages` |
 | `src/p2-kextbuild` | Toolchain and build script for PowerPC kernel extensions |
 | `src/sl-powernv8` | Loader for the trial of the Snow Leopard kernel |
 

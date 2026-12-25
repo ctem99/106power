@@ -1,0 +1,129 @@
+What a 64-bit kernel and a PowerPC need. The kernel's getsectdatafromheader takes a 64-bit header and gives a length of eight bytes. The map
+of an extent's blocks has whole fields of 32 bits: on a big-endian machine a field's first bits stand in its last byte, which lay behind the
+memory of a map of one to three bytes. And of two processors, one that comes into BC_strategy and one that ends the cache, one sees what
+the other wrote; the atomic operations of a PowerPC leave it open.
+
+--- a/kext/kext.c
++++ b/kext/kext.c
+@@ -162,6 +162,7 @@ extern void Debugger(char *);
+ 
+ #include <libkern/libkern.h>
+ #include <libkern/OSAtomic.h>
++#include <libkern/kernel_mach_header.h>
+ 
+ #include <kern/assert.h>
+ #include <kern/host.h>
+@@ -369,7 +370,7 @@ static struct BC_playlist_header *BC_preloaded_playlis
+  */
+ extern kmod_info_t kmod_info;
+ static struct BC_playlist_header *BC_preloaded_playlist;
+-static int	BC_preloaded_playlist_size;
++static unsigned long	BC_preloaded_playlist_size;
+ 
+ static int	BC_check_intersection(struct BC_cache_extent *ce, u_int64_t offset, u_int64_t length);
+ static struct BC_cache_extent *BC_find_extent(u_int64_t offset, u_int64_t length, int contained);
+@@ -429,11 +430,13 @@ int     	ubc_range_op(vnode_t, off_t, off_t, int, int 
+ int     	ubc_range_op(vnode_t, off_t, off_t, int, int *); /* in sys/ubc_internal.h */
+ 
+ /*
+- * Mach-o functions.
++ * What this processor wrote is seen by the others before it reads anything
++ * after this.  A caller of BC_strategy counts itself and then looks whether
++ * the cache is active; the one that ends the cache clears that flag and then
++ * looks at the count.  One of the two has to see what the other wrote, and
++ * the atomic operations of a PowerPC do not order a write before a later read.
+  */
+-#define MACH_KERNEL 1
+-#include <mach-o/loader.h>
+-extern void *getsectdatafromheader(struct mach_header *, char *, char *, int *);
++#define BC_BARRIER()	__asm__ volatile("sync" : : : "memory")
+ 
+ /*
+  * Set or clear a flag atomically and return the previous value of that bit.
+@@ -655,7 +658,7 @@ BC_next_valid_range(struct BC_cache_extent *ce, uint32
+ 	int found = 0;
+ 
+ 	maxblks = (int) howmany(ce->ce_length, BC_cache->c_blocksize);
+-	i = CB_BYTE_TO_BLOCK(fromoffset);
++	i = (int) CB_BYTE_TO_BLOCK(fromoffset);
+ 	/* scan for the next range of valid blocks in the extent */
+ 	for (; i < maxblks; i++) {
+ 		if (CB_BLOCK_PRESENT(ce, i)) {
+@@ -671,9 +674,9 @@ BC_next_valid_range(struct BC_cache_extent *ce, uint32
+ 
+ 	if (found) {
+ 		/* found a valid range, so convert to (page, offset, length) */
+-		*nextpage = CB_BLOCK_TO_PAGE(nextblk);
+-		*nextoffset = CB_BLOCK_TO_BYTE(nextblk) % PAGE_SIZE;
+-		*nextlength = MIN(CB_BLOCK_TO_BYTE(found), BC_cache->c_maxread);
++		*nextpage = (uint32_t) CB_BLOCK_TO_PAGE(nextblk);
++		*nextoffset = (uint32_t) (CB_BLOCK_TO_BYTE(nextblk) % PAGE_SIZE);
++		*nextlength = (uint32_t) MIN(CB_BLOCK_TO_BYTE(found), BC_cache->c_maxread);
+ 	} else {
+ 		*nextpage = -1;
+ 	}
+@@ -1022,6 +1025,7 @@ BC_strategy(struct buf *bp)
+ 	 * when we sleep, we track the number of strategy calls active.
+ 	 */
+ 	OSAddAtomic(1, &BC_cache->c_strategycalls);
++	BC_BARRIER();
+ 	BC_ADD_STAT(strategy_calls, 1);
+ 
+ 	/*
+@@ -1348,6 +1352,7 @@ BC_terminate_cache(void)
+ 		debug("cannot terminate cache when not active");
+ 		return(ENXIO);
+ 	}
++	BC_BARRIER();
+ 
+ 	debug("terminating cache...");
+ 
+@@ -1456,8 +1461,9 @@ BC_setup_extent(struct BC_cache_extent *ce, struct BC_
+ 	ce->ce_flags &= ~CE_BATCH_MASK;
+ #endif
+ 	ce->ce_cacheoffset = 0;
++	/* whole fields: on a big-endian machine a field's first bits are in its last byte */
+ 	ce->ce_blockmap = _MALLOC(
+-			howmany(numblocks, (CB_MAPFIELDBITS / CB_MAPFIELDBYTES)),
++			howmany(numblocks, CB_MAPFIELDBITS) * CB_MAPFIELDBYTES,
+ 			M_TEMP, M_WAITOK | M_ZERO);
+ 	if (!ce->ce_blockmap)
+ 		return 0;
+@@ -2247,8 +2253,8 @@ BC_load(void)
+ void
+ BC_load(void)
+ {
+-	struct mach_header	*mh;
+-	long			xsize;
++	kernel_mach_header_t	*mh;
++	unsigned long		xsize;
+ 	int			has64bitness, error;
+ 	size_t			sysctlsize = sizeof(int);
+ 	char			*plsection = "playlist";
+@@ -2268,7 +2274,7 @@ BC_load(void)
+ 		message("incompatible kmod_info versions");
+ 		return;
+ 	}
+-	mh = (struct mach_header *)kmod_info.address;
++	mh = (kernel_mach_header_t *)kmod_info.address;
+ 
+ 	/*
+ 	 * If booting on a 32-bit only machine, use the "playlist32" section.
+@@ -2281,7 +2287,7 @@ BC_load(void)
+ 	}
+ 	BC_preloaded_playlist = getsectdatafromheader(mh, "BootCache", 
+ 			plsection, &BC_preloaded_playlist_size);
+-	debug("preload section %s: %d @ %p", 
++	debug("preload section %s: %lu @ %p", 
+ 	      plsection, BC_preloaded_playlist_size, BC_preloaded_playlist);
+ 
+ 	if (BC_preloaded_playlist != NULL) {
+@@ -2297,7 +2303,7 @@ BC_load(void)
+ 		xsize = sizeof(struct BC_playlist_header) + 
+ 			(BC_preloaded_playlist->ph_entries * sizeof(struct BC_playlist_entry));
+ 		if (xsize > BC_preloaded_playlist_size) {
+-			message("preloaded playlist too small (%d, expected at least %ld)",
++			message("preloaded playlist too small (%lu, expected at least %lu)",
+ 				BC_preloaded_playlist_size, xsize);
+ 			return;
+ 		}

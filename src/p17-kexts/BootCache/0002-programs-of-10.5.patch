@@ -1,0 +1,377 @@
+Mac OS X 10.5's BootCacheControl (BootCache-43.12), a 32-bit program. Its command has 20 bytes, not 24, and the kext tells the two by that;
+10.6's program is served as before. In its playlist and history the last field of an entry has four bytes, not eight: on a big-endian machine
+the upper half. Its statistics have times where 10.6 has milliseconds, and the time that readers waited, which 10.6 does not count. A
+program that reads kern.BootCache without a command, as sysctl -a does, is refused; before, what the stack held was taken for one.
+
+--- a/kext/BootCache.h
++++ b/kext/BootCache.h
+@@ -155,6 +155,68 @@ struct BC_statistics {
+ };
+ 
+ 
++#ifdef KERNEL
++/*
++ * The command and the statistics of Mac OS X 10.5's BootCacheControl
++ * (BootCache-43.12), a 32-bit program.  Its command has another size than the
++ * one above, by which the two are told apart.  Its playlist and history
++ * entries differ from those above in the last field only: 4 bytes, pce_batch
++ * and he_flags, and 4 unused ones behind them.
++ */
++struct BC_command_10_5 {
++	int	bc_magic;
++	int	bc_opcode;
++	int	bc_param;
++	u_int32_t bc_data;		/* a pointer */
++	u_int32_t bc_length;
++};
++#define BC_FROM_10_5(field)	((field) >> 32)
++#define BC_TO_10_5(field)	((u_int64_t)(field) << 32)
++
++struct BC_statistics_10_5 {
++	/* device */
++	u_int	ss_blocksize;
++
++	/* readahead */
++	u_int	ss_initiated_reads;
++	u_int	ss_read_blocks;
++	u_int	ss_read_errors;
++	u_int	ss_error_discards;
++	u_int	ss_batch_size[STAT_BATCHMAX+1];
++	struct user32_timeval ss_batch_time[STAT_BATCHMAX+1];	/* time prefetch stopped, behind that of its start */
++	struct user32_timeval ss_cache_stop;	/* time cache stopped */
++	struct user32_timeval ss_wait_time;	/* total time spent blocked for blocks */
++
++	/* inbound strategy calls */
++	u_int	ss_strategy_calls;
++	u_int	ss_strategy_nonread;
++	u_int	ss_strategy_bypassed;
++	u_int	ss_strategy_bypass_active;
++	u_int	ss_strategy_blocked;
++	u_int	ss_strategy_stolen;
++	u_int	ss_strategy_duringio;
++
++	/* extents */
++	u_int	ss_total_extents;
++	u_int	ss_extent_lookups;
++	u_int	ss_extent_hits;
++	u_int	ss_hit_blkmissing;
++
++	/* block/page activity */
++	u_int	ss_requested_blocks;
++	u_int	ss_hit_blocks;
++	u_int	ss_write_discards;
++	u_int	ss_spurious_blocks;
++	u_int	ss_spurious_pages;	/* 10.5's kext does not count them either */
++
++	/* history activity */
++	u_int	ss_history_clusters;
++
++	/* current status */
++	u_int	ss_cache_flags;
++};
++#endif
++
+ #ifndef KERNEL
+ /*
+  * Support library functions.
+--- a/kext/kext.c
++++ b/kext/kext.c
+@@ -281,6 +281,11 @@ struct BC_cache_control {
+ 	struct timeval c_endtime;
+ 	struct timeval c_loadtime;
+ 
++	/* the times of 10.5's statistics */
++	struct timeval c_batch_time[STAT_BATCHMAX+1];
++	struct timeval c_stoptime;
++	SInt32		c_wait_msec;
++
+ #ifdef READ_HISTORY_BUFFER
+ 	int		c_rhistory_idx;
+ 	struct BC_read_history_entry *c_rhistory;
+@@ -387,12 +392,13 @@ static void	BC_teardown_extent(struct BC_cache_extent 
+ 		uint32_t *nextpage, uint32_t *nextoffset, uint32_t *nextlength);
+ static u_int64_t BC_setup_extent(struct BC_cache_extent *ce, struct BC_playlist_entry *pce);
+ static void	BC_teardown_extent(struct BC_cache_extent *ce);
+-static int	BC_copyin_playlist(size_t length, user_addr_t uptr);
+-static int	BC_init_cache(size_t length, user_addr_t uptr, u_int64_t blocksize);
++static int	BC_copyin_playlist(size_t length, user_addr_t uptr, int is10_5);
++static int	BC_init_cache(size_t length, user_addr_t uptr, u_int64_t blocksize, int is10_5);
+ static void	BC_timeout_cache(void *);
+ static void	BC_add_history(u_int64_t offset, u_int64_t length, int flags);
+ static int	BC_size_history(void);
+-static int	BC_copyout_history(user_addr_t uptr);
++static int	BC_copyout_history(user_addr_t uptr, int is10_5);
++static int	BC_copyout_statistics_10_5(user_addr_t uptr);
+ static void	BC_discard_history(void);
+ static void	BC_auto_start(void);
+ 
+@@ -868,6 +874,7 @@ BC_reader_thread(void *param0, wait_result_t param1)
+ 		}
+ 		/* Measure times for the first 4 batches separately */
+ 		microtime(&batchend);
++		BC_cache->c_batch_time[MIN(batch + 1, STAT_BATCHMAX)] = batchend;
+ 		timersub(&batchend, &batchstart, &batchend);
+ 		BC_cache->c_stats.ss_batch_time[MIN(batch, STAT_BATCHMAX)] = 
+ 			(u_int) batchend.tv_sec * 1000 + 
+@@ -881,6 +888,8 @@ out:
+ 	}
+ 
+ out:
++	microtime(&BC_cache->c_batch_time[STAT_BATCHMAX]);
++
+ 	/*
+ 	 * If ce != NULL we have bailed out, but we cannot free memory beyond
+ 	 * the bailout point as it may have been read in a previous batch and 
+@@ -997,6 +1006,7 @@ BC_strategy(struct buf *bp)
+ 	uio_t uio = NULL;
+ 	int base, nblk, retry, bcount, resid, discards;
+ 	struct timespec timeout;
++	struct timeval blocked, now;
+ 	daddr64_t blkno;
+ 	caddr_t p;
+ 	off_t offset;
+@@ -1075,11 +1085,20 @@ BC_strategy(struct buf *bp)
+ 		}
+ 
+ 		/* account for blocked callers */
++		if (retry == 0)
++			microtime(&blocked);
+ 		if (retry == 1)
+ 			BC_ADD_STAT(strategy_blocked, 1);
+ 		
+ 		/* not ready, sleep */
+ 		msleep(ce, &ce->ce_lock, PRIBIO, "BC_strategy", &timeout);
++	}
++
++	/* record the time we spent blocked */
++	if (retry > 0) {
++		microtime(&now);
++		timersub(&now, &blocked, &now);
++		OSAddAtomic((SInt32) (now.tv_sec * 1000 + now.tv_usec / 1000), &BC_cache->c_wait_msec);
+ 	}
+ 
+ 	/*
+@@ -1427,6 +1446,7 @@ BC_terminate_history(void)
+ 
+ 	/* record stop time */
+ 	microtime(&BC_cache->c_endtime);
++	BC_cache->c_stoptime = BC_cache->c_endtime;
+ 	timersub(&BC_cache->c_endtime,
+ 			&BC_cache->c_starttime,
+ 			&BC_cache->c_endtime);
+@@ -1488,7 +1508,7 @@ static int
+  * was preloaded.   
+  */
+ static int
+-BC_copyin_playlist(size_t length, user_addr_t uptr)
++BC_copyin_playlist(size_t length, user_addr_t uptr, int is10_5)
+ {
+ 	struct BC_playlist_entry *pce;
+ 	struct BC_cache_extent *ce;
+@@ -1554,6 +1574,8 @@ BC_copyin_playlist(size_t length, user_addr_t uptr)
+ 
+ 			/* unpack into our array */
+ 			for (idx = 0; idx < actual; idx++) {
++				if (is10_5)
++					pce[idx].pce_batch = BC_FROM_10_5(pce[idx].pce_batch);
+ 				esize = BC_setup_extent(ce + idx, pce + idx);
+ 				if (esize == 0) {
+ 					error = ENOMEM;
+@@ -1638,7 +1660,7 @@ static int
+  * find and attach to our block device.
+  */
+ static int
+-BC_init_cache(size_t length, user_addr_t uptr, u_int64_t blocksize)
++BC_init_cache(size_t length, user_addr_t uptr, u_int64_t blocksize, int is10_5)
+ {
+ 	u_int32_t blksize;
+ 	u_int64_t blkcount;
+@@ -1747,7 +1769,7 @@ BC_init_cache(size_t length, user_addr_t uptr, u_int64
+ 			    (unsigned long)blocksize, (unsigned long)BC_cache->c_blocksize);
+ 			return(EINVAL);
+ 		}
+-		if ((error = BC_copyin_playlist(length, uptr)) != 0) {
++		if ((error = BC_copyin_playlist(length, uptr, is10_5)) != 0) {
+ 			message("can't load playlist");
+ 			return(error);
+ 		}
+@@ -1756,6 +1778,7 @@ BC_init_cache(size_t length, user_addr_t uptr, u_int64
+ 	}
+ 
+ 	microtime(&BC_cache->c_starttime);
++	BC_cache->c_batch_time[0] = BC_cache->c_starttime;
+ #ifndef NO_HISTORY
+ # ifdef STATIC_HISTORY
+ 	/* initialise the history buffer */
+@@ -1938,12 +1961,15 @@ BC_size_history(void)
+  *
+  * Note that the cache must be shut down before calling this function in
+  * order to avoid a race around the entry count/buffer size.
++ *
++ * For 10.5 the entries are changed where they are: the list is discarded
++ * after this.
+  */
+ static int
+-BC_copyout_history(user_addr_t uptr)
++BC_copyout_history(user_addr_t uptr, int is10_5)
+ {
+ 	struct BC_history_cluster *hc, *ohc;
+-	int error, nentries;
++	int error, nentries, idx;
+ 
+ 	assert(uptr != 0);
+ 
+@@ -1964,6 +1990,11 @@ BC_copyout_history(user_addr_t uptr)
+ 			hc = hc->hc_link;
+ 		ohc = hc;
+ 
++		if (is10_5) {
++			for (idx = 0; idx < hc->hc_entries; idx++)
++				hc->hc_data[idx].he_flags = BC_TO_10_5(hc->hc_data[idx].he_flags);
++		}
++
+ 		/* copy the cluster out */
+ 		if ((error = copyout(hc->hc_data, uptr,
+ 			 hc->hc_entries * sizeof(struct BC_history_entry))) != 0)
+@@ -1975,6 +2006,51 @@ BC_copyout_history(user_addr_t uptr)
+ 			break;
+ 	}
+         return(0);
++}
++
++/*
++ * Copy out the statistics as 10.5 has them.
++ */
++static int
++BC_copyout_statistics_10_5(user_addr_t uptr)
++{
++	const struct BC_statistics *ss = &BC_cache->c_stats;
++	struct BC_statistics_10_5 old;
++	int batch;
++
++	bzero(&old, sizeof(old));
++	old.ss_blocksize = ss->ss_blocksize;
++	old.ss_initiated_reads = ss->ss_initiated_reads;
++	old.ss_read_blocks = ss->ss_read_blocks;
++	old.ss_read_errors = ss->ss_read_errors;
++	old.ss_error_discards = ss->ss_error_discards;
++	for (batch = 0; batch <= STAT_BATCHMAX; batch++) {
++		old.ss_batch_size[batch] = ss->ss_batch_size[batch];
++		old.ss_batch_time[batch].tv_sec = (user32_time_t) BC_cache->c_batch_time[batch].tv_sec;
++		old.ss_batch_time[batch].tv_usec = BC_cache->c_batch_time[batch].tv_usec;
++	}
++	old.ss_cache_stop.tv_sec = (user32_time_t) BC_cache->c_stoptime.tv_sec;
++	old.ss_cache_stop.tv_usec = BC_cache->c_stoptime.tv_usec;
++	old.ss_wait_time.tv_sec = BC_cache->c_wait_msec / 1000;
++	old.ss_wait_time.tv_usec = BC_cache->c_wait_msec % 1000 * 1000;
++	old.ss_strategy_calls = ss->ss_strategy_calls;
++	old.ss_strategy_nonread = ss->ss_strategy_nonread;
++	old.ss_strategy_bypassed = ss->ss_strategy_bypassed;
++	old.ss_strategy_bypass_active = ss->ss_strategy_bypass_active;
++	old.ss_strategy_blocked = ss->ss_strategy_blocked;
++	old.ss_strategy_stolen = ss->ss_strategy_stolen;
++	old.ss_strategy_duringio = ss->ss_strategy_duringio;
++	old.ss_total_extents = ss->ss_total_extents;
++	old.ss_extent_lookups = ss->ss_extent_lookups;
++	old.ss_extent_hits = ss->ss_extent_hits;
++	old.ss_hit_blkmissing = ss->ss_hit_blkmissing;
++	old.ss_requested_blocks = ss->ss_requested_blocks;
++	old.ss_hit_blocks = ss->ss_hit_blocks;
++	old.ss_write_discards = ss->ss_write_discards;
++	old.ss_spurious_blocks = ss->ss_spurious_blocks;
++	old.ss_history_clusters = ss->ss_history_clusters;
++	old.ss_cache_flags = ss->ss_cache_flags;
++	return(copyout(&old, uptr, sizeof(old)));
+ }
+ 
+ /*
+@@ -2003,7 +2079,7 @@ BC_auto_start(void)
+ 	/* initialise the cache */
+ 	error = BC_init_cache(BC_preloaded_playlist->ph_entries * sizeof(struct BC_playlist_entry), 
+ 			      CAST_USER_ADDR_T((uintptr_t)BC_preloaded_playlist + sizeof(struct BC_playlist_header)), 
+-			      BC_preloaded_playlist->ph_blocksize);
++			      BC_preloaded_playlist->ph_blocksize, 0);
+ 	if (error != 0)
+ 		debug("BootCache autostart failed: %d", error);
+ }
+@@ -2038,10 +2114,26 @@ BC_sysctl SYSCTL_HANDLER_ARGS
+ BC_sysctl SYSCTL_HANDLER_ARGS
+ {
+ 	struct BC_command bc;
+-	int error;
++	struct BC_command_10_5 old;
++	int error, is10_5;
++
++	/* without a command, from a program that only reads, there is no magic */
++	bzero(&bc, sizeof(bc));
++	bzero(&old, sizeof(old));
+ 
+ 	/* get the commande structure and validate */
+-	if ((error = SYSCTL_IN(req, &bc, sizeof(bc))) != 0) {
++	is10_5 = (req->newlen == sizeof(old));
++	if (is10_5) {
++		error = SYSCTL_IN(req, &old, sizeof(old));
++		bc.bc_magic = old.bc_magic;
++		bc.bc_opcode = old.bc_opcode;
++		bc.bc_param = old.bc_param;
++		bc.bc_length = old.bc_length;
++		bc.bc_data = old.bc_data;
++	} else {
++		error = SYSCTL_IN(req, &bc, sizeof(bc));
++	}
++	if (error != 0) {
+ 		debug("couldn't get command");
+ 		return(error);
+ 	}
+@@ -2057,7 +2149,7 @@ BC_sysctl SYSCTL_HANDLER_ARGS
+ 			break;
+ 		}
+ 		debug("BC_OP_START(%d)", bc.bc_length);
+-		error = BC_init_cache(bc.bc_length, (user_addr_t) bc.bc_data, (u_int64_t)bc.bc_param);
++		error = BC_init_cache(bc.bc_length, (user_addr_t) bc.bc_data, (u_int64_t)bc.bc_param, is10_5);
+ 		if (error != 0) {
+ 			message("cache init failed");
+ 		} else {
+@@ -2091,7 +2183,13 @@ BC_sysctl SYSCTL_HANDLER_ARGS
+ 		} else {
+ 			bc.bc_length = BC_size_history();
+ 		}
+-		if ((error = SYSCTL_OUT(req, &bc, sizeof(bc))) != 0)
++		if (is10_5) {
++			old.bc_length = bc.bc_length;
++			error = SYSCTL_OUT(req, &old, sizeof(old));
++		} else {
++			error = SYSCTL_OUT(req, &bc, sizeof(bc));
++		}
++		if (error != 0)
+ 			debug("could not return history size");
+ 		UNLOCK_HISTORY();
+ 		break;
+@@ -2107,7 +2205,7 @@ BC_sysctl SYSCTL_HANDLER_ARGS
+ 				UNLOCK_HISTORY();
+ 				break;
+ 			}
+-			if ((error = BC_copyout_history(bc.bc_data)) != 0)
++			if ((error = BC_copyout_history(bc.bc_data, is10_5)) != 0)
+ 				debug("could not copy out history");
+ 			
+ 		}
+@@ -2122,12 +2220,16 @@ BC_sysctl SYSCTL_HANDLER_ARGS
+ 	case BC_OP_STATS:
+ 		debug("BC_OP_STATS");
+ 		/* check buffer size and copy out */
+-		if (bc.bc_length != sizeof(BC_cache->c_stats)) {
++		if (bc.bc_length != (is10_5 ? sizeof(struct BC_statistics_10_5) : sizeof(BC_cache->c_stats))) {
+ 			debug("stats structure wrong size");
+ 			error = ENOMEM;
+ 		} else {
+ 			BC_cache->c_stats.ss_cache_flags = BC_cache->c_flags;
+-			if ((error = copyout(&BC_cache->c_stats, bc.bc_data, bc.bc_length)) != 0)
++			if (is10_5)
++				error = BC_copyout_statistics_10_5(bc.bc_data);
++			else
++				error = copyout(&BC_cache->c_stats, bc.bc_data, bc.bc_length);
++			if (error != 0)
+ 				debug("could not copy out statistics");
+ 		}
+ 		break;
