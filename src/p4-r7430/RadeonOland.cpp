@@ -386,7 +386,11 @@ void org_106power_RadeonOland::dropImage(void)
    address is the one on the card's bus, as the bridge has it. */
 bool org_106power_RadeonOland::pageForCard(void)
 {
+#ifdef __LP64__
     IOMapper *mapper = IOMapper::copyMapperForDevice(card);
+#else
+    IOMapper *mapper = 0;       /* 10.5 has one for all devices, which IODMACommand takes by itself */
+#endif
     IODMACommand::Segment64 piece;
     UInt64 done = 0;
     UInt32 count = 1;
@@ -471,13 +475,14 @@ bool org_106power_RadeonOland::setMode(UInt32 index)
                                   frb_display_align_pitch(list[index].hdisplay, 32), 32, 0);
     if (!result)
         current = index;
-    IOLockUnlock(lock);
-    if (result)
+    else
         say("ERROR: mode %ux%u is not set: %d", list[index].hdisplay, list[index].vdisplay, result);
+    IOLockUnlock(lock);
     return !result;
 }
 
-bool org_106power_RadeonOland::startDisplay(void)
+/* bars: the picture has coloured bars, for a start that ends here */
+bool org_106power_RadeonOland::startDisplay(bool bars)
 {
     struct frb_display *display;
     int result, i;
@@ -506,6 +511,7 @@ bool org_106power_RadeonOland::startDisplay(void)
         return false;
     }
     current = preferred;
+    fill(bars);
     return setMode(preferred);
 }
 
@@ -697,11 +703,10 @@ bool org_106power_RadeonOland::start(IOService *provider)
         } else {
             say("stage 2 without the posting: the card is as it was");
         }
-        if (stage == kStagePosted && wanted >= kStageMode && startDisplay()) {
+        if (stage == kStagePosted && wanted >= kStageMode && startDisplay(wanted == kStageMode)) {
             stage = kStageMode;
             say("stage 3 is done: %ux%u at %u Hz, the screen at 0x%x of the card's memory", list[current].hdisplay,
                 list[current].vdisplay, frb_mode_hz(&list[current]), (unsigned)screen);
-            fill(wanted == kStageMode);
         }
         frb_trace_stop(&library);
         if (stage == kStageMode && wanted >= kStageScreen) {

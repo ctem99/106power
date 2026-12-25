@@ -99,18 +99,16 @@ xmax, ymax and refresh_rate for the monitor's EDID.
  
  #define PCI_VENDOR_ID_ATI   0x1002
  
-@@ -75,6 +94,10 @@
+@@ -75,6 +94,8 @@
  #define   MM_INDEX_MEMORY   0x80000000  /* video memory instead */
  #define PCIE_INDEX          0x0030
  #define PCIE_DATA           0x0034
 +#define PCIE_PORT_INDEX     0x0038
 +#define PCIE_PORT_DATA      0x003c
-+#define SMC_IND_INDEX_0     0x0200
-+#define SMC_IND_DATA_0      0x0204
  #define CG_SPLL_FUNC_CNTL_2 0x0604
  #define   SPLL_CTLREQ_CHG   0x00800000
  #define   SCLK_MUX_UPDATE   0x01000000
-@@ -82,25 +105,136 @@
+@@ -82,25 +103,136 @@
  #define   SPLL_CHG_STATUS   0x00000002
  #define PLL_COMMAND         0x0728  /* a word with bit 0 set is a command */
  #define   PLL_COMMAND_BUSY  0x00000001
@@ -248,7 +246,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
  struct ATIR7430State {
      PCIDevice parent_obj;
  
-@@ -109,87 +243,164 @@
+@@ -109,87 +241,164 @@
      uint32_t regs[REGS_SIZE / 4];
      uint32_t pcie[SPACE_SIZE];
      uint32_t mc_debug[SPACE_SIZE];
@@ -472,7 +470,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
  {
      for (; n--; r++) {
          bitmap_set(map, r->first / step, (r->last - r->first) / step + 1);
-@@ -268,6 +479,11 @@
+@@ -268,6 +477,11 @@
          *at = ~0;
          return index < SPACE_SIZE && test_bit(index, is_modelled_pcie) ?
                 &s->pcie[index] : NULL;
@@ -484,7 +482,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
      case MC_SEQ_IO_DEBUG_DATA:
          index = s->regs[MC_SEQ_IO_DEBUG_INDEX / 4];
          snprintf(name, size, "0x%04X[0x%04X]", addr, index);
-@@ -281,6 +497,145 @@
+@@ -281,6 +495,145 @@
      return test_bit(addr / 4, is_modelled) ? &s->regs[addr / 4] : NULL;
  }
  
@@ -630,7 +628,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
  /* the bits in which the card says how far it is with what it was told */
  static uint32_t card_says(ATIR7430State *s, uint32_t addr, uint32_t value)
  {
-@@ -299,6 +654,57 @@
+@@ -299,6 +652,57 @@
              value |= MPLL_CHG_STATUS;
          }
          break;
@@ -688,7 +686,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
      }
      return value;
  }
-@@ -346,7 +752,40 @@
+@@ -346,7 +750,40 @@
      switch (at) {
      case CG_SPLL_STATUS:
      case GENERIC_I2C_STATUS:
@@ -729,7 +727,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
      case PLL_COMMAND:
          value &= ~PLL_COMMAND_BUSY;     /* done at once */
          break;
-@@ -378,9 +817,318 @@
+@@ -378,9 +815,318 @@
      memset(s->regs, 0, sizeof(s->regs));
      memset(s->pcie, 0, sizeof(s->pcie));
      memset(s->mc_debug, 0, sizeof(s->mc_debug));
@@ -738,8 +736,8 @@ xmax, ymax and refresh_rate for the monitor's EDID.
 +    s->mc_words = 0;
 +    s->aux_at = s->aux_status = 0;
      s->regs[CP_ME_CNTL / 4] = CP_ME_CNTL_HALTED;
- }
- 
++}
++
 +/* ---- the picture ---- */
 +
 +/* where a card's address lies in the video memory, ~0 when BAR 0 has it not */
@@ -781,10 +779,10 @@ xmax, ymax and refresh_rate for the monitor's EDID.
 +        !(r[DIG_BE_CNTL / 4] & DIG_FE0_SELECTED)) {
 +        return "the transmitter is off or has no encoder";
 +    }
-+    lanes = MAKE_64BIT_MASK(0, s->dpcd[DPCD_LANE_COUNT_SET] & 7);
 +    if (!link_is_trained(s)) {
 +        return "the link is not trained";
 +    }
++    lanes = (1 << (s->dpcd[DPCD_LANE_COUNT_SET] & 7)) - 1;
 +    if ((r[DIG_LANE_ENABLE / 4] & lanes) != lanes) {
 +        return "lanes of the link are off";
 +    }
@@ -858,8 +856,8 @@ xmax, ymax and refresh_rate for the monitor's EDID.
 +    c->width = extract32(r[CUR_SIZE / 4], 16, 6) + 1 - c->skip_x;
 +    c->height = extract32(r[CUR_SIZE / 4], 0, 6) + 1 - c->skip_y;
 +    c->on = c->offset != ~0 && c->width > 0 && c->height > 0;
-+}
-+
+ }
+ 
 +/* one word of the surface as the card has it after its swap of bytes */
 +static inline uint32_t surface_word(const uint8_t *from, uint32_t swap)
 +{
@@ -1048,7 +1046,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
  /* ---- the device ---- */
  
  static void ati_r7_430_reset(DeviceState *dev)
-@@ -394,6 +1142,8 @@
+@@ -394,6 +1140,8 @@
          s->regs[MC_VM_FB_LOCATION / 4] = 0xf47ff400;
          s->regs[CP_ME_CNTL / 4] = 0;
      }
@@ -1057,7 +1055,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
      log_line(s, "reset", "bus", 0);
  }
  
-@@ -443,6 +1193,11 @@
+@@ -443,6 +1191,11 @@
      pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_TYPE_64 |
                       PCI_BASE_ADDRESS_MEM_PREFETCH, &s->aperture);
      pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_TYPE_64, &s->mmio);
@@ -1069,7 +1067,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
      if (s->log_name) {
          s->log = fopen(s->log_name, "w");
          if (!s->log) {
-@@ -451,6 +1206,8 @@
+@@ -451,6 +1204,8 @@
          }
          setvbuf(s->log, NULL, _IOLBF, 0);
      }
@@ -1078,7 +1076,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
      return;
  
  fail:
-@@ -461,6 +1218,7 @@
+@@ -461,6 +1216,7 @@
  {
      ATIR7430State *s = ATI_R7_430(dev);
  
@@ -1086,7 +1084,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
      unknown_repeated(s);
      if (s->log) {
          fclose(s->log);
-@@ -471,13 +1229,22 @@
+@@ -471,13 +1227,22 @@
  
  static const VMStateDescription vmstate_ati_r7_430 = {
      .name = TYPE_ATI_R7_430,
@@ -1111,7 +1109,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
          VMSTATE_END_OF_LIST()
      }
  };
-@@ -485,6 +1252,8 @@
+@@ -485,6 +1250,8 @@
  static const Property ati_r7_430_properties[] = {
      DEFINE_PROP_STRING("log", ATIR7430State, log_name),
      DEFINE_PROP_BOOL("used", ATIR7430State, used, false),
@@ -1120,7 +1118,7 @@ xmax, ymax and refresh_rate for the monitor's EDID.
  };
  
  static void ati_r7_430_init(Object *obj)
-@@ -511,7 +1280,7 @@
+@@ -511,7 +1278,7 @@
      k->realize = ati_r7_430_realize;
      k->exit = ati_r7_430_exit;
      k->config_write = ati_r7_430_config_write;

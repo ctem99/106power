@@ -69,7 +69,7 @@ private:
     bool loadImage(void);
     void dropImage(void);
     bool pageForCard(void);
-    bool startDisplay(void);
+    bool startDisplay(bool bars);
     bool findModes(void);
     void fill(bool bars);
     void giveConsole(void);
