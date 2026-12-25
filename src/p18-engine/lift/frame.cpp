@@ -129,6 +129,8 @@ frame::frame(llvm::Module &m, const options &o, const std::string &name, const c
             decode(source.bytes + (at - source.address), u32(source.length - (at - source.address)), opt.guest, &i);
             pc = at;
             next = at + i.length;
+            for (u64 page = at & -4096ull; page < next || page <= at; page += 4096)
+                code_pages.insert(page);
             address_bits = i.address_size;
             if (i.exception == invalid_opcode || i.exception == general_protection) {
                 trap(i.exception == invalid_opcode ? 6 : 13);

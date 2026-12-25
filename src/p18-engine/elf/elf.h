@@ -22,6 +22,8 @@ struct elf_program {
     const elf_segment *code_at(u64 address) const;    // the segment with instructions there, or null
 };
 
+u64 rights_of(const elf_segment &);                   // guest_rights (runtime/program.h)
+
 // Reads the content of a file. Returns what the engine cannot take in it, "" when nothing.
 std::string read_elf(const std::string &file, elf_program *out);
 

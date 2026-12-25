@@ -14,6 +14,14 @@ static inline long linux_call(long number, long a, long b, long c)
     return result;
 }
 
+static inline long linux_call_6(long number, long a, long b, long c, long d, long e, long f)
+{
+    register long r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
+    long result;
+    __asm__ volatile("syscall" : "=a"(result) : "0"(number), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return result;
+}
+
 /* Text is gathered and written in pieces: a piece is full, or the program ends. */
 static char text[256];
 static u64 used;

@@ -508,6 +508,10 @@ void maker::write_stubs() {
             constant(c, 4, s.target);
             b(c, j.at.seldom);
             break;
+        case stub::changed:
+            constant(c, 3, address);
+            b(c, j.at.changed);
+            break;
         }
     }
     for (u32 n = 0; n < njumps; n++) {                   // where the jumps go until they are linked, and again after a drop
@@ -685,19 +689,39 @@ flag_use use_of(const insn &x) {
     return u;
 }
 
+// Whether an instruction may write memory; true for some that only read theirs.
+static bool may_write(const insn &x) {
+    switch (x.op) {
+    case op_push: case op_pushfw: case op_pushfq: case op_enter: case op_maskmovdqu: case op_maskmovq:
+        return true;
+    case op_xchg:
+        return x.operands[0].kind == memory || x.operands[1].kind == memory;
+    }
+    const string_kind what = string_kind_of(x.op);
+    return what == string_kind::movs || what == string_kind::stos || (x.count && x.operands[0].kind == memory);
+}
+
 // The region goes on to the next jump that is not conditional, to a conditional one backwards, or to `most` instructions. It
 // ends before a loop's first instruction when the loop would begin inside it, so that the loop is a region of its own.
-void maker::read_code(u32 most) {
-    count = 0;
+void maker::read_code(u32 most, watched watch) {
+    count = span = 0;
     pcs[0] = address;
     u32 last_condition = 0;
     for (bool more = true; more && count < most;) {
         insn &x = list[count];
         const u64 at = pcs[count];
-        u32 available = 0;
-        const u8 *bytes = j.guest(j.guest_context, at, &available);
-        if (bytes) {
-            decode(bytes, available, mode_64, &x);
+        u32 have = 0;
+        u8 *const here = bytes + (at - address);
+        while (have < 15) {                              // all is made of this copy, whatever the memory has a moment later
+            u32 available = 0;
+            const u8 *more = j.guest.bytes(j.guest.context, at + have, &available);
+            if (!more || !available)
+                break;
+            for (; available && have < 15; available--)
+                here[have++] = *more++;
+        }
+        if (have) {
+            decode(here, have, mode_64, &x);
         } else {
             x.exception = more_bytes;
             x.length = 0;
@@ -707,9 +731,13 @@ void maker::read_code(u32 most) {
             j.lacks = x.exception == none ? x.family : u32(families);
             if (count > 1 && (x.exception == none || x.exception == more_bytes))
                 count--;                                 // a region of its own
+            else if (x.exception != none)
+                span = u32(at - address) + have;
             return;
         }
         if (x.op == op_jmp || x.op == op_call || x.op == op_ret || ends_region(x.op))
+            more = false;
+        if ((watch != watched::no && x.op == op_cpuid) || (watch == watched::at_stores && may_write(x)))
             more = false;
         if (is_condition(x))
             last_condition = count;
@@ -762,12 +790,57 @@ void maker::count_entry(u64 *counter) {
     std(c, 4, 0, 3);
 }
 
-bool maker::translate(bool counts, u64 *counter) {
+// For a region that has to find out by itself whether it is still right: `kept` is the word where its bytes are.
+void maker::compare_bytes(u32 kept) {
+    constant(c, 3, address);
+    constant(c, 4, u64(reinterpret_cast<__UINTPTR_TYPE__>(c.base + kept)));
+    li(c, 7, 0);
+    auto differ = [&] {
+        xor_(c, 5, 5, 6);
+        or_(c, 7, 7, 5);
+    };
+    u32 done = 0;
+    for (; done + 8 <= span; done += 8) {
+        ld(c, 5, done, 3);
+        ld(c, 6, done, 4);
+        differ();
+    }
+    if (done && done < span) {                           // the last 8, some of them once more
+        li(c, 8, span - 8);
+        ldx(c, 5, 3, 8);
+        ldx(c, 6, 4, 8);
+        differ();
+    }
+    for (; span < 8 && done < span; done++) {
+        lbz(c, 5, done, 3);
+        lbz(c, 6, done, 4);
+        differ();
+    }
+    cmpldi(c, 0, 7, 0);
+    otherwise(stub::changed, is_eq, false);
+}
+
+bool maker::translate(block &k) {
     flags = {};
     forget();
     nstubs = njumps = 0;
     ended = wrong = false;
     pc = address;
+    k.whole = !span;
+    if (!span)
+        span = u32(pcs[count] - address);
+    // the bytes, from a multiple of 8 on, for later to be compared with
+    k.bytes = 0;
+    if (j.guest.guard && (!k.plain || j.opt.halve)) {
+        if (c.at % 2)
+            emit_word(c, 0);
+        k.bytes = c.at;
+        for (u32 at = 0; at < span; at += 4) {
+            u32 word = 0;
+            __builtin_memcpy(&word, bytes + at, span - at < 4 ? span - at : 4);
+            emit_word(c, word);
+        }
+    }
     // the doors
     const u32 before = words_before(c);
     while ((c.at + before) % 8 && !c.full)
@@ -790,8 +863,10 @@ bool maker::translate(bool counts, u64 *counter) {
     door_word = c.at;
     fault();
     lbz(c, 0, 0, page_register);
-    if (counts)
-        count_entry(counter);
+    if (j.opt.count)
+        count_entry(&k.entries);
+    if (k.watch != watched::no)
+        compare_bytes(k.bytes);
 
     for (u32 k = 0; k < count && !ended && !wrong && !c.full; k++) {
         i = &list[k];
@@ -864,12 +939,12 @@ void maker::run(block &k) {
     const u32 at = c.at, faults = j.nfaults, records = j.nrecords;
     for (u32 most = k.plain ? 1 : u32{most_instructions};; most = count > 1 ? count / 2 : 0) {
         if (most) {
-            read_code(most);
+            read_code(most, k.watch);
             find_live();
         } else {                                         // cannot be: no single instruction needs so much
             list[0].exception = more_bytes;
         }
-        const bool done = translate(j.opt.count, &k.entries);
+        const bool done = translate(k);
         if (c.full || done)
             break;
         c.at = at;
@@ -877,7 +952,7 @@ void maker::run(block &k) {
         j.nrecords = records;
     }
     k.code = door_word;
-    k.length = u32(pcs[count] - address);
+    k.length = span;
 }
 
 }  // namespace p18

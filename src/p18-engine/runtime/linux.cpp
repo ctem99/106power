@@ -109,7 +109,7 @@ constexpr u64 open_kept = ~0x3C000ull;
 static constexpr moved_bits map_bits[] = {{0x2000, 0x80}, {0x4000, 0x40}};
 constexpr u64 map_kept = ~0x60C0ull;
 
-static u64 host_rights(u64 rights) {                  // x86 reads what it may write or execute; nothing of it is executed here
+static u64 host_rights(u64 rights) {                  // x86 reads what it may write or execute; the host executes nothing of it
     return (rights & 7 ? u64(readable) : 0) | (rights & 2 ? u64(writable) : 0) | (rights & strong_memory ? u64(strong_access) : 0);
 }
 
@@ -235,7 +235,58 @@ u64 system_memory(u64 size) {
 
 bool system_protect(u64 at, u64 size, bool write, bool strong) { return ask_linux(call_mprotect, at, size, rights(write, strong)) == 0; }
 
-bool system_run(u64 at, u64 size) { return ask_linux(call_mprotect, at, size, readable | runnable) == 0; }
+bool system_run(u64 at, u64 size, bool write) { return ask_linux(call_mprotect, at, size, readable | runnable | (write ? writable : 0)) == 0; }
+
+u64 system_code_memory(u64 size) {
+    const s64 r = ask_linux(call_mmap, 0, 2 * size, readable | writable | runnable, map_private | map_anonymous | map_no_reserve, u64(-1), 0);
+    if (r <= 0)
+        return 0;
+    const u64 at = (u64(r) + size - 1) & -size, before = at - u64(r);
+    if (before)
+        ask_linux(host_call.of[linux_munmap], u64(r), before);
+    ask_linux(host_call.of[linux_munmap], at + size, size - before);
+    return at;
+}
+
+// What a handler with SA_SIGINFO gets. asm-generic/siginfo.h: from its 16th byte on the address; the code is 1 (SEGV_MAPERR) or
+// 2 (SEGV_ACCERR) for an access. Which of the two is not asked: qemu-ppc64 has 1 for both (linux-user/ppc/cpu_loop.c).
+// arch/powerpc/include/uapi/asm/ucontext.h, sigcontext.h, elf.h: the registers are gp_regs, of which number 32 is the
+// instruction (ptrace.h, PT_NIP).
+struct signal_information {
+    int number, error, code, room;
+    u64 address;
+};
+struct signal_context {
+    u64 flags, link, stack[3], mask[16];
+    u64 unused[4], signal, handler, old_mask, registers_at;
+    u64 registers[48];
+};
+constexpr u64 fault_signal = 11, with_information = 4;           // SIGSEGV, SA_SIGINFO
+
+static bool (*handle_fault)(system_fault &);
+
+extern "C" void p18_linux_fault(int number, const signal_information *i, signal_context *c) {
+    system_fault f = {i->code != 1 && i->code != 2, i->address, c->registers[32], c->registers};
+    if (handle_fault(f)) {
+        c->registers[32] = f.pc;
+        return;
+    }
+    // once more, with nobody to handle it: the access is made again, or the signal sent
+    const u64 ordinary[4] = {};
+    ask_linux(host_call.of[linux_rt_sigaction], fault_signal, reinterpret_cast<u64>(ordinary), 0, 8);
+    if (f.sent)
+        ask_linux(host_call.of[linux_tgkill], u64(ask_linux(host_call.of[linux_getpid])), u64(ask_linux(host_call.of[linux_gettid])), u64(number));
+}
+
+fault_setting system_catch_faults(bool (*handler)(system_fault &)) {
+    enum : u64 { unblock = 1, ignore = 1 };           // SIG_UNBLOCK, SIG_IGN
+    handle_fault = handler;
+    const u64 action[4] = {reinterpret_cast<u64>(p18_linux_fault), with_information, 0, 0}, bit = u64{1} << (fault_signal - 1);
+    u64 before[4] = {}, blocked = 0;
+    ask_linux(host_call.of[linux_rt_sigaction], fault_signal, reinterpret_cast<u64>(action), reinterpret_cast<u64>(before), 8);
+    ask_linux(host_call.of[linux_rt_sigprocmask], unblock, reinterpret_cast<u64>(&bit), reinterpret_cast<u64>(&blocked), 8);
+    return {before[0] == ignore, (blocked & bit) != 0};
+}
 
 s64 system_write(u64 file, u64 at, u64 count) { return ask_linux(call_write, file, at, count); }
 
