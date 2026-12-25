@@ -11,7 +11,9 @@
 # start   returns once the kernel starts; the guest runs on in the background, and its desktop comes one to three minutes
 #         later. The network leads to this Mac's end of the ssh connection only. --no-window: the same machine without a window.
 #         --processors: more than the one there is without it, with --kernel 64, e.g. 16,sockets=2,cores=2,threads=4
-#         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws
+#         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws; or, with
+#         --kernel 64, ati-r7-430,romfile=<file>, on which software draws too. That card has no picture before its driver
+#         (src/p4-r7430) runs: what the firmware and the kernel say until then is in serial.txt alone
 #         --second-card: another graphics device beside it, e.g. ati-r7-430,romfile=<file>; the screen stays on the first.
 #         Beside ati-radeon-9700 there is no room for the memory of ati-r7-430: take it beside bochs-display
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
