@@ -585,7 +585,7 @@ void org_106power_RadeonOland::giveConsole(void)
     PE_Video video;
 
     if (before && before != card) {
-        say("the kernel's text stays on the display %s", before->getName());
+        say("the kernel's text stays on the display the firmware set up");
         return;
     }
     bzero(&video, sizeof(video));

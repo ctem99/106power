@@ -172,7 +172,7 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | File systems of the 64-bit kernel | Shown | Leopard reads and writes HFS+, FAT and NTFS disks, mounts audio CDs, attaches disk images, and mounts Windows shares and WebDAV folders. An NTFS disk is mounted read-only until it is mounted again for writing. The shares came from servers in the guest itself |
 | OpenGL driver of the project for the Radeon 9700 | Shown | A 64-bit program draws through Mesa in Leopard on the emulated G5 machine. Not in use on `powernv8` |
 | Programs in the ROM of the R7 430 | Shown | The start of the card and the tables of one mode set, 1024x768, run to their end as a program on the Mac, with no card. A big-endian build writes the same log. The answers of the card are invented where a program waits |
-| Driver for the R7 430 | Shown in part | In Leopard on the 64-bit kernel the driver finds a model of the card in QEMU, reads the card's own ROM and runs the ROM's start-up program. A damaged ROM is refused. No picture yet, and not tried on a real card |
+| Driver for the R7 430 | Shown on a model of the card | In Leopard on the 64-bit kernel the driver starts a model of the card in QEMU from its power-on: the start-up program of the card's own ROM, the memory controller, a mode over DisplayPort. The kernel's text and Leopard's desktop, drawn by software, appear on it. A damaged ROM is refused. Not tried on a real card |
 | Start on the S822 | Not started | |
 | macOS 27 | Not started | |
 
@@ -336,7 +336,9 @@ The compiler paths are those of the development Mac. `CROSS=<prefix>` selects an
   contains small screen images of the installer, by which the unattended installation recognises its steps.
 - Patches for QEMU and OpenBIOS name the project and commit of their origin and remain under the licences of those projects.
 - The driver for the R7 430 contains the hardware library of [Firebrand](https://github.com/jbettcher-wg/firebrand) (MIT). The build
-  takes it from its repository. The ROM of the card is not included.
+  takes it from its repository. The ROM of the card is not included, nor is the microcode of AMD that the driver loads into the
+  memory controller: `oland_mc.bin` and `si58_mc.bin` from the folder `amdgpu` of
+  [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git), named with `MICROCODE`.
 - The repository has no licence file.
 
 ## Terms
