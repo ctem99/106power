@@ -5,6 +5,7 @@
 #   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
+#   src/p36-leopard/run.sh types [--folder <folder>]
 #   src/p36-leopard/run.sh status [--folder <folder>]
 #
 # start   returns once the kernel starts; the guest runs on in the background, and its desktop comes one to three minutes
@@ -18,12 +19,15 @@
 # stop    shuts Mac OS X down, which ends QEMU: what "Shut Down" in the guest's Apple menu does too. --now ends QEMU at once, as
 #         if the plug were pulled: for a guest that does not answer
 # ssh     a shell in the guest, or one command
+# types   gives the guest's DTrace the types and symbols of the 64-bit kernel that runs. Its disk has those of the kernel it was made
+#         with: after a change of the kernel's structures D scripts would read them at the old places
 # The guest's folder, --folder, is work/p36/leopard/ of the main checkout. In it are
 #   leopard.qcow2   the disk, kept from start to start: what is done in the guest is still there. It is an overlay of
 #                   src/p36-leopard/disk.sh's image, which must stay. For a fresh system move leopard.qcow2 away
 #   nvram.pnor      the machine's flash, in which its NVRAM is: Open Firmware's variables, kept like the disk. Made from
 #                   QEMU's when it is not there
 #   serial.txt      what the firmware said at the last start      machine.json   QEMU's process and the ssh port, a free one each time
+#   types           the 64-bit kernel's types and symbols, made at each start by src/p36-leopard/types.py
 #   lock, qmp       held and served by the QEMU that runs: a second start on the same disk is refused
 #   bundle          kernel and drivers, made afresh at each start: src/p6-xnu/build.sh patched and drivers.sh --desktop, or as --kernel says
 # The kernel's boot-args are -v and, for the 64-bit kernel, slto_us=2000000: on a busy Mac QEMU's processors can wait longer for
@@ -45,7 +49,7 @@ install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
 folder=''
 
 action=start window=1 memory=16G processors=1 kernel='' card='' now=''
-case ${1:-} in start | stop | ssh | status) action=$1; shift ;; esac
+case ${1:-} in start | stop | ssh | types | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
     *:--folder) [ $# -ge 2 ] && [ -n "$2" ] || usage; folder=$2; shift ;;
@@ -78,6 +82,13 @@ case $action in
   status) echo "leopard: the guest runs: QEMU $(value qemu), ssh port $(value port), $folder"; exit ;;
   ssh)
     if [ $# -gt 0 ]; then guest leopard "$@"; else guest -t leopard; fi
+    exit ;;
+  types)
+    [ -s "$folder/types" ] || fail "the guest in $folder does not run the 64-bit kernel"
+    guest leopard 'cat > /tmp/types' < "$folder/types" || fail "Mac OS X does not take the file over ssh"
+    { cat "$login/password"; echo; } | guest leopard 'sudo -k; sudo -S -p "" install -o root -g wheel -m 644 /tmp/types /mach_kernel.ctfsys && rm -f /tmp/types' ||
+      fail "the types are not in place"
+    echo "leopard: DTrace has the types of the running kernel"
     exit ;;
   stop)
     if [ -z "$now" ]; then
@@ -118,7 +129,7 @@ trap 'exit 1' INT TERM
 
 # what is built must not hold the lock: 8 is closed for it
 echo "leopard: preparing kernel, drivers and firmware" >&2
-rm -f "$folder/machine.json" "$folder/qmp"
+rm -f "$folder/machine.json" "$folder/qmp" "$folder/types"
 drivers=$tmp/drivers net=(-device xio3130-downstream,id=d4,bus=up,addr=3,chassis=4,slot=4 -device e1000-82545em,netdev=n0,bus=d4,addr=0)
 if [ -n "$bits" ]; then
   name=kernel
@@ -126,6 +137,8 @@ if [ -n "$bits" ]; then
   build=$(XNU_BUILD_KERNEL=1 XNU_BUILD_DIR=${P20_KERNEL:-$main/work/p20-xnu/$name} "$root/src/p20-xnu/build.sh" 8>&-) || fail "no kernel"
   kernel=$build/xnu-1504.15.3.obj/RELEASE_PPC/mach_kernel
   drivers=$("$root/src/p20-xnu/drivers.sh" "$build" "$kernel" "$tmp/kexts" 8>&-) || fail "no driver package"
+  python3 -I "$here/types.py" "$kernel" "$tmp/types" || fail "no types of the kernel"
+  mv -f "$tmp/types" "$folder/types"
   net=(-device e1000e,netdev=n0,bus=pcie.1,addr=0)
 else
   [ -n "$kernel" ] || kernel=$("$root/src/p6-xnu/build.sh" patched 8>&-)/mach_kernel || fail "no kernel"
@@ -135,7 +148,7 @@ layer=$("$here/layer.sh" "$folder/layer.txt" 8>&-) || fail "no firmware"
 python3 -I "$root/src/p6-firmware/bundle.py" -o "$tmp/bundle" --drivers "$drivers" "$kernel" > "$tmp/bundle.txt" || fail "no bundle"
 mv -f "$tmp/bundle" "$folder/bundle"
 if [ ! -e "$disk" ]; then
-  base=$("$here/disk.sh" ${bits:+--kernel64 "$tmp/kexts"} 8>&-) || fail "no disk"
+  base=$("$here/disk.sh" ${bits:+--kernel64 "$tmp/kexts" "$folder/types"} 8>&-) || fail "no disk"
   "$install/bin/qemu-img" create -q -f qcow2 -F qcow2 -b "$base" "$tmp/disk"
   mv -n "$tmp/disk" "$disk"
 fi

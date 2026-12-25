@@ -1,0 +1,59 @@
+A starting processor of a POWER8 empties its TLB by sets.
+cacheInit ran 1024 one-operand tlbie, for pages from 0 up, which between them empty every congruence class of a 970's TLB. On a
+POWER8 that word is "tlbie RB,RS" with RS = r0, here 1024: "TLBELPID = (RS)32:63" (Power ISA 2.07B, Book III-S, p. 929), a partition
+that nobody is in, and an entry goes only "if there is a perfect match" of the page (POWER8 Processor User's Manual for the SCM,
+version 1.3, 3.8.16, p. 109). So nothing was emptied, with the lock of all processors held meanwhile.
+
+A POWER8 now runs tlbiel with IS = 0b11 over the 512 congruence classes, in hypervisor state, "to invalidate all entries irrespective
+of the LPAR ID" (User's Manual, 3.8.17, p. 111; Power ISA, pp. 930-932), with ptesync before and ptesync and isync after (Power ISA,
+Book III-S, chapter 12, table 4 and its note 5). tlbiel "is never sent outside the processor core" (3.8.16), needs no tlbsync and may run
+beside another thread's tlbie, so tlbieLock is not taken.
+
+The TLB is one for the eight threads of a core (User's Manual, 3.8.3, pp. 103-104). It only caches the hash table, and a thread that runs
+while another one starts finds its entries there again. cacheInit runs once at the start of each thread, from start.s, also when a
+stopped one is started again; and for the diagnostic call dgFlush. A thread that wakes from its nap goes from the reset vector to
+machine_idle_p8ret and does not come here: a nap keeps all state but some of the thread's own (User's Manual, 9.7.2.2, p. 185).
+
+The ERATs are not emptied by it for certain (Power ISA, p. 932); slbia does that (User's Manual, pp. 85 and 103), in hw_setup_trans,
+before translation goes on. icbi had the address of tlbieLock, which is no longer loaded there, and now takes the per_proc's.
+A 970 does as before.
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -1397,7 +1397,9 @@
+ 			dssall									; Stop streams
+ 			sync
+ 
+-cinoDSS:	li		r5,tlbieLock					; Get the TLBIE lock
++cinoDSS:	bt++	pfPower8b,cin64					; A POWER8 empties its TLB below, by itself and without the lock...
++
++			li		r5,tlbieLock					; Get the TLBIE lock
+ 			li		r0,128							; Get number of TLB entries
+ 			
+ 			li		r6,0							; Start at 0
+@@ -1813,9 +1815,25 @@
+ ;			in the system.  So there is nothing to flush or invalidate, and no HID or SCOM bit to do it with.  What was
+ ;			stored as code is seen after one sync, icbi of any address, and isync.
+ ;
++;			A TLBIE drops only the page that it names, of the partition in its second operand, so any number of them says nothing
++;			about the rest.  A TLBIEL with IS=0b11 in hypervisor state drops one whole set, for all partitions, and the TLB has 512
++;			sets.  It goes no further than this core and needs no lock and no TLBSYNC.  The eight threads of a core have one TLB:
++;			the others that run already only have to load again from the hash table what they still use.  We come here when a
++;			thread starts, not when it wakes from a nap, which leaves the TLB as it is.
++;
++
++			li		r0,512							; Get the number of sets
++			li		r6,0x0C00						; Set 0, IS=0b11
++			mtctr	r0								; Set the CTR
++			ptesync									; Everything before is done
++
++ciP8purge:	tlbiel	r6								; Purge this set
++			addi	r6,r6,4096						; Next set
++			bdnz++	ciP8purge						; Do them all...
+ 
++			ptesync									; They are gone before anything that follows
+ 			sync									; All stores are done
+-			icbi	0,r5							; Any address will do
++			icbi	0,r12							; Any address will do, our per_proc's
+ 			isync									; Refetch
+ 			mtmsr	r7								; Restore MSR to entry
+ 			isync
