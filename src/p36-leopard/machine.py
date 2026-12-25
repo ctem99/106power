@@ -7,7 +7,8 @@ usage: machine.py start <folder> <lock's descriptor> <qemu> <argument> ...
 start   starts QEMU in the background and stays there with it: writes the guest's serial line to <folder>/serial.txt, and gives
         the firmware the kernel's boot-args and "boot" each time its prompt comes, at the start and after a restart of the guest.
         The boot-args are those of $P36_ARGS and behind them the ones set with nvram in the guest, read from <folder>/nvram.pnor,
-        which is not written; one of $P36_ARGS is left out where the guest has its own of that name. Returns 0 once the firmware
+        which is not written; one of $P36_ARGS is left out where the guest has its own of that name. Without $P36_ARGS nothing is typed:
+        petitboot starts what the guest's disk has, and the firmware's prompt means that it has no kernel. Returns 0 once the firmware
         starts the kernel, 1 when QEMU ends or fails before. QEMU keeps the lock's descriptor open, so that the folder
         is locked for as long as the guest runs, whatever becomes of this program.
 stop    waits until QEMU has ended by itself; with --now it tells QEMU to end. Exits 0 when it has ended, 1 when not.
@@ -29,6 +30,7 @@ LINE = 78                                               # characters; the firmwa
 PROMPT = re.compile(rb'^0 > ', re.M)
 STARTED = b'macosx: starting the kernel'
 BEGIN = 600                                             # s until the firmware starts the kernel, on a busy Mac
+LINUX = 1800                                            # s for the same with petitboot's Linux before it
 END = 240                                               # s for a guest to shut down
 
 
@@ -107,7 +109,7 @@ def start(folder, lock, *command):
         for stream in (0, 1, 2):
             os.dup2(serial.fileno() if stream else os.open(os.devnull, os.O_RDONLY), stream)
         environment = dict(os.environ)
-        given = environment.pop('P36_ARGS').encode()
+        given = environment.pop('P36_ARGS', None)
         awake = environment.pop('P36_AWAKE', '')
         if awake:
             environment['DYLD_INSERT_LIBRARIES'] = awake
@@ -116,8 +118,8 @@ def start(folder, lock, *command):
         with open(os.path.join(folder, 'machine.json'), 'w') as f:
             json.dump({'qemu': qemu.pid, 'port': int(os.environ['P36_PORT'])}, f)
         signal.signal(signal.SIGALRM, lambda *_: qemu.terminate())
-        signal.alarm(BEGIN)
-        follow(qemu, serial, tell, lambda: answers(given, os.path.join(folder, 'nvram.pnor')))
+        signal.alarm(LINUX if given is None else BEGIN)
+        follow(qemu, serial, tell, lambda: [] if given is None else answers(given.encode(), os.path.join(folder, 'nvram.pnor')))
         if told != [True]:
             qemu.terminate()
         status = qemu.wait()
