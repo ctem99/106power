@@ -53,7 +53,9 @@ Requirements for all targets:
    kernel, the driver package and the memory disk, and enters the kernel.
 5. The kernel (xnu) starts IOKit, which matches the kernel extensions of `src/p17-kexts` and those of Apple, and mounts the root volume.
 
-The firmware layer receives the kernel, the driver package and the memory disk as one file. Planned: a start from an installed
+The firmware layer receives the kernel, the driver package and the memory disk as one file. The arguments of the petitboot entry
+become the command line of the kernel, and the kernel starts without a typed command. The prompt of OpenBIOS comes instead after a
+key, with the argument `prompt`, without arguments, or when the file is missing or damaged. Planned: a start from an installed
 system on a disk.
 
 ### Kernel
@@ -145,6 +147,7 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | Firmware layer started from any address, as `kexec` leaves it | Shown | A stand-in for `kexec` places the layer and the kernel; the layer moves both and starts the kernel |
 | Device tree of an IBM Power System S822L in the firmware layer | Shown | The layer's code, run as a program on the Mac, turns the file of 20 cores, 160 threads and 128 GiB into the kernel's tree with every value kept. A 32-bit kernel gets no RAM between 2 and 4 GiB |
 | Kernel start | Shown | xnu-1228.15.4 starts through the firmware layer and prints its version |
+| Kernel start without a typed command | Shown | An entry of petitboot starts the layer and the 64-bit kernel with the entry's arguments. A damaged file is refused with a message |
 | Command prompt | Shown | A shell runs from a memory disk and executes programs. One thread is in use. The prompt takes no keyboard input |
 | Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device |
 | Platform driver built from Apple's source | Shown | AppleMacRISC4PE with 3 patches starts the boot processor and does not wait for parts that POWER8 lacks. It works together with the driver of the interrupt controller. The kernel reaches the same prompt. One thread is in use |
