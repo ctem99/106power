@@ -1,0 +1,40 @@
+fsgetpath also as system call 224, which it is in the PowerPC builds of 10.6; 1504 has it as 427.
+Spotlight of 10A190 (SpotlightIndex, _si_hfspsid_oid_to_path) finds the path of an indexed file with syscall(224, ...), with the same
+arguments. 10.5 does not use that number.
+
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -330,7 +330,7 @@
+ 221	AUE_SETATTRLIST	ALL	{ int setattrlist(const char *path, struct attrlist *alist, void *attributeBuffer, size_t bufferSize, u_long options); } 
+ 222	AUE_GETDIRENTRIESATTR	ALL	{ int getdirentriesattr(int fd, struct attrlist *alist, void *buffer, size_t buffersize, u_long *count, u_long *basep, u_long *newstate, u_long options); } 
+ 223	AUE_EXCHANGEDATA	ALL	{ int exchangedata(const char *path1, const char *path2, u_long options); } 
+-224	AUE_NULL		ALL { int nosys(void); } { old checkuseraccess / fsgetpath (which moved to 427) }
++224	AUE_FSGETPATH	ALL	{ user_ssize_t older_fsgetpath(user_addr_t buf, size_t bufsize, user_addr_t fsid, uint64_t objid) NO_SYSCALL_STUB; } { fsgetpath in the PowerPC builds of 10.6; it moved to 427 }
+ 225	AUE_SEARCHFS	ALL	{ int searchfs(const char *path, struct fssearchblock *searchblock, uint32_t *nummatches, uint32_t scriptcode, uint32_t options, struct searchstate *state); } 
+ 226	AUE_DELETE	ALL	{ int delete(user_addr_t path) NO_SYSCALL_STUB; }       { private delete (Carbon semantics) }
+ 227	AUE_COPYFILE	ALL	{ int copyfile(char *from, char *to, int mode, int flags) NO_SYSCALL_STUB; } 
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -7974,6 +7974,22 @@
+ 		FREE(realpath, M_TEMP);
+ 	}
+ 	return (error);
++}
++
++/*
++ * The same under the number it has in the PowerPC builds of 10.6.
++ */
++int
++older_fsgetpath(proc_t p, struct older_fsgetpath_args *uap, user_ssize_t *retval)
++{
++	struct fsgetpath_args args;
++
++	bzero(&args, sizeof(args));
++	args.buf = uap->buf;
++	args.bufsize = uap->bufsize;
++	args.fsid = uap->fsid;
++	args.objid = uap->objid;
++	return (fsgetpath(p, &args, retval));
+ }
+ 
+ /*
