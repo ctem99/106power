@@ -64,7 +64,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0150` | Memory without a limit, and its slots. The root has two size cells, where a G5 has one, so `reg` of `/memory` has one entry for each range of skiboot's memory nodes, and `reg` of the other children of the root is as long as skiboot's. `/memory` has `ram-layout-architecture`, `bank-sizes` and `slot-names`, from which System Profiler shows the slots: one for each memory module that skiboot found, with its place, size, kind, part number and serial number. If skiboot names no modules, as under QEMU, each memory node is one slot |
 | `patches/powernv/0160` | The console line that counts the nodes of `/cpus` calls them threads: the tree has one node for each hardware thread |
 | `patches/powernv/0170` | The nodes of `/cpus` are named `PowerPC,POWER8`, as skiboot names them, and no longer `PowerPC,970` |
-| `patches/powernv/0180` | A card's own ROM has an address: the BAR at 0x30 lies in the window like the others, closed, and is the last entry of the node's `reg` and `assigned-addresses` |
+| `patches/powernv/0190` | A card's own ROM has an address: the BAR at 0x30 lies in the window like the others, closed, and is the last entry of the node's `reg` and `assigned-addresses` |
 
 Not taken from the branches for the G5:
 
