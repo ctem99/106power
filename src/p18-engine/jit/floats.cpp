@@ -351,7 +351,7 @@ struct floats {
             m.ordinary_mode();
         if (wide) {
             x::xscvsxddp(c, r, b);
-        } else {                                         // xscvsxdsp rounds to a double first, ISA p. 453; this once, p. 186
+        } else {                                         // rounded once, ISA p. 186; of xscvsxdsp p. 453 leaves it open
             x::fcfids(c, r, b);
             x::xscvdpspn(c, r, r);
         }
