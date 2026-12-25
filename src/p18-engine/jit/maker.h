@@ -74,6 +74,9 @@ struct flag_use {
     bool whole, known;       // known: the JIT makes code for it
 };
 flag_use use_of(const insn &);
+bool left_to_routine(u32 op);                            // of the families of vectors.cpp
+bool of_pairs(u32 op);                                   // of sse3, in floats.cpp
+bool ends_region(u32 op);                                // misc.cpp
 constexpr u32 cf = 1u << at_cf, pf = 1u << at_pf, af = 1u << at_af, zf = 1u << at_zf, sf = 1u << at_sf, of = 1u << at_of;
 u32 read_by_condition(u32 condition);
 
@@ -94,8 +97,11 @@ struct stub {
         elsewhere,           // a call came back with another address than the one after it
         exchange,            // an address that is no multiple of its size: `to` = the number at `at`, `value` put there
         divide,              // rDX:rAX by `value`, signed when `size` is 1
+        seldom,              // the instruction by the routine that does it whole: whole.h; `target` is where its words are
+        product, root,       // the same, if not only a zero made the test fail: floats.cpp
+        loaded_zero, stored_zero, small,     // the same, if the number is not what these say: x87.cpp
     } what;
-    u8 size, to, at, value;
+    u8 size, to, at, value;  // of product and root registers of VSX, and in `size` 1 for doubles, 2 for scalars
     u32 from, back;          // the bc, and where to go on
     u64 target, pc;
     record flags;
@@ -122,6 +128,8 @@ struct maker {
     u32 live_flags;          // which
     u32 temporaries, taken;
     bool condition_held;     // the condition register holds one that is still to be used
+    u64 words_at;            // its words for the routine that does it whole, once they are written
+    u32 held, again;         // of a loop on a reservation: the register with the address, and where it starts
 
     // what is known at this place of the region
     record flags;
@@ -129,6 +137,15 @@ struct maker {
     u32 short_registers;     // guest registers whose upper 32 bits are 0, by host number
     u32 zero_registers;      // guest registers that are 0
     u32 extended;            // rDX is the sign of rAX, both of this size; 0: not known
+    u32 copies;              // XMM registers that a vector register holds too (vectors.cpp)
+    u32 vectors_taken;       // vector registers this instruction uses
+    bool turner_known;       // one holds what turns the bytes round
+    bool calm;               // no x87 exception waits
+    bool in_mmx;             // that, and TOP is 0 and no register is empty
+    bool usual;              // MXCSR is in its ordinary mode: floats.cpp
+    bool one_known[2];       // VSX's register 0 holds 1.0 in both doubles, 1 in all four singles
+    u8 fine[16];             // lanes of the XMM registers that are zero or a normal number not near the smallest, as doubles
+                             // (the bits 0 and 1) and as singles (2 to 5)
 
     stub stubs[most_stubs];
     u32 nstubs;
@@ -176,6 +193,25 @@ struct maker {
     void turn(u32 bits, u32 to, u32 from);               // between a number and how it lies in memory; `to` is another one
     void swap(u32 bits, u32 to, u32 from);               // the bytes the other way round
 
+    // vectors.cpp
+    u32 vector();                                        // one for the instruction to use
+    u32 xmm(u32 n);                                      // the one that holds an XMM register
+    void set_xmm(u32 n, u32 v);
+    void forget_vectors();                               // a routine was called, which may have used them
+    void forget();                                       // one that has the guest's state to change
+    u32 byte_turner();
+    u32 aligned(const operand &);                        // the address in one register, tested
+    void guest_load_vector(u32 v, u32 at);
+    void guest_store_vector(u32 v, u32 at);
+    void load_literal(u32 v, u64 left, u64 right);
+
+    // floats.cpp
+    void ordinary_mode();                                // looks at MXCSR, if the region has not yet
+    u32 zeros_allowed(const stub &);
+
+    // x87.cpp
+    u32 x87_goes_on(const stub &);
+
     // flags.cpp
     void spill();                                        // to the state block, and frees r9 to r12
     void store(const record &);                          // to the state block, `flags` stays as it is
@@ -210,6 +246,21 @@ struct maker {
     bool muldiv();
     bool strings();
     bool control();
+    bool vector_instruction();
+    bool misc();
+    bool atomics();
+    void hold(place, u32 bits, u32 kept = 0);            // atomics.cpp: the address of a loop on a reservation
+    void reserve(u32 bits, u32 to);                      // its start and end
+    void commit(u32 bits, u32 from);
+    place update_at(const operand &);                    // the same for what may have a lock prefix, spill() included
+    void update_load(u32 bits, u32 to, place);
+    void update_store(u32 bits, u32 from, place);
+    bool floating_point();
+    bool x87();
+    bool by_routine();                                   // whole.h
+    u64 whole_words_of_it();                             // where the words are that tell the routine of it
+    stub &seldom(enum stub::kind, u32 bit, bool when);   // to the routine when the bit is so, and on in another region
+    void raise(u32 vector, u32 error = 0, bool after = false);
     void exchange();
     void push(u32 bits, u32 reg);
     void leave_frame();                                  // the instructions of `leave`: r3 is where to go on

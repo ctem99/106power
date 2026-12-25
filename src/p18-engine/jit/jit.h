@@ -1,6 +1,6 @@
 // The JIT: makes POWER8 code of guest code while the program runs, a region at a time and in one pass. It is C++ without
-// LLVM and without a C library, and allocates nothing: the caller gives it its memory. 64-bit guest code; what it does not
-// know yet it hands to p18_untranslated.
+// LLVM and without a C library, and allocates nothing: the caller gives it its memory. 64-bit guest code; what it has no
+// code of its own for, a routine does whole (whole.h), and what instructions.tsv does not name goes to p18_untranslated.
 //
 // Registers in its code: rax to r15 in r14 to r29, the poll page in r30, the state block in r31; r3 to r8 and r0 for work,
 // r9 to r12 for what the flags are made of (maker.h). r2 and r13 are the program's.
@@ -42,7 +42,7 @@ struct jit_options {
 // What the JIT's code calls: addresses of code, not descriptors. host() fills it in the program itself; on the Mac it stays
 // empty.
 struct jit_host {
-    u64 find, drop_stack, trap, untranslated, flags, update, string, divide;
+    u64 find, drop_stack, trap, untranslated, flags, update, string, divide, whole;
     u64 toc;                                                   // r2, for the descriptors of ELFv1
 };
 
@@ -100,11 +100,12 @@ struct jit {
     u32 hashes, nblocks, most_blocks, nsites, most_sites, nfaults, most_faults, nrecords, most_records;
     struct {                                                   // places of the code all regions share
         u32 enter, leave, call_state, call_address, jump_address, elsewhere, flags, carry, drop;
-        u32 find, trap, untranslated, update, string, divide;
+        u32 find, trap, untranslated, update, string, divide, whole, instruction, seldom;
         u32 end;
     } at;
     u64 crossings;
     u32 lock;
+    bool usual;              // of jit_find
     bool several;            // more than one thread runs the code. The runtime sets it before the second one starts
     u32 lacks;               // the family of the last instruction met that the JIT does not know, else `families`
 };
@@ -114,8 +115,10 @@ bool jit_start(jit *, const jit_options &, const jit_host &, const jit_memory &,
 jit_host host();
 
 // The region at a guest address, made now if there is none; 0 when the JIT is full: then all threads leave its code, their
-// lookup tables are emptied, and jit_empty makes room. What p18_find asks. Threads may call it at the same time.
-region jit_find(jit *, u64 address);
+// lookup tables are emptied, and jit_empty makes room. What p18_find asks. Threads may call it at the same time. `usual`: the
+// thread's MXCSR is in its ordinary mode (routines/sse_fp.h). A region is right in every mode, but in another one each of its
+// floating-point instructions would leave it for a routine; one made for that calls the routines on its way.
+region jit_find(jit *, u64 address, bool usual = true);
 void jit_empty(jit *);
 
 // A thread may run new code only after an isync of its own (Power ISA 2.07B Book II 1.9, the second case), which jit_find ends

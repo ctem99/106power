@@ -429,13 +429,14 @@ extern "C" u64 p18_syscall(state *s) {
 
 void refuse(const char *what) { (message() << "p18: the program asks " << what << " which the runtime does not have").end(); }
 
-// A selector into FS or GS. Linux's flat segments for programs, and none: their base is 0.
+// A selector into a segment register. Linux's flat segments for programs, and none but for SS: their base is 0.
 extern "C" u64 p18_trap(state *, u64 vector, u64 error);
 extern "C" void p18_load_segment(state *s, u64 which, u64 selector) {
-    if (selector > 3 && selector != 0x23 && selector != 0x2B && selector != 0x33)
+    if (which == seg_ss ? selector != 0x2B : selector > 3 && selector != 0x23 && selector != 0x2B && selector != 0x33)
         p18_trap(s, 13, selector & 0xFFFC);
     s->selector[which] = u16(selector);
-    (which == seg_fs ? s->fs_base : s->gs_base) = 0;
+    if (which == seg_fs || which == seg_gs)
+        (which == seg_fs ? s->fs_base : s->gs_base) = 0;
 }
 
 }  // namespace p18

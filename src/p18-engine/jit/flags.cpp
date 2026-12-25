@@ -197,6 +197,7 @@ void maker::store(const record &r) {
         if (r.bits.reg)
             std(c, r.bits.reg, frame_free, 1);
         bl(c, j.at.flags);
+        forget_vectors();
         if (r.bits.reg) {
             ld(c, 4, frame_free, 1);
             rldimi(c, 3, 4, 0, 63);
@@ -238,6 +239,7 @@ u32 maker::word() {
     spill();
     if (!there)
         bl(c, j.at.flags);
+    forget_vectors();
     const u32 s = slot();
     mr(c, s, 3);
     set_word(s);
@@ -376,6 +378,7 @@ source maker::carry() {
     if (temporaries || taken || condition_held)
         wrong = true;
     bl(c, j.at.carry);
+    forget_vectors();
     const u32 s = slot();
     clear_above(c, s, 3, 1);
     return source::of(s, true);

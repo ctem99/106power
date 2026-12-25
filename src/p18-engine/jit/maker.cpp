@@ -493,6 +493,21 @@ void maker::write_stubs() {
             bl(c, j.at.trap);
             b(c, j.at.leave);
             break;
+        case stub::product:
+        case stub::root:
+        case stub::loaded_zero:
+        case stub::stored_zero:
+        case stub::small:
+            if (s.what == stub::product || s.what == stub::root)
+                bc(c, zeros_allowed(s), false, s.back);
+            else
+                bc(c, x87_goes_on(s), true, s.back);
+            [[fallthrough]];
+        case stub::seldom:
+            store(flags);
+            constant(c, 4, s.target);
+            b(c, j.at.seldom);
+            break;
         }
     }
     for (u32 n = 0; n < njumps; n++) {                   // where the jumps go until they are linked, and again after a drop
@@ -522,18 +537,18 @@ flag_use use_of(const insn &x) {
     for (u32 k = 0; k < x.count; k++) {
         const u32 kind = x.operands[k].kind;
         u.whole |= kind == memory && x.op != op_lea;
-        if (kind != memory && kind != gpr && kind != immediate && kind != relative)
-            u.known = false;
+        u.whole |= kind == mmx_register;                 // #MF
+        u.known &= kind != control_register && kind != debug_register && kind != far_pointer;
     }
-    if ((x.prefixes & prefix_lock) && x.op != op_xchg)
-        u.known = false;
     const bool counted = x.count > 1 && x.operands[x.count - 1].kind == immediate;
     const u32 n = counted ? u32(x.operands[x.count - 1].value) & (x.size == 64 ? 63 : 31) : 0;
     switch (x.family) {
     case family_moves:
     case family_atomics:
-        if (x.family == family_atomics && x.op != op_xchg)
-            u.known = false;
+        if (x.op == op_xadd || x.op == op_cmpxchg)
+            u.writes = all;
+        else if (x.op == op_cmpxchg8b || x.op == op_cmpxchg16b)
+            u.writes = zf;
         if (x.op >= op_cmovo && x.op <= op_cmovg)
             u.reads = read_by_condition(x.op - op_cmovo);
         else if (x.op >= op_seto && x.op <= op_setg)
@@ -632,8 +647,37 @@ flag_use use_of(const insn &x) {
         u.known &= x.op == op_jmp || x.op == op_call || x.op == op_ret || x.op == op_enter || x.op == op_leave || is_condition(x);
         break;
     case family_misc:
-        u.known = x.op == op_nop || x.op == op_endbr32 || x.op == op_endbr64;
-        u.whole = false;                                 // the address of the long forms of nop is not used
+        switch (x.op) {
+        case op_nop:                                     // the address is not used, or used as a hint
+        case op_prefetchnta:
+        case op_prefetcht0:
+        case op_prefetcht1:
+        case op_prefetcht2:
+        case op_prefetchw:
+            u.whole = false;
+            break;
+        case op_endbr32:
+        case op_endbr64:
+        case op_pause:
+        case op_rdtsc:
+            break;
+        default:
+            u.whole |= x.op != op_mov || x.operands[0].kind == segment_register;
+        }
+        break;
+    case family_sse_int:
+    case family_sse3:
+    case family_sse4:
+    case family_mmx:
+        u.whole |= left_to_routine(x.op) || of_pairs(x.op) || x.op == op_emms;
+        if (x.op == op_ptest)
+            u.writes = all;
+        break;
+    case family_sse_fp:
+    case family_sse_cvt:
+    case family_x87:
+    case family_x87_trans:
+        u.whole = true;
         break;
     default:
         u.known = false;
@@ -665,7 +709,7 @@ void maker::read_code(u32 most) {
                 count--;                                 // a region of its own
             return;
         }
-        if (x.op == op_jmp || x.op == op_call || x.op == op_ret)
+        if (x.op == op_jmp || x.op == op_call || x.op == op_ret || ends_region(x.op))
             more = false;
         if (is_condition(x))
             last_condition = count;
@@ -720,14 +764,13 @@ void maker::count_entry(u64 *counter) {
 
 bool maker::translate(bool counts, u64 *counter) {
     flags = {};
-    open = open_all;
-    short_registers = zero_registers = extended = 0;
+    forget();
     nstubs = njumps = 0;
     ended = wrong = false;
     pc = address;
     // the doors
     const u32 before = words_before(c);
-    while ((c.at + before) % 8)
+    while ((c.at + before) % 8 && !c.full)
         emit_word(c, 0);
     const u32 called_door = c.at + before - 3;
     if (!c.little) {                                     // ELFv1: a function pointer is the address of a descriptor
@@ -756,20 +799,23 @@ bool maker::translate(bool counts, u64 *counter) {
         next = pcs[k + 1];
         live_flags = live[k + 1];
         live_after = live_flags != 0;
-        temporaries = taken = 0;
+        temporaries = taken = vectors_taken = 0;
         condition_held = false;
+        words_at = 0;
         bool done = false;
         if (i->exception == none && use_of(*i).known) {
             switch (i->family) {
-            case family_moves:
             case family_atomics:
+                done = atomics();
+                break;
+            case family_moves:
                 done = moves();
                 break;
             case family_arithmetic:
-                done = arithmetic();
+                done = i->prefixes & prefix_lock ? atomics() : arithmetic();
                 break;
             case family_shifts:
-                done = shifts();
+                done = i->prefixes & prefix_lock ? atomics() : shifts();
                 break;
             case family_muldiv:
                 done = muldiv();
@@ -780,8 +826,24 @@ bool maker::translate(bool counts, u64 *counter) {
             case family_control:
                 done = control();
                 break;
-            case family_misc:                            // those that do nothing
-                done = true;
+            case family_sse_int:
+            case family_sse3:
+            case family_sse4:
+            case family_mmx:
+                done = vector_instruction();
+                break;
+            case family_sse_fp:
+            case family_sse_cvt:
+                done = floating_point();
+                break;
+            case family_x87:
+                done = x87();
+                break;
+            case family_x87_trans:
+                done = by_routine();
+                break;
+            case family_misc:
+                done = misc();
                 break;
             }
         }

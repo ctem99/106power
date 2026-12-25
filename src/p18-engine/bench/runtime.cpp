@@ -93,12 +93,13 @@ u64 p18_syscall(state *s) {
     return s->gpr[1];
 }
 
-// Linux's flat segments for programs, and none.
+// Linux's flat segments for programs, and none but for SS.
 void p18_load_segment(state *s, u64 which, u64 selector) {
-    if (selector > 3 && selector != 0x23 && selector != 0x2B && selector != 0x33)
+    if (which == seg_ss ? selector != 0x2B : selector > 3 && selector != 0x23 && selector != 0x2B && selector != 0x33)
         p18_trap(s, 13, selector & 0xFFFC);
     s->selector[which] = u16(selector);
-    (which == seg_fs ? s->fs_base : s->gs_base) = 0;
+    if (which == seg_fs || which == seg_gs)
+        (which == seg_fs ? s->fs_base : s->gs_base) = 0;
 }
 
 // Numbers of no processor the vectors are of. What judges cpuid's and rdtscp's answers has the same.

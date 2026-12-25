@@ -15,6 +15,7 @@ void maker::exchange() {
     u32 back = 0;
     if (bytes > 1) {
         andi_(c, 0, address_, bytes - 1);
+        forget_vectors();
         stub &s = otherwise(stub::exchange, is_eq, false);
         s.size = u8(size);
         s.at = u8(address_);
