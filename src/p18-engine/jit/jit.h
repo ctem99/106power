@@ -85,6 +85,8 @@ struct block {
     bool whole;              // it ends in an instruction, not in what is none or not a whole one
     bool plain;
     watched watch;
+    u32 waits = 0;           // in the list jit::waiting: the next one, itself when it is the last, 0: not in it
+    u32 turn = 0;            // jit::turn when its region was made
 };
 
 struct site {
@@ -124,8 +126,10 @@ struct jit {
     record *records;
     maker *make;
     u32 hashes, nblocks, most_blocks, nsites, most_sites, nfaults, most_faults, nrecords, most_records;
+    u32 known_faults;        // of the regions that can be entered: jit_fault reads the table while a region is made
+    u32 waiting, turn;       // the blocks whose older jumps wait for jit_link
     struct {                                                   // places of the code all regions share
-        u32 enter, leave, call_state, call_address, jump_address, elsewhere, flags, carry, drop;
+        u32 enter, leave, poll, call_state, call_address, jump_address, elsewhere, flags, carry, drop;
         u32 find, trap, untranslated, update, string, divide, whole, instruction, seldom, changed;
         u32 end;
     } at;
@@ -133,6 +137,7 @@ struct jit {
     block single;            // of jit_once
     struct {
         u64 made, dropped, woken, emptied, entered;          // entered: what jit_empty has taken from the blocks
+        u64 linked;                                          // by jit_link
     } count;
     u32 lock;
     bool usual;              // of jit_find
@@ -157,9 +162,10 @@ region jit_once(jit *, u64 address, bool usual = true);
 
 // A thread may run new code only after an isync of its own (Power ISA 2.07B Book II 1.9, the second case), which jit_find ends
 // with. A jump of an older region that is turned to a new one would lead other threads past that. So when there are several,
-// a new region's jumps go straight to the regions there are, but those of older ones to it stay on their stubs until the
-// runtime calls this: at a time when each thread is stopped or has made an isync, or a system call, since the last region
-// was made.
+// a new region's jumps go straight to the regions there are, but those of older ones to it stay on their stubs, and
+// jit::waiting is not 0, until the runtime has called these two. Between them each thread has made an isync, or a system call, or
+// is stopped and makes one before it goes on. Those of regions made after jit_turn wait for the next time.
+void jit_turn(jit *);
 void jit_link(jit *);
 
 // Guest code in from..to is going to be written or taken away: no jump goes to a region made of it any more. A thread that runs

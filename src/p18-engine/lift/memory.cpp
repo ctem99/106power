@@ -230,6 +230,8 @@ void frame::put_barriers() {
         effect what = access != access_of.end() ? access->second->what : known->second;
         if (what == effect::fence)
             return 0;
+        if (what == effect::none)
+            return open;
         if (what != effect::store && opt.order == order::barrier_strict && open & loads_no_sync) {
             barrier = "sync\n";
             open = 0;

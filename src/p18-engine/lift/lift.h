@@ -64,8 +64,8 @@ struct options {
 
 enum class flag { cf, pf, af, zf, sf, of };
 
-// What an access is to the order of accesses. fence: it has sync on both sides, or is one.
-enum class effect { load, store, both, fence };
+// What an access is to the order of accesses. fence: it has sync on both sides, or is one. none: it is not the guest's.
+enum class effect { load, store, both, fence, none };
 
 class chain;
 
@@ -195,7 +195,7 @@ private:
     llvm::Module &module;
     code source;
     llvm::Type *xmm_type;
-    llvm::Value *block_of_state;
+    llvm::Value *block_of_state, *poll_page;
     llvm::AllocaInst *slot[slots] = {};      // gpr 0-15; flag_kind, _result, _operand, _bits, other_flags 16-20; xmm 32-47
     llvm::AllocaInst *one_flag[6], *less, *less_equal, *below_equal;
     llvm::AllocaInst *ordinary;              // i1: MXCSR is in its ordinary mode
@@ -219,6 +219,8 @@ private:
     void set_record(u64 kind, u32 bits, value result, value operand, value word);
     value wide(value v);
     llvm::BasicBlock *block(u64 at);
+    void poll(u64 to);
+    llvm::BasicBlock *turn(u64 to);
     value region_at(value at);
     void boundary() { boundaries.push_back(ir.CreateCall(boundary_mark)); }
     value update_aligned(value at, update how, value v, value expected);

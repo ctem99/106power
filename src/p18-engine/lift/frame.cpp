@@ -113,6 +113,7 @@ frame::frame(llvm::Module &m, const options &o, const std::string &name, const c
         f = ir.CreateAlloca(ir.getInt1Ty());
     for (llvm::AllocaInst **f : {&less, &less_equal, &below_equal, &ordinary})
         *f = ir.CreateAlloca(ir.getInt1Ty());
+    poll_page = field(offsetof(state, poll_page), ir.getPtrTy());
     fill();
     ir.CreateBr(block(entry));
 
@@ -514,13 +515,36 @@ void frame::set_flag(flag which, Value *v) {
 
 // control
 
+// Reads the thread's poll page, where the runtime can stop it; `to` is where the guest goes on, 0 when state.rip has it. It
+// stands before each jump that may close a loop, so that no thread goes on for ever without one: in the region a jump
+// backwards, else every one whose address is not known before, and a call that came back somewhere else.
+void frame::poll(u64 to) {
+    const u64 here = pc;
+    pc = to;
+    access("1:\tlbz $0,0($1)", "=r,b", "", ir.getInt64Ty(), {poll_page}, 1, effect::none);
+    pc = here;
+}
+
+// The block a jump goes to: that of the address, or before it one that polls.
+llvm::BasicBlock *frame::turn(u64 to) {
+    llvm::BasicBlock *there = block(to);
+    if (to > pc)
+        return there;
+    llvm::BasicBlock *here = ir.GetInsertBlock(), *before = new_block();
+    ir.SetInsertPoint(before);
+    poll(to);
+    ir.CreateBr(there);
+    ir.SetInsertPoint(here);
+    return before;
+}
+
 void frame::jump(u64 target) {
-    ir.CreateBr(block(target));
+    ir.CreateBr(turn(target));
     ended = true;
 }
 
 void frame::branch(Value *taken, u64 target) {
-    llvm::BasicBlock *there = block(target), *on = block(next);
+    llvm::BasicBlock *there = turn(target), *on = block(next);
     ir.CreateCondBr(taken, there, on);
     ended = true;
 }
@@ -535,9 +559,13 @@ void frame::jump(Value *target, llvm::ArrayRef<u64> known) {
     llvm::BasicBlock *other = new_block();
     llvm::SwitchInst *to = ir.CreateSwitch(target, other, u32(known.size()));
     for (u64 k : known)
-        to->addCase(number(64, k), block(k));
+        to->addCase(number(64, k), turn(k));
     ir.SetInsertPoint(other);
-    leave(target);
+    set_field(offsetof(state, rip), target);
+    boundary();
+    poll(0);
+    ir.CreateRet(target);
+    ended = true;
 }
 
 // The host address of the region at a guest address: the thread's table (state.h `lookup`), else what p18_find says.
@@ -610,6 +638,8 @@ void frame::call_region(Value *target, Value *sp) {
     // Somewhere else: with its return address still on the stack the called code has jumped, and is gone on with from here;
     // else the program has left this call for good, and whoever called this region sees to it.
     ir.SetInsertPoint(elsewhere);
+    set_field(offsetof(state, rip), at);
+    poll(0);
     wanted->addIncoming(at, elsewhere);
     ir.CreateCondBr(ir.CreateICmpULT(field(slot_offset(4), i64), sp), look, gone);
     ir.SetInsertPoint(gone);
