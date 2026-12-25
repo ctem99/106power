@@ -287,7 +287,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 
 | Folder | Content |
 |---|---|
-| `src/p15-gentoo` | Installation of Gentoo Linux on the S822 in 6 steps, with kernel configuration and patches. Not run on the S822 |
+| `src/p15-gentoo` | Installation of Gentoo Linux on the S822 in 6 steps, with kernel configuration and patches. The command `drive.sh` does all the steps from a Mac over the network and the console. Not run on the S822 |
 
 The labels `p2` to `p18` number the parts of the project. The numbers do not state the order of work.
 

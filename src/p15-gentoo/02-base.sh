@@ -1,11 +1,12 @@
 #!/bin/bash
 # P15 step 2: the base settings of the new install in /mnt/gentoo (unpacked by 01-stage3.sh), carried from the machine's
 # earlier Gentoo install: make.conf, the Gentoo repository configuration, DNS, timezone, locales, hostname, fstab by
-# LABEL, a login on the hvc0 console, root's SSH keys and the chroot mounts. Adds the user `user` in group kvm and
-# clones the work directory /home/user/106power from a git bundle of this repository brought with the scripts (made on
-# this Mac with `git bundle create 106power.bundle --all`), installing git in the new system first (the stage3 has
-# none). Every configuration file written carries no "#" line: where the stage3's file is kept in part, its comment
-# lines are left out. At the end the logs of runs/P15/ are copied to /home/user/106power/runs/P15/ of the new system.
+# LABEL, a login on the hvc0 console whose prompt names the machine's address, root's SSH keys and the chroot mounts.
+# Adds the user `user` in group kvm and clones the work directory /home/user/106power from a git bundle of this
+# repository brought with the scripts (made on this Mac with `git bundle create 106power.bundle --all`), installing git in
+# the new system first (the stage3 has none). Every configuration file written carries no "#" line: where the stage3's
+# file is kept in part, its comment lines are left out. At the end the logs of runs/P15/ are copied to
+# /home/user/106power/runs/P15/ of the new system.
 # Usage: 02-base.sh (no arguments). P15_BUNDLE=<file> names the bundle (default: 106power.bundle in the folder above
 # src/); P15_AUTHORIZED_KEYS=<file> the SSH keys for root (default: the live system's /root/.ssh/authorized_keys).
 # Exit: 0 done, 1 failed, 2 usage, 3 refused.
@@ -82,6 +83,14 @@ if [ -e "$T/etc/securetty" ]; then
 else
   echo hvc0 | p15_write "$T/etc/securetty"
 fi
+
+# the login prompt names the address on the network the machine was installed over, which drive.sh reads there
+net=$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
+p15_write "$T/etc/issue" <<EOF
+
+This is \\n (\\s \\m \\r) \\t${net:+, address \\4{$net\}}
+
+EOF
 
 install -d -m 700 "$T/root/.ssh"
 if [ -e "$T/root/.ssh/authorized_keys" ]; then
