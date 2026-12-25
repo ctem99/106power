@@ -9,6 +9,7 @@
 // --little: for a little-endian host (ELFv2). --only: every other family is
 // taken as not made. --address: where the codes lie, 0x04000001 when not given. --report: for each line of STEM.codes
 // "translated", or "not translated" and the family that lacks.
+// P18_ENGINE=jit before it: the program gets the codes as they are and the JIT, which makes the regions there while it runs.
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -16,6 +17,7 @@
 #include <fstream>
 
 #include "../object.h"
+#include "listing.h"
 
 using namespace p18;
 
@@ -85,7 +87,9 @@ int main(int argc, char **argv) {
     llvm::StructType *routine = llvm::StructType::get(context, {i8, bytes_type, pointer});
     llvm::StructType *code_type = llvm::StructType::get(context, {i64, i64, pointer});
     std::vector<llvm::Constant *> table;
-    std::string told, line;
+    std::string told, line, text;                        // text: the JIT's code, for the report
+    const char *engine = getenv("P18_ENGINE");
+    const bool jit = engine && std::string(engine) == "jit";
 
     while (std::getline(in, line)) {
         std::string hex = line.substr(0, line.find('\t')), bytes;
@@ -100,7 +104,9 @@ int main(int argc, char **argv) {
         opt.region = [&](u64 at) { return at - address < length ? name + "_" + std::to_string(at - address) : std::string(); };
         std::vector<llvm::Constant *> regions;
         std::string lacks;
-        for (u32 at = 0; at < length; at++) {
+        if (jit && !report.empty())
+            lacks = jit_listing(name, code, length, address, one, opt, text);
+        for (u32 at = 0; at < length && !jit; at++) {
             if (at > 0 && one) {
                 regions.push_back(llvm::ConstantPointerNull::get(pointer));
                 continue;
@@ -115,7 +121,8 @@ int main(int argc, char **argv) {
         auto constant = [&](llvm::Constant *c, const std::string &n) {
             return new llvm::GlobalVariable(*module, c->getType(), true, llvm::GlobalValue::InternalLinkage, c, n);
         };
-        llvm::Constant *list = constant(llvm::ConstantArray::get(llvm::ArrayType::get(pointer, length), regions), name + "_regions");
+        llvm::Constant *list = jit ? constant(llvm::ConstantDataArray::getString(context, bytes, false), name + "_bytes")
+                                   : constant(llvm::ConstantArray::get(llvm::ArrayType::get(pointer, length), regions), name + "_regions");
         llvm::Constant *whole = constant(llvm::ConstantStruct::get(code_type, {llvm::ConstantInt::get(i64, address),
                                                                                llvm::ConstantInt::get(i64, length), list}), name + "_code");
         llvm::Function *stub = llvm::Function::Create(llvm::FunctionType::get(nothing, {pointer}, false),
@@ -135,7 +142,9 @@ int main(int argc, char **argv) {
 
     new llvm::GlobalVariable(*module, i32, false, llvm::GlobalValue::ExternalLinkage, llvm::ConstantInt::get(i32, 0),
                              "p18_across");                  // the runtime's (routines/locked.cpp)
-    link_routines(*module, {opt.little ? P18_BENCH_LITTLE : P18_BENCH_BIG, opt.little ? P18_ROUTINES_LITTLE : P18_ROUTINES_BIG});
+    module->appendModuleInlineAsm(text);
+    const char *big = jit ? P18_JIT_BIG : P18_BENCH_BIG, *little = jit ? P18_JIT_LITTLE : P18_BENCH_LITTLE;
+    link_routines(*module, {opt.little ? little : big, opt.little ? P18_ROUTINES_LITTLE : P18_ROUTINES_BIG});
     write_object(*module, files[1]);
     if (!report.empty()) {
         std::ofstream out(report);
