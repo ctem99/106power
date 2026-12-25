@@ -94,7 +94,7 @@ s64 with_guest_faults(s64 (*start_program)(u64 (&)[6]), u64 (&argument)[6]) {
 bool guest_fault(const system_fault &f) {
     if (kept[fault_signal].handler)
         p18_signal(fault_signal);
-    return f.why == system_fault::sent && on_faults.handler == ignored;
+    return f.sent && on_faults.handler == ignored;
 }
 
 static s64 set_stack(u64 wanted, u64 old) {

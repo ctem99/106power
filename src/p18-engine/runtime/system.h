@@ -30,7 +30,7 @@ u64 system_code_memory(u64 size);                     // to be read, written and
 
 // An access of this program's to memory that is not there or that it has no right to.
 struct system_fault {
-    enum { nothing_there, no_right, sent } why;       // sent: no access, somebody sent the signal
+    bool sent;                                        // no access: somebody sent the signal
     u64 address;
     u64 pc, *registers;                               // the host's instruction and its 32 registers. It goes on with what is here then
 };

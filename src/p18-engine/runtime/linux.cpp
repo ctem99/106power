@@ -248,7 +248,8 @@ u64 system_code_memory(u64 size) {
     return at;
 }
 
-// What a handler with SA_SIGINFO gets. asm-generic/siginfo.h: from its 16th byte on the address. arch/powerpc/include/uapi/asm/
+// What a handler with SA_SIGINFO gets. asm-generic/siginfo.h: from its 16th byte on the address; the code is 1 (SEGV_MAPERR) or 2
+// (SEGV_ACCERR) for an access. Which of the two says nothing under qemu-ppc64, that has 1 for both (linux-user/ppc/cpu_loop.c). arch/powerpc/include/uapi/asm/
 // ucontext.h, sigcontext.h, elf.h: the registers are gp_regs, of which the 32nd is the instruction (ptrace.h, PT_NIP).
 struct signal_information {
     int number, error, code, room;
@@ -260,13 +261,11 @@ struct signal_context {
     u64 registers[48];
 };
 constexpr u64 fault_signal = 11, with_information = 4;           // SIGSEGV, SA_SIGINFO
-enum { no_memory_there = 1, not_allowed = 2 };                   // SEGV_MAPERR, SEGV_ACCERR
 
 static bool (*handle_fault)(system_fault &);
 
 extern "C" void p18_linux_fault(int number, const signal_information *i, signal_context *c) {
-    system_fault f = {i->code == no_memory_there ? system_fault::nothing_there : i->code == not_allowed ? system_fault::no_right : system_fault::sent,
-                      i->address, c->registers[32], c->registers};
+    system_fault f = {i->code != 1 && i->code != 2, i->address, c->registers[32], c->registers};
     if (handle_fault(f)) {
         c->registers[32] = f.pc;
         return;
@@ -274,7 +273,7 @@ extern "C" void p18_linux_fault(int number, const signal_information *i, signal_
     // once more, with nobody to handle it: the access is made again, or the signal sent
     const u64 ordinary[4] = {};
     ask_linux(host_call.of[linux_rt_sigaction], fault_signal, reinterpret_cast<u64>(ordinary), 0, 8);
-    if (f.why == system_fault::sent)
+    if (f.sent)
         ask_linux(host_call.of[linux_tgkill], u64(ask_linux(host_call.of[linux_getpid])), u64(ask_linux(host_call.of[linux_gettid])), u64(number));
 }
 

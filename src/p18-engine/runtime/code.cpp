@@ -387,7 +387,7 @@ static bool near(u64 rip, u64 page) { return rip + most_region_bytes > page && r
 // that page itself, or regions of the translator are gone, which may have frames on the host's stack, the guest goes on from
 // the state before the instruction instead: that instruction alone, and then whatever region belongs behind it.
 bool on_fault(system_fault &f) {
-    code_page *const p = f.why == system_fault::no_right ? find_page(f.address / unit) : nullptr;
+    code_page *const p = f.sent ? nullptr : find_page(f.address / unit);
     if (!p || !p->guarded || !guest_writes(f.address))
         return guest_fault(f);
     p->changes++;
