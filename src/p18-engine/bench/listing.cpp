@@ -47,7 +47,7 @@ std::string jit_listing(const std::string &name, const u8 *bytes, u32 length, u6
     jit_options o;
     o.accesses = opt.order;
     o.little = opt.little;
-    if (!jit_start(&j, o, {}, {area, area_bytes, tables.data(), tables.size() * 8}, read, &g))
+    if (!jit_start(&j, o, {}, {area, area_bytes, tables.data(), tables.size() * 8}, {read, &g}))
         return "memory";
     std::string lacks;
     for (u32 at = 0; at < (one ? 1 : length); at++) {

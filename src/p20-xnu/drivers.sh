@@ -2,14 +2,15 @@
 # Builds the platform's kernel extensions for the 64-bit kernel and packs them, with the kernel's own System.kext, as the driver
 # package the kernel gets at its start: the platform expert (src/p17-kexts/AppleMacRISC4PE) and the drivers of a PowerNV machine, its
 # interrupts, clock, power and NVRAM, IOPCIFamily (src/p17-kexts/IOPCIFamily) and the PCI host bridge, IOStorageFamily
-# (src/p17-kexts/IOStorageFamily) and the AHCI controller with its disks, the SCSI family (src/p17-kexts/IOSCSIArchitectureModelFamily)
-# with the CD and DVD drives on that controller, the file systems of their discs (src/p17-kexts/cd9660, and src/p17-kexts/cddafs for
-# audio CDs), FAT (src/p17-kexts/msdosfs), NTFS (src/p17-kexts/ntfs), Windows shares (src/p17-kexts/smbfs), WebDAV folders
-# (src/p17-kexts/webdav) and the automounter's file system (src/p17-kexts/autofs), the disks of disk images
-# (src/p17-kexts/DiskImages), IOGraphicsFamily and IONDRVSupport (src/p17-kexts/IOGraphicsFamily) for the display the firmware set
-# up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for keyboards and mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI
-# controller they are on, IONetworkingFamily (src/p17-kexts/IONetworkingFamily) with the driver of a network card, and the driver
-# of the Radeon R7 430 (src/p4-r7430). They are built against the headers of the kernel they are for.
+# (src/p17-kexts/IOStorageFamily) and the AHCI controller with its disks, the SCSI family
+# (src/p17-kexts/IOSCSIArchitectureModelFamily) with the CD and DVD drives on that controller, the file systems of their discs
+# (src/p17-kexts/cd9660, and src/p17-kexts/cddafs for audio CDs), FAT (src/p17-kexts/msdosfs), NTFS (src/p17-kexts/ntfs), Windows
+# shares (src/p17-kexts/smbfs), WebDAV folders (src/p17-kexts/webdav) and the automounter's file system (src/p17-kexts/autofs), the
+# disks of disk images (src/p17-kexts/DiskImages), the read-ahead of a start (src/p17-kexts/BootCache), IOGraphicsFamily and
+# IONDRVSupport (src/p17-kexts/IOGraphicsFamily) for the display the firmware set up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for
+# keyboards and mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI controller they are on, IONetworkingFamily
+# (src/p17-kexts/IONetworkingFamily) with the driver of a network card, and the driver of the Radeon R7 430 (src/p4-r7430). They are
+# built against the headers of the kernel they are for.
 #
 # Usage: src/p20-xnu/drivers.sh <build folder> <mach_kernel> <out folder>
 #   <build folder>  what src/p20-xnu/build.sh printed: the kernel's source, and beside it what was built of it
@@ -83,6 +84,8 @@ kext PowerNVATAPI -I "$out/IOSCSIArchitectureModelFamily.source/include" PowerNV
   { tail -20 "$out/smbfs.txt" >&2; echo 'drivers: smbfs does not build' >&2; exit 1; }
 "$kexts/webdav/build.sh" -K "$headers" -o "$out" > "$out/webdav_fs.txt" 2>&1 ||
   { tail -20 "$out/webdav_fs.txt" >&2; echo 'drivers: webdav_fs does not build' >&2; exit 1; }
+"$kexts/BootCache/build.sh" -K "$headers" -o "$out" > "$out/BootCache.txt" 2>&1 ||
+  { tail -20 "$out/BootCache.txt" >&2; echo 'drivers: BootCache does not build' >&2; exit 1; }
 "$kexts/cddafs/build.sh" -K "$headers" -S "$out/IOSCSIArchitectureModelFamily.source/include" -o "$out" > "$out/cddafs.txt" 2>&1 ||
   { tail -20 "$out/cddafs.txt" >&2; echo 'drivers: cddafs does not build' >&2; exit 1; }
 python3 -I "$root/src/p20-xnu/system_kext.py" -o "$out" "$source" "$kernel" > "$out/System.txt"
@@ -94,7 +97,7 @@ for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM I
 done
 for name in IOCDStorageFamily IODVDStorageFamily IOSCSIArchitectureModelFamily IOSCSIBlockCommandsDevice IOSCSIMultimediaCommandsDevice \
     IOSCSIReducedBlockCommandsDevice SCSITaskUserClient PowerNVATAPI DiskImages cd9660 autofs msdosfs ntfs smbfs webdav_fs \
-    cddafs; do
+    cddafs BootCache; do
   packed+=("$out/$name.kext")
 done
 # the network: its family and the driver of a card

@@ -53,7 +53,9 @@ Requirements for all targets:
    kernel, the driver package and the memory disk, and enters the kernel.
 5. The kernel (xnu) starts IOKit, which matches the kernel extensions of `src/p17-kexts` and those of Apple, and mounts the root volume.
 
-The firmware layer receives the kernel, the driver package and the memory disk as one file. Planned: a start from an installed
+The firmware layer receives the kernel, the driver package and the memory disk as one file. The arguments of the petitboot entry
+become the command line of the kernel, and the kernel starts without a typed command. The prompt of OpenBIOS comes instead after a
+key, with the argument `prompt`, without arguments, or when the file is missing or damaged. Planned: a start from an installed
 system on a disk.
 
 ### Kernel
@@ -91,9 +93,9 @@ PowerDarwin's xnu-1228.15.4.
 
 The translation engine (`src/p18-engine`) shall run programs for x86 processors on Mac OS X for PowerPC. It
 shall translate x86 code to POWER8 code ahead of time and store the result on disk. A second stage shall add arm64 code, which
-macOS 27 requires. State: static x86-64 programs for Linux run translated, with the translation kept on disk. The part that
-translates while a program runs covers the instructions of the table, but no program uses it yet. Threads, signals, 32-bit x86
-programs and programs for Mac OS X are missing.
+macOS 27 requires. State: static x86-64 programs for Linux run translated, with the translation kept on disk. Code that a
+program writes or changes while it runs is translated at that moment. Threads, signals, 32-bit x86 programs and programs for
+Mac OS X are missing.
 
 ## macOS 27
 
@@ -145,6 +147,7 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | Firmware layer started from any address, as `kexec` leaves it | Shown | A stand-in for `kexec` places the layer and the kernel; the layer moves both and starts the kernel |
 | Device tree of an IBM Power System S822L in the firmware layer | Shown | The layer's code, run as a program on the Mac, turns the file of 20 cores, 160 threads and 128 GiB into the kernel's tree with every value kept. A 32-bit kernel gets no RAM between 2 and 4 GiB |
 | Kernel start | Shown | xnu-1228.15.4 starts through the firmware layer and prints its version |
+| Kernel start without a typed command | Shown | An entry of petitboot starts the layer and the 64-bit kernel with the entry's arguments. A damaged file is refused with a message |
 | Command prompt | Shown | A shell runs from a memory disk and executes programs. One thread is in use. The prompt takes no keyboard input |
 | Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device |
 | Platform driver built from Apple's source | Shown | AppleMacRISC4PE with 3 patches starts the boot processor and does not wait for parts that POWER8 lacks. It works together with the driver of the interrupt controller. The kernel reaches the same prompt. One thread is in use |
@@ -159,7 +162,7 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | Strict POWER8 mode of the project's QEMU | Shown | Keeps an old address translation until the correct instruction removes it, and reports instructions that POWER8 executes differently. Raises the interrupt of POWER8 at an instruction that does not accept a single-precision denormal |
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
 | Translation of x86-64 programs ahead of time | Shown in part | Static Linux programs, among them busybox and bash, give the same output as in QEMU's x86-64 emulation. A second start uses the translation kept on disk. No threads. Shown in emulation, not on a real POWER8 |
-| Translation while a program runs | Shown in part | Single instructions, x87, MMX and SSE to SSE4.2 included, give the results captured on x86 processors. Not yet connected to running programs |
+| Translation while a program runs | Shown in part | Single instructions, x87, MMX and SSE to SSE4.2 included, give the results captured on x86 processors. Programs that write, change and compile x86 code while they run give the same output as in QEMU's x86-64 emulation. One thread only |
 | Update of the Leopard guest to 10.5.8 | In progress | |
 | Leopard 10.5.8 from its own disk on `powernv8` | Shown | Apple's AHCI driver runs an emulated AHCI disk. The single-user prompt appears, and a file written there is still there after a new start |
 | Leopard's desktop on `powernv8` | Shown | Started with one command, on the emulated Radeon 9700 with 1 thread and 16 GB. Programs open and take input. Restart and shutdown work, and the disk keeps its contents. In some starts most icons of the Dock are not drawn |
@@ -273,7 +276,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p20-xnu` | The 64-bit kernel: patches for xnu-1504.15.3, `build.sh`, and `drivers.sh`, which builds and packs its kernel extensions |
 | `src/p20-kextd` | `kextd`, `kextload`, `kextunload` and `kextstat` for Leopard on the 64-bit kernel, and two reports of System Profiler |
 | `src/p6-gdb` | gdb commands for 32-bit and 64-bit xnu: function names, back trace, panic, registers. `trace.sh`: the last functions that a kernel ran, and the functions that it reached |
-| `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller. `PowerNVPower` restarts the machine and switches it off. `AppleMacRISC4PE` is Apple's platform driver with patches for POWER8. `PowerNVAHCI` drives AHCI disks. For the 64-bit kernel: Apple's driver families and file systems, built from their source with patches, and an own `DiskImages` |
+| `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller. `PowerNVPower` restarts the machine and switches it off. `AppleMacRISC4PE` is Apple's platform driver with patches for POWER8. `PowerNVAHCI` drives AHCI disks. For the 64-bit kernel: Apple's driver families, file systems and `BootCache`, built from their source with patches, and an own `DiskImages` |
 | `src/p2-kextbuild` | Toolchain and build script for PowerPC kernel extensions |
 | `src/sl-powernv8` | Loader for the trial of the Snow Leopard kernel |
 

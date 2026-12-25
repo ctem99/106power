@@ -13,6 +13,8 @@ namespace p18 {
 // what went wrong, "" when nothing.
 std::string make_kept(const options &opt, const std::string &path, const std::string &kept, const std::string &translator, unsigned at_once);
 
-constexpr char entries_section[] = "p18entries";      // the table of regions in the objects with --entries: lookup_entry (state.h)
+// The tables in the object with --entries: of the regions, lookup_entry (state.h); of the pages with code, guest_code_page, and
+// the numbers of the regions on them, u32 (runtime/program.h).
+constexpr char entries_section[] = "p18entries", pages_section[] = "p18pages", page_regions_section[] = "p18numbers";
 
 }  // namespace p18

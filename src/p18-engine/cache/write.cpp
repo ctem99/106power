@@ -45,6 +45,8 @@ const char script[] = R"(SECTIONS {
   . = ALIGN(0x10000);
   p18map : { KEEP(*(p18map)) }
   p18entries : { KEEP(*(p18entries)) }
+  p18pages : { KEEP(*(p18pages)) }
+  p18numbers : { KEEP(*(p18numbers)) }
   .rela.dyn : { *(.rela.*) }
   .rela.plt : { *(.rela.plt) }
   .dynsym : { *(.dynsym) }
@@ -206,7 +208,7 @@ std::string convert(const linked &from, const options &opt, const elf_program &p
 
     list.clear();
     for (const elf_segment &s : program.segments)
-        for (u64 v : {s.address, s.size, u64(s.bytes.size()), s.from, u64(s.write ? guest_write : 0)})
+        for (u64 v : {s.address, s.size, u64(s.bytes.size()), s.from, rights_of(s)})
             n.add(list, v, 8);
     put_list(c.segments, list, program.segments.size());
 
@@ -250,6 +252,9 @@ std::string convert(const linked &from, const options &opt, const elf_program &p
         list.append(reinterpret_cast<const char *>(sum_of(page).data()), sizeof(sha256));
     }
     put_list(c.pages, list, pages.size());
+    const section on_page = from.at(pages_section), numbers_there = from.at(page_regions_section);
+    put_list(c.code_pages, from.file.substr(on_page.offset, on_page.size), on_page.size / sizeof(guest_code_page));
+    put_list(c.page_regions, from.file.substr(numbers_there.offset, numbers_there.size), numbers_there.size / sizeof(u32));
     put_list(c.moves, moves, c.moves.count);
     put_list(c.imports, imports, c.imports.count);
     if (file.size() >> 32)

@@ -64,6 +64,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0150` | Memory without a limit, and its slots. The root has two size cells, where a G5 has one, so `reg` of `/memory` has one entry for each range of skiboot's memory nodes, and `reg` of the other children of the root is as long as skiboot's. `/memory` has `ram-layout-architecture`, `bank-sizes` and `slot-names`, from which System Profiler shows the slots: one for each memory module that skiboot found, with its place, size, kind, part number and serial number. If skiboot names no modules, as under QEMU, each memory node is one slot |
 | `patches/powernv/0160` | The console line that counts the nodes of `/cpus` calls them threads: the tree has one node for each hardware thread |
 | `patches/powernv/0170` | The nodes of `/cpus` are named `PowerPC,POWER8`, as skiboot names them, and no longer `PowerPC,970` |
+| `patches/powernv/0180` | The kernel starts without a typed word (`autostart.c`), and a startup file that is missing or damaged is named; see [Start of a kernel](#start-of-a-kernel) |
 | `patches/powernv/0190` | A card's own ROM has an address: the BAR at 0x30 lies in the window like the others, closed, and is the last entry of the node's `reg` and `assigned-addresses` |
 
 Not taken from the branches for the G5:
@@ -76,7 +77,18 @@ Not taken from the branches for the G5:
 
 This section applies to the mode `powernv`.
 
-1. Set the command line of the kernel, where required: `setenv boot-args <args>`
+The arguments of the loader, `/chosen/bootargs` in the tree of skiboot, become the command line of the kernel (`boot-args`). In
+petitboot they are the words after the kernel's name in the line `linux` of an entry, in QEMU the value of `-append`. With
+arguments and an initrd the kernel starts without a typed word. The prompt comes instead in these cases:
+
+- A key is pressed before the kernel starts. OpenBIOS waits 2 seconds for one; a key pressed earlier counts too.
+- The arguments contain the word `prompt`. The kernel does not get this word.
+- There are no arguments.
+- The initrd is missing or damaged. A message on the console says so.
+
+At the prompt:
+
+1. Set the command line of the kernel, where required: `setenv boot-args <args>`. It replaces the arguments of the loader.
 2. Start the kernel: `boot`
 
 The kernel comes from the initrd of the payload, which QEMU takes with `-initrd` and petitboot with kexec. Without an initrd,
@@ -89,8 +101,9 @@ The initrd holds one of these:
 - A bundle, made by `src/p6-firmware/bundle.py -o <bundle> [--drivers <mkext>] [--disk <image>] <kernel>`: the kernel with a driver
   package, a disk image, or both. The limit is 128 MiB, the largest initrd that QEMU accepts.
 
-An initrd of another kind, one that does not fit and a bundle shorter than its header states are refused with a message, and the
-prompt returns ("Aborted.").
+An initrd of another kind, one that does not fit, a bundle shorter than its header states and a bundle with a wrong Adler-32 sum
+are refused with a message, and the prompt returns (after `boot` with "Aborted."). `bundle.py` writes the sum into the header.
+A kernel without a bundle has no sum, so damage behind its header is not found.
 
 Memory layout:
 

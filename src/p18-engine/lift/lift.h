@@ -179,6 +179,7 @@ public:
     void look_at_mode();                                 // MXCSR may have another mode now: chain.h
     chain *current = nullptr;                            // the chain the instruction being lifted is translated for
     std::vector<std::pair<u64, u32>> untranslated;       // address and family of what no family did
+    std::set<u64> code_pages;                            // the pages of 4096 bytes with instructions of the region
     llvm::Function *function;
 
 private:

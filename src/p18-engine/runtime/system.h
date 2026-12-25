@@ -25,7 +25,19 @@ constexpr u64 no_file = ~u64{0};
 bool system_map(u64 at, u64 size, bool lazy, bool strong);
 u64 system_memory(u64 size);                          // the same, for the engine itself, at a place the system picks; 0: none
 bool system_protect(u64 at, u64 size, bool write, bool strong);
-bool system_run(u64 at, u64 size);                    // makes it memory to be read and run, by the host
+bool system_run(u64 at, u64 size, bool write = false);                         // makes it memory to be read and run, by the host
+u64 system_code_memory(u64 size);                     // to be read, written and run, at a multiple of its size, a power of 2; 0: none
+
+// An access of this program's to memory that is not there or that it has no right to.
+struct system_fault {
+    bool sent;                                        // no access: somebody sent the signal
+    u64 address;
+    u64 pc, *registers;                               // the host's instruction and its 32 registers. It goes on with what is here then
+};
+// Has every fault handled by `handler`, which gives false when the program is to end as the system ends one. Returns what
+// whoever started this program had set for that signal.
+struct fault_setting { bool ignored, blocked; };
+fault_setting system_catch_faults(bool (*handler)(system_fault &));
 
 // What x86-64 Linux's system call `number` asks for, asked of this system. Numbers, flags, structures and results are those
 // of x86-64 Linux, but what lies in memory is in the host's byte order. Signal handlers are the host's functions.

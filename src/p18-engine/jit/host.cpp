@@ -220,6 +220,7 @@ jit_host host() {
     h.string = code_of(p18_jit_string, h.toc);
     h.divide = code_of(p18_jit_divide, h.toc);
     h.whole = code_of(p18_jit_instruction, h.toc);
+    h.changed = code_of(p18_jit_changed, h.toc);
     return h;
 }
 
@@ -233,7 +234,9 @@ static u64 shift_flags(made kind, u64 v, u32 n, u32 size) {
     return out | (n != 1 ? 0 : kind == made::shr ? top : top ^ (v >> (size - 2) & 1)) << at_of;
 }
 
-bool jit_fault(const jit *j, u64 pc, const u64 *registers, state *s) {
+static const fault_point *fault_at(const jit *j, u64 pc) {
+    if (!jit_has(j, pc))
+        return nullptr;
     const u32 word = u32((pc - reinterpret_cast<u64>(j->out.base)) / 4);
     u32 low = 0, high = j->nfaults;
     while (low < high) {
@@ -243,12 +246,22 @@ bool jit_fault(const jit *j, u64 pc, const u64 *registers, state *s) {
         else
             high = middle;
     }
-    if (low == j->nfaults || j->faults[low].word != word)
+    return low == j->nfaults || j->faults[low].word != word ? nullptr : &j->faults[low];
+}
+
+u64 jit_rip(const jit *j, u64 pc) {
+    const fault_point *f = fault_at(j, pc);
+    return f ? f->rip : 0;
+}
+
+bool jit_fault(const jit *j, u64 pc, const u64 *registers, state *s) {
+    const fault_point *f = fault_at(j, pc);
+    if (!f)
         return false;
     for (u32 k = 0; k < 16; k++)
         s->gpr[k] = registers[host_of(k)];
-    s->rip = j->faults[low].rip;
-    const record &r = j->records[j->faults[low].record];
+    s->rip = f->rip;
+    const record &r = j->records[f->record];
     if (r.kind == made::in_state || r.stored)
         return true;
     auto number = [&](source x) { return x.reg ? registers[x.reg] : u64(s64{x.number}); };

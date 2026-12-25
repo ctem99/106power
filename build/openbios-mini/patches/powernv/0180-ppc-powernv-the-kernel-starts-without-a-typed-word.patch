@@ -1,0 +1,328 @@
+From: 106power <106power@local>
+Date: Fri, 25 Dec 2026 22:00:00 +0300
+Subject: [PATCH 180] ppc/powernv: the kernel starts without a typed word
+
+The loader's command line, /chosen/bootargs of the flattened tree, becomes
+boot-args. With such arguments and a startup file (the initrd) the kernel
+starts by itself after the banner, unless a key is pressed or the word prompt
+is among the arguments. Without arguments, or with petitboot's "" for none, the
+prompt comes as before. A missing startup file is named, and so is one that
+does not start; a bundle's header may give the Adler-32 sum of the file, which
+is then checked before anything of it is used.
+
+The start does not go through the word boot: a throw out of evaluate would
+leave the interpreter reading the evaluated text (forth/bootstrap/
+interpreter.fs, save-source), and no prompt could be used after it.
+---
+diff --git a/arch/ppc/build.xml b/arch/ppc/build.xml
+index 64bb12b..733a039 100644
+--- a/arch/ppc/build.xml
++++ b/arch/ppc/build.xml
+@@ -208,6 +208,7 @@
+   <object source="powernv/macosx.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/pci.c" flags="-I$(SRCDIR)/arch/ppc"/>
+   <object source="powernv/handover.c" flags="-I$(SRCDIR)/arch/ppc"/>
++  <object source="powernv/autostart.c" flags="-I$(SRCDIR)/arch/ppc"/>
+  </library>
+ 
+  <executable name="openbios-briq.elf" target="target" condition="BRIQ">
+diff --git a/arch/ppc/powernv/autostart.c b/arch/ppc/powernv/autostart.c
+new file mode 100644
+index 0000000..83d3a5d
+--- /dev/null
++++ b/arch/ppc/powernv/autostart.c
+@@ -0,0 +1,124 @@
++/*
++ *	<autostart.c>
++ *
++ *	OpenBIOS for PowerNV: starts the kernel with the arguments of the
++ *	loader, without a typed word
++ *
++ *   This program is free software; you can redistribute it and/or
++ *   modify it under the terms of the GNU General Public License
++ *   version 2
++ *
++ */
++
++#include "config.h"
++#include "libopenbios/bindings.h"
++#include "libc/string.h"
++#include "drivers/drivers.h"
++#include "powernv/powernv.h"
++#include "powernv/fdt.h"
++#include "powernv/macosx.h"
++
++/* how long a key is waited for; one pressed before counts too */
++#define KEY_SECONDS	2
++
++extern unsigned long timer_freq;	/* drivers/timer.c */
++
++static uint64_t
++timebase(void)
++{
++    uint32_t high, low, again;
++
++    do {
++        asm volatile("mftbu %0\n\tmftb %1\n\tmftbu %2"
++                     : "=r"(high), "=r"(low), "=r"(again));
++    } while (high != again);
++    return ((uint64_t)high << 32) | low;
++}
++
++/* whether a key comes within ticks of the timebase */
++static int
++key_within(uint64_t ticks)
++{
++    uint64_t began = timebase();
++
++    while (!availchar())
++        if (timebase() - began >= ticks)
++            return 0;
++    return 1;
++}
++
++/*
++ * The words of the loader's command line, /chosen/bootargs of the flattened
++ * tree, with a space between them: what petitboot has after the kernel's name
++ * in its entry, QEMU after -append. The word prompt is for this layer and is
++ * left out: *prompt is set. So is "", which petitboot gives with its quotation marks for an
++ * entry without arguments (discover/boot.c, "--append=%s").
++ */
++static char *
++loader_words(int *prompt)
++{
++    const void *fdt = powernv_fdt();
++    int node = fdt ? pnv_fdt_child(fdt, pnv_fdt_root(fdt), "chosen") : -1;
++    int len = 0, n;
++    const char *p = node >= 0 ? pnv_fdt_prop(fdt, node, "bootargs", &len) : NULL;
++    char *words, *out;
++
++    if (!p || len < 0)
++        len = 0;
++    words = out = malloc(len + 1);
++    for (; len; p += n, len -= n) {
++        if ((unsigned char)*p <= ' ') {		/* the 0 at the end too */
++            n = 1;
++            continue;
++        }
++        for (n = 1; n < len && (unsigned char)p[n] > ' '; n++)
++            ;
++        if (n == 6 && !memcmp(p, "prompt", n)) {
++            *prompt = 1;
++        } else if (n != 2 || memcmp(p, "\"\"", n)) {
++            if (out != words)
++                *out++ = ' ';
++            memcpy(out, p, n);
++            out += n;
++        }
++    }
++    *out = 0;
++    return words;
++}
++
++/*
++ * Runs once, after the banner and before the prompt. The loader's words
++ * become boot-args. With words and a startup file (the initrd) the kernel
++ * starts, unless a key is pressed or the word prompt is among them. It comes
++ * back when the file does not start; then, as without words or without a file,
++ * the prompt follows.
++ */
++void
++powernv_autostart(void)
++{
++    int prompt = 0;
++    char *words = loader_words(&prompt);
++    int given = words[0] != 0;
++
++    if (given)
++        set_property(find_dev("/options"), "boot-args", words,
++                     strlen(words) + 1);
++    free(words);
++    if (!powernv_table.initrd_size) {
++        printk("macosx: no startup file: the loader has given no initrd\n");
++        return;
++    }
++    if (!given || prompt)
++        return;
++    printk("macosx: starting with the loader's arguments; a key within %d s "
++           "gives the prompt\n", KEY_SECONDS);
++    if (key_within((uint64_t)KEY_SECONDS * timer_freq)) {
++        /* with what the key sends behind its first character */
++        do
++            getchar();
++        while (key_within(timer_freq / 20));
++        return;
++    }
++    fword("update-chosen");
++    powernv_boot_macosx();
++}
+diff --git a/arch/ppc/powernv/init.c b/arch/ppc/powernv/init.c
+index 3d4373a..5522a24 100644
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -145,16 +145,8 @@ static void ffilll(void)
+ #define DO8(buf,i)  DO4(buf,i); DO4(buf,i+4);
+ #define DO16(buf)   DO8(buf,0); DO8(buf,8);
+ 
+-static void adler32(void)
++uint32_t powernv_adler32(uint32_t adler, const uint8_t *buf, uint32_t len)
+ {
+-    uint32_t len = (uint32_t)POP();
+-    char *buf = (char *)POP();
+-    uint32_t adler = (uint32_t)POP();
+-
+-    if (buf == NULL) {
+-        RET(-1);
+-    }
+-
+     uint32_t base = 65521;
+     uint32_t nmax = 5552;
+ 
+@@ -182,7 +174,20 @@ static void adler32(void)
+         s2 %= base;
+     }
+ 
+-    RET(s2 << 16 | s1);
++    return s2 << 16 | s1;
++}
++
++static void adler32(void)
++{
++    uint32_t len = (uint32_t)POP();
++    uint8_t *buf = (uint8_t *)POP();
++    uint32_t adler = (uint32_t)POP();
++
++    if (buf == NULL) {
++        RET(-1);
++    }
++
++    RET(powernv_adler32(adler, buf, len));
+ }
+ 
+ /* ( size -- virt ) */
+@@ -306,6 +311,9 @@ arch_of_init(void)
+     bind_func("(adler32)", adler32);
+ 
+     bind_func("platform-boot", boot);
++    /* the start without a typed word: after the banner (main.fs) */
++    PUSH_xt(bind_noname_func(powernv_autostart));
++    fword("DIAG-initializer");
+     bind_func("(arch-go)", arch_go);
+ 
+     /* Allocate 8MB memory at load-base */
+diff --git a/arch/ppc/powernv/macosx.c b/arch/ppc/powernv/macosx.c
+index eb69cff..bd036ce 100644
+--- a/arch/ppc/powernv/macosx.c
++++ b/arch/ppc/powernv/macosx.c
+@@ -82,6 +82,24 @@ struct part {
+     uint32_t size;
+ };
+ 
++/* whether the bundle has the sum its header gives, or gives none */
++static int
++sum_is_right(const uint8_t *file, uint32_t total)
++{
++    static const uint8_t zero[4];
++    uint32_t given = *(const uint32_t *)(file + BUNDLE_SUM), sum;
++
++    if (!given)
++        return 1;
++    sum = powernv_adler32(1, file, BUNDLE_SUM);
++    sum = powernv_adler32(sum, zero, sizeof(zero));
++    sum = powernv_adler32(sum, file + BUNDLE_SUM + 4, total - BUNDLE_SUM - 4);
++    if (sum != given)
++        printk("macosx: the bundle has the sum 0x%x, its header says 0x%x\n",
++               sum, given);
++    return sum == given;
++}
++
+ /*
+  * The parts of the initrd: those a bundle's header names (macosx.h), or the
+  * file itself as the kernel. A part a bundle leaves out has size 0. 0 when the
+@@ -116,6 +134,12 @@ open_parts(const uint8_t *file, uint32_t size, struct part *part)
+                total);
+         return 0;
+     }
++    if (total < BUNDLE_HEADER_SIZE) {
++        printk("macosx: the bundle's header gives it only 0x%x bytes\n", total);
++        return 0;
++    }
++    if (!sum_is_right(file, total))
++        return 0;
+     for (i = 0; i < BUNDLE_PARTS; i++) {
+         uint32_t off = w[4 + 2 * i], len = w[5 + 2 * i];
+ 
+@@ -823,8 +847,8 @@ powernv_kernel_returned(void)
+         ;
+ }
+ 
+-void
+-powernv_boot_macosx(void)
++static void
++start_kernel(void)
+ {
+     uint32_t start = (uint32_t)powernv_table.initrd_start;
+     uint32_t size = (uint32_t)powernv_table.initrd_size;
+@@ -955,3 +979,12 @@ powernv_boot_macosx(void)
+                          low_start, low_end ? low_end - low_start : 0,
+                          kernel64);
+ }
++
++void
++powernv_boot_macosx(void)
++{
++    start_kernel();
++    printk("macosx: the startup file, 0x%llx bytes at 0x%llx, is not started: "
++           "damaged, or not one for this machine\n",
++           powernv_table.initrd_size, powernv_table.initrd_start);
++}
+diff --git a/arch/ppc/powernv/macosx.h b/arch/ppc/powernv/macosx.h
+index 5d844c6..78fefa7 100644
+--- a/arch/ppc/powernv/macosx.h
++++ b/arch/ppc/powernv/macosx.h
+@@ -45,7 +45,8 @@
+  * header, then the parts, each from a page boundary. The header is big-endian
+  * 32-bit words after the magic: version, length of the whole file, then an
+  * offset and a length for each part in the order below; 0 and 0 for one left
+- * out. Only the kernel is always there.
++ * out. Only the kernel is always there. The word after them is the Adler-32 sum
++ * of the whole file, taken with 0 in its own place; 0 in a file without one.
+  */
+ #define BUNDLE_MAGIC		"OSXBUNDL"
+ #define BUNDLE_MAGIC_SIZE	8
+@@ -55,6 +56,7 @@
+ #define BUNDLE_DRIVERS		1
+ #define BUNDLE_DISK		2
+ #define BUNDLE_PARTS		3
++#define BUNDLE_SUM		40	/* the sum's place in the header */
+ 
+ /*
+  * boot_args as xnu takes it, the same in xnu-1228.15.4, xnu-1456.1.26 and
+@@ -131,7 +133,8 @@ extern void powernv_kernel_returned(void);
+ /* methods.c */
+ extern void powernv_quiesce(void);
+ 
+-/* loads and starts the kernel in the initrd; returns only on a failure */
++/* loads and starts the kernel in the initrd; returns only on a failure, which
++   it names */
+ extern void powernv_boot_macosx(void);
+ 
+ #endif
+diff --git a/arch/ppc/powernv/powernv.h b/arch/ppc/powernv/powernv.h
+index 6ff7a2c..0cad440 100644
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -120,6 +120,13 @@ extern void powernv_ci_write(unsigned long hi, unsigned long lo,
+                              unsigned long val_hi, unsigned long val_lo,
+                              int size);
+ 
++/* init.c: Adler-32 of len bytes, going on from adler, 1 at the first */
++extern uint32_t powernv_adler32(uint32_t adler, const uint8_t *buf,
++                                uint32_t len);
++
++/* autostart.c */
++extern void powernv_autostart(void);
++
+ /* ofmem.c: the entry table's list of reserved ranges */
+ extern const struct powernv_range *powernv_reserved(void);
+ 
