@@ -91,24 +91,26 @@ static bool guest_writes(u64 at) {                    // anywhere on the host's 
 
 // The host may refuse to take the right away: it keeps a list of places with the same rights, whose length has a limit. Then the
 // page is one that was written often.
-// So it is where another thread's system call writes, or its locked instruction, which may not fault half way: the right is taken
-// first and given back when there is one, since the instruction says so first and tests the right after (routines/locked.cpp).
+// So it is where another thread's system call writes, which would fail, and where one has a locked instruction across 16 bytes,
+// which may not stop half way. The call has said so with the lock held. The instruction says so without it and tests the right
+// after (routines/locked.cpp): so here the right is taken first, and given back when there is one.
 static bool guard(code_page &p) {
     const u64 from = p.number * unit, to = from + unit;
-    p.guarded = system_protect(from, unit, false, strong_order());
-    rights_age++;
-    if (several) {
+    bool written = false;
+    for (const thread *t = several ? threads : nullptr; t; t = t->next)
+        written |= __atomic_load_n(&t->writes_to, __ATOMIC_RELAXED) > from && t->writes_from < to;
+    p.guarded = !written && system_protect(from, unit, false, strong_order());
+    if (several && p.guarded) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        bool written = false;
         for (const thread *t = threads; t; t = t->next) {
-            const u64 locked = __atomic_load_n(&t->guest.scratch[2], __ATOMIC_RELAXED);
-            written |= __atomic_load_n(&t->writes_to, __ATOMIC_RELAXED) > from && t->writes_from < to;
-            written |= locked && locked < to && locked + 8 > from;
+            const u64 at = __atomic_load_n(&t->guest.scratch[2], __ATOMIC_RELAXED);
+            written |= at && at < to && at + 8 > from;
         }
-        if (written && p.guarded && !system_protect(from, unit, true, strong_order()))
+        if (written && !system_protect(from, unit, true, strong_order()))
             (say() << "the program's code at " << hex{from} << " cannot be written").end();
-        p.guarded &= !written;
+        p.guarded = !written;
     }
+    rights_age++;
     p.guarded ? void(guarded_pages++) : void(p.changes = most_changes);
     p.live = p.guarded;
     return p.guarded;
