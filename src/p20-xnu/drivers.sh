@@ -106,7 +106,7 @@ rm -rf "$out/IONetworkingFamily.source"
   { tail -20 "$out/IONetworkingFamily.txt" >&2; echo 'drivers: IONetworkingFamily does not build' >&2; exit 1; }
 kext PowerNVE1000e -I "$out/IONetworkingFamily.source" PowerNVE1000e.cpp
 packed+=("$out/IONetworkingFamily.kext" "$out/PowerNVE1000e.kext")
-# the driver of the Radeon R7 430, which is brought up as far as its posting
+# the driver of the Radeon R7 430, with its screen
 KERNEL_HEADERS=$headers "$root/src/p4-r7430/build.sh" -K "$out" "$out" > "$out/RadeonOland.txt" 2>&1 ||
   { tail -20 "$out/RadeonOland.txt" >&2; echo 'drivers: RadeonOland does not build' >&2; exit 1; }
 packed+=("$out/RadeonOland.kext")

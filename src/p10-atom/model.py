@@ -14,6 +14,9 @@ if args not in ([], ['--modes']):
 here = os.path.dirname(os.path.abspath(__file__))
 own = {0x30, 0x34, 0x2A44, 0x2A48}      # the index and data registers, which the log names by what lies behind them
 behind = {0x34: set(), 0x2A48: set()}
+if args:                                # and what the driver itself sets there, as driverrun's log has it
+    behind[0x34].add(0x1C)
+    behind[0x2A48].update(range(0x6F, 0x9B))    # the list in oland_mc.bin lies in these
 
 
 def rows(name):
@@ -32,6 +35,11 @@ for row in rows('registers.tsv'):
 for row in rows('stages.tsv'):
     if row[2] == 'register' and (args or row[0] in '12'):
         own.update(int(a, 16) for a in re.findall(r'0x(\w+)', row[4]))
+    elif row[2] == 'registers' and args:            # a range: all of it, or groups with a distance
+        first, last = (int(a, 16) for a in re.findall(r'0x(\w+)', row[4]))
+        groups = re.search(r'groups of (\d+) registers, 0x(\w+) apart', row[10])
+        each, apart = (int(groups[1]), int(groups[2], 16)) if groups else (1, 4)
+        own.update(at + 4 * i for at in range(first, last + 1, apart) for i in range(each) if at + 4 * i <= last)
 
 
 def table(name, numbers, step, digits):
@@ -41,7 +49,7 @@ def table(name, numbers, step, digits):
             runs[-1][1] = n
         else:
             runs.append([n, n])
-    print('static const Range16 %s[] = {' % name)
+    print('static const Registers %s[] = {' % name)
     line = '   '
     for run in runs:
         item = ' { 0x%0*x, 0x%0*x },' % (digits, run[0], digits, run[1])
