@@ -6,8 +6,9 @@
 // state::mxcsr. So whoever enters guest code calls p18_mxcsr_enter, and whoever wants the whole MXCSR p18_mxcsr_leave (a
 // signal frame has its own FPSCR: p18_mxcsr_of).
 //
-// The ordinary mode is all exceptions masked, FTZ and DAZ off. Code tests for it and does everything else, and what POWER8
-// does not do as x86 (a denormal operand, a new NaN, a tiny result), by p18_sse_exact and p18_sse_ordered.
+// The ordinary mode is all exceptions masked, FTZ and DAZ off. Code looks at it where a region begins and after what may
+// change it, and does everything else, and what POWER8 does not do as x86 (a denormal operand, a new NaN, a tiny result), by
+// p18_sse_exact and p18_sse_ordered. lift/chain.h says when a test for these may be left out.
 #pragma once
 #include "decode/insn.h"
 
