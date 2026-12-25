@@ -39,7 +39,7 @@ cd "$tmp"
 kext() { # name, folder, start and stop, files: with the names its Xcode project gives
   local name=$1 folder=$2 module=$3 to=$out; shift 3
   [ "$name" = PPP ] || to=$out/$name.ppp/Contents/PlugIns
-  # -Wshorten-64-to-32 names 41 places: lengths of packets, times and the counters of 32 bits that the ioctls give
+  # -Wshorten-64-to-32 would name some forty places: lengths of packets, times and the counters of 32 bits that the ioctls give
   "$here/../../p2-kextbuild/kext.sh" -a ppc64 -K "$headers" -s . -p "$folder/$name-kext-Info.plist" -M "$module" \
     -I Family -I include -I Drivers/L2TP/L2TP-plugin -D PRIVATE -C -Wall -C -Werror -C -Wno-format -C -Wno-pointer-sign \
     -C -Wno-parentheses -o "$to" "${@/#/$folder/}"
