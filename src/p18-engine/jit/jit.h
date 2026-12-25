@@ -42,9 +42,30 @@ struct jit_options {
 // What the JIT's code calls: addresses of code, not descriptors. host() fills it in the program itself; on the Mac it stays
 // empty.
 struct jit_host {
-    u64 find, drop_stack, trap, untranslated, flags, update, string, divide, whole;
+    u64 find, drop_stack, trap, untranslated, flags, update, string, divide, whole, changed;
     u64 toc;                                                   // r2, for the descriptors of ELFv1
 };
+
+// How a region learns that the guest code it was made of is another one now.
+enum class watched : u8 {
+    no,                      // it is told: whoever makes it possible to write there calls jit_drop first
+    at_entry,                // its code compares the bytes whenever it is entered: they may be written with nobody noticing. It
+                             // ends behind an instruction that waits for earlier writes, as x86 asks of who writes by another address
+    at_stores,               // the same, and it ends behind each instruction that may write memory, so that a program sees at once
+                             // what it has changed itself
+};
+
+// What the JIT asks about the guest's memory.
+struct jit_guest {
+    // The code from an address on, and how many bytes of it may be read (15 are enough); 0 where nothing is.
+    const u8 *(*bytes)(void *, u64 address, u32 *available);
+    void *context = nullptr;
+    // These may be left out; then nobody drops a region, and none keeps the bytes it was made of.
+    watched (*watch)(void *, u64 address) = nullptr;           // for a region that begins there, 960 bytes long at most
+    void (*guard)(void *, u64 from, u64 to) = nullptr;         // from now on jit_drop is called before these bytes change
+    void (*dropped)(void *, u64 address) = nullptr;            // the region there is to leave the threads' lookup tables
+};
+constexpr u32 most_region_bytes = 960;
 
 // The table of regions made, by guest address. A block is there from the first jump to its address on; `code` is 0 until its
 // region is made, and again after it was dropped. The jumps between regions are branches to a stub at first, which looks
@@ -54,10 +75,15 @@ struct jit_host {
 struct block {
     u64 address, entries;
     u32 code;                // the word of its `polled` door
-    u32 length;              // guest bytes
+    u32 length;              // guest bytes that say what the region is
     u32 next;                // of the blocks with one hash, by number
+    u32 beside;              // of the blocks that begin in pages with one hash
     u32 jumps;               // the first `site` that goes here, 0: none
+    u32 asleep;              // `code` of a region that was dropped, and is right again when the guest's bytes are the same
+    u32 bytes;               // the word where the bytes it was made of are, 0: they are not kept
+    bool whole;              // it ends in an instruction, not in what is none or not a whole one
     bool plain;
+    watched watch;
 };
 
 struct site {
@@ -87,11 +113,10 @@ struct jit {
     jit_options opt;
     jit_host host;
     code out;
-    // The guest's code from an address on, and how many bytes of it may be read (15 are enough); 0 where nothing is.
-    const u8 *(*guest)(void *, u64 address, u32 *available);
-    void *guest_context;
+    jit_guest guest;
 
     u32 *heads;              // by hash: number of a block
+    u32 *pages;              // the same by the hash of the page it begins in
     block *blocks;
     site *sites;
     fault_point *faults;
@@ -100,10 +125,14 @@ struct jit {
     u32 hashes, nblocks, most_blocks, nsites, most_sites, nfaults, most_faults, nrecords, most_records;
     struct {                                                   // places of the code all regions share
         u32 enter, leave, call_state, call_address, jump_address, elsewhere, flags, carry, drop;
-        u32 find, trap, untranslated, update, string, divide, whole, instruction, seldom;
+        u32 find, trap, untranslated, update, string, divide, whole, instruction, seldom, changed;
         u32 end;
     } at;
     u64 crossings;
+    block single;            // of jit_once
+    struct {
+        u64 made, dropped, woken, emptied, entered;          // entered: what jit_empty has taken from the blocks
+    } count;
     u32 lock;
     bool usual;              // of jit_find
     bool several;            // more than one thread runs the code. The runtime sets it before the second one starts
@@ -111,7 +140,7 @@ struct jit {
 };
 
 // Makes an empty JIT. False when the memory does not do.
-bool jit_start(jit *, const jit_options &, const jit_host &, const jit_memory &, const u8 *(*guest)(void *, u64, u32 *), void *context);
+bool jit_start(jit *, const jit_options &, const jit_host &, const jit_memory &, const jit_guest &);
 jit_host host();
 
 // The region at a guest address, made now if there is none; 0 when the JIT is full: then all threads leave its code, their
@@ -121,6 +150,10 @@ jit_host host();
 region jit_find(jit *, u64 address, bool usual = true);
 void jit_empty(jit *);
 
+// A region of the one instruction there, which nobody finds and no change drops: for a store into the page of its own region,
+// after which the guest goes on in what is there then. 0 when the JIT is full.
+region jit_once(jit *, u64 address, bool usual = true);
+
 // A thread may run new code only after an isync of its own (Power ISA 2.07B Book II 1.9, the second case), which jit_find ends
 // with. A jump of an older region that is turned to a new one would lead other threads past that. So when there are several,
 // a new region's jumps go straight to the regions there are, but those of older ones to it stay on their stubs until the
@@ -128,13 +161,17 @@ void jit_empty(jit *);
 // was made.
 void jit_link(jit *);
 
-// Guest code in from..to was written or taken away: no jump goes to a region made of it any more. The caller takes them out of
-// the threads' lookup tables; one that runs such a region goes on in it until it leaves.
+// Guest code in from..to is going to be written or taken away: no jump goes to a region made of it any more. A thread that runs
+// such a region goes on in it until it leaves. When the address is asked for again and has the same bytes, so is the region.
 void jit_drop(jit *, u64 from, u64 to);
+void jit_forget(jit *, u64 address);                          // the region that begins there: its bytes are other ones now
 
-// Whether an address is in the JIT's code, and after a fault there: writes the guest's state, as it is before the instruction
-// that faulted, into the block, from the host's 32 registers. False when no guest access and no poll is at `pc`.
+u64 jit_entered(const jit *);                                 // how often regions were entered, if they count it
+
+// Whether an address is in the JIT's code, and after a fault there: which guest instruction it was, and the guest's state as it
+// is before it, written into the block from the host's 32 registers. 0 and false when no guest access and no poll is at `pc`.
 bool jit_has(const jit *, u64 pc);
+u64 jit_rip(const jit *, u64 pc);
 bool jit_fault(const jit *, u64 pc, const u64 *registers, state *);
 
 // A string instruction, and all that p18_jit_string is told of a repeated one.
@@ -158,6 +195,8 @@ extern "C" {
 // number of 64 bits: gives 1 when it raises #DE and nothing was changed, else 0.
 u64 p18_jit_string(state *, u64 what);
 u64 p18_jit_divide(state *, u64 d, u64 is_signed);
+// The runtime's: the region at the address has found that its bytes are other ones (watched). Gives the address back.
+u64 p18_jit_changed(state *, u64 address);
 }
 
 }  // namespace p18

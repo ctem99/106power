@@ -107,9 +107,36 @@ static constexpr struct {
     {linux_sched_getparam, {{1, true, number_4}}},
     {linux_sched_setparam, {{1, false, number_4}}},
     {linux_sched_setscheduler, {{2, false, number_4}}},
-    {linux_rt_sigprocmask, {{1, false, number_8}, {2, true, number_8}}},
     {linux_rt_sigpending, {{0, true, number_8}}},
 };
+
+// Where the host's system writes itself into the guest's memory: the arguments with the address and the number of bytes. What
+// comes through a copy the runtime writes, and its fault is as good as the guest's.
+static constexpr struct {
+    u16 number;
+    u8 at, bytes;
+} calls_that_write[] = {
+    {linux_read, 1, 2}, {linux_pread64, 1, 2}, {linux_getdents64, 1, 2}, {linux_getcwd, 0, 1}, {linux_readlink, 1, 2},
+    {linux_readlinkat, 2, 3}, {linux_getrandom, 0, 1}, {linux_getxattr, 2, 3}, {linux_lgetxattr, 2, 3}, {linux_fgetxattr, 2, 3},
+    {linux_listxattr, 1, 2}, {linux_llistxattr, 1, 2}, {linux_flistxattr, 1, 2},
+};
+
+static void open_for(u64 number, const u64 (&a)[6]) {
+    for (auto &c : calls_that_write)
+        if (c.number == number)
+            return going_to_write(a[c.at], a[c.bytes]);
+    switch (number) {
+    case linux_mincore: return going_to_write(a[2], (a[1] + guest_page - 1) / guest_page);
+    case linux_uname: return going_to_write(a[0], 6 * 65);
+    case linux_prctl:
+        if (u32(a[0]) == 16)                          // linux/prctl.h: PR_GET_NAME
+            going_to_write(a[1], 16);
+        return;
+    case linux_madvise:                               // asm-generic/mman-common.h: MADV_DONTNEED, FREE, REMOVE, DONTNEED_LOCKED take
+        if (u32(a[2]) == 4 || u32(a[2]) == 8 || u32(a[2]) == 9 || u32(a[2]) == 24)               // what is there away
+            code_changes(a[0], a[0] + a[1]);
+    }
+}
 
 template <class T> static void turn(u64 &to, u64 &from) {
     T value;
@@ -177,6 +204,9 @@ static s64 ask_with_list(u64 number, u64 (&a)[6], u32 which, const char *fields,
     if (!list)
         return no_memory;
     turn_fields(a[which] = list.at, guest, fields, count);
+    if (number == linux_readv || number == linux_preadv)
+        for (u64 k = 0; k < count; k++)
+            going_to_write(reinterpret_cast<const u64 *>(list.at)[2 * k], reinterpret_cast<const u64 *>(list.at)[2 * k + 1]);
     const s64 r = ask(number, a);
     if (r >= 0 && back)
         turn_fields(guest, list.at, fields, count);
@@ -360,22 +390,24 @@ static s64 segment_base(state *s, u64 what, u64 value) {
 static s64 answer(state *s) {
     u64 a[6] = {s->gpr[7], s->gpr[6], s->gpr[2], s->gpr[10], s->gpr[8], s->gpr[9]};
     const u64 number = u32(s->gpr[0]);                // Linux arch/x86/entry/syscall_64.c:37, 59
+    open_for(number, a);
     if (number < guest_calls && plain_call.is[number])
         return ask(number, a);
     switch (number) {
-    case linux_exit: system_exit_thread(a[0]);
-    case linux_exit_group: system_exit(a[0]);
+    case linux_exit: report_code(); system_exit_thread(a[0]);
+    case linux_exit_group: report_code(); system_exit(a[0]);
     case linux_mmap:
         if ((a[3] & 0x22) != 0x22)                    // asm-generic/mman-common.h: not MAP_PRIVATE and MAP_ANONYMOUS, so others
             s->alone = 0;                             // may write it, a private one's file too
         return memory_call(number, a);
     case linux_brk: case linux_munmap: case linux_mprotect: case linux_mremap: return memory_call(number, a);
-    case linux_rt_sigaction: case linux_sigaltstack: case linux_rt_sigsuspend: case linux_pause: return signal_call(number, a);
+    case linux_rt_sigaction: case linux_rt_sigprocmask: case linux_sigaltstack: case linux_rt_sigsuspend: case linux_pause:
+        return signal_call(number, a);
     case linux_arch_prctl: return segment_base(s, a[0], a[1]);
     case linux_fork: return fork(s, 17, 0, 0, 0, 0);  // SIGCHLD
     case linux_vfork: return fork(s, 0x4000 | 17, 0, 0, 0, 0);
     case linux_clone: return fork(s, a[0], a[1], a[2], a[3], a[4]);
-    case linux_execve: return execute(a);
+    case linux_execve: return with_guest_faults(execute, a);
     case linux_fcntl: return file_control(a);
     case linux_ioctl: return device_control(a);
     case linux_getdents64: return directory(a);
@@ -424,6 +456,8 @@ static s64 answer(state *s) {
 
 extern "C" u64 p18_syscall(state *s) {
     s->gpr[0] = u64(answer(s));
+    if (drop_stack_soon)
+        p18_drop_stack(s, s->gpr[1]);
     return s->gpr[1];
 }
 

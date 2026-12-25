@@ -14,7 +14,8 @@ void p18_cpuid(state *);
 u32 p18_across = 0;                                   // the lock of accesses across a line (routines/locked.cpp)
 }
 
-// What a guest thread has of the engine's; the host's stack lies before it. state::scratch[0]: where that stack begins.
+// What a guest thread has of the engine's; the host's stack lies before it. state::scratch[0]: where that stack begins. [1]: not
+// 0 when p18_run is to begin with one instruction alone.
 struct thread {
     state guest;
     lookup_entry table[lookup_entries];
@@ -24,7 +25,9 @@ constexpr u64 guest_stack = 8 << 20;
 
 guest_program program;
 const kept_entry *kept_entries;
-u64 kept_end;
+u64 kept_end, kept_fault_count;
+const kept_fault *kept_faults;
+const u8 *kept_values;
 
 static bool strong_order() { return program.order == u64(order::sao); }
 
@@ -77,38 +80,20 @@ message say() {
 
 // from region to region
 
-u64 region_address(u64 number) { return kept_entries ? kept_entries[number].guest : program.region[number].address; }
-
-u64 first_region(u64 address) {
-    u64 low = 0, high = program.regions;
-    while (low < high) {
-        u64 middle = (low + high) / 2;
-        if (region_address(middle) < address)
-            low = middle + 1;
-        else
-            high = middle;
-    }
-    return low;
-}
-
 extern "C" {
 
 [[noreturn, gnu::used, gnu::noinline]] void p18_run(state *s, u64 at) {
     const lookup_entry *table = reinterpret_cast<const lookup_entry *>(s->lookup);
+    drop_stack_soon = false;                          // the host's stack is empty
+    if (s->scratch[1]) {
+        s->scratch[1] = 0;
+        at = region_at(s, at, true)(s);
+    }
     for (;;) {
         const lookup_entry &e = table[at % lookup_entries];
         region code = e.address == at ? e.code : p18_find(s, at);
         at = code(s);
     }
-}
-
-region p18_find(state *s, u64 address) {
-    const u64 found = first_region(address);
-    if (found == program.regions || region_address(found) != address)
-        (say() << "the program goes to " << hex{address} << ", where the translator found no code").end();
-    lookup_entry &e = reinterpret_cast<lookup_entry *>(s->lookup)[address % lookup_entries];
-    e = kept_entries ? lookup_entry{address, reinterpret_cast<region>(kept_base + kept_entries[found].code)} : program.region[found];
-    return e.code;
 }
 
 // 128 bytes: a frame with the areas the ABIs want a caller to have (112 bytes in ELFv1).
@@ -125,7 +110,7 @@ u64 p18_trap(state *s, u64 vector, u64 error) {
 }
 
 u64 p18_untranslated(state *s) {
-    (say() << "the instruction at " << hex{s->rip} << " is one the translator does not do").end();
+    (say() << "the instruction at " << hex{s->rip} << " is one the engine does not do").end();
 }
 
 // for the compiler
@@ -151,14 +136,15 @@ void *memset(void *to, int value, unsigned long count) {
 
 // the guest's memory
 
-// Rights are kept by the host's pages: where one has parts of several segments it gets what any of them needs.
-static bool written_to(u64 at, u64 page) {
+// Rights are kept by pages: where one has parts of several segments it gets what any of them needs. 0: no segment is there.
+static u64 rights_of(u64 at, u64 page) {
+    u64 rights = 0;
     for (u64 k = 0; k < program.segments; k++) {
         const guest_segment &g = program.segment[k];
-        if (g.rights & guest_write && g.address < at + page && at < g.address + g.size)
-            return true;
+        if (g.address < at + page && at < g.address + g.size)
+            rights |= may_read | (g.rights & guest_write ? may_write : 0) | (g.rights & guest_run ? may_run : 0);
     }
-    return false;
+    return rights;
 }
 
 static void map_program(u64 page) {
@@ -179,12 +165,14 @@ static void map_program(u64 page) {
         const guest_segment &g = program.segment[k];
         u64 at = g.address & -page, end = (g.address + g.size + page - 1) & -page;
         for (at = at < done ? done : at; at < end; at = done) {
-            bool write = written_to(at, page);
-            for (done = at + page; done < end && written_to(done, page) == write;)
+            const bool write = rights_of(at, page) & may_write;
+            for (done = at + page; done < end && bool(rights_of(done, page) & may_write) == write;)
                 done += page;
             if (!write && !system_protect(at, done - at, false, strong_order()))
                 (say() << "the program's memory at " << hex{at} << " cannot be protected").end();
         }
+        for (at = g.address & -guest_page; at < g.address + g.size; at += guest_page)
+            note_area(at, at + guest_page, rights_of(at, guest_page), false);
     }
 }
 
@@ -208,6 +196,17 @@ static u64 length(const u8 *text) {                   // with the 0 that ends it
     return n;
 }
 
+// Whether the program header PT_GNU_STACK asks for a stack with code. Without one an x86-64 program gets none (Linux
+// arch/x86/include/asm/elf.h, the table before elf_read_implies_exec, "exec-none").
+static bool stack_runs() {
+    for (u64 k = 0; program.headers && k < program.header_count; k++) {
+        const u32 *header = reinterpret_cast<const u32 *>(program.headers + k * program.header_size);
+        if (turned(header[0]) == 0x6474E551)          // elf.h: p_type, then p_flags, of which bit 0 is "execute"
+            return turned(header[1]) & 1;
+    }
+    return false;
+}
+
 // Types of the auxiliary vector: linux/auxvec.h of linux-libc-dev 6.12.38. The order below is that of Linux
 // (fs/binfmt_elf.c:249-277). There is no vDSO, so there is no AT_SYSINFO_EHDR.
 enum auxiliary : u64 {
@@ -229,6 +228,7 @@ static u64 make_stack(const start_values &v, u64 features) {
     u64 size = (guest_stack + texts + v.page - 1) & -v.page;
     if (guest_end - size < guest_program_end || !system_map(guest_end - size, size, true, strong_order()))
         (say() << "the guest's stack, " << size << " bytes below " << hex{guest_end} << ", is not to be had").end();
+    note_area(guest_end - size, guest_end, may_read | may_write | (stack_runs() ? u64(may_run) : 0), false);
 
     stack s{guest_end - 8};
     path = reinterpret_cast<const u8 *>(s.bytes(path, length(path)));
@@ -288,8 +288,31 @@ static u64 make_stack(const start_values &v, u64 features) {
     return s.top;
 }
 
+// The value of an environment variable, null when there is none.
+static const u8 *variable(const start_values &v, const char *name) {
+    for (u64 k = 0; k < v.variables; k++) {
+        u64 n = 0;
+        while (name[n] && v.variable[k][n] == u8(name[n]))
+            n++;
+        if (!name[n] && v.variable[k][n] == '=')
+            return v.variable[k] + n + 1;
+    }
+    return nullptr;
+}
+
+// Two variables are the engine's, unless the program has the rights of another user: P18_ENGINE=jit has the JIT make all code, also
+// where the translator has made some. P18_REPORT names a file that gets a line with what the JIT did when the program ends.
 void start(const start_values &given) {
     start_values v = given;
+    bool jit_alone = false;
+    if (!v.secure) {
+        report_file = variable(v, "P18_REPORT");
+        if (const u8 *engine = variable(v, "P18_ENGINE")) {
+            jit_alone = engine[0] == 'j' && engine[1] == 'i' && engine[2] == 't' && !engine[3];
+            if (!jit_alone && engine[0])
+                (say() << "P18_ENGINE is jit or nothing, not " << reinterpret_cast<const char *>(engine)).end();
+        }
+    }
     if (&p18_program)
         program = p18_program;
     else
@@ -298,13 +321,14 @@ void start(const start_values &given) {
     close_input();
     const guest_segment &last = program.segment[program.segments - 1];
     start_memory(v.page, last.address + last.size);
-    const u64 size = host_stack + sizeof(thread), at = system_memory(size);
-    if (!at)
+    const u64 size = host_stack + sizeof(thread), at = system_memory(size), poll_page = system_memory(v.page);
+    if (!at || !poll_page)
         (say() << "no memory for a thread, " << size << " bytes").end();
     thread &t = *reinterpret_cast<thread *>(at + host_stack);
     t.table[0].address = 1;                           // an empty entry has an address of another place
     state &s = t.guest;
     s.lookup = reinterpret_cast<u64>(t.table);
+    s.poll_page = poll_page;
     s.scratch[0] = at + host_stack;
     s.host_stack_limit = at + host_stack_reserve;
     s.alone = 1;                                      // until it maps what others may write (syscalls.cpp)
@@ -322,6 +346,7 @@ void start(const start_values &given) {
     s.mxcsr = mxcsr_ordinary;                         // 1F80H, what the processor starts with, and so does x87's 037FH
     s.x87_control = 0x37F;
     p18_mxcsr_enter(&s);
+    start_code(&s, v.page, jit_alone);
     p18_drop_stack(&s, program.entry);
 }
 

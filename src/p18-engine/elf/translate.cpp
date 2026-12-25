@@ -34,6 +34,8 @@ public:
     }
 
     translation run() {
+        if (part.none)
+            return result;
         want(program.entry);
         for (certain = true; !found.empty();)
             make(next(found));
@@ -64,6 +66,7 @@ public:
     }
 
     std::map<u64, llvm::Function *> regions;          // null until it is made
+    std::map<u64, std::set<u64>> on_page;             // by the address of a page, the regions with instructions on it
 
 private:
     static std::string name(u64 at) { return "x" + llvm::utohexstr(at, true); }
@@ -116,8 +119,14 @@ private:
         opt.only_search = made++ % part.count != part.number;      // another object has it
         frame f(module, opt, name(at), code, at);
         regions[at] = f.function;
+        for (u64 page : f.code_pages)
+            on_page[page].insert(at);
+        u32 word[most_gone_words];
+        const u32 words = gone_code(at, word);
         if (opt.only_search)
             f.function->deleteBody();
+        else
+            f.function->setPrefixData(llvm::ConstantDataArray::get(module.getContext(), llvm::ArrayRef<u32>(word, words)));
         for (auto [where, family] : f.untranslated)
             result.untranslated.emplace(where, translation::lack{family, certain});
     }
@@ -183,26 +192,41 @@ translation translate(llvm::Module &module, options opt, const elf_program &prog
     };
 
     // the structures of runtime/program.h and state.h
-    static_assert(sizeof(guest_segment) == 5 * 8 && sizeof(lookup_entry) == 2 * 8 && sizeof(guest_program) == 9 * 8);
+    static_assert(sizeof(guest_segment) == 5 * 8 && sizeof(lookup_entry) == 2 * 8 && sizeof(guest_code_page) == 3 * 8 &&
+                  sizeof(guest_program) == 12 * 8);
     llvm::StructType *segment = llvm::StructType::get(context, {i64, i64, i64, pointer, i64});
     llvm::StructType *entry = llvm::StructType::get(context, {i64, pointer});
-    std::vector<llvm::Constant *> segments, regions;
-    for (const auto &[at, function] : f.regions)
+    llvm::StructType *code_page = llvm::StructType::get(context, {i64, i64, i64});
+    std::vector<llvm::Constant *> segments, regions, pages;
+    std::vector<u32> page_regions;
+    std::map<u64, u32> number_of;
+    for (const auto &[at, function] : f.regions) {
+        number_of[at] = u32(regions.size());
         regions.push_back(llvm::ConstantStruct::get(entry, {number(at), function}));
+    }
+    for (const auto &[at, those] : f.on_page) {
+        pages.push_back(llvm::ConstantStruct::get(code_page, {number(at), number(page_regions.size()), number(those.size())}));
+        for (u64 region : those)
+            page_regions.push_back(number_of.at(region));
+    }
+    llvm::GlobalVariable *const tables[] = {list(entry, regions, "p18_regions"), list(code_page, pages, "p18_code_pages"),
+                                            constant(llvm::ConstantDataArray::get(context, page_regions), "p18_page_regions")};
     if (part.entries) {
-        llvm::GlobalVariable *table = list(entry, regions, "p18_regions");
-        table->setLinkage(llvm::GlobalValue::ExternalLinkage);      // nothing in the object uses it
-        table->setSection(entries_section);
+        const char *const sections[] = {entries_section, pages_section, page_regions_section};
+        for (u32 k = 0; k < 3; k++) {
+            tables[k]->setLinkage(llvm::GlobalValue::ExternalLinkage);      // nothing in the object uses it
+            tables[k]->setSection(sections[k]);
+        }
         return result;
     }
     for (const elf_segment &s : program.segments)
         segments.push_back(llvm::ConstantStruct::get(segment, {
             number(s.address), number(s.size), number(s.bytes.size()),
-            constant(llvm::ConstantDataArray::getString(context, s.bytes, false), "p18_segment"), number(s.write ? guest_write : 0)}));
+            constant(llvm::ConstantDataArray::getString(context, s.bytes, false), "p18_segment"), number(rights_of(s))}));
     constant(llvm::ConstantStruct::getAnon({
         number(program.entry), number(program.headers), number(program.header_size), number(program.header_count),
         number(u64(opt.order)), number(segments.size()), list(segment, segments, "p18_segments"),
-        number(regions.size()), list(entry, regions, "p18_regions")}), "p18_program", llvm::GlobalValue::ExternalLinkage);
+        number(regions.size()), tables[0], number(pages.size()), tables[1], tables[2]}), "p18_program", llvm::GlobalValue::ExternalLinkage);
     return result;
 }
 
