@@ -2,15 +2,16 @@
 // Page numbers are those of the PDF of Intel's combined manual, 325462; "ISA" is the Power ISA 2.07B.
 //
 // Each is done by the POWER8 instruction of the same name when MXCSR is in its ordinary mode and no lane is one where the two
-// differ, else by a routine (routines/sse_fp.h says which mode that is, and where the flags lie). The mode is tested before
-// each instruction; between them MXCSR stays in a register. A scalar operation is done in all lanes alike: so the other lanes
-// raise no flags of their own.
+// differ, else by a routine (routines/sse_fp.h says which mode that is, and where the flags lie). There are two translations of
+// each (chain.h): the quick one, for the ordinary mode, does the operation and tells the chain what has to be tested; the
+// careful one tests the mode and the lanes by itself and calls the routine. The estimates have the careful one alone. A scalar
+// operation on floats, and the careful one on doubles, is done in all lanes alike: so the other lanes raise no flags of their own.
 #include <string>
 
 #include <llvm/IR/IntrinsicsPowerPC.h>
 #include <llvm/IR/MDBuilder.h>
 
-#include "lift.h"
+#include "chain.h"
 #include "routines/sse_fp.h"
 
 namespace p18 {
@@ -30,11 +31,13 @@ struct sse_fp {
     const bool scalar;
     const u32 bits, count;
     const u64 variant;                                   // what the routines have to know beside the operation
+    chain *const all_of_it;                              // null when it is lifted by itself
+    const bool quick;
     llvm::FixedVectorType *numbers, *floats;             // the lanes as integers and as floating point
 
     sse_fp(frame &f, const insn &i, u32 bits, bool scalar)
         : f(f), i(i), ir(f.ir), to(i.operands[0]), from(i.operands[1]), scalar(scalar), bits(bits), count(128 / bits),
-          variant((bits == 64 ? sse_double : 0) | (scalar ? sse_scalar : 0)),
+          variant((bits == 64 ? sse_double : 0) | (scalar ? sse_scalar : 0)), all_of_it(f.current), quick(all_of_it && all_of_it->quick),
           numbers(llvm::FixedVectorType::get(ir.getIntNTy(bits), count)),
           floats(llvm::FixedVectorType::get(bits == 64 ? ir.getDoubleTy() : ir.getFloatTy(), count)) {}
 
@@ -46,25 +49,32 @@ struct sse_fp {
     Value *repeated(Value *v) const {                    // lane 0 in all
         return f.shuffle(v, v, llvm::SmallVector<int, 4>(count, 0));
     }
-    Value *first() const {
-        Value *v = f.as(f.xmm(to.reg), ir.getIntNTy(bits));
+    // The operands, as the translation that is being written calculates with them: for the careful one all lanes as integers,
+    // for the quick one as floating point, and a double by itself.
+    Value *ready(Value *v) const {
+        if (quick)
+            return scalar ? all_of_it->first(v, bits) : ir.CreateBitCast(v, floats);
+        if (!v->getType()->isVectorTy())
+            return ir.CreateVectorSplat(count, v);
+        v = f.as(v, ir.getIntNTy(bits));
         return scalar ? repeated(v) : v;
     }
+    Value *first() const { return ready(f.xmm(to.reg)); }
     // "The address of a 128-bit packed memory operand must be aligned on a 16-byte boundary", p. 260 and 276; #GP, p. 3395
     Value *second() const {
-        if (from.kind != memory) {
-            Value *v = f.as(f.xmm(from.reg), ir.getIntNTy(bits));
-            return scalar ? repeated(v) : v;
-        }
-        if (scalar)
-            return ir.CreateVectorSplat(count, f.guest_load(f.address(from), bits));
+        if (from.kind != memory)
+            return ready(f.xmm(from.reg));
+        if (all_of_it)
+            all_of_it->close();
         Value *at = f.address(from);
-        f.trap_if(ir.CreateNot(f.test_aligned(at, 16)), general_protection_fault);
-        return f.as(f.guest_load(at, 128), ir.getIntNTy(bits));
+        if (!scalar)
+            f.trap_if(ir.CreateNot(f.test_aligned(at, 16)), general_protection_fault);
+        Value *v = f.guest_load(at, scalar ? bits : 128);
+        return ready(all_of_it ? all_of_it->open(v) : v);
     }
     outcome set(Value *v) const {
         if (scalar)                                      // the upper lanes of the destination stay
-            v = f.insert(f.as(f.xmm(to.reg), ir.getIntNTy(bits)), f.extract(v, 0), 0);
+            v = f.insert(f.as(f.xmm(to.reg), v->getType()->getScalarType()), v->getType()->isVectorTy() ? f.extract(v, 0) : v, 0);
         f.set_xmm(to.reg, f.as_xmm(v));
         return outcome::translated;
     }
@@ -123,21 +133,54 @@ struct sse_fp {
         }));
     }
 
+    Value *calculated(sse_operation which, Value *a, Value *b) const {       // by the host, with its flags; a is not used by sqrt
+        static const on::ID ids[] = {on::experimental_constrained_fadd, on::experimental_constrained_fsub,
+                                     on::experimental_constrained_fmul, on::experimental_constrained_fdiv,
+                                     on::experimental_constrained_sqrt};
+        llvm::SmallVector<Value *, 2> v{b};
+        if (which != sse_sqrt)
+            v.insert(v.begin(), a);
+        f.function->addFnAttr(llvm::Attribute::StrictFP);
+        return ir.CreateConstrainedFPIntrinsic(ids[which], {b->getType()}, v, {}, "", nullptr, llvm::RoundingMode::Dynamic, llvm::fp::ebStrict);
+    }
+    // Two operands or one, of which the chain is told that they have to be usable.
+    void usable(Value *a, Value *b) const {
+        all_of_it->usable(a, all_of_it->often_zero(to));
+        all_of_it->usable(b, all_of_it->often_zero(from));
+    }
+    outcome quick_arithmetic(sse_operation which) const {
+        chain &c = *all_of_it;
+        Value *b = second(), *a = which == sse_sqrt ? nullptr : first();
+        Value *r = calculated(which, a, b);
+        if (scalar && bits == 32)
+            c.all_alike(r);
+        switch (which) {
+        case sse_div:
+            c.quotient(a, b);
+            c.shown(r);
+            break;
+        case sse_sqrt:
+            c.root(b);
+            c.shown(r);
+            break;
+        case sse_mul:
+            c.product(r);
+            [[fallthrough]];
+        default:
+            usable(a, b);                                // a sum is tested where it is an operand: a tiny one is exact
+        }
+        return set(r);
+    }
+
     // add, sub, mul, div, sqrt. POWER8 keeps the order of NaN operands as x86 does; LLVM does only with strict operations.
     // Its own new NaN is found by its bits (with +infinity and the largest numbers, which do no harm).
     outcome arithmetic(sse_operation which) const {
+        if (quick)
+            return quick_arithmetic(which);
         const bool root = which == sse_sqrt;
         Value *b = second(), *a = root ? b : first();
         return operation(which, true, a, b, [&] {
-            static const on::ID ids[] = {on::experimental_constrained_fadd, on::experimental_constrained_fsub,
-                                         on::experimental_constrained_fmul, on::experimental_constrained_fdiv,
-                                         on::experimental_constrained_sqrt};
-            llvm::SmallVector<Value *, 2> v{ir.CreateBitCast(a, floats)};
-            if (!root)
-                v.push_back(ir.CreateBitCast(b, floats));
-            f.function->addFnAttr(llvm::Attribute::StrictFP);
-            Value *r = ir.CreateBitCast(ir.CreateConstrainedFPIntrinsic(ids[which], {floats}, v, {}, "", nullptr,
-                                                                        llvm::RoundingMode::Dynamic, llvm::fp::ebStrict), numbers);
+            Value *r = ir.CreateBitCast(calculated(which, ir.CreateBitCast(a, floats), ir.CreateBitCast(b, floats)), numbers);
             Value *w = root ? ir.CreateAdd(twice(b), all(~u64{0})) : denormal(a, b);
             w = least(w, ir.CreateXor(r, all(invalid())));
             // A product or quotient may be tiny and rounded, which sets UE by rules of x86's own: any that is 0 or near the
@@ -168,29 +211,69 @@ struct sse_fp {
         return c;
     }
 
-    // "minps", "maxps": the second operand unless the first is less (greater), p. 1308, 1297
-    outcome chosen(bool most) const {
+    // For the quick translation: the operands of a comparison in all lanes, as integers. They have to be usable. That may as
+    // well be so of a zero register, against which numbers are often compared.
+    std::pair<Value *, Value *> comparable() const {
         Value *b = second(), *a = first();
-        return operation(most ? sse_max : sse_min, true, a, b, [&] {
-            Value *mask = most ? compared("gt", a, b) : compared("gt", b, a);
-            return made{ir.CreateOr(ir.CreateAnd(mask, a), ir.CreateAnd(ir.CreateNot(mask), b)), unlike(a, b)};
-        });
+        all_of_it->usable(a, true);
+        all_of_it->usable(b, true);
+        auto lanes = [&](Value *v) { return ir.CreateBitCast(v->getType()->isVectorTy() ? v : all_of_it->in_both(v), numbers); };
+        return {lanes(a), lanes(b)};
+    }
+
+    // "minps", "maxps": the second operand unless the first is less (greater), p. 1308, 1297
+    Value *better(bool most, Value *a, Value *b) const {
+        Value *mask = most ? compared("gt", a, b) : compared("gt", b, a);
+        return ir.CreateOr(ir.CreateAnd(mask, a), ir.CreateAnd(ir.CreateNot(mask), b));
+    }
+    outcome chosen(bool most) const {
+        if (quick) {
+            auto [a, b] = comparable();
+            Value *r = ir.CreateBitCast(better(most, a, b), floats);
+            if (scalar)
+                all_of_it->all_alike(r);
+            all_of_it->shown(r);
+            return set(r);
+        }
+        Value *b = second(), *a = first();
+        return operation(most ? sse_max : sse_min, true, a, b, [&] { return made{better(most, a, b), unlike(a, b)}; });
+    }
+    Value *mask(u32 predicate, Value *a, Value *b) const {       // of no NaN
+        Value *v = nullptr;
+        switch (predicate & 3) {
+        case 0: v = compared("eq", a, b); break;
+        case 1: v = compared("gt", b, a); break;
+        case 2: v = compared("ge", b, a); break;
+        default: v = all(0);                             // unordered: of a NaN only
+        }
+        return predicate & 4 ? ir.CreateNot(v) : v;
     }
     outcome compare() const {
         const u32 predicate = i.operands[2].value & 7;   // the other bits are not looked at without VEX, p. 880
+        if (quick) {
+            auto [a, b] = comparable();
+            set(ir.CreateBitCast(mask(predicate, a, b), floats));
+        } else {
+            Value *b = second(), *a = first();
+            operation(sse_compare + predicate, true, a, b, [&] { return made{mask(predicate, a, b), unlike(a, b)}; });
+        }
+        if (all_of_it && (predicate & 3) == 3)           // of a NaN more than its sign is wrong until the tests are made
+            all_of_it->next_segment();
+        return outcome::translated;
+    }
+    outcome quickly_ordered() const {
         Value *b = second(), *a = first();
-        return operation(sse_compare + predicate, true, a, b, [&] {
-            Value *v = nullptr;
-            switch (predicate & 3) {
-            case 0: v = compared("eq", a, b); break;
-            case 1: v = compared("gt", b, a); break;
-            case 2: v = compared("ge", b, a); break;
-            default: v = all(0);                         // unordered: of a NaN only
-            }
-            return made{predicate & 4 ? ir.CreateNot(v) : v, unlike(a, b)};
-        });
+        all_of_it->usable(a, true);
+        all_of_it->usable(b, true);
+        auto number = [&](Value *v) { return v->getType()->isVectorTy() ? ir.CreateFPExt(f.extract(v, 0), ir.getDoubleTy()) : v; };
+        llvm::CallInst *c = chain::compared(ir, "xscmpudp ", 7, true, number(a), number(b));
+        auto flag = [&](u32 n, u32 at) { return ir.CreateShl(ir.CreateZExt(ir.CreateExtractValue(c, n), ir.getInt64Ty()), at); };
+        f.set_eflags(ir.CreateOr(flag(0, at_cf), flag(2, at_zf)), six_flags);
+        return outcome::translated;
     }
     outcome ordered(bool every_nan) const {              // comis, ucomis: CF, PF, ZF; OF, SF and AF are 0
+        if (quick)
+            return quickly_ordered();
         Value *b = second(), *a = first();
         const u64 which = sse_compare | (every_nan ? 1 : 0) | variant;
         Value *word = either(true, [&] {
@@ -255,6 +338,7 @@ outcome lift_sse_fp(frame &f, const insn &i) {
         f.trap_if(f.ir.CreateICmpUGT(v, f.number(64, 0xFFFF)), general_protection_fault);
         f.set_field(offsetof(state, mxcsr), v);
         f.call_with_state("p18_mxcsr_enter", f.ir.getVoidTy(), {}, false);
+        f.look_at_mode();
         return outcome::translated;
     }
     case op_stmxcsr: {

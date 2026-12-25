@@ -8,6 +8,9 @@
 //   - at a guest access names them as operands of its assembly, which writes the registers they are in into the map.
 #include "lift.h"
 
+#include "chain.h"
+#include "routines/sse_fp.h"
+
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/Support/ErrorHandling.h>
@@ -72,7 +75,19 @@ void frame::fill() {
     for (u32 n = 0; n < 4; n++)
         word[n] = ir.CreateLoad(ir.getInt64Ty(), slot[slot_flags + n]);
     spread_flags(call("p18_flags", ir.getInt64Ty(), word));
+    look_at_mode();
     reloads.push_back(ir.CreateCall(reload_mark));
+}
+
+void frame::look_at_mode() {
+    Value *mode = ir.CreateAnd(field(offsetof(state, mxcsr), ir.getInt64Ty()), number(64, mxcsr_mode));
+    ir.CreateStore(ir.CreateICmpEQ(mode, number(64, mxcsr_ordinary)), ordinary);
+}
+
+outcome frame::lift_one(const insn &i) {
+    if (opt.first && opt.first(*this, i) == outcome::translated)
+        return outcome::translated;
+    return opt.lifted >> i.family & 1 ? lifts[i.family](*this, i) : outcome::not_translated;
 }
 
 frame::frame(llvm::Module &m, const options &o, const std::string &name, const code &c, u64 entry)
@@ -88,6 +103,7 @@ frame::frame(llvm::Module &m, const options &o, const std::string &name, const c
     llvm::FunctionType *mark = llvm::FunctionType::get(ir.getVoidTy(), false);
     boundary_mark = m.getOrInsertFunction("p18.boundary", mark);
     reload_mark = m.getOrInsertFunction("p18.reload", mark);
+    settle_mark = m.getOrInsertFunction("p18.settle", mark);
 
     ir.SetInsertPoint(new_block());
     for (u32 n = 0; n < slots; n++)
@@ -95,7 +111,7 @@ frame::frame(llvm::Module &m, const options &o, const std::string &name, const c
             slot[n] = ir.CreateAlloca(n < slot_xmm ? ir.getInt64Ty() : xmm_type);
     for (llvm::AllocaInst *&f : one_flag)
         f = ir.CreateAlloca(ir.getInt1Ty());
-    for (llvm::AllocaInst **f : {&less, &less_equal, &below_equal})
+    for (llvm::AllocaInst **f : {&less, &less_equal, &below_equal, &ordinary})
         *f = ir.CreateAlloca(ir.getInt1Ty());
     fill();
     ir.CreateBr(block(entry));
@@ -120,9 +136,7 @@ frame::frame(llvm::Module &m, const options &o, const std::string &name, const c
             }
             llvm::BasicBlock *before = ir.GetInsertBlock();
             size_t written = before->size();
-            bool done = i.exception == none && opt.first && opt.first(*this, i) == outcome::translated;
-            if (!done && i.exception == none && opt.lifted >> i.family & 1)
-                done = lifts[i.family](*this, i) == outcome::translated;
+            bool done = i.exception == none && (chain::lift(*this, i) || lift_one(i) == outcome::translated);
             if (!done) {
                 if (ir.GetInsertBlock() != before || before->size() != written || ended)
                     llvm::report_fatal_error("a family wrote IR for an instruction it does not translate");
@@ -174,6 +188,8 @@ bool frame::before(u64 at, u64 *from, insn *i) const {
     return true;
 }
 
+void frame::settle(u32 writes) { settles[ir.CreateCall(settle_mark)] = writes; }
+
 void frame::finish() {
     put_barriers();
     using set = std::bitset<slots>;
@@ -188,27 +204,49 @@ void frame::finish() {
         const auto *c = llvm::dyn_cast<llvm::CallInst>(&i);
         return c && (c->getCalledOperand() == boundary_mark.getCallee() || c->getCalledOperand() == reload_mark.getCallee());
     };
+    std::map<const llvm::Instruction *, set> settled;    // what a call of settle_mark puts into the block, if it has changed
     auto step = [&](const llvm::Instruction &i, set &changed) {
         if (const auto *s = llvm::dyn_cast<llvm::StoreInst>(&i)) {
             if (auto n = number_of.find(s->getPointerOperand()); n != number_of.end())
                 changed.set(n->second);
         } else if (is_mark(i)) {
             changed.reset();
+        } else if (auto s = settled.find(&i); s != settled.end()) {
+            changed &= ~s->second;
         }
     };
     std::map<const llvm::BasicBlock *, set> at_start;
-    for (bool again = true; again;) {
-        again = false;
-        for (llvm::BasicBlock &b : *function) {
-            set changed = at_start[&b];
-            for (const llvm::Instruction &i : b)
-                step(i, changed);
-            for (const llvm::BasicBlock *s : llvm::successors(&b)) {
-                set joined = at_start[s] | changed;
-                if (joined != at_start[s])
-                    at_start[s] = joined, again = true;
+    auto look = [&] {
+        for (bool again = true; again;) {
+            again = false;
+            for (llvm::BasicBlock &b : *function) {
+                set changed = at_start[&b];
+                for (const llvm::Instruction &i : b)
+                    step(i, changed);
+                for (const llvm::BasicBlock *s : llvm::successors(&b)) {
+                    set joined = at_start[s] | changed;
+                    if (joined != at_start[s])
+                        at_start[s] = joined, again = true;
+                }
             }
         }
+    };
+    look();
+    if (!settles.empty()) {                              // once more, since what they put away has not changed behind them
+        for (llvm::BasicBlock &b : *function) {
+            set changed = at_start[&b];
+            for (const llvm::Instruction &i : b) {
+                if (auto s = settles.find(&i); s != settles.end()) {
+                    const set in_loop = changed | set(s->second);
+                    for (u32 n = 0, numbers = 0; n < slot_xmm; n++)
+                        if (in_loop[n] && numbers++ >= mapped_numbers)
+                            settled[&i].set(n);
+                }
+                step(i, changed);
+            }
+        }
+        at_start.clear();
+        look();
     }
 
     for (llvm::BasicBlock &b : *function) {
@@ -220,6 +258,11 @@ void frame::finish() {
                     ir.SetInsertPoint(&i);
                     for (u32 n = 0; n < slots; n++)
                         if (changed[n])
+                            slot_to_state(n);
+                } else if (auto s = settled.find(&i); s != settled.end()) {
+                    ir.SetInsertPoint(&i);
+                    for (u32 n = 0; n < slot_xmm; n++)
+                        if (changed[n] && s->second[n])
                             slot_to_state(n);
                 }
                 step(i, changed);
@@ -260,6 +303,8 @@ void frame::finish() {
     for (auto *list : {&boundaries, &reloads})
         for (llvm::CallInst *c : *list)
             c->eraseFromParent();
+    for (auto &s : settles)
+        const_cast<llvm::Instruction *>(s.first)->eraseFromParent();
 }
 
 // operands
@@ -334,8 +379,15 @@ u32 frame::lane(u32 bits, u32 n) const {
     return opt.little ? 128 / bits - 1 - from_left : from_left;
 }
 
-Value *frame::xmm(u32 n) { return ir.CreateLoad(xmm_type, slot[slot_xmm + n]); }
-void frame::set_xmm(u32 n, Value *v) { ir.CreateStore(as_xmm(v), slot[slot_xmm + n]); }
+Value *frame::xmm(u32 n) {
+    return current && current->quick ? current->xmm(n) : ir.CreateLoad(xmm_type, slot[slot_xmm + n]);
+}
+void frame::set_xmm(u32 n, Value *v) {
+    if (current && current->quick)
+        current->set_xmm(n, v);
+    else
+        ir.CreateStore(as_xmm(v), slot[slot_xmm + n]);
+}
 
 Value *frame::as(Value *v, llvm::Type *lane_type) {
     return ir.CreateBitCast(v, llvm::FixedVectorType::get(lane_type, 128 / lane_type->getScalarSizeInBits()));

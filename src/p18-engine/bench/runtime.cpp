@@ -143,6 +143,7 @@ void p18_host_threads(host_threads *h) { *h = {13, 160, 8}; }
     s.lookup = reinterpret_cast<u64>(table);
     s.poll_page = s.lookup;
     s.host_stack_limit = reinterpret_cast<u64>(__builtin_frame_address(0)) - stack_room;
+    s.alone = 1;
     static const bench_code *before;                 // the case before had other code there, maybe a longer one
     const bench_code *const both[] = {before ? before : code, code};
     for (const bench_code *c : both)

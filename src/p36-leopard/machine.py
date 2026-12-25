@@ -5,8 +5,10 @@ usage: machine.py start <folder> <lock's descriptor> <qemu> <argument> ...
        machine.py stop <folder> [--now]
 
 start   starts QEMU in the background and stays there with it: writes the guest's serial line to <folder>/serial.txt, and gives
-        the firmware its two lines each time its prompt comes, at the start and after a restart of the guest. Returns 0 once the
-        firmware starts the kernel, 1 when QEMU ends or fails before. QEMU keeps the lock's descriptor open, so that the folder
+        the firmware the kernel's boot-args and "boot" each time its prompt comes, at the start and after a restart of the guest.
+        The boot-args are those of $P36_ARGS and behind them the ones set with nvram in the guest, read from <folder>/nvram.pnor,
+        which is not written; one of $P36_ARGS is left out where the guest has its own of that name. Returns 0 once the firmware
+        starts the kernel, 1 when QEMU ends or fails before. QEMU keeps the lock's descriptor open, so that the folder
         is locked for as long as the guest runs, whatever becomes of this program.
 stop    waits until QEMU has ended by itself; with --now it tells QEMU to end. Exits 0 when it has ended, 1 when not.
 <folder>/machine.json has the numbers of the processes and the ssh port of the last start.
@@ -20,18 +22,51 @@ import subprocess
 import sys
 import time
 
-# no rd=: the kernel then takes the volume of type Apple_HFS (iokit/bsddev/IOKitBSDInit.cpp, IOFindBSDRoot). disk0 is whichever disk
-# answers first, so with a second one rd=disk0s3 waits for ever in some starts
-ANSWERS = (b'setenv boot-args -v\r', b'boot\r')
+# the header of the Mac's part of the machine's NVRAM (src/p17-kexts/PowerNVNVRAM); behind it the header of its first partition,
+# "common", with a length in units of 16 bytes, and Open Firmware's variables in it, each <name>=<value> and a 0
+VARIABLES = re.compile(rb'~.{3}org\.106power(p.(..)common\0{6})', re.S)
+LINE = 78                                               # characters; the firmware's prompt takes 80 and drops the rest
 PROMPT = re.compile(rb'^0 > ', re.M)
 STARTED = b'macosx: starting the kernel'
 BEGIN = 600                                             # s until the firmware starts the kernel, on a busy Mac
 END = 240                                               # s for a guest to shut down
 
 
-def follow(qemu, serial, tell):
-    """the serial line until QEMU ends; tell(True) once the kernel is started, tell(False) when the firmware does not"""
-    said, given = b'', 0
+def set_in_guest(flash):
+    """the boot-args set with nvram in the guest, b'' when there are none"""
+    try:
+        with open(flash, 'rb') as f:
+            data = f.read()
+    except OSError:
+        return b''
+    part = VARIABLES.search(data)
+    if part:
+        for variable in data[part.end():part.start(1) + 16 * int.from_bytes(part[2], 'big')].split(b'\0'):
+            name, _, value = variable.partition(b'=')
+            if name == b'boot-args':
+                return re.sub(rb'[^!-~]+', b' ', value).strip()     # a line end would end the firmware's line
+    return b''
+
+
+def answers(given, flash):
+    """what the firmware is told at its prompt, line by line"""
+    own = set_in_guest(flash)
+    names = [word.partition(b'=')[0] for word in own.split()]
+    args = b' '.join([word for word in given.split() if word.partition(b'=')[0] not in names] + own.split())
+    line = b'setenv boot-args ' + args
+    if len(line) <= LINE:
+        return [line, b'boot']
+    size = LINE - len(b'args+ ')                        # put together in a buffer; the firmware says so when it cuts them to 255
+    return [b'create args h# 1100 allot variable #args 0 #args !',
+            b': args+ linefeed parse dup >r args #args @ + swap move r> #args +! ;',
+            *(b'args+ ' + args[at:at + size] for at in range(0, len(args), size)),
+            b'args #args @ s" boot-args" $setenv', b'boot']
+
+
+def follow(qemu, serial, tell, lines):
+    """the serial line until QEMU ends; tell(True) once the kernel is started, tell(False) when the firmware does not. lines()
+    is what the firmware is told"""
+    said, left = b'', None
     while True:
         data = os.read(qemu.stdout.fileno(), 4096)
         if not data:
@@ -39,15 +74,17 @@ def follow(qemu, serial, tell):
         serial.write(data)
         said = (said + data)[-65536:]
         if STARTED in said:
-            said, given = b'', 0
+            said, left = b'', None
             tell(True)
         elif PROMPT.search(said):
-            if given == len(ANSWERS):                   # "boot" came back
+            if left is None:                            # anew at each start: a restarted guest may have set others
+                left = lines()
+            if not left:                                # "boot" came back
                 tell(False)
                 return
-            qemu.stdin.write(ANSWERS[given])
+            qemu.stdin.write(left.pop(0) + b'\r')
             qemu.stdin.flush()
-            said, given = b'', given + 1
+            said = b''
 
 
 def start(folder, lock, *command):
@@ -70,6 +107,7 @@ def start(folder, lock, *command):
         for stream in (0, 1, 2):
             os.dup2(serial.fileno() if stream else os.open(os.devnull, os.O_RDONLY), stream)
         environment = dict(os.environ)
+        given = environment.pop('P36_ARGS').encode()
         awake = environment.pop('P36_AWAKE', '')
         if awake:
             environment['DYLD_INSERT_LIBRARIES'] = awake
@@ -79,7 +117,7 @@ def start(folder, lock, *command):
             json.dump({'qemu': qemu.pid, 'port': int(os.environ['P36_PORT'])}, f)
         signal.signal(signal.SIGALRM, lambda *_: qemu.terminate())
         signal.alarm(BEGIN)
-        follow(qemu, serial, tell)
+        follow(qemu, serial, tell, lambda: answers(given, os.path.join(folder, 'nvram.pnor')))
         if told != [True]:
             qemu.terminate()
         status = qemu.wait()

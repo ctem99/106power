@@ -1,0 +1,15 @@
+bsd_set_dependency_capable for the kexts of the 64-bit kernel. The kext of disk images marks with it the program that serves one: such a
+program may then name itself as the one a file system depends on (fcntl F_MARKDEPENDENCY), and does not wait for its own disk when it
+needs a vnode. The name is in com.apple.kpi.private too, which is for Apple's kexts alone.
+
+--- a/config/Unsupported.ppc64.exports
++++ b/config/Unsupported.ppc64.exports
+@@ -1,6 +1,8 @@
+ # iokit/Families and iokit/Kernel/IOCPU.cpp: what the drivers of a machine's interrupts, NVRAM and clock are made from.
+ # com.apple.kpi.private is for Apple's kexts alone.
+ # IODBDMAMemoryCursor::outputSegment is IONetworkingFamily's
++# bsd_set_dependency_capable is the DiskImages kext's
++_bsd_set_dependency_capable
+ __ZN19IODBDMAMemoryCursor13outputSegmentEN14IOMemoryCursor15PhysicalSegmentEPvj
+ __ZN5IOCPU*
+ __ZNK5IOCPU*
