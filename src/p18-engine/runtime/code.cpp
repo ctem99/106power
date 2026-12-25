@@ -422,8 +422,8 @@ extern const char p18_take_vectors[];
 }
 
 struct mapped {
-    u64 guest;
-    const u8 *values;                                 // null: no guest access is there
+    u64 guest;                                        // of a poll how far away the region leaves
+    const u8 *values;                                 // null: no guest access is there. The first byte: 1 for a poll
 };
 
 template <class T> static T number_at(const u8 *p) {
@@ -500,6 +500,10 @@ static void look_before(before &b, const system_fault &f, const state &guest) {
 // The thread goes on from that state with its host stack dropped.
 static void leave_from(system_fault &f, const before &b, thread &t) {
     state &guest = t.guest;
+    if (!b.in_jit && b.map.values[0] == 1) {          // the region has a way out of its own (lift/frame.cpp, poll)
+        f.pc += b.map.guest;
+        return;
+    }
     bool of_vectors = false;
     if (b.in_jit) {
         guest = b.exact;

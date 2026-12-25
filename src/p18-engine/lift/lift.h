@@ -31,6 +31,7 @@
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Module.h>
 
+#include <bitset>
 #include <functional>
 #include <map>
 #include <set>
@@ -64,8 +65,8 @@ struct options {
 
 enum class flag { cf, pf, af, zf, sf, of };
 
-// What an access is to the order of accesses. fence: it has sync on both sides, or is one. none: it is not the guest's.
-enum class effect { load, store, both, fence, none };
+// What an access is to the order of accesses. fence: it has sync on both sides, or is one.
+enum class effect { load, store, both, fence };
 
 class chain;
 
@@ -191,7 +192,6 @@ private:
         u32 labels;
         u64 pc;
         effect what;
-        bool without_flags = false;          // nobody asks for the six flags there
     };
     llvm::Module &module;
     code source;
@@ -206,6 +206,7 @@ private:
     std::vector<pending_access> accesses;
     std::map<const llvm::Instruction *, effect> effects;      // calls of routines that are more than `both`
     std::vector<llvm::CallInst *> boundaries, reloads;
+    std::map<const llvm::BasicBlock *, llvm::BasicBlock *> stopped;       // where a poll leaves the region: the block it goes on to else
     std::map<const llvm::Instruction *, u32> settles;         // with what settle() was told
     llvm::FunctionCallee boundary_mark, reload_mark, settle_mark;
     bool ended = false;
@@ -220,8 +221,8 @@ private:
     void set_record(u64 kind, u32 bits, value result, value operand, value word);
     value wide(value v);
     llvm::BasicBlock *block(u64 at);
-    void poll(u64 to);
-    bool replaces_flags(u64 at) const;
+    void drop_stack(value to);
+    void poll(value to);
     llvm::BasicBlock *turn(u64 to);
     value region_at(value at);
     void boundary() { boundaries.push_back(ir.CreateCall(boundary_mark)); }
@@ -231,6 +232,8 @@ private:
     outcome lift_one(const insn &i);
     void put_barriers();
     void finish();
+    using asked = std::bitset<slots + 9>;    // the slots, and what is made of the flags' ones: one_flag, less, less_equal, below_equal
+    std::map<const llvm::BasicBlock *, asked> asked_later();
     std::string map_entry(u32 label, u64 at, const std::vector<std::pair<u32, std::string>> &registers) const;
 };
 

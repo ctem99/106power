@@ -15,8 +15,6 @@
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/Support/ErrorHandling.h>
 
-#include <bitset>
-
 namespace p18 {
 
 using llvm::Value;
@@ -193,6 +191,60 @@ bool frame::before(u64 at, u64 *from, insn *i) const {
 
 void frame::settle(u32 writes) { settles[ir.CreateCall(settle_mark)] = writes; }
 
+// The slots whose values somebody asks for from the start of each block on. One that is written on all ways before it is read,
+// before an access, which would show it if it faulted, and before the state block is written, is not asked for: a poll need not
+// store it, and LLVM need not make a value in each turn of a loop that x86's instructions leave behind and nobody uses.
+std::map<const llvm::BasicBlock *, frame::asked> frame::asked_later() {
+    std::map<const Value *, u32> number_of;
+    for (u32 n = 0; n < slots; n++)
+        if (slot[n])
+            number_of[slot[n]] = n;
+    for (u32 n = 0; n < 6; n++)
+        number_of[one_flag[n]] = slots + n;
+    number_of[less] = slots + 6, number_of[less_equal] = slots + 7, number_of[below_equal] = slots + 8;
+    std::set<const Value *> guest;
+    for (const pending_access &a : accesses)
+        guest.insert(a.call);
+    std::map<const llvm::BasicBlock *, asked> at_start;
+    for (bool again = true; again;) {
+        again = false;
+        for (const llvm::BasicBlock &b : llvm::reverse(*function)) {
+            asked now;
+            if (auto on = stopped.find(&b); on != stopped.end()) {
+                now = at_start[on->second];
+            } else {
+                for (const llvm::BasicBlock *s : llvm::successors(&b))
+                    now |= at_start[s];
+                for (const llvm::Instruction &i : llvm::reverse(b)) {
+                    if (const auto *s = llvm::dyn_cast<llvm::StoreInst>(&i)) {
+                        if (auto n = number_of.find(s->getPointerOperand()); n != number_of.end()) {
+                            now.reset(n->second);
+                            for (u32 k = 1; n->second == slot_flags && k < 4; k++)       // set_record: the others are its own, or not looked at
+                                now.reset(slot_flags + k);
+                        }
+                    } else if (const auto *l = llvm::dyn_cast<llvm::LoadInst>(&i)) {
+                        if (auto n = number_of.find(l->getPointerOperand()); n != number_of.end())
+                            now.set(n->second);
+                    } else if (const auto *c = llvm::dyn_cast<llvm::CallInst>(&i)) {
+                        if (guest.count(c) || c->getCalledOperand() == boundary_mark.getCallee() || c->getCalledOperand() == settle_mark.getCallee())
+                            now.set();
+                    }
+                }
+            }
+            if (now != at_start[&b])
+                at_start[&b] = now, again = true;
+        }
+    }
+    for (auto &[b, now] : at_start) {                    // the flags' four belong together
+        bool of_flags = false;
+        for (u32 n = 0; n < now.size(); n++)
+            of_flags |= now[n] && (n >= slots || (n >= slot_flags && n < slot_flags + 4));
+        for (u32 n = slot_flags; n < slot_flags + 4; n++)
+            now[n] = of_flags;
+    }
+    return at_start;
+}
+
 void frame::finish() {
     put_barriers();
     using set = std::bitset<slots>;
@@ -218,6 +270,7 @@ void frame::finish() {
             changed &= ~s->second;
         }
     };
+    const std::map<const llvm::BasicBlock *, asked> asked_from = asked_later();
     std::map<const llvm::BasicBlock *, set> at_start;
     auto look = [&] {
         for (bool again = true; again;) {
@@ -260,7 +313,7 @@ void frame::finish() {
                 if (is_mark(i) && llvm::cast<llvm::CallInst>(i).getCalledOperand() == boundary_mark.getCallee()) {
                     ir.SetInsertPoint(&i);
                     for (u32 n = 0; n < slots; n++)
-                        if (changed[n])
+                        if (changed[n] && (!stopped.count(&b) || asked_from.at(&b)[n]))
                             slot_to_state(n);
                 } else if (auto s = settled.find(&i); s != settled.end()) {
                     ir.SetInsertPoint(&i);
@@ -278,7 +331,7 @@ void frame::finish() {
             u32 next_operand = constraints.empty() ? 0 : 1 + u32(std::count(constraints.begin(), constraints.end(), ',')), numbers = 0;
             std::vector<std::pair<u32, std::string>> registers;
             for (u32 n = 0; n < slots; n++) {
-                if (!changed[n] || (a.without_flags && n >= slot_flags && n < slot_flags + 4))
+                if (!changed[n])
                     continue;
                 if (n < slot_xmm && numbers++ >= mapped_numbers) {       // no register left for it: from here on it is in the block
                     slot_to_state(n);
@@ -515,36 +568,30 @@ void frame::set_flag(flag which, Value *v) {
 
 // control
 
-// Whether the code there writes all six flags before it reads one or makes an access, which would show them if it faulted.
-bool frame::replaces_flags(u64 at) const {
-    for (u32 n = 0; n < 8 && holds_code(at); n++) {
-        insn i;
-        decode(guest_bytes(at, 1), u32(source.length - (at - source.address)), opt.guest, &i);
-        const bool accesses = std::any_of(i.operands, i.operands + i.count, [](const operand &o) { return o.kind == memory; });
-        if (i.exception != none || (accesses && i.op != op_lea))
-            return false;
-        switch (i.op) {
-        case op_add: case op_sub: case op_cmp: case op_and: case op_or: case op_xor: case op_test: case op_neg:
-            return true;
-        case op_mov: case op_movzx: case op_movsx: case op_movsxd: case op_lea: case op_nop: case op_not: case op_bswap:
-            break;
-        default:
-            return false;
-        }
-        at += i.length;
-    }
-    return false;
+// The runtime starts the host's stack again and goes on at the address; the state block has all.
+void frame::drop_stack(Value *to) {
+    llvm::FunctionType *type = llvm::FunctionType::get(ir.getVoidTy(), {ir.getPtrTy(), ir.getInt64Ty()}, false);
+    llvm::CallInst *c = ir.CreateCall(module.getOrInsertFunction("p18_drop_stack", type), {block_of_state, to});
+    c->setDoesNotThrow();
+    c->setDoesNotReturn();
+    ir.CreateUnreachable();
 }
 
-// Reads the thread's poll page, where the runtime can stop it; `to` is where the guest goes on, 0 when state.rip has it. It
-// stands before each jump that may close a loop, so that no thread goes on for ever without one: in the region a jump
-// backwards, else every one whose address is not known before, and a call that came back somewhere else.
-void frame::poll(u64 to) {
-    const u64 here = pc;
-    pc = to;
-    access("1:\tlbz $0,0($1)", "=r,b", "", ir.getInt64Ty(), {poll_page}, 1, effect::none);
-    accesses.back().without_flags = to && replaces_flags(to);
-    pc = here;
+// Reads the thread's poll page, where the runtime can stop it; `to` is where the guest goes on. It stands before each jump that
+// may close a loop, so that no thread goes on for ever without one: in the region a jump backwards, else every one whose
+// address is not known before, and a call that came back somewhere else. The fault has a way of its own out of the region, whose
+// address the map tells, so that nothing but the load is on the other.
+void frame::poll(Value *to) {
+    llvm::BasicBlock *on = new_block(), *leaves = new_block();
+    llvm::FunctionType *type = llvm::FunctionType::get(ir.getVoidTy(), {ir.getPtrTy()}, false);
+    ir.CreateCallBr(type, llvm::InlineAsm::get(type, "1:\tlbz 0,0($0)\n\t.pushsection p18map,\"a\",@progbits\n\t.balign 4\n\t.4byte 1b-.\n\t"
+                                                     ".8byte ${1:l}-1b\n\t.byte 1,0\n\t.popsection", "b,!i,~{r0},~{memory}", true),
+                    on, {leaves}, {poll_page});
+    stopped[leaves] = on;
+    ir.SetInsertPoint(leaves);
+    boundary();
+    drop_stack(to);
+    ir.SetInsertPoint(on);
 }
 
 // The block a jump goes to: that of the address, or before it one that polls.
@@ -554,7 +601,7 @@ llvm::BasicBlock *frame::turn(u64 to) {
         return there;
     llvm::BasicBlock *here = ir.GetInsertBlock(), *before = new_block();
     ir.SetInsertPoint(before);
-    poll(to);
+    poll(number(64, to));
     ir.CreateBr(there);
     ir.SetInsertPoint(here);
     return before;
@@ -583,11 +630,8 @@ void frame::jump(Value *target, llvm::ArrayRef<u64> known) {
     for (u64 k : known)
         to->addCase(number(64, k), turn(k));
     ir.SetInsertPoint(other);
-    set_field(offsetof(state, rip), target);
-    boundary();
-    poll(0);
-    ir.CreateRet(target);
-    ended = true;
+    poll(target);
+    leave(target);
 }
 
 // The host address of the region at a guest address: the thread's table (state.h `lookup`), else what p18_find says.
@@ -626,11 +670,7 @@ void frame::call_region(Value *target, Value *sp) {
                                    {llvm::MetadataAsValue::get(ir.getContext(), llvm::MDNode::get(ir.getContext(), llvm::MDString::get(ir.getContext(), "r1")))});
     ir.CreateCondBr(ir.CreateICmpULT(r1, field(offsetof(state, host_stack_limit), i64)), full, room, unlikely);
     ir.SetInsertPoint(full);
-    llvm::FunctionType *drop = llvm::FunctionType::get(ir.getVoidTy(), {ir.getPtrTy(), i64}, false);
-    llvm::CallInst *dropped = ir.CreateCall(module.getOrInsertFunction("p18_drop_stack", drop), {block_of_state, target});
-    dropped->setDoesNotThrow();
-    dropped->setDoesNotReturn();
-    ir.CreateUnreachable();
+    drop_stack(target);
 
     ir.SetInsertPoint(came);
     llvm::PHINode *at = ir.CreatePHI(i64, 2);
@@ -660,9 +700,8 @@ void frame::call_region(Value *target, Value *sp) {
     // Somewhere else: with its return address still on the stack the called code has jumped, and is gone on with from here;
     // else the program has left this call for good, and whoever called this region sees to it.
     ir.SetInsertPoint(elsewhere);
-    set_field(offsetof(state, rip), at);
-    poll(0);
-    wanted->addIncoming(at, elsewhere);
+    poll(at);
+    wanted->addIncoming(at, ir.GetInsertBlock());
     ir.CreateCondBr(ir.CreateICmpULT(field(slot_offset(4), i64), sp), look, gone);
     ir.SetInsertPoint(gone);
     ir.CreateRet(at);
