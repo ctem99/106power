@@ -20,7 +20,7 @@ static const char *call_name(u64 number) {
 
 // Numbers, texts and bytes only: the host reads and writes them as they are.
 static constexpr u16 plain_calls[] = {
-    linux_read, linux_write, linux_close, linux_lseek, linux_msync, linux_mincore, linux_madvise, linux_pread64, linux_pwrite64,
+    linux_read, linux_write, linux_close, linux_lseek, linux_msync, linux_mincore, linux_pread64, linux_pwrite64,
     linux_access, linux_sched_yield, linux_dup, linux_dup2, linux_dup3, linux_alarm, linux_getpid, linux_socket,
     linux_shutdown, linux_kill, linux_tkill, linux_tgkill, linux_flock, linux_fsync, linux_fdatasync, linux_truncate,
     linux_ftruncate, linux_getcwd, linux_chdir, linux_fchdir, linux_rename, linux_mkdir, linux_rmdir, linux_creat, linux_link,
@@ -30,7 +30,7 @@ static constexpr u16 plain_calls[] = {
     linux_getsid, linux_mknod, linux_getpriority, linux_setpriority, linux_sched_getscheduler, linux_sched_get_priority_max,
     linux_sched_get_priority_min, linux_mlock, linux_munlock, linux_sync, linux_gettid, linux_readahead, linux_setxattr,
     linux_lsetxattr, linux_fsetxattr, linux_getxattr, linux_lgetxattr, linux_fgetxattr, linux_listxattr, linux_llistxattr,
-    linux_flistxattr, linux_removexattr, linux_lremovexattr, linux_fremovexattr, linux_set_tid_address, linux_fadvise64,
+    linux_flistxattr, linux_removexattr, linux_lremovexattr, linux_fremovexattr, linux_madvise, linux_fadvise64,
     linux_open, linux_openat, linux_mkdirat, linux_mknodat, linux_fchownat, linux_unlinkat, linux_renameat, linux_linkat,
     linux_symlinkat, linux_readlinkat, linux_fchmodat, linux_faccessat, linux_fallocate, linux_syncfs, linux_renameat2,
     linux_getrandom, linux_memfd_create, linux_close_range, linux_faccessat2, linux_fchmodat2,
@@ -131,10 +131,6 @@ static void open_for(u64 number, const u64 (&a)[6]) {
     case linux_prctl:
         if (u32(a[0]) == 16)                          // linux/prctl.h: PR_GET_NAME
             going_to_write(a[1], 16);
-        return;
-    case linux_madvise:                               // asm-generic/mman-common.h: MADV_DONTNEED, FREE, REMOVE, DONTNEED_LOCKED take
-        if (u32(a[2]) == 4 || u32(a[2]) == 8 || u32(a[2]) == 9 || u32(a[2]) == 24)               // what is there away
-            code_changes(a[0], a[0] + a[1]);
     }
 }
 
@@ -157,7 +153,7 @@ static void turn_fields(u64 to, u64 from, const char *fields, u64 count = 1) {
             }
 }
 
-static s64 ask(u64 number, const u64 (&a)[6]) { return system_call(number, a[0], a[1], a[2], a[3], a[4], a[5]); }
+static s64 ask(u64 number, const u64 (&a)[6]) { return waiting_call(number, a); }
 
 // The parts in the host's byte order, the call, and what it may have written in the guest's.
 static s64 ask_with(u64 number, u64 (&a)[6], const part (&parts)[3]) {
@@ -322,27 +318,6 @@ static s64 device_control(u64 (&a)[6]) {
     return ask(linux_ioctl, a);                       // a number, or a request the host's side does not know
 }
 
-// The process as a copy. A child that would share its parent's memory until it starts another program gets a copy too, and
-// its parent waits as it would have; a thread is not to be had.
-static s64 fork(state *s, u64 flags, u64 stack, u64 parent, u64 child, u64 thread_area) {
-    enum : u64 { memory = 0x100, waits = 0x4000, thread = 0x10000, sets_area = 0x80000, tells_parent = 0x100000, tells_child = 0x1000000 };
-    if (flags & thread || (flags & memory && !(flags & waits)))
-        refuse("for a thread (clone)");
-    const u64 passed[6] = {flags & ~(memory | sets_area | tells_parent | tells_child), 0, 0, child, 0, 0};       // linux/sched.h
-    const s64 r = ask(linux_clone, passed);
-    if (r > 0 && flags & tells_parent)
-        *reinterpret_cast<u32 *>(parent) = turned(u32(r));
-    if (r == 0) {
-        if (stack)
-            s->gpr[4] = stack;
-        if (flags & sets_area)
-            s->fs_base = thread_area;
-        if (flags & tells_child)
-            *reinterpret_cast<u32 *>(child) = turned(u32(system_call(linux_gettid)));
-    }
-    return r;
-}
-
 static s64 execute(u64 (&a)[6]) {
     u64 count[2] = {};
     for (u32 k = 0; k < 2; k++)
@@ -357,7 +332,7 @@ static s64 execute(u64 (&a)[6]) {
         reinterpret_cast<u64 *>(at)[count[k]] = 0;
         a[k + 1] = at;
     }
-    return ask(linux_execve, a);
+    return system_call(linux_execve, a[0], a[1], a[2]);        // with_guest_faults has stopped the others
 }
 
 static s64 connect(u64 (&a)[6]) {
@@ -391,11 +366,13 @@ static s64 answer(state *s) {
     u64 a[6] = {s->gpr[7], s->gpr[6], s->gpr[2], s->gpr[10], s->gpr[8], s->gpr[9]};
     const u64 number = u32(s->gpr[0]);                // Linux arch/x86/entry/syscall_64.c:37, 59
     open_for(number, a);
+    if (number == linux_madvise && (u32(a[2]) == 4 || u32(a[2]) == 8 || u32(a[2]) == 9 || u32(a[2]) == 24))
+        return memory_call(number, a);                // asm-generic/mman-common.h: MADV_DONTNEED, FREE, REMOVE, DONTNEED_LOCKED: empties it
     if (number < guest_calls && plain_call.is[number])
         return ask(number, a);
     switch (number) {
-    case linux_exit: report_code(); system_exit_thread(a[0]);
-    case linux_exit_group: report_code(); system_exit(a[0]);
+    case linux_exit: end_thread(a[0]);
+    case linux_exit_group: end_program(a[0]);
     case linux_mmap:
         if ((a[3] & 0x22) != 0x22)                    // asm-generic/mman-common.h: not MAP_PRIVATE and MAP_ANONYMOUS, so others
             s->alone = 0;                             // may write it, a private one's file too
@@ -404,9 +381,9 @@ static s64 answer(state *s) {
     case linux_rt_sigaction: case linux_rt_sigprocmask: case linux_sigaltstack: case linux_rt_sigsuspend: case linux_pause:
         return signal_call(number, a);
     case linux_arch_prctl: return segment_base(s, a[0], a[1]);
-    case linux_fork: return fork(s, 17, 0, 0, 0, 0);  // SIGCHLD
-    case linux_vfork: return fork(s, 0x4000 | 17, 0, 0, 0, 0);
-    case linux_clone: return fork(s, a[0], a[1], a[2], a[3], a[4]);
+    case linux_fork: case linux_vfork: case linux_clone: case linux_set_tid_address: case linux_set_robust_list: case linux_get_robust_list:
+        return process_call(s, number, a);
+    case linux_futex: return futex(a);
     case linux_execve: return with_guest_faults(execute, a);
     case linux_fcntl: return file_control(a);
     case linux_ioctl: return device_control(a);
@@ -431,18 +408,8 @@ static s64 answer(state *s) {
         case 1: case 3: case 4: case 7: case 8: case 15: case 16: case 23: case 36: case 38: case 39: return ask(number, a);
         }
         return bad_argument;
-    case linux_futex:                                 // linux/futex.h: the operation without its two options
-        switch (u32(a[1]) & 0x7F) {
-        case 0: case 9: {                             // waits while the number in memory is the one given
-            static constexpr part time[3] = {{3, false, two_8}};
-            a[2] = turned(u32(a[2]));
-            return ask_with(number, a, time);
-        }
-        case 1: case 10: return ask(number, a);       // wakes
-        }
-        break;
-    case linux_set_robust_list: case linux_rseq:      // the kernel would read and write them in the host's byte order; a C
-    case linux_clone3:                                // library does without them
+    case linux_rseq: case linux_futex_waitv: case linux_futex_wait: case linux_futex_requeue:            // the kernel would read and write
+    case linux_futex_wake: case linux_clone3: case linux_membarrier:       // in the host's byte order; programs do without these
         return no_such_call;
     }
     for (auto &c : calls_with_structures)
@@ -456,7 +423,9 @@ static s64 answer(state *s) {
 
 extern "C" u64 p18_syscall(state *s) {
     s->gpr[0] = u64(answer(s));
-    if (drop_stack_soon)
+    thread &t = current();
+    __atomic_store_n(&t.writes_to, 0, __ATOMIC_RELAXED);
+    if (t.leaves)
         p18_drop_stack(s, s->gpr[1]);
     return s->gpr[1];
 }

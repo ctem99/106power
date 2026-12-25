@@ -192,10 +192,14 @@ static void make_shared(jit &j) {
 
     // A call came back to the address in r3, which is not the one after it. As long as rsp is below where it was before the
     // call, the guest goes on in what it called; else it has left the caller too, or goes on after it by other ways.
+    // That may be a loop of the translator's regions, so the poll page is read (jit_empty has its fault_point).
     j.at.elsewhere = c.at;
     mflr(c, 0);
     std(c, 0, frame_other, 1);
     const u32 again = c.at;
+    std(c, 3, __builtin_offsetof(state, rip), state_register);
+    j.at.poll = c.at;
+    lbz(c, 0, 0, page_register);
     ld(c, 4, frame_sp, 1);
     cmpld(c, 0, rsp, 4);
     bc(c, is_lt, false, j.at.leave);
@@ -268,10 +272,14 @@ static void discard_prefetched() {
 #endif
 }
 
-// Where a site's branch goes: to the region when there is one, else to its stub.
-static void turn_site(jit &j, const site &s, const block *k) {
+// Where a site's branch goes: to the region when there is one, else to its stub. False: it goes there already.
+static bool turn_site(jit &j, const site &s, const block *k) {
     const u32 to = !k ? s.stub : s.to == door::called ? k->code - 3 : s.to == door::inner ? k->code + 1 : k->code;
-    __atomic_store_n(&j.out.base[s.word], branch_word(s.word, to, s.to == door::called), __ATOMIC_RELAXED);
+    const u32 word = branch_word(s.word, to, s.to == door::called);
+    if (j.out.base[s.word] == word)
+        return false;
+    __atomic_store_n(&j.out.base[s.word], word, __ATOMIC_RELAXED);
+    return true;
 }
 
 // ---- the tables
@@ -344,6 +352,14 @@ static bool unchanged(const jit &j, const block &k) {
     return true;
 }
 
+static void wait_for_link(jit &j, block &k) {
+    if (k.waits)
+        return;
+    const u32 n = u32(&k - j.blocks);
+    k.waits = j.waiting ? j.waiting : n;
+    j.waiting = n;
+}
+
 region jit_find(jit *j, u64 address, bool usual) {
     const in_turn alone(j->lock);
     j->usual = usual;
@@ -372,12 +388,19 @@ region jit_find(jit *j, u64 address, bool usual) {
             } while (k->bytes && !unchanged(*j, *k));    // another thread wrote there meanwhile, or there is no guard
             publish(c, from, c.at);
         }
-        for (u32 n = k->jumps; n && !j->several; n = j->sites[n].next)
-            if (j->sites[n].word < from) {
-                turn_site(*j, j->sites[n], k);
-                publish(c, j->sites[n].word, j->sites[n].word + 1);
+        k->turn = j->turn;
+        for (u32 n = k->jumps; n; n = j->sites[n].next) {
+            if (j->sites[n].word >= from)
+                continue;
+            if (j->several) {
+                wait_for_link(*j, *k);
+                break;
             }
+            turn_site(*j, j->sites[n], k);
+            publish(c, j->sites[n].word, j->sites[n].word + 1);
+        }
     }
+    __atomic_store_n(&j->known_faults, j->nfaults, __ATOMIC_RELEASE);
     discard_prefetched();
     return region_of(*j, k->code);
 }
@@ -396,18 +419,34 @@ region jit_once(jit *j, u64 address, bool usual) {
     }
     j->count.made++;
     publish(c, from, c.at);
+    __atomic_store_n(&j->known_faults, j->nfaults, __ATOMIC_RELEASE);
     discard_prefetched();
     return region_of(*j, j->single.code);
 }
 
+void jit_turn(jit *j) {
+    const in_turn alone(j->lock);
+    j->turn++;
+}
+
 void jit_link(jit *j) {
     const in_turn alone(j->lock);
-    for (u32 n = 1; n < j->nblocks; n++) {
-        const block &k = j->blocks[n];
-        for (u32 s = k.code ? k.jumps : 0; s; s = j->sites[s].next) {
-            turn_site(*j, j->sites[s], &k);
-            publish(j->out, j->sites[s].word, j->sites[s].word + 1);
+    u32 n = j->waiting;
+    j->waiting = 0;
+    for (bool more = n != 0; more;) {
+        block &k = j->blocks[n];
+        more = k.waits != n;
+        n = k.waits;
+        k.waits = 0;
+        if (k.code && k.turn == j->turn) {
+            wait_for_link(*j, k);
+            continue;
         }
+        for (u32 s = k.code ? k.jumps : 0; s; s = j->sites[s].next)
+            if (turn_site(*j, j->sites[s], &k)) {
+                publish(j->out, j->sites[s].word, j->sites[s].word + 1);
+                j->count.linked++;
+            }
     }
 }
 
@@ -418,8 +457,8 @@ static void drop(jit &j, block &k) {
     k.code = 0;
     j.count.dropped++;
     for (u32 s = k.jumps; s; s = j.sites[s].next) {
-        turn_site(j, j.sites[s], nullptr);
-        publish(j.out, j.sites[s].word, j.sites[s].word + 1);
+        if (turn_site(j, j.sites[s], nullptr))
+            publish(j.out, j.sites[s].word, j.sites[s].word + 1);
     }
     if (j.guest.dropped)
         j.guest.dropped(j.guest.context, k.address);
@@ -470,7 +509,10 @@ void jit_empty(jit *j) {
     for (u32 n = 0; n < j->hashes / 2; n++)
         j->pages[n] = 0;
     j->nblocks = j->nsites = 1;                          // number 0 is none
-    j->nfaults = j->nrecords = 0;
+    j->nfaults = j->nrecords = j->known_faults = 1;
+    j->faults[0] = {j->at.poll, 0, 0};                   // the address is in state::rip, the flags are in the block
+    j->records[0] = {};
+    j->waiting = 0;
     j->out.at = j->at.end;
     j->out.full = false;
     j->out.literals = j->out.room;
@@ -515,14 +557,14 @@ bool jit_start(jit *j, const jit_options &opt, const jit_host &host, const jit_m
         at += (n * sizeof(entry)) & ~u64{15};
         return u32(((n * sizeof(entry)) & ~u64{15}) / sizeof(entry));
     };
-    j->most_blocks = part(j->blocks, 24);
+    j->most_blocks = part(j->blocks, 26);
     j->most_sites = part(j->sites, 17);
     j->most_faults = part(j->faults, 24);
     j->most_records = part(j->records, 27);
-    const u32 most = part(j->heads, 5);
+    const u32 most = part(j->heads, 4);
     for (j->hashes = 2; j->hashes * 2 <= most;)
         j->hashes *= 2;
-    if (part(j->pages, 3) < j->hashes / 2)
+    if (part(j->pages, 2) < j->hashes / 2)
         return false;
     make_shared(*j);
     publish(j->out, 0, j->at.end);

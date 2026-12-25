@@ -94,8 +94,8 @@ PowerDarwin's xnu-1228.15.4.
 The translation engine (`src/p18-engine`) shall run programs for x86 processors on Mac OS X for PowerPC. It
 shall translate x86 code to POWER8 code ahead of time and store the result on disk. A second stage shall add arm64 code, which
 macOS 27 requires. State: static x86-64 programs for Linux run translated, with the translation kept on disk. Code that a
-program writes or changes while it runs is translated at that moment. Threads, signals, 32-bit x86 programs and programs for
-Mac OS X are missing.
+program writes or changes while it runs is translated at that moment. Programs with threads run. Signals, 32-bit x86 programs
+and programs for Mac OS X are missing.
 
 ## macOS 27
 
@@ -148,6 +148,7 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | Device tree of an IBM Power System S822L in the firmware layer | Shown | The layer's code, run as a program on the Mac, turns the file of 20 cores, 160 threads and 128 GiB into the kernel's tree with every value kept. A 32-bit kernel gets no RAM between 2 and 4 GiB |
 | Kernel start | Shown | xnu-1228.15.4 starts through the firmware layer and prints its version |
 | Kernel start without a typed command | Shown | An entry of petitboot starts the layer and the 64-bit kernel with the entry's arguments. A damaged file is refused with a message |
+| Start from a startup disk | Shown | petitboot reads its menu from the FAT partition of the disk and starts the layer and the 64-bit kernel without a key. After a set whose kernel stops, the next start takes the set before |
 | Command prompt | Shown | A shell runs from a memory disk and executes programs. One thread is in use. The prompt takes no keyboard input |
 | Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device |
 | Platform driver built from Apple's source | Shown | AppleMacRISC4PE with 3 patches starts the boot processor and does not wait for parts that POWER8 lacks. It works together with the driver of the interrupt controller. The kernel reaches the same prompt. One thread is in use |
@@ -161,8 +162,8 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches |
 | Strict POWER8 mode of the project's QEMU | Shown | Keeps an old address translation until the correct instruction removes it, and reports instructions that POWER8 executes differently. Raises the interrupt of POWER8 at an instruction that does not accept a single-precision denormal |
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
-| Translation of x86-64 programs ahead of time | Shown in part | Static Linux programs, among them busybox and bash, give the same output as in QEMU's x86-64 emulation. A second start uses the translation kept on disk. No threads. Shown in emulation, not on a real POWER8 |
-| Translation while a program runs | Shown in part | Single instructions, x87, MMX and SSE to SSE4.2 included, give the results captured on x86 processors. Programs that write, change and compile x86 code while they run give the same output as in QEMU's x86-64 emulation. One thread only |
+| Translation of x86-64 programs ahead of time | Shown in part | Static Linux programs, among them busybox and bash, give the same output as in QEMU's x86-64 emulation. A second start uses the translation kept on disk. Programs with 8 threads run. Shown in emulation, not on a real POWER8: the order in which its processors see the accesses of others is not shown |
+| Translation while a program runs | Shown in part | Single instructions, x87, MMX and SSE to SSE4.2 included, give the results captured on x86 processors. Programs that write, change and compile x86 code while they run give the same output as in QEMU's x86-64 emulation. Several threads make code at the same time, and one changes code that others run |
 | Update of the Leopard guest to 10.5.8 | In progress | |
 | Leopard 10.5.8 from its own disk on `powernv8` | Shown | Apple's AHCI driver runs an emulated AHCI disk. The single-user prompt appears, and a file written there is still there after a new start |
 | Leopard's desktop on `powernv8` | Shown | Started with one command, on the emulated Radeon 9700 with 1 thread and 16 GB. Programs open and take input. Restart and shutdown work, and the disk keeps its contents. In some starts most icons of the Dock are not drawn |
@@ -173,7 +174,7 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | PPP on the 64-bit kernel | Shown | Leopard connects over pseudo terminals, and to a second emulated machine over PPPoE, L2TP without IPsec and PPTP with encryption. Neither machine needs a graphics device for it. No modem and no provider was called |
 | OpenGL driver of the project for the Radeon 9700 | Shown | A 64-bit program draws through Mesa in Leopard on the emulated G5 machine. Not in use on `powernv8` |
 | Programs in the ROM of the R7 430 | Shown | The start of the card and the tables of one mode set, 1024x768, run to their end as a program on the Mac, with no card. A big-endian build writes the same log. The answers of the card are invented where a program waits |
-| Driver for the R7 430 | Not started | |
+| Driver for the R7 430 | Shown on a model of the card | In Leopard on the 64-bit kernel the driver starts a model of the card in QEMU from its power-on: the start-up program of the card's own ROM, the memory controller, a mode over DisplayPort. The kernel's text and Leopard's desktop, drawn by software, appear on it. A damaged ROM is refused. Not tried on a real card |
 | Start on the S822 | Not started | |
 | macOS 27 | Not started | |
 
@@ -267,6 +268,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p13-payload` | First payload for POWER8 under OPAL: start, exception vectors, OPAL calls, change to 32-bit mode |
 | `src/p6-firmware` | Firmware layer, made from this payload. `bundle.py` joins kernel, drivers and memory disk into one file; `tree-970.txt` defines the device tree |
 | `build/openbios-mini` | Patches and build script of OpenBIOS. `patches/powernv` holds the POWER8 part |
+| `src/p35-startup` | Startup disk in an image file, for petitboot. `disk.sh` makes it: a GUID partition table, a FAT partition, and a copy of a Mac OS X volume. `set.sh` puts the firmware layer, the kernel and its drivers on the FAT partition, keeps the set before, and lists each file on the disk that is not from Apple |
 
 ### Kernel and drivers
 
@@ -289,6 +291,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p2-guests` | Start, recording and unattended installation of Mac OS X guests |
 | `src/p10-atom` | The programs in the ROM of the Radeon R7 430, run without the card; list of the registers they use |
 | `src/p4-cards` | Start of Leopard with the emulated Radeon 9700 |
+| `src/p4-r7430` | The driver for the Radeon R7 430, made on the hardware library of Firebrand. The model of the card is in `src/p16-qemu/patches/r7430` |
 | `src/p36-leopard` | `run.sh`, which starts Leopard on `powernv8` with one command; its disk and driver package; a QEMU plugin that finds each 32-byte `dcbz` a guest executes |
 | `src/p36-accel`, `src/p36-gl`, `src/p36-r300` | The project's driver for the emulated Radeon 9700: kernel extension, OpenGL bundle made from Mesa, and a trial of Mesa's r300 driver on the card's model |
 | `src/p2-snowleopard` | List of the PowerPC parts that Snow Leopard needs, with their state in each build, the adaptation of `ApplePMU.kext`, and `build.sh`, which builds the missing kernel extensions from Apple's source with the patches here |
@@ -334,6 +337,10 @@ The compiler paths are those of the development Mac. `CROSS=<prefix>` selects an
 - Apple's software is not included. The scripts read it from the installation discs. `src/p2-guests/leopard-screens`
   contains small screen images of the installer, by which the unattended installation recognises its steps.
 - Patches for QEMU and OpenBIOS name the project and commit of their origin and remain under the licences of those projects.
+- The driver for the R7 430 contains the hardware library of [Firebrand](https://github.com/jbettcher-wg/firebrand) (MIT). The build
+  takes it from its repository. The ROM of the card is not included, nor is the microcode of AMD that the driver loads into the
+  memory controller: `oland_mc.bin` and `si58_mc.bin` from the folder `amdgpu` of
+  [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware), named with `MICROCODE`.
 - The repository has no licence file.
 
 ## Terms

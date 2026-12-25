@@ -214,6 +214,12 @@ static s64 move(u64 (&a)[6]) {
 }
 
 s64 memory_call(u64 number, u64 (&a)[6]) {
+    const held all;
+    rights_age++;
+    if (number == linux_madvise) {
+        code_changes(a[0], a[0] + a[1]);
+        return system_call(number, a[0], a[1], a[2]);
+    }
     if (page != guest_page)
         refuse("for memory by pages of 4096 bytes, which this host does not have,");
     switch (number) {

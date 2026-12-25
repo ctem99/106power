@@ -14,13 +14,7 @@ void p18_cpuid(state *);
 u32 p18_across = 0;                                   // the lock of accesses across a line (routines/locked.cpp)
 }
 
-// What a guest thread has of the engine's; the host's stack lies before it. state::scratch[0]: where that stack begins. [1]: not
-// 0 when p18_run is to begin with one instruction alone.
-struct thread {
-    state guest;
-    lookup_entry table[lookup_entries];
-};
-constexpr u64 host_stack = 8 << 20, host_stack_reserve = 64 << 10;     // the reserve is for the runtime and the routines
+constexpr u64 first_stack = 8 << 20;                   // of the first thread, on the host
 constexpr u64 guest_stack = 8 << 20;
 
 guest_program program;
@@ -82,17 +76,26 @@ message say() {
 
 extern "C" {
 
+// Here the host's stack has no frames of regions.
 [[noreturn, gnu::used, gnu::noinline]] void p18_run(state *s, u64 at) {
-    const lookup_entry *table = reinterpret_cast<const lookup_entry *>(s->lookup);
-    drop_stack_soon = false;                          // the host's stack is empty
-    if (s->scratch[1]) {
-        s->scratch[1] = 0;
-        at = region_at(s, at, true)(s);
-    }
+    thread &t = *reinterpret_cast<thread *>(s);
     for (;;) {
-        const lookup_entry &e = table[at % lookup_entries];
-        region code = e.address == at ? e.code : p18_find(s, at);
-        at = code(s);
+        if (__atomic_load_n(&stopping, __ATOMIC_RELAXED)) {
+            lock();
+            unlock();
+        }
+        region code = nullptr;
+        if (s->scratch[1]) {
+            code = code_at(s, at, true);
+            s->scratch[1] = code == nullptr;
+        } else if (const lookup_entry &e = t.table[at % lookup_entries]; e.address == at) {
+            code = e.code;
+        } else {
+            code = code_at(s, at, false);
+        }
+        t.leaves = false;
+        if (code)
+            at = code(s);
     }
 }
 
@@ -321,17 +324,14 @@ void start(const start_values &given) {
     close_input();
     const guest_segment &last = program.segment[program.segments - 1];
     start_memory(v.page, last.address + last.size);
-    const u64 size = host_stack + sizeof(thread), at = system_memory(size), poll_page = system_memory(v.page);
-    if (!at || !poll_page)
-        (say() << "no memory for a thread, " << size << " bytes").end();
-    thread &t = *reinterpret_cast<thread *>(at + host_stack);
-    t.table[0].address = 1;                           // an empty entry has an address of another place
-    state &s = t.guest;
-    s.lookup = reinterpret_cast<u64>(t.table);
-    s.poll_page = poll_page;
-    s.scratch[0] = at + host_stack;
-    s.host_stack_limit = at + host_stack_reserve;
-    s.alone = 1;                                      // until it maps what others may write (syscalls.cpp)
+    thread *const t = new_thread(first_stack, v.page);
+    if (!t)
+        (say() << "no memory for the first thread, " << first_stack + sizeof(thread) << " bytes").end();
+    system_set_own(t);
+    threads = t;
+    t->number = u32(system_call(linux_gettid));
+    state &s = t->guest;
+    s.alone = 1;                                      // until there is a second thread, or it maps what others may write (syscalls.cpp)
 
     s.gpr[0] = 1;                                     // AT_HWCAP is EDX of cpuid's leaf 1 (Linux arch/x86/include/asm/elf.h:240)
     p18_cpuid(&s);
@@ -346,7 +346,7 @@ void start(const start_values &given) {
     s.mxcsr = mxcsr_ordinary;                         // 1F80H, what the processor starts with, and so does x87's 037FH
     s.x87_control = 0x37F;
     p18_mxcsr_enter(&s);
-    start_code(&s, v.page, jit_alone);
+    start_code(v.page, jit_alone);
     p18_drop_stack(&s, program.entry);
 }
 

@@ -31,6 +31,7 @@
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Module.h>
 
+#include <bitset>
 #include <functional>
 #include <map>
 #include <set>
@@ -195,7 +196,7 @@ private:
     llvm::Module &module;
     code source;
     llvm::Type *xmm_type;
-    llvm::Value *block_of_state;
+    llvm::Value *block_of_state, *poll_page;
     llvm::AllocaInst *slot[slots] = {};      // gpr 0-15; flag_kind, _result, _operand, _bits, other_flags 16-20; xmm 32-47
     llvm::AllocaInst *one_flag[6], *less, *less_equal, *below_equal;
     llvm::AllocaInst *ordinary;              // i1: MXCSR is in its ordinary mode
@@ -205,6 +206,7 @@ private:
     std::vector<pending_access> accesses;
     std::map<const llvm::Instruction *, effect> effects;      // calls of routines that are more than `both`
     std::vector<llvm::CallInst *> boundaries, reloads;
+    std::map<const llvm::BasicBlock *, llvm::BasicBlock *> stopped;       // where a poll leaves the region: the block it goes on to else
     std::map<const llvm::Instruction *, u32> settles;         // with what settle() was told
     llvm::FunctionCallee boundary_mark, reload_mark, settle_mark;
     bool ended = false;
@@ -219,6 +221,9 @@ private:
     void set_record(u64 kind, u32 bits, value result, value operand, value word);
     value wide(value v);
     llvm::BasicBlock *block(u64 at);
+    void drop_stack(value to);
+    void poll(value to);
+    llvm::BasicBlock *turn(u64 to);
     value region_at(value at);
     void boundary() { boundaries.push_back(ir.CreateCall(boundary_mark)); }
     value update_aligned(value at, update how, value v, value expected);
@@ -227,6 +232,8 @@ private:
     outcome lift_one(const insn &i);
     void put_barriers();
     void finish();
+    using asked = std::bitset<slots + 9>;    // the slots, and what is made of the flags' ones: one_flag, less, less_equal, below_equal
+    std::map<const llvm::BasicBlock *, asked> asked_later();
     std::string map_entry(u32 label, u64 at, const std::vector<std::pair<u32, std::string>> &registers) const;
 };
 

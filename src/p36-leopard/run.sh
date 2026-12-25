@@ -2,7 +2,7 @@
 # Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
 # with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window.
 #
-#   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--folder <folder>]
+#   src/p36-leopard/run.sh [start] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
 #   src/p36-leopard/run.sh types [--folder <folder>]
@@ -11,7 +11,11 @@
 # start   returns once the kernel starts; the guest runs on in the background, and its desktop comes one to three minutes
 #         later. The network leads to this Mac's end of the ssh connection only. --no-window: the same machine without a window.
 #         --processors: more than the one there is without it, with --kernel 64, e.g. 16,sockets=2,cores=2,threads=4
-#         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws
+#         --card: another of QEMU's graphics devices than ati-radeon-9700, e.g. bochs-display, on which software draws; or, with
+#         --kernel 64, ati-r7-430,romfile=<file>, on which software draws too. That card has no picture before its driver
+#         (src/p4-r7430) runs: what the firmware and the kernel say until then is in serial.txt alone
+#         --second-card: another graphics device beside it, e.g. ati-r7-430,romfile=<file>; the screen stays on the first.
+#         Beside ati-radeon-9700 there is no room for the memory of ati-r7-430: take it beside bochs-display
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
 #         drivers of src/p20-xnu/drivers.sh, on the card bochs-display unless --card names another. It has a
 #         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image, the one
@@ -48,7 +52,7 @@ login=$main/work/p2-guests/ssh
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
 folder=''
 
-action=start window=1 memory=16G processors=1 kernel='' card='' now=''
+action=start window=1 memory=16G processors=1 kernel='' card='' second=() now=''
 case ${1:-} in start | stop | ssh | types | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
@@ -57,6 +61,8 @@ while [ $# -gt 0 ]; do
     start:--processors) [ $# -ge 2 ] || usage; processors=$2; shift ;;
     start:--kernel) [ $# -ge 2 ] || usage; kernel=$2; shift ;;
     start:--card) [ $# -ge 2 ] && [ -n "$2" ] || usage; card=$2; shift ;;
+    start:--second-card) [ $# -ge 2 ] && [ -n "$2" ] || usage
+      second=(-device xio3130-downstream,id=d5,bus=up,addr=4,chassis=105,slot=5 -device "$2,bus=d5,addr=0"); shift ;;
     start:--no-window) window='' ;;
     stop:--now) now=--now ;;
     ssh:-*) usage ;;
@@ -183,7 +189,7 @@ python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on
   -drive "file=${folder//,/,,}/nvram.pnor,format=raw,if=mtd" \
   -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=103,slot=3 -device pci-ohci,id=usb0,bus=d3,addr=0 \
   -device usb-kbd,bus=usb0.0,port=1 -device usb-tablet,bus=usb0.0,port=2,edge-inset=15 \
-  "${net[@]}" \
+  "${net[@]}" ${second[@]+"${second[@]}"} \
   -netdev "user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:$P36_PORT-:22" -qmp "unix:${folder//,/,,}/qmp,server=on,wait=off" \
   -display "$display" -serial stdio -monitor none ||
   { tail -5 "$folder/serial.txt" >&2; fail "the kernel was not started: $folder/serial.txt"; }

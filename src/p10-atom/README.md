@@ -26,6 +26,7 @@ channel, since the card's other output, VGA, is one the driver does not drive.
 | `answers.tsv` | what the card is made to answer where a program waits for it, with the reason |
 | `driverrun.c`, `driverrun.sh` | the run of the driver Firebrand, and its build |
 | `registers.tsv` | the registers the ROM's tables use, with counts; made from the logs of both programs by `registers.awk` |
+| `model.py` | the registers of both lists as the C tables of the model of the card in `src/p16-qemu/patches/r7430` |
 | `stages.tsv` | what a driver touches from the PCI match to the framebuffer: see below |
 
 ## What a driver's start touches
