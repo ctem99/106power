@@ -2,6 +2,9 @@
 // bench) into the engine's and back, and goes from region to region while control stays inside the code of a case.
 #include "../routines/routine.h"
 #include P18_BENCH_STATE
+#ifdef P18_BENCH_JIT
+#include "../jit/jit.h"
+#endif
 
 namespace p18 {
 
@@ -11,8 +14,46 @@ extern "C" u64 p18_mxcsr_leave(const state *);
 
 struct bench_code {
     u64 address, length;
+#ifdef P18_BENCH_JIT
+    const u8 *bytes;
+#else
     const region *regions;                           // for each byte of the code the region that begins there, or 0
+#endif
 };
+
+#ifdef P18_BENCH_JIT
+constexpr u64 area_bytes = 1 << 20;
+alignas(area_bytes) static u8 area[area_bytes];
+static u64 tables[1 << 17];
+constinit static jit engine{};
+static const bench_code *made;                       // whose regions the JIT has
+
+static const u8 *read(void *, u64 at, u32 *available) {
+    if (at - made->address >= made->length)
+        return nullptr;
+    *available = u32(made->address + made->length - at);
+    return made->bytes + (at - made->address);
+}
+
+static void start(const bench_code *code) {
+    if (!made) {
+        register u64 number asm("r0") = 125, at asm("r3") = reinterpret_cast<u64>(area), bytes asm("r4") = area_bytes, rights asm("r5") = 7;
+        asm volatile("sc" : "+r"(number), "+r"(at), "+r"(bytes), "+r"(rights) : : "r6", "r7", "r8", "r9", "r10", "r11", "r12", "cr0", "ctr", "memory");
+        jit_options o;                               // mprotect, for all rights
+        o.accesses = p18_order;
+        if (at || !jit_start(&engine, o, host(), {area, area_bytes, tables, sizeof tables}, read, nullptr))
+            __builtin_trap();
+    }
+    if (made != code)
+        jit_empty(&engine);
+    made = code;
+}
+
+static region region_at(const bench_code *, u64 address) { return jit_find(&engine, address); }
+#else
+static void start(const bench_code *) {}
+static region region_at(const bench_code *code, u64 address) { return code->regions[address - code->address]; }
+#endif
 
 static lookup_entry table[lookup_entries];
 constexpr u64 stack_room = 0x8000;                   // half of what run8 gives a routine
@@ -28,10 +69,11 @@ extern "C" {
 
 region p18_find(state *s, u64 address) {
     const bench_code *code = reinterpret_cast<const bench_code *>(s->scratch[1]);
-    if (address - code->address >= code->length || !code->regions[address - code->address])
+    const region r = address - code->address < code->length ? region_at(code, address) : nullptr;
+    if (!r)
         p18_drop_stack(s, address);
     lookup_entry &e = table[address % lookup_entries];
-    e = {address, code->regions[address - code->address]};
+    e = {address, r};
     return e.code;
 }
 
@@ -99,16 +141,22 @@ void p18_host_threads(host_threads *h) { *h = {13, 160, 8}; }
     s.scratch[1] = reinterpret_cast<u64>(code);
     s.scratch[3] = reinterpret_cast<u64>(buffer);
     s.lookup = reinterpret_cast<u64>(table);
+    s.poll_page = s.lookup;
     s.host_stack_limit = reinterpret_cast<u64>(__builtin_frame_address(0)) - stack_room;
-    for (u64 k = 0; k < code->length; k++)           // the case before had other code there
-        table[(code->address + k) % lookup_entries].address = code->address + k + 1;
+    static const bench_code *before;                 // the case before had other code there, maybe a longer one
+    const bench_code *const both[] = {before ? before : code, code};
+    for (const bench_code *c : both)
+        for (u64 k = 0; k < c->length; k++)
+            table[(c->address + k) % lookup_entries].address = c->address + k + 1;
     table[0].address = 1;
+    before = code;
+    start(code);
     p18_mxcsr_enter(&s);
     if (__builtin_setjmp(buffer))
         rip = s.scratch[2];
     while (rip - code->address < code->length && !s.scratch[0]) {
         s.rip = rip;
-        region r = code->regions[rip - code->address];
+        region r = region_at(code, rip);
         rip = r ? r(&s) : p18_untranslated(&s);
     }
 
