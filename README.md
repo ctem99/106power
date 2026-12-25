@@ -61,10 +61,10 @@ system on a disk.
 | Stage | Kernel | Purpose |
 |---|---|---|
 | Trial | xnu-1228.15.4 (Mac OS X 10.5.8), 32-bit, PowerDarwin's build with 6 changes written into the binary (`src/p6-xnu/trialpatch.py`) | Finds what POWER8 requires |
-| Present | xnu-1228.15.4 built from Apple's source (`src/p6-xnu/build.sh`) | Carries the changes for POWER8 in source (`src/p6-xnu/patches`) and still starts on `mac99` |
-| Planned | xnu-1504.15.3 (Mac OS X 10.6.8) as a 64-bit PowerPC kernel | Runs Leopard and Snow Leopard without the memory limits of a 32-bit kernel |
+| 32-bit | xnu-1228.15.4 built from Apple's source (`src/p6-xnu/build.sh`) | Carries the changes for POWER8 in source (`src/p6-xnu/patches`) and still starts on `mac99` |
+| Present | xnu-1504.15.3 (Mac OS X 10.6.8) as a 64-bit PowerPC kernel (`src/p20-xnu/build.sh`) | Runs Leopard without the memory limits of a 32-bit kernel. Snow Leopard is to follow on the same kernel |
 
-The 6 changes of both stages:
+The 6 changes of the trial and of the 32-bit kernel:
 
 | Change | Reason |
 |---|---|
@@ -75,7 +75,7 @@ The 6 changes of both stages:
 | Fault register at segment faults | POWER8 leaves an old value in the register, and the kernel repeats the fault endlessly |
 | Segment entry for copies to and from programs | POWER8 rejects an address with bits the 970 ignores |
 
-The present kernel also uses 32 segment entries, as many as POWER8 has; the 970 has 64. It writes its text to the console of the
+The 32-bit kernel also uses 32 segment entries, as many as POWER8 has; the 970 has 64. It writes its text to the console of the
 machine's firmware (OPAL) as well as to the screen, from the first line to a panic.
 
 `src/p6-xnu/p8scan.py` lists the instructions of a kernel that POWER8 executes differently from the 970: 974 places in
@@ -91,7 +91,9 @@ PowerDarwin's xnu-1228.15.4.
 
 The translation engine (`src/p18-engine`) shall run programs for x86 processors on Mac OS X for PowerPC. It
 shall translate x86 code to POWER8 code ahead of time and store the result on disk. A second stage shall add arm64 code, which
-macOS 27 requires. State: the x86 decoder is complete.
+macOS 27 requires. State: static x86-64 programs for Linux run translated, with the translation kept on disk. The part that
+translates while a program runs covers the instructions of the table, but no program uses it yet. Threads, signals, 32-bit x86
+programs and programs for Mac OS X are missing.
 
 ## macOS 27
 
@@ -106,8 +108,8 @@ natively, and its programs run translated.
 
 ### State
 
-Planned. The study of the approach is complete. The repository contains no code for macOS 27 except the x86 decoder of the
-translation engine. Leopard has precedence.
+Planned. The study of the approach is complete. The repository contains the start code of a little-endian kernel and the tool
+that writes its file (`src/p29-xnu`), but no kernel. Leopard has precedence.
 
 ### Approach
 
@@ -133,7 +135,7 @@ translation engine. Leopard has precedence.
 
 ## Status
 
-State of 22 December 2026. All results come from QEMU. No part has been run on the S822.
+State of 25 December 2026. All results come from QEMU. No part has been run on the S822.
 
 | Part | State | Result |
 |---|---|---|
@@ -156,10 +158,16 @@ State of 22 December 2026. All results come from QEMU. No part has been run on t
 | Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches |
 | Strict POWER8 mode of the project's QEMU | Shown | Keeps an old address translation until the correct instruction removes it, and reports instructions that POWER8 executes differently. Raises the interrupt of POWER8 at an instruction that does not accept a single-precision denormal |
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
+| Translation of x86-64 programs ahead of time | Shown in part | Static Linux programs, among them busybox and bash, give the same output as in QEMU's x86-64 emulation. A second start uses the translation kept on disk. No threads. Shown in emulation, not on a real POWER8 |
+| Translation while a program runs | Shown in part | Single instructions, x87, MMX and SSE to SSE4.2 included, give the results captured on x86 processors. Not yet connected to running programs |
 | Update of the Leopard guest to 10.5.8 | In progress | |
 | Leopard 10.5.8 from its own disk on `powernv8` | Shown | Apple's AHCI driver runs an emulated AHCI disk. The single-user prompt appears, and a file written there is still there after a new start |
 | Leopard's desktop on `powernv8` | Shown | Started with one command, on the emulated Radeon 9700 with 1 thread and 16 GB. Programs open and take input. Restart and shutdown work, and the disk keeps its contents. In some starts most icons of the Dock are not drawn |
-| Use of all threads | Not started | |
+| 64-bit kernel | Shown | xnu-1504.15.3 for 64-bit PowerPC runs Leopard's desktop from its disk with 16 GB. Software draws the picture, since Apple's 32-bit graphics drivers do not load in this kernel |
+| Memory of the 64-bit kernel | Shown | Leopard's desktop runs on an emulated machine with 1 TiB. The memory was not filled |
+| Threads of the 64-bit kernel | Shown | Leopard runs on 2 processors with 16 threads in total. System Profiler counts processors, cores and threads separately |
+| File systems of the 64-bit kernel | Shown | Leopard reads and writes HFS+, FAT and NTFS disks, mounts audio CDs, attaches disk images, and mounts Windows shares and WebDAV folders. An NTFS disk is mounted read-only until it is mounted again for writing. The shares came from servers in the guest itself |
+| OpenGL driver of the project for the Radeon 9700 | Shown | A 64-bit program draws through Mesa in Leopard on the emulated G5 machine. Not in use on `powernv8` |
 | Programs in the ROM of the R7 430 | Shown | The start of the card and the tables of one mode set, 1024x768, run to their end as a program on the Mac, with no card. A big-endian build writes the same log. The answers of the card are invented where a program waits |
 | Driver for the R7 430 | Not started | |
 | Start on the S822 | Not started | |
@@ -211,6 +219,7 @@ Configurations of QEMU for development. QEMU emulates the processor in software 
 |---|---|---|---|
 | `powernv8` | POWER8, 1 thread | 2 GB | Firmware layer, kernel, drivers |
 | `powernv8` | POWER8, 1 thread | 16 GB | Leopard with its desktop |
+| `powernv8` | 2 POWER8 processors, 16 threads in total | 16 GB | Leopard on the 64-bit kernel |
 | `powernv8` | POWER8, 2 cores with 8 threads each | 5 GB | Memory above 4 GB; device tree with 16 threads |
 | `mac99` | PowerPC G4 | 2 GB; 1 GB with the emulated Radeon 9700 | Leopard, PowerDarwin and Snow Leopard guests |
 
@@ -261,8 +270,10 @@ Development takes place on the development Mac. S822 #1 serves trials.
 |---|---|
 | `src/p6-xnu` | `trialpatch.py`: the 6 changes; `p8scan.py`: the list of instructions; `tools.sh`: the tools that Apple's makefiles require; `build.sh`: the kernel built from Apple's source, with or without the project's patches |
 | `src/p6-root` | Memory disk with a shell and test programs |
+| `src/p20-xnu` | The 64-bit kernel: patches for xnu-1504.15.3, `build.sh`, and `drivers.sh`, which builds and packs its kernel extensions |
+| `src/p20-kextd` | `kextd`, `kextload`, `kextunload` and `kextstat` for Leopard on the 64-bit kernel, and two reports of System Profiler |
 | `src/p6-gdb` | gdb commands for 32-bit and 64-bit xnu: function names, back trace, panic, registers. `trace.sh`: the last functions that a kernel ran, and the functions that it reached |
-| `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller. `PowerNVPower` restarts the machine and switches it off. `AppleMacRISC4PE` is Apple's platform driver with patches for POWER8 |
+| `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller. `PowerNVPower` restarts the machine and switches it off. `AppleMacRISC4PE` is Apple's platform driver with patches for POWER8. `PowerNVAHCI` drives AHCI disks. For the 64-bit kernel: Apple's driver families and file systems, built from their source with patches, and an own `DiskImages` |
 | `src/p2-kextbuild` | Toolchain and build script for PowerPC kernel extensions |
 | `src/sl-powernv8` | Loader for the trial of the Snow Leopard kernel |
 
@@ -275,13 +286,20 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p10-atom` | The programs in the ROM of the Radeon R7 430, run without the card; list of the registers they use |
 | `src/p4-cards` | Start of Leopard with the emulated Radeon 9700 |
 | `src/p36-leopard` | `run.sh`, which starts Leopard on `powernv8` with one command; its disk and driver package; a QEMU plugin that finds each 32-byte `dcbz` a guest executes |
+| `src/p36-accel`, `src/p36-gl`, `src/p36-r300` | The project's driver for the emulated Radeon 9700: kernel extension, OpenGL bundle made from Mesa, and a trial of Mesa's r300 driver on the card's model |
 | `src/p2-snowleopard` | List of the PowerPC parts that Snow Leopard needs, with their state in each build, the adaptation of `ApplePMU.kext`, and `build.sh`, which builds the missing kernel extensions from Apple's source with the patches here |
 
 ### Translation engine
 
 | Folder | Content |
 |---|---|
-| `src/p18-engine` | x86 decoder (`decode`) and the table of the instruction forms to translate (`instructions.tsv`) |
+| `src/p18-engine` | x86 decoder (`decode`), the table of the instruction forms (`instructions.tsv`), translation ahead of time through LLVM (`lift`), translation while a program runs (`jit`), the runtime for Linux programs (`runtime`), and the translations kept on disk (`cache`) |
+
+### macOS 27
+
+| Folder | Content |
+|---|---|
+| `src/p29-xnu` | Start code of a little-endian kernel, and the tool that writes its file |
 
 ### S822
 

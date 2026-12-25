@@ -1,0 +1,35 @@
+The mount program loads the kext by its path, and kextload looks for the libraries on the disk: those of Mac OS X 10.5 there have version
+9.8.0 (com.apple.kpi.private is put beside them in 10.8.0). The kernel links the kext with its own. CFBundleName, after which kext.sh
+names the kext's folder, may have no space.
+
+--- a/kext/Info.plist
++++ b/kext/Info.plist
+@@ -13,7 +13,7 @@
+ 	<key>CFBundleInfoDictionaryVersion</key>
+ 	<string>6.0</string>
+ 	<key>CFBundleName</key>
+-	<string>NTFS File System Extension</string>
++	<string>ntfs</string>
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+@@ -25,15 +25,15 @@
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.kpi.bsd</key>
+-		<string>10.0.0d2</string>
++		<string>9.0.0</string>
+ 		<key>com.apple.kpi.libkern</key>
+-		<string>10.0.0d2</string>
++		<string>9.0.0</string>
+ 		<key>com.apple.kpi.mach</key>
+-		<string>10.0.0d2</string>
++		<string>9.0.0</string>
+ 		<key>com.apple.kpi.private</key>
+ 		<string>10.0.0d2</string>
+ 		<key>com.apple.kpi.unsupported</key>
+-		<string>10.0.0d2</string>
++		<string>9.0.0</string>
+ 	</dict>
+ </dict>
+ </plist>

@@ -1,0 +1,40 @@
+A processor set knows the number of its chip.
+A set is a chip on a POWER8 (1308), but nothing in it said which one. DTrace's scripts on the disk (sched.d: cpu_chip) read a
+processor's place from the kernel's structures; its number, its set and now its chip are all there.
+
+--- a/osfmk/kern/processor.h
++++ b/osfmk/kern/processor.h
+@@ -101,6 +101,7 @@
+ 	pset_node_t			node;
+ 
+ 	struct processor_meta	*metas;		/* the cores with more than one processor; none ever leaves */
++	int					pset_chip;		/* the number of the chip, where a set is one: DTrace's cpu_chip */
+ };
+ 
+ extern struct processor_set	pset0;
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -263,6 +263,7 @@
+ 	pset->pset_list = PROCESSOR_SET_NULL;
+ 	pset->node = node;
+ 	pset->metas = PROCESSOR_META_NULL;
++	pset->pset_chip = 0;
+ }
+ 
+ kern_return_t
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -518,8 +518,11 @@
+ 			break;
+ 		}
+ 	}
+-	if (pset == PROCESSOR_SET_NULL && (pset = pset_create(pset_node_root())) == PROCESSOR_SET_NULL)
+-		panic("cpu_enter_sets: no processor set");
++	if (pset == PROCESSOR_SET_NULL) {
++		if ((pset = pset_create(pset_node_root())) == PROCESSOR_SET_NULL)
++			panic("cpu_enter_sets: no processor set");
++		pset->pset_chip = cpu_places[proc_info->cpu_number].number[CPU_CHIP];	/* the boot processor's is 0 */
++	}
+ 	processor_init(processor, proc_info->cpu_number, pset);
+ 	processor_meta_init(processor, primary);
+ }

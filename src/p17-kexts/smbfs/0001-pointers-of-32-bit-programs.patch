@@ -1,0 +1,154 @@
+What a 32-bit program passes to a 64-bit kernel. In the requests to /dev/nsmb a pointer stands in a field of eight bytes, of which a
+32-bit program fills the first four: on a big-endian machine the upper half, which the source, made for a 32-bit kernel, read as its own
+pointer. The table of characters that load_smbfs hands over by net.smb.fs.iconv.add, and the one structure of the file system's
+sysctl, end in a pointer, which has four bytes from there. All the other fields of these structures, and the numbers of the
+requests, are the same on both sides.
+
+--- a/kext/kernel/fs/smbfs/smbfs_vfsops.c
++++ b/kext/kernel/fs/smbfs/smbfs_vfsops.c
+@@ -1271,7 +1271,7 @@ smbfs_sysctl(int * name, u_int namelen, user_addr_t oldp, size_t * oldlenp,
+ 
+ 	int error;
+ 	struct sysctl_req *req;
+-	struct vfsidctl vc;
++	struct user32_vfsidctl vc;
+ 	struct user_vfsidctl user_vc;
+ 	struct mount *mp;
+ 	struct smbmount *smp;
+--- a/kext/kernel/mysys/libkern/iconv.c
++++ b/kext/kernel/mysys/libkern/iconv.c
+@@ -380,9 +380,21 @@ static int iconv_sysctl_add SYSCTL_HANDLER_ARGS
+ 	struct iconv_cspair *csp;
+ 	struct iconv_add_in din;
+ 	struct iconv_add_out dout;
++	user_addr_t data;
+ 	int error;
+ 
+-	error = SYSCTL_IN(req, &din, sizeof(din));
++	if (proc_is64bit(req->p)) {
++		error = SYSCTL_IN(req, &din, sizeof(din));
++		data = CAST_USER_ADDR_T(din.ia_data);
++	} else {
++		struct iconv_add_in32 din32;
++
++		/* All but the pointer at the end is the same */
++		error = SYSCTL_IN(req, &din32, sizeof(din32));
++		if (!error)
++			bcopy(&din32, &din, offsetof(struct iconv_add_in32, ia_data));
++		data = din32.ia_data;
++	}
+ 	if (error)
+ 		return error;
+ 	if (din.ia_version != ICONV_ADD_VER)
+@@ -396,7 +408,7 @@ static int iconv_sysctl_add SYSCTL_HANDLER_ARGS
+ 		return error;
+ 	if (din.ia_datalen) {
+ 		csp->cp_data = malloc(din.ia_datalen, M_ICONVDATA, M_WAITOK);
+-		error = copyin(CAST_USER_ADDR_T(din.ia_data), csp->cp_data,
++		error = copyin(data, csp->cp_data,
+ 			       din.ia_datalen);
+ 		if (error)
+ 			goto bad;
+--- a/kext/kernel/mysys/sys/smb_iconv.h
++++ b/kext/kernel/mysys/sys/smb_iconv.h
+@@ -68,6 +68,18 @@ struct iconv_add_in {
+ 	const void *ia_data;
+ };
+ 
++#ifdef KERNEL
++/* The same from a 32-bit program */
++struct iconv_add_in32 {
++	int	ia_version;
++	char	ia_converter[ICONV_CNVNMAXLEN];
++	char	ia_to[ICONV_CSNMAXLEN];
++	char	ia_from[ICONV_CSNMAXLEN];
++	int	ia_datalen;
++	u_int32_t ia_data;
++};
++#endif
++
+ struct iconv_add_out {
+ 	int	ia_csid;
+ };
+--- a/kext/kernel/netsmb/smb_dev.c
++++ b/kext/kernel/netsmb/smb_dev.c
+@@ -201,13 +201,27 @@ nsmb_dev_close(dev_t dev, int flag, int fmt, struct proc *p)
+ 	return (error);
+ }
+ 
++/*
++ * A 32-bit program puts its pointer into the first four bytes of the
++ * eight-byte field; what is in the other four is nothing of its.
++ */
++static __inline__ user_addr_t
++user32_pointer(user_addr_t field)
++{
++#if BYTE_ORDER == BIG_ENDIAN
++	return (field >> 32);
++#else
++	return (field & 0xffffffffULL);
++#endif
++}
++
+ /*
+  * Take the 32 bit world pointers and convert them to user_addr_t.
+  */
+ static void convert_smbioc_pointers(struct smbioc_ossn *dp)
+ {
+-	dp->ioc_kern_server = CAST_USER_ADDR_T(dp->ioc_server);
+-	dp->ioc_kern_local = CAST_USER_ADDR_T(dp->ioc_local);
++	dp->ioc_kern_server = user32_pointer(dp->ioc_kern_server);
++	dp->ioc_kern_local = user32_pointer(dp->ioc_kern_local);
+ }
+ 
+ static int
+@@ -243,9 +257,9 @@ nsmb_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ 		}
+  		/* Take the 32 bit world pointers and convert them to user_addr_t. */
+ 		if (! vfs_context_is64bit (context)) {
+-			dp->ioc_kern_twords = CAST_USER_ADDR_T(dp->ioc_twords);
+-			dp->ioc_kern_tbytes = CAST_USER_ADDR_T(dp->ioc_tbytes);
+-			dp->ioc_kern_rpbuf = CAST_USER_ADDR_T(dp->ioc_rpbuf);
++			dp->ioc_kern_twords = user32_pointer(dp->ioc_kern_twords);
++			dp->ioc_kern_tbytes = user32_pointer(dp->ioc_kern_tbytes);
++			dp->ioc_kern_rpbuf = user32_pointer(dp->ioc_kern_rpbuf);
+ 		}
+ 		error = smb_usr_simplerequest(sdp->sd_share, dp, &scred);
+ 		break;
+@@ -259,11 +273,11 @@ nsmb_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ 		}
+  		/* Take the 32 bit world pointers and convert them to user_addr_t. */
+ 		if (! vfs_context_is64bit (context)) {
+-			dp2->ioc_kern_name = CAST_USER_ADDR_T(dp2->ioc_name);
+-			dp2->ioc_kern_tparam = CAST_USER_ADDR_T(dp2->ioc_tparam);
+-			dp2->ioc_kern_tdata = CAST_USER_ADDR_T(dp2->ioc_tdata);
+-			dp2->ioc_kern_rparam = CAST_USER_ADDR_T(dp2->ioc_rparam);
+-			dp2->ioc_kern_rdata = CAST_USER_ADDR_T(dp2->ioc_rdata);
++			dp2->ioc_kern_name = user32_pointer(dp2->ioc_kern_name);
++			dp2->ioc_kern_tparam = user32_pointer(dp2->ioc_kern_tparam);
++			dp2->ioc_kern_tdata = user32_pointer(dp2->ioc_kern_tdata);
++			dp2->ioc_kern_rparam = user32_pointer(dp2->ioc_kern_rparam);
++			dp2->ioc_kern_rdata = user32_pointer(dp2->ioc_kern_rdata);
+ 		}
+ 		error = smb_usr_t2request(sdp->sd_share, dp2, &scred);
+ 		break;		
+@@ -283,7 +297,7 @@ nsmb_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ 		if (vfs_context_is64bit(context))
+ 			auio = uio_create(1, rwrq->ioc_offset, UIO_USERSPACE64, (cmd == SMBIOC_READ) ? UIO_READ : UIO_WRITE);
+ 		else {
+-			rwrq->ioc_kern_base = CAST_USER_ADDR_T(rwrq->ioc_base);
++			rwrq->ioc_kern_base = user32_pointer(rwrq->ioc_kern_base);
+ 			auio = uio_create(1, rwrq->ioc_offset, UIO_USERSPACE32, (cmd == SMBIOC_READ) ? UIO_READ : UIO_WRITE);
+ 		}
+ 		if (! auio) {
+@@ -330,8 +344,8 @@ nsmb_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ 		if (! vfs_context_is64bit (context)) {
+ 			struct smbioc_ssnsetup * dp = (struct smbioc_ssnsetup *)data;
+ 
+-			dp->kern_clientpn = CAST_USER_ADDR_T(dp->user_clientpn);
+-			dp->kern_servicepn = CAST_USER_ADDR_T(dp->user_servicepn);
++			dp->kern_clientpn = user32_pointer(dp->kern_clientpn);
++			dp->kern_servicepn = user32_pointer(dp->kern_servicepn);
+ 		}
+ 		vcp = sdp->sd_vc;
+ 		error = smb_usr_ssnsetup((struct smbioc_ssnsetup *)data, &scred,  vcp);

@@ -1,0 +1,24 @@
+vm_map_copyin, vm_map_copyout, ipc_port_release_send and vfs_context_get_special_port, which the Kerberos part calls, stand in
+com.apple.kpi.private from Mac OS X 10.6 on. A kext gets those only with Apple's copyright in its Info.plist, as
+Apple's later source has it.
+
+--- a/kext/Info-smbfs_kext.plist
++++ b/kext/Info-smbfs_kext.plist
+@@ -24,6 +24,8 @@
+ 	<string>????</string>
+ 	<key>CFBundleVersion</key>
+ 	<string>1.4.6</string>
++	<key>NSHumanReadableCopyright</key>
++	<string>Copyright © 2004-2011 Apple Inc. All rights reserved.</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.kpi.bsd</key>
+@@ -34,6 +36,8 @@
+ 		<string>9.0.0</string>
+ 		<key>com.apple.kpi.mach</key>
+ 		<string>9.0.0</string>
++		<key>com.apple.kpi.private</key>
++		<string>10.0.0d2</string>
+ 		<key>com.apple.kpi.unsupported</key>
+ 		<string>9.0.0</string>
+ 	</dict>

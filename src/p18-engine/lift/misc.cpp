@@ -58,8 +58,6 @@ static outcome move_segment(frame &f, const insn &i) {
         f.write(to, to.size > 16 ? ir.CreateZExt(v, ir.getIntNTy(to.size)) : v);
         return outcome::translated;
     }
-    if (to.kind != segment_register || (to.reg != seg_fs && to.reg != seg_gs))
-        return outcome::not_translated;
     Value *v = ir.CreateZExt(f.read(from, 16), ir.getInt64Ty());
     f.call_with_state("p18_load_segment", ir.getVoidTy(), {f.number(64, to.reg), v}, true);
     return outcome::translated;

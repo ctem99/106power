@@ -64,8 +64,10 @@ struct options {
 
 enum class flag { cf, pf, af, zf, sf, of };
 
-// What an access is to the order of accesses. fence: it has sync on both sides, or is one. inside: a part of a fence.
-enum class effect { load, store, both, fence, inside };
+// What an access is to the order of accesses. fence: it has sync on both sides, or is one.
+enum class effect { load, store, both, fence };
+
+class chain;
 
 class frame {
 public:
@@ -174,10 +176,13 @@ public:
         u64 first = 0, end = ~u64{0};                    // instructions lie only from here to there; the rest is data
     };
     frame(llvm::Module &module, const options &opt, const std::string &name, const code &c, u64 entry);
+    void look_at_mode();                                 // MXCSR may have another mode now: chain.h
+    chain *current = nullptr;                            // the chain the instruction being lifted is translated for
     std::vector<std::pair<u64, u32>> untranslated;       // address and family of what no family did
     llvm::Function *function;
 
 private:
+    friend class chain;
     enum : u32 { slot_flags = 16, slot_xmm = 32, slots = 48, mapped_numbers = 12 };
     struct pending_access {
         llvm::CallInst *call;
@@ -192,6 +197,7 @@ private:
     llvm::Value *block_of_state;
     llvm::AllocaInst *slot[slots] = {};      // gpr 0-15; flag_kind, _result, _operand, _bits, other_flags 16-20; xmm 32-47
     llvm::AllocaInst *one_flag[6], *less, *less_equal, *below_equal;
+    llvm::AllocaInst *ordinary;              // i1: MXCSR is in its ordinary mode
     std::map<u64, llvm::BasicBlock *> blocks;
     std::map<u64, u64> came_from;            // for each instruction the one before it: before()
     std::vector<u64> waiting;
@@ -214,10 +220,10 @@ private:
     llvm::BasicBlock *block(u64 at);
     value region_at(value at);
     void boundary() { boundaries.push_back(ir.CreateCall(boundary_mark)); }
-    value load_number(value at, u32 bits, effect what);
     value update_aligned(value at, update how, value v, value expected);
-    value compare_loop(value at, update how, value v);
+    value found(value same, value expected, llvm::function_ref<value()> other);
     void fill();
+    outcome lift_one(const insn &i);
     void put_barriers();
     void finish();
     std::string map_entry(u32 label, u64 at, const std::vector<std::pair<u32, std::string>> &registers) const;

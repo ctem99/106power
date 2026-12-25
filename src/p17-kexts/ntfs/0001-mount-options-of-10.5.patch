@@ -1,0 +1,20 @@
+The mount program of Mac OS X 10.5 (ntfs-52) passes options of version 0.0 and mounts for writing unless told otherwise, since its
+own kext was always read-only. With such options a disk is mounted read-only; mount -u -o rw makes it writable.
+
+--- a/kext/ntfs_vfsops.c
++++ b/kext/ntfs_vfsops.c
+@@ -3950,6 +3950,14 @@
+ 	 */
+ 	if (vfs_isupdate(mp))
+ 		return ntfs_remount(mp, &opts);
++	/*
++	 * The mount program with option version 0.x is that of Mac OS X 10.5,
++	 * whose driver was always read-only: it does not say whether writing
++	 * was asked for.  Mount read-only, as the later mount program does by
++	 * default; a remount makes the volume writable.
++	 */
++	if (!opts_hdr.major_ver)
++		vfs_setflags(mp, MNT_RDONLY);
+ 	/* We know this is a real mount request thus @dev_vn is not NULL. */
+ 	dev = vnode_specrdev(dev_vn);
+ 	/* Let the VFS do advisory locking for us. */

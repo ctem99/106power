@@ -1,0 +1,169 @@
+From: 106power
+Subject: [PATCH] ui/cocoa: the window reads the surface's own pixel format
+
+Origin: 106power P20
+
+The window told Core Graphics one order of bytes for every surface, that of
+PIXMAN_x8r8g8b8 on a little-endian Mac. bochs-display hands a big-endian guest's
+frame buffer over as it lies, PIXMAN_BE_x8r8g8b8: the bytes were read in the
+other order, a brown of 116,90,103 was shown as a blue. A surface of 16 bits
+was read with four bits a colour.
+
+The image now has the byte order, the place of the unused byte and the depth of
+the surface's pixman format, looked up at each drawing, so that a guest that
+changes its depth is shown rightly too. What Core Graphics has no reading for
+(24 bits with blue first, 10 bits a colour) pixman converts, the rows to be drawn
+only. The formats read where they lie are also what the window answers a graphics
+device that asks (dpy_gfx_check_format): VGA then shares a big-endian frame
+buffer of 32 or 24 bits with it instead of turning every line around.
+---
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -85,9 +85,12 @@
+ static void cocoa_refresh(DisplayChangeListener *dcl);
+ static void cocoa_mouse_set(DisplayChangeListener *dcl, int x, int y, bool on);
+ static void cocoa_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor);
++static bool cocoa_check_format(DisplayChangeListener *dcl,
++                               pixman_format_code_t format);
+ 
+ static const DisplayChangeListenerOps dcl_ops = {
+     .dpy_name          = "cocoa",
++    .dpy_gfx_check_format = cocoa_check_format,
+     .dpy_gfx_update = cocoa_update,
+     .dpy_gfx_switch = cocoa_switch,
+     .dpy_refresh = cocoa_refresh,
+@@ -222,8 +225,58 @@
+     COCOA_DEBUG("Global events tap: qemu did not handle the event, letting it through...\n");
+ 
+     return cgEvent;
++}
++
++/*
++ * How Core Graphics reads the pixels of a surface where they lie. It is told
++ * the order of the bytes in memory, a pixman format is a number of the host's
++ * byte order. An alpha channel is skipped: the guest's picture is opaque.
++ * Returns false for a format Core Graphics has no reading for.
++ */
++static bool cocoa_cg_format(pixman_format_code_t format,
++                            size_t *bitsPerComponent, CGBitmapInfo *bitmapInfo)
++{
++    *bitsPerComponent = 8;
++
++    switch (format) {
++    case PIXMAN_LE_x8r8g8b8:
++    case PIXMAN_LE_a8r8g8b8:
++        *bitmapInfo = kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst;
++        return true;
++    case PIXMAN_BE_x8r8g8b8:
++    case PIXMAN_BE_a8r8g8b8:
++        *bitmapInfo = kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipFirst;
++        return true;
++    case PIXMAN_BE_r8g8b8x8:
++    case PIXMAN_BE_r8g8b8a8:
++        *bitmapInfo = kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast;
++        return true;
++    case PIXMAN_BE_x8b8g8r8:
++    case PIXMAN_BE_a8b8g8r8:
++        *bitmapInfo = kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipLast;
++        return true;
++    case PIXMAN_BE_r8g8b8:
++        *bitmapInfo = kCGBitmapByteOrderDefault | kCGImageAlphaNone;
++        return true;
++    case PIXMAN_x1r5g5b5:
++        *bitsPerComponent = 5;
++        *bitmapInfo = kCGBitmapByteOrder16Host | kCGImageAlphaNoneSkipFirst;
++        return true;
++    case PIXMAN_r5g6b5:
++        *bitsPerComponent = 5; // of red and blue, as Core Graphics has it
++        *bitmapInfo = kCGBitmapByteOrder16Host | kCGImagePixelFormatRGB565 |
++                      kCGImageAlphaNone;
++        return true;
++    default:
++        return false;
++    }
+ }
+ 
++static void cocoa_release_converted(void *image, const void *data, size_t size)
++{
++    pixman_image_unref(image);
++}
++
+ @implementation QemuCocoaView
+ - (id)initWithFrame:(NSRect)frameRect
+ {
+@@ -405,22 +458,51 @@
+     } else {
+         int w = pixman_image_get_width(pixman_image);
+         int h = pixman_image_get_height(pixman_image);
+-        int bitsPerPixel = PIXMAN_FORMAT_BPP(pixman_image_get_format(pixman_image));
+-        int stride = pixman_image_get_stride(pixman_image);
+-        CGDataProviderRef dataProviderRef = CGDataProviderCreateWithData(
+-            NULL,
+-            pixman_image_get_data(pixman_image),
++        pixman_image_t *image = pixman_image;
++        pixman_image_t *converted = NULL;
++        size_t bitsPerComponent;
++        CGBitmapInfo bitmapInfo;
++
++        if (!cocoa_cg_format(pixman_image_get_format(image),
++                             &bitsPerComponent, &bitmapInfo)) {
++#ifdef CONFIG_PIXMAN
++            // Core Graphics cannot read it: convert the rows to be drawn
++            int top = MAX(0, h - (int)ceil(NSMaxY(rect)));
++            int bottom = MIN(h, h - (int)floor(NSMinY(rect)));
++
++            converted = pixman_image_create_bits(PIXMAN_LE_x8r8g8b8,
++                                                 w, h, NULL, 0);
++            if (!converted) {
++                return;
++            }
++            if (top < bottom) {
++                pixman_image_composite32(PIXMAN_OP_SRC, image, NULL, converted,
++                                         0, top, 0, 0, 0, top,
++                                         w, bottom - top);
++            }
++            image = converted;
++            cocoa_cg_format(PIXMAN_LE_x8r8g8b8, &bitsPerComponent, &bitmapInfo);
++#else
++            return;
++#endif
++        }
++
++        int bitsPerPixel = PIXMAN_FORMAT_BPP(pixman_image_get_format(image));
++        int stride = pixman_image_get_stride(image);
++        CGDataProviderRef dataProviderRef = CGDataProviderCreateWithData(
++            converted,
++            pixman_image_get_data(image),
+             stride * h,
+-            NULL
++            converted ? cocoa_release_converted : NULL
+         );
+         CGImageRef imageRef = CGImageCreate(
+             w, //width
+             h, //height
+-            DIV_ROUND_UP(bitsPerPixel, 8) * 2, //bitsPerComponent
++            bitsPerComponent, //bitsPerComponent
+             bitsPerPixel, //bitsPerPixel
+             stride, //bytesPerRow
+             colorspace, //colorspace
+-            kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst, //bitmapInfo
++            bitmapInfo, //bitmapInfo
+             dataProviderRef, //provider
+             NULL, //decode
+             0, //interpolate
+@@ -1923,6 +2005,15 @@
+     dispatch_async(dispatch_get_main_queue(), ^{
+         [cocoaView switchSurface:image];
+     });
++}
++
++static bool cocoa_check_format(DisplayChangeListener *dcl,
++                               pixman_format_code_t format)
++{
++    size_t bitsPerComponent;
++    CGBitmapInfo bitmapInfo;
++
++    return cocoa_cg_format(format, &bitsPerComponent, &bitmapInfo);
+ }
+ 
+ static void cocoa_refresh(DisplayChangeListener *dcl)
