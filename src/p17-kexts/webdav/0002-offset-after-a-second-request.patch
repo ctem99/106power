@@ -1,0 +1,16 @@
+Writing a file from start to end, a request the server wants again (EAGAIN) is made for all that was written up to then, from the start. The
+offset is what it wrote, not that and the offset before.
+
+--- a/kext/webdav_vnops.c
++++ b/kext/webdav_vnops.c
+@@ -2611,8 +2612,8 @@ static int webdav_vnop_write(struct vnop_write_args *ap)
+ 		
+ 		if ( (server_error == 0) && (error == 0))
+ 		{
+-			// update write sequential offset
+-			pt->pt_writeseq_offset += req->count;
++			// the request was for all that was written, from the start
++			pt->pt_writeseq_offset = req->count;
+ #if DEBUG
+ 			printf("KWRITESEQ: Retry was successfull, count:%lu\n", req->count);
+ #endif

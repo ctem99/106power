@@ -10,18 +10,18 @@
 #   hostinfo          says cores and threads where it said processors
 #   vImage            starts a thread for each hardware thread, not for each core. The shared cache of libraries, which has it too,
 #                     is made again; dyld takes a library from the disk whose file is not the one in the cache
-#   dtrace            curcpu's cpu_id is the thread's number and cpu_chip the chip's. The kernel's types come from
-#                     src/p36-leopard/types.py; libdtrace gives the pointers in them the size of the program's long, and dtrace
-#                     takes long to have 64 bits unless -arch ppc is given: D programs read a 64-bit kernel
+#   dtrace            curcpu's cpu_id is the thread's number and cpu_chip the chip's. The kernel's types, /mach_kernel.ctfsys, come
+#                     from src/p36-leopard/types.py with the kexts; libdtrace gives the pointers in them the size of the program's
+#                     long, and dtrace takes long to have 64 bits unless -arch ppc is given: D programs read a 64-bit kernel
 # A file of Mac OS X is changed only when its checksum is that of 10.5.8's. The changed ones no longer match their signature,
 # which this system does not ask for when it starts a program.
 #
-# Usage: levels.sh <SPHardwareReporter> <types>
+# Usage: levels.sh <SPHardwareReporter>
 # Exits 0 when all is in place, 1 when a file is another than expected or a step fails.
 set -euo pipefail
 
 fail() { echo "levels: $*" >&2; exit 1; }
-[ $# -eq 2 ] || fail "usage: levels.sh <SPHardwareReporter> <types>"
+[ $# -eq 1 ] || fail "usage: levels.sh <SPHardwareReporter>"
 new=$(mktemp -d /tmp/levels.XXXXXX)
 trap 'rm -rf "$new"' EXIT
 
@@ -86,7 +86,6 @@ give
 take /usr/lib/dtrace/darwin.d '3507870175 13016'
 sed -i '' '300,301s/->cpu_num/->cpu_id/' "$copy"
 give
-install -o root -g wheel -m 644 "$2" /mach_kernel.ctfsys
 
 from=/System/Library/SystemProfiler/SPPlatformReporter.spreporter
 to=/Library/SystemProfiler/SPHardwareReporter.spreporter
@@ -114,7 +113,7 @@ done
 chown -R root:wheel /Library/SystemProfiler
 chmod -R u=rwX,go=rX /Library/SystemProfiler
 plutil -lint "$to/Contents/Info.plist" "$to/Contents/Resources/SPProperties.plist"
-cksum "$to/Contents/MacOS/SPHardwareReporter" /mach_kernel.ctfsys
+cksum "$to/Contents/MacOS/SPHardwareReporter"
 
 update_dyld_shared_cache -arch ppc
 ls -l /var/db/dyld
