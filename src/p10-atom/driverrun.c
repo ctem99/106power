@@ -131,6 +131,10 @@ static int card_answers(uint32_t reg, uint32_t *v)
 	for (i = 0; depth && i < answer_count; i++)
 		if (answers[i].reg == reg && answers[i].offset == (unsigned)stack[depth].at &&
 		    !strcmp(answers[i].table, names[stack[depth].table])) *v = (*v & ~answers[i].mask) | answers[i].value, n++;
+	switch (reg) {		/* the picture runs while bit 0 is set: bit 16 says so, and the vertical blank comes and goes */
+	case 0x6E70: *v &= ~0x10000u; if (!(*v & 1)) return n; *v |= 0x10000; return 1;	/* CRTC_CONTROL */
+	case 0x6E8C: *v = ++frames & 1; return 1;			/* CRTC_STATUS */
+	}
 	if (depth && !monitor) return n;
 	switch (reg) {
 	case AUX_SW_STATUS: *v = 1 | reply_bytes << 24; return 1;

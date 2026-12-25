@@ -775,9 +775,10 @@
 0x6E34	0	0	2	2	0	SetCRTC_UsingDTDTiming	2	2	0	SetCRTC_UsingDTDTiming
 0x6E38	0	0	2	2	0	SetCRTC_UsingDTDTiming	2	2	0	SetCRTC_UsingDTDTiming
 0x6E3C	0	0	1	1	0	SetCRTC_UsingDTDTiming	1	1	0	SetCRTC_UsingDTDTiming
-0x6E70	3	2	7	5	0	EnableCRTC	12	8	0	EnableCRTC,DIGxEncoderControl,BlankCRTC
+0x6E70	3	2	7	5	0	EnableCRTC	12	8	4	EnableCRTC,DIGxEncoderControl,BlankCRTC
 0x6E74	0	0	2	2	0	BlankCRTC	4	4	0	BlankCRTC
 0x6E78	0	0	2	2	0	UpdateCRTC_DoubleBufferRegisters,SetCRTC_UsingDTDTiming	2	2	0	UpdateCRTC_DoubleBufferRegisters,SetCRTC_UsingDTDTiming
+0x6E8C	0	0	0	0	0	-	4	0	4	BlankCRTC
 0x6EA4	1	1	2	2	0	EnableCRTC	3	3	0	EnableCRTC
 0x6ED4	0	0	1	1	0	UpdateCRTC_DoubleBufferRegisters	1	1	0	UpdateCRTC_DoubleBufferRegisters
 0x6ED8	1	1	4	3	0	EnableDispPowerGating,UpdateCRTC_DoubleBufferRegisters	4	3	0	EnableDispPowerGating,UpdateCRTC_DoubleBufferRegisters
