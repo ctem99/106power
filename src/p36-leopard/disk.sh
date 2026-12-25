@@ -6,19 +6,23 @@
 # With --kernel64 it is the disk for the 64-bit kernel: src/p20-kextd's kextd, kextload, kextunload and kextstat take the
 # place of Mac OS X's own, which that kernel does not answer, and so does its program of System Profiler's Extensions list,
 # which shows what that kernel has loaded; kextd's service gets the port over which that kernel asks it (service below);
-# work/p36/leopard-10.5.8-64-<sum of profile.sh, of the programs' sources and of that change>-<sum of the kexts>.qcow2. The
+# work/p36/leopard-10.5.8-64-<sum of profile.sh, of the programs' sources and of those changes>-<sum of the kexts>.qcow2. The
 # kexts are those Leopard's programs load by their path in /System/Library/Extensions (extensions below), where Apple's have
 # no code for that kernel. <folder> is what src/p20-xnu/drivers.sh made: they are taken from there, and from its System.kext
-# the library com.apple.kpi.private, which kextload looks for on the disk and Leopard does not have.
-# Usage: src/p36-leopard/disk.sh [--kernel64 <folder>]
-#   prints the path of the disk and nothing else on stdout; about five minutes the first time
+# the library com.apple.kpi.private, which kextload looks for on the disk and Leopard does not have. The programs that show or
+# count processors are made to tell CPUs, chips, cores and threads apart by src/p36-leopard/levels.sh, run in the guest. <types>
+# is what src/p36-leopard/types.py made of the kernel: DTrace reads the kernel's types in it. The disk's name does not say of which
+# kernel they are, and a disk that is there keeps its own; src/p36-leopard/run.sh types puts a running kernel's in.
+# Usage: src/p36-leopard/disk.sh [--kernel64 <folder> <types>]
+#   prints the path of the disk and nothing else on stdout. The first time takes minutes, with --kernel64 far more on a busy Mac: the guest
+#   makes its shared cache of libraries again, and its cache of kexts before it shuts down
 # Record: runs/P2/leopard-10.5.8-profile/<UTC time>/ (run.sh's), with ssh.txt.
 # Exits 0 when the disk is there; 1 when not; 2 on a usage error.
 set -euo pipefail
 
 programs=''
 extensions=(autofs.kext msdosfs.kext cddafs.kext)
-case "$#:${1:-}" in 0:) ;; 2:--kernel64) programs=1 kexts=$2 ;; *) echo "usage: $0 [--kernel64 <folder>]" >&2; exit 2 ;; esac
+case "$#:${1:-}" in 0:) ;; 3:--kernel64) programs=1 kexts=$2 types=$3 ;; *) echo "usage: $0 [--kernel64 <folder> <types>]" >&2; exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 main=$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)")
 profile=$here/profile.sh
@@ -32,11 +36,12 @@ service="for c in \"Delete $entry\" \"Add $entry dict\" \"Add $entry:HostSpecial
     /usr/libexec/PlistBuddy -c \"\$c\" $daemon || exit 1; done && chown root:wheel $daemon && chmod 644 $daemon &&
     ls -l $daemon && /usr/libexec/PlistBuddy -c Print $daemon"
 reporter=/System/Library/SystemProfiler/SPExtensionsReporter.spreporter/Contents/MacOS/SPExtensionsReporter
-[ -z "$programs" ] || disk=$main/work/p36/leopard-10.5.8-64-$({ cat "$profile" "$kextd/build.sh" "$kextd"/*.[cm] "$kextd"/patches/*.patch; echo "$service"; } | shasum -a 256 | cut -c1-12).qcow2
+[ -z "$programs" ] || disk=$main/work/p36/leopard-10.5.8-64-$({ cat "$profile" "$here/levels.sh" "$kextd/build.sh" "$kextd"/*.[cm] "$kextd"/patches/*.patch; echo "$service"; } | shasum -a 256 | cut -c1-12).qcow2
 fail() { echo "disk: $*" >&2; exit 1; }
 if [ -n "$programs" ]; then
   extensions+=(System.kext/PlugIns/Private.kext)
   kexts=$(cd "$kexts" && pwd) || fail "no folder of kexts"
+  [ -s "$types" ] || fail "no types of the kernel"
   for k in "${extensions[@]}"; do [ -d "$kexts/$k" ] || fail "$kexts has no $k"; done
   files=$(cd "$kexts" && find "${extensions[@]}" -type f | LC_ALL=C sort)
   disk=${disk%.qcow2}-$(cd "$kexts" && while read -r f; do shasum -a 256 "$f"; done <<< "$files" | shasum -a 256 | cut -c1-12).qcow2
@@ -56,11 +61,12 @@ mkdir "$tmp/new"
 cp "$profile" "$tmp/new/profile"
 put='install -o root -g wheel -m 644 profile /private/var/root/.profile'
 if [ -n "$programs" ]; then
-  "$kextd/build.sh" "$main/work/p20-kextd" >&2 || fail "the programs are not built"
-  cp "$main"/work/p20-kextd/bin/* "$tmp/new/"
+  "$kextd/build.sh" "$tmp/programs" >&2 || fail "the programs are not built"      # a folder of its own: other sources may be built beside
+  cp "$tmp"/programs/bin/* "$here/levels.sh" "$tmp/new/"
+  cp "$types" "$tmp/new/types"
   put="$put && install -o root -g wheel -m 555 kextd /usr/libexec/ && install -o root -g wheel -m 555 kextload kextunload /sbin/ &&
     install -o root -g wheel -m 555 kextstat /usr/sbin/ && install -o root -g wheel -m 755 SPExtensionsReporter $reporter &&
-    cksum $reporter && $service"
+    cksum $reporter && $service && /bin/bash levels.sh SPHardwareReporter types"
 fi
 if [ -n "$programs" ]; then      # the folder's new date makes kextd read it again
   mkdir "$tmp/new/Extensions"
@@ -71,7 +77,7 @@ if [ -n "$programs" ]; then      # the folder's new date makes kextd read it aga
 fi
 
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-"$here/../p2-guests/run.sh" --disk leopard-10.5.8.qcow2 --isolated --keep --secs 3600 --ssh "$port" leopard-10.5.8-profile \
+"$here/../p2-guests/run.sh" --disk leopard-10.5.8.qcow2 --isolated --keep --secs 21600 --ssh "$port" leopard-10.5.8-profile \
   -- -icount shift=auto > "$tmp/run.txt" 2>&1 &
 runner=$!
 secret=$main/work/p2-guests/ssh/password
@@ -95,6 +101,8 @@ if [ -n "$programs" ]; then
   arrived "$tmp/new/kextunload" /sbin/kextunload
   arrived "$tmp/new/kextstat" /usr/sbin/kextstat
   arrived "$tmp/new/SPExtensionsReporter" "$reporter"
+  arrived "$tmp/new/SPHardwareReporter" /Library/SystemProfiler/SPHardwareReporter.spreporter/Contents/MacOS/SPHardwareReporter
+  arrived "$types" /mach_kernel.ctfsys
   grep -q '^ *HostSpecialPort = 15$' "$record/ssh.txt" || fail "kextd's service has no host port: $record/ssh.txt"
   while read -r f; do arrived "$kexts/$f" "$f"; done <<< "$files"
 fi

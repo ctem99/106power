@@ -1,0 +1,74 @@
+From: 106power <106power@local>
+Date: Fri, 25 Dec 2026 04:00:00 +0300
+Subject: [PATCH 170] ppc/powernv: the CPU nodes are named POWER8
+
+The nodes in /cpus were named PowerPC,970 as in a G5, and whatever shows the
+tree called the machine's processors so. They are named PowerPC,POWER8, as
+skiboot names them. xnu finds a CPU by its device_type
+(pexpert/ppc/pe_identify_machine.c line 60), not by its name.
+---
+--- a/arch/ppc/powernv/init.c
++++ b/arch/ppc/powernv/init.c
+@@ -266,10 +266,10 @@
+     powernv_tree970_interrupts();
+     powernv_tree970_opal();
+     powernv_pci_init();
+-    printk("%s PVR 0x%X\n", POWERNV_970_CPU_NAME, mfpvr());
++    printk("%s PVR 0x%X\n", POWERNV_CPU_NAME, mfpvr());
+ 
+     /* the boot thread's node, CPU 0, the first of that name */
+-    snprintf(buf, sizeof(buf), "/cpus/%s", POWERNV_970_CPU_NAME);
++    snprintf(buf, sizeof(buf), "/cpus/%s", POWERNV_CPU_NAME);
+     ofmem_register(find_dev("/memory"), find_dev(buf));
+     node_methods_init(buf);
+ 
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -45,12 +45,10 @@
+    skiboot hdata/cpu-common.c line 165 */
+ #define POWERNV_TIMEBASE_FREQ	512000000
+ 
+-/* skiboot names POWER8 CPU nodes so (hdata/cpu-common.c line 80) */
++/* skiboot names POWER8 CPU nodes so (hdata/cpu-common.c line 80), and so
++   does the 970-class tree (tree970.c) */
+ #define POWERNV_CPU_NAME	"PowerPC,POWER8"
+ 
+-/* the 970-class tree names its CPU nodes as a G5 does (tree970.c) */
+-#define POWERNV_970_CPU_NAME	"PowerPC,970"
+-
+ /*
+  * The entry table: at POWERNV_OF_BASE + POWERNV_TABLE_OFFSET, big-endian.
+  * OpenBIOS sets magic and version; the payload fills the rest before it
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -214,9 +214,9 @@
+ 
+ /*
+  * One 970-class CPU node (Part2.of 33705-34009, make-cpu-properties):
+- * name PowerPC,970 (" /cpus/PowerPC," and the CPU case's " 970", 33619-
+- * 33621, 33710-33728), device_type cpu, reg the CPU number, state
+- * "running" for the boot CPU and "stopped" for the others, clock-,
++ * name PowerPC,POWER8 (a G5: PowerPC,970, " /cpus/PowerPC," and the CPU
++ * case's " 970", 33619-33621, 33710-33728), device_type cpu, reg the CPU
++ * number, state "running" for the boot CPU and "stopped" for the others, clock-,
+  * bus- and timebase-frequency, the cache sizes and block sizes, dcbz the
+  * block size dcbz clears (0x80 on the 970, 33994-33997), altivec and
+  * 64-bit. POWER8's values come from skiboot's core node: cpu-version
+@@ -246,7 +246,7 @@
+     push_str("/cpus");
+     fword("find-device");
+     fword("new-device");
+-    push_str(POWERNV_970_CPU_NAME);
++    push_str(POWERNV_CPU_NAME);
+     fword("device-name");
+     push_str("cpu");
+     fword("device-type");
+@@ -302,7 +302,7 @@
+         push_str("/cpus");
+         fword("find-device");
+         fword("new-device");
+-        push_str(POWERNV_970_CPU_NAME);
++        push_str(POWERNV_CPU_NAME);
+         fword("device-name");
+         push_str("cpu");
+         fword("device-type");

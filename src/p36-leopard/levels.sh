@@ -1,0 +1,120 @@
+#!/bin/bash
+# Run by src/p36-leopard/disk.sh as root in the guest: makes the programs of Mac OS X 10.5.8 that show or count processors tell
+# CPUs, chips, cores and threads apart on the 64-bit kernel, and call them POWER8. They were made when a processor was one core
+# with one thread, and take one of these numbers for another.
+#   System Profiler   a Hardware list of its own: /Library/SystemProfiler/SPHardwareReporter.spreporter, a copy of Mac OS X's
+#                     bundle made here with the program SPHardwareReporter (src/p20-kextd/) and its lines in it. It has the same
+#                     identifier, so System Profiler takes it in the place of the one in /System/Library
+#   About This Mac    (loginwindow) counts hw.packages, as it does for a processor it does not know, says POWER8, and gives the
+#                     L3 cache as a core's
+#   hostinfo          says cores and threads where it said processors
+#   vImage            starts a thread for each hardware thread, not for each core. The shared cache of libraries, which has it too,
+#                     is made again; dyld takes a library from the disk whose file is not the one in the cache
+#   dtrace            curcpu's cpu_id is the thread's number and cpu_chip the chip's. The kernel's types come from
+#                     src/p36-leopard/types.py; libdtrace gives the pointers in them the size of the program's long, and dtrace
+#                     takes long to have 64 bits unless -arch ppc is given: D programs read a 64-bit kernel
+# A file of Mac OS X is changed only when its checksum is that of 10.5.8's. The changed ones no longer match their signature,
+# which this system does not ask for when it starts a program.
+#
+# Usage: levels.sh <SPHardwareReporter> <types>
+# Exits 0 when all is in place, 1 when a file is another than expected or a step fails.
+set -euo pipefail
+
+fail() { echo "levels: $*" >&2; exit 1; }
+[ $# -eq 2 ] || fail "usage: levels.sh <SPHardwareReporter> <types>"
+new=$(mktemp -d /tmp/levels.XXXXXX)
+trap 'rm -rf "$new"' EXIT
+
+# take <file> <checksum and size>: a copy of it to change, $copy
+take() {
+  file=$1 copy=$new/$(basename "$1")
+  [ "$(cksum < "$1")" = "$2" ] || fail "$1 is not Mac OS X 10.5.8's: its checksum is $(cksum < "$1"), not $2; nothing of it is changed"
+  cp -p "$1" "$copy"
+}
+code() { printf %s "$2" | xxd -r -p | dd of="$copy" bs=1 seek=$(($1)) conv=notrunc 2> /dev/null; }   # code <offset> <hex>
+text() {   # text <offset> <room> <text>: the text and zeros up to the length of the one that was there
+  local hex=$(printf %b "$3" | xxd -p | tr -d '\n')
+  [ ${#hex} -lt $(($2 * 2)) ] || fail "no room for: $3"
+  while [ ${#hex} -lt $(($2 * 2)) ]; do hex=${hex}00; done
+  code "$1" "$hex"
+}
+# the changed copy takes the file's place at once: a new file, by which dyld sees that its cache is older
+give() { chown root:wheel "$copy" && mv -f "$copy" "$file" && cksum "$file"; }
+
+# edit <file of names, UTF-16> <sed's arguments>
+edit() {
+  local f=$1; shift
+  iconv -f UTF-16 -t UTF-8 "$f" | sed "$@" | iconv -f UTF-8 -t UTF-16 > "$new/strings"
+  plutil -lint -s "$new/strings" || fail "$f does not take the new names"
+  cat "$new/strings" > "$f"
+}
+
+take /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow '1728915374 946736'
+code 0xb51e8 4800004c             # the G5's branch goes to where hw.packages is read
+text 0xd1448 11 POWER8
+text 0xd1454 12 POWER8
+give
+for f in /System/Library/CoreServices/loginwindow.app/Contents/Resources/*.lproj/AboutThisMac.strings; do
+  edit "$f" -E 's/^("ABOUT_BOX_[A-Z_]*_L3CACHE_FORMAT"[[:space:]]*=[[:space:]]*).*/\1"%@ L3 cache per core";/'
+  names=$(iconv -f UTF-16 -t UTF-8 "$f")
+  [ "$(grep -c '^"ABOUT_BOX_[A-Z_]*_L3CACHE_FORMAT"' <<< "$names")" = "$(grep -c '"%@ L3 cache per core";$' <<< "$names")" ] ||
+    fail "$f has another line for the L3 cache"
+done
+
+take /usr/bin/hostinfo '4270328701 38640'
+text 0x6e30 44 'Kernel configured for up to %d threads.\n'
+text 0x6e98 40 '%d core%s physically available.\n'
+text 0x6ec0 40 '%d thread%s logically available.\n'
+text 0x6ef8 12 ' POWER8\n'
+text 0x6f0c 20 'Thread%s active:'
+text 0x6f7c 60 'Processor set: %d tasks, %d threads, %d hardware threads\n'
+give
+
+take /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vImage.framework/Versions/A/vImage '398916870 4217264'
+for at in 0x115fe8 0x24cfe8; do text $at 24 hw.logicalcpu_max; done       # for ppc and for ppc64
+give
+
+take /usr/lib/libdtrace.dylib '687631610 1480704'
+code 0x21b24 839d0014             # the size of a pointer: the tracing program's, not 2 to the power of 2
+give
+take /usr/sbin/dtrace '3271731337 205712'
+code 0x4150 3c000100              # the architecture when none is given: that of 64-bit programs
+give
+take /usr/lib/dtrace/sched.d '1339949222 1586'
+sed -i '' -e '27s/P->cpu_num;/P->cpu_id;/' -e '29s/P->cpu_num;.*/P->processor_set->pset_chip;/' "$copy"
+give
+take /usr/lib/dtrace/darwin.d '3507870175 13016'
+sed -i '' '300,301s/->cpu_num/->cpu_id/' "$copy"
+give
+install -o root -g wheel -m 644 "$2" /mach_kernel.ctfsys
+
+from=/System/Library/SystemProfiler/SPPlatformReporter.spreporter
+to=/Library/SystemProfiler/SPHardwareReporter.spreporter
+rm -rf "$to" && mkdir -p /Library/SystemProfiler
+ditto "$from" "$to"
+rm -r "$to/Contents/_CodeSignature" "$to/Contents/MacOS/SPPlatformReporter"
+[ ! -e "$to/Contents/CodeResources" ] && [ ! -L "$to/Contents/CodeResources" ] || rm "$to/Contents/CodeResources"
+install -m 755 "$1" "$to/Contents/MacOS/SPHardwareReporter"
+for key in CFBundleExecutable CFBundleName NSPrincipalClass; do
+  /usr/libexec/PlistBuddy -c "Set :$key SPHardwareReporter" "$to/Contents/Info.plist"
+done
+# lines of its own: their place in the list, behind Number Of CPUs (20) and L2 (26), and their names, in English everywhere
+while read -r key order name; do
+  /usr/libexec/PlistBuddy -c "Add :$key dict" -c "Add :$key:_order string $order" "$to/Contents/Resources/SPProperties.plist"
+  printf '"%s" = "%s";\n' "$key" "$name" >> "$new/names"
+done << 'E'
+number_chips 21 Number Of Chips
+number_cores 22 Total Number Of Cores
+number_threads 23 Total Number Of Threads
+l3_cache_core 27 L3 Cache (per core)
+E
+for f in "$to"/Contents/Resources/*.lproj/Localizable.strings; do
+  edit "$f" -e "\$r $new/names"
+done
+chown -R root:wheel /Library/SystemProfiler
+chmod -R u=rwX,go=rX /Library/SystemProfiler
+plutil -lint "$to/Contents/Info.plist" "$to/Contents/Resources/SPProperties.plist"
+cksum "$to/Contents/MacOS/SPHardwareReporter" /mach_kernel.ctfsys
+
+update_dyld_shared_cache -arch ppc
+ls -l /var/db/dyld
