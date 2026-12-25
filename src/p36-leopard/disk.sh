@@ -17,7 +17,7 @@
 set -euo pipefail
 
 programs=''
-extensions=(autofs.kext msdosfs.kext cddafs.kext)
+extensions=(autofs.kext msdosfs.kext cddafs.kext ntfs.kext)
 case "$#:${1:-}" in 0:) ;; 2:--kernel64) programs=1 kexts=$2 ;; *) echo "usage: $0 [--kernel64 <folder>]" >&2; exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 main=$(dirname "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)")
@@ -75,7 +75,11 @@ port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0
   -- -icount shift=auto > "$tmp/run.txt" 2>&1 &
 runner=$!
 secret=$main/work/p2-guests/ssh/password
-guest() { ssh -F "$main/work/p2-guests/ssh/config" -o ConnectTimeout=60 -o ServerAliveInterval=30 -p "$port" leopard "$@"; }
+# one login for all commands: on a busy host the guest's sshd closes a login that takes it too long, and ssh ends without a word
+guest() {
+  ssh -F "$main/work/p2-guests/ssh/config" -o ConnectTimeout=60 -o ServerAliveInterval=30 -o ControlMaster=auto -o ControlPersist=yes \
+    -o ControlPath="$tmp/ssh" -p "$port" leopard "$@"
+}
 until guest true 2> /dev/null; do
   kill -0 "$runner" 2>/dev/null || { cat "$tmp/run.txt" >&2; fail "the guest ended before it answered"; }
   sleep 5

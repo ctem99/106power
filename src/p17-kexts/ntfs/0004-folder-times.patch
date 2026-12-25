@@ -1,0 +1,20 @@
+A page-out of a folder's index set the folder's times to the present and made the folder dirty: a folder's times changed long after its
+last entry, and at the unmount the root folder became dirty after the kernel had written everything, so that its index stayed in use
+until $MFT was gone ("$MFT inode is missing from volume", "Failed to sync mft_no 0x5").
+
+--- a/kext/ntfs_vnops.c
++++ b/kext/ntfs_vnops.c
+@@ -8471,8 +8471,12 @@
+ 	 * files.  However do set it on the root directory.
+ 	 *
+ 	 * Do not update the times on symbolic links.
++	 *
++	 * Nor on directories: what is written out for them is their index,
++	 * and ntfs_dir_entry_add() and ntfs_dir_entry_delete() have set the
++	 * times when it changed.
+ 	 */
+-	if (!err && !S_ISLNK(base_ni->mode)) {
++	if (!err && !S_ISLNK(base_ni->mode) && !S_ISDIR(base_ni->mode)) {
+ 		BOOL need_update_time = TRUE;
+ 		if (vol->major_ver > 1) {
+ 			if (base_ni->mft_no <= FILE_Extend &&
