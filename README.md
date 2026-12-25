@@ -148,6 +148,7 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | Device tree of an IBM Power System S822L in the firmware layer | Shown | The layer's code, run as a program on the Mac, turns the file of 20 cores, 160 threads and 128 GiB into the kernel's tree with every value kept. A 32-bit kernel gets no RAM between 2 and 4 GiB |
 | Kernel start | Shown | xnu-1228.15.4 starts through the firmware layer and prints its version |
 | Kernel start without a typed command | Shown | An entry of petitboot starts the layer and the 64-bit kernel with the entry's arguments. A damaged file is refused with a message |
+| Start from a startup disk | Shown | petitboot reads its menu from the FAT partition of the disk and starts the layer and the 64-bit kernel without a key. After a set whose kernel stops, the next start takes the set before |
 | Command prompt | Shown | A shell runs from a memory disk and executes programs. One thread is in use. The prompt takes no keyboard input |
 | Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device |
 | Platform driver built from Apple's source | Shown | AppleMacRISC4PE with 3 patches starts the boot processor and does not wait for parts that POWER8 lacks. It works together with the driver of the interrupt controller. The kernel reaches the same prompt. One thread is in use |

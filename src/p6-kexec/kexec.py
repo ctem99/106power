@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Starts the firmware layer and a kernel out of petitboot's Linux on a QEMU whose serial console is its stdin and stdout.
 usage: kexec.py [option]... <record dir> <limit in seconds> <QEMU command line>...
-  --how command|menu|default|direct   command (default): petitboot's shell loads layer.elf and kernel.file of the handed-in disk with the
+  --how command|menu|direct   command (default): petitboot's shell loads layer.elf and kernel.file of the handed-in disk with the
                     calls petitboot makes itself (discover/boot.c: kexec -l, and -s when that fails, --initrd= and --append=)
-                    and starts them with kexec -e -f. menu: the entry TITLE is taken in petitboot's own menu. default: nothing
-                    is typed, petitboot starts its default entry when its countdown is over. direct: QEMU
-                    itself starts the layer, without a Linux before it, to compare with
-  --title TITLE     the entry's name in the menu
+                    and starts them with kexec -e -f. menu: nothing is typed, and petitboot starts the default entry of its
+                    menu when its countdown is over. direct: QEMU itself starts the layer, without a Linux before it, to
+                    compare with
   --before COMMAND  typed in petitboot's shell before the kexec, one line; several run in their order (command only)
   --args ARGS       the kernel's boot-args, set at the layer's prompt, where the kernel is then started. Without it nothing is typed
                     there: the entry has the arguments, and the layer starts the kernel itself
@@ -19,7 +18,7 @@ usage: kexec.py [option]... <record dir> <limit in seconds> <QEMU command line>.
 Every wait is for text on the console or for a program; the limit only ends a run in which it never comes. Writes console.txt
 and qemu.txt, for a command <n>.txt and <n>.status, and what entry_gdb.py writes. Exits 0 when the kernel came far enough.
 """
-import argparse, json, os, re, signal, socket, subprocess, sys, threading, time
+import argparse, json, os, signal, socket, subprocess, sys, threading, time
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,8 +27,6 @@ from skiroot import MENU, PROMPT, Console, Lost             # noqa: E402
 
 OK = rb"\n0 > "
 LAYER = rb"p6-firmware: "
-# a line of the menu under the cursor: ncurses writes the mark, then the name in reverse video
-CURSOR = rb"\x1b\[(?:0;10;)?7m\x0f?([^\x1b]*[^\x1b\s][^\x1b]*)\x1b"
 
 
 def traffic(port, stop):
@@ -88,22 +85,11 @@ def keep(record, name, out, status):
         print(status, file=f)
 
 
-def choose(console, title):
-    """Moves the cursor of petitboot's menu up to the entry and takes it; the first key stops petitboot's own countdown."""
-    console.wait(re.escape(title), "the entry in petitboot's menu")
-    for _ in range(40):
-        console.type("\x1b[A")
-        if console.wait(CURSOR, "the menu's cursor")[1].strip().endswith(title):
-            console.type("\r")
-            return
-    raise Lost("the cursor does not come to the entry")
-
-
 def main():
     parser = argparse.ArgumentParser(add_help=False)
-    for name in "title", "args", "until", "until-run", "gdb", "layer-at", "kernel", "ram":
+    for name in "args", "until", "until-run", "gdb", "layer-at", "kernel", "ram":
         parser.add_argument("--" + name)
-    parser.add_argument("--how", choices=("command", "menu", "default", "direct"), default="command")
+    parser.add_argument("--how", choices=("command", "menu", "direct"), default="command")
     parser.add_argument("--before", action="append", default=[])
     parser.add_argument("--udp", type=int)
     parser.add_argument("--stub", type=int)
@@ -123,9 +109,8 @@ def main():
             for number, text in enumerate(o.before, 1):
                 keep(o.record, str(number), *console.run(number, text))
             load(console, o.record, len(o.before) + 1)
-        elif o.how != "direct":
+        elif o.how == "menu":
             console.wait(MENU, "petitboot's menu")
-            console.at = 0 if o.how == "menu" else console.at
         if o.udp:
             threading.Thread(target=traffic, args=(o.udp, stop), daemon=True).start()
         if o.gdb:
@@ -133,8 +118,6 @@ def main():
             gdb.reached("gdb.ready", console)
         if o.how == "command":
             console.type("kexec -e -f\n")
-        elif o.how == "menu":
-            choose(console, o.title.encode())
         if o.args is None:
             console.wait(LAYER, "the firmware layer")
         else:

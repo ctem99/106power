@@ -5,7 +5,7 @@
 #   kexec.sh [-m | -d] [-g [-k kernel]] [-a boot-args] [-u regex] [-U command] [-b command]... -o dir <layer.elf> <kernel or bundle> [-- QEMU argument...]
 #   kexec.sh -s <startup disk> [-u regex] [-U command] -o dir [-- QEMU argument...]
 # The default is a start typed in petitboot's shell with the calls petitboot makes.
-# -m  by petitboot's menu instead: the disk has a grub.cfg with an entry for the two files, and the entry is taken there
+# -m  by petitboot's menu instead: the disk has a grub.cfg with an entry for the two files, which petitboot starts when its countdown is over
 # -d  by skiboot instead, without the Linux, on the same machine: to compare with
 # -s  from a startup disk (src/p35-startup/set.sh) in the other disk's place, as the machine starts by itself: nothing is typed, and petitboot
 #     takes the menu's default entry. What petitboot notes on the disk stays there, so a disk that is to be kept is cloned before
@@ -34,7 +34,7 @@ while getopts mds:ga:u:U:b:k:o: o; do
   case $o in
     m) how=menu ;;
     d) how=direct ;;
-    s) how=default disk=$OPTARG ;;
+    s) how=menu disk=$OPTARG ;;
     g) watch=1 ;;
     a) bootargs=$OPTARG ;;
     u) until=$OPTARG ;;
@@ -47,7 +47,7 @@ while getopts mds:ga:u:U:b:k:o: o; do
 done
 shift $((OPTIND - 1))
 [ -n "$out" ] || usage
-if [ "$how" = default ]; then
+if [ -n "$disk" ]; then
   [ $watch = 0 ] || usage
   need=("$disk")
 else
@@ -67,7 +67,7 @@ mkdir -p "$out"
 free_port() { python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 
 words=("--how=$how")
-if [ "$how" = default ]; then
+if [ -n "$disk" ]; then
   shasum -a 256 "$here"/*.* > "$out/sha256.txt"      # the sets on the disk have theirs from set.sh list
   files=(-d "$disk")
 else
@@ -75,19 +75,19 @@ else
   cp "$file" "$tmp/kernel.file"
   shasum -a 256 "$layer" "$file" "$kernel" "$here"/*.* > "$out/sha256.txt"
   files=(-f "$tmp/layer.elf" -f "$tmp/kernel.file")
-  words+=("--title=$title" "--args=$bootargs")
+  words+=("--args=$bootargs")
 fi
 for b in ${before[@]+"${before[@]}"}; do words+=("--before=$b"); done
 udp=$(free_port)
 devices=(-device e1000e,netdev=lan,bus=pcie.1,addr=0 -netdev "user,id=lan,hostfwd=udp:127.0.0.1:$udp-10.0.2.15:9" "$@")
-if [ "$how" = menu ]; then
+if [ "$how" = menu ] && [ -z "$disk" ]; then
   printf 'menuentry "%s" {\n  linux /layer.elf\n  initrd /kernel.file\n}\n' "$title" > "$tmp/grub.cfg"
   cp "$tmp/grub.cfg" "$out/grub.cfg"
   files+=(-f "$tmp/grub.cfg")
 fi
 if [ "$how" = direct ]; then
   export SKIROOT_IMAGE=$tmp/layer.elf
-  devices+=(-initrd "$tmp/kernel.file")
+  devices+=(-initrd "$tmp/kernel.file" -append '')      # with the Linux's words the layer would start the kernel without its prompt
 fi
 if [ $watch = 1 ]; then
   # where the layer is entered: at its p_paddr by skiboot; Linux rounds that up to p_align (kernel/kexec_elf.c)
