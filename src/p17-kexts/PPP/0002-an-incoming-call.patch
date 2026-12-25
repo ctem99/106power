@@ -1,0 +1,25 @@
+A PPPoE call can be answered. The socket of an incoming call is made by sonewconn with the domain's mutex held, and pppoe_attach took it
+again: the thread waited for itself, and with it all of PPP and what else needed the network.
+
+--- a/Drivers/PPPoE/PPPoE-extension/pppoe_proto.c
++++ b/Drivers/PPPoE/PPPoE-extension/pppoe_proto.c
+@@ -366,12 +366,16 @@
+     unit = 0;
+    
+     // call pppoe init with the rfc specific structure
+-	lck_mtx_lock(ppp_domain_mutex);
++    // sonewconn, for the socket of an incoming call, comes without a process and with the domain locked by pppoe_event
++	if (p)
++		lck_mtx_lock(ppp_domain_mutex);
+     if (pppoe_rfc_new_client(so, (void**)&(so->so_pcb), pppoe_input, pppoe_event)) {
+-		lck_mtx_unlock(ppp_domain_mutex);
++		if (p)
++			lck_mtx_unlock(ppp_domain_mutex);
+         return ENOMEM;
+     }
+-	lck_mtx_unlock(ppp_domain_mutex);
++	if (p)
++		lck_mtx_unlock(ppp_domain_mutex);
+ 	
+     return 0;
+ }

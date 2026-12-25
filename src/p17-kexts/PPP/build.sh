@@ -1,8 +1,8 @@
 #!/bin/bash
 # Builds PPP, the point-to-point protocol of modems, serial lines and tunnels, and the kexts of its connections over other networks,
 # PPPoE (DSL), L2TP and PPTP (virtual private networks; with PPTP's encryption MPPE), as kexts for the 64-bit PowerPC kernel. Their
-# source is Apple's ppp-412.5 (Mac OS X 10.6.8), folders Family and Drivers (https://github.com/apple-oss-distributions/ppp); it is
-# the version whose serial lines take the locks of that kernel's terminals.
+# source is Apple's ppp-412.5 (Mac OS X 10.6.8), folders Family and Drivers (https://github.com/apple-oss-distributions/ppp),
+# with the patches in this folder; it is the version whose serial lines take the locks of that kernel's terminals.
 # Leopard's own pppd (ppp-314.0.2) and its plug-ins use them: what they hand the kexts is the same in both versions.
 #
 # Usage: src/p17-kexts/PPP/build.sh -K <EXPORT_HDRS> -o <out folder>
@@ -26,6 +26,9 @@ shift $((OPTIND - 1))
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ppp.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 cp -R "$source/Family" "$source/Drivers" "$tmp/"
+for p in "$here"/*.patch; do
+  patch -s -p1 -F0 -d "$tmp" < "$p"
+done
 # headers of the kernel's source that it does not export
 git -C "$xnu" archive xnu-1504.15.3 bsd/netkey/keydb.h bsd/netkey/key_var.h bsd/crypto/sha1.h bsd/crypto/rc4/rc4.h | bsdtar -xf - -C "$tmp"
 mkdir "$tmp/include"
