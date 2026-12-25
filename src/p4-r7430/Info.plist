@@ -39,13 +39,15 @@
 			<key>Post</key>
 			<true/>
 			<key>Stage</key>
-			<integer>2</integer>
+			<integer>4</integer>
 			<key>Trace</key>
 			<false/>
 		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
+		<key>com.apple.iokit.IOGraphicsFamily</key>
+		<string>1.1</string>
 		<key>com.apple.iokit.IOPCIFamily</key>
 		<string>2.4</string>
 		<key>com.apple.kpi.iokit</key>

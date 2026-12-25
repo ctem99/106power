@@ -1,0 +1,35 @@
+A page of the computer's memory for the card on any machine. Firebrand takes bus addresses from 0x1000000000 to 0x1FFFFFFFFF alone,
+the window of its author's bridge. The driver here asks IODMACommand, which knows the bridge the card is behind: the address is
+right wherever it lies, and only its form is checked.
+
+--- a/amdgpu/frb_gart.c
++++ b/amdgpu/frb_gart.c
+@@ -13,7 +13,10 @@
+  * 2^36 bytes (RadeonNI RadeonNIAccel.cpp gartBusOf, measured;
+  * Linux on the same machine gave the card the same 0x10_xxxx_xxxx DMA
+  * addresses: VM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR 0x01169f3c in the
+- * E9173 capture). frb_gart_bus_addr_ok refuses anything outside it.
++ * E9173 capture).
++ * 106power: on other machines the address is what IODMACommand gives for the
++ * bridge the card is behind; frb_gart_bus_addr_ok refuses what is no address
++ * of a page or has more than the card's 40 bits.
+  *
+  * Copyright 2008 Advanced Micro Devices, Inc.
+  * Copyright 2008 Red Hat Inc.
+@@ -43,15 +46,10 @@
+ #include "include/asic_reg/gmc/gmc_8_1_d.h"
+ #include "include/asic_reg/bif/bif_5_0_d.h"
+ 
+-#define FRB_PCI_INBOUND_BASE	0x1000000000ULL		/* ATMU inbound window 2 */
+-#define FRB_PCI_INBOUND_SIZE	(1ULL << 36)
+-
+ int frb_gart_bus_addr_ok(struct frb_device *adev, uint64_t bus)
+ {
+ 	(void)adev;
+-	return bus >= FRB_PCI_INBOUND_BASE &&
+-	       bus < FRB_PCI_INBOUND_BASE + FRB_PCI_INBOUND_SIZE &&
+-	       !(bus & (AMDGPU_GPU_PAGE_SIZE - 1)) && bus < (1ULL << 40);
++	return bus && !(bus & (AMDGPU_GPU_PAGE_SIZE - 1)) && bus < (1ULL << 40);
+ }
+ 
+ /* amdgpu_gart_init + gmc_v8_0_gart_init + amdgpu_gart_table_vram_alloc */
