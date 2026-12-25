@@ -1,0 +1,33 @@
+A kext's load request in the form of the PowerPC builds of 10.6.
+The arguments of a request to load a kext, its identifier and what to start of it, are a dictionary; the kext library of 10A96 and
+10A190 puts that dictionary into a list, "Kext Load Requests", of one. The kernel found no identifier and refused every
+kext that a program of these builds asked for, the automounter's autofs among them.
+
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -2951,6 +2951,25 @@
+         goto finish;
+     }
+ 
++#if defined(__ppc__)
++   /* The kext library of the PowerPC builds of 10.6 has the arguments in a
++    * list of requests, in which it puts one.
++    */
++    {
++        OSArray      * loadRequests = NULL;  // do not release
++        OSDictionary * loadRequest  = NULL;  // do not release
++
++        loadRequests = OSDynamicCast(OSArray,
++            requestArgs->getObject(kKextRequestArgumentLoadRequestsKey));
++        if (loadRequests && loadRequests->getCount() == 1) {
++            loadRequest = OSDynamicCast(OSDictionary, loadRequests->getObject(0));
++        }
++        if (loadRequest) {
++            requestArgs = loadRequest;
++        }
++    }
++#endif
++
+     kextIdentifier = OSDynamicCast(OSString,
+         requestArgs->getObject(kKextRequestArgumentBundleIdentifierKey));
+     if (!kextIdentifier) {

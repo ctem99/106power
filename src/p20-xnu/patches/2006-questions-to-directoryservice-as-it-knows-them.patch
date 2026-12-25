@@ -1,0 +1,85 @@
+The kernel's questions to DirectoryService in the form that PowerPC's DirectoryService has.
+What a user's or a group's name, number and GUID have to do with each other, and who is in which group, the kernel asks a thread
+of DirectoryService, by identitysvc(). 1504 has four fields more in the middle of the question, at el_info_pid: 232 bytes and not 216.
+DirectoryService of 10.5, of 10A96 and of 10A190 has the 216. It read each value from the wrong place, answered in the same way, and
+the kernel wrote 16 bytes behind its buffer: 10A190's, which is built with a guard behind such buffers, ended with "stack
+overflow" whenever that thread did, and no login was answered until the next one was up. A 32-bit program now has the form without
+the four fields; a 64-bit one has the present form.
+
+--- a/bsd/kern/kern_credential.c
++++ b/bsd/kern/kern_credential.c
+@@ -536,6 +536,56 @@
+ 	}
+ 
+ 	return(0);
++}
++
++
++/*
++ * kauth_extlookup_copyout, kauth_extlookup_copyin
++ *
++ * Description:	Copy a request to the user space identity resolver, or its
++ *		answer.
++ *
++ * Notes:	Every DirectoryService there is for PowerPC, of 10.5 and of
++ *		the builds of 10.6, is a 32-bit program and has the structure
++ *		as it was before the el_info fields came into its middle.
++ *		With those it would find each value behind them in the wrong
++ *		place, and its buffer is that much too short.
++ */
++#define	KAUTH_EXTLOOKUP_INFO	offsetof(struct kauth_identity_extlookup, el_info_pid)
++#define	KAUTH_EXTLOOKUP_VALUES	offsetof(struct kauth_identity_extlookup, el_uid)
++
++static int
++kauth_extlookup_copyout(struct kauth_identity_extlookup *elp, user_addr_t message)
++{
++#if defined(__ppc__)
++	if (!IS_64BIT_PROCESS(current_proc())) {
++		int error = copyout(elp, message, KAUTH_EXTLOOKUP_INFO);
++
++		if (error == 0)
++			error = copyout(&elp->el_uid, message + KAUTH_EXTLOOKUP_INFO,
++			    sizeof(*elp) - KAUTH_EXTLOOKUP_VALUES);
++		return(error);
++	}
++#endif
++	return(copyout(elp, message, sizeof(*elp)));
++}
++
++static int
++kauth_extlookup_copyin(user_addr_t message, struct kauth_identity_extlookup *elp)
++{
++#if defined(__ppc__)
++	if (!IS_64BIT_PROCESS(current_proc())) {
++		int error;
++
++		bzero(elp, sizeof(*elp));
++		error = copyin(message, elp, KAUTH_EXTLOOKUP_INFO);
++		if (error == 0)
++			error = copyin(message + KAUTH_EXTLOOKUP_INFO, &elp->el_uid,
++			    sizeof(*elp) - KAUTH_EXTLOOKUP_VALUES);
++		return(error);
++	}
++#endif
++	return(copyin(message, elp, sizeof(*elp)));
+ }
+ 
+ 
+@@ -625,7 +675,7 @@
+ 	 */
+ 	workp = TAILQ_FIRST(&kauth_resolver_unsubmitted);
+ 
+-	if ((error = copyout(&workp->kr_work, message, sizeof(workp->kr_work))) != 0) {
++	if ((error = kauth_extlookup_copyout(&workp->kr_work, message)) != 0) {
+ 		KAUTH_DEBUG("RESOLVER - error submitting work to resolve");
+ 		goto out;
+ 	}
+@@ -706,7 +756,7 @@
+ 	struct kauth_resolver_work *killp;
+ 	int error, result;
+ 
+-	if ((error = copyin(message, &extl, sizeof(extl))) != 0) {
++	if ((error = kauth_extlookup_copyin(message, &extl)) != 0) {
+ 		KAUTH_DEBUG("RESOLVER - error getting completed work\n");
+ 		return(error);
+ 	}

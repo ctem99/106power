@@ -20,7 +20,7 @@
 # which kernel they are, and a disk that is there keeps its own; src/p36-leopard/run.sh types puts a running kernel's in.
 # With --system 10A96 or 10A190 it is the disk of that Snow Leopard build for the 64-bit kernel: work/p2-guests/snowleopard-<build>.qcow2
 # and one layer over it, work/p37/snowleopard-<build>-64-<sum of profile.sh and the kexts>.qcow2, with the kexts, the types and the
-# profile. The build's own kextd and its tools stay: the kernel answers them (src/p20-xnu/patches/2001-* to 2004-*). The guest that makes
+# profile. The build's own kextd and its tools stay: the kernel answers them (src/p20-xnu/patches/2001-* to 2005-*). The guest that makes
 # the layer is the build on the 64-bit kernel itself, started by src/p36-leopard/run.sh, with the bundle P36_BUNDLE when it is given.
 # Usage: src/p36-leopard/disk.sh [--kernel64 [<folder> <types>]]
 #        src/p36-leopard/disk.sh --system <build> --kernel64 <folder> <types>
@@ -122,7 +122,11 @@ layer() {
   guest 'sudo -k; sudo -S -p "" shutdown -h now' < "$tmp/secret" >> "$said" 2>&1 || true
   if [ -n "$build" ]; then
     runner=''
-    python3 -I "$here/machine.py" stop "$making" && grep -q '^qemu ended with status 0$' "$making/serial.txt" || fail "the guest did not shut down"
+    if ! python3 -I "$here/machine.py" stop "$making" || ! grep -q '^qemu ended with status 0$' "$making/serial.txt"; then
+      python3 -I "$here/machine.py" stop "$making" --now || true
+      mv "$overlay" "$making/serial.txt" "$record/"
+      fail "the guest did not shut down: its disk is in $record"
+    fi
     cp "$making/serial.txt" "$record/"
     echo "$base overlay $overlay" > "$record/disks.txt"
   else
@@ -192,7 +196,8 @@ put="launchctl unload $daemon && install -o root -g wheel -m 644 types /mach_ker
   touch /System/Library/Extensions && (cd /System/Library/Extensions && cksum ${files//$'\n'/ } && find *.kext/Contents/Resources -perm -100 -type f | xargs ls -l)"
 if [ -n "$build" ]; then
   cp "$profile" "$tmp/new/profile"
-  layer "$disk" "$upper" "snowleopard-$build-kexts" is_upper "$put &&
+  # without this folder, which 10A96 lacks, the build's kextd keeps nothing of what it reads and reads every kext anew at each start
+  layer "$disk" "$upper" "snowleopard-$build-kexts" is_upper "$put && mkdir -p /System/Library/Caches/com.apple.kext.caches &&
     install -o root -g wheel -m 644 profile /private/var/root/.profile && cksum /private/var/root/.profile"
 else
   layer "$disk" "$upper" leopard-10.5.8-kexts is_upper "$put &&
