@@ -44,6 +44,10 @@ struct lanes {
     operator xmm() const { return xmm{half[0], half[1]}; }
 };
 
+// For the routines that go by a lane's place: the low half on the left, as the translator has a register (state.h). The others
+// take the lanes in any order and a scalar as the first of the vector.
+xmm in_place(const lanes &v) { return little_host ? xmm{v.half[1], v.half[0]} : xmm{v.half[0], v.half[1]}; }
+
 struct unit {
     state &s;
     const whole_instruction &w;
@@ -240,7 +244,7 @@ u64 unit::dot(u32 bits) const {
             a.set(n, bits, 0);
             b.set(n, bits, 0);
         }
-    lanes r = p18_sse_dot(&s, bits == 64 ? sse_double : 0, a, b);
+    lanes r = p18_sse_dot(&s, bits == 64 ? sse_double : 0, in_place(a), in_place(b));
     for (u32 n = 0; n < 128 / bits; n++)
         if (!(how >> n & 1))
             r.set(n, bits, 0);
@@ -335,7 +339,7 @@ u64 unit::strings(bool lengths, bool mask) const {
     const operand &second = i.operands[1];
     const u64 how = u64(i.operands[2].value);
     const u64 count = how & 1 ? 8 : 16;
-    const lanes b = read(second), a = read(to);
+    const xmm b = in_place(read(second)), a = in_place(read(to));
     const auto given = [&](u64 v) {
         const s64 n = i.size == 64 ? s64(v) : s64(int(v));
         const u64 size = n < 0 ? 0 - u64(n) : u64(n);
