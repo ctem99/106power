@@ -84,7 +84,7 @@ struct unit {
             addi(c, 0, 3, 0x800 * by);
             rlwimi(c, 3, 0, 0, 18, 20);
         }
-        rlwinm(c, 3, 3, 0, 23, 21);
+        andi_(c, 3, 3, 0xFDFF);                          // C1
         if (more)
             or_(c, 3, 3, more);
         std(c, 3, status_at, state_register);
