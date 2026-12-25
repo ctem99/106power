@@ -1,5 +1,5 @@
 // The guest's code while the program runs: which region goes with an address, one of the translator's or one that the JIT makes
-// now, and what becomes of regions when the code they were made of changes (analysis/translation-engine.md, "Self-modifying code").
+// now, and what becomes of regions when the code they were made of changes.
 //
 // A page with code of regions that can be entered is one the host does not let the program write, whatever rights the guest has
 // there. A store then faults: the regions of that page are dropped, the page gets its right back, and the store is made again.
