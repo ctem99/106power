@@ -11,7 +11,8 @@ a kernel without one the ppc64 slice. The disk image must be whole 4096-byte pag
 
 The format, read by build/openbios-mini/patches/powernv/0020 (macosx.h BUNDLE_*), 32-bit words big-endian: "OSXBUNDL",
 version 1, length of the whole file, then offset and length of kernel, driver package and disk (0 and 0 for one left
-out); each part starts at a multiple of 4096, the first at 4096.
+out), then the Adler-32 sum of the whole file with 0 in the sum's own place (powernv/0180), by which the layer knows a
+damaged file; each part starts at a multiple of 4096, the first at 4096.
 
 Exit status: 0 written; 1 refused, with the reason, and nothing written; 2 a usage, read or write error. A file that
 is there already is not written over.
@@ -20,6 +21,7 @@ import argparse
 import os
 import struct
 import sys
+import zlib
 
 MAGIC, VERSION, PAGE = b'OSXBUNDL', 1, 4096
 QEMU_INITRD_MAX = 128 << 20
@@ -86,6 +88,10 @@ def main():
     if end > QEMU_INITRD_MAX:
         stop(1, 'refused: %d bytes, more than the %d QEMU takes as -initrd' % (end, QEMU_INITRD_MAX))
     header = MAGIC + struct.pack('>8I', VERSION, end, *table)
+    total = zlib.adler32(header.ljust(PAGE, b'\0'))
+    for part in body:
+        total = zlib.adler32(part, total)
+    header += struct.pack('>I', total)
 
     if os.path.lexists(a.out):
         stop(2, '%s exists already' % a.out)

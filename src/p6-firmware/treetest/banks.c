@@ -10,6 +10,7 @@ struct powernv_display powernv_display;
 struct powernv_io powernv_io;		/* no display, no window above all memory: set_banks takes nothing for them */
 
 void powernv_quiesce(void) { abort(); }
+uint32_t powernv_adler32(uint32_t adler, const uint8_t *buf, uint32_t len) { (void)adler; (void)buf; (void)len; abort(); }
 void powernv_put_real(uint64_t addr, uint64_t len, const void *src) { (void)addr; (void)len; (void)src; }
 void powernv_start_kernel(uint64_t entry, uint32_t args, const void *low, uint32_t low_addr, uint32_t low_len, int mode64)
 {
