@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Starts the firmware layer and a kernel out of petitboot's Linux on a QEMU whose serial console is its stdin and stdout.
 usage: kexec.py [option]... <record dir> <limit in seconds> <QEMU command line>...
-  --how command|menu|direct   command (default): petitboot's shell loads layer.elf and kernel.file of the handed-in disk with the
+  --how command|menu|default|direct   command (default): petitboot's shell loads layer.elf and kernel.file of the handed-in disk with the
                     calls petitboot makes itself (discover/boot.c: kexec -l, and -s when that fails, --initrd= and --append=)
-                    and starts them with kexec -e -f. menu: the entry TITLE is taken in petitboot's own menu. direct: QEMU
+                    and starts them with kexec -e -f. menu: the entry TITLE is taken in petitboot's own menu. default: nothing
+                    is typed, petitboot starts its default entry when its countdown is over. direct: QEMU
                     itself starts the layer, without a Linux before it, to compare with
   --title TITLE     the entry's name in the menu
   --before COMMAND  typed in petitboot's shell before the kexec, one line; several run in their order (command only)
-  --args ARGS       the kernel's boot-args, set at the layer's prompt
+  --args ARGS       the kernel's boot-args, set at the layer's prompt, where the kernel is then started. Without it nothing is typed
+                    there: the entry has the arguments, and the layer starts the kernel itself
   --until REGEX     what the console says when the kernel has come far enough
   --until-run COMMAND   the same asked of a program every 2 s: far enough when it exits 0
   --udp PORT        datagrams go to this port of the host from before the kexec to the end, so that a network card
@@ -25,6 +27,7 @@ sys.path.insert(0, HERE)                                    # python3 -I leaves 
 from skiroot import MENU, PROMPT, Console, Lost             # noqa: E402
 
 OK = rb"\n0 > "
+LAYER = rb"p6-firmware: "
 # a line of the menu under the cursor: ncurses writes the mark, then the name in reverse video
 CURSOR = rb"\x1b\[(?:0;10;)?7m\x0f?([^\x1b]*[^\x1b\s][^\x1b]*)\x1b"
 
@@ -100,7 +103,7 @@ def main():
     parser = argparse.ArgumentParser(add_help=False)
     for name in "title", "args", "until", "until-run", "gdb", "layer-at", "kernel", "ram":
         parser.add_argument("--" + name)
-    parser.add_argument("--how", choices=("command", "menu", "direct"), default="command")
+    parser.add_argument("--how", choices=("command", "menu", "default", "direct"), default="command")
     parser.add_argument("--before", action="append", default=[])
     parser.add_argument("--udp", type=int)
     parser.add_argument("--stub", type=int)
@@ -120,9 +123,9 @@ def main():
             for number, text in enumerate(o.before, 1):
                 keep(o.record, str(number), *console.run(number, text))
             load(console, o.record, len(o.before) + 1)
-        elif o.how == "menu":
+        elif o.how != "direct":
             console.wait(MENU, "petitboot's menu")
-            console.at = 0
+            console.at = 0 if o.how == "menu" else console.at
         if o.udp:
             threading.Thread(target=traffic, args=(o.udp, stop), daemon=True).start()
         if o.gdb:
@@ -132,10 +135,13 @@ def main():
             console.type("kexec -e -f\n")
         elif o.how == "menu":
             choose(console, o.title.encode())
-        console.wait(OK, "the layer's prompt")
-        console.type(f"setenv boot-args {o.args}\r")
-        console.wait(OK, "the layer's second prompt")
-        console.type("boot\r")
+        if o.args is None:
+            console.wait(LAYER, "the firmware layer")
+        else:
+            console.wait(OK, "the layer's prompt")
+            console.type(f"setenv boot-args {o.args}\r")
+            console.wait(OK, "the layer's second prompt")
+            console.type("boot\r")
         if gdb:
             gdb.reached("kernel.done", console)
         if o.until:
