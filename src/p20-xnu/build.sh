@@ -19,6 +19,7 @@
 # build.log, places.txt: what the compiler says of 64-bit values in 32 bits and of pointers and integers of different sizes.
 # A file whose content has not changed keeps its time, so that a second run compiles what a change concerns, and places.txt
 # then speaks of these files only; a changed makefile, *.defs or conf file, and every new header, needs XNU_BUILD_FRESH=1.
+# A folder may be a copy of another one (cp -c -R), which spares compiling all of it: it then builds its own source.
 # Prints the folder and nothing else on stdout; exits 0 when all is compiled, 1 when a step fails, 2 on a usage error.
 set -euo pipefail
 
@@ -72,6 +73,18 @@ if [ -z "${XNU_BUILD_KERNEL:-}" ]; then  # no kernel is linked; the machine's pa
 fi
 [ -z "${XNU_BUILD_FRESH:-}" ] || rm -rf "${obj:?}" "${sym:?}"
 mkdir -p "$src" "$obj" "$sym"
+# a folder copied from another one: the makefiles and lists made there name the other one's source and objects
+was=$(sed -n 's/^SOURCE_DIR=//p' "$obj/RELEASE_PPC/osfmk/RELEASE/Makefile" 2> /dev/null | head -1) || was=
+if [ -n "$was" ] && [ "$was" != "$src" ]; then
+  was=${was%/*}
+  echo "build: $dir is a copy of $was; what was made there is brought to name this folder" >&2
+  { /usr/bin/grep -rlIF -- "$was/" "$obj" "$sym" || true; } | while IFS= read -r f; do  # each keeps its date: nothing is compiled for it
+    sed "s|${was//./\\.}/|$dir/|g" "$f" > "$tmp/named"
+    touch -r "$f" "$tmp/named"
+    cat "$tmp/named" > "$f"
+    touch -r "$tmp/named" "$f"
+  done
+fi
 /usr/bin/rsync -rlc --delete "$tmp/x/" "$src/"
 
 args=()
