@@ -107,9 +107,9 @@
 #
 # /cpus  (ROM 34531-34544): #address-cells 1, #size-cells 0, unit address in hex (34562-34580)
 #
-# /cpus/PowerPC,970@<n>, one per thread skiboot reports  (ROM make-cpu-properties 33705-34021)
+# /cpus/PowerPC,POWER8@<n>, one per thread skiboot reports  (ROM make-cpu-properties 33705-34021)
 #   name            "PowerPC,970"                        ROM 33710-33714 (" /cpus/PowerPC," and the CPU
-#                   case's string), 33621 (" 970" for case 39)
+#                   case's string), 33621 (" 970" for case 39); POWER8: "PowerPC,POWER8", skiboot's name
 #   device_type     "cpu"                                ROM 33729-33730
 #   reg             n, the CPU number                    ROM 33731-33734; n = 0 the boot thread
 #   cpu-version     the PVR                              ROM 33735-33738 (pvr@); POWER8: FDT cpu-version
@@ -253,7 +253,7 @@
 #   relative-addressing, supports-bootinfo  empty; boot-syntax 1   ROM 35372-35383
 
 ## 4. Checks: check <node> <property> <form> [value]
-# node: the path typed after "dev"; /cpus/PowerPC,970@* stands for every thread's node,
+# node: the path typed after "dev"; /cpus/PowerPC,POWER8@* stands for every thread's node,
 #   /interrupt-controller@* for every presenter's, /psi@* for every PSI bridge's and /pciex@* for every PCI host
 #   bridge's of the FDT.
 # forms: str <text> (a string; nothing after str: ""), strs <a>|<b> (a string list), int <hex>, empty,
@@ -278,27 +278,27 @@ check / clock-frequency fdt-half clock-frequency
 check /cpus name str cpus
 check /cpus #address-cells int 1
 check /cpus #size-cells int 0
-check /cpus/PowerPC,970@* name str PowerPC,970
-check /cpus/PowerPC,970@* device_type str cpu
-check /cpus/PowerPC,970@* reg thread-reg
-check /cpus/PowerPC,970@* state thread-state
-check /cpus/PowerPC,970@* cpu-version fdt cpu-version
-check /cpus/PowerPC,970@* clock-frequency fdt clock-frequency
-check /cpus/PowerPC,970@* bus-frequency fdt-half clock-frequency
-check /cpus/PowerPC,970@* timebase-frequency fdt timebase-frequency
-check /cpus/PowerPC,970@* i-cache-size fdt i-cache-size
-check /cpus/PowerPC,970@* d-cache-size fdt d-cache-size
-check /cpus/PowerPC,970@* i-cache-line-size fdt-or i-cache-line-size|i-cache-block-size
-check /cpus/PowerPC,970@* d-cache-line-size fdt-or d-cache-line-size|d-cache-block-size
-check /cpus/PowerPC,970@* i-cache-block-size fdt i-cache-block-size
-check /cpus/PowerPC,970@* d-cache-block-size fdt d-cache-block-size
-check /cpus/PowerPC,970@* dcbz fdt d-cache-block-size
-check /cpus/PowerPC,970@* altivec empty
-check /cpus/PowerPC,970@* 64-bit fdt 64-bit
-check /cpus/PowerPC,970@* ibm,vmx fdt ibm,vmx
-check /cpus/PowerPC,970@* ibm,chip-id fdt ibm,chip-id
-check /cpus/PowerPC,970@* ibm,pir thread-pir
-check /cpus/PowerPC,970@* ibm,ppc-interrupt-server#s thread-server
+check /cpus/PowerPC,POWER8@* name str PowerPC,POWER8
+check /cpus/PowerPC,POWER8@* device_type str cpu
+check /cpus/PowerPC,POWER8@* reg thread-reg
+check /cpus/PowerPC,POWER8@* state thread-state
+check /cpus/PowerPC,POWER8@* cpu-version fdt cpu-version
+check /cpus/PowerPC,POWER8@* clock-frequency fdt clock-frequency
+check /cpus/PowerPC,POWER8@* bus-frequency fdt-half clock-frequency
+check /cpus/PowerPC,POWER8@* timebase-frequency fdt timebase-frequency
+check /cpus/PowerPC,POWER8@* i-cache-size fdt i-cache-size
+check /cpus/PowerPC,POWER8@* d-cache-size fdt d-cache-size
+check /cpus/PowerPC,POWER8@* i-cache-line-size fdt-or i-cache-line-size|i-cache-block-size
+check /cpus/PowerPC,POWER8@* d-cache-line-size fdt-or d-cache-line-size|d-cache-block-size
+check /cpus/PowerPC,POWER8@* i-cache-block-size fdt i-cache-block-size
+check /cpus/PowerPC,POWER8@* d-cache-block-size fdt d-cache-block-size
+check /cpus/PowerPC,POWER8@* dcbz fdt d-cache-block-size
+check /cpus/PowerPC,POWER8@* altivec empty
+check /cpus/PowerPC,POWER8@* 64-bit fdt 64-bit
+check /cpus/PowerPC,POWER8@* ibm,vmx fdt ibm,vmx
+check /cpus/PowerPC,POWER8@* ibm,chip-id fdt ibm,chip-id
+check /cpus/PowerPC,POWER8@* ibm,pir thread-pir
+check /cpus/PowerPC,POWER8@* ibm,ppc-interrupt-server#s thread-server
 check /memory@0 name str memory
 check /memory@0 device_type str memory
 check /memory@0 reg memory-reg
