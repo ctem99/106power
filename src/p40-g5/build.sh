@@ -11,6 +11,10 @@
 # repository at each build (git archive), and every patches/PROJECT/*.patch is applied in the order of the names; a patch that needs
 # fuzz fails. src/p2-kextbuild/kext.sh compiles for ppc64. With "strict" a warning fails the build, among them the conversion of a
 # 64-bit value to 32 bits (-Wshorten-64-to-32); warnings about formats and about an assignment used as a truth value are off.
+# The 64-bit kernel has no com.apple.kernel.* libraries: OSBundleLibraries_ppc64 names com.apple.kpi.bsd, .iokit, .libkern, .mach,
+# .private and .unsupported in their place, and the other libraries of OSBundleLibraries.
+# com.apple.kpi.private is given to a kext with Apple's copyright notice in the form of 10.6 only (libkern/kxld/kxld_copyright.c):
+# NSHumanReadableCopyright gets that form with the years of the notice in the Info.plist or in the first source file.
 #
 # A line of "kexts" is a key and its value, which goes to the line's end; "#" begins a comment line. The lines after "kext"
 # belong to that kext, and the kexts are built in the order given:
@@ -72,11 +76,29 @@ finish() {
   [ "$only" = '  ' ] || [[ $only == *" $name "* ]] || return 0
   [ -n "$tag" ] && [ -n "$plist" ] && [ "${#files[@]}" -gt 0 ] || fail "$name needs tag, plist and file"
   patched "$project" "$tag"
-  for value in ${without[@]+"${without[@]}"}; do rm -f "$source/$value"; done
+  local copy
+  for copy in ${without[@]+"${without[@]}"}; do rm -f "$source/$copy"; done
   "$root/src/p2-kextbuild/kext.sh" -a ppc64 -K "$headers" -s "$source" -p "$source/$plist" -o "$out" -j "$jobs" \
     ${options[@]+"${options[@]}"} -I "$include" -I "$families/IOPCIFamily.source" -I "$families/IOStorageFamily.source" "${files[@]}" \
     > "$out/$name.txt" 2>&1 || { tail -40 "$out/$name.txt" >&2; fail "$name is not built"; }
+  libraries "$out/$name.kext/Contents/Info.plist" "$source/${files[0]}"
   tail -1 "$out/$name.txt"
+}
+libraries() { # INFO.PLIST SOURCE: OSBundleLibraries_ppc64 from OSBundleLibraries, and the copyright notice in the form of 10.6
+  python3 -I - "$@" <<'PY'
+import plistlib, re, sys
+with open(sys.argv[1], "rb") as f:
+    info = plistlib.load(f)
+libraries = {name: version for name, version in info.get("OSBundleLibraries", {}).items()
+             if not name.startswith(("com.apple.kernel", "com.apple.kpi."))}
+libraries.update({"com.apple.kpi." + part: "10.0" for part in ("bsd", "iokit", "libkern", "mach", "private", "unsupported")})
+info["OSBundleLibraries_ppc64"] = libraries
+notices = [info.get("NSHumanReadableCopyright", ""), info.get("CFBundleGetInfoString", ""), open(sys.argv[2], encoding="latin-1").read()]
+years = next(m.group(1) for m in (re.search(r"Copyright\D{0,40}((?:19|20)\d\d(?:-(?:19|20)\d\d)?)", n) for n in notices) if m)
+info["NSHumanReadableCopyright"] = "Copyright \u00a9 %s Apple Inc. All rights reserved." % years
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump(info, f)
+PY
 }
 
 while IFS= read -r line <&3 || [ -n "$line" ]; do

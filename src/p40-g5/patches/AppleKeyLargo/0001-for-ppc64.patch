@@ -1,6 +1,7 @@
 IOKeyLargo and AppleK2 for ppc64.
 Register addresses have 64 bits, parameters of platform functions are uintptr_t, values of the device tree are read as 32-bit words.
-keyLargo_getHostKeyLargo stores a pointer of 64 bits.
+AppleK2.h declared syncTimeBase, recalibrateBusSpeeds and AdjustBusSpeeds without a definition; the methods of KeyLargo are
+inherited. keyLargo_getHostKeyLargo stores a pointer of 64 bits.
 
 diff --git a/AppleK2.cpp b/AppleK2.cpp
 index 586e479..be67cd1 100644
@@ -157,6 +158,27 @@ index 586e479..be67cd1 100644
  			return kIOReturnSuccess;
  		return kIOReturnError;
  	}
+diff --git a/AppleK2.h b/AppleK2.h
+index d96aa5f..c59c7d5 100644
+--- a/AppleK2.h
++++ b/AppleK2.h
+@@ -226,7 +226,6 @@ private:
+ 	void 			ModemResetHigh();
+ 	void			PowerI2S (bool powerOn, UInt32 cellNum);
+ 	IOReturn		SetPowerSupply (bool powerHi);
+-	void			AdjustBusSpeeds ( void );
+   
+ 	KeyLargoWatchDogTimer	*watchDogTimer;
+     IOService		*fProvider;
+@@ -380,8 +379,6 @@ public:
+ 					bool waitForFunction, void *param1, void *param2,
+ 					void *param3, void *param4);
+   
+-	virtual long long syncTimeBase(void);
+-	virtual void	  recalibrateBusSpeeds(void);
+ 
+ 	virtual void      turnOffK2IO(bool restart);
+ 
 diff --git a/BusTimings.s b/BusTimings.s
 index b53acf8..2850330 100644
 --- a/BusTimings.s

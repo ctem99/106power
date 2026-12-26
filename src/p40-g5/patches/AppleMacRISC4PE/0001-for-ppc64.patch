@@ -3,6 +3,7 @@ AppleMacRISC4PE for ppc64.
 - U3.h: the registers of U3, U3 Heavy and U4, which the published source lacks, from the disassembled kext of Mac OS X 10.5.8.
 - U3.cpp: three lines with undeclared variables of the ECC handler are removed. The kext of 10.5.8 compares the syndromes of U3 Heavy
   with a table before it reports an uncorrectable error; that part is not in the published source and is missing here.
+- U3.cpp: a flag replaces thread_call_is_delayed, which the 64-bit kernel does not have.
 - MacRISC4CPU: ml_processor_info.pir holds the value of reg. The driver of the PMU is found by a notification; start waited for it
   without a limit.
 - IOPMSlotsMacRISC4: no clampPowerOn, which the 64-bit IOService does not have.
@@ -276,7 +277,7 @@ index fc60bd4..784ed74 100644
  	AppleU3					*uniN;
      class IOPMSlotsMacRISC4	*slotsMacRISC4;
 diff --git a/U3.cpp b/U3.cpp
-index 7966af6..bf207bc 100644
+index 7966af6..5702beb 100644
 --- a/U3.cpp
 +++ b/U3.cpp
 @@ -193,19 +193,19 @@ IOReturn AppleU3::callPlatformFunction(const OSSymbol *functionName, bool waitFo
@@ -467,15 +468,7 @@ index 7966af6..bf207bc 100644
  
  	// register for notifications
  	return callPlatformFunction(symChipFaultFunc, TRUE,
-@@ -770,6 +768,7 @@ IOReturn AppleU3::installChipFaultHandler ( IOService * provider )
- // which bit was corrected [0:127].  Note: this only works for correctable 1-bit
- // errors -- with uncorrectable errors, we can only know the rank.
- #define kECCAllBits 144
-+extern "C" boolean_t thread_call_is_delayed(thread_call_t call, uint64_t *deadline);	// not declared for extensions in kern/thread_call.h
- UInt32 SyndromeTable[kECCAllBits] =
- {
-         0x0849 , 0x0428 , 0x0214 , 0x01C2 , 0x9084 , 0x8042 , 0x4021 , 0x201C , 0x4908 ,
-@@ -809,12 +808,12 @@ char	errstr[128];
+@@ -809,12 +807,12 @@ char	errstr[128];
  	if ( IS_U4(me->uniNVersion) )
  	{
  		savedMaskRegister = me->safeReadRegUInt32( kU4APIMask1Register );
@@ -490,7 +483,7 @@ index 7966af6..bf207bc 100644
  	}
  
  	// read the APIEXCP register to find out the source of this event. 
-@@ -914,7 +913,7 @@ char	errstr[128];
+@@ -914,7 +912,7 @@ char	errstr[128];
  	// if this is U3 Heavy, Check for ECC errors
  	if ( IS_U3_HEAVY(me->uniNVersion) && (apiexcp & (kU3API_ECC_UE_H | kU3API_ECC_UE_L | kU3API_ECC_CE_H | kU3API_ECC_CE_L)) )
  	{
@@ -499,7 +492,7 @@ index 7966af6..bf207bc 100644
  
  		// interrogate U3 ECC registers
  		//
-@@ -930,10 +929,6 @@ char	errstr[128];
+@@ -930,10 +928,6 @@ char	errstr[128];
  		// grab the uncorrectable and correctable ECC bit settings
  		activeUEbits  = apiexcp & (kU3API_ECC_UE_H | kU3API_ECC_UE_L);
  		activeCEbits  = apiexcp & (kU3API_ECC_CE_H | kU3API_ECC_CE_L);
@@ -510,7 +503,25 @@ index 7966af6..bf207bc 100644
  
  		// Check for uncorrectable errors
  		if ( activeUEbits & ( kU3API_ECC_UE_H | kU3API_ECC_UE_L ) )		// if EITHER the upper or lower uncorrectable error is indicated
-@@ -1050,8 +1045,6 @@ char	errstr[128];
+@@ -990,7 +984,7 @@ char	errstr[128];
+ 			IOSimpleLockUnlock( me->dimmLock );
+ 
+ 			// schedule a notification thread callout (if not already scheduled)
+-			if (thread_call_is_delayed( me->eccErrorCallout, NULL ) == FALSE)
++			if (OSCompareAndSwap( 0, 1, &me->eccCalloutPending ))
+ 			{
+ 			AbsoluteTime deadline;
+ 			
+@@ -1042,7 +1036,7 @@ char	errstr[128];
+ 		IOSimpleLockUnlock( me->dimmLock );
+ 
+ 		// schedule a notification thread callout (if not already scheduled)
+-		if (thread_call_is_delayed( me->eccErrorCallout, NULL ) == FALSE)
++		if (OSCompareAndSwap( 0, 1, &me->eccCalloutPending ))
+ 		{
+ 			AbsoluteTime deadline;
+ 			clock_interval_to_deadline( kU3ECCNotificationIntervalMS, kMillisecondScale, &deadline );
+@@ -1050,8 +1044,6 @@ char	errstr[128];
  		}
  	}
  
@@ -519,8 +530,17 @@ index 7966af6..bf207bc 100644
  	// Restore mask register.
  	if ( IS_U4(me->uniNVersion) )
  		me->safeWriteRegUInt32 ( kU4APIMask1Register, savedMaskRegister, savedMaskRegister );
+@@ -1085,6 +1077,8 @@ void AppleU3::sDispatchECCNotifier( void *self, void *refcon )
+ 
+ void AppleU3::eccNotifier( void * refcon )
+ {
++	OSCompareAndSwap( 1, 0, &eccCalloutPending );
++
+ 	UInt32 slot;
+ 	UInt32 * dimmErrorCounts;
+ 	u3_parity_error_msg_t msg;
 diff --git a/U3.h b/U3.h
-index 409fa0b..2e72e4e 100644
+index 409fa0b..a505d15 100644
 --- a/U3.h
 +++ b/U3.h
 @@ -38,6 +38,85 @@
@@ -609,3 +629,11 @@ index 409fa0b..2e72e4e 100644
  #define kIOPCICacheLineSize 	"IOPCICacheLineSize"
  #define kIOPCITimerLatency		"IOPCITimerLatency"
  #define kAAPLSuspendablePorts	"AAPL,SuspendablePorts"
+@@ -130,6 +209,7 @@ private:
+ 
+ 	// thread callout for servicing ecc errors without blocking the workloop
+ 	thread_call_t				eccErrorCallout;
++	volatile UInt32				eccCalloutPending;	// 1 from the scheduling of eccErrorCallout to its start
+ 
+ 	// this array holds DIMM slot names if ECC is enabled
+ 	UInt32						dimmCount;
