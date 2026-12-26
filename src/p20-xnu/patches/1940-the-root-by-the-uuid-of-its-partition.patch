@@ -1,0 +1,38 @@
+rd=<UUID> names the partition of a GUID table that is the root, by the UUID it has in the table.
+A kernel without rd= takes the first volume whose IOMedia has the content Apple_HFS, the name in an Apple partition map. On a disk with
+a GUID table IOGUIDPartitionScheme gives the partition's type as its content, 48465300-0000-11AA-AA11-00306543ECAC, and the kernel
+waited for ever ("Still waiting for root device"). On an Intel Mac the loader names the volume, by the UUID of its file system, which
+only AppleFileSystemDriver can look for. rd=disk0s2 is no name to rely on: the disk that answers first is disk0. The UUID of the
+partition is there as the property UUID of its IOMedia, needs no other driver, and stays the same whichever disks are there, also where
+one disk has several systems. It may be written in capitals or not.
+
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -550,6 +550,7 @@
+     bool		forceNet = false;
+     bool		debugInfoPrintedOnce = false;
+     const char * 	uuidStr = NULL;
++    uuid_t		partition;
+ 
+     static int		mountAttempts = 0;
+ 				
+@@ -724,6 +725,19 @@
+                 }
+                 IOFree( uuid, kMaxBootVar );
+             }
++	} else if ( uuid_parse( look, partition ) == 0 ) {
++	    // a partition by the UUID it has in its GUID table
++	    uuid_string_t uuid;
++	    OSString *uuidString;
++
++	    uuid_unparse( partition, uuid );
++	    uuidString = OSString::withCString( uuid );
++	    if ( uuidString ) {
++		matching = IOService::serviceMatching( "IOMedia" );
++		if ( matching )
++		    matching->setObject( "UUID", uuidString );
++		uuidString->release();
++	    }
+ 	} else {
+ 	    matching = IOBSDNameMatching( look );
+ 	}

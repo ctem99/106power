@@ -55,8 +55,10 @@ Requirements for all targets:
 
 The firmware layer receives the kernel, the driver package and the memory disk as one file. The arguments of the petitboot entry
 become the command line of the kernel, and the kernel starts without a typed command. The prompt of OpenBIOS comes instead after a
-key, with the argument `prompt`, without arguments, or when the file is missing or damaged. Planned: a start from an installed
-system on a disk.
+key, with the argument `prompt`, without arguments, or when the file is missing or damaged.
+
+A startup disk holds both the installed system and what petitboot needs to start it: the firmware layer, and the kernel with its
+drivers, on a FAT partition beside the Mac OS X volume. The kernel's arguments name the volume by the UUID of its partition.
 
 ### Kernel
 
@@ -137,7 +139,7 @@ that writes its file (`src/p29-xnu`), but no kernel. Leopard has precedence.
 
 ## Status
 
-State of 25 December 2026. All results come from QEMU. No part has been run on the S822.
+State of 26 December 2026. All results come from QEMU. No part has been run on the S822.
 
 | Part | State | Result |
 |---|---|---|
@@ -149,6 +151,7 @@ State of 25 December 2026. All results come from QEMU. No part has been run on t
 | Kernel start | Shown | xnu-1228.15.4 starts through the firmware layer and prints its version |
 | Kernel start without a typed command | Shown | An entry of petitboot starts the layer and the 64-bit kernel with the entry's arguments. A damaged file is refused with a message |
 | Start from a startup disk | Shown | petitboot reads its menu from the FAT partition of the disk and starts the layer and the 64-bit kernel without a key. After a set whose kernel stops, the next start takes the set before |
+| Leopard from the startup disk | Shown | petitboot starts the installed Leopard from its own disk, without a file given to QEMU and without a typed word, to the desktop. Programs open and take input. Shutdown, a second start and a restart work |
 | Command prompt | Shown | A shell runs from a memory disk and executes programs. One thread is in use. The prompt takes no keyboard input |
 | Apple's platform driver | Shown | AppleMacRISC4PE runs unchanged up to the search for the root device |
 | Platform driver built from Apple's source | Shown | AppleMacRISC4PE with 3 patches starts the boot processor and does not wait for parts that POWER8 lacks. It works together with the driver of the interrupt controller. The kernel reaches the same prompt. One thread is in use |
@@ -292,7 +295,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p10-atom` | The programs in the ROM of the Radeon R7 430, run without the card; list of the registers they use |
 | `src/p4-cards` | Start of Leopard with the emulated Radeon 9700 |
 | `src/p4-r7430` | The driver for the Radeon R7 430, made on the hardware library of Firebrand. The model of the card is in `src/p16-qemu/patches/r7430` |
-| `src/p36-leopard` | `run.sh`, which starts Leopard on `powernv8` with one command; its disk and driver package; a QEMU plugin that finds each 32-byte `dcbz` a guest executes |
+| `src/p36-leopard` | `run.sh`, which starts Leopard on `powernv8` with one command, directly or by petitboot from a startup disk; its disk and driver package; a QEMU plugin that finds each 32-byte `dcbz` a guest executes |
 | `src/p36-accel`, `src/p36-gl`, `src/p36-r300` | The project's driver for the emulated Radeon 9700: kernel extension, OpenGL bundle made from Mesa, and a trial of Mesa's r300 driver on the card's model |
 | `src/p2-snowleopard` | List of the PowerPC parts that Snow Leopard needs, with their state in each build, the adaptation of `ApplePMU.kext`, and `build.sh`, which builds the missing kernel extensions from Apple's source with the patches here |
 

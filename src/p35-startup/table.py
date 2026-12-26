@@ -8,7 +8,8 @@
                                                the startup partition of <startup> sectors and one for HFS+ of <volume> sectors.
                                                Prints the first sector of each
   table.py read <image>                        reads the GUID table of a raw image and its copy at the end, compares their sums, and
-                                               prints the first sector and the length of the startup partition and of the HFS+ one
+                                               prints the first sector and the length of the startup partition and of the HFS+ one,
+                                               and the UUID of the HFS+ one
 
 Sectors have 512 bytes. The startup partition has the type Apple's own GUID disks have at their start, EFI System: Mac OS X does not show
 such a one on the desktop, and petitboot's Linux looks at what is in a partition, not at its type.
@@ -50,9 +51,9 @@ def partitions(entries, f):
         fail('the entries of the GUID partition table are damaged')
     found = []
     for i in range(0, len(entries), ENTRY):
-        kind, _, first, last = struct.unpack_from('<16s16sQQ', entries, i)
+        kind, own, first, last = struct.unpack_from('<16s16sQQ', entries, i)
         if any(kind):
-            found.append((uuid.UUID(bytes_le=kind), first, last - first + 1))
+            found.append((uuid.UUID(bytes_le=kind), first, last - first + 1, uuid.UUID(bytes_le=own)))
     return found
 
 
@@ -78,7 +79,7 @@ def volume(name, sectors):
         first, count = only(found, b'Apple_HFS', 'HFS+')
     else:
         f = header(head[SECTOR:2 * SECTOR], 1)
-        first, count = only(partitions(head[2 * SECTOR:FIRST * SECTOR], f), HFS, 'HFS+')
+        first, count, _ = only(partitions(head[2 * SECTOR:FIRST * SECTOR], f), HFS, 'HFS+')
     if first + count > sectors:
         fail(f'the volume ends at sector {first + count}, the disk at {sectors}: it is cut short')
     print(first, count)
@@ -120,7 +121,8 @@ def read(name):
         tail = disk.read(33 * SECTOR)
     if partitions(tail[:-SECTOR], header(tail[-SECTOR:], end - 1)) != found:
         fail('the GUID partition table and its copy at the end of the disk differ')
-    print(*only(found, STARTUP, 'the startup sets'), *only(found, HFS, 'HFS+'))
+    first, count, own = only(found, HFS, 'HFS+')
+    print(*only(found, STARTUP, 'the startup sets')[:2], first, count, str(own).upper())
 
 
 def main():
