@@ -16,7 +16,6 @@ The repository contains the source of these parts and of the tools that build th
 
 - [Targets](#targets)
 - [Method](#method)
-- [macOS 27](#macos-27)
 - [Status](#status)
 - [Test machines](#test-machines)
 - [Development environment](#development-environment)
@@ -31,9 +30,8 @@ The repository contains the source of these parts and of the tools that build th
 |---|---|---|
 | 1 | Mac OS X 10.5.8 Leopard | The Leopard desktop runs on the S822, started from petitboot, with its picture on the R7 430 |
 | 2 | Mac OS X 10.6 Snow Leopard, Apple's builds 10A96 and 10A190 for PowerPC | The system runs on the same kernel as Leopard |
-| 3 | macOS 27 | The complete system runs on the S822 beside the other two and is selected at startup (see [macOS 27](#macos-27)) |
 
-Requirements for all targets:
+Requirements for both targets:
 
 - The system shall run on the S822 without Linux, a virtual machine or an emulator beneath it. QEMU serves development
   only.
@@ -66,7 +64,7 @@ drivers, on a FAT partition beside the Mac OS X volume. The kernel's arguments n
 |---|---|---|
 | Trial | xnu-1228.15.4 (Mac OS X 10.5.8), 32-bit, PowerDarwin's build with 6 changes written into the binary (`src/p6-xnu/trialpatch.py`) | Finds what POWER8 requires |
 | 32-bit | xnu-1228.15.4 built from Apple's source (`src/p6-xnu/build.sh`) | Carries the changes for POWER8 in source (`src/p6-xnu/patches`) and still starts on `mac99` |
-| Present | xnu-1504.15.3 (Mac OS X 10.6.8) as a 64-bit PowerPC kernel (`src/p20-xnu/build.sh`) | Runs Leopard without the memory limits of a 32-bit kernel. Snow Leopard is to follow on the same kernel |
+| Present | xnu-1504.15.3 (Mac OS X 10.6.8) as a 64-bit PowerPC kernel (`src/p20-xnu/build.sh`) | Runs Leopard without the memory limits of a 32-bit kernel. |
 
 The 6 changes of the trial and of the 32-bit kernel:
 
@@ -89,53 +87,12 @@ PowerDarwin's xnu-1228.15.4.
 
 1. Emulated ATI Radeon 9700 in the project's QEMU. Leopard contains Apple's drivers for this card.
 2. Driver for the AMD Radeon R7 430, developed against a model of the card in QEMU.
-3. The same driver on the R7 430 of the S822.
 
 ### Programs for other processors
 
-The translation engine (`src/p18-engine`) shall run programs for x86 processors on Mac OS X for PowerPC. It
-shall translate x86 code to POWER8 code ahead of time and store the result on disk. A second stage shall add arm64 code, which
-macOS 27 requires. State: static x86-64 programs for Linux run translated, with the translation kept on disk. Code that a
-program writes or changes while it runs is translated at that moment. Programs with threads run. Signals, 32-bit x86 programs
-and programs for Mac OS X are missing.
-
-## macOS 27
-
-### Definition
-
-The third target is macOS 27 as Apple ships it, on the S822: Apple's kernel source, built for POWER8, and Apple's own
-programs on this kernel, among them launchd, WindowServer, loginwindow, Finder, Dock and the system applications. The target is
-neither a virtual machine nor an imitation of macOS.
-
-Leopard and Snow Leopard contain PowerPC programs, which POWER8 executes directly. macOS 27 contains none. Its kernel runs
-natively, and its programs run translated.
-
-### State
-
-Planned. The study of the approach is complete. The repository contains the start code of a little-endian kernel and the tool
-that writes its file (`src/p29-xnu`), but no kernel. Leopard has precedence.
-
-### Approach
-
-| Part | Approach |
-|---|---|
-| Kernel | Apple's published xnu, built natively for POWER8 with a new machine layer: xnu-12377.121.6 (macOS 26), and the source of macOS 27 after its publication |
-| Byte order | Little-endian, which POWER8 supports. Leopard and Snow Leopard remain big-endian |
-| Memory pages | 16 KB, each made of four 4 KB hardware pages |
-| Apple's programs and libraries | Shipped as arm64 and x86_64 code only. The translation engine translates the arm64 code ahead of time |
-| Kernel extensions without published source | Translated from the arm64 kernel file, or replaced |
-| Graphics | First the software compositor of WindowServer, then a Metal driver for the R7 430 made from Mesa |
-
-### Stages
-
-| Stage | Shown when |
-|---|---|
-| 1. Kernel | xnu starts in QEMU on all threads, mounts a root volume from memory and runs a native test program |
-| 2. Translation engine for arm64 | Translated arm64 programs give the results of an arm64 processor |
-| 3. Command line | Apple's launchd starts zsh, and `sw_vers` prints the version |
-| 4. Desktop | The login window accepts a user, and Finder and Dock appear, drawn by software |
-| 5. Metal | WindowServer draws through the R7 430 |
-| 6. S822 | The system starts from petitboot; Safari, TextEdit and System Settings run; one arm64 and one x86_64 program not made by Apple run |
+The translation engine (`src/p18-engine`) translates x86 code to POWER8 code ahead of time and stores the result on disk. Static
+x86-64 programs for Linux run translated, programs with threads included. Code that a program writes or changes while it runs is
+translated at that moment. Signals, 32-bit x86 programs and programs for Mac OS X are not supported.
 
 ## Status
 
@@ -167,7 +124,6 @@ State of 26 December 2026. All results come from QEMU. No part has been run on t
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
 | Translation of x86-64 programs ahead of time | Shown in part | Static Linux programs, among them busybox and bash, give the same output as in QEMU's x86-64 emulation. A second start uses the translation kept on disk. Programs with 8 threads run. Shown in emulation, not on a real POWER8: the order in which its processors see the accesses of others is not shown |
 | Translation while a program runs | Shown in part | Single instructions, x87, MMX and SSE to SSE4.2 included, give the results captured on x86 processors. Programs that write, change and compile x86 code while they run give the same output as in QEMU's x86-64 emulation. Several threads make code at the same time, and one changes code that others run |
-| Update of the Leopard guest to 10.5.8 | In progress | |
 | Leopard 10.5.8 from its own disk on `powernv8` | Shown | Apple's AHCI driver runs an emulated AHCI disk. The single-user prompt appears, and a file written there is still there after a new start |
 | Leopard's desktop on `powernv8` | Shown | Started with one command, on the emulated Radeon 9700 with 1 thread and 16 GB. Programs open and take input. Restart and shutdown work, and the disk keeps its contents. In some starts most icons of the Dock are not drawn |
 | 64-bit kernel | Shown | xnu-1504.15.3 for 64-bit PowerPC runs Leopard's desktop from its disk with 16 GB. Software draws the picture, since Apple's 32-bit graphics drivers do not load in this kernel |
@@ -178,15 +134,13 @@ State of 26 December 2026. All results come from QEMU. No part has been run on t
 | OpenGL driver of the project for the Radeon 9700 | Shown | A 64-bit program draws through Mesa in Leopard on the emulated G5 machine. Not in use on `powernv8` |
 | Programs in the ROM of the R7 430 | Shown | The start of the card and the tables of one mode set, 1024x768, run to their end as a program on the Mac, with no card. A big-endian build writes the same log. The answers of the card are invented where a program waits |
 | Driver for the R7 430 | Shown on a model of the card | In Leopard on the 64-bit kernel the driver starts a model of the card in QEMU from its power-on: the start-up program of the card's own ROM, the memory controller, a mode over DisplayPort. The kernel's text and Leopard's desktop, drawn by software, appear on it. A damaged ROM is refused. Not tried on a real card |
-| Start on the S822 | Not started | |
-| macOS 27 | Not started | |
 
 ## Test machines
 
 | Machine | Role |
 |---|---|
 | S822 #1 | Target of the port |
-| S822 #2 | Second server, planned as an extension of S822 #1 in memory and processors |
+| S822 #2 | Second server |
 | Development Mac | Build machine; runs QEMU |
 
 ### S822 #1 and S822 #2
@@ -202,13 +156,10 @@ without a SAS adapter. Source: the records of the machines from November 2026.
 | Graphics | AMD Radeon R7 430 (Oland, PCI ID 1002:6611); IBM GXT145 | None |
 | Ethernet | 2 × Broadcom BCM5719, 8 ports of 1 Gb/s in total | 2 × Broadcom BCM5719, 8 ports of 1 Gb/s in total |
 | Fibre Channel | Emulex adapter, not in use | Not recorded |
-| Storage | SAS adapter with SAS disks | None; planned: start over the network from a disk of S822 #1 |
+| Storage | SAS adapter with SAS disks | None |
 | USB | Texas Instruments TUSB73x0 (xHCI), 2 USB 3.0 ports at the front | Not recorded |
 | Console | Serial over LAN through the service processor (IPMI) | Not recorded |
 | Host system | Gentoo Linux, ppc64 big-endian | None recorded |
-
-Planned connection of the servers: 4 SFP+ adapters in each server, and the free 1 Gb/s ports. The connection is not part of the
-port.
 
 ### Development Mac
 
@@ -305,7 +256,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 |---|---|
 | `src/p18-engine` | x86 decoder (`decode`), the table of the instruction forms (`instructions.tsv`), translation ahead of time through LLVM (`lift`), translation while a program runs (`jit`), the runtime for Linux programs (`runtime`), and the translations kept on disk (`cache`) |
 
-### macOS 27
+### Little-endian kernel
 
 | Folder | Content |
 |---|---|
