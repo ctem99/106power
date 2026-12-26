@@ -1,0 +1,1129 @@
+From: 106power
+Subject: [PATCH] hw/display: ati-r7-430 shows a picture over DisplayPort
+
+Origin: 106power P4
+
+The registers a driver touches from the start of the memory controller to a
+mode and its end, and what stands behind them: the memory's training once
+its microcode runs, the pixel PLLs, the sense line, the AUX channel with a
+monitor's DPCD and EDID, the first display controller with its colour table
+and cursor. The picture is taken from the video memory as the controller is
+set, and only when the way to the monitor is complete: encoder, transmitter,
+lanes, a trained link, the stream. Until then the monitor is dark, and the
+log says what is missing.
+
+New properties: monitor=off for a card with nothing plugged in; xres, yres,
+xmax, ymax and refresh_rate for the monitor's EDID.
+---
+--- a/hw/display/ati_r7430.c
++++ b/hw/display/ati_r7430.c
+@@ -1,16 +1,22 @@
+ /*
+  * AMD Radeon R7 430 (Oland, a Southern Islands GPU, PCI 1002:6611), as far
+- * as a driver's start needs it: configuration space, the BARs, the card's own
+- * ROM and the registers that lie on the way from power on to the end of the
+- * ROM's ASIC_Init. There is no picture yet and nothing that computes.
++ * as a driver's start and its first picture need it: configuration space, the
++ * BARs, the card's own ROM, the registers that lie on the way from power on
++ * to a mode, and one display controller with a DisplayPort monitor behind it.
++ * There is nothing here that computes, and no interrupt.
+  *
+- *   -device ati-r7-430,romfile=<the card's ROM>[,log=<file>][,used=on]
++ *   -device ati-r7-430,romfile=<the card's ROM>[,monitor=off][,xres=<n>]
++ *           [,yres=<n>][,log=<file>][,used=on]
+  *
+  * romfile  the ROM as read from such a card; it is the card maker's and not
+  *          part of QEMU. The driver reads it through the ROM BAR, unchanged
++ * monitor  off: nothing is plugged into the card
++ * xres     and yres, xmax, ymax, refresh_rate: what the monitor's EDID says of
++ *          its size; 1280x800 at 60 Hz without them
+  * log      each access to a register, a line with tabs: read or write, the
+  *          register, the value. 0x0004[0x2988] is the data register 0x0004
+- *          while its index register names 0x2988
++ *          while its index register names 0x2988. Lines "monitor" and
++ *          "picture" say what came over the AUX channel and what is shown
+  * used     the card as a driver leaves it that ran before: posted, its
+  *          command processor running
+  *
+@@ -18,16 +24,25 @@
+  * access to one is reported, on stderr and in the log.
+  *
+  * Which registers there are was found by running the ROM's programs outside
+- * any machine and by reading a driver (106power, src/p10-atom: registers.tsv
+- * and stages.tsv). They hold what is written to them; all are 0 after power
+- * on, but for CP_ME_CNTL. Those the ROM or a driver waits for answer as the
+- * names of their bits in Linux's headers for this family say (radeon/sid.h,
+- * amd/include/asic_reg). Not known, for no document tells it: what the real
+- * card's registers hold after power on, the size of its register BAR, its
+- * revision, and what a bus sees of it during a reset. That BAR 0 and BAR 2
+- * take 64 bits is concluded from drivers, which use no BAR 1 or 3. The I/O
+- * BAR and the card's second function, for sound, are left out.
++ * any machine and by running a driver so (106power, src/p10-atom:
++ * registers.tsv and stages.tsv). They hold what is written to them; all are 0
++ * after power on, but for CP_ME_CNTL. Those the ROM or a driver waits for
++ * answer as the names of their bits in Linux's headers for this family say
++ * (radeon/sid.h, amd/include/asic_reg). Not known, for no document tells it:
++ * what the real card's registers hold after power on, the size of its
++ * register BAR, its revision, and what a bus sees of it during a reset. That
++ * BAR 0 and BAR 2 take 64 bits is concluded from drivers, which use no BAR 1
++ * or 3. The I/O BAR and the card's second function, for sound, are left out.
+  *
++ * The picture. The card has two display controllers and two outputs; the
++ * first controller and the DisplayPort output, transmitter A with AUX channel
++ * 1 and sense line 1, are modelled. The monitor shows what the controller
++ * sends once its link is trained and the stream is on; a step left out leaves
++ * it dark, and the log says which. What is simpler than on the card: 60
++ * pictures a second whatever the pixel clock, no scaling, only the part of
++ * the video memory that BAR 0 shows, a new address or colour table at once
++ * and not at the next picture.
++ *
+  * Copyright (c) 2026 106power
+  *
+  * This work is licensed under the terms of the GNU GPL, version 2 or later.
+@@ -40,14 +55,18 @@
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
+ #include "qemu/module.h"
++#include "qemu/timer.h"
+ #include "qemu/units.h"
+ #include "qapi/error.h"
+ #include "hw/core/qdev-properties.h"
++#include "hw/display/edid.h"
+ #include "hw/pci/msi.h"
+ #include "hw/pci/pci_device.h"
+ #include "hw/pci/pcie.h"
+ #include "migration/vmstate.h"
+ #include "qom/object.h"
++#include "ui/console.h"
++#include "ui/pixel_ops.h"
+ 
+ #define PCI_VENDOR_ID_ATI   0x1002
+ 
+@@ -75,6 +94,8 @@
+ #define   MM_INDEX_MEMORY   0x80000000  /* video memory instead */
+ #define PCIE_INDEX          0x0030
+ #define PCIE_DATA           0x0034
++#define PCIE_PORT_INDEX     0x0038
++#define PCIE_PORT_DATA      0x003c
+ #define CG_SPLL_FUNC_CNTL_2 0x0604
+ #define   SPLL_CTLREQ_CHG   0x00800000
+ #define   SCLK_MUX_UPDATE   0x01000000
+@@ -82,25 +103,136 @@
+ #define   SPLL_CHG_STATUS   0x00000002
+ #define PLL_COMMAND         0x0728  /* a word with bit 0 set is a command */
+ #define   PLL_COMMAND_BUSY  0x00000001
+-#define MC_VM_FB_LOCATION   0x2024
++#define PIPE0_DMIF_BUFFER_CONTROL 0x0ca0
++#define PIPE1_DMIF_BUFFER_CONTROL 0x0cc0
++#define   DMIF_BUFFERS_ALLOCATION_COMPLETED 0x00000010
++#define MC_VM_FB_LOCATION   0x2024  /* bits 0-15: the first 16 MiB of it */
++#define MC_SEQ_SUP_CNTL     0x28c8
++#define   MC_SEQ_RUN        0x00000001
++#define MC_SEQ_SUP_PGM      0x28cc
++#define MC_SEQ_TRAIN_WAKEUP_CNTL 0x28e8
++#define   MC_TRAIN_DONE     0xc0000000  /* both halves of the memory */
+ #define MC_SEQ_IO_DEBUG_INDEX 0x2a44
+ #define MC_SEQ_IO_DEBUG_DATA  0x2a48
+ #define MPLL_CNTL_MODE      0x2bb0
+ #define   MPLL_CTLREQ       0x00004000
+ #define   MPLL_CHG_STATUS   0x00010000
+ #define CONFIG_MEMSIZE      0x5428  /* in MiB; 0 until the card is posted */
++#define DCCG_PLL0_PLL_CNTL  0x5c1c
++#define DCCG_PLL1_PLL_CNTL  0x5c5c
++#define   PLL_RESET         0x00000001
++#define   PLL_CALIB_DONE    0x00100000
++#define   PLL_LOCKED        0x00200000
++#define DC_HPD1_INT_STATUS  0x601c
++#define   DC_HPD1_SENSE     0x00000012  /* now, and since a while */
++#define DC_HPD1_CONTROL     0x6024
++#define   DC_HPD1_EN        0x10000000
+ #define GENERIC_I2C_CONTROL 0x60d0
+ #define   GENERIC_I2C_GO    0x00000001
+ #define GENERIC_I2C_INTERRUPT_CONTROL 0x60d4
+ #define   GENERIC_I2C_DONE_ACK 0x00000002
+ #define GENERIC_I2C_STATUS  0x60d8
+ #define   GENERIC_I2C_DONE  0x00000010
++#define DP_AUX1_AUX_SW_CONTROL 0x6254
++#define   AUX_SW_GO         0x00000001
++#define DP_AUX1_AUX_INTERRUPT_CONTROL 0x625c
++#define   AUX_SW_DONE_ACK   0x00000002
++#define DP_AUX1_AUX_SW_STATUS 0x6260
++#define   AUX_SW_DONE       0x00000001
++#define   AUX_SW_RX_TIMEOUT 0x00000080
++#define DP_AUX1_AUX_SW_DATA 0x6268
++#define   AUX_SW_DATA_READ  0x00000001
++#define   AUX_SW_NEW_INDEX  0x80000000
++#define DC_GPIO_HPD_Y       0x65bc
++#define   DC_GPIO_HPD1_Y    0x00000001
++
++/* the first display controller */
++#define GRPH_ENABLE         0x6800
++#define GRPH_CONTROL        0x6804
++#define   GRPH_DEPTH        0x00000003  /* 0: 8, 1: 16, 2: 32 bits */
++#define   GRPH_FORMAT       0x00000700
++#define GRPH_SWAP_CNTL      0x680c
++#define GRPH_PRIMARY_SURFACE_ADDRESS 0x6810
++#define GRPH_PITCH          0x6818      /* in pixels */
++#define GRPH_PRIMARY_SURFACE_ADDRESS_HIGH 0x681c
++#define INPUT_GAMMA_CONTROL 0x6840
++#define   GRPH_INPUT_GAMMA_MODE 0x00000003 /* 0: through the colour table */
++#define CUR_CONTROL         0x6998
++#define   CURSOR_EN         0x00000001
++#define   CURSOR_MODE       0x00000300
++#define   CURSOR_24_8_PRE_MULT 0x00000200
++#define CUR_SURFACE_ADDRESS 0x699c
++#define CUR_SIZE            0x69a0
++#define CUR_SURFACE_ADDRESS_HIGH 0x69a4
++#define CUR_POSITION        0x69a8
++#define CUR_HOT_SPOT        0x69ac
++#define DC_LUT_RW_INDEX     0x69e4
++#define DC_LUT_30_COLOR     0x69f0
++#define VIEWPORT_START      0x6d70
++#define VIEWPORT_SIZE       0x6d74
++#define CRTC_H_BLANK_START_END 0x6e04
++#define CRTC_V_TOTAL        0x6e1c
++#define CRTC_V_BLANK_START_END 0x6e34
++#define CRTC_CONTROL        0x6e70
++#define   CRTC_MASTER_EN    0x00000001
++#define   CRTC_CURRENT_MASTER_EN_STATE 0x00010000
++#define CRTC_BLANK_CONTROL  0x6e74
++#define   CRTC_BLANK_DATA_EN 0x00000100
++#define CRTC_STATUS         0x6e8c
++#define   CRTC_V_BLANK      0x00000001
++#define CRTC_STATUS_FRAME_COUNT 0x6e98
++
++/* its way out: DIG 0, and DisplayPort on the wires */
++#define DIG_FE_CNTL         0x7000
++#define   DIG_SOURCE_SELECT 0x00000007
++#define DIG_BE_CNTL         0x7140
++#define   DIG_FE0_SELECTED  0x00000100
++#define DIG_BE_EN_CNTL      0x7144
++#define   DIG_ENABLE        0x00000001
++#define DIG_LANE_ENABLE     0x7234
++#define DP_VID_STREAM_CNTL  0x730c
++#define   DP_VID_STREAM_ENABLE 0x00000001
++
+ #define CP_ME_CNTL          0x86d8
+ #define   CP_ME_CNTL_HALTED 0x15000000  /* the three engines' halt bits */
+ 
+ /* registers without an address of their own, reached by index and data */
+ #define SPACE_SIZE          0x200
++#define PORT_SIZE           0x100
+ 
++#define FRAME_NS            (NANOSECONDS_PER_SECOND / 60)
++#define CURSOR_SIDE         64      /* its picture, whatever part is shown */
++
++/* the monitor's own registers, DPCD */
++#define DPCD_SIZE           0x800
++#define DPCD_REV            0x000
++#define DPCD_MAX_LINK_RATE  0x001
++#define DPCD_MAX_LANE_COUNT 0x002
++#define DPCD_MAX_DOWNSPREAD 0x003
++#define DPCD_CODING         0x006
++#define DPCD_CAPS_END       0x100   /* below it the monitor alone writes */
++#define DPCD_LINK_BW_SET    0x100
++#define DPCD_LANE_COUNT_SET 0x101
++#define DPCD_TRAINING_PATTERN_SET 0x102
++#define DPCD_SINK_COUNT     0x200
++#define DPCD_LANE0_1_STATUS 0x202
++#define DPCD_LANE_ALIGN     0x204
++#define DPCD_SET_POWER      0x600
++
++typedef struct R7430Picture {
++    uint32_t width, height;         /* 0: the monitor is dark */
++    uint32_t offset, stride;        /* in the video memory, bytes */
++    uint32_t bits, swap;
++    bool table;                     /* through the colour table */
++} R7430Picture;
++
++typedef struct R7430Cursor {
++    bool on;
++    int x, y, width, height;        /* on the screen */
++    uint32_t skip_x, skip_y;        /* of its picture */
++    uint32_t offset;
++} R7430Cursor;
++
+ struct ATIR7430State {
+     PCIDevice parent_obj;
+ 
+@@ -109,87 +241,164 @@
+     uint32_t regs[REGS_SIZE / 4];
+     uint32_t pcie[SPACE_SIZE];
+     uint32_t mc_debug[SPACE_SIZE];
++    uint32_t pcie_port[PORT_SIZE];
++    uint32_t mc_words;              /* of microcode, since the reset */
+ 
++    /* the monitor and the card's end of the AUX channel */
++    qemu_edid_info edid_info;
++    uint8_t edid[256];
++    uint8_t dpcd[DPCD_SIZE];
++    uint8_t edid_at;
++    uint8_t aux_sent[32], aux_reply[32];
++    uint32_t aux_at, aux_status;
++
++    /* the picture */
++    QemuConsole *con;
++    uint32_t colours[256];
++    uint32_t shades[3][256];        /* the same, as the screen has them */
++    R7430Picture shown;
++    R7430Cursor pointer;
++    bool redraw;
++    const char *dark;               /* why there is none, as last logged */
++
+     char *log_name;
+     FILE *log;
+-    bool used;
++    bool used, monitor;
+ 
+     /* the last access to a register that is not modelled, and how often */
+     char unknown[80];
+     uint64_t unknown_again;
+ };
+ 
+-typedef struct Range16 {
+-    uint16_t first, last;
+-} Range16;
++typedef struct Registers {
++    uint32_t first, last;
++} Registers;
+ 
+-/* those that are there: up to the end of ASIC_Init, and a reset */
+-static const Range16 modelled[] = {
++/* those that are there: up to a picture, its end, and a reset */
++static const Registers modelled[] = {
+     { 0x0000, 0x0018 }, { 0x0030, 0x003c }, { 0x0100, 0x0104 },
+     { 0x010c, 0x010c }, { 0x0150, 0x0150 }, { 0x0174, 0x0178 },
+-    { 0x0310, 0x0310 }, { 0x0324, 0x0324 }, { 0x0350, 0x0350 },
+-    { 0x03f0, 0x03f0 }, { 0x04a0, 0x04a0 }, { 0x04c0, 0x04c4 },
+-    { 0x04ec, 0x04ec }, { 0x04f8, 0x04f8 }, { 0x0600, 0x0608 },
+-    { 0x0610, 0x0618 }, { 0x0620, 0x0620 }, { 0x0660, 0x066c },
+-    { 0x0700, 0x0700 }, { 0x0708, 0x0708 }, { 0x0710, 0x0710 },
+-    { 0x071c, 0x0728 }, { 0x0754, 0x075c }, { 0x0770, 0x0770 },
+-    { 0x079c, 0x07a0 }, { 0x07a8, 0x07a8 }, { 0x081c, 0x081c },
+-    { 0x0828, 0x0828 }, { 0x0bd8, 0x0bd8 }, { 0x0be0, 0x0bec },
+-    { 0x0c64, 0x0c68 }, { 0x0c74, 0x0c74 }, { 0x0e50, 0x0e50 },
+-    { 0x1600, 0x1600 }, { 0x1724, 0x1740 }, { 0x17cc, 0x17d0 },
+-    { 0x17dc, 0x17dc }, { 0x2000, 0x2014 }, { 0x201c, 0x2024 },
+-    { 0x20a0, 0x20a0 }, { 0x20ac, 0x20ac }, { 0x20b4, 0x20c0 },
+-    { 0x20ec, 0x20ec }, { 0x20fc, 0x20fc }, { 0x2110, 0x2110 },
+-    { 0x2144, 0x2150 }, { 0x217c, 0x217c }, { 0x218c, 0x218c },
+-    { 0x2198, 0x21a0 }, { 0x21c0, 0x21c0 }, { 0x21fc, 0x21fc },
+-    { 0x2478, 0x2478 }, { 0x253c, 0x253c }, { 0x25c0, 0x25c4 },
+-    { 0x25d4, 0x25d4 }, { 0x25e0, 0x25e4 }, { 0x2614, 0x2614 },
+-    { 0x2620, 0x2620 }, { 0x2628, 0x262c }, { 0x2648, 0x2650 },
+-    { 0x2740, 0x2748 }, { 0x2754, 0x2764 }, { 0x2774, 0x2780 },
+-    { 0x2794, 0x2798 }, { 0x27ac, 0x27b8 }, { 0x27c8, 0x27d0 },
+-    { 0x27d8, 0x27dc }, { 0x27ec, 0x27ec }, { 0x2808, 0x2808 },
+-    { 0x2878, 0x2878 }, { 0x2888, 0x2888 }, { 0x2894, 0x28c4 },
+-    { 0x28d4, 0x28d8 }, { 0x28e8, 0x28f4 }, { 0x28fc, 0x2900 },
+-    { 0x2924, 0x29d4 }, { 0x29dc, 0x29e0 }, { 0x29f8, 0x29f8 },
+-    { 0x2a00, 0x2a10 }, { 0x2a24, 0x2a24 }, { 0x2a2c, 0x2a30 },
+-    { 0x2a44, 0x2a68 }, { 0x2a8c, 0x2aac }, { 0x2adc, 0x2ae0 },
+-    { 0x2b10, 0x2b10 }, { 0x2b30, 0x2b38 }, { 0x2b50, 0x2b54 },
+-    { 0x2b74, 0x2b88 }, { 0x2b9c, 0x2bc8 }, { 0x2bd4, 0x2bd4 },
+-    { 0x2c00, 0x2c04 }, { 0x2f4c, 0x2f4c }, { 0x3370, 0x3370 },
+-    { 0x5308, 0x5308 }, { 0x53f4, 0x53f4 }, { 0x5428, 0x5428 },
+-    { 0x5444, 0x5444 }, { 0x5490, 0x5490 }, { 0x5564, 0x5564 },
+-    { 0x5c1c, 0x5c1c }, { 0x5c64, 0x5c64 }, { 0x5ee8, 0x5ee8 },
+-    { 0x60d0, 0x60ec }, { 0x6120, 0x6120 }, { 0x6220, 0x6228 },
+-    { 0x6270, 0x6278 }, { 0x62c0, 0x62c8 }, { 0x6320, 0x6328 },
+-    { 0x6370, 0x6378 }, { 0x63c0, 0x63c8 }, { 0x6410, 0x6410 },
+-    { 0x641c, 0x641c }, { 0x6428, 0x6430 }, { 0x64b8, 0x64b8 },
+-    { 0x6500, 0x6500 }, { 0x65d0, 0x65d0 }, { 0x65ec, 0x65ec },
+-    { 0x65fc, 0x65fc }, { 0x6790, 0x6790 }, { 0x67cc, 0x67d4 },
+-    { 0x67f4, 0x67f8 }, { 0x69f4, 0x69f4 }, { 0x6a44, 0x6a44 },
+-    { 0x6b00, 0x6b00 }, { 0x6bd8, 0x6bd8 }, { 0x6cc4, 0x6cc4 },
+-    { 0x6ccc, 0x6cd0 }, { 0x6df0, 0x6df0 }, { 0x6e18, 0x6e18 },
+-    { 0x6e70, 0x6e70 }, { 0x6ea4, 0x6ea4 }, { 0x6ed8, 0x6ed8 },
+-    { 0x6ef8, 0x6ef8 }, { 0x6f14, 0x6f14 }, { 0x75f4, 0x75f4 },
+-    { 0x7644, 0x7644 }, { 0x7700, 0x7700 }, { 0x77d8, 0x77d8 },
+-    { 0x78c4, 0x78c4 }, { 0x78cc, 0x78d0 }, { 0x79f0, 0x79f0 },
+-    { 0x7a18, 0x7a18 }, { 0x7a70, 0x7a70 }, { 0x7aa4, 0x7aa4 },
+-    { 0x7ad8, 0x7ad8 }, { 0x7af8, 0x7af8 }, { 0x7b14, 0x7b14 },
+-    { 0x86d8, 0x86d8 },
++    { 0x0200, 0x0204 }, { 0x0300, 0x0300 }, { 0x0310, 0x0310 },
++    { 0x0324, 0x0328 }, { 0x0330, 0x0330 }, { 0x0350, 0x0350 },
++    { 0x0360, 0x0364 }, { 0x0370, 0x0374 }, { 0x0380, 0x0384 },
++    { 0x0390, 0x0394 }, { 0x03f0, 0x03f0 }, { 0x04a0, 0x04a0 },
++    { 0x04c0, 0x04c8 }, { 0x04e0, 0x04e0 }, { 0x04ec, 0x04ec },
++    { 0x04f8, 0x04f8 }, { 0x0500, 0x0508 }, { 0x0518, 0x0518 },
++    { 0x0528, 0x0528 }, { 0x0538, 0x0538 }, { 0x0580, 0x0580 },
++    { 0x0598, 0x0598 }, { 0x0600, 0x0608 }, { 0x0610, 0x0618 },
++    { 0x0620, 0x0620 }, { 0x0660, 0x066c }, { 0x0700, 0x0700 },
++    { 0x0708, 0x0708 }, { 0x0710, 0x0710 }, { 0x071c, 0x0728 },
++    { 0x0754, 0x075c }, { 0x0770, 0x0770 }, { 0x079c, 0x07a0 },
++    { 0x07a8, 0x07a8 }, { 0x081c, 0x081c }, { 0x0828, 0x0828 },
++    { 0x0bd4, 0x0bd8 }, { 0x0be0, 0x0bec }, { 0x0c00, 0x0c00 },
++    { 0x0c64, 0x0c68 }, { 0x0c74, 0x0c7c }, { 0x0ca0, 0x0ca0 },
++    { 0x0cc0, 0x0cc0 }, { 0x0e50, 0x0e50 }, { 0x1024, 0x1024 },
++    { 0x102c, 0x102c }, { 0x1400, 0x1408 }, { 0x1410, 0x1414 },
++    { 0x1430, 0x1454 }, { 0x1478, 0x1478 }, { 0x14b0, 0x14bc },
++    { 0x1518, 0x151c }, { 0x153c, 0x1560 }, { 0x157c, 0x1580 },
++    { 0x15c0, 0x15c0 }, { 0x15d4, 0x15dc }, { 0x1600, 0x1600 },
++    { 0x160c, 0x160c }, { 0x1724, 0x1740 }, { 0x17cc, 0x17d0 },
++    { 0x17dc, 0x17dc }, { 0x2000, 0x2014 }, { 0x201c, 0x203c },
++    { 0x2064, 0x2064 }, { 0x20a0, 0x20a0 }, { 0x20a8, 0x20ac },
++    { 0x20b4, 0x20c0 }, { 0x20ec, 0x20ec }, { 0x20fc, 0x20fc },
++    { 0x2110, 0x2110 }, { 0x2144, 0x2150 }, { 0x217c, 0x217c },
++    { 0x218c, 0x218c }, { 0x2198, 0x21a0 }, { 0x21c0, 0x21c0 },
++    { 0x21fc, 0x21fc }, { 0x240c, 0x240c }, { 0x2478, 0x2478 },
++    { 0x253c, 0x253c }, { 0x25c0, 0x25c4 }, { 0x25d4, 0x25d4 },
++    { 0x25e0, 0x25e4 }, { 0x2614, 0x2614 }, { 0x2620, 0x2620 },
++    { 0x2628, 0x262c }, { 0x2648, 0x2650 }, { 0x2740, 0x2748 },
++    { 0x2754, 0x2764 }, { 0x2774, 0x2780 }, { 0x2794, 0x2798 },
++    { 0x27ac, 0x27b8 }, { 0x27c8, 0x27d0 }, { 0x27d8, 0x27dc },
++    { 0x27ec, 0x27ec }, { 0x2808, 0x2808 }, { 0x2878, 0x2878 },
++    { 0x2888, 0x2888 }, { 0x2894, 0x28cc }, { 0x28d4, 0x28d8 },
++    { 0x28e8, 0x28f4 }, { 0x28fc, 0x2900 }, { 0x2924, 0x29d4 },
++    { 0x29dc, 0x29e0 }, { 0x29f8, 0x29f8 }, { 0x2a00, 0x2a10 },
++    { 0x2a24, 0x2a24 }, { 0x2a2c, 0x2a30 }, { 0x2a44, 0x2a68 },
++    { 0x2a8c, 0x2aac }, { 0x2adc, 0x2ae4 }, { 0x2b10, 0x2b10 },
++    { 0x2b30, 0x2b38 }, { 0x2b50, 0x2b54 }, { 0x2b74, 0x2b88 },
++    { 0x2b9c, 0x2bc8 }, { 0x2bd4, 0x2bd4 }, { 0x2c00, 0x2c04 },
++    { 0x2c14, 0x2c24 }, { 0x2c2c, 0x2c3c }, { 0x2c44, 0x2c54 },
++    { 0x2c5c, 0x2c6c }, { 0x2c74, 0x2c84 }, { 0x2c8c, 0x2c9c },
++    { 0x2ca4, 0x2cb4 }, { 0x2cbc, 0x2ccc }, { 0x2cd4, 0x2ce4 },
++    { 0x2cec, 0x2cfc }, { 0x2d04, 0x2d14 }, { 0x2d1c, 0x2d2c },
++    { 0x2d34, 0x2d44 }, { 0x2d4c, 0x2d5c }, { 0x2d64, 0x2d74 },
++    { 0x2d7c, 0x2d8c }, { 0x2d94, 0x2da4 }, { 0x2dac, 0x2dbc },
++    { 0x2dc4, 0x2dd4 }, { 0x2ddc, 0x2dec }, { 0x2df4, 0x2e04 },
++    { 0x2e0c, 0x2e1c }, { 0x2e24, 0x2e34 }, { 0x2e3c, 0x2e4c },
++    { 0x2e54, 0x2e64 }, { 0x2e6c, 0x2e7c }, { 0x2e84, 0x2e94 },
++    { 0x2e9c, 0x2eac }, { 0x2eb4, 0x2ec4 }, { 0x2ecc, 0x2edc },
++    { 0x2ee4, 0x2ef4 }, { 0x2efc, 0x2f0c }, { 0x2f48, 0x2f50 },
++    { 0x30cc, 0x30cc }, { 0x3370, 0x3370 }, { 0x5308, 0x5308 },
++    { 0x53f4, 0x53f4 }, { 0x5428, 0x5428 }, { 0x5444, 0x5444 },
++    { 0x5480, 0x5480 }, { 0x5490, 0x5490 }, { 0x54a0, 0x54a0 },
++    { 0x5564, 0x5564 }, { 0x55e4, 0x55e8 }, { 0x5bb0, 0x5bb0 },
++    { 0x5bc0, 0x5bc0 }, { 0x5c00, 0x5c24 }, { 0x5c30, 0x5c30 },
++    { 0x5c38, 0x5c38 }, { 0x5c40, 0x5c64 }, { 0x5c70, 0x5c70 },
++    { 0x5ee8, 0x5ee8 }, { 0x5ef0, 0x5ef0 }, { 0x601c, 0x6024 },
++    { 0x60d0, 0x60ec }, { 0x6104, 0x6104 }, { 0x6120, 0x6120 },
++    { 0x6220, 0x6228 }, { 0x6250, 0x6254 }, { 0x625c, 0x6260 },
++    { 0x6268, 0x6268 }, { 0x6270, 0x6278 }, { 0x62c0, 0x62c8 },
++    { 0x6320, 0x6328 }, { 0x6370, 0x6378 }, { 0x63c0, 0x63c8 },
++    { 0x6410, 0x6410 }, { 0x641c, 0x6420 }, { 0x6428, 0x6430 },
++    { 0x646c, 0x646c }, { 0x64b8, 0x64b8 }, { 0x6500, 0x6500 },
++    { 0x6540, 0x6540 }, { 0x6548, 0x654c }, { 0x65bc, 0x65bc },
++    { 0x65d0, 0x65d0 }, { 0x65ec, 0x65ec }, { 0x65fc, 0x661c },
++    { 0x6628, 0x662c }, { 0x6634, 0x6638 }, { 0x6790, 0x6790 },
++    { 0x67cc, 0x67d4 }, { 0x67f4, 0x67f8 }, { 0x6800, 0x6838 },
++    { 0x6840, 0x6848 }, { 0x689c, 0x689c }, { 0x68b4, 0x68b4 },
++    { 0x68c4, 0x68c4 }, { 0x68d4, 0x68d4 }, { 0x68f0, 0x68f0 },
++    { 0x6940, 0x6940 }, { 0x6960, 0x6964 }, { 0x6998, 0x69ac },
++    { 0x69b8, 0x69b8 }, { 0x69e0, 0x69e4 }, { 0x69f0, 0x69f8 },
++    { 0x6a00, 0x6a18 }, { 0x6a44, 0x6a44 }, { 0x6a80, 0x6a80 },
++    { 0x6b00, 0x6b04 }, { 0x6b0c, 0x6b0c }, { 0x6b18, 0x6b1c },
++    { 0x6bd8, 0x6bd8 }, { 0x6cc0, 0x6cd0 }, { 0x6d08, 0x6d0c },
++    { 0x6d14, 0x6d14 }, { 0x6d1c, 0x6d1c }, { 0x6d44, 0x6d44 },
++    { 0x6d50, 0x6d50 }, { 0x6d70, 0x6d7c }, { 0x6df0, 0x6df0 },
++    { 0x6e00, 0x6e0c }, { 0x6e18, 0x6e1c }, { 0x6e34, 0x6e3c },
++    { 0x6e70, 0x6e78 }, { 0x6e8c, 0x6e8c }, { 0x6e98, 0x6e98 },
++    { 0x6ea4, 0x6ea4 }, { 0x6ed4, 0x6ed8 }, { 0x6ef4, 0x6ef8 },
++    { 0x6f14, 0x6f14 }, { 0x6fb4, 0x6fb8 }, { 0x6fc8, 0x6fc8 },
++    { 0x6fe4, 0x6fe4 }, { 0x7000, 0x7000 }, { 0x700c, 0x700c },
++    { 0x7030, 0x7030 }, { 0x7140, 0x7144 }, { 0x720c, 0x720c },
++    { 0x7234, 0x7234 }, { 0x7300, 0x7310 }, { 0x7324, 0x7330 },
++    { 0x7344, 0x7344 }, { 0x7354, 0x7354 }, { 0x7378, 0x7378 },
++    { 0x75f4, 0x75f4 }, { 0x7644, 0x7644 }, { 0x7700, 0x7700 },
++    { 0x770c, 0x770c }, { 0x7718, 0x771c }, { 0x77d8, 0x77d8 },
++    { 0x78c4, 0x78d0 }, { 0x79f0, 0x79f0 }, { 0x7a18, 0x7a18 },
++    { 0x7a70, 0x7a70 }, { 0x7aa4, 0x7aa4 }, { 0x7ad8, 0x7ad8 },
++    { 0x7af8, 0x7af8 }, { 0x7b14, 0x7b14 }, { 0x802c, 0x802c },
++    { 0x86d8, 0x86d8 }, { 0x8708, 0x8708 }, { 0x88d4, 0x88d4 },
++    { 0x897c, 0x897c }, { 0x8984, 0x8984 }, { 0x8a14, 0x8a18 },
++    { 0x8b10, 0x8b10 }, { 0x8b24, 0x8b28 }, { 0x8d88, 0x8d8c },
++    { 0x9030, 0x903c }, { 0x9060, 0x9060 }, { 0x9100, 0x9100 },
++    { 0x9144, 0x9144 }, { 0x9150, 0x9150 }, { 0x9160, 0x91d4 },
++    { 0x92a0, 0x92a4 }, { 0x949c, 0x949c }, { 0x9508, 0x9508 },
++    { 0x9510, 0x9510 }, { 0x9774, 0x9774 }, { 0x9830, 0x9838 },
++    { 0x9868, 0x9868 }, { 0x98f8, 0x98f8 }, { 0x9a10, 0x9a10 },
++    { 0x9a60, 0x9a60 }, { 0xac0c, 0xac14 }, { 0xac54, 0xac54 },
++    { 0xad80, 0xad80 }, { 0xae04, 0xae04 }, { 0xaf04, 0xaf04 },
++    { 0xc164, 0xc164 }, { 0xc1e4, 0xc1e4 }, { 0xc30c, 0xc30c },
++    { 0xc314, 0xc314 }, { 0xc380, 0xc380 }, { 0xc400, 0xc404 },
++    { 0xc424, 0xc424 }, { 0xc478, 0xc47c }, { 0xc488, 0xc488 },
++    { 0xd030, 0xd030 }, { 0xd0b8, 0xd0b8 }, { 0xd0c0, 0xd0c0 },
++    { 0xd830, 0xd830 }, { 0xd8b8, 0xd8b8 }, { 0xd8c0, 0xd8c0 },
++    { 0x28350, 0x28350 }, { 0x28a4c, 0x28a4c },
+ };
+ 
+-static const Range16 modelled_pcie[] = {
+-    { 0x02, 0x02 }, { 0x10, 0x10 }, { 0x21, 0x21 }, { 0x40, 0x40 },
++static const Registers modelled_pcie[] = {
++    { 0x02, 0x02 }, { 0x10, 0x10 }, { 0x1c, 0x1c }, { 0x21, 0x21 },
++    { 0x40, 0x40 },
+ };
+ 
+-static const Range16 modelled_mc_debug[] = {
+-    { 0x000, 0x005 }, { 0x009, 0x00f }, { 0x09f, 0x1fc },
++static const Registers modelled_mc_debug[] = {
++    { 0x000, 0x005 }, { 0x009, 0x00f }, { 0x06f, 0x09a }, { 0x09f, 0x1fc },
+ };
+ 
+ static unsigned long is_modelled[BITS_TO_LONGS(REGS_SIZE / 4)];
+ static unsigned long is_modelled_pcie[BITS_TO_LONGS(SPACE_SIZE)];
+ static unsigned long is_modelled_mc_debug[BITS_TO_LONGS(SPACE_SIZE)];
+ 
+-static void mark(unsigned long *map, const Range16 *r, size_t n, int step)
++static void mark(unsigned long *map, const Registers *r, size_t n, int step)
+ {
+     for (; n--; r++) {
+         bitmap_set(map, r->first / step, (r->last - r->first) / step + 1);
+@@ -268,6 +477,11 @@
+         *at = ~0;
+         return index < SPACE_SIZE && test_bit(index, is_modelled_pcie) ?
+                &s->pcie[index] : NULL;
++    case PCIE_PORT_DATA:
++        index = s->regs[PCIE_PORT_INDEX / 4];
++        snprintf(name, size, "0x%04X[0x%04X]", addr, index);
++        *at = ~0;
++        return index < PORT_SIZE ? &s->pcie_port[index] : NULL;
+     case MC_SEQ_IO_DEBUG_DATA:
+         index = s->regs[MC_SEQ_IO_DEBUG_INDEX / 4];
+         snprintf(name, size, "0x%04X[0x%04X]", addr, index);
+@@ -281,6 +495,145 @@
+     return test_bit(addr / 4, is_modelled) ? &s->regs[addr / 4] : NULL;
+ }
+ 
++/* ---- the monitor ---- */
++
++/* every lane that is used and no other has these bits */
++static void lanes_say(ATIR7430State *s, uint8_t bits)
++{
++    int i, lanes = s->dpcd[DPCD_LANE_COUNT_SET] & 0x1f;
++
++    s->dpcd[DPCD_LANE0_1_STATUS] = s->dpcd[DPCD_LANE0_1_STATUS + 1] = 0;
++    for (i = 0; i < lanes && i < 4; i++) {
++        s->dpcd[DPCD_LANE0_1_STATUS + i / 2] |= bits << (i & 1) * 4;
++    }
++}
++
++static bool link_is_trained(ATIR7430State *s)
++{
++    int lanes = s->dpcd[DPCD_LANE_COUNT_SET] & 0x1f;
++    uint32_t want = lanes == 4 ? 0x7777 : lanes == 2 ? 0x77 : 0x7;
++
++    return s->monitor && lanes && lduw_le_p(s->dpcd + DPCD_LANE0_1_STATUS) ==
++           want && (s->dpcd[DPCD_LANE_ALIGN] & 1) &&
++           !(s->dpcd[DPCD_TRAINING_PATTERN_SET] & 3);
++}
++
++/* the link is trained at the first try, at a rate and width it can have */
++static void dpcd_write(ATIR7430State *s, uint32_t address, uint8_t value)
++{
++    int lanes;
++
++    if (address < DPCD_CAPS_END || address >= DPCD_SIZE ||
++        (address >= DPCD_SINK_COUNT && address < DPCD_SINK_COUNT + 0x10)) {
++        return;
++    }
++    s->dpcd[address] = value;
++    lanes = s->dpcd[DPCD_LANE_COUNT_SET] & 0x1f;
++    switch (address) {
++    case DPCD_LINK_BW_SET:
++    case DPCD_LANE_COUNT_SET:
++        lanes_say(s, 0);
++        s->dpcd[DPCD_LANE_ALIGN] = 0;
++        break;
++    case DPCD_TRAINING_PATTERN_SET:
++        if (!s->dpcd[DPCD_LINK_BW_SET] ||
++            s->dpcd[DPCD_LINK_BW_SET] > s->dpcd[DPCD_MAX_LINK_RATE] ||
++            lanes > (s->dpcd[DPCD_MAX_LANE_COUNT] & 0x1f)) {
++            break;
++        }
++        if ((value & 3) == 1) {
++            lanes_say(s, 1);
++            s->dpcd[DPCD_LANE_ALIGN] = 0;
++        } else if ((value & 3) && (s->dpcd[DPCD_LANE0_1_STATUS] & 1)) {
++            lanes_say(s, 7);
++            s->dpcd[DPCD_LANE_ALIGN] = 1;
++        }
++        break;
++    }
++}
++
++static void monitor_on(ATIR7430State *s)
++{
++    memset(s->dpcd, 0, sizeof(s->dpcd));
++    s->dpcd[DPCD_REV] = 0x11;
++    s->dpcd[DPCD_MAX_LINK_RATE] = 0x0a;         /* 2.7 GHz */
++    s->dpcd[DPCD_MAX_LANE_COUNT] = 0x84;        /* 4, enhanced framing */
++    s->dpcd[DPCD_MAX_DOWNSPREAD] = 0x01;
++    s->dpcd[DPCD_CODING] = 0x01;                /* 8b/10b */
++    s->dpcd[DPCD_SINK_COUNT] = 1;
++    s->dpcd[DPCD_SET_POWER] = 1;
++    s->edid_at = 0;
++}
++
++/*
++ * One transaction: a head of 4 bytes (request and address, length - 1), of
++ * which 3 are sent for an address alone, then what is to be written. The
++ * answer begins with a byte that is 0 for an acknowledgement.
++ */
++static void aux_go(ATIR7430State *s)
++{
++    uint8_t *sent = s->aux_sent;
++    int request = sent[0] >> 4, sending, i, n, bytes = 1;
++    uint32_t address = (sent[0] & 15) << 16 | sent[1] << 8 | sent[2];
++    char name[48];
++
++    if (!s->monitor) {
++        s->aux_status = AUX_SW_DONE | AUX_SW_RX_TIMEOUT;
++        log_line(s, "monitor", "none answers", 0);
++        return;
++    }
++    sending = extract32(s->regs[DP_AUX1_AUX_SW_CONTROL / 4], 16, 5);
++    n = sending < 4 ? 0 : MIN(sent[3] + 1, 16);
++    memset(s->aux_reply, 0, sizeof(s->aux_reply));
++    snprintf(name, sizeof(name), "request %X, address 0x%05X, %d bytes",
++             request, address, n);
++    log_line(s, "monitor", name, n && !(request & 1) ? sent[4] : 0);
++    switch (request & 0xb) {
++    case 0x9:                                   /* DPCD read */
++        for (i = 0; i < n; i++, address++) {
++            s->aux_reply[bytes++] = address < DPCD_SIZE ? s->dpcd[address] : 0;
++        }
++        break;
++    case 0x8:                                   /* DPCD write */
++        for (i = 0; i < n; i++, address++) {
++            dpcd_write(s, address, sent[4 + i]);
++        }
++        break;
++    case 0x1:                                   /* I2C read */
++    case 0x0:                                   /* I2C write */
++        if (address != 0x50) {
++            s->aux_reply[0] = 0x40;             /* nobody has this address */
++            break;
++        }
++        for (i = 0; i < n; i++) {
++            if (request & 1) {
++                s->aux_reply[bytes++] = s->edid[s->edid_at++];
++            } else {
++                s->edid_at = sent[4 + i];
++            }
++        }
++        break;
++    }
++    s->aux_status = AUX_SW_DONE | bytes << 24;
++}
++
++/* ---- time: one controller, whose pictures come while it runs ---- */
++
++static uint32_t frame_count(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / FRAME_NS & 0xffffff;
++}
++
++static bool in_vertical_blank(ATIR7430State *s)
++{
++    uint32_t total = extract32(s->regs[CRTC_V_TOTAL / 4], 0, 13) + 1;
++    uint32_t blank = s->regs[CRTC_V_BLANK_START_END / 4];
++    uint32_t line = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) % FRAME_NS * total /
++                    FRAME_NS;
++
++    return line < extract32(blank, 16, 13) || line >= extract32(blank, 0, 13);
++}
++
+ /* the bits in which the card says how far it is with what it was told */
+ static uint32_t card_says(ATIR7430State *s, uint32_t addr, uint32_t value)
+ {
+@@ -299,6 +652,57 @@
+             value |= MPLL_CHG_STATUS;
+         }
+         break;
++    case MC_SEQ_TRAIN_WAKEUP_CNTL:
++        /* the microcode runs, and has trained the memory at once */
++        if ((s->regs[MC_SEQ_SUP_CNTL / 4] & MC_SEQ_RUN) && s->mc_words) {
++            value |= MC_TRAIN_DONE;
++        }
++        break;
++    case DCCG_PLL0_PLL_CNTL:
++    case DCCG_PLL1_PLL_CNTL:
++        value &= ~(PLL_CALIB_DONE | PLL_LOCKED);
++        if (!(value & PLL_RESET)) {
++            value |= PLL_CALIB_DONE | PLL_LOCKED;
++        }
++        break;
++    case PIPE0_DMIF_BUFFER_CONTROL:
++    case PIPE1_DMIF_BUFFER_CONTROL:
++        value |= DMIF_BUFFERS_ALLOCATION_COMPLETED;
++        break;
++    case DC_HPD1_INT_STATUS:
++        value &= ~DC_HPD1_SENSE;
++        if (s->monitor && (s->regs[DC_HPD1_CONTROL / 4] & DC_HPD1_EN)) {
++            value |= DC_HPD1_SENSE;
++        }
++        break;
++    case DC_GPIO_HPD_Y:
++        value = s->monitor ? DC_GPIO_HPD1_Y : 0;
++        break;
++    case DP_AUX1_AUX_SW_STATUS:
++        value = s->aux_status;
++        break;
++    case DP_AUX1_AUX_SW_DATA:
++        value = s->aux_at << 16 | s->aux_reply[s->aux_at] << 8 |
++                AUX_SW_DATA_READ;
++        s->aux_at = (s->aux_at + 1) & 31;
++        break;
++    case DC_LUT_30_COLOR:
++        value = s->colours[s->regs[DC_LUT_RW_INDEX / 4] & 255];
++        s->regs[DC_LUT_RW_INDEX / 4] = (s->regs[DC_LUT_RW_INDEX / 4] + 1) & 255;
++        break;
++    case CRTC_CONTROL:
++        value &= ~CRTC_CURRENT_MASTER_EN_STATE;
++        if (value & CRTC_MASTER_EN) {
++            value |= CRTC_CURRENT_MASTER_EN_STATE;
++        }
++        break;
++    case CRTC_STATUS:
++        value = (s->regs[CRTC_CONTROL / 4] & CRTC_MASTER_EN) &&
++                in_vertical_blank(s) ? CRTC_V_BLANK : 0;
++        break;
++    case CRTC_STATUS_FRAME_COUNT:
++        value = s->regs[CRTC_CONTROL / 4] & CRTC_MASTER_EN ? frame_count() : 0;
++        break;
+     }
+     return value;
+ }
+@@ -346,7 +750,40 @@
+     switch (at) {
+     case CG_SPLL_STATUS:
+     case GENERIC_I2C_STATUS:
++    case DC_HPD1_INT_STATUS:
++    case DC_GPIO_HPD_Y:
++    case DP_AUX1_AUX_SW_STATUS:
++    case CRTC_STATUS:
++    case CRTC_STATUS_FRAME_COUNT:
+         return;                         /* the card's to say */
++    case MC_SEQ_SUP_PGM:
++        s->mc_words++;
++        break;
++    case DP_AUX1_AUX_SW_DATA:
++        if (value & AUX_SW_NEW_INDEX) {
++            s->aux_at = extract32(value, 16, 5);
++        }
++        if (!(value & AUX_SW_DATA_READ)) {
++            s->aux_sent[s->aux_at] = value >> 8;
++            s->aux_at = (s->aux_at + 1) & 31;
++        }
++        break;
++    case DP_AUX1_AUX_INTERRUPT_CONTROL:
++        if (value & AUX_SW_DONE_ACK) {
++            s->aux_status = 0;
++        }
++        break;
++    case DP_AUX1_AUX_SW_CONTROL:
++        *word = value & ~AUX_SW_GO;     /* over at once */
++        if (value & AUX_SW_GO) {
++            aux_go(s);
++        }
++        return;
++    case DC_LUT_30_COLOR:
++        s->colours[s->regs[DC_LUT_RW_INDEX / 4] & 255] = value;
++        s->regs[DC_LUT_RW_INDEX / 4] = (s->regs[DC_LUT_RW_INDEX / 4] + 1) & 255;
++        s->redraw = true;
++        break;
+     case PLL_COMMAND:
+         value &= ~PLL_COMMAND_BUSY;     /* done at once */
+         break;
+@@ -378,9 +815,318 @@
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->pcie, 0, sizeof(s->pcie));
+     memset(s->mc_debug, 0, sizeof(s->mc_debug));
++    memset(s->pcie_port, 0, sizeof(s->pcie_port));
++    memset(s->colours, 0, sizeof(s->colours));
++    s->mc_words = 0;
++    s->aux_at = s->aux_status = 0;
+     s->regs[CP_ME_CNTL / 4] = CP_ME_CNTL_HALTED;
++}
++
++/* ---- the picture ---- */
++
++/* where a card's address lies in the video memory, ~0 when BAR 0 has it not */
++static uint32_t vram_offset(ATIR7430State *s, uint32_t high, uint32_t low,
++                            uint64_t size)
++{
++    uint64_t base = (uint64_t)extract32(s->regs[MC_VM_FB_LOCATION / 4], 0, 16)
++                    << 24;
++    uint64_t address = (uint64_t)high << 32 | low;
++
++    if (address < base || address - base + size > APERTURE_SIZE) {
++        return ~0;
++    }
++    return address - base;
++}
++
++/* what the monitor gets; NULL, or the first thing that keeps it dark */
++static const char *picture(ATIR7430State *s, R7430Picture *p)
++{
++    uint32_t *r = s->regs;
++    uint32_t h = r[CRTC_H_BLANK_START_END / 4];
++    uint32_t v = r[CRTC_V_BLANK_START_END / 4];
++    uint32_t control = r[GRPH_CONTROL / 4], lanes;
++
++    memset(p, 0, sizeof(*p));
++    if (!s->monitor) {
++        return "there is no monitor";
++    }
++    if (!(r[CRTC_CONTROL / 4] & CRTC_MASTER_EN)) {
++        return "the controller is off";
++    }
++    if (r[CRTC_BLANK_CONTROL / 4] & CRTC_BLANK_DATA_EN) {
++        return "the controller is blanked";
++    }
++    if (r[DIG_FE_CNTL / 4] & DIG_SOURCE_SELECT) {
++        return "the encoder takes another controller";
++    }
++    if (!(r[DIG_BE_EN_CNTL / 4] & DIG_ENABLE) ||
++        !(r[DIG_BE_CNTL / 4] & DIG_FE0_SELECTED)) {
++        return "the transmitter is off or has no encoder";
++    }
++    if (!link_is_trained(s)) {
++        return "the link is not trained";
++    }
++    lanes = (1 << (s->dpcd[DPCD_LANE_COUNT_SET] & 7)) - 1;
++    if ((r[DIG_LANE_ENABLE / 4] & lanes) != lanes) {
++        return "lanes of the link are off";
++    }
++    if (s->dpcd[DPCD_SET_POWER] != 1) {
++        return "the monitor is asleep";
++    }
++    if (!(r[DP_VID_STREAM_CNTL / 4] & DP_VID_STREAM_ENABLE)) {
++        return "the stream is off";
++    }
++    if (!(r[GRPH_ENABLE / 4] & 1)) {
++        return "the controller shows no surface";
++    }
++    p->width = extract32(h, 0, 13) - extract32(h, 16, 13);
++    p->height = extract32(v, 0, 13) - extract32(v, 16, 13);
++    if (p->width < 64 || p->width > 8192 || p->height < 64 ||
++        p->height > 8192) {
++        return "the timing leaves no picture";
++    }
++    if (r[VIEWPORT_START / 4] ||
++        r[VIEWPORT_SIZE / 4] != (p->width << 16 | ROUND_UP(p->height, 2))) {
++        return "the picture has another size, and scaling is not modelled";
++    }
++    switch (control & (GRPH_DEPTH | GRPH_FORMAT)) {
++    case 0x000:                         /* 8 bits, an index */
++        p->bits = 8;
++        break;
++    case 0x001:                         /* ARGB1555 */
++        p->bits = 16;
++        break;
++    case 0x002:                         /* ARGB8888 */
++        p->bits = 32;
++        break;
++    default:
++        return "a form of pixels that is not modelled";
++    }
++    if ((control & ~(GRPH_DEPTH | GRPH_FORMAT)) ||
++        r[GRPH_SWAP_CNTL / 4] > 2) {
++        return "tiles or a swap of bytes that is not modelled";
++    }
++    p->swap = r[GRPH_SWAP_CNTL / 4];
++    p->table = !(r[INPUT_GAMMA_CONTROL / 4] & GRPH_INPUT_GAMMA_MODE);
++    p->stride = extract32(r[GRPH_PITCH / 4], 0, 14) * (p->bits / 8);
++    if (p->stride < p->width * (p->bits / 8)) {
++        return "a row is longer than its pitch";
++    }
++    p->offset = vram_offset(s, r[GRPH_PRIMARY_SURFACE_ADDRESS_HIGH / 4],
++                            r[GRPH_PRIMARY_SURFACE_ADDRESS / 4],
++                            (uint64_t)p->stride * p->height);
++    if (p->offset == ~0) {
++        return "the surface is not in the memory that is modelled";
++    }
++    return NULL;
++}
++
++static void pointer(ATIR7430State *s, R7430Cursor *c)
++{
++    uint32_t *r = s->regs;
++
++    memset(c, 0, sizeof(*c));
++    if ((r[CUR_CONTROL / 4] & (CURSOR_EN | CURSOR_MODE)) !=
++        (CURSOR_EN | CURSOR_24_8_PRE_MULT)) {
++        return;
++    }
++    c->offset = vram_offset(s, r[CUR_SURFACE_ADDRESS_HIGH / 4],
++                            r[CUR_SURFACE_ADDRESS / 4],
++                            CURSOR_SIDE * CURSOR_SIDE * 4);
++    c->x = extract32(r[CUR_POSITION / 4], 16, 14);
++    c->y = extract32(r[CUR_POSITION / 4], 0, 14);
++    c->skip_x = extract32(r[CUR_HOT_SPOT / 4], 16, 6);
++    c->skip_y = extract32(r[CUR_HOT_SPOT / 4], 0, 6);
++    c->width = extract32(r[CUR_SIZE / 4], 16, 6) + 1 - c->skip_x;
++    c->height = extract32(r[CUR_SIZE / 4], 0, 6) + 1 - c->skip_y;
++    c->on = c->offset != ~0 && c->width > 0 && c->height > 0;
+ }
+ 
++/* one word of the surface as the card has it after its swap of bytes */
++static inline uint32_t surface_word(const uint8_t *from, uint32_t swap)
++{
++    uint32_t v = ldl_le_p(from);
++
++    switch (swap) {
++    case 1:                             /* 8 in 16 */
++        return (v & 0x00ff00ff) << 8 | (v >> 8 & 0x00ff00ff);
++    case 2:                             /* 8 in 32 */
++        return bswap32(v);
++    }
++    return v;
++}
++
++static void draw_line(ATIR7430State *s, const R7430Picture *p, uint32_t y,
++                      uint32_t *to)
++{
++    const uint8_t *from = memory_region_get_ram_ptr(&s->aperture);
++    const uint32_t *red = s->shades[0], *green = s->shades[1];
++    const uint32_t *blue = s->shades[2];
++    uint32_t x, i, v = 0, pixel;
++
++    from += p->offset + p->stride * y;
++    for (x = 0; x < p->width; x++) {
++        i = x & (32 / p->bits - 1);
++        if (!i) {
++            v = surface_word(from + x * (p->bits / 8), p->swap);
++        }
++        switch (p->bits) {
++        case 8:
++            pixel = (v >> i * 8 & 255) * 0x010101;
++            break;
++        case 16:
++            pixel = v >> i * 16;
++            pixel = rgb_to_pixel32((pixel >> 7 & 0xf8) | (pixel >> 12 & 7),
++                                   (pixel >> 2 & 0xf8) | (pixel >> 7 & 7),
++                                   (pixel << 3 & 0xf8) | (pixel >> 2 & 7));
++            break;
++        default:
++            pixel = v;
++            break;
++        }
++        if (p->table) {
++            pixel = red[pixel >> 16 & 255] | green[pixel >> 8 & 255] |
++                    blue[pixel & 255];
++        }
++        to[x] = pixel & 0xffffff;
++    }
++}
++
++/* the cursor's words are little-endian, their colours multiplied already */
++static void draw_pointer(ATIR7430State *s, const R7430Picture *p, uint32_t y,
++                         uint32_t *to)
++{
++    const R7430Cursor *c = &s->pointer;
++    const uint8_t *from = memory_region_get_ram_ptr(&s->aperture);
++    int x, i;
++
++    if (!c->on || y < c->y || y >= c->y + c->height) {
++        return;
++    }
++    from += c->offset + ((y - c->y + c->skip_y) * CURSOR_SIDE + c->skip_x) * 4;
++    for (x = 0; x < c->width && c->x + x < p->width; x++) {
++        uint32_t v = ldl_le_p(from + x * 4), under = to[c->x + x], sum = 0;
++        uint32_t through = 255 - (v >> 24);
++
++        for (i = 0; i < 24; i += 8) {
++            sum |= MIN((v >> i & 255) + (under >> i & 255) * through / 255,
++                       255) << i;
++        }
++        to[c->x + x] = sum;
++    }
++}
++
++static bool ati_r7_430_update(void *opaque)
++{
++    ATIR7430State *s = opaque;
++    R7430Picture p;
++    R7430Cursor c;
++    DirtyBitmapSnapshot *snap;
++    DisplaySurface *surface;
++    const char *dark = picture(s, &p);
++    char name[80];
++    bool all = s->redraw;
++    int i, first = -1;
++    uint32_t y;
++
++    if (dark) {
++        if (dark != s->dark) {
++            snprintf(name, sizeof(name), "none: %s", dark);
++            log_line(s, "picture", name, 0);
++            s->dark = dark;
++        }
++        if (s->shown.width) {
++            memset(&s->shown, 0, sizeof(s->shown));
++            qemu_console_set_surface(s->con, NULL);
++        }
++        return true;
++    }
++    if (memcmp(&p, &s->shown, sizeof(p))) {
++        snprintf(name, sizeof(name), "%ux%u, %u bits, a row %u bytes, swap %u",
++                 p.width, p.height, p.bits, p.stride, p.swap);
++        log_line(s, "picture", name, p.offset);
++        s->dark = NULL;
++        if (p.width != s->shown.width || p.height != s->shown.height) {
++            qemu_console_set_surface(s->con,
++                                     qemu_create_displaysurface(p.width,
++                                                                p.height));
++        }
++        s->shown = p;
++        all = true;
++    }
++    if (all) {
++        for (i = 0; i < 256; i++) {
++            s->shades[0][i] = extract32(s->colours[i], 22, 8) << 16;
++            s->shades[1][i] = extract32(s->colours[i], 12, 8) << 8;
++            s->shades[2][i] = extract32(s->colours[i], 2, 8);
++        }
++        s->redraw = false;
++    }
++
++    /* the rows the pointer leaves and comes to are drawn too */
++    pointer(s, &c);
++    if (c.on) {
++        snap = memory_region_snapshot_and_clear_dirty(&s->aperture, c.offset,
++                                                      CURSOR_SIDE *
++                                                      CURSOR_SIDE * 4,
++                                                      DIRTY_MEMORY_VGA);
++        if (memory_region_snapshot_get_dirty(&s->aperture, snap, c.offset,
++                                             CURSOR_SIDE * CURSOR_SIDE * 4)) {
++            s->pointer.offset = ~0;     /* another picture: drawn anew */
++        }
++        g_free(snap);
++    }
++    i = memcmp(&c, &s->pointer, sizeof(c));
++
++    surface = qemu_console_surface(s->con);
++    snap = memory_region_snapshot_and_clear_dirty(&s->aperture, p.offset,
++                                                  (uint64_t)p.stride *
++                                                  p.height, DIRTY_MEMORY_VGA);
++    for (y = 0; y <= p.height; y++) {
++        bool draw = y < p.height &&
++            (all || memory_region_snapshot_get_dirty(&s->aperture, snap,
++                                                     p.offset + p.stride * y,
++                                                     p.stride) ||
++             (i && ((c.on && y >= c.y && y < c.y + c.height) ||
++                    (s->pointer.on && y >= s->pointer.y &&
++                     y < s->pointer.y + s->pointer.height))));
++
++        if (draw && first < 0) {
++            first = y;
++        } else if (!draw && first >= 0) {
++            R7430Cursor before = s->pointer;
++            uint32_t row;
++
++            s->pointer = c;
++            for (row = first; row < y; row++) {
++                uint32_t *to = (uint32_t *)(surface_data(surface) +
++                                            surface_stride(surface) * row);
++
++                draw_line(s, &p, row, to);
++                draw_pointer(s, &p, row, to);
++            }
++            s->pointer = before;
++            qemu_console_update(s->con, 0, first, p.width, y - first);
++            first = -1;
++        }
++    }
++    s->pointer = c;
++    g_free(snap);
++    return true;
++}
++
++static void ati_r7_430_invalidate(void *opaque)
++{
++    ATIR7430State *s = opaque;
++
++    s->redraw = true;
++}
++
++static const GraphicHwOps ati_r7_430_gfx_ops = {
++    .invalidate = ati_r7_430_invalidate,
++    .gfx_update = ati_r7_430_update,
++};
++
+ /* ---- the device ---- */
+ 
+ static void ati_r7_430_reset(DeviceState *dev)
+@@ -394,6 +1140,8 @@
+         s->regs[MC_VM_FB_LOCATION / 4] = 0xf47ff400;
+         s->regs[CP_ME_CNTL / 4] = 0;
+     }
++    monitor_on(s);
++    s->redraw = true;
+     log_line(s, "reset", "bus", 0);
+ }
+ 
+@@ -443,6 +1191,11 @@
+     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_TYPE_64 |
+                      PCI_BASE_ADDRESS_MEM_PREFETCH, &s->aperture);
+     pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_TYPE_64, &s->mmio);
++    memory_region_set_log(&s->aperture, true, DIRTY_MEMORY_VGA);
++    if (!s->edid_info.refresh_rate) {
++        s->edid_info.refresh_rate = 60000;
++    }
++    qemu_edid_generate(s->edid, sizeof(s->edid), &s->edid_info);
+     if (s->log_name) {
+         s->log = fopen(s->log_name, "w");
+         if (!s->log) {
+@@ -451,6 +1204,8 @@
+         }
+         setvbuf(s->log, NULL, _IOLBF, 0);
+     }
++    s->con = qemu_graphic_console_create(DEVICE(dev), 0, &ati_r7_430_gfx_ops,
++                                         s);
+     return;
+ 
+ fail:
+@@ -461,6 +1216,7 @@
+ {
+     ATIR7430State *s = ATI_R7_430(dev);
+ 
++    qemu_graphic_console_close(s->con);
+     unknown_repeated(s);
+     if (s->log) {
+         fclose(s->log);
+@@ -471,13 +1227,22 @@
+ 
+ static const VMStateDescription vmstate_ati_r7_430 = {
+     .name = TYPE_ATI_R7_430,
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .fields = (const VMStateField[]) {
+         VMSTATE_PCI_DEVICE(parent_obj, ATIR7430State),
+         VMSTATE_UINT32_ARRAY(regs, ATIR7430State, REGS_SIZE / 4),
+         VMSTATE_UINT32_ARRAY(pcie, ATIR7430State, SPACE_SIZE),
+         VMSTATE_UINT32_ARRAY(mc_debug, ATIR7430State, SPACE_SIZE),
++        VMSTATE_UINT32_ARRAY(pcie_port, ATIR7430State, PORT_SIZE),
++        VMSTATE_UINT32(mc_words, ATIR7430State),
++        VMSTATE_UINT8_ARRAY(dpcd, ATIR7430State, DPCD_SIZE),
++        VMSTATE_UINT8(edid_at, ATIR7430State),
++        VMSTATE_UINT8_ARRAY(aux_sent, ATIR7430State, 32),
++        VMSTATE_UINT8_ARRAY(aux_reply, ATIR7430State, 32),
++        VMSTATE_UINT32(aux_at, ATIR7430State),
++        VMSTATE_UINT32(aux_status, ATIR7430State),
++        VMSTATE_UINT32_ARRAY(colours, ATIR7430State, 256),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -485,6 +1250,8 @@
+ static const Property ati_r7_430_properties[] = {
+     DEFINE_PROP_STRING("log", ATIR7430State, log_name),
+     DEFINE_PROP_BOOL("used", ATIR7430State, used, false),
++    DEFINE_PROP_BOOL("monitor", ATIR7430State, monitor, true),
++    DEFINE_EDID_PROPERTIES(ATIR7430State, edid_info),
+ };
+ 
+ static void ati_r7_430_init(Object *obj)
+@@ -511,7 +1278,7 @@
+     k->realize = ati_r7_430_realize;
+     k->exit = ati_r7_430_exit;
+     k->config_write = ati_r7_430_config_write;
+-    dc->desc = "AMD Radeon R7 430 (Oland), up to its posting";
++    dc->desc = "AMD Radeon R7 430 (Oland), up to its first picture";
+     dc->vmsd = &vmstate_ati_r7_430;
+     device_class_set_legacy_reset(dc, ati_r7_430_reset);
+     device_class_set_props(dc, ati_r7_430_properties);

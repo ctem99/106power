@@ -38,7 +38,7 @@ if(P18_TRANSLATOR)
 
   # The engine's version, by which it knows the kept files it made: the sum of its sources and of LLVM's version
   file(GLOB versioned RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS CMakeLists.txt *.h *.cpp decode/*.* lift/*.* routines/*.*
-    runtime/*.* elf/*.* cache/*.*)
+    runtime/*.* elf/*.* cache/*.* jit/*.*)
   set(version "LLVM ${LLVM_PACKAGE_VERSION}\n")
   foreach(source ${versioned})
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${source})
@@ -78,9 +78,10 @@ constexpr unsigned char engine_version[32] = {@version@};
   file(GLOB routines CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/routines/*.cpp)
   p18_bitcode(routines "" ${routines})
 
-  # The runtime as an object for each byte order, with what it uses of the routines: runtime-big.o, runtime-little.o. Linked
-  # without a program it is p18-run-big and p18-run-little (cache/open.cpp).
-  file(GLOB runtimes CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.cpp)
+  # The runtime, with the JIT, as an object for each byte order, with what it uses of the routines: runtime-big.o,
+  # runtime-little.o. Linked without a program it is p18-run-big and p18-run-little (cache/open.cpp).
+  file(GLOB runtimes CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/jit/*.cpp)
+  list(APPEND runtimes ${CMAKE_CURRENT_SOURCE_DIR}/decode/decode.cpp)
   p18_bitcode(runtime "" ${runtimes} ${CMAKE_CURRENT_SOURCE_DIR}/cache/open.cpp ${CMAKE_CURRENT_SOURCE_DIR}/cache/sha256.cpp)
   find_program(P18_LINKER NAMES powerpc64-linux-gnu-ld powerpc64le-linux-gnu-ld DOC "GNU ld with elf64ppc and elf64lppc")
   file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/program.h base REGEX "engine_base = 0x")

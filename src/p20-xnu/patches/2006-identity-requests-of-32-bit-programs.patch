@@ -1,14 +1,14 @@
-The kernel's questions to DirectoryService in the form that PowerPC's DirectoryService has.
-What a user's or a group's name, number and GUID have to do with each other, and who is in which group, the kernel asks a thread
-of DirectoryService, by identitysvc(). 1504 has four fields more in the middle of the question, at el_info_pid: 232 bytes and not 216.
-DirectoryService of 10.5, of 10A96 and of 10A190 has the 216. It read each value from the wrong place, answered in the same way, and
-the kernel wrote 16 bytes behind its buffer: 10A190's, which is built with a guard behind such buffers, ended with "stack
-overflow" whenever that thread did, and no login was answered until the next one was up. A 32-bit program now has the form without
-the four fields; a 64-bit one has the present form.
+Identity requests to DirectoryService in the form of its PowerPC versions.
+The kernel obtains the relations between user, group, GUID and SID, and group membership, from a thread of DirectoryService through
+identitysvc(). struct kauth_identity_extlookup has four more fields in its middle in xnu-1504, from el_info_pid on: 232 bytes instead of
+216. DirectoryService of 10.5, 10A96 and 10A190 uses the form of 216 bytes. Every field after el_flags was therefore at a wrong offset in
+both directions, and the kernel wrote 16 bytes beyond the buffer. In 10A190, which is compiled with a stack protector,
+DirectoryService ended with "stack overflow" at each end of the thread, and no login was possible until its restart. A 32-bit
+program now receives and sends the form without the four fields, a 64-bit program the present form.
 
 --- a/bsd/kern/kern_credential.c
 +++ b/bsd/kern/kern_credential.c
-@@ -536,6 +536,56 @@
+@@ -536,6 +536,55 @@
  	}
  
  	return(0);
@@ -19,13 +19,12 @@ the four fields; a 64-bit one has the present form.
 + * kauth_extlookup_copyout, kauth_extlookup_copyin
 + *
 + * Description:	Copy a request to the user space identity resolver, or its
-+ *		answer.
++ *		result back.
 + *
-+ * Notes:	Every DirectoryService there is for PowerPC, of 10.5 and of
-+ *		the builds of 10.6, is a 32-bit program and has the structure
-+ *		as it was before the el_info fields came into its middle.
-+ *		With those it would find each value behind them in the wrong
-+ *		place, and its buffer is that much too short.
++ * Notes:	DirectoryService for PowerPC, of 10.5 and of the builds of
++ *		10.6, is a 32-bit program and uses the structure without the
++ *		el_info fields.  With these fields every later field would
++ *		be at a wrong offset, and the buffer 16 bytes too short.
 + */
 +#define	KAUTH_EXTLOOKUP_INFO	offsetof(struct kauth_identity_extlookup, el_info_pid)
 +#define	KAUTH_EXTLOOKUP_VALUES	offsetof(struct kauth_identity_extlookup, el_uid)
@@ -65,7 +64,7 @@ the four fields; a 64-bit one has the present form.
  }
  
  
-@@ -625,7 +675,7 @@
+@@ -625,7 +674,7 @@
  	 */
  	workp = TAILQ_FIRST(&kauth_resolver_unsubmitted);
  
@@ -74,7 +73,7 @@ the four fields; a 64-bit one has the present form.
  		KAUTH_DEBUG("RESOLVER - error submitting work to resolve");
  		goto out;
  	}
-@@ -706,7 +756,7 @@
+@@ -706,7 +755,7 @@
  	struct kauth_resolver_work *killp;
  	int error, result;
  

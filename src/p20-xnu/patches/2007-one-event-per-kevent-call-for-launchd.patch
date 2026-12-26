@@ -1,0 +1,28 @@
+One event per kevent call for launchd.
+launchd of 10.5.8 and of the PowerPC builds of 10.6 reads up to 100 events in one call and then calls, for each event, the function at the
+start of the job in its udata field. When an earlier event of the same call has caused the job to be removed and freed, a later event
+refers to freed memory. During a shutdown many jobs end together with their timers, and launchd ended in some shutdowns with an illegal
+instruction (10A96: event 32 of the call, a timer of a removed job). Its signal handler then restarts the machine instead of halting
+it. An event that is still in the queue is removed with EV_DELETE when the job is removed. The initial process therefore receives one
+event per call.
+
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1318,6 +1318,17 @@
+ 		nchanges--;
+ 	}
+ 
++#if defined(__ppc__)
++	/*
++	 * launchd of 10.5.8 and of the builds of 10.6 reads up to 100 events
++	 * per call and does not check whether an earlier one has caused the
++	 * job of a later one to be freed.  With one event per call, the
++	 * EV_DELETE of a removed job takes effect before the next event.
++	 */
++	if (p == initproc && nevents > 1)
++		nevents = 1;
++#endif
++
+ 	/* store the continuation/completion data in the uthread */
+ 	ut = (uthread_t)get_bsdthread_info(current_thread());
+ 	cont_args = &ut->uu_kevent.ss_kevent;

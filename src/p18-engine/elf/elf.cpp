@@ -16,6 +16,8 @@ const elf_segment *elf_program::code_at(u64 address) const {
     return nullptr;
 }
 
+u64 rights_of(const elf_segment &s) { return (s.write ? u64(guest_write) : 0) | (s.run ? u64(guest_run) : 0); }
+
 // A number of the file, which is little-endian whatever the host is.
 static u64 number(const std::string &file, u64 at, u32 bytes) {
     u64 v = 0;
@@ -62,8 +64,6 @@ std::string read_elf(const std::string &file, elf_program *out) {
             return name + " ends above " + hex(guest_program_end) + ", where the engine has its own memory";
         if (!out->segments.empty() && s.address < out->segments.back().address + out->segments.back().size)
             return name + " does not lie behind the one before it";
-        if (s.write && s.run)
-            return name + " can be written and run: code that the program makes is not translated";
         if (offset <= table && table < offset + filled)
             out->headers = s.address + (table - offset);     // as Linux finds it, fs/binfmt_elf.c:1209
         s.bytes = file.substr(offset, filled);

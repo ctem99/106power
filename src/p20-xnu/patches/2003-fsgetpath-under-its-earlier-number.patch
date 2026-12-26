@@ -1,6 +1,6 @@
-fsgetpath also as system call 224, which it is in the PowerPC builds of 10.6; 1504 has it as 427.
-Spotlight of 10A190 (SpotlightIndex, _si_hfspsid_oid_to_path) finds the path of an indexed file with syscall(224, ...), with the same
-arguments. 10.5 does not use that number.
+fsgetpath also as system call 224, its number in the PowerPC builds of 10.6. In xnu-1504 the number is 427.
+Spotlight of 10A190 (SpotlightIndex, _si_hfspsid_oid_to_path) obtains the path of an indexed file with syscall(224, ...) and the same
+arguments. 10.5 does not use number 224.
 
 --- a/bsd/kern/syscalls.master
 +++ b/bsd/kern/syscalls.master

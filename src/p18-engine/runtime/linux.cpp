@@ -7,8 +7,8 @@
 namespace p18 {
 
 enum call : u64 {
-    call_exit = 1, call_read = 3, call_write = 4, call_open = 5, call_close = 6, call_mmap = 90, call_mprotect = 125,
-    call_sched_getaffinity = 223, call_exit_group = 234, call_getcpu = 302,
+    call_exit = 1, call_read = 3, call_write = 4, call_open = 5, call_close = 6, call_mmap = 90, call_munmap = 91,
+    call_mprotect = 125, call_futex = 221, call_sched_getaffinity = 223, call_exit_group = 234, call_getcpu = 302,
 };
 
 // asm-generic/mman-common.h, but for strong and no_reserve, which are powerpc's own (arch/powerpc/include/uapi/asm/mman.h:14, 17)
@@ -109,7 +109,7 @@ constexpr u64 open_kept = ~0x3C000ull;
 static constexpr moved_bits map_bits[] = {{0x2000, 0x80}, {0x4000, 0x40}};
 constexpr u64 map_kept = ~0x60C0ull;
 
-static u64 host_rights(u64 rights) {                  // x86 reads what it may write or execute; nothing of it is executed here
+static u64 host_rights(u64 rights) {                  // x86 reads what it may write or execute; the host executes nothing of it
     return (rights & 7 ? u64(readable) : 0) | (rights & 2 ? u64(writable) : 0) | (rights & strong_memory ? u64(strong_access) : 0);
 }
 
@@ -235,11 +235,93 @@ u64 system_memory(u64 size) {
 
 bool system_protect(u64 at, u64 size, bool write, bool strong) { return ask_linux(call_mprotect, at, size, rights(write, strong)) == 0; }
 
-bool system_run(u64 at, u64 size) { return ask_linux(call_mprotect, at, size, readable | runnable) == 0; }
+bool system_hide(u64 at, u64 size, bool hidden) { return ask_linux(call_mprotect, at, size, hidden ? 0 : readable) == 0; }
+
+bool system_run(u64 at, u64 size, bool write) { return ask_linux(call_mprotect, at, size, readable | runnable | (write ? writable : 0)) == 0; }
+
+u64 system_code_memory(u64 size) {
+    const s64 r = ask_linux(call_mmap, 0, 2 * size, readable | writable | runnable, map_private | map_anonymous | map_no_reserve, u64(-1), 0);
+    if (r <= 0)
+        return 0;
+    const u64 at = (u64(r) + size - 1) & -size, before = at - u64(r);
+    if (before)
+        ask_linux(host_call.of[linux_munmap], u64(r), before);
+    ask_linux(host_call.of[linux_munmap], at + size, size - before);
+    return at;
+}
+
+// What a handler with SA_SIGINFO gets. asm-generic/siginfo.h: from its 16th byte on the address; the code is 1 (SEGV_MAPERR) or
+// 2 (SEGV_ACCERR) for an access. Which of the two is not asked: qemu-ppc64 has 1 for both (linux-user/ppc/cpu_loop.c).
+// arch/powerpc/include/uapi/asm/ucontext.h, sigcontext.h, elf.h: the registers are gp_regs, of which number 32 is the
+// instruction (ptrace.h, PT_NIP).
+struct signal_information {
+    int number, error, code, room;
+    u64 address;
+};
+struct signal_context {
+    u64 flags, link, stack[3], mask[16];
+    u64 unused[4], signal, handler, old_mask, registers_at;
+    u64 registers[48];
+};
+constexpr u64 fault_signal = 11, with_information = 4;           // SIGSEGV, SA_SIGINFO
+
+static bool (*handle_fault)(system_fault &);
+
+extern "C" void p18_linux_fault(int number, const signal_information *i, signal_context *c) {
+    system_fault f = {i->code != 1 && i->code != 2, i->address, c->registers[32], c->registers};
+    if (handle_fault(f)) {
+        c->registers[32] = f.pc;
+        return;
+    }
+    // once more, with nobody to handle it: the access is made again, or the signal sent
+    const u64 ordinary[4] = {};
+    ask_linux(host_call.of[linux_rt_sigaction], fault_signal, reinterpret_cast<u64>(ordinary), 0, 8);
+    if (f.sent)
+        ask_linux(host_call.of[linux_tgkill], u64(ask_linux(host_call.of[linux_getpid])), u64(ask_linux(host_call.of[linux_gettid])), u64(number));
+}
+
+fault_setting system_catch_faults(bool (*handler)(system_fault &)) {
+    enum : u64 { unblock = 1, ignore = 1 };           // SIG_UNBLOCK, SIG_IGN
+    handle_fault = handler;
+    const u64 action[4] = {reinterpret_cast<u64>(p18_linux_fault), with_information, 0, 0}, bit = u64{1} << (fault_signal - 1);
+    u64 before[4] = {}, blocked = 0;
+    ask_linux(host_call.of[linux_rt_sigaction], fault_signal, reinterpret_cast<u64>(action), reinterpret_cast<u64>(before), 8);
+    ask_linux(host_call.of[linux_rt_sigprocmask], unblock, reinterpret_cast<u64>(&bit), reinterpret_cast<u64>(&blocked), 8);
+    return {before[0] == ignore, (blocked & bit) != 0};
+}
+
+// linux/futex.h: FUTEX_WAIT, FUTEX_WAKE, FUTEX_PRIVATE_FLAG
+void system_wait(u32 *at, u32 value) { ask_linux(call_futex, reinterpret_cast<u64>(at), 0 | 128, value); }
+void system_wake(u32 *at, u32 count) { ask_linux(call_futex, reinterpret_cast<u64>(at), 1 | 128, count); }
+
+// linux/sched.h: CLONE_SETTLS (r13 on 64 bits: arch/powerpc/kernel/process.c, copy_thread), CLONE_PARENT_SETTID, which is written
+// before the new thread runs (kernel/fork.c, kernel_clone), CLONE_CHILD_CLEARTID
+s64 system_start_thread(u64 flags, u64 stack, void *own, u32 *number, u64 clear) {
+    register u64 r0 asm("r0") = host_call.of[linux_clone];
+    register u64 r3 asm("r3") = flags | 0x80000 | 0x100000 | (clear ? 0x200000 : 0);
+    register u64 r4 asm("r4") = stack - 128;          // a frame whose back chain is 0, as new memory is
+    register u64 r5 asm("r5") = reinterpret_cast<u64>(number);
+    register u64 r6 asm("r6") = reinterpret_cast<u64>(own);
+    register u64 r7 asm("r7") = clear;
+    asm volatile("sc\n\tbns+ 0,1f\n\tneg 3,3\n1:\tcmpdi 0,3,0\n\tbne 0,2f\n\t"
+                 "mtlr 3\n\tmr 3,13\n\tbl p18_thread_begin\n\tnop\n\ttrap\n2:"
+                 : "+r"(r0), "+r"(r3), "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
+                 : : "r8", "r9", "r10", "r11", "r12", "cr0", "ctr", "lr", "xer", "memory");
+    return s64(r3);
+}
 
 s64 system_write(u64 file, u64 at, u64 count) { return ask_linux(call_write, file, at, count); }
 
-void system_exit_thread(u64 status) {
+// Between the two calls there is no stack, so no signal may come (SIG_SETMASK).
+void system_exit_thread(u64 status, u64 at, u64 size) {
+    if (size) {
+        const u64 all = ~u64{0};
+        ask_linux(host_call.of[linux_rt_sigprocmask], 2, reinterpret_cast<u64>(&all), 0, 8);
+        register u64 r3 asm("r3") = at;
+        register u64 r4 asm("r4") = size;
+        register u64 r14 asm("r14") = status;
+        asm volatile("li 0,%0\n\tsc\n\tmr 3,14\n\tli 0,%1\n\tsc\n\ttrap" : : "i"(u64(call_munmap)), "i"(u64(call_exit)), "r"(r3), "r"(r4), "r"(r14) : "r0", "memory");
+    }
     ask_linux(call_exit, status);
     __builtin_trap();
 }

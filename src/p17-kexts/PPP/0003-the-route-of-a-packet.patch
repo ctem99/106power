@@ -1,0 +1,14 @@
+Each packet sent through PPTP kept a reference to the route it took, a counter of 32 bits: the route was never freed, and the packet that
+turned the counter over would have stopped the kernel.
+
+--- a/Drivers/PPTP/PPTP-extension/pptp_ip.c
++++ b/Drivers/PPTP/PPTP-extension/pptp_ip.c
+@@ -177,6 +177,8 @@
+     bzero(&ro, sizeof(ro));
+ 	lck_mtx_unlock(ppp_domain_mutex);
+     ip_output((struct mbuf *)m, 0, &ro, 0, 0, 0);
++    if (ro.ro_rt)
++        rtfree(ro.ro_rt);
+ 	lck_mtx_lock(ppp_domain_mutex);
+     return 0;
+ }

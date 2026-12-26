@@ -7,7 +7,8 @@
 //   65536   the code          with its constants; position-independent but for the tables. Mapped to be read and run
 //           the tables        what holds addresses: function descriptors, the table of contents, the linkage to the runtime.
 //                             From a multiple of 65536 on. Filled at the start, only read from then on
-//           the lists         entries, segments, faults, their values, pages, moves, imports, each from a multiple of 8 on
+//           the lists         entries, segments, faults, their values, pages, moves, imports, pages with code and
+//                             their regions, each from a multiple of 8 on
 #pragma once
 #include "../state.h"
 
@@ -15,7 +16,7 @@ namespace p18 {
 
 constexpr char kept_magic[8] = {'P', '1', '8', 'k', 'e', 'p', 't', '\n'};
 enum kept_order : u8 { kept_big = 1, kept_little = 2 };
-constexpr u8 kept_format = 1;                         // changes with any change of what this file states
+constexpr u8 kept_format = 2;                         // changes with any change of what this file states
 
 // What the code was made for. Another one in the file is a reason to make the file again.
 struct kept_options {
@@ -50,7 +51,8 @@ struct kept_contents {
     u64 entry, headers, header_size, header_count;    // as in guest_program (runtime/program.h)
     kept_list code, tables;                           // count: bytes
     kept_list entries, segments, faults, values, pages, moves, imports;      // values: bytes
-    u64 room[8];
+    kept_list code_pages, page_regions;               // guest_code_page and u32, as in guest_program
+    u64 room[4];
 };
 
 // By guest address: where a region is. `code` is what a function pointer to it points to.

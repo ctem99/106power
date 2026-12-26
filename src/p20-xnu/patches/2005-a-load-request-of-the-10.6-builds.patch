@@ -1,7 +1,7 @@
-A kext's load request in the form of the PowerPC builds of 10.6.
-The arguments of a request to load a kext, its identifier and what to start of it, are a dictionary; the kext library of 10A96 and
-10A190 puts that dictionary into a list, "Kext Load Requests", of one. The kernel found no identifier and refused every
-kext that a program of these builds asked for, the automounter's autofs among them.
+Load request of a kext in the form of the PowerPC builds of 10.6.
+The arguments of a load request (identifier, exclude levels, personalities) are a dictionary. The kext library of 10A96 and 10A190 places
+this dictionary in an array of one element under the key "Kext Load Requests". xnu-1504 found no identifier and rejected every load
+request of a program of these builds, for example the one of autofsd for autofs.kext.
 
 --- a/libkern/c++/OSKext.cpp
 +++ b/libkern/c++/OSKext.cpp
@@ -10,8 +10,8 @@ kext that a program of these builds asked for, the automounter's autofs among th
      }
  
 +#if defined(__ppc__)
-+   /* The kext library of the PowerPC builds of 10.6 has the arguments in a
-+    * list of requests, in which it puts one.
++   /* In the PowerPC builds of 10.6 the arguments are the one element of an
++    * array of requests.
 +    */
 +    {
 +        OSArray      * loadRequests = NULL;  // do not release

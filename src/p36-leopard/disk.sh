@@ -20,8 +20,8 @@
 # which kernel they are, and a disk that is there keeps its own; src/p36-leopard/run.sh types puts a running kernel's in.
 # With --system 10A96 or 10A190 it is the disk of that Snow Leopard build for the 64-bit kernel: work/p2-guests/snowleopard-<build>.qcow2
 # and one layer over it, work/p37/snowleopard-<build>-64-<sum of profile.sh and the kexts>.qcow2, with the kexts, the types and the
-# profile. The build's own kextd and its tools stay: the kernel answers them (src/p20-xnu/patches/2001-* to 2005-*). The guest that makes
-# the layer is the build on the 64-bit kernel itself, started by src/p36-leopard/run.sh, with the bundle P36_BUNDLE when it is given.
+# profile. The build's own kextd and tools are kept (src/p20-xnu/patches/2001-* to 2005-*). The layer is made in the build itself on the
+# 64-bit kernel, started by src/p36-leopard/run.sh, with the bundle P36_BUNDLE where it is set.
 # Usage: src/p36-leopard/disk.sh [--kernel64 [<folder> <types>]]
 #        src/p36-leopard/disk.sh --system <build> --kernel64 <folder> <types>
 #   prints the path of the disk and nothing else on stdout; with --kernel64 alone it is the lower layer. The first time takes
@@ -31,7 +31,8 @@
 set -euo pipefail
 
 bits='' kexts=''
-extensions=(autofs.kext msdosfs.kext cddafs.kext ntfs.kext smbfs.kext webdav_fs.kext System.kext/PlugIns/Private.kext)
+extensions=(autofs.kext msdosfs.kext cddafs.kext ntfs.kext smbfs.kext webdav_fs.kext PPP.kext L2TP.ppp/Contents/PlugIns/L2TP.kext
+  PPPoE.ppp/Contents/PlugIns/PPPoE.kext PPTP.ppp/Contents/PlugIns/PPTP.kext System.kext/PlugIns/Private.kext)
 build=''
 if [ "${1:-}" = --system ] && [ "${3:-}" = --kernel64 ] && [ $# -eq 5 ]; then
   case $2 in 10A96 | 10A190) build=$2; shift 2 ;; esac
@@ -53,7 +54,7 @@ service="for c in \"Delete $entry\" \"Add $entry dict\" \"Add $entry:HostSpecial
 reporter=/System/Library/SystemProfiler/SPExtensionsReporter.spreporter/Contents/MacOS/SPExtensionsReporter
 [ -z "$bits" ] || disk=$main/work/p36/leopard-10.5.8-64-$(cat "$profile" "$here/levels.sh" "$kextd/SPHardwareReporter.m" | shasum -a 256 | cut -c1-12).qcow2
 fail() { echo "disk: $*" >&2; exit 1; }
-# what the upper layer's name is a sum of, beside the kexts
+# the files, beside the kexts, whose sum is in the name of the upper layer
 sources() { cat "$kextd/build.sh" "$kextd"/*.[cm] "$kextd"/patches/*.patch; echo "$service"; }
 upper='' made=$disk
 if [ -n "$build" ]; then
@@ -196,9 +197,9 @@ put="launchctl unload $daemon && install -o root -g wheel -m 644 types /mach_ker
   touch /System/Library/Extensions && (cd /System/Library/Extensions && cksum ${files//$'\n'/ } && find *.kext/Contents/Resources -perm -100 -type f | xargs ls -l)"
 if [ -n "$build" ]; then
   cp "$profile" "$tmp/new/profile"
-  # without the folder of caches, which 10A96 lacks, the build's kextd keeps nothing of what it reads and reads every kext anew at each
-  # start. The package and the kernel with drivers that the build makes for its own kernel are taken for up to date when they are a
-  # second younger than the folder of the extensions; else it makes them again, and its first shutdown waits for that
+  # kextd stores its caches only in an existing folder, which 10A96 lacks; without them every kext is read at each start. kextd treats
+  # Extensions.mkext and the kernelcache as current when they are 1 s newer than the folder of the extensions. Otherwise both are built
+  # again, and the next shutdown is delayed until then
   layer "$disk" "$upper" "snowleopard-$build-kexts" is_upper "$put && mkdir -p /System/Library/Caches/com.apple.kext.caches/System/Library/Extensions &&
     then=\$(date -r \$((\$(stat -f %m /System/Library/Extensions) + 1)) +%Y%m%d%H%M.%S) &&
     for f in /System/Library/Extensions.mkext /System/Library/Caches/com.apple.kext.caches/Startup/*; do

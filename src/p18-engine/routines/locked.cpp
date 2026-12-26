@@ -57,9 +57,17 @@ static void probe(u64 at) {
                  : "=&r"(v) : "r"(at) : "cr0", "memory");
 }
 
+// Where the runtime may stop the thread (state.h poll_page), the state being that before the instruction.
+static void poll(const state *s) {
+    u64 v;
+    asm volatile("1:\tlbz %0,0(%1)" P18_MAPPED("1b") : "=r"(v) : "b"(s->poll_page) : "memory");
+}
+
 // frame::guest_update of `bytes` bytes, 2 to 8, at an address that is not a multiple of them. Inside 16 bytes it is whole
 // for every other access. Across them it is whole only for other locked instructions that cross 16 bytes too.
-extern "C" u64 p18_update(state *, u64 at, u64 bytes, u64 how, u64 value, u64 expected) {
+// scratch[2] is the operand's address from before the test of both ends until it is written: the runtime leaves the right to
+// write there (runtime/code.cpp `guard`), so that no fault comes between two of the bytes. scratch[3]: p18_across is held.
+extern "C" u64 p18_update(state *s, u64 at, u64 bytes, u64 how, u64 value, u64 expected) {
     const u64 mask = ~u64{0} >> (64 - 8 * bytes);
     u32 first = at & 15, n = u32(bytes);
     u64 old;
@@ -75,10 +83,14 @@ extern "C" u64 p18_update(state *, u64 at, u64 bytes, u64 how, u64 value, u64 ex
         } while (!swap(at - first, seen, put));
     } else {
         u8 there[8];
+        s->scratch[2] = at;
+        asm volatile("sync" : : : "memory");
         probe(at);                                   // both ends, before the lock is taken and anything is changed
         probe(at + n - 1);
         while (__atomic_exchange_n(&p18_across, 1, __ATOMIC_ACQUIRE))
-            ;
+            poll(s);
+        s->scratch[3] = 1;
+        asm volatile("" : : : "memory");
         for (u32 k = 0; k < n; k++)
             there[k] = load<u8>(at + k);
         old = number(there, n);
@@ -86,6 +98,8 @@ extern "C" u64 p18_update(state *, u64 at, u64 bytes, u64 how, u64 value, u64 ex
         for (u32 k = 0; k < n; k++)
             store<u8>(at + k, u8(v >> 8 * k));
         __atomic_store_n(&p18_across, 0, __ATOMIC_RELEASE);
+        s->scratch[3] = 0;
+        s->scratch[2] = 0;
     }
     asm volatile("sync" : : : "memory");
     return old;

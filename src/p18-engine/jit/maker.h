@@ -82,6 +82,7 @@ u32 read_by_condition(u32 condition);
 
 constexpr u32 open_all = 7;                             // maker::open: every kind of access may be before
 constexpr u32 most_instructions = 64, most_stubs = 4 * most_instructions;
+static_assert(most_region_bytes == 15 * most_instructions);
 
 // From a region's function pointer to its `polled` door, in words: the descriptor, where a pointer is that of one (ELFv1), and
 // the doors `outer` and `called`, of 3 instructions each.
@@ -100,6 +101,7 @@ struct stub {
         seldom,              // the instruction by the routine that does it whole: whole.h; `target` is where its words are
         product, root,       // the same, if not only a zero made the test fail: floats.cpp
         loaded_zero, stored_zero, small,     // the same, if the number is not what these say: x87.cpp
+        changed,             // the region's bytes are other ones than it was made of
     } what;
     u8 size, to, at, value;  // of product and root registers of VSX, and in `size` 1 for doubles, 2 for scalars
     u32 from, back;          // the bc, and where to go on
@@ -116,6 +118,8 @@ struct maker {
     u32 count;               // instructions
     insn list[most_instructions];
     u64 pcs[most_instructions + 1];
+    u8 bytes[most_region_bytes];         // what they were decoded from
+    u32 span;                // how many: beyond the last instruction what it was not told from, when it is none
     u32 live[most_instructions + 1];     // flags that someone needs before the instruction
     u32 door_word;           // of the `polled` door
     bool ended;              // the last instruction has left the region
@@ -266,9 +270,10 @@ struct maker {
     void leave_frame();                                  // the instructions of `leave`: r3 is where to go on
 
    private:
-    void read_code(u32 most);
+    void read_code(u32 most, watched);
+    void compare_bytes(u32 kept);
     void find_live();
-    bool translate(bool counts, u64 *counter);
+    bool translate(block &);
     void untranslated();
     void write_stubs();
     void count_entry(u64 *counter);

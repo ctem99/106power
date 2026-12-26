@@ -5,7 +5,8 @@
 //
 // --kept: where the kept files are, /var/cache/p18 when not given. --translator: p18-program, /usr/libexec/p18/p18-program
 // when not given. --order: how the code has to keep x86's order (order.h), barrier when not given. --report: a file that
-// gets a line for a file that was refused, with the reason, and one with the number of regions that this start translated.
+// gets a line for a file that was refused, with the reason, one with the number of regions that this start translated, and at
+// the end one with what the JIT did.
 //
 // A sum shows damage, not who wrote a file. So a kept file is taken only from root or from the user the program runs as, and
 // only when nobody else may write to it. A program with the rights of another user (AT_SECURE) gets less: no options, files
@@ -327,8 +328,14 @@ void open_kept(start_values &v) {
         const kept_segment &g = listed<kept_segment>(c.segments)[k];
         segments[k] = {g.address, g.size, g.filled, input + g.from, g.rights};
     }
-    program = {c.entry, c.headers, c.header_size, c.header_count, wanted.options.order, c.segments.count, segments, c.entries.count, nullptr};
+    program = {c.entry, c.headers, c.header_size, c.header_count, wanted.options.order, c.segments.count, segments, c.entries.count, nullptr,
+               c.code_pages.count, listed<guest_code_page>(c.code_pages), listed<u32>(c.page_regions)};
     kept_entries = listed<kept_entry>(c.entries);
+    kept_faults = listed<kept_fault>(c.faults);
+    kept_fault_count = c.faults.count;
+    kept_values = listed<u8>(c.values);
+    if (r.report)
+        report_file = r.report;
 }
 
 void close_input() {

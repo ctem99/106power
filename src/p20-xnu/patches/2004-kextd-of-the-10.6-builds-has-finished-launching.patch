@@ -1,20 +1,19 @@
-The kextd of the PowerPC builds of 10.6 ends the busy count the kernel keeps for it.
-The registry is held busy at the start until kextd says that it has finished launching. That was message 7 of io_catalog_send_data in
-the kernels of 10A96 and 10A190, as in 10.5; in 1504 it is 8, and 7 says that kextd is ready for requests, before it has sent the
-personalities. With the kextd of these builds, which sends 7 alone and behind them, the registry stayed busy for ever: configd and
-hidd gave up waiting for it, hidd without opening IOHIDSystem, and the window server had no queue of events from it. Message 7
-behind personalities now does what it did.
+End of the busy count of the registry with the kextd of the PowerPC builds of 10.6.
+IOStartIOKit() gives the registry a busy count, which is removed when kextd reports the end of its launch. The report is flag 7 of
+io_catalog_send_data in the kernels of 10A96 and 10A190, as in 10.5. In xnu-1504 it is flag 8, and flag 7 reports that kextd accepts
+requests, before the personalities are sent. The kextd of these builds sends flag 7 alone, after the personalities, so that the registry
+stayed busy: configd and hidd waited until their time limits, hidd did not open IOHIDSystem, and the window server received no events
+from it. Flag 7 after personalities now has the earlier meaning.
 
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -3745,7 +3745,25 @@
+@@ -3745,7 +3745,24 @@
  
      return( err);
  }
 +
 +#if !NO_KEXTD
-+/* Takes back the busy count that IOStartIOKit() gave the registry until
-+ * kextd has finished launching.
++/* Removes the busy count set by IOStartIOKit() for the launch of kextd.
 + */
 +static void kextdFinishedLaunching(void)
 +{
@@ -33,7 +32,7 @@ behind personalities now does what it did.
  /* Routine io_catalog_send_data */
  kern_return_t is_io_catalog_send_data(
          mach_port_t		master_port,
-@@ -3754,6 +3772,9 @@
+@@ -3754,6 +3771,9 @@
          mach_msg_type_number_t 	inDataCount,
          kern_return_t *		result)
  {
@@ -43,7 +42,7 @@ behind personalities now does what it did.
      OSObject * obj = 0;
      vm_offset_t data;
      kern_return_t kr = kIOReturnError;
-@@ -3803,6 +3824,9 @@
+@@ -3803,6 +3823,9 @@
                                            flag == kIOCatalogAddDrivers) ) {
                          kr = kIOReturnError;
                      }
@@ -53,14 +52,14 @@ behind personalities now does what it did.
                  }
                  else {
                      kr = kIOReturnBadArgument;
-@@ -3854,21 +3878,22 @@
+@@ -3854,21 +3877,22 @@
              * down on request.
              */
              OSKext::flushNonloadedKexts( /* flushPrelinkedKexts */ false);
 +#if defined(__ppc__)
-+           /* The kextd of the PowerPC builds of 10.6 has this number for
-+            * "finished launching", and sends it behind the personalities;
-+            * a later one sends it before them.
++           /* In the PowerPC builds of 10.6 this number means "finished
++            * launching" and is sent after the personalities; later
++            * versions of kextd send it before them.
 +            */
 +            if (personalitiesSent) {
 +                kextdFinishedLaunching();

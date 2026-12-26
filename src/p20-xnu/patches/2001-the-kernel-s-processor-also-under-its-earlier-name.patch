@@ -1,7 +1,7 @@
-The type of processor the kernel is for, also under the names the PowerPC builds of 10.6 read.
-The kext library of 10A96 and 10A190 (IOKitUser-420 and 446) asks the root of the registry for IOKernelCPUType and IOKernelCPUSubtype;
-in 1504 they are OSKernelCPUType and OSKernelCPUSubtype. Without them kextd ended by a bus error at each start, and every program that
-asked it for the path of an extension, Finder among them, waited for ever.
+Processor type of the kernel also under the property names of the PowerPC builds of 10.6.
+The kext library of 10A96 and 10A190 (IOKitUser-420 and 446) reads IOKernelCPUType and IOKernelCPUSubtype from the root of the
+registry; xnu-1504 publishes OSKernelCPUType and OSKernelCPUSubtype. Without the first two kextd ends with a bus error at each start,
+and a program that requests the path of an extension from kextd, Finder for example, blocks.
 
 --- a/libkern/c++/OSKext.cpp
 +++ b/libkern/c++/OSKext.cpp
@@ -22,7 +22,7 @@ asked it for the path of an extension, Finder among them, waited for ever.
  // properties found in the registry root
  #define kOSKernelCPUTypeKey             "OSKernelCPUType"
  #define kOSKernelCPUSubtypeKey          "OSKernelCPUSubtype"
-+// the same two as the kext library of the PowerPC builds of 10.6 reads them
++// the same values under the names in the kext library of the PowerPC builds of 10.6
 +#define kIOKernelCPUTypeKey             "IOKernelCPUType"
 +#define kIOKernelCPUSubtypeKey          "IOKernelCPUSubtype"
  #define kOSStartupMkextCRC              "OSStartupMkextCRC"             /* value is 32-bit OSData */

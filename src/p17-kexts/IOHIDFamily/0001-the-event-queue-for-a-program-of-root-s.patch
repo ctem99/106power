@@ -1,8 +1,8 @@
-The window server of Mac OS X 10.6's PowerPC builds gets its events however late it asks for them.
-A thread of it opens IOHIDSystem for the queue of events once hidd has given it one, and that is only for root. Between its
-own steps the window server takes the effective user _windowserver: when hidd had to wait for the registry to come to rest, the thread
-came after that, was refused, and neither the keyboard nor the mouse did anything. A program whose real user is root, and
-which can take that user again at any time, is now let in too.
+Access to the event queue of IOHIDSystem for a task whose real user is root.
+In the PowerPC builds of 10.6 the event thread of the window server opens IOHIDSystem for the event queue after hidd has created it. The
+open is limited to root. The window server changes its effective user to _windowserver during its start; when hidd was delayed, the
+open came after that change and was refused, and neither keyboard nor mouse had an effect. A task whose real user is root, and which
+can restore that effective user at any time, is now accepted.
 
 --- a/IOHIDSystem/IOHIDUserClient.cpp
 +++ b/IOHIDSystem/IOHIDUserClient.cpp
@@ -21,7 +21,7 @@ which can take that user again at any time, is now let in too.
  
 +extern "C" void * get_bsdtask_info(task_t);
 +
-+/* Whether the task belongs to root although it runs as another user at the moment. */
++/* True when the real user of the task is root, whatever its effective user. */
 +static bool isTaskOfRoot(task_t task)
 +{
 +    proc_t          process = (proc_t)get_bsdtask_info(task);

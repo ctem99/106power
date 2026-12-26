@@ -41,7 +41,7 @@ static void start(const bench_code *code) {
         asm volatile("sc" : "+r"(number), "+r"(at), "+r"(bytes), "+r"(rights) : : "r6", "r7", "r8", "r9", "r10", "r11", "r12", "cr0", "ctr", "memory");
         jit_options o;                               // mprotect, for all rights
         o.accesses = p18_order;
-        if (at || !jit_start(&engine, o, host(), {area, area_bytes, tables, sizeof tables}, read, nullptr))
+        if (at || !jit_start(&engine, o, host(), {area, area_bytes, tables, sizeof tables}, {read}))
             __builtin_trap();
     }
     if (made != code)
@@ -101,6 +101,9 @@ void p18_load_segment(state *s, u64 which, u64 selector) {
     if (which == seg_fs || which == seg_gs)
         (which == seg_fs ? s->fs_base : s->gs_base) = 0;
 }
+
+// No code of a case changes.
+u64 p18_jit_changed(state *, u64 address) { return address; }
 
 // Numbers of no processor the vectors are of. What judges cpuid's and rdtscp's answers has the same.
 void p18_host_threads(host_threads *h) { *h = {13, 160, 8}; }

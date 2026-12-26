@@ -4,8 +4,9 @@
 //
 // The fault map, section p18map, has for each instruction that can fault, from a multiple of 4 on:
 //   s32  where the host's instruction is, counted from here
-//   u64  the guest address of the instruction it belongs to; 0: state.rip has it
-//   u8   the kind of the entry: what a fault has to do with the pairs. 0, the only one there is: put the values back
+//   u64  the guest address of the instruction it belongs to; 0: state.rip has it. Kind 1: how far behind the host's instruction
+//        the thread goes on if it has to leave the region
+//   u8   the kind of the entry: what a fault has to do with the pairs. 0: put the values back. 1: a poll (frame::poll), which has none
 //   u8   n, then n pairs of u8: which guest value, and the host register it is in. 0-15 a general register, 16-20
 //        flag_kind, flag_result, flag_operand, flag_bits, other_flags, each in a GPR; 32-47 an XMM register in a VSR
 //        (0-63). What is not named is in the state block.

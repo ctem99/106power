@@ -11,9 +11,8 @@ u64 maker::whole_words_of_it() {
     u64 words[whole_words(4)] = {};
     static_assert(sizeof words >= sizeof(whole_instruction));
     whole_instruction w{pc, next, 0, *i};
-    u32 available = 0;
-    const u8 *b = j.guest(j.guest_context, pc, &available);
-    for (u32 k = 0; b && i->family != family_mmx && k + 1 < i->length && k + 1 < available; k++)
+    const u8 *b = bytes + (pc - address);
+    for (u32 k = 0; i->family != family_mmx && k + 1 < i->length; k++)
         if (b[k] >> 3 == 0xD8 >> 3) {                    // the lower 3 bits of the first byte after the prefixes, and the second
             w.x87_opcode = u64(b[k] & 7) << 8 | b[k + 1];
             break;
