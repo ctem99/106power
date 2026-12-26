@@ -4,11 +4,12 @@ Subject: [PATCH 200] ppc/powernv: interrupts of a device as after a reset
 
 A system that ran before a kexec leaves a device's configuration as it had
 it. petitboot's Linux takes the AHCI controller's interrupts by message and
-switches its line off (bit 10 of the command register); its end takes the
-message back, not the line. Mac OS X's driver takes the line, as the device
-tree describes it, and got no interrupt: each read of the disk ended with the
-next look at a timer, five seconds later. The line is now on and messages are
-off (MSI and MSI-X) in every function found, as they are after a reset.
+switches its line off (bit 10 of the command register), and so the controller
+comes to the layer. Mac OS X switches the message off and takes the line, as
+the device tree describes it, and got no interrupt: each read of the disk
+ended with the next look of a timer, five seconds later. In every function
+found the line is now on and messages are off (MSI and MSI-X), as they are
+after a reset.
 ---
 --- a/arch/ppc/powernv/pci.c
 +++ b/arch/ppc/powernv/pci.c
