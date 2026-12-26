@@ -1,8 +1,8 @@
-The debugger gets every processor's number.
-KDP_HOSTINFO answers with a mask of 32 bits, one for each processor; those from number 32 on were not in it. The new request KDP_PROCESSORS
-(0x20) answers with how many processors run and with their numbers, from a given one on, as many as a packet holds (256): a debugger asks
-again from the last one's number and one until it gets none. The old answer keeps its form for debuggers that know only it. The mask in
-KDP_RESUMECPUS binds nothing: all processors go on, whatever it says.
+KDP request for the numbers of all processors.
+The reply to KDP_HOSTINFO has a mask of 32 bits, one per processor; processors with numbers from 32 on were not reported. The new request
+KDP_PROCESSORS (0x20) returns the number of running processors and a list of their numbers from a given number on, up to 256 per packet;
+the next request starts after the last number received. The reply to KDP_HOSTINFO is unchanged. The mask in KDP_RESUMECPUS has no effect:
+all processors resume.
 
 --- a/osfmk/kdp/kdp_protocol.h
 +++ b/osfmk/kdp/kdp_protocol.h
@@ -10,7 +10,7 @@ KDP_RESUMECPUS binds nothing: all processors go on, whatever it says.
          /* get/dump panic/corefile info */
          KDP_DUMPINFO,
  
-+	/* the processors by number, of which cpus_mask of KDP_HOSTINFO has room for 32 */
++	/* list of processor numbers, without the limit of 32 of KDP_HOSTINFO's cpus_mask */
 +	KDP_PROCESSORS,
 +
  	/* keep this last */
@@ -21,7 +21,7 @@ KDP_RESUMECPUS binds nothing: all processors go on, whatever it says.
  
  typedef struct {
 -	uint32_t		cpus_mask;	/* bit is 1 if cpu present */
-+	uint32_t		cpus_mask;	/* bit is 1 if cpu present, for the first 32 (all: KDP_PROCESSORS) */
++	uint32_t		cpus_mask;	/* bit is 1 if cpu present, for cpus 0 to 31 (all: KDP_PROCESSORS) */
  	uint32_t		cpu_type;
  	uint32_t		cpu_subtype;
  } KDP_PACKED kdp_hostinfo_t;
@@ -32,8 +32,8 @@ KDP_RESUMECPUS binds nothing: all processors go on, whatever it says.
 +
 +/*
 + * KDP_PROCESSORS
-+ * The numbers of the processors that run, in ascending order, from first on, as many as one reply holds.
-+ * n is 0 when no more are left.
++ * The numbers of the running processors that are not below first, in ascending order, up to the capacity of a reply.
++ * n is 0 when there is none.
 + */
 +typedef struct {			/* KDP_PROCESSORS request */
 +	kdp_hdr_t	hdr;
@@ -42,8 +42,8 @@ KDP_RESUMECPUS binds nothing: all processors go on, whatever it says.
  
 +typedef struct {			/* KDP_PROCESSORS reply */
 +	kdp_hdr_t	hdr;
-+	uint32_t	total;		/* that run */
-+	uint32_t	n;		/* in this reply */
++	uint32_t	total;		/* running processors */
++	uint32_t	n;		/* entries of cpu[] */
 +	uint32_t	cpu[0];
 +} KDP_PACKED kdp_processors_reply_t;
 +
@@ -65,8 +65,8 @@ KDP_RESUMECPUS binds nothing: all processors go on, whatever it says.
      kdp_hostinfo_t *hostinfo
  );
  
-+/* Puts the numbers from first on of the processors that run into the list, room of them at most; says how many it put, and in *total how
-+ * many run at all */
++/* Writes the numbers of the running processors that are not below first into list, at most room of them.  Returns the number of entries;
++ * *total is the number of running processors */
  extern
 +uint32_t
 +kdp_machine_processors(
@@ -129,7 +129,7 @@ KDP_RESUMECPUS binds nothing: all processors go on, whatever it says.
 +    if (plen < sizeof (*rq))
 +	return (FALSE);
 +
-+    first = rq->first;			/* the reply lies over it */
++    first = rq->first;			/* request and reply share the buffer */
 +
 +    dprintf(("kdp_processors from %u\n", first));
 +
@@ -156,7 +156,7 @@ KDP_RESUMECPUS binds nothing: all processors go on, whatever it says.
              continue;
  	
 -        if (i < 32)			/* The protocol has no room for more */
-+        if (i < 32)			/* No room for more: kdp_machine_processors */
++        if (i < 32)			/* Width of the mask; all: kdp_machine_processors */
              hostinfo->cpus_mask |= (1U << i);
          if (hostinfo->cpu_type == 0) {
              hostinfo->cpu_type = slot_type(i);

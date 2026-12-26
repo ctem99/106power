@@ -1,9 +1,8 @@
-Counters of any number of processors.
-A reservation of a performance counter kept in 32 bits, one for each processor, on which of them it was loaded. A processor with a number
-from 32 on shifted its bit out: its reservation was never marked, and starting one that was in context already counted that context twice. Each
-processor has a byte of its own now, which it alone writes, so that no atomic operation is needed; the reservation gets as many as there
-are numbers. The zones of the monitors and the counters had room for 256 and 1024 in all, which counters registered for each processor
-come to with some hundred of them; both grow with the processors.
+Performance counter reservations for any number of processors.
+A reservation recorded in a mask of 32 bits on which processors it was active. For a processor with a number from 32 on the bit was shifted
+out: the reservation was not marked, and pmc_internal_reservation_start_cpu counted a context a second time. The mask is replaced by an
+array with one byte per processor number, ml_get_cpu_slots() bytes long. Each byte is written by its own processor only, which makes
+atomic operations unnecessary. The maximum sizes of the zones for monitors (256) and counters (1024) grow with the number of processors.
 
 --- a/osfmk/pmc/pmc.h
 +++ b/osfmk/pmc/pmc.h
@@ -12,7 +11,7 @@ come to with some hundred of them; both grow with the processors.
  	volatile uint32_t flags __attribute__((aligned(4)));
  	volatile pmc_state_t state __attribute__((aligned(4)));
 -	volatile uint32_t active_last_context_in __attribute__((aligned(4)));
-+	volatile uint8_t * active_last_context_in;	// a byte for each processor's number, which that processor alone writes
++	volatile uint8_t * active_last_context_in;	// one byte per processor number, written by that processor only
  
  	union {
  		task_t task;		// not retained
@@ -30,7 +29,7 @@ come to with some hundred of them; both grow with the processors.
   * perf_big_zone max count is the max number of PMCs we support.
   */
  
-+/* The numbers a processor can have.  Each has counters, and may have a monitor, of its own. */
++/* Number of processor numbers.  Counters are registered per processor, monitors at most one per processor. */
 +#if defined(__ppc__) || defined(__ppc64__)
 +#define PMC_PROCESSORS		ml_get_cpu_slots()
 +#else
@@ -90,8 +89,8 @@ come to with some hundred of them; both grow with the processors.
  }
  					
 +/*
-+ * Says whether the reservation was active when this cpu did its last context in, and sets that anew.  Called where the thread cannot
-+ * leave the cpu.
++ * Returns whether the reservation was active at this cpu's last context in, and sets the state to active.  To be called with preemption
++ * disabled.
 + */
 +static boolean_t pmc_internal_reservation_active(pmc_reservation_t reservation, boolean_t active) {
 +	volatile uint8_t * mine = &reservation->active_last_context_in[cpu_number()];
@@ -126,7 +125,7 @@ come to with some hundred of them; both grow with the processors.
  	if (pmc_internal_reservation_matches_context(reservation)) {
  		/* We are in context, but the reservation may have already had the context_in method run.  Attempt
 -		 * to set this cpu's bit in the active_last_context_in mask.  If we set it, call context_in.
-+		 * to set this cpu's byte in active_last_context_in.  If we set it, call context_in.
++		 * to set this cpu's byte in active_last_context_in.  If it was clear, call context_in.
  		 */
 -		uint32_t oldMask = OSBitOrAtomic(1U << cpu_number(), &(reservation->active_last_context_in));
 -		

@@ -1,6 +1,5 @@
-/dev/mem reads every bank.
-It refused what lies at 2^44 (16 TiB) or above, where page numbers of 32 bits ended. Whether an address is one of a bank's pages is asked
-of the banks alone.
+/dev/mem without a limit of address.
+Addresses from 2^44 (16 TiB) on, the end of 32-bit page numbers, were refused. The only condition left is that a bank has the page.
 
 --- a/bsd/dev/ppc/mem.c
 +++ b/bsd/dev/ppc/mem.c

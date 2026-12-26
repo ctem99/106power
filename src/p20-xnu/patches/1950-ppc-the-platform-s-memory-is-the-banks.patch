@@ -1,9 +1,9 @@
-The platform's memory is the banks.
-ApplePlatformExpert took the addresses from 0 to 2 GiB for memory and nothing else, so that its allocator of real addresses, which bus
-drivers ask for room for their devices, had every address of the memory from 2 GiB on to give away. It takes the banks now, however many
-they are and wherever they lie; ml_get_memory_bank tells it of them, from the list the kernel itself goes by. The 16 MiB of a Mac's ROM
-below 4 GiB are still taken where no bank has them. The head of ppc/mappings.h said that the tables of the banks lie in the first 2 GiB,
-which they have not since 0804.
+The platform's memory ranges are the memory banks.
+ApplePlatformExpert reserved the real addresses from 0 to 2 GiB as RAM in the platform's range allocator. Bus drivers allocate device
+addresses from this allocator, so memory from 2 GiB on counted as available for devices. Every bank is reserved now, without a limit of
+number, size or address. The banks come from pmap_mem_regions through the new function ml_get_memory_bank. The 16 MiB of a Mac's ROM below
+4 GiB are reserved where no bank has these addresses. The comment on struct phys_entry in ppc/mappings.h, which placed the bank tables in
+the first 2 GiB, is brought to the state since 0804.
 
 --- a/iokit/Drivers/platform/drvApplePlatformExpert/ApplePlatformExpert.cpp
 +++ b/iokit/Drivers/platform/drvApplePlatformExpert/ApplePlatformExpert.cpp
@@ -17,10 +17,10 @@ which they have not since 0804.
    if((physicalRanges = getPhysicalRangeAllocator())) {
 -    physicalRanges->allocateRange(0,0x80000000);		// RAM
 -    physicalRanges->allocateRange(0xff000000,0x01000000);	// ROM
-+    // RAM: the banks, wherever they lie
++    // RAM: every bank
 +    for (bank = 0; ml_get_memory_bank(bank, &base, &size); bank++)
 +      physicalRanges->allocateRange(base, size);
-+    physicalRanges->allocateRange(0xff000000,0x01000000);	// ROM, where a bank does not have the addresses
++    physicalRanges->allocateRange(0xff000000,0x01000000);	// ROM; refused where a bank has the addresses
    }
    return(super::configure(provider));
  }
@@ -31,7 +31,7 @@ which they have not since 0804.
  extern unsigned int		ml_get_cpu_slots(
  							void);
 +
-+/* Bank n of the memory, by address, n from 0 on; FALSE when there is none.  What lies in no bank is a device, or nothing. */
++/* Base and size of memory bank n, in ascending order from n = 0; FALSE when n is not below the number of banks. */
 +extern boolean_t		ml_get_memory_bank(
 +							unsigned int		n,
 +							uint64_t			*base,
@@ -49,7 +49,7 @@ which they have not since 0804.
 +
 +/*
 + *	Routine:        ml_get_memory_bank
-+ *	Function:	Where a bank of memory lies, for those outside the machine's own part that need to know memory from devices
++ *	Function:	Base and size of a memory bank, for code outside osfmk/ppc that separates memory from device addresses
 + */
 +boolean_t
 +ml_get_memory_bank(unsigned int n, uint64_t *base, uint64_t *size)
@@ -73,9 +73,9 @@ which they have not since 0804.
 - *	mappings to which it points must be on at least a 64-byte boundary. These 
 - *	requirements allow a total of 2 bits for status and flags, and allow all address
 - *	calculations to be 32-bit.
-+ *	page, i.e., aliases.  There is a table for each bank (mem_region), in any bank:
-+ *	it is known by its real address.  The mappings to which it points must be on at
-+ *	least a 64-byte boundary, which leaves the low bits of the pointer for status.
++ *	page, i.e., aliases.  There is a table for each bank (mem_region), located in any
++ *	bank and addressed by its real address.  The mappings to which it points must be on
++ *	at least a 64-byte boundary; the low bits of the pointer hold status and flags.
   */
  
  #pragma pack(8)							/* Make sure the structure stays as we defined it */

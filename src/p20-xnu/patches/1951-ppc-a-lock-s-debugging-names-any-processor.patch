@@ -1,5 +1,5 @@
-A lock's debugging names any processor.
-The record a simple lock keeps with MACH_LDEBUG had the processor's number in eight bits. It is an int now, as cpu_number() is.
+Processor numbers of any size in the debugging record of a lock.
+uslock_debug (MACH_LDEBUG) held the processor number in 8 bits. The fields have the type int, as cpu_number() has.
 
 --- a/osfmk/ppc/simple_lock.h
 +++ b/osfmk/ppc/simple_lock.h

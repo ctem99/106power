@@ -1,15 +1,15 @@
 From: 106power
-Subject: [PATCH] ppc/pnv: a distance between the chips' memory
+Subject: [PATCH] ppc/pnv: machine option for the distance between the chips' memory
 
 Origin: 106power P20
 
-The memory of the chips lay in one piece from 0 on, each chip's part behind the
-one before, so that a guest had memory at high real addresses only with as much
-memory below. Real machines leave gaps: in skiboot's hdata/test/op920.wsp.dts
-the second chip's memory begins at 0x200000000000, 32 TiB. The machine's option
-chip-ram-distance=<size> puts the memory of chip n at n times that address, as
-in "-M powernv8,chip-ram-distance=32T -smp 2,sockets=2"; without it nothing
-changes.
+The RAM of the chips forms one contiguous range from address 0. High real
+addresses are therefore available only with an equal amount of RAM. Real
+machines have gaps: in skiboot's hdata/test/op920.wsp.dts the memory of the
+second chip begins at 0x200000000000 (32 TiB). The machine option
+chip-ram-distance=<size> places the RAM of chip n at n * size, for example
+"-M powernv8,chip-ram-distance=32T -smp 2,sockets=2". The default 0 keeps the
+contiguous range.
 ---
 --- a/hw/ppc/pnv.c
 +++ b/hw/ppc/pnv.c
@@ -39,7 +39,7 @@ changes.
          pnv->chips[i] = PNV_CHIP(chip);
 +
 +        if (pnv->chip_ram_distance) {
-+            /* each chip's part at an address of its own */
++            /* RAM of chip i at i * chip_ram_distance */
 +            MemoryRegion *part = g_new(MemoryRegion, 1);
 +            g_autofree char *name = g_strdup_printf("pnv.ram.chip%d", i);
 +

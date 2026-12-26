@@ -1,0 +1,48 @@
+The loader's memory is free after the start of the kernel.
+Ranges of the kind kMemoryUntilStarted (the firmware layer and skiboot's flattened tree, more than 13 MiB) were excluded from free memory
+permanently. Both are unused once the kernel runs: waiting threads are in OPAL, and the kernel's device tree is a copy in the kernel's own
+range. The ranges count as free from the start. Still excluded are OPAL's ranges permanently, the memory disk, the frame buffer and the
+DMA table while in use, and the driver package until it is read.
+
+--- a/osfmk/ppc/memory_free.c
++++ b/osfmk/ppc/memory_free.c
+@@ -68,7 +68,7 @@
+ 	return FALSE;
+ }
+ 
+-/* The next free piece.  A page that a range in use only touches is in use. */
++/* The next free piece.  A page that a range in use only touches is in use.  Ranges of kMemoryUntilStarted are free. */
+ static boolean_t
+ walk_next(struct memory_walk *walk, struct memory_run *run)
+ {
+@@ -85,6 +85,8 @@
+ 			piece = memory_handover_piece(walk->in_use, n);
+ 			if (walk->kernel_too && piece.what == kMemoryKernel)
+ 				continue;
++			if (piece.what == kMemoryUntilStarted)
++				continue;							/* Waiting threads are in OPAL; the kernel's device tree is a copy in its own range */
+ 			first = (ppnum_t)(piece.base >> PAGE_SHIFT);
+ 			end = (ppnum_t)((piece.base + piece.size + PAGE_MASK) >> PAGE_SHIFT);
+ 			if (end <= run->first)
+--- a/osfmk/ppc/memory_handover.c
++++ b/osfmk/ppc/memory_handover.c
+@@ -75,6 +75,8 @@
+ 		bank = memory_handover_piece(banks, n);
+ 		for (m = 0; m < in_use->count; m++) {
+ 			range = memory_handover_piece(in_use, m);
++			if (range.what == kMemoryUntilStarted)
++				continue;
+ 			from = range.base > bank.base ? range.base : bank.base;
+ 			to = range.base + range.size;
+ 			if (to > bank.base + bank.size)
+--- a/osfmk/ppc/memory_handover.h
++++ b/osfmk/ppc/memory_handover.h
+@@ -42,7 +42,7 @@
+ /* Piece n of a list, n below its count */
+ extern struct memory_piece	memory_handover_piece(const struct memory_list *list, unsigned int n);
+ 
+-/* The bytes of all banks, and those in a bank and in none of the ranges */
++/* The size of all banks, and the size of the part of them outside every range in use; ranges of kMemoryUntilStarted count as free */
+ extern uint64_t		memory_handover_size(const struct memory_list *banks);
+ extern uint64_t		memory_handover_free(const struct memory_list *banks, const struct memory_list *in_use);
+ 
