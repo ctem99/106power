@@ -1,0 +1,278 @@
+AppleMacRiscPCI for ppc64.
+The entries of the DART's table are UInt32; ppnum_t has 64 bits in the 64-bit kernel. getPhysicalSegment with kIOMemoryMapperNone
+replaces getPhysicalSegment64, which the 64-bit interface lacks.
+
+diff --git a/AppleDART.cpp b/AppleDART.cpp
+index 1e45668..5244fa5 100644
+--- a/AppleDART.cpp
++++ b/AppleDART.cpp
+@@ -131,7 +131,7 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ 
+ // General constants about all VART/DART style Address Re-Mapping Tables
+ #define kMapperPage	    (4 * 1024)
+-#define kTransPerPage	    (kMapperPage / sizeof(ppnum_t))
++#define kTransPerPage	    ((UInt32) (kMapperPage / sizeof(UInt32)))
+ 
+ // 2Gb System table and 32Mb Regular (i.e. not system) table
+ #define kSysTableMapped	    (2UL * 1024 * 1024 * 1024)
+@@ -153,7 +153,8 @@ class AppleDART : public IOMapper
+     OSDeclareDefaultStructors(AppleDART);
+ 
+ // alias the fTable variable into our mappings table
+-#define fMappings	((volatile ppnum_t *) super::fTable)
++// A table entry has 32 bits; ppnum_t has 64 bits in a 64-bit kernel
++#define fMappings	((volatile UInt32 *) super::fTable)
+ 
+ private:
+ 
+@@ -288,7 +289,7 @@ bool AppleDART::initHardware(IOService *provider)
+ 
+ 	// @@@ gvdl: Must be a guppy, there has to be a better way.
+ 	gCacheLineSize = 128;
+-	if (PE_parse_boot_arg("artsize", &bootArg ))
++	if (PE_parse_boot_argn("artsize", &bootArg, sizeof(bootArg)))
+ 	    dartSizePages = bootArg;
+ 	if (!dartSizePages)
+ 	    dartSizePages = kSysDARTSize;
+@@ -325,7 +326,7 @@ bool AppleDART::initHardware(IOService *provider)
+     fDARTCNTLVal = readReg(fDARTSIZEReg) | setDARTSIZE(dartSizePages);
+     writeReg(fDARTSIZEReg, fDARTCNTLVal);
+ 
+-    fDARTCNTLVal = readReg(fDARTBASEReg) | setDARTBASE(fTablePhys);
++    fDARTCNTLVal = readReg(fDARTBASEReg) | setDARTBASE((UInt32) fTablePhys);
+     writeReg(fDARTBASEReg, fDARTCNTLVal);
+ 
+     fDARTCNTLVal |= setDARTEN(); // Enable the DART
+@@ -335,7 +336,7 @@ bool AppleDART::initHardware(IOService *provider)
+     invalidateDART(0, dartSizePages * kTransPerPage);
+ 
+     breakUp(0, fNumZones, 0);
+-    *(ppnum_t *) fTable = kInvalidInUse;
++    *(UInt32 *) fTable = kInvalidInUse;
+ 
+     fDummyPage = IOMallocAligned(0x1000, 0x1000);
+     fDummyPageNumber =
+@@ -392,7 +393,7 @@ void AppleDART::breakUp(unsigned start, unsigned end, unsigned freeInd)
+ 	// desired zone.
+ 	end--;
+ 	zoneSize = (kMinZoneSize/2 << end);
+-	ppnum_t tail = freeInd + zoneSize;
++	UInt32 tail = freeInd + zoneSize;
+ 
+ 	// By definition free lists must be empty
+ 	fFreeLists[end] = tail;
+@@ -406,7 +407,7 @@ void AppleDART::breakUp(unsigned start, unsigned end, unsigned freeInd)
+ ppnum_t AppleDART::iovmAlloc(IOItemCount pages)
+ {
+     unsigned int zone, zoneSize, z, cnt;
+-    ppnum_t next, ret = 0;
++    UInt32 next, ret = 0;
+     FreeDARTEntry *freeDART = (FreeDARTEntry *) fTable;
+ 
+     // Force an extra page on every allocation
+@@ -458,11 +459,11 @@ ppnum_t AppleDART::iovmAlloc(IOItemCount pages)
+     }
+ 
+     // ret is free list offset not page offset;
+-    ret *= kActivePerFree;
++    ret *= (UInt32) kActivePerFree;
+ 
+-    ppnum_t pageEntry = fDummyPageNumber | kValidEntry;
++    UInt32 pageEntry = (UInt32) fDummyPageNumber | kValidEntry;
+     for (cnt = 0; cnt < pages; cnt++) {
+-	volatile ppnum_t *activeDART = &fMappings[ret + cnt];
++	volatile UInt32 *activeDART = &fMappings[ret + cnt];
+ 	*activeDART = pageEntry;
+     }
+ 
+@@ -518,8 +519,9 @@ void AppleDART::invalidateDART(ppnum_t pnum, IOItemCount size)
+     tlbInvalidate(pnum, size);
+ }
+ 
+-void AppleDART::iovmFree(ppnum_t addr, IOItemCount pages)
++void AppleDART::iovmFree(ppnum_t page, IOItemCount pages)
+ {
++    UInt32 addr = (UInt32) page;	// within the table
+     unsigned int zone, zoneSize, z;
+     FreeDARTEntry *freeDART = (FreeDARTEntry *) fTable;
+ 
+@@ -543,18 +545,18 @@ void AppleDART::iovmFree(ppnum_t addr, IOItemCount pages)
+ 
+     invalidateDART(addr, pages);
+ 
+-    addr /= kActivePerFree;
++    addr /= (UInt32) kActivePerFree;
+ 
+     // We are freeing a block, check to see if pairs are available for 
+     // coalescing.  We will walk up the entire chain if we can.
+     for (z = zone; z < fNumZones; z++) {
+-	ppnum_t pair = addr ^ (kMinZoneSize/2 << z);	// Find pair address
++	UInt32 pair = addr ^ (kMinZoneSize/2 << z);	// Find pair address
+ 	if (freeDART[pair].fValid || freeDART[pair].fInUse || (freeDART[pair].fSize != z))
+ 	    break;
+ 
+ 	// The paired alloc entry is free if we are here
+-	ppnum_t next = freeDART[pair].fNext;
+-	ppnum_t prev = freeDART[pair].fPrev;
++	UInt32 next = freeDART[pair].fNext;
++	UInt32 prev = freeDART[pair].fPrev;
+ 
+ 	// Remove the pair from its freeList
+ 	if (prev)
+@@ -592,8 +594,8 @@ addr64_t AppleDART::mapAddr(IOPhysicalAddress addr)
+     }
+     else
+     {
+-	ppnum_t *activeDART = (ppnum_t *) fTable;
+-	UInt offset = addr & PAGE_MASK;
++	UInt32 *activeDART = (UInt32 *) fTable;
++	UInt offset = (UInt) (addr & PAGE_MASK);
+ 
+ 	ppnum_t mappedPage = activeDART[atop_32(addr)];
+ 	if (mappedPage &  kValidEntry) {
+@@ -609,8 +611,8 @@ void AppleDART::iovmInsert(ppnum_t addr, IOItemCount offset, ppnum_t page)
+ {
+     addr += offset;	// Add the offset page to the base address
+ 
+-    volatile ppnum_t *activeDART = &fMappings[addr];
+-    *activeDART = page | kValidEntry;
++    volatile UInt32 *activeDART = &fMappings[addr];
++    *activeDART = (UInt32) page | kValidEntry;
+ 
+     // Flush changes out to the U3
+     flushMappings(activeDART, 1);
+@@ -624,10 +626,10 @@ void AppleDART::iovmInsert(ppnum_t addr, IOItemCount offset,
+     addr += offset;	// Add the offset page to the base address
+ 
+     IOItemCount i;
+-    volatile ppnum_t *activeDART = &fMappings[addr];
++    volatile UInt32 *activeDART = &fMappings[addr];
+ 
+     for (i = 0; i < pageCount; i++)
+-	activeDART[i] = pageList[i] | kValidEntry;
++	activeDART[i] = (UInt32) pageList[i] | kValidEntry;
+ 
+     // Flush changes out to the U3
+     flushMappings(activeDART, pageCount);
+@@ -641,10 +643,10 @@ void AppleDART::iovmInsert(ppnum_t addr, IOItemCount offset,
+     addr += offset;	// Add the offset page to the base address
+ 
+     IOItemCount i;
+-    volatile ppnum_t *activeDART = &fMappings[addr];
++    volatile UInt32 *activeDART = &fMappings[addr];
+ 
+     for (i = 0; i < pageCount; i++)
+-	activeDART[i] = pageList[i].phys_addr | kValidEntry;
++	activeDART[i] = (UInt32) pageList[i].opaque[0] | kValidEntry;
+ 
+     // Flush changes out to the U3
+     flushMappings(activeDART, pageCount);
+@@ -690,10 +692,10 @@ static inline unsigned long __lwzx(vm_address_t base, unsigned long offset)
+ // requested by the actual call, see len initialisation below.
+ void AppleDART::flushMappings(volatile void *vaddr, UInt32 numMappings)
+ {
+-    SInt32 csize = gCacheLineSize;
++    SInt32 csize = (SInt32) gCacheLineSize;
+     vm_address_t arithAddr = (vm_address_t) vaddr;
+     vm_address_t vaddr_cache_aligned = arithAddr & ~(csize-1);
+-    UInt32 len = (numMappings + 1) * sizeof(fMappings[0]);	// add one
++    UInt32 len = (numMappings + 1) * (UInt32) sizeof(fMappings[0]);	// add one
+     SInt c, end = ((SInt)((arithAddr & (csize-1)) + len)) - csize;
+ 
+     for (c = 0; c < end; c += csize)
+diff --git a/AppleMacRiscPCI.cpp b/AppleMacRiscPCI.cpp
+index 7d9bdcd..8c76abb 100644
+--- a/AppleMacRiscPCI.cpp
++++ b/AppleMacRiscPCI.cpp
+@@ -144,7 +144,7 @@ bool AppleMacRiscPCI::start( IOService * provider )
+         tmpData = OSDynamicCast(OSData, uniNRegEntry->getProperty("device-rev"));
+         if (tmpData)
+ 		{
+-            uniNVersion = *(long *)tmpData->getBytesNoCopy();
++            uniNVersion = *(SInt32 *)tmpData->getBytesNoCopy();
+ 	uniNRegEntry->release();
+ 			//uniNVersion &= 0x3f;
+ 		}
+@@ -1260,8 +1260,8 @@ IOReturn AppleMacRiscAGP::createAGPSpace( IOAGPDevice * master,
+ 	dummyPage = IOBufferMemoryDescriptor::withOptions(0, page_size, page_size);
+     if (dummyPage) {
+ 	IOPhysicalLength len;
+-	dummyPhys = dummyPage->getPhysicalSegment64(0, &len);
+-        configWrite32( target, kUniNDUMMY_PAGE, dummyPhys >> PAGE_SHIFT );
++	dummyPhys = dummyPage->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
++        configWrite32( target, kUniNDUMMY_PAGE, (UInt32) (dummyPhys >> PAGE_SHIFT) );
+     }
+ 
+     agpCommandMask = 0xffffffff;
+@@ -1345,7 +1345,7 @@ IOReturn AppleMacRiscAGP::createAGPSpace( IOAGPDevice * master,
+ 
+         // IOMapPages( kernel_map, gartArray, gartPhys, gartLength, kIOMapInhibitCache );
+ 	bzero( (void *) gartArray, gartLength);
+-	flush_dcache( (vm_offset_t) gartArray, gartLength, false);
++	flush_dcache( (vm_offset_t) gartArray, (unsigned) gartLength, false);
+ 
+ #if ALLOC_AGP_RANGE
+         IORangeAllocator * platformRanges
+@@ -1379,12 +1379,12 @@ IOReturn AppleMacRiscAGP::createAGPSpace( IOAGPDevice * master,
+ 
+ 	UInt32 gartBaseExt = 0;
+ 	if (isU3)
+-	    gartBaseExt = (gartPhys >> 32);
++	    gartBaseExt = (UInt32) (gartPhys >> 32);
+ 
+         configWrite32( target, kUniNAGP_BASE, (agpBaseIndex << 28) | gartBaseExt );
+ 
+         configWrite32( target, kUniNGART_BASE,
+-     			(gartPhys & ~PAGE_MASK) | (agpLength / agpSpacePerPage));
++     			(UInt32) ((gartPhys & ~PAGE_MASK) | (agpLength / agpSpacePerPage)));
+ 
+         err = kIOReturnSuccess;
+ 
+@@ -1504,9 +1504,9 @@ IOReturn AppleMacRiscAGP::commitAGPMemory( IOAGPDevice * master,
+     agpOffset /= (page_size / 4);
+     agpFlushStart = agpOffset;
+ 
+-    while( (phys64 = memory->getPhysicalSegment64(offset, &len)))
++    while( (phys64 = memory->getPhysicalSegment(offset, &len, kIOMemoryMapperNone)))
+     {
+-	offset += len;
++	offset += (UInt32) len;
+ 	len = (len + PAGE_MASK) & ~PAGE_MASK;
+ 	while( len > 0) {
+ 	    if (isU3)
+@@ -1514,7 +1514,7 @@ IOReturn AppleMacRiscAGP::commitAGPMemory( IOAGPDevice * master,
+ 				    (((UInt32)(phys64 >> PAGE_SHIFT)) | 0x80000000));
+ 	    else
+ 		OSWriteLittleInt32( gartArray, agpOffset,
+-				    ((phys64 & ~PAGE_MASK) | 1));
++				    (UInt32) ((phys64 & ~PAGE_MASK) | 1));
+ 	    agpOffset += 4;
+ 	    phys64 += page_size;
+ 	    len -= page_size;
+@@ -1533,7 +1533,7 @@ IOReturn AppleMacRiscAGP::commitAGPMemory( IOAGPDevice * master,
+     flushLength = (flushLength + 31) & ~31;
+     sync();
+     isync();
+-    flush_dcache( ((vm_offset_t) gartArray)+agpFlushStart, flushLength, false);
++    flush_dcache( ((vm_offset_t) gartArray)+agpFlushStart, (unsigned) flushLength, false);
+     sync();
+     isync();
+     len = OSReadLittleInt32( gartArray, agpOffset - 4 );
+@@ -1588,7 +1588,7 @@ IOReturn AppleMacRiscAGP::releaseAGPMemory( IOAGPDevice * master,
+     flushLength = (flushLength + 31) & ~31;
+     sync();
+     isync();
+-    flush_dcache( ((vm_offset_t) gartArray)+agpFlushStart, flushLength, false);
++    flush_dcache( ((vm_offset_t) gartArray)+agpFlushStart, (unsigned) flushLength, false);
+     sync();
+     isync();
+     length = OSReadLittleInt32( gartArray, agpOffset - 4 );
+@@ -1782,7 +1782,7 @@ IOReturn AppleMacRiscAGP::restoreDeviceState( IOPCIDevice * device,
+ {
+     IOReturn		ret;
+     IOAGPDevice *	agpDev;
+-    UInt32		agpSave[3];
++    UInt32		agpSave[3] = { 0, 0, 0 };
+     IOPCIAddressSpace 	target = getBridgeSpace();
+ 
+     agpDev = OSDynamicCast( IOAGPDevice, device);

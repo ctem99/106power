@@ -1,0 +1,298 @@
+AppleMPIC for ppc64.
+Register addresses have 64 bits; lwbrx and stwbrx of ppc/proc_reg.h, which take 32-bit addresses, are replaced by
+OSReadLittleInt32 and OSWriteLittleInt32. The vector methods take IOInterruptVectorNumber, an int32_t in 64-bit code: with long they
+do not override those of IOInterruptController.
+
+diff --git a/AppleMPIC.cpp b/AppleMPIC.cpp
+index 173ba6e..af3e6a7 100644
+--- a/AppleMPIC.cpp
++++ b/AppleMPIC.cpp
+@@ -69,7 +69,8 @@ OSDefineMetaClassAndStructors(AppleMPICInterruptController, IOInterruptControlle
+ 
+ bool AppleMPICInterruptController::start(IOService *provider)
+ {
+-	long				cnt, regTemp;
++	SInt32				cnt;
++	UInt32				regTemp;
+ 	OSObject			*tmpObject;
+ 	IOInterruptAction	handler;
+ 
+@@ -121,7 +122,7 @@ bool AppleMPICInterruptController::start(IOService *provider)
+ 	numVectors = ((regTemp & kFRRNumIRQsMask) >> kFRRNumIRQsShift) + 1;
+   
+ 	// Allocate the memory for the senses.
+-	senses = (UInt32 *)IOMalloc ((numVectors + numCPUs) * sizeof (long));
++	senses = (UInt32 *)IOMalloc ((numVectors + numCPUs) * sizeof (UInt32));
+ 	if (senses == NULL) return false;
+ 	for (cnt = 0; cnt < (numVectors + numCPUs); cnt++)
+ 		senses[cnt] = 0;
+@@ -264,25 +265,25 @@ IOReturn AppleMPICInterruptController::callPlatformFunction(const OSSymbol *func
+ 	if (functionName == mpic_getIPIVector)
+ 	{
+ 		OSData **tmpOSData = (OSData**)param2;
+-		*tmpOSData = getIPIVector(*(long *)param1);
++		*tmpOSData = getIPIVector(*(SInt32 *)param1);
+ 		return kIOReturnSuccess;
+ 	}
+     
+ 	if (functionName == mpic_setCurrentTaskPriority)
+ 	{
+-		setCurrentTaskPriority(*(long *)param1);
++		setCurrentTaskPriority(*(SInt32 *)param1);
+ 		return kIOReturnSuccess;
+ 	}
+     
+ 	if (functionName == mpic_setUpForSleep)
+ 	{
+-		setUpForSleep((bool)param1, (int)param2);
++		setUpForSleep((bool)param1, (int)(long)param2);
+ 		return kIOReturnSuccess;
+ 	}
+   
+ 	if (functionName == mpic_dispatchIPI)
+ 	{
+-		dispatchIPI(*(long *)param1, (long)param2);
++		dispatchIPI(*(SInt32 *)param1, (long)param2);
+ 		return kIOReturnSuccess;
+ 	}
+ 
+@@ -311,8 +312,8 @@ IOReturn AppleMPICInterruptController::getInterruptType(IOService *nub,
+ 
+ 	interruptSources = nub->_interruptSources;
+ 	vectorData       = interruptSources[source].vectorData;
+-	vectorNumber      = *(long *)vectorData->getBytesNoCopy();
+-	*interruptType    = (((long *)vectorData->getBytesNoCopy())[1]) & kIntrTypeMask;
++	vectorNumber      = *(SInt32 *)vectorData->getBytesNoCopy();
++	*interruptType    = (((SInt32 *)vectorData->getBytesNoCopy())[1]) & kIntrTypeMask;
+ 
+ 	return kIOReturnSuccess;
+ }
+@@ -348,7 +349,7 @@ IOReturn AppleMPICInterruptController::handleInterrupt(	void *		/*refCon*/,
+ 														IOService *	/*nub*/,
+ 														int			source)
+ {
+-	long				vectorNumber, level, sense;
++	UInt32				vectorNumber, level, sense;
+ 	IOInterruptVector	*vector;
+     
+ 	do
+@@ -379,7 +380,7 @@ IOReturn AppleMPICInterruptController::handleInterrupt(	void *		/*refCon*/,
+ 			isync();
+ 
+ 			// this seems hokey/dangerous, since vector->handler and vector->target may not be 32-bit values ...
+-			KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IHDLR, 0), vectorNumber, (unsigned int)vector->handler, (unsigned int)vector->target, 0, 0);
++			KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IHDLR, 0), vectorNumber, (uintptr_t)vector->handler, (uintptr_t)vector->target, 0, 0);
+         
+ 			// Call the handler if it exists.
+ 			if (vector->interruptRegistered)
+@@ -432,7 +433,7 @@ IOReturn AppleMPICInterruptController::handleInterrupt(	void *		/*refCon*/,
+ 
+ ************************************************************************************/
+ 
+-bool AppleMPICInterruptController::vectorCanBeShared(long /*vectorNumber*/, IOInterruptVector */*vector*/)
++bool AppleMPICInterruptController::vectorCanBeShared(IOInterruptVectorNumber /*vectorNumber*/, IOInterruptVector */*vector*/)
+ {
+ 	return true;
+ }
+@@ -446,19 +447,20 @@ bool AppleMPICInterruptController::vectorCanBeShared(long /*vectorNumber*/, IOIn
+ 
+ ************************************************************************************/
+ 
+-void AppleMPICInterruptController::initVector(long vectorNumber, IOInterruptVector *vector)
++void AppleMPICInterruptController::initVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector)
+ {
+ 	IOInterruptSource *interruptSources;
+-	long              vectorType;
++	UInt32            vectorType;
+ 	OSData            *vectorData;
+-	long              regTemp, vectorBase;
++	UInt32            regTemp;
++	IOVirtualAddress  vectorBase;
+ 
+ 	// Get the vector's type.
+ 	interruptSources = vector->nub->_interruptSources;
+ 	vectorData = interruptSources[vector->source].vectorData;
+ 
+ 	// vectorType can now include information indicating it arrives over HyperTransport
+-	vectorType = ((long *)vectorData->getBytesNoCopy())[1];
++	vectorType = ((SInt32 *)vectorData->getBytesNoCopy())[1];
+ 
+ 	senses[vectorNumber] = vectorType;
+ 	if (vectorType & kIntrHTMask)
+@@ -491,7 +493,7 @@ void AppleMPICInterruptController::initVector(long vectorNumber, IOInterruptVect
+ 			// Normal MPIC interrupt - set edge/level accordingly
+ 			regTemp |= ((vectorType & kIntrTypeMask) == kIOInterruptTypeLevel) ? kIntnVPRSense : 0;
+ 			
+-		regTemp |= vectorNumber << kIntnVPRVectorShift;
++		regTemp |= (UInt32)vectorNumber << kIntnVPRVectorShift;
+ 		STWBRX(regTemp, vectorBase + kIntnVecPriOffset);
+ 		EIEIO();
+ 	}
+@@ -501,7 +503,7 @@ void AppleMPICInterruptController::initVector(long vectorNumber, IOInterruptVect
+     
+ 		// IPI Vectors start masked with priority 14.
+ 		regTemp  = kIntnVPRMask | (14 << kIntnVPRPriorityShift);
+-		regTemp |= vectorNumber << kIntnVPRVectorShift;
++		regTemp |= (UInt32)vectorNumber << kIntnVPRVectorShift;
+ 		STWBRX(regTemp, vectorBase + kIPInVecPriOffset);
+ 		EIEIO();
+ 	}
+@@ -518,9 +520,10 @@ void AppleMPICInterruptController::initVector(long vectorNumber, IOInterruptVect
+ 
+ ************************************************************************************/
+ 
+-void AppleMPICInterruptController::disableVectorHard(long vectorNumber, IOInterruptVector */*vector*/)
++void AppleMPICInterruptController::disableVectorHard(IOInterruptVectorNumber vectorNumber, IOInterruptVector */*vector*/)
+ {
+-	long     regTemp, vectorBase;
++	UInt32   regTemp;
++	IOVirtualAddress vectorBase;
+   
+ 	if (vectorNumber < numVectors)
+ 	{
+@@ -550,9 +553,10 @@ void AppleMPICInterruptController::disableVectorHard(long vectorNumber, IOInterr
+ 
+ ************************************************************************************/
+ 
+-void AppleMPICInterruptController::enableVector(long vectorNumber, IOInterruptVector */*vector*/)
++void AppleMPICInterruptController::enableVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector */*vector*/)
+ {
+-	long     regTemp, vectorBase, sense;
++	UInt32   regTemp, sense;
++	IOVirtualAddress vectorBase;
+ 
+ 	sense = senses[vectorNumber];
+ 
+@@ -592,16 +596,16 @@ void AppleMPICInterruptController::enableVector(long vectorNumber, IOInterruptVe
+ 
+ OSData *AppleMPICInterruptController::getIPIVector(long physCPU)
+ {
+-	long   tmpLongs[2];
++	SInt32 tmpLongs[2];
+ 	OSData *tmpData;
+ 
+ 	if ((physCPU < 0) && (physCPU >= numCPUs))
+ 		return 0;
+ 
+-	tmpLongs[0] = numVectors + physCPU;
++	tmpLongs[0] = numVectors + (SInt32)physCPU;
+ 	tmpLongs[1] = kIOInterruptTypeEdge;
+ 
+-	tmpData = OSData::withBytes(tmpLongs, 2 * sizeof(long));
++	tmpData = OSData::withBytes(tmpLongs, 2 * sizeof(SInt32));
+ 
+ 	return tmpData;
+ }
+@@ -617,7 +621,8 @@ OSData *AppleMPICInterruptController::getIPIVector(long physCPU)
+ 
+ void AppleMPICInterruptController::dispatchIPI(long source, long targetMask)
+ {
+-	long ipiBase, cnt;
++	IOVirtualAddress ipiBase;
++	SInt32 cnt;
+ 
+ 	ipiBase = mpicBaseAddress + kPnIPImDispOffset + kPnStride * source;
+ 
+@@ -644,12 +649,12 @@ void AppleMPICInterruptController::dispatchIPI(long source, long targetMask)
+ 
+ void AppleMPICInterruptController::setCurrentTaskPriority(long priority)
+ {
+-	long cnt;
++	SInt32 cnt;
+   
+ 	// Set the all CPUs Current Task Priority.
+ 	for(cnt = 0; cnt < numCPUs; cnt++)
+ 	{
+-		STWBRX(priority, mpicBaseAddress + kPnCurrTskPriOffset + (kPnStride*cnt));
++		STWBRX((UInt32)priority, mpicBaseAddress + kPnCurrTskPriOffset + (kPnStride*cnt));
+ 		EIEIO();
+ 	}
+ 	
+@@ -730,12 +735,12 @@ void AppleMPICInterruptController::setUpForSleep(bool goingToSleep, int cpu)
+ 
+ 		if (numCPUs > 1)
+ 		{
+-			STWBRX (0x80000000, (unsigned int)ipivecPriOffset);
++			STWBRX (0x80000000, (IOVirtualAddress)ipivecPriOffset);
+ 			//*ipivecPriOffset = 0x00000080;
+ 			EIEIO();
+ 		}
+         
+-		STWBRX (0xF, (unsigned int)currentTaskPri);
++		STWBRX (0xF, (IOVirtualAddress)currentTaskPri);
+ 		//*currentTaskPri =  (0x0000000F << 24);
+ 		EIEIO();
+ 
+@@ -746,8 +751,8 @@ void AppleMPICInterruptController::setUpForSleep(bool goingToSleep, int cpu)
+ 		//DLOG( "AppleMPICInterruptController::setUpForSleep ipivecPriOffset(0x%08lx) = 0x%08lx\n",(UInt32)ipivecPriOffset, originalIpivecPriOffsets[cpu] );
+ 		//DLOG( "AppleMPICInterruptController::setUpForSleep currentTaskPri(0x%08lx)  = 0x%08lx\n",(UInt32)currentTaskPri, originalCurrentTaskPris[cpu] );
+ 
+-		DLOG( "AppleMPICInterruptController::setUpForSleep on wake ipivecPriOffset(0x%08lx) = 0x%08lx - LWBRX(0x%lx)\n",(UInt32)ipivecPriOffset, *ipivecPriOffset, LWBRX ((unsigned int)ipivecPriOffset) );
+-		DLOG( "AppleMPICInterruptController::setUpForSleep on wake currentTaskPri(0x%08lx)  = 0x%08lx - LWBRX(0x%lx)\n",(UInt32)currentTaskPri, *currentTaskPri, LWBRX ((unsigned int)currentTaskPri) );
++		DLOG( "AppleMPICInterruptController::setUpForSleep on wake ipivecPriOffset(0x%08lx) = 0x%08lx - LWBRX(0x%lx)\n",(UInt32)ipivecPriOffset, *ipivecPriOffset, LWBRX ((IOVirtualAddress)ipivecPriOffset) );
++		DLOG( "AppleMPICInterruptController::setUpForSleep on wake currentTaskPri(0x%08lx)  = 0x%08lx - LWBRX(0x%lx)\n",(UInt32)currentTaskPri, *currentTaskPri, LWBRX ((IOVirtualAddress)currentTaskPri) );
+ 
+ 		if (resetOnWake && (cpu == 0))
+ 		{
+@@ -804,7 +809,7 @@ void AppleMPICInterruptController::setUpForSleep(bool goingToSleep, int cpu)
+ 			EIEIO();
+ 		}
+ 
+-		STWBRX (0, (unsigned int)currentTaskPri);
++		STWBRX (0, (IOVirtualAddress)currentTaskPri);
+ 		//*currentTaskPri =  (0x00000000 << 24); // originalCurrentTaskPris[cpu];
+ 		EIEIO();
+ 
+@@ -865,8 +870,8 @@ IOPCIDevice *AppleMPICInterruptController::configureHTInterruptProvider ( UInt32
+ 					if (((configData >> 24) & 0xFF) == kHTIntCapType)
+ 					{
+ 						// This is the one we're looking for
+-						*htIntCapOffset = offset;
+-						*htIntDataPort = offset + sizeof (UInt32);
++						*htIntCapOffset = (UInt32)offset;
++						*htIntDataPort = (UInt32)(offset + sizeof (UInt32));
+ 						break;
+ 					}
+ 					// keep looking
+diff --git a/AppleMPIC.h b/AppleMPIC.h
+index 3d4089c..d00fac0 100644
+--- a/AppleMPIC.h
++++ b/AppleMPIC.h
+@@ -137,10 +137,11 @@ typedef volatile MPICState *MPICStatePtr;
+ 
+ #if defined( __ppc__ )
+ 
+-#	define LWBRX(a)	(accessBigEndian ? *(UInt32 *)(a)       : lwbrx(a))
++	// lwbrx and stwbrx of ppc/proc_reg.h take 32-bit addresses
++#	define LWBRX(a)	(accessBigEndian ? *(volatile UInt32 *)(a) : OSReadLittleInt32((volatile void *)(a), 0))
+ 	//#define STWBRX(v,a) (accessBigEndian ? (*(UInt32 *)(a) = (v)) : (stwbrx((v),(a))))
+ 	//The compiler doesn't like the ? : form of the macro for STWBRX.  Don't ask me why.
+-#	define STWBRX(v,a) if (accessBigEndian)  (*(UInt32 *)(a) = (v)); else stwbrx((v),(a))
++#	define STWBRX(v,a) if (accessBigEndian)  (*(volatile UInt32 *)(a) = (v)); else OSWriteLittleInt32((volatile void *)(a), 0, (v))
+ 
+ #		define EIEIO()		eieio()
+ #else
+@@ -159,7 +160,7 @@ class AppleMPICInterruptController : public IOInterruptController
+ 	OSDeclareDefaultStructors(AppleMPICInterruptController);
+   
+ private:
+-	IOLogicalAddress		mpicBaseAddress;
++	IOVirtualAddress		mpicBaseAddress;
+ 	IOMemoryMap				*mpicMemoryMap;
+ 	int						numCPUs;
+ 	int						numVectors;
+@@ -203,10 +204,10 @@ public:
+ 	virtual IOReturn handleInterrupt(void *refCon,
+ 		IOService *nub, int source);
+   
+-	virtual bool vectorCanBeShared(long vectorNumber, IOInterruptVector *vector);
+-	virtual void initVector(long vectorNumber, IOInterruptVector *vector);
+-	virtual void disableVectorHard(long vectorNumber, IOInterruptVector *vector);
+-	virtual void enableVector(long vectorNumber, IOInterruptVector *vector);
++	virtual bool vectorCanBeShared(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector);
++	virtual void initVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector);
++	virtual void disableVectorHard(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector);
++	virtual void enableVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector);
+ 
+ 	virtual OSData *getIPIVector(long physCPU);
+ 	virtual void   dispatchIPI(long source, long targetMask);

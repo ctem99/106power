@@ -1,0 +1,78 @@
+AppleK2SATARoot for ppc64: the vector methods take IOInterruptVectorNumber, an int32_t in 64-bit code.
+
+diff --git a/AppleK2SATARoot.cpp b/AppleK2SATARoot.cpp
+index eeecae8..e7651e7 100644
+--- a/AppleK2SATARoot.cpp
++++ b/AppleK2SATARoot.cpp
+@@ -579,7 +579,7 @@ AppleK2SATAIC::start(IOService *provider, UInt8* inBar5)
+ 	}
+ 
+ 	UInt32 numVectors = K2SATANumVectors;
+-	UInt32 sizeofVectors = numVectors * sizeof(IOInterruptVector);
++	UInt32 sizeofVectors = (UInt32) (numVectors * sizeof(IOInterruptVector));
+   
+ 	// Allocate the memory for the vectors.
+ 	vectors = (IOInterruptVector *)IOMalloc(sizeofVectors);
+@@ -647,7 +647,7 @@ AppleK2SATAIC::handleInterrupt( 	void* /*refCon*/,
+ 								int /*source*/ )
+ {
+ 
+-	long				vectorNumber = 0;
++	IOInterruptVectorNumber	vectorNumber = 0;
+ 	IOInterruptVector	*vector;
+ //	unsigned short		events;
+ 
+@@ -691,7 +691,7 @@ AppleK2SATAIC::handleInterrupt( 	void* /*refCon*/,
+ }
+   
+ bool 
+-AppleK2SATAIC::vectorCanBeShared(long vectorNumber, IOInterruptVector *vector)
++AppleK2SATAIC::vectorCanBeShared(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector)
+ {
+ 
+ 	return false;
+@@ -700,14 +700,14 @@ AppleK2SATAIC::vectorCanBeShared(long vectorNumber, IOInterruptVector *vector)
+ 
+ 
+ void 
+-AppleK2SATAIC::initVector(long vectorNumber, IOInterruptVector *vector)
++AppleK2SATAIC::initVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector)
+ {
+ 
+ 	return;
+ }
+ 
+ void 
+-AppleK2SATAIC::disableVectorHard(long vectorNumber, IOInterruptVector *vector)
++AppleK2SATAIC::disableVectorHard(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector)
+ {
+ 	switch( vectorNumber )
+ 	{
+@@ -720,7 +720,7 @@ AppleK2SATAIC::disableVectorHard(long vectorNumber, IOInterruptVector *vector)
+ }
+ 
+ void 
+-AppleK2SATAIC::enableVector(long vectorNumber, IOInterruptVector *vector)
++AppleK2SATAIC::enableVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector)
+ {
+ 
+ 	switch( vectorNumber )
+diff --git a/AppleK2SATARoot.h b/AppleK2SATARoot.h
+index b647f10..a50feda 100644
+--- a/AppleK2SATARoot.h
++++ b/AppleK2SATARoot.h
+@@ -141,10 +141,10 @@ public:
+ 										IOService *nub,
+ 										int source );
+   
+-	virtual bool vectorCanBeShared(long vectorNumber, IOInterruptVector *vector);
+-	virtual void initVector(long vectorNumber, IOInterruptVector *vector);
+-	virtual void disableVectorHard(long vectorNumber, IOInterruptVector *vector);
+-	virtual void enableVector(long vectorNumber, IOInterruptVector *vector);
++	virtual bool vectorCanBeShared(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector);
++	virtual void initVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector);
++	virtual void disableVectorHard(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector);
++	virtual void enableVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *vector);
+  	
+ 
+ protected:

@@ -1,0 +1,242 @@
+IOKeyLargo and AppleK2 for ppc64.
+Register addresses have 64 bits, parameters of platform functions are uintptr_t, values of the device tree are read as 32-bit words.
+keyLargo_getHostKeyLargo stores a pointer of 64 bits.
+
+diff --git a/AppleK2.cpp b/AppleK2.cpp
+index 586e479..be67cd1 100644
+--- a/AppleK2.cpp
++++ b/AppleK2.cpp
+@@ -78,7 +78,7 @@ bool AppleK2::start(IOService *provider)
+ 	tmpData = OSDynamicCast(OSData, provider->getProperty("name"));
+ 	if (tmpData == 0) return false;
+   
+-	if (tmpData->isEqualTo ("mac-io", strlen ("mac-io")))
++	if (tmpData->isEqualTo ("mac-io", (unsigned)strlen ("mac-io")))
+         gHostK2 = this;
+ 	
+ 	// callPlatformFunction symbols
+@@ -131,7 +131,9 @@ bool AppleK2::start(IOService *provider)
+ 	// Locate Our HyperTransport parent's LDT capability block (if present)
+ 	htLinkCapabilitiesBase = 0;
+ 	if (pciProvider = OSDynamicCast (IOPCIDevice, keyLargoService->getParentEntry(gIODTPlane))) {
+-		pciProvider->extendedFindPCICapability((UInt32)kIOPCILDTCapability, &htLinkCapabilitiesBase);
++		IOByteCount capability = 0;
++		pciProvider->extendedFindPCICapability((UInt32)kIOPCILDTCapability, &capability);
++		htLinkCapabilitiesBase = (UInt32)capability;
+ 	}
+ 	
+     if(keyLargoDeviceId != kShastaDeviceId4f) {
+@@ -391,7 +393,7 @@ void AppleK2::enableCells()
+ {
+     unsigned int debugFlags;
+ 
+-    if (!PE_parse_boot_arg("debug", &debugFlags))
++    if (!PE_parse_boot_argn("debug", &debugFlags, sizeof (debugFlags)))
+         debugFlags = 0;
+ 
+     if( debugFlags & 0x18) {
+@@ -814,7 +816,8 @@ bool AppleK2::performFunction(IOPlatformFunction *func, void *pfParam1,
+ {
+ 	static IOLock				*pfLock;
+ 	IOPlatformFunctionIterator 	*iter;
+-	UInt32 						cmd, cmdLen, result, param1, param2, param3, param4, param5, 
++	UInt32 						cmd, cmdLen, result;
++	uintptr_t					param1, param2, param3, param4, param5, 
+ 									param6, param7, param8, param9, param10;
+ 	
+ 	if (!func)
+@@ -847,7 +850,7 @@ bool AppleK2::performFunction(IOPlatformFunction *func, void *pfParam1,
+ 
+ 		switch (cmd) {
+             case kCommandWriteReg32:
+-                safeWriteRegUInt32(param1, param3, param2);
++                safeWriteRegUInt32(param1, (UInt32)param3, (UInt32)param2);
+                 break;
+                 
+             case kCommandReadReg32:
+@@ -855,7 +858,7 @@ bool AppleK2::performFunction(IOPlatformFunction *func, void *pfParam1,
+                 break;
+                 
+             case kCommandWriteReg8:
+-                safeWriteRegUInt8(param1, param3, param2);
++                safeWriteRegUInt8(param1, (UInt8)param3, (UInt8)param2);
+                 break;
+                 
+             case kCommandReadReg8:
+@@ -863,19 +866,19 @@ bool AppleK2::performFunction(IOPlatformFunction *func, void *pfParam1,
+                 break;
+                 
+             case kCommandReadReg32MaskShRtXOR:
+-                *(UInt32 *)pfParam1 = ((safeReadRegUInt32(param1) & param2) >> param3) ^ param4;
++                *(UInt32 *)pfParam1 = (UInt32)(((safeReadRegUInt32(param1) & param2) >> param3) ^ param4);
+                 break;
+                 
+             case kCommandReadReg8MaskShRtXOR:
+-                 *(UInt8 *)pfParam1 = ((safeReadRegUInt8(param1) & param2) >> param3) ^ param4;
++                 *(UInt8 *)pfParam1 = (UInt8)(((safeReadRegUInt8(param1) & param2) >> param3) ^ param4);
+                  break;
+                  
+             case kCommandWriteReg32ShLtMask:
+-                safeWriteRegUInt32(param1, param3, ((UInt32)pfParam1)<<param2);
++                safeWriteRegUInt32(param1, (UInt32)param3, (UInt32)(uintptr_t)pfParam1 << param2);
+                 break;
+                 
+             case kCommandWriteReg8ShLtMask:
+-                safeWriteRegUInt8(param1, param3, ((UInt32)pfParam1)<<param2);
++                safeWriteRegUInt8(param1, (UInt8)param3, (UInt8)((uintptr_t)pfParam1 << param2));
+                 break;
+                 
+ 			default:
+@@ -963,13 +966,13 @@ IOReturn AppleK2::callPlatformFunction(const OSSymbol *functionName,
+ 
+     if (functionName == keyLargo_writeRegUInt8)
+     {
+-        writeRegUInt8(*(unsigned long *)param1, (UInt32)param2);
++        writeRegUInt8(*(UInt32 *)param1, (UInt32)(uintptr_t)param2);
+         return kIOReturnSuccess;
+     }
+ 
+     if (functionName == keyLargo_safeWriteRegUInt8)
+     {
+-        safeWriteRegUInt8((unsigned long)param1, (UInt32)param2, (UInt32)param3);
++        safeWriteRegUInt8((unsigned long)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3);
+         return kIOReturnSuccess;
+     }
+ 
+@@ -985,7 +988,7 @@ IOReturn AppleK2::callPlatformFunction(const OSSymbol *functionName,
+ //kprintf("keyLargo_safeWriteRegUInt32(%p, %p, %p)\n",
+ //        param1, param2, param3);
+         
+-        safeWriteRegUInt32((unsigned long)param1, (UInt32)param2, (UInt32)param3);
++        safeWriteRegUInt32((unsigned long)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3);
+         return kIOReturnSuccess;
+     }
+ 
+@@ -999,7 +1002,7 @@ IOReturn AppleK2::callPlatformFunction(const OSSymbol *functionName,
+ 
+     if (functionName->isEqualTo("EnableSCC"))
+     {
+-        EnableSCC((bool)param1, (UInt32)param2, (bool)param3);
++        EnableSCC((bool)param1, (UInt32)(uintptr_t)param2, (bool)param3);
+         return kIOReturnSuccess;
+     }
+ 
+@@ -1023,14 +1026,14 @@ IOReturn AppleK2::callPlatformFunction(const OSSymbol *functionName,
+ 	
+     if (functionName == keyLargo_getHostKeyLargo)
+     {
+-        UInt32 *returnVal = (UInt32 *)param1;
+-		*returnVal = (UInt32) gHostK2;
++        // param1: address of a pointer-sized variable of the caller
++        *(AppleK2 **)param1 = gHostK2;
+         return kIOReturnSuccess;
+     }
+ 
+     if (functionName == keyLargo_powerI2S)
+     {
+-        PowerI2S((bool)param1, (UInt32)param2);
++        PowerI2S((bool)param1, (UInt32)(uintptr_t)param2);
+         return kIOReturnSuccess;
+     }
+ 
+@@ -1067,7 +1070,7 @@ IOReturn AppleK2::callPlatformFunction(const OSSymbol *functionName,
+ 	}
+ 	
+     if (functionName == k2_setHTLinkFrequency) {
+-		if (setHTLinkFrequency ((UInt32)param1))
++		if (setHTLinkFrequency ((UInt32)(uintptr_t)param1))
+ 			return kIOReturnSuccess;
+ 		return kIOReturnError;
+ 	}
+@@ -1079,7 +1082,7 @@ IOReturn AppleK2::callPlatformFunction(const OSSymbol *functionName,
+ 	}
+ 	
+     if (functionName == k2_setHTLinkWidth) {
+-		if (setHTLinkWidth ((UInt32)param1, (UInt32)param2))
++		if (setHTLinkWidth ((UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2))
+ 			return kIOReturnSuccess;
+ 		return kIOReturnError;
+ 	}
+diff --git a/BusTimings.s b/BusTimings.s
+index b53acf8..2850330 100644
+--- a/BusTimings.s
++++ b/BusTimings.s
+@@ -75,4 +75,7 @@ NewDecrementerLoop:
+ 			
+ 			; Calculate difference
+ 			subf	r3, r8, r4			; Subtract low bits (ignore wrap)
++#ifdef __ppc64__
++			clrldi	r3, r3, 32			; The result has 32 bits
++#endif
+ 			blr							; Return
+diff --git a/KeyLargo.cpp b/KeyLargo.cpp
+index b88409f..ae4d306 100644
+--- a/KeyLargo.cpp
++++ b/KeyLargo.cpp
+@@ -62,7 +62,7 @@ bool KeyLargo::start(IOService *provider)
+ 	tmpData = OSDynamicCast(OSData, entry->getProperty("clock-frequency"));
+ 	if (tmpData == 0) return false;
+ 
+-	busSpeed = *(unsigned long *)tmpData->getBytesNoCopy();
++	busSpeed = *(UInt32 *)tmpData->getBytesNoCopy();
+   
+ 	// Figure out if we're on a notebook
+ 	if (callPlatformFunction ("PlatformIsPortable", true, (void *) &hostIsMobile, (void *)0,
+@@ -84,11 +84,11 @@ bool KeyLargo::start(IOService *provider)
+ 
+ 	tmpData = OSDynamicCast(OSData, provider->getProperty("device-id"));
+ 	if (tmpData == 0) return false;
+-	keyLargoDeviceId = *(long *)tmpData->getBytesNoCopy();
++	keyLargoDeviceId = *(SInt32 *)tmpData->getBytesNoCopy();
+   
+ 	tmpData = OSDynamicCast(OSData, provider->getProperty("revision-id"));
+ 	if (tmpData == 0) return false;
+-	keyLargoVersion = *(long *)tmpData->getBytesNoCopy();
++	keyLargoVersion = *(SInt32 *)tmpData->getBytesNoCopy();
+   
+ 	if ( ( tmpData = OSDynamicCast( OSData, entry->getProperty( "model" ) ) ) != NULL ) {
+ 		strcmp((const char *)tmpData->getBytesNoCopy(), "PowerBook5,8") == 0 ? changeModemReset = true : changeModemReset = false;
+@@ -212,12 +212,13 @@ UInt8 KeyLargo::safeReadRegUInt8(unsigned long offset)
+ 
+ UInt32 KeyLargo::readRegUInt32(unsigned long offset)
+ {
+-    return lwbrx(keyLargoBaseAddress + offset);
++    // lwbrx and stwbrx of ppc/proc_reg.h take 32-bit addresses
++    return OSReadLittleInt32((volatile void *)(keyLargoBaseAddress + offset), 0);
+ }
+ 
+ void KeyLargo::writeRegUInt32(unsigned long offset, UInt32 data)
+ {
+-	stwbrx(data, keyLargoBaseAddress + offset);
++	OSWriteLittleInt32((volatile void *)(keyLargoBaseAddress + offset), 0, data);
+ 	eieio();
+ 	sync();
+ 	
+diff --git a/KeyLargo.h b/KeyLargo.h
+index 05f2066..c125c19 100644
+--- a/KeyLargo.h
++++ b/KeyLargo.h
+@@ -616,7 +616,7 @@ class KeyLargo : public AppleMacIO
+ 	OSDeclareDefaultStructors(KeyLargo);
+   
+ protected:
+-	IOLogicalAddress	keyLargoBaseAddress;
++	IOVirtualAddress	keyLargoBaseAddress;
+ 	UInt32				keyLargoVersion;
+ 	UInt32				keyLargoDeviceId;
+ 	IOService *			keyLargoService;
+diff --git a/KeyLargoWatchDogTimer.cpp b/KeyLargoWatchDogTimer.cpp
+index 7471532..d1421dc 100644
+--- a/KeyLargoWatchDogTimer.cpp
++++ b/KeyLargoWatchDogTimer.cpp
+@@ -80,8 +80,8 @@ void KeyLargoWatchDogTimer::setWatchDogTimer(UInt32 timeOut)
+     
+ 		time += offset;
+     
+-		watchDogLow = time & 0x0FFFFFFFFULL;
+-		watchDogHigh = time >> 32;
++		watchDogLow = (UInt32)(time & 0x0FFFFFFFFULL);
++		watchDogHigh = (UInt32)(time >> 32);
+     
+ 		keyLargo->writeRegUInt32(kKeyLargoWatchDogLowOffset, watchDogLow);
+ 		keyLargo->writeRegUInt32(kKeyLargoWatchDogHighOffset, watchDogHigh);
