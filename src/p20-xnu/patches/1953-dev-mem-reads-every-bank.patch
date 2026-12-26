@@ -1,0 +1,15 @@
+/dev/mem reads every bank.
+It refused what lies at 2^44 (16 TiB) or above, where page numbers of 32 bits ended. Whether an address is one of a bank's pages is asked
+of the banks alone.
+
+--- a/bsd/dev/ppc/mem.c
++++ b/bsd/dev/ppc/mem.c
+@@ -161,7 +161,7 @@
+ 			if (setup_kmem == 0)
+ 				return(ENODEV);
+ 			vll = trunc_page_64(uio->uio_offset);
+-			if((vll >> 44) || !pmap_valid_page((ppnum_t)(vll >> 12)))	/* A page of a bank of memory? */
++			if(!pmap_valid_page((ppnum_t)(vll >> 12)))	/* A page of a bank of memory? */
+ 				goto fault;
+ 
+ 			if(dgWork.dgFlags & enaDiagDM) {			/* Can we really get all memory? */

@@ -1,0 +1,81 @@
+The platform's memory is the banks.
+ApplePlatformExpert took the addresses from 0 to 2 GiB for memory and nothing else, so that its allocator of real addresses, which bus
+drivers ask for room for their devices, had every address of the memory from 2 GiB on to give away. It takes the banks now, however many
+they are and wherever they lie; ml_get_memory_bank tells it of them, from the list the kernel itself goes by. The 16 MiB of a Mac's ROM
+below 4 GiB are still taken where no bank has them. The head of ppc/mappings.h said that the tables of the banks lie in the first 2 GiB,
+which they have not since 0804.
+
+--- a/iokit/Drivers/platform/drvApplePlatformExpert/ApplePlatformExpert.cpp
++++ b/iokit/Drivers/platform/drvApplePlatformExpert/ApplePlatformExpert.cpp
+@@ -75,10 +75,14 @@
+ bool ApplePlatformExpert::configure( IOService * provider )
+ {
+   IORangeAllocator *	physicalRanges;
++  uint64_t		base, size;
++  unsigned int		bank;
+ 
+   if((physicalRanges = getPhysicalRangeAllocator())) {
+-    physicalRanges->allocateRange(0,0x80000000);		// RAM
+-    physicalRanges->allocateRange(0xff000000,0x01000000);	// ROM
++    // RAM: the banks, wherever they lie
++    for (bank = 0; ml_get_memory_bank(bank, &base, &size); bank++)
++      physicalRanges->allocateRange(base, size);
++    physicalRanges->allocateRange(0xff000000,0x01000000);	// ROM, where a bank does not have the addresses
+   }
+   return(super::configure(provider));
+ }
+--- a/osfmk/ppc/machine_routines.h
++++ b/osfmk/ppc/machine_routines.h
+@@ -290,6 +290,12 @@
+ /* Return what a table needs that is read by cpu_number(): the largest number and one, which can be more than there are hardware threads */
+ extern unsigned int		ml_get_cpu_slots(
+ 							void);
++
++/* Bank n of the memory, by address, n from 0 on; FALSE when there is none.  What lies in no bank is a device, or nothing. */
++extern boolean_t		ml_get_memory_bank(
++							unsigned int		n,
++							uint64_t			*base,
++							uint64_t			*size);
+ 
+ /* Return how many cores, chips and packages the hardware threads are in that this kernel uses; a package, the CPU in a socket, can hold
+  * more than one chip */
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -595,6 +595,20 @@
+ ml_get_cpu_slots(void)
+ {
+ 	return cpu_table_numbers();
++}
++
++/*
++ *	Routine:        ml_get_memory_bank
++ *	Function:	Where a bank of memory lies, for those outside the machine's own part that need to know memory from devices
++ */
++boolean_t
++ml_get_memory_bank(unsigned int n, uint64_t *base, uint64_t *size)
++{
++	if (n >= pmap_mem_regions_count)
++		return FALSE;
++	*base = ptoa_64(pmap_mem_regions[n].mrStart);
++	*size = ptoa_64(pmap_mem_regions[n].mrEnd + 1 - pmap_mem_regions[n].mrStart);
++	return TRUE;
+ }
+ 
+ /*
+--- a/osfmk/ppc/mappings.h
++++ b/osfmk/ppc/mappings.h
+@@ -50,11 +50,9 @@
+ 
+ /*
+  *	This control block serves as anchor for all virtual mappings of the same physical
+- *	page, i.e., aliases.  There is a table for each bank (mem_region).  All tables
+- *	must reside in V=R storage and within the first 2GB of memory. Also, the
+- *	mappings to which it points must be on at least a 64-byte boundary. These 
+- *	requirements allow a total of 2 bits for status and flags, and allow all address
+- *	calculations to be 32-bit.
++ *	page, i.e., aliases.  There is a table for each bank (mem_region), in any bank:
++ *	it is known by its real address.  The mappings to which it points must be on at
++ *	least a 64-byte boundary, which leaves the low bits of the pointer for status.
+  */
+ 
+ #pragma pack(8)							/* Make sure the structure stays as we defined it */

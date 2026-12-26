@@ -1,0 +1,17 @@
+A lock's debugging names any processor.
+The record a simple lock keeps with MACH_LDEBUG had the processor's number in eight bits. It is an int now, as cpu_number() is.
+
+--- a/osfmk/ppc/simple_lock.h
++++ b/osfmk/ppc/simple_lock.h
+@@ -89,9 +89,9 @@
+ 	void			*lock_thread;	/* thread that acquired lock */
+ 	unsigned long	duration[2];
+ 	unsigned short	state;
+-	unsigned char	lock_cpu;
++	int				lock_cpu;
+ 	void			*unlock_thread;	/* last thread to release lock */
+-	unsigned char	unlock_cpu;
++	int				unlock_cpu;
+ 	void			*unlock_pc;	/* pc where lock operation ended    */
+ } uslock_debug;
+ 

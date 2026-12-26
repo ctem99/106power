@@ -1,0 +1,106 @@
+From: 106power
+Subject: [PATCH] ppc/pnv: a distance between the chips' memory
+
+Origin: 106power P20
+
+The memory of the chips lay in one piece from 0 on, each chip's part behind the
+one before, so that a guest had memory at high real addresses only with as much
+memory below. Real machines leave gaps: in skiboot's hdata/test/op920.wsp.dts
+the second chip's memory begins at 0x200000000000, 32 TiB. The machine's option
+chip-ram-distance=<size> puts the memory of chip n at n times that address, as
+in "-M powernv8,chip-ram-distance=32T -smp 2,sockets=2"; without it nothing
+changes.
+---
+--- a/hw/ppc/pnv.c
++++ b/hw/ppc/pnv.c
+@@ -1095,7 +1095,7 @@ static void pnv_init(MachineState *machine)
+     PnvMachineClass *pmc = PNV_MACHINE_GET_CLASS(machine);
+     int max_smt_threads = pmc->max_smt_threads;
+     char *fw_filename;
+-    uint64_t chip_ram_start = 0;
++    uint64_t chip_ram_start = 0, chip_ram_offset = 0;
+     int i;
+     char *chip_typename;
+     DriveInfo *pnor;
+@@ -1122,7 +1122,9 @@ static void pnv_init(MachineState *machine)
+         exit(EXIT_FAILURE);
+     }
+ 
+-    memory_region_add_subregion(get_system_memory(), 0, machine->ram);
++    if (!pnv->chip_ram_distance) {
++        memory_region_add_subregion(get_system_memory(), 0, machine->ram);
++    }
+ 
+     /*
+      * Create our simple PNOR device
+@@ -1273,6 +1275,23 @@ static void pnv_init(MachineState *machine)
+         uint64_t chip_ram_size =  pnv_chip_get_ram_size(pnv, i);
+ 
+         pnv->chips[i] = PNV_CHIP(chip);
++
++        if (pnv->chip_ram_distance) {
++            /* each chip's part at an address of its own */
++            MemoryRegion *part = g_new(MemoryRegion, 1);
++            g_autofree char *name = g_strdup_printf("pnv.ram.chip%d", i);
++
++            if (chip_ram_size > pnv->chip_ram_distance) {
++                error_report("chip-ram-distance is less than a chip's memory");
++                exit(1);
++            }
++            memory_region_init_alias(part, OBJECT(machine), name, machine->ram,
++                                     chip_ram_offset, chip_ram_size);
++            chip_ram_offset += chip_ram_size;
++            chip_ram_start = i * pnv->chip_ram_distance;
++            memory_region_add_subregion(get_system_memory(), chip_ram_start,
++                                        part);
++        }
+ 
+         /* Distribute RAM among the chips  */
+         object_property_set_int(chip, "ram-start", chip_ram_start,
+@@ -3332,8 +3351,22 @@ static void pnv_machine_set_hb(Object *obj, bool value
+     if (value) {
+         pnv->fw_load_addr = 0x8000000;
+     }
++}
++
++static void pnv_machine_get_chip_ram_distance(Object *obj, Visitor *v,
++                                              const char *name, void *opaque,
++                                              Error **errp)
++{
++    visit_type_size(v, name, &PNV_MACHINE(obj)->chip_ram_distance, errp);
+ }
+ 
++static void pnv_machine_set_chip_ram_distance(Object *obj, Visitor *v,
++                                              const char *name, void *opaque,
++                                              Error **errp)
++{
++    visit_type_size(v, name, &PNV_MACHINE(obj)->chip_ram_distance, errp);
++}
++
+ static void pnv_machine_power8_class_init(ObjectClass *oc, const void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+@@ -3590,6 +3623,13 @@ static void pnv_machine_class_init(ObjectClass *oc, co
+                                    pnv_machine_get_hb, pnv_machine_set_hb);
+     object_class_property_set_description(oc, "hb-mode",
+                               "Use a hostboot like boot loader");
++
++    object_class_property_add(oc, "chip-ram-distance", "size",
++                              pnv_machine_get_chip_ram_distance,
++                              pnv_machine_set_chip_ram_distance, NULL, NULL);
++    object_class_property_set_description(oc, "chip-ram-distance",
++                              "Real address of a chip's memory by its number; "
++                              "0 puts the chips' memory one after another");
+ }
+ 
+ #define DEFINE_PNV8_CHIP_TYPE(type, class_initfn) \
+--- a/include/hw/ppc/pnv.h
++++ b/include/hw/ppc/pnv.h
+@@ -101,6 +101,7 @@ struct PnvMachineState {
+     PnvPnor      *pnor;
+ 
+     hwaddr       fw_load_addr;
++    uint64_t     chip_ram_distance;
+ 
+     bool         big_core;
+     bool         lpar_per_core;

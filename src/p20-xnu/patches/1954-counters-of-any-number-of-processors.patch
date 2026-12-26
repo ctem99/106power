@@ -1,0 +1,137 @@
+Counters of any number of processors.
+A reservation of a performance counter kept in 32 bits, one for each processor, on which of them it was loaded. A processor with a number
+from 32 on shifted its bit out: its reservation was never marked, and starting one that was in context already counted that context twice. Each
+processor has a byte of its own now, which it alone writes, so that no atomic operation is needed; the reservation gets as many as there
+are numbers. The zones of the monitors and the counters had room for 256 and 1024 in all, which counters registered for each processor
+come to with some hundred of them; both grow with the processors.
+
+--- a/osfmk/pmc/pmc.h
++++ b/osfmk/pmc/pmc.h
+@@ -511,7 +511,7 @@
+ 
+ 	volatile uint32_t flags __attribute__((aligned(4)));
+ 	volatile pmc_state_t state __attribute__((aligned(4)));
+-	volatile uint32_t active_last_context_in __attribute__((aligned(4)));
++	volatile uint8_t * active_last_context_in;	// a byte for each processor's number, which that processor alone writes
+ 
+ 	union {
+ 		task_t task;		// not retained
+--- a/osfmk/pmc/pmc.c
++++ b/osfmk/pmc/pmc.c
+@@ -29,6 +29,7 @@
+ #include <kern/thread.h>
+ #include <kern/zalloc.h>
+ #include <machine/machine_cpu.h>
++#include <machine/machine_routines.h>
+ 
+ #include <pmc/pmc.h>
+ 
+@@ -178,13 +179,21 @@
+  * perf_big_zone max count is the max number of PMCs we support.
+  */
+ 
++/* The numbers a processor can have.  Each has counters, and may have a monitor, of its own. */
++#if defined(__ppc__) || defined(__ppc64__)
++#define PMC_PROCESSORS		ml_get_cpu_slots()
++#else
++#define PMC_PROCESSORS		ml_get_max_cpus()
++#endif
++#define PMC_COUNTERS_EACH	16
++
+ static zone_t perf_small_zone = NULL;
+-#define MAX_PERF_SMALLS		(256 + 8196 + 8196)
++#define MAX_PERF_SMALLS		(256 + PMC_PROCESSORS + 8196 + 8196)
+ #define PERF_SMALL_UNIT_SZ	(MAX(MAX(sizeof(struct perf_monitor), \
+ 	sizeof(struct pmc_reservation)), sizeof(struct pmc_config))) 
+ 
+ static zone_t perf_big_zone = NULL;
+-#define MAX_PERF_BIGS		(1024)
++#define MAX_PERF_BIGS		(1024 + PMC_PROCESSORS * PMC_COUNTERS_EACH)
+ #define PERF_BIG_UNIT_SZ	(sizeof(struct pmc))
+ 
+ /*
+@@ -612,7 +621,16 @@
+ 
+ static pmc_reservation_t reservation_alloc(void) {
+ 	/* pmc reservations come from the perf small zone */
+-	return (pmc_reservation_t)zalloc(perf_small_zone);
++	pmc_reservation_t resv = (pmc_reservation_t)zalloc(perf_small_zone);
++
++	if(resv) {
++		resv->active_last_context_in = (volatile uint8_t *)kalloc(PMC_PROCESSORS);
++		if(!resv->active_last_context_in) {
++			zfree(perf_small_zone, resv);
++			resv = NULL;
++		}
++	}
++	return resv;
+ }
+ 
+ /*
+@@ -635,6 +653,7 @@
+ 	(void)pmc_internal_reservation_set_pmc(resv, NULL);
+ 
+ 	/* Free reservation */
++	kfree((void *)(uintptr_t)resv->active_last_context_in, PMC_PROCESSORS);
+ 	zfree(perf_small_zone, resv);
+ }
+ 
+@@ -650,7 +669,7 @@
+ 
+ 	resv->flags = 0U;
+ 	resv->state = PMC_STATE(PMC_STATE_STATE_STOP, 0, 0);
+-	resv->active_last_context_in = 0U;
++	bzero((void *)(uintptr_t)resv->active_last_context_in, PMC_PROCESSORS);
+ 
+ 	/*
+ 	 * Since this member is a union, we only need to set either the task 
+@@ -1429,13 +1448,25 @@
+ 	return newState;
+ }
+ 					
++/*
++ * Says whether the reservation was active when this cpu did its last context in, and sets that anew.  Called where the thread cannot
++ * leave the cpu.
++ */
++static boolean_t pmc_internal_reservation_active(pmc_reservation_t reservation, boolean_t active) {
++	volatile uint8_t * mine = &reservation->active_last_context_in[cpu_number()];
++	boolean_t was = (*mine != 0);
++
++	*mine = active ? 1 : 0;
++	return was;
++}
++
+ static void pmc_internal_reservation_context_out(pmc_reservation_t reservation) {
+ 	assert(reservation);
+ 	pmc_state_t newState;
+ 	pmc_state_t oldState;
+ 
+ 	/* Clear that the this reservation was active when this cpu did its last context in */
+-	OSBitAndAtomic(~(1U << cpu_number()), &(reservation->active_last_context_in));
++	(void)pmc_internal_reservation_active(reservation, FALSE);
+ 	
+ 	/* Move the state machine */
+ 	if (PMC_STATE_INVALID == (newState = pmc_internal_reservation_move_for_event(reservation, PMC_STATE_EVENT_CONTEXT_OUT, &oldState))) {
+@@ -1464,7 +1495,7 @@
+ 	}
+ 
+ 	/* Mark that the reservation was active when this cpu did its last context in */
+-	OSBitOrAtomic(1U << cpu_number(), &(reservation->active_last_context_in));
++	(void)pmc_internal_reservation_active(reservation, TRUE);
+ 		
+ 	/* Do any actions required based on the state change */
+ 	if (PMC_STATE_STATE(newState) == PMC_STATE_STATE_LOAD && PMC_STATE_STATE(oldState) != PMC_STATE_STATE_LOAD) {
+@@ -1598,11 +1629,9 @@
+ 	
+ 	if (pmc_internal_reservation_matches_context(reservation)) {
+ 		/* We are in context, but the reservation may have already had the context_in method run.  Attempt
+-		 * to set this cpu's bit in the active_last_context_in mask.  If we set it, call context_in.
++		 * to set this cpu's byte in active_last_context_in.  If we set it, call context_in.
+ 		 */
+-		uint32_t oldMask = OSBitOrAtomic(1U << cpu_number(), &(reservation->active_last_context_in));
+-		
+-		if ((oldMask & (1U << cpu_number())) == 0) {
++		if (!pmc_internal_reservation_active(reservation, TRUE)) {
+ 			COUNTER_DEBUG("Starting already in-context reservation %p for cpu %d\n", reservation, cpu_number());
+ 			
+ 			pmc_internal_reservation_context_in(reservation);
