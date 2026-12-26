@@ -149,7 +149,7 @@ guest_start
 waited 2400 desktop || fail "no desktop"
 if [ "$kind" = ours ]; then
   guest_install "$tmp/made" "${programs[@]}" || fail "the drivers are not installed"
-  guest_restart || fail "no desktop with our drivers"
+  guest_restart || fail "no desktop with the project's drivers"
 else
   tar -C "$tmp/made" -cf - "${programs[@]}" | ask 'mkdir -p made && cd made && tar xf -' || fail "the programs are not in the guest"
 fi

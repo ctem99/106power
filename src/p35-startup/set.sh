@@ -9,7 +9,8 @@
 # put    makes the set the disk's newest, osx/current, state "new", and lists as list does. The set that was there becomes
 #        osx/previous when it has worked, state "good"; one that has not is replaced, and the previous one stays. <layer> is
 #        payload64.elf (src/p36-leopard/layer.sh prints its path), <startup file> what src/p6-firmware/bundle.py made. <boot-args>
-#        is -v when not given; behind them come the "Kernel Flags" of the volume's com.apple.Boot.plist, and the set keeps both
+#        is -v when not given; behind them come the "Kernel Flags" of the volume's com.apple.Boot.plist and, where neither has an rd=,
+#        rd=<UUID of the volume's partition>, by which the kernel finds its root (src/p20-xnu/patches/1940-*). The set keeps all of them
 # good   notes that the newest set has worked: the system it started is up
 # list   every file on the disk that is not Apple's, with why it is there (src/p35-startup/files.py)
 # The menu tries a new set once: petitboot notes "tried" in grubenv when it reads the menu, and with that note there the next
@@ -37,7 +38,7 @@ if [ "$action" = put ]; then
   layer=$(cd "$(dirname "$3")" && pwd)/$(basename "$3") file=$(cd "$(dirname "$4")" && pwd)/$(basename "$4") words=${5--v}
 fi
 where=$(python3 -I "$here/table.py" read "$disk") || fail "$disk is not a whole startup disk"
-read -r fat fats volume volumes <<< "$where"
+read -r fat fats volume volumes partition <<< "$where"
 users=$(lsof -t -- "$disk" 2> /dev/null | tr '\n' ' ') || true
 [ -z "$users" ] || fail "$disk is in use by process $users"
 
@@ -81,6 +82,7 @@ if [ "$action" = put ]; then
   options=$tmp/volume/Library/Preferences/SystemConfiguration/com.apple.Boot.plist
   flags=$([ ! -e "$options" ] || /usr/libexec/PlistBuddy -c 'Print :"Kernel Flags"' "$options" 2> /dev/null) || flags=''
   words="$words${flags:+ $flags}"
+  [[ " $words" == *' rd='* || " $words" == *' rootdev='* ]] || words+=" rd=$partition"
   # they stand in single quotes in grub.cfg, on one line
   [[ $words != *[\'[:cntrl:]]* ]] || fail "boot-args with a quote or a control character: $words"
 fi

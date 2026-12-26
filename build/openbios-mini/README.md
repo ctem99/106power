@@ -66,6 +66,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0170` | The nodes of `/cpus` are named `PowerPC,POWER8`, as skiboot names them, and no longer `PowerPC,970` |
 | `patches/powernv/0180` | The kernel starts without a typed word (`autostart.c`), and a startup file that is missing or damaged is named; see [Start of a kernel](#start-of-a-kernel) |
 | `patches/powernv/0190` | A card's own ROM has an address: the BAR at 0x30 lies in the window like the others, closed, and is the last entry of the node's `reg` and `assigned-addresses` |
+| `patches/powernv/0200` | Interrupts of a PCI device as after a reset: in each function the interrupt line is on, and MSI and MSI-X are off. The Linux of petitboot leaves an AHCI controller with its line off and MSI on |
 
 Not taken from the branches for the G5:
 
