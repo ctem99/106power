@@ -167,7 +167,7 @@ State of 26 December 2026. All results come from QEMU. No part has been run on t
 | Memory of the 64-bit kernel | Shown | Leopard's desktop runs on an emulated machine with 1 TiB. The memory was not filled |
 | Threads of the 64-bit kernel | Shown | Leopard runs on 2 processors with 16 threads in total. System Profiler counts processors, cores and threads separately |
 | File systems of the 64-bit kernel | Shown | Leopard reads and writes HFS+, FAT and NTFS disks, mounts audio CDs, attaches disk images, and mounts Windows shares and WebDAV folders. An NTFS disk is mounted read-only until it is mounted again for writing. The shares came from servers in the guest itself |
-| Snow Leopard, builds 10A96 and 10A190, on the 64-bit kernel | Shown | Both start from their own disks to the desktop, which takes input. Software draws the picture. Some shutdowns end in a restart |
+| Snow Leopard, builds 10A96 and 10A190, on the 64-bit kernel | Shown | Both start from their own disks to the desktop, which takes input. Software draws the picture. |
 | OpenGL driver of the project for the Radeon 9700 | Shown | A 64-bit program draws through Mesa in Leopard on the emulated G5 machine. Not in use on `powernv8` |
 | Programs in the ROM of the R7 430 | Shown | The start of the card and the tables of one mode set, 1024x768, run to their end as a program on the Mac, with no card. A big-endian build writes the same log. The answers of the card are invented where a program waits |
 | Driver for the R7 430 | Not started | |

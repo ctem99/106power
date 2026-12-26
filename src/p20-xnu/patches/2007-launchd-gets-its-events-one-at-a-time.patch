@@ -1,0 +1,28 @@
+launchd gets its events one at a time.
+launchd of 10.5.8 and of the PowerPC builds of 10.6 reads up to 100 events in one call and then calls, for each, the function that
+the event's job begins with. When an earlier event of the hundred had the job removed and freed, the later one leads into memory that
+something else has by then. At a shutdown, when all jobs end at once and their timers run out, launchd so ended now and then by an
+illegal instruction (10A96, at the 32nd event of a call, a job's timer), and its handler of such signals restarts the machine instead
+of halting it. An event that has not been handed out yet goes when its job takes it back, so launchd, process 1, now gets one with
+each call.
+
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1318,6 +1318,17 @@
+ 		nchanges--;
+ 	}
+ 
++#if defined(__ppc__)
++	/*
++	 * launchd of 10.5.8 and of the builds of 10.6 takes up to 100 events
++	 * at once and gives each to the job named in it, also when an earlier
++	 * one of them has removed and freed that job.  One at a time, an
++	 * event that a removed job has taken back is not handed out.
++	 */
++	if (p == initproc && nevents > 1)
++		nevents = 1;
++#endif
++
+ 	/* store the continuation/completion data in the uthread */
+ 	ut = (uthread_t)get_bsdthread_info(current_thread());
+ 	cont_args = &ut->uu_kevent.ss_kevent;
