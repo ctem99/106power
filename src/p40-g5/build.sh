@@ -21,8 +21,10 @@
 #   kext NAME                    its CFBundleName
 #   tag PROJECT TAG              the source: a tag of the repository of that name
 #   plist PATH[:TARGET]          its Info.plist, as kext.sh's -p takes it, in the source
+#   fill NAME=VALUE              the value of ${NAME} in the Info.plist (repeatable)
 #   strict                       the warnings above
-#   also PROJECT TAG PATH DEST   a file or folder of another source, unpatched, put at DEST of an include folder (repeatable)
+#   also PROJECT TAG PATH DEST   a file or folder of another source (a tag or a commit), unpatched, put at DEST of an include folder
+#                                (repeatable)
 #   uses PROJECT TAG FOLDER DEST the headers of another source of the list, with its patches: those of its FOLDER, put into DEST of
 #                                the include folder (repeatable)
 #   without PATH                 a file removed from the source: a copy of a header that "uses" supplies (repeatable)
@@ -53,10 +55,12 @@ families=$(cd "$families" && pwd)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/p40-g5.XXXXXX")
 trap 'rm -rf "${tmp:?}"' EXIT
 
-export_tag() { # PROJECT TAG FOLDER [PATH]
-  git -C "$sources/$1" rev-parse -q --verify "refs/tags/$2" > /dev/null || fail "no tag $2 in $sources/$1"
+export_tag() { # PROJECT TAG|COMMIT FOLDER [PATH]
+  local commit
+  commit=$(git -C "$sources/$1" rev-parse -q --verify "refs/tags/$2^{commit}" || git -C "$sources/$1" rev-parse -q --verify "$2^{commit}") ||
+    fail "no $2 in $sources/$1"
   mkdir -p "$3"
-  git -C "$sources/$1" archive "refs/tags/$2" ${4+"$4"} | tar -xf - -C "$3" || fail "$2 is not exported"
+  git -C "$sources/$1" archive "$commit" ${4+"$4"} | tar -xf - -C "$3" || fail "$2 is not exported"
 }
 patched() { # PROJECT TAG: sets $source, the folder of the exported and patched project
   local p
@@ -70,7 +74,7 @@ patched() { # PROJECT TAG: sets $source, the folder of the exported and patched 
 }
 
 name=''
-begin() { name=$1 project='' tag='' plist='' options=() files=() without=() include=$tmp/include/$1; mkdir -p "$include"; }
+begin() { name=$1 project='' tag='' plist='' options=() files=() fill=() without=() include=$tmp/include/$1; mkdir -p "$include"; }
 finish() {
   [ -n "$name" ] || return 0
   [ "$only" = '  ' ] || [[ $only == *" $name "* ]] || return 0
@@ -78,6 +82,7 @@ finish() {
   patched "$project" "$tag"
   local copy
   for copy in ${without[@]+"${without[@]}"}; do rm -f "$source/$copy"; done
+  [ "${#fill[@]}" -eq 0 ] || sed -i '' "${fill[@]}" "$source/$plist"
   "$root/src/p2-kextbuild/kext.sh" -a ppc64 -K "$headers" -s "$source" -p "$source/$plist" -o "$out" -j "$jobs" \
     ${options[@]+"${options[@]}"} -I "$include" -I "$families/IOPCIFamily.source" -I "$families/IOStorageFamily.source" "${files[@]}" \
     > "$out/$name.txt" 2>&1 || { tail -40 "$out/$name.txt" >&2; fail "$name is not built"; }
@@ -111,6 +116,7 @@ while IFS= read -r line <&3 || [ -n "$line" ]; do
   case $key in
     tag) read -r project tag <<< "$value" ;;
     plist) plist=$value ;;
+    fill) fill+=(-e "s|\${${value%%=*}}|${value#*=}|g") ;;
     strict) options+=(-C -Wall -C -Wno-parentheses -C -Wno-format -C -Wshorten-64-to-32 -C -Werror) ;;
     also)
       read -r p t from to <<< "$value"

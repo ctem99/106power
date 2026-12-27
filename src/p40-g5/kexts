@@ -124,3 +124,14 @@ strict
 uses IOATAFamily IOATAFamily-251.0.1 . IOKit/ata
 uses AppleK2SATARoot AppleK2SATARoot-105.2.2 . .
 file AppleK2SATA.cpp
+
+# AppleFileSystemDriver: the resource boot-uuid-media for the volume whose UUID BootX enters into /chosen as boot-uuid
+kext AppleFileSystemDriver
+tag AppleFileSystemDriver AppleFileSystemDriver-13
+plist Info.plist
+fill EXECUTABLE_NAME=AppleFileSystemDriver
+fill PRODUCT_NAME=AppleFileSystemDriver
+fill MODULE_NAME=com.apple.driver.AppleFileSystemDriver
+strict
+also apple.powerpc.darwin10 75d0b0d8f7aeae488f0a2a4c400d1d8ff0a1b025 src/releases/10.6.8/AppleRAID-4.0.6/AppleRAIDUserLib.h AppleRAIDUserLib.h
+file AppleFileSystemDriver.cpp
