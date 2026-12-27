@@ -1,0 +1,192 @@
+KDP request for the numbers of all processors.
+The reply to KDP_HOSTINFO has a mask of 32 bits, one per processor; processors with numbers from 32 on were not reported. The new request
+KDP_PROCESSORS (0x20) returns the number of running processors and a list of their numbers from a given number on, up to 256 per packet;
+the next request starts after the last number received. The reply to KDP_HOSTINFO is unchanged. The mask in KDP_RESUMECPUS has no effect:
+all processors resume.
+
+--- a/osfmk/kdp/kdp_protocol.h
++++ b/osfmk/kdp/kdp_protocol.h
+@@ -136,6 +136,9 @@
+         /* get/dump panic/corefile info */
+         KDP_DUMPINFO,
+ 
++	/* list of processor numbers, without the limit of 32 of KDP_HOSTINFO's cpus_mask */
++	KDP_PROCESSORS,
++
+ 	/* keep this last */
+ 	KDP_INVALID_REQUEST
+ } kdp_req_t;
+@@ -231,7 +234,7 @@
+ } KDP_PACKED kdp_hostinfo_req_t;
+ 
+ typedef struct {
+-	uint32_t		cpus_mask;	/* bit is 1 if cpu present */
++	uint32_t		cpus_mask;	/* bit is 1 if cpu present, for cpus 0 to 31 (all: KDP_PROCESSORS) */
+ 	uint32_t		cpu_type;
+ 	uint32_t		cpu_subtype;
+ } KDP_PACKED kdp_hostinfo_t;
+@@ -240,7 +243,24 @@
+ 	kdp_hdr_t	hdr;
+ 	kdp_hostinfo_t	hostinfo;
+ } KDP_PACKED kdp_hostinfo_reply_t;
++
++/*
++ * KDP_PROCESSORS
++ * The numbers of the running processors that are not below first, in ascending order, up to the capacity of a reply.
++ * n is 0 when there is none.
++ */
++typedef struct {			/* KDP_PROCESSORS request */
++	kdp_hdr_t	hdr;
++	uint32_t	first;
++} KDP_PACKED kdp_processors_req_t;
+ 
++typedef struct {			/* KDP_PROCESSORS reply */
++	kdp_hdr_t	hdr;
++	uint32_t	total;		/* running processors */
++	uint32_t	n;		/* entries of cpu[] */
++	uint32_t	cpu[0];
++} KDP_PACKED kdp_processors_reply_t;
++
+ /*
+  * KDP_VERSION
+  */
+@@ -695,6 +715,8 @@
+ 	kdp_writemsr64_reply_t	writemsr64_reply;
+ 	kdp_dumpinfo_req_t	dumpinfo_req;
+ 	kdp_dumpinfo_reply_t	dumpinfo_reply;
++	kdp_processors_req_t	processors_req;
++	kdp_processors_reply_t	processors_reply;
+ } kdp_pkt_t;
+ 
+ #define MAX_KDP_PKT_SIZE	1200	/* max packet size */
+--- a/osfmk/kdp/kdp_internal.h
++++ b/osfmk/kdp/kdp_internal.h
+@@ -155,7 +155,18 @@
+     kdp_hostinfo_t *hostinfo
+ );
+ 
++/* Writes the numbers of the running processors that are not below first into list, at most room of them.  Returns the number of entries;
++ * *total is the number of running processors */
+ extern
++uint32_t
++kdp_machine_processors(
++    uint32_t first,
++    uint32_t *list,
++    uint32_t room,
++    uint32_t *total
++);
++
++extern
+ void
+ kdp_sync_cache(
+     void
+--- a/osfmk/kdp/kdp_private.h
++++ b/osfmk/kdp/kdp_private.h
+@@ -101,6 +101,13 @@
+ );
+ 
+ static boolean_t
++kdp_processors(
++    kdp_pkt_t *,
++    int *,
++    unsigned short *
++);
++
++static boolean_t
+ kdp_regions(
+     kdp_pkt_t *,
+     int *,
+--- a/osfmk/kdp/kdp.c
++++ b/osfmk/kdp/kdp.c
+@@ -89,6 +89,7 @@
+ /*1D */ kdp_readmsr64,
+ /*1E */ kdp_writemsr64,
+ /*1F */ kdp_dumpinfo,
++/*20 */ kdp_processors,
+     };
+     
+ kdp_glob_t	kdp;
+@@ -353,7 +354,42 @@
+     *reply_port = kdp.reply_port;
+     *len = rp->hdr.len;
+     
++    return (TRUE);
++}
++
++static boolean_t
++kdp_processors(
++    kdp_pkt_t		*pkt,
++    int			*len,
++    unsigned short	*reply_port
++)
++{
++#if defined(__ppc__) || defined(__ppc64__)
++    kdp_processors_req_t	*rq = &pkt->processors_req;
++    size_t			plen = *len;
++    kdp_processors_reply_t	*rp = &pkt->processors_reply;
++    uint32_t			first, total;
++
++    if (plen < sizeof (*rq))
++	return (FALSE);
++
++    first = rq->first;			/* request and reply share the buffer */
++
++    dprintf(("kdp_processors from %u\n", first));
++
++    rp->n = kdp_machine_processors(first, rp->cpu, MAX_KDP_DATA_SIZE / sizeof (rp->cpu[0]), &total);
++    rp->total = total;
++
++    rp->hdr.is_reply = 1;
++    rp->hdr.len = sizeof (*rp) + rp->n * sizeof (rp->cpu[0]);
++
++    *reply_port = kdp.reply_port;
++    *len = rp->hdr.len;
++
+     return (TRUE);
++#else
++    return (kdp_unknown(pkt, len, reply_port));
++#endif
+ }
+ 
+ static boolean_t
+--- a/osfmk/kdp/ml/ppc/kdp_machdep.c
++++ b/osfmk/kdp/ml/ppc/kdp_machdep.c
+@@ -416,7 +416,7 @@
+ 	    !(PerProcTable[i].ppe_vaddr->running))
+             continue;
+ 	
+-        if (i < 32)			/* The protocol has no room for more */
++        if (i < 32)			/* Width of the mask; all: kdp_machine_processors */
+             hostinfo->cpus_mask |= (1U << i);
+         if (hostinfo->cpu_type == 0) {
+             hostinfo->cpu_type = slot_type(i);
+@@ -425,6 +425,29 @@
+     }
+ }
+ 
++uint32_t
++kdp_machine_processors(
++    uint32_t first,
++    uint32_t *list,
++    uint32_t room,
++    uint32_t *total
++)
++{
++    unsigned int	i;
++    uint32_t		n = 0;
++
++    *total = 0;
++    for (i = 0; i < real_ncpus; i++) {
++        if ((PerProcTable[i].ppe_vaddr == (struct per_proc_info *)NULL) ||
++	    !(PerProcTable[i].ppe_vaddr->running))
++            continue;
++        (*total)++;
++        if (i >= first && n < room)
++            list[n++] = i;
++    }
++    return n;
++}
++
+ void
+ kdp_panic(
+     const char		*msg
