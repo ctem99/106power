@@ -1,10 +1,22 @@
-AppleK2SATARoot for ppc64: the vector methods take IOInterruptVectorNumber, an int32_t in 64-bit code.
+AppleK2SATARoot for ppc64.
+The vector methods take IOInterruptVectorNumber, an int32_t in 64-bit code.
+AppleK2SATAIC::handleInterrupt ends the interrupt of a port without an enabled handler. The interrupt is level-triggered and shared by
+the ports: when the second port asserted it before its driver was started, the handler of AppleMPIC did not return, and the second
+processor was never started.
 
 diff --git a/AppleK2SATARoot.cpp b/AppleK2SATARoot.cpp
-index eeecae8..e7651e7 100644
+index eeecae8..015c707 100644
 --- a/AppleK2SATARoot.cpp
 +++ b/AppleK2SATARoot.cpp
-@@ -579,7 +579,7 @@ AppleK2SATAIC::start(IOService *provider, UInt8* inBar5)
+@@ -572,6 +572,7 @@ AppleK2SATAIC::start(IOService *provider, UInt8* inBar5)
+ 		return false;
+ 	}
+ 
++	bar5 = inBar5;
+ 	interruptControllerName = (OSSymbol *)IODTInterruptControllerName( provider );
+ 	if (interruptControllerName == 0) {
+ 		DLOG ("AppleK2SATAIC::start - interruptControllerName is NULL\n");
+@@ -579,7 +580,7 @@ AppleK2SATAIC::start(IOService *provider, UInt8* inBar5)
  	}
  
  	UInt32 numVectors = K2SATANumVectors;
@@ -13,7 +25,7 @@ index eeecae8..e7651e7 100644
    
  	// Allocate the memory for the vectors.
  	vectors = (IOInterruptVector *)IOMalloc(sizeofVectors);
-@@ -647,7 +647,7 @@ AppleK2SATAIC::handleInterrupt( 	void* /*refCon*/,
+@@ -647,7 +648,7 @@ AppleK2SATAIC::handleInterrupt( 	void* /*refCon*/,
  								int /*source*/ )
  {
  
@@ -22,7 +34,19 @@ index eeecae8..e7651e7 100644
  	IOInterruptVector	*vector;
  //	unsigned short		events;
  
-@@ -691,7 +691,7 @@ AppleK2SATAIC::handleInterrupt( 	void* /*refCon*/,
+@@ -659,6 +660,11 @@ AppleK2SATAIC::handleInterrupt( 	void* /*refCon*/,
+ 		vectorNumber = i;
+ 		vector = &vectors[vectorNumber];
+     
++		// A port can assert its interrupt before its driver has installed a handler. The cell cannot mask it; the read of the port's
++		// status register, as a 32-bit value, ends the assertion.
++		if ((OSReadLittleInt32(bar5, 0x1f80) & (1 << i)) && (!vector->interruptRegistered || vector->interruptDisabledSoft))
++			(void) OSReadLittleInt32(bar5, (i * 0x100) + 0x1c);
++
+ 		vector->interruptActive = 1;
+ 		sync();
+ 		isync();
+@@ -691,7 +697,7 @@ AppleK2SATAIC::handleInterrupt( 	void* /*refCon*/,
  }
    
  bool 
@@ -31,7 +55,7 @@ index eeecae8..e7651e7 100644
  {
  
  	return false;
-@@ -700,14 +700,14 @@ AppleK2SATAIC::vectorCanBeShared(long vectorNumber, IOInterruptVector *vector)
+@@ -700,14 +706,14 @@ AppleK2SATAIC::vectorCanBeShared(long vectorNumber, IOInterruptVector *vector)
  
  
  void 
@@ -48,7 +72,7 @@ index eeecae8..e7651e7 100644
  {
  	switch( vectorNumber )
  	{
-@@ -720,7 +720,7 @@ AppleK2SATAIC::disableVectorHard(long vectorNumber, IOInterruptVector *vector)
+@@ -720,7 +726,7 @@ AppleK2SATAIC::disableVectorHard(long vectorNumber, IOInterruptVector *vector)
  }
  
  void 
@@ -58,7 +82,7 @@ index eeecae8..e7651e7 100644
  
  	switch( vectorNumber )
 diff --git a/AppleK2SATARoot.h b/AppleK2SATARoot.h
-index b647f10..a50feda 100644
+index b647f10..c8845b3 100644
 --- a/AppleK2SATARoot.h
 +++ b/AppleK2SATARoot.h
 @@ -141,10 +141,10 @@ public:
@@ -76,3 +100,11 @@ index b647f10..a50feda 100644
   	
  
  protected:
+@@ -152,6 +152,7 @@ protected:
+ 	volatile UInt32* gcr0;
+ 	volatile UInt32* gcr1;
+ 	OSSymbol				*interruptControllerName;
++	UInt8					*bar5;			// registers of the cell: 0x100 bytes for each port
+ };
+ 
+ #endif // _APPLEK2SATAROOT_H
