@@ -1,0 +1,17 @@
+Processor numbers of any size in the debugging record of a lock.
+uslock_debug (MACH_LDEBUG) held the processor number in 8 bits. The fields have the type int, as cpu_number() has.
+
+--- a/osfmk/ppc/simple_lock.h
++++ b/osfmk/ppc/simple_lock.h
+@@ -89,9 +89,9 @@
+ 	void			*lock_thread;	/* thread that acquired lock */
+ 	unsigned long	duration[2];
+ 	unsigned short	state;
+-	unsigned char	lock_cpu;
++	int				lock_cpu;
+ 	void			*unlock_thread;	/* last thread to release lock */
+-	unsigned char	unlock_cpu;
++	int				unlock_cpu;
+ 	void			*unlock_pc;	/* pc where lock operation ended    */
+ } uslock_debug;
+ 

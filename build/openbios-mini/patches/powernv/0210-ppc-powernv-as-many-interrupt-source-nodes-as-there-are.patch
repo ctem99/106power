@@ -1,0 +1,55 @@
+From: 106power <106power@local>
+Date: Sat, 26 Dec 2026 03:00:00 +0300
+Subject: [PATCH 210] ppc/powernv: interrupt source nodes without a limit of number
+
+The table that translates the phandle of an interrupt source node from
+skiboot's tree to the Mac OS X tree had 8 entries. Further nodes were left out
+without a message, and the devices attached to them had no interrupt parent.
+The nodes are counted first, and the table is allocated with that length.
+---
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -721,9 +721,7 @@
+  * iokit/Drivers/platform/drvApplePlatformExpert/ApplePlatformExpert.cpp
+  * 61-69).
+  */
+-#define TREE970_MAX_ICS		8
+-
+-static struct { uint32_t fdt; phandle_t ph; } ics[TREE970_MAX_ICS];
++static struct ics { uint32_t fdt; phandle_t ph; } *ics;	/* nics entries */
+ static int nics;
+ 
+ phandle_t
+@@ -749,19 +747,29 @@
+     const void *fdt = powernv_fdt();
+     uint32_t parent;
+     phandle_t ph;
+-    int root, c, nicp = 0, npsi = 0;
++    int root, c, nicp = 0, npsi = 0, room = 1;
+ 
+     if (!fdt) {
+         printk("tree970: no skiboot tree, no interrupt controllers\n");
+         return;
+     }
+     root = pnv_fdt_root(fdt);
++    /* first pass: the number of entries */
++    for (c = pnv_fdt_first_child(fdt, root); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c))
++        if (pnv_fdt_streq(fdt, c, "device_type",
++                          "PowerPC-Interrupt-Source-Controller"))
++            room++;
++    ics = malloc(room * sizeof(*ics));
++    if (!ics) {
++        printk("tree970: no room for %d interrupt source nodes\n", room);
++        return;
++    }
+     for (c = pnv_fdt_first_child(fdt, root); c >= 0;
+          c = pnv_fdt_next_sibling(fdt, c)) {
+         if (pnv_fdt_streq(fdt, c, "device_type",
+                           "PowerPC-Interrupt-Source-Controller")) {
+-            if (nics == TREE970_MAX_ICS ||
+-                pnv_fdt_u32(fdt, c, "phandle", &ics[nics].fdt))
++            if (pnv_fdt_u32(fdt, c, "phandle", &ics[nics].fdt))
+                 continue;
+             ics[nics++].ph = copy_root_child(fdt, c);
+         } else if (pnv_fdt_streq(fdt, c, "device_type",
