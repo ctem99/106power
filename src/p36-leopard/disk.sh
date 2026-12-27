@@ -109,7 +109,8 @@ layer() {
     ssh -F "$main/work/p2-guests/ssh/config" -o ConnectTimeout=60 -o ServerAliveInterval=30 -o ControlMaster=auto -o ControlPersist=yes \
       -o ControlPath="$tmp/ssh.$port" -p "$port" leopard "$@"
   }
-  until guest true 2> /dev/null; do
+  # sudo requires the group admin; on a loaded host a login can succeed before DirectoryService returns the groups of the user
+  until guest 'id -Gn | grep -qw admin' 2> /dev/null; do
     kill -0 "$runner" 2>/dev/null || { cat "$tmp/run.txt" >&2; fail "the guest ended before it answered"; }
     sleep 5
   done
