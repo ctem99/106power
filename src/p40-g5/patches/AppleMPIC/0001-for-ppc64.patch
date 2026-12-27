@@ -2,9 +2,11 @@ AppleMPIC for ppc64.
 Register addresses have 64 bits; lwbrx and stwbrx of ppc/proc_reg.h, which take 32-bit addresses, are replaced by
 OSReadLittleInt32 and OSWriteLittleInt32. The vector methods take IOInterruptVectorNumber, an int32_t in 64-bit code: with long they
 do not override those of IOInterruptController.
+mpic_setCurrentTaskPriority takes a processor in its second parameter. MacRISC4CPU::initCPU set the priority of all processors: when the
+second processor was ready first, the boot processor took an external interrupt before its handler was installed.
 
 diff --git a/AppleMPIC.cpp b/AppleMPIC.cpp
-index 173ba6e..af3e6a7 100644
+index 173ba6e..1859435 100644
 --- a/AppleMPIC.cpp
 +++ b/AppleMPIC.cpp
 @@ -69,7 +69,8 @@ OSDefineMetaClassAndStructors(AppleMPICInterruptController, IOInterruptControlle
@@ -38,7 +40,7 @@ index 173ba6e..af3e6a7 100644
  	if (functionName == mpic_setCurrentTaskPriority)
  	{
 -		setCurrentTaskPriority(*(long *)param1);
-+		setCurrentTaskPriority(*(SInt32 *)param1);
++		setCurrentTaskPriority(*(SInt32 *)param1, (long)param2);
  		return kIOReturnSuccess;
  	}
      
@@ -193,22 +195,28 @@ index 173ba6e..af3e6a7 100644
  
  	ipiBase = mpicBaseAddress + kPnIPImDispOffset + kPnStride * source;
  
-@@ -644,12 +649,12 @@ void AppleMPICInterruptController::dispatchIPI(long source, long targetMask)
+@@ -642,14 +647,16 @@ void AppleMPICInterruptController::dispatchIPI(long source, long targetMask)
  
- void AppleMPICInterruptController::setCurrentTaskPriority(long priority)
+ ************************************************************************************/
+ 
+-void AppleMPICInterruptController::setCurrentTaskPriority(long priority)
++void AppleMPICInterruptController::setCurrentTaskPriority(long priority, long processor)
  {
 -	long cnt;
 +	SInt32 cnt;
    
- 	// Set the all CPUs Current Task Priority.
+-	// Set the all CPUs Current Task Priority.
++	// Set the Current Task Priority of all CPUs (processor 0) or of the CPU with the number processor - 1.
  	for(cnt = 0; cnt < numCPUs; cnt++)
  	{
 -		STWBRX(priority, mpicBaseAddress + kPnCurrTskPriOffset + (kPnStride*cnt));
++		if (processor && cnt != processor - 1)
++			continue;
 +		STWBRX((UInt32)priority, mpicBaseAddress + kPnCurrTskPriOffset + (kPnStride*cnt));
  		EIEIO();
  	}
  	
-@@ -730,12 +735,12 @@ void AppleMPICInterruptController::setUpForSleep(bool goingToSleep, int cpu)
+@@ -730,12 +737,12 @@ void AppleMPICInterruptController::setUpForSleep(bool goingToSleep, int cpu)
  
  		if (numCPUs > 1)
  		{
@@ -223,7 +231,7 @@ index 173ba6e..af3e6a7 100644
  		//*currentTaskPri =  (0x0000000F << 24);
  		EIEIO();
  
-@@ -746,8 +751,8 @@ void AppleMPICInterruptController::setUpForSleep(bool goingToSleep, int cpu)
+@@ -746,8 +753,8 @@ void AppleMPICInterruptController::setUpForSleep(bool goingToSleep, int cpu)
  		//DLOG( "AppleMPICInterruptController::setUpForSleep ipivecPriOffset(0x%08lx) = 0x%08lx\n",(UInt32)ipivecPriOffset, originalIpivecPriOffsets[cpu] );
  		//DLOG( "AppleMPICInterruptController::setUpForSleep currentTaskPri(0x%08lx)  = 0x%08lx\n",(UInt32)currentTaskPri, originalCurrentTaskPris[cpu] );
  
@@ -234,7 +242,7 @@ index 173ba6e..af3e6a7 100644
  
  		if (resetOnWake && (cpu == 0))
  		{
-@@ -804,7 +809,7 @@ void AppleMPICInterruptController::setUpForSleep(bool goingToSleep, int cpu)
+@@ -804,7 +811,7 @@ void AppleMPICInterruptController::setUpForSleep(bool goingToSleep, int cpu)
  			EIEIO();
  		}
  
@@ -243,7 +251,7 @@ index 173ba6e..af3e6a7 100644
  		//*currentTaskPri =  (0x00000000 << 24); // originalCurrentTaskPris[cpu];
  		EIEIO();
  
-@@ -865,8 +870,8 @@ IOPCIDevice *AppleMPICInterruptController::configureHTInterruptProvider ( UInt32
+@@ -865,8 +872,8 @@ IOPCIDevice *AppleMPICInterruptController::configureHTInterruptProvider ( UInt32
  					if (((configData >> 24) & 0xFF) == kHTIntCapType)
  					{
  						// This is the one we're looking for
@@ -255,7 +263,7 @@ index 173ba6e..af3e6a7 100644
  					}
  					// keep looking
 diff --git a/AppleMPIC.h b/AppleMPIC.h
-index 3d4089c..d00fac0 100644
+index 3d4089c..65c0717 100644
 --- a/AppleMPIC.h
 +++ b/AppleMPIC.h
 @@ -137,10 +137,11 @@ typedef volatile MPICState *MPICStatePtr;
@@ -281,7 +289,7 @@ index 3d4089c..d00fac0 100644
  	IOMemoryMap				*mpicMemoryMap;
  	int						numCPUs;
  	int						numVectors;
-@@ -203,10 +204,10 @@ public:
+@@ -203,14 +204,14 @@ public:
  	virtual IOReturn handleInterrupt(void *refCon,
  		IOService *nub, int source);
    
@@ -296,3 +304,8 @@ index 3d4089c..d00fac0 100644
  
  	virtual OSData *getIPIVector(long physCPU);
  	virtual void   dispatchIPI(long source, long targetMask);
+-	virtual void   setCurrentTaskPriority(long priority);
++	virtual void   setCurrentTaskPriority(long priority, long processor);
+ 	virtual void   setUpForSleep(bool goingToSleep, int cpuNum);
+ 
+ 	virtual IOReturn callPlatformFunction(const OSSymbol *functionName,

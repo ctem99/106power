@@ -62,7 +62,7 @@ index c584e05..72c49c3 100644
      virtual  unsigned long powerStateForDomainState ( IOPMPowerFlags );
      unsigned long initialPowerStateForDomainState ( IOPMPowerFlags);
 diff --git a/MacRISC4CPU.cpp b/MacRISC4CPU.cpp
-index 4df47fd..97d9b10 100644
+index 4df47fd..262e951 100644
 --- a/MacRISC4CPU.cpp
 +++ b/MacRISC4CPU.cpp
 @@ -170,7 +170,7 @@ bool MacRISC4CPU::start(IOService *provider)
@@ -140,16 +140,19 @@ index 4df47fd..97d9b10 100644
  /* initCPU - not called at interrupt context but must not block */
  void MacRISC4CPU::initCPU(bool boot)
  {
-@@ -533,7 +538,7 @@ void MacRISC4CPU::initCPU(bool boot)
+@@ -533,8 +538,9 @@ void MacRISC4CPU::initCPU(bool boot)
      } 
  	
  	// [5376988] - MPIC is no longer automatically setting priority to 0 so now must do this in all cases, not just non-boot case
 -	long priority = 0;
+-	mpic->callPlatformFunction(mpic_setCurrentTaskPriority, false, (void *)&priority, 0, 0, 0);
 +	SInt32 priority = 0;
- 	mpic->callPlatformFunction(mpic_setCurrentTaskPriority, false, (void *)&priority, 0, 0, 0);
++	// Of this CPU only: another one may not have its interrupt handler yet
++	mpic->callPlatformFunction(mpic_setCurrentTaskPriority, false, (void *)&priority, (void *)(uintptr_t)(getCPUNumber() + 1), 0, 0);
    
      setCPUState(kIOCPUStateRunning);
-@@ -601,7 +606,7 @@ void MacRISC4CPU::quiesceCPU(void)
+ 		
+@@ -601,7 +607,7 @@ void MacRISC4CPU::quiesceCPU(void)
  /* startCPU - not called at interrupt context */
  kern_return_t MacRISC4CPU::startCPU(vm_offset_t /*start_paddr*/, vm_offset_t /*arg_paddr*/)
  {
@@ -158,7 +161,7 @@ index 4df47fd..97d9b10 100644
      unsigned long   strobe_value;
  
  	//kprintf("MacRISC4CPU::startCPU(%ld) - entered\n", getCPUNumber());
-@@ -793,7 +798,7 @@ void MacRISC4CPU::enableCPUTimeBase(bool enable)
+@@ -793,7 +799,7 @@ void MacRISC4CPU::enableCPUTimeBase(bool enable)
  	
  		// read the byte register -- requires 7 bit slave address
  		sevenBitAddr = gTimeBaseParams->i2c_addr >> 1;
@@ -167,7 +170,7 @@ index 4df47fd..97d9b10 100644
  			// apply mask and value
  			tmp = enable ? gTimeBaseParams->enable_value : gTimeBaseParams->disable_value; 
  			buf = (buf & ~gTimeBaseParams->mask) | (tmp & gTimeBaseParams->mask);
-@@ -802,7 +807,7 @@ void MacRISC4CPU::enableCPUTimeBase(bool enable)
+@@ -802,7 +808,7 @@ void MacRISC4CPU::enableCPUTimeBase(bool enable)
  			gI2CDriver->callPlatformFunction (i2c_setStandardSubMode, false, (void *)0,(void *) 0, (void *)0, (void *)0);
  
  			// Issue write for enable/disable

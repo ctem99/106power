@@ -6,7 +6,7 @@ topOfKernelData. On a processor other than a POWER8 memory_handover() makes both
 is the same for both processors.
 
 diff --git a/osfmk/ppc/memory_handover.c b/osfmk/ppc/memory_handover.c
-index 7055a4f..936d1c3 100644
+index 0fc4f71..6024e95 100644
 --- a/osfmk/ppc/memory_handover.c
 +++ b/osfmk/ppc/memory_handover.c
 @@ -1,10 +1,11 @@
@@ -80,7 +80,7 @@ index 7055a4f..936d1c3 100644
  		&& memory_list_find(node, "banks", banks) && memory_list_find(node, "ranges-in-use", in_use);
  }
 diff --git a/osfmk/ppc/memory_handover.h b/osfmk/ppc/memory_handover.h
-index e676d34..9aa10cb 100644
+index b3b073c..08a33d2 100644
 --- a/osfmk/ppc/memory_handover.h
 +++ b/osfmk/ppc/memory_handover.h
 @@ -1,5 +1,6 @@
