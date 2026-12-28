@@ -89,7 +89,7 @@ static NSString *cache(const char *name, unsigned number)
 /* The memory buffers below a node of OPAL's tree: those it has nodes for (ibm,centaur), and one in each CDIMM */
 static unsigned buffers(NSDictionary *node, BOOL modules)
 {
-    NSData *compatible = [[node objectForKey:@"properties"] objectForKey:@"compatible"];
+    NSData *compatible = [[node objectForKey:@"properties"] objectForKey:@"opal,compatible"];
     NSArray *children = [node objectForKey:@"children"];
     unsigned i, found = 0;
 
@@ -121,10 +121,9 @@ static void describeIBM(NSMutableDictionary *item, NSString *model)
     if (!name || [name hasPrefix:@"ibm,"]) name = nameOfIBM(model);         /* "ibm,witherspoon" is a board */
     [item setObject:model forKey:@"machine_model"];
     [item setObject:name ? name : model forKey:@"machine_name"];
-    [item removeObjectForKey:@"serial_number"];
-    if (serial && ![serial isEqualToString:@"Unknown"] && ![serial isEqualToString:@"unavailable"]) [item setObject:serial forKey:@"serial_number"];
+    if (serial && ![serial isEqualToString:@"Unknown"]) [item setObject:serial forKey:@"serial_number"];
     if (clock) [item setObject:clock forKey:@"current_processor_speed"];
-    if (l4()) [item setObject:l4() forKey:@"cache_l4"];
+    if (l4()) [item setObject:l4() forKey:@"l4_cache"];
     [item removeObjectForKey:@"bus_speed"];             /* half the processor's, made up by the layer: POWER8 has no such bus */
 }
 
@@ -141,11 +140,11 @@ static NSDictionary *describe(NSDictionary *found, NSBundle *apple)
     [item setObject:cores forKey:@"number_cores"];
     [item setObject:threads forKey:@"number_threads"];
     [item setObject:[NSString stringWithFormat:@"%d", [threads intValue] / [cores intValue]] forKey:@"threads_core"];
-    move(item, @"l2_cache_size", @"cache_l2");
-    move(item, @"l3_cache_size", @"cache_l3");
-    if (cache("hw.l1icachesize", 1)) [item setObject:cache("hw.l1icachesize", 1) forKey:@"cache_l1i"];
-    if (cache("hw.l1dcachesize", 1)) [item setObject:cache("hw.l1dcachesize", 1) forKey:@"cache_l1d"];
-    if (cache("hw.l3cachesize", 1)) [item setObject:cache("hw.l3cachesize", [cores intValue] / [cpus intValue]) forKey:@"cache_l3_cpu"];
+    move(item, @"l2_cache_size", @"l2_cache_core");
+    move(item, @"l3_cache_size", @"l3_cache_core");
+    if (cache("hw.l1icachesize", 1)) [item setObject:cache("hw.l1icachesize", 1) forKey:@"l1i_cache_core"];
+    if (cache("hw.l1dcachesize", 1)) [item setObject:cache("hw.l1dcachesize", 1) forKey:@"l1d_cache_core"];
+    if (cache("hw.l3cachesize", 1)) [item setObject:cache("hw.l3cachesize", [cores intValue] / [cpus intValue]) forKey:@"l3_cache_cpu"];
     if ([type hasPrefix:@"PowerPC "]) [item setObject:[type substringFromIndex:8] forKey:@"cpu_type"];
     if (model) [item setObject:model forKey:@"machine_name"];
     if ((model = firmware(@"powernv,model"))) describeIBM(item, model);

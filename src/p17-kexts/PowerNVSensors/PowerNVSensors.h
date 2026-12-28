@@ -18,13 +18,15 @@ private:
     Page *page;
     UInt64 pageAt;				/* its real address */
     bool wide;					/* OPAL has OPAL_SENSOR_READ_U64 */
-    bool late;					/* an answer is still to come, into the page */
+    enum { SLOTS = 2 };
+    UInt32 awaited[SLOTS];		/* the sensors whose answers are still to come, into the page; 0 for none */
 
     SInt64 call(UInt32 token, UInt64 a0 = 0, UInt64 a1 = 0, UInt64 a2 = 0, UInt64 a3 = 0);
-    bool answered(SInt64 *result);
+    bool answered(int slot, IOReturn *how);
     IOReturn told(SInt64 result);
     IORegistryEntry *entry(const char *list, const char *name, UInt32 sensor);
     void publish(const char *list, const char *name, OSObject *value);
+    IOReturn ended(int slot, UInt32 sensor, SInt64 result);
     IOReturn readSensor(UInt32 sensor);
     IOReturn readIndicator(const char *place);
 

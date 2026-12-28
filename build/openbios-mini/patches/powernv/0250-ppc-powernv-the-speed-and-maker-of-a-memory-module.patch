@@ -1,0 +1,48 @@
+From: 106power <106power@local>
+Date: Tue, 29 Dec 2026 00:38:31 +0300
+Subject: [PATCH 250] ppc/powernv: the speed and maker of a memory module
+
+Memory of System Profiler stays Mac OS X's own report. It reads a module's speed and
+manufacturer from dimm-speeds and dimm-manufacturer of /memory and says Unknown
+without them. skiboot has both for a module where the machine names them:
+ibm,memory-bus-frequency (hdata/memory.c) and vendor (hdata/vpd.c). A list of which
+nothing is known is still not made.
+---
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -511,13 +511,24 @@ slot_name(const void *fdt, int node)
+     return place ? place : pnv_fdt_name(fdt, node);
+ }
+ 
+-/* a module's text for one of the lists, "" when skiboot has none */
++/* a module's text for one of the lists, "" when skiboot has none; the
++   frequency, a number in Hz of two cells (hdata/memory.c 277), as "1600 MHz" */
+ static const char *
+ module_text(const void *fdt, int node, const char *from)
+ {
++    static char speed[16];
+     int len, i;
+     const char *s = pnv_fdt_prop(fdt, node, from, &len);
+ 
++    if (!strcmp(from, "ibm,memory-bus-frequency")) {
++        uint32_t mhz = s && len == 8 ?
++            pnv_fdt_cells((const unsigned char *)s, 2) / 1000000 : 0;
++
++        if (!mhz)
++            return "";
++        snprintf(speed, sizeof(speed), "%d MHz", mhz);
++        return speed;
++    }
+     if (!s || len <= 0 || s[len - 1])
+         return "";
+     /* the kind of module, "16GB CDIMM"; some have another text there */
+@@ -607,6 +618,9 @@ memory_slots(phandle_t memory, const void *fdt)
+         slot_texts(memory, fdt, slots, n, "slot-names", NULL);
+         if (module) {
+             slot_texts(memory, fdt, slots, n, "dimm-types", "description");
++            slot_texts(memory, fdt, slots, n, "dimm-speeds",
++                       "ibm,memory-bus-frequency");
++            slot_texts(memory, fdt, slots, n, "dimm-manufacturer", "vendor");
+             slot_texts(memory, fdt, slots, n, "dimm-part-number",
+                        "part-number");
+             slot_texts(memory, fdt, slots, n, "dimm-serial-number",

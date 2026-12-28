@@ -1,5 +1,5 @@
 From: 106power <106power@local>
-Date: Mon, 28 Dec 2026 23:22:08 +0300
+Date: Tue, 29 Dec 2026 00:38:15 +0300
 Subject: [PATCH 230] ppc/powernv: the machine's parts, firmware and sensors
 
 A kernel had the machine's name from skiboot's tree and its memory modules, and
@@ -9,6 +9,9 @@ nodes firmware, leds and sensors; the nx of each chip, with the chip's number, t
 random number generators, and the memory buffers. One routine copies a subtree
 with all below it. They stand below one node, so that a kernel looks for a driver
 for that one alone.
+No name in it is one a driver goes by: "processor", a chip's node in vpd, is matched
+by one of Apple's drivers. Each node's name has "opal," before it, and so have the
+properties compatible and device_type.
 ---
 --- a/arch/ppc/powernv/init.c
 +++ b/arch/ppc/powernv/init.c
@@ -85,7 +88,7 @@ for that one alone.
                      set_property(ph, "os-may-write", "", 0);
                  nvram = 1;
              }
-@@ -892,6 +892,115 @@ powernv_tree970_opal(void)
+@@ -892,6 +892,125 @@ powernv_tree970_opal(void)
      printk("tree970: no OPAL node with a base and an entry\n");
  }
  
@@ -105,12 +108,18 @@ for that one alone.
 + *	nodes compatible with ibm,centaur, a memory buffer each
 + * They stand below one node of this layer's, since a kernel looks for a
 + * driver for each child of the root and of /ibm,opal; one that is served,
-+ * /ibm,opal/rtc for example, is not here. The host bridges have what they
++ * /ibm,opal/rtc for example, is not here. For the same reason no name in it
++ * is one a driver goes by, Mac OS X's or another's: "processor", which
++ * hdata/vpd.c has for a chip, is matched by Apple's. Each node's name has
++ * "opal," before it, and so have the properties compatible and device_type. The host bridges have what they
 + * say of CAPI in their own nodes (pci.c).
 + */
 +
-+/* a node and all below it as a child of the active package: names,
-+   properties and their order as they are there, reg too, which counts in the
++/* what stands before the names a driver could go by */
++#define PART	"opal,"
++
++/* a node and all below it as a child of the active package: properties and
++   order as they are there, names with PART before them, reg as it is, which counts in the
 +   parent's cells. phandle is a number of skiboot's tree and left out, and so
 +   is what would tie the node to an interrupt */
 +static phandle_t
@@ -118,13 +127,13 @@ for that one alone.
 +{
 +    const char *full = pnv_fdt_name(fdt, node), *prop;
 +    const void *val;
-+    char name[80];		/* an indicator's is a location code, less than LOC_CODE_SIZE */
++    char name[sizeof(PART) + 80] = PART;	/* an indicator's is a location code, less than LOC_CODE_SIZE, 80 */
 +    phandle_t ph;
 +    int i, c, len;
 +
-+    for (i = 0; i < (int)sizeof(name) - 1 && full[i] && full[i] != '@'; i++)
-+        name[i] = full[i];
-+    name[i] = 0;
++    for (i = 0; i < 79 && full[i] && full[i] != '@'; i++)
++        name[sizeof(PART) - 1 + i] = full[i];
++    name[sizeof(PART) - 1 + i] = 0;
 +
 +    fword("new-device");
 +    push_str(name);
@@ -132,6 +141,10 @@ for that one alone.
 +    fword("active-package");
 +    ph = POP();
 +    for (i = 0; (prop = pnv_fdt_prop_n(fdt, node, i, &val, &len)); i++) {
++        if (!strcmp(prop, "compatible"))
++            prop = PART "compatible";
++        else if (!strcmp(prop, "device_type"))
++            prop = PART "device_type";
 +        /* the kernel's tree has room for 31 characters (macosx.c) */
 +        if (!strcmp(prop, "phandle") || !strcmp(prop, "linux,phandle") ||
 +            !strcmp(prop, "name") || !strncmp(prop, "interrupt", 9) ||

@@ -1,10 +1,14 @@
 /* What the pages of System Profiler for an IBM machine share: the device tree the firmware layer hands over, in Foundation's objects, and
  * PowerNVSensors (src/p17-kexts/), which reads sensors and service indicators. The node /powernv,opal has OPAL's own nodes as skiboot made
- * them: vpd, ibm,firmware-versions, firmware, leds, sensors, nx, hwrng. */
+ * them: vpd, ibm,firmware-versions, firmware, leds, sensors, nx, hwrng. Their names, compatible and device_type have "opal," before them
+ * there, so that no driver takes one for its own; here the names are OPAL's again.
+ * Programs that are not this system's read these pages through system_profiler. The pages and their keys are the project's own; what Mac OS X
+ * says itself stays as it is. */
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #define SHARED	static __attribute__((unused))
 
@@ -14,6 +18,12 @@
 }
 - (id)updateDictionary:(NSDictionary *)request;
 @end
+
+/* OPAL's name for a node of that name */
+SHARED NSString *opalName(const char *name)
+{
+    return [NSString stringWithUTF8String:strncmp(name, "opal,", 5) ? name : name + 5];
+}
 
 /* A node and all below it: name, unit, the unit address, properties, a dictionary, and children, an array of such dictionaries in the
  * tree's order */
@@ -35,7 +45,7 @@ SHARED NSDictionary *nodeOf(io_registry_entry_t entry)
         }
         IOObjectRelease(all);
     }
-    return [NSDictionary dictionaryWithObjectsAndKeys:[NSString stringWithUTF8String:name], @"name", [NSString stringWithUTF8String:unit], @"unit",
+    return [NSDictionary dictionaryWithObjectsAndKeys:opalName(name), @"name", [NSString stringWithUTF8String:unit], @"unit",
         children, @"children", properties ? [(id)properties autorelease] : (id)[NSDictionary dictionary], @"properties", nil];
 }
 
@@ -50,7 +60,7 @@ SHARED NSArray *childrenOf(NSString *path, NSString *name)
     if (!node) return found;
     if (!IORegistryEntryGetChildIterator(node, kIODeviceTreePlane, &all)) {
         while ((child = IOIteratorNext(all))) {
-            if (!name || (!IORegistryEntryGetNameInPlane(child, kIODeviceTreePlane, called) && !strcmp(called, [name UTF8String])))
+            if (!name || (!IORegistryEntryGetNameInPlane(child, kIODeviceTreePlane, called) && [opalName(called) isEqualToString:name]))
                 [found addObject:nodeOf(child)];
             IOObjectRelease(child);
         }
@@ -128,21 +138,33 @@ SHARED NSString *firmware(NSString *name)
     return text;
 }
 
-/* PowerNVSensors asked for one sensor (kind "Sensor", a number) or the indicators of one place ("Indicator", a location code); the answer
- * comes under list and name. nil without one: *silent is set when the service processor did not answer in time or still owes an answer, and
- * nothing more is asked then, for each request would wait again */
-SHARED id asked(NSString *kind, id what, NSString *list, NSString *name, BOOL *silent)
+/* May this page wait for a service processor? Only when it was asked for by its name, on system_profiler's command line, or is being shown in
+ * System Profiler: a program that asks for every page is not to be held up by one of them */
+SHARED BOOL mayWait(NSString *page)
 {
-    io_service_t sensors;
-    kern_return_t result;
-    id answers = nil, answer = nil;
+    return [[[NSProcessInfo processInfo] arguments] containsObject:page] || [[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.apple.SystemProfiler"];
+}
 
-    if (*silent || !(sensors = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("org_106power_PowerNVSensors")))) return nil;
-    result = IORegistryEntrySetCFProperty(sensors, (CFStringRef)kind, (CFTypeRef)what);
+/* PowerNVSensors asked for one sensor (kind "Sensor", a number) or the indicators of one place ("Indicator", a location code); the answer
+ * comes under list and name, nil without one. An answer that is still to come is asked for again as long as *wait is YES, five seconds at
+ * most; after that *wait is NO, and nothing more is waited for */
+SHARED id asked(NSString *kind, id what, NSString *list, NSString *name, BOOL *wait)
+{
+    io_service_t sensors = IOServiceGetMatchingService(kIOMasterPortDefault, IOServiceMatching("org_106power_PowerNVSensors"));
+    kern_return_t result;
+    id answers, answer = nil;
+    int looks = 250;
+
+    if (!sensors) return nil;
+    while ((result = IORegistryEntrySetCFProperty(sensors, (CFStringRef)kind, (CFTypeRef)what)) == kIOReturnNotReady || result == kIOReturnBusy) {
+        if (*wait && !looks--) *wait = NO;
+        if (!*wait) break;
+        usleep(20000);
+    }
     if (result == kIOReturnSuccess) {
         answers = [(id)IORegistryEntryCreateCFProperty(sensors, (CFStringRef)list, NULL, 0) autorelease];
         answer = [answers isKindOfClass:[NSDictionary class]] ? [answers objectForKey:name] : nil;
-    } else if (result == kIOReturnTimeout || result == kIOReturnBusy) *silent = YES;
+    }
     IOObjectRelease(sensors);
     return answer;
 }

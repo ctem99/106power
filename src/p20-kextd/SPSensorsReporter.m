@@ -5,7 +5,9 @@
  *   and its node has the location code; faulted is not 0 when the part is
  *   else one node a sensor (doc/device-tree/ibm,opal/sensors.rst; hw/dts.c), core-temp@20, with sensor-type, sensor-data and sensor-status.
  *   A core is named by its number in this system, a memory buffer by its chip's
- * A sensor OPAL gives no value for has no line for it. When there are sensors and none can be read, the page says that there was an error.
+ * A sensor OPAL gives no value for stands there without one. A service processor takes some tenths of a second for each value: it is asked only
+ * when this page is, by name or in System Profiler, and not when a program asks for every page; and once an answer has not come in five
+ * seconds, for no more.
  * src/p36-leopard/levels.sh makes the bundle. */
 #import "opaltree.h"
 
@@ -14,12 +16,12 @@
 
 enum { Temperature, Fan, Supply, Kinds };
 
-static NSNumber *valueOf(NSDictionary *node, NSString *property, BOOL *silent)
+static NSNumber *valueOf(NSDictionary *node, NSString *property, BOOL *wait)
 {
     uint64_t handle;
 
     if (!numberOf(node, property, &handle)) return nil;
-    return asked(@"Sensor", [NSNumber numberWithUnsignedInt:handle], @"Sensors", [NSString stringWithFormat:@"0x%08x", (unsigned)handle], silent);
+    return asked(@"Sensor", [NSNumber numberWithUnsignedInt:handle], @"Sensors", [NSString stringWithFormat:@"0x%08x", (unsigned)handle], wait);
 }
 
 static NSString *withUnit(NSNumber *value, int kind)
@@ -47,7 +49,7 @@ static NSMutableDictionary *itemNamed(NSMutableArray *items, NSString *name)
 }
 
 /* One node of a service processor's machine; NO when it is another's */
-static BOOL fromServiceProcessor(NSDictionary *node, NSArray *kinds, BOOL *silent)
+static BOOL fromServiceProcessor(NSDictionary *node, NSArray *kinds, BOOL *wait)
 {
     static NSString *const classes[][2] = { { @"amb-temp", @"Ambient" }, { @"cooling-fan", @"Fan" }, { @"power", @"Power Supply" }, { @"power-supply", @"Power Supply" } };
     static const int kindOf[] = { Temperature, Fan, Supply, Supply };
@@ -66,7 +68,7 @@ static BOOL fromServiceProcessor(NSDictionary *node, NSArray *kinds, BOOL *silen
     item = itemNamed([kinds objectAtIndex:kindOf[i]], [NSString stringWithFormat:@"%@ %d", classes[i][1],
         [[name substringWithRange:NSMakeRange(mark.location + 1, dash.location - mark.location - 1)] intValue] & 0xfff]);
     if (location) [item setObject:location forKey:@"sensor_location"];
-    if (!(value = valueOf(node, @"sensor-id", silent))) return YES;
+    if (!*wait || !(value = valueOf(node, @"sensor-id", wait))) return YES;
     if ([what isEqualToString:@"data"]) set(item, @"sensor_value", value, kindOf[i]);
     if ([what isEqualToString:@"thrs"]) set(item, kindOf[i] == Fan ? @"sensor_minimum" : @"sensor_maximum", value, kindOf[i]);
     if ([what isEqualToString:@"faulted"]) [item setObject:[value longLongValue] ? @"fault" : @"ok" forKey:@"sensor_status"];
@@ -85,7 +87,7 @@ static NSString *coreWith(uint64_t pir)
     return nil;
 }
 
-static void fromChips(NSDictionary *node, NSArray *kinds, BOOL *silent)
+static void fromChips(NSDictionary *node, NSArray *kinds, BOOL *wait)
 {
     static NSString *const types[Kinds] = { @"temp", @"fan", @"power" }, *const states[] = { @"ok", @"warning", @"critical", @"fatal" };
     NSString *type = textOf(node, @"sensor-type"), *name = nil;
@@ -102,8 +104,8 @@ static void fromChips(NSDictionary *node, NSArray *kinds, BOOL *silent)
     if (!name) name = textOf(node, @"label");
     if (!name) name = [NSString stringWithFormat:@"%@ %@", [node objectForKey:@"name"], [node objectForKey:@"unit"]];
     item = itemNamed([kinds objectAtIndex:kind], name);
-    set(item, @"sensor_value", valueOf(node, @"sensor-data", silent), kind);
-    status = valueOf(node, @"sensor-status", silent);
+    set(item, @"sensor_value", valueOf(node, @"sensor-data", wait), kind);
+    status = valueOf(node, @"sensor-status", wait);
     if (status) [item setObject:states[[status longLongValue] & 3] forKey:@"sensor_status"];
 }
 
@@ -115,22 +117,19 @@ static void fromChips(NSDictionary *node, NSArray *kinds, BOOL *silent)
     NSMutableDictionary *report = [super updateDictionary:request];
     NSMutableArray *items = [report objectForKey:@"_items"];
     NSArray *sensors = opalNodes(@"sensors"), *kinds = [NSArray arrayWithObjects:[NSMutableArray array], [NSMutableArray array], [NSMutableArray array], nil];
-    BOOL silent = NO, read = NO;
+    BOOL wait = mayWait(@"SPSensorsDataType");
     unsigned i, k;
 
     [items removeAllObjects];
     sensors = [sensors count] ? [[sensors objectAtIndex:0] objectForKey:@"children"] : nil;
     for (i = 0; i < [sensors count]; i++)
-        if (!fromServiceProcessor([sensors objectAtIndex:i], kinds, &silent)) fromChips([sensors objectAtIndex:i], kinds, &silent);
+        if (!fromServiceProcessor([sensors objectAtIndex:i], kinds, &wait)) fromChips([sensors objectAtIndex:i], kinds, &wait);
     for (k = 0; k < Kinds; k++) {
         NSArray *kind = [kinds objectAtIndex:k];
 
-        if (![kind count]) continue;
-        [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:names[k], @"_name", kind, @"_items", nil]];
-        for (i = 0; i < [kind count]; i++)
-            if ([[kind objectAtIndex:i] objectForKey:@"sensor_value"] || [[kind objectAtIndex:i] objectForKey:@"sensor_status"]) read = YES;
+        if ([kind count]) [items addObject:[NSDictionary dictionaryWithObjectsAndKeys:names[k], @"_name", kind, @"_items", nil]];
     }
-    return [items count] && !read ? nil : report;       /* nil: reporter_error; an empty list: no_info_found */
+    return report;
 }
 
 @end

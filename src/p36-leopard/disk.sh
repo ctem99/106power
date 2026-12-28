@@ -42,7 +42,7 @@ entry=:MachServices:com.apple.KernelExtensionServer
 service="for c in \"Delete $entry\" \"Add $entry dict\" \"Add $entry:HostSpecialPort integer 15\"; do
     /usr/libexec/PlistBuddy -c \"\$c\" $daemon || exit 1; done && chown root:wheel $daemon && chmod 644 $daemon &&
     ls -l $daemon && /usr/libexec/PlistBuddy -c Print $daemon"
-pages=(SPHardwareReporter SPMemorySlotsReporter SPClusterReporter SPFirmwareReporter SPVitalProductDataReporter SPSensorsReporter SPAcceleratorsReporter)
+pages=(SPHardwareReporter SPClusterReporter SPFirmwareReporter SPVitalProductDataReporter SPSensorsReporter SPAcceleratorsReporter)
 reporter=/System/Library/SystemProfiler/SPExtensionsReporter.spreporter/Contents/MacOS/SPExtensionsReporter
 [ -z "$bits" ] || disk=$main/work/p36/leopard-10.5.8-64-$({ cat "$profile" "$here/levels.sh"; cd "$kextd" && cat opaltree.h "${pages[@]/%/.m}"; } | shasum -a 256 | cut -c1-12).qcow2
 fail() { echo "disk: $*" >&2; exit 1; }

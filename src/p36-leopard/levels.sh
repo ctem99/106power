@@ -2,11 +2,11 @@
 # Run by src/p36-leopard/disk.sh as root in the guest: makes the programs of Mac OS X 10.5.8 that show or count processors tell
 # CPUs, chips, cores and threads apart on the 64-bit kernel, and call them POWER8. They were made when a processor was one core
 # with one thread, and take one of these numbers for another.
-#   System Profiler   lists of its own for Hardware and Memory: SPHardwareReporter.spreporter and SPMemorySlotsReporter.spreporter in
-#                     /Library/SystemProfiler, copies of Mac OS X's bundles made here with the programs of that name (src/p20-kextd/) and
-#                     their lines in them. They have the same identifiers, so System Profiler takes them in the place of those in
-#                     /System/Library
-#                     Beside them the parts Cluster, Firmware, Vital Product Data, Sensors and Accelerators
+#   System Profiler   a Hardware list of its own: /Library/SystemProfiler/SPHardwareReporter.spreporter, a copy of Mac OS X's
+#                     bundle made here with the program SPHardwareReporter (src/p20-kextd/) and its lines in it. It has the same
+#                     identifier, so System Profiler takes it in the place of the one in /System/Library
+#                     Beside it the parts Cluster, Firmware, Vital Product Data, Sensors and Accelerators, with data types and keys that
+#                     Mac OS X has for nothing, 10.5.8, 10.6 and macOS 27 looked through. Every other page is Mac OS X's own
 #   About This Mac    (loginwindow) is called About This System in English, after IBM's Power Systems; the other languages keep their
 #                     words. It counts hw.packages, as it does for a processor it does not know, and describes one as IBM does, its
 #                     cores first and the speed cut after two decimals: 10-core 3.42 GHz POWER8, 2 x 10-core 3.42 GHz POWER8;
@@ -132,7 +132,38 @@ take /usr/lib/dtrace/darwin.d '3507870175 13016'
 sed -i '' '300,301s/->cpu_num/->cpu_id/' "$copy"
 give
 
-mkdir -p /Library/SystemProfiler
+from=/System/Library/SystemProfiler/SPPlatformReporter.spreporter
+to=/Library/SystemProfiler/SPHardwareReporter.spreporter
+rm -rf "$to" && mkdir -p /Library/SystemProfiler
+ditto "$from" "$to"
+rm -r "$to/Contents/_CodeSignature" "$to/Contents/MacOS/SPPlatformReporter"
+[ ! -e "$to/Contents/CodeResources" ] && [ ! -L "$to/Contents/CodeResources" ] || rm "$to/Contents/CodeResources"
+install -m 755 "$programs/SPHardwareReporter" "$to/Contents/MacOS/SPHardwareReporter"
+for key in CFBundleExecutable CFBundleName NSPrincipalClass; do
+  /usr/libexec/PlistBuddy -c "Set :$key SPHardwareReporter" "$to/Contents/Info.plist"
+done
+# lines of its own: their place in the list, behind Number Of CPUs (20) and L2 (26), and their names, in English everywhere. Of two lines
+# with one place the key first in the alphabet comes first: l1d_cache_core before Mac OS X's l2_cache_core
+while read -r key order name; do
+  /usr/libexec/PlistBuddy -c "Add :$key dict" -c "Add :$key:_order string $order" "$to/Contents/Resources/SPProperties.plist"
+  printf '"%s" = "%s";\n' "$key" "$name" >> "$new/names"
+done << 'E'
+number_chips 21 Number Of Chips
+number_cores 22 Total Number Of Cores
+number_threads 23 Total Number Of Threads
+threads_core 24 Threads (per core)
+l1i_cache_core 25 L1 Instruction Cache (per core)
+l1d_cache_core 26 L1 Data Cache (per core)
+l3_cache_core 27 L3 Cache (per core)
+l3_cache_cpu 28 L3 Cache (per CPU)
+l4_cache 29 L4 Cache
+E
+for f in "$to"/Contents/Resources/*.lproj/Localizable.strings; do
+  edit "$f" -e "\$r $new/names"
+done
+plutil -lint "$to/Contents/Info.plist" "$to/Contents/Resources/SPProperties.plist"
+cksum "$to/Contents/MacOS/SPHardwareReporter"
+
 buddy() { /usr/libexec/PlistBuddy "$@" > /dev/null; }
 # program <program> <bundle>: the bundle's program, and the names under which its Info.plist has it
 program() {
@@ -142,7 +173,7 @@ program() {
 }
 # lines <bundle>: from stdin the lines of a page, "key order how name": their place in the list, how they are shown (c, a column of the table
 # above; o, the column whose entries lie in each other; s, a line with a serial number, which a short report leaves out; - for none), and
-# their names, which go to $new/names; one without a name has it from elsewhere. An order of - is a text without a place: a value, or a sentence
+# their names, which go to $new/names. An order of - is a text without a place: a value, or a sentence
 lines() {
   local key order how name plist=$1/Contents/Resources/SPProperties.plist
   : > "$new/names"
@@ -153,7 +184,7 @@ lines() {
       case $how in *o*) buddy -c "Add :$key:_isOutlineColumn string YES" "$plist" ;; esac
       case $how in *s*) buddy -c "Add :$key:_detailLevel string 0" "$plist" ;; esac
     fi
-    [ -z "$name" ] || printf '"%s" = "%s";\n' "$key" "$name" >> "$new/names"
+    printf '"%s" = "%s";\n' "$key" "$name" >> "$new/names"
   done
 }
 # whole <bundle>: its files are well made
@@ -161,45 +192,6 @@ whole() {
   plutil -lint "$1/Contents/Info.plist" "$1/Contents/Resources/SPProperties.plist" "$1/Contents/Resources/English.lproj/Localizable.strings"
   cksum "$1"/Contents/MacOS/*
 }
-
-# changed <program> <Mac OS X's reporter>: Mac OS X's page with the program and, from stdin, lines of its own, in English everywhere
-changed() {
-  local to=/Library/SystemProfiler/$1.spreporter f
-  rm -rf "$to"
-  ditto "/System/Library/SystemProfiler/$2.spreporter" "$to"
-  rm -r "$to/Contents/_CodeSignature" "$to/Contents/MacOS/$2"
-  [ ! -e "$to/Contents/CodeResources" ] && [ ! -L "$to/Contents/CodeResources" ] || rm "$to/Contents/CodeResources"
-  program "$1" "$to"
-  lines "$to"
-  for f in "$to"/Contents/Resources/*.lproj/Localizable.strings; do
-    edit "$f" -e "\$r $new/names"
-  done
-}
-changed SPHardwareReporter SPPlatformReporter << 'E'
-number_chips 21 - Number Of Chips
-number_cores 22 - Total Number Of Cores
-number_threads 23 - Total Number Of Threads
-threads_core 24 - Threads (per core)
-cache_l1i 25 - L1 Instruction Cache (per core)
-cache_l1d 26 - L1 Data Cache (per core)
-cache_l2 27 -
-cache_l3 28 - L3 Cache (per core)
-cache_l3_cpu 29 -
-cache_l4 30 - L4 Cache
-E
-# System Profiler goes by Mac OS X's place for a line that Mac OS X has too: L2 at 26 and L3 at 27. For another place these two stand under
-# names of their own, with Mac OS X's words in each language
-to=/Library/SystemProfiler/SPHardwareReporter.spreporter
-for f in "$to"/Contents/Resources/*.lproj/Localizable.strings; do
-  edit "$f" -E -e '/^"?l2_cache_core"?[[:space:]]*=/{' -e p -e 's/l2_cache_core/cache_l2/' -e '}' \
-    -e '/^"?l3_cache_size"?[[:space:]]*=/{' -e p -e 's/l3_cache_size/cache_l3_cpu/' -e '}'
-  [ "$(iconv -f UTF-16 -t UTF-8 "$f" | grep -cE '^"?(cache_l2|cache_l3_cpu)"?[[:space:]]*=')" = 2 ] || fail "$f has other lines for the caches"
-done
-whole "$to"
-changed SPMemorySlotsReporter SPMemoryReporter << 'E'
-dimm_l4_cache 25 - L4 Cache
-E
-whole /Library/SystemProfiler/SPMemorySlotsReporter.spreporter
 
 # page <program> <data type>: a part below Hardware, made as the part Disc Burning is, with the program and, from stdin, its lines. The
 # sentences are those of ATA, Serial-ATA and SAS for what a machine has not and for what cannot be read
@@ -238,6 +230,7 @@ vpd_location 40 s Location Code
 vpd_ccin 50 - CCIN
 vpd_fru 60 - FRU Number
 vpd_part 70 - Part Number
+vpd_l4_cache 75 - L4 Cache
 vpd_serial 80 s Serial Number
 vpd_identify 85 - Service Indicator (Identify)
 vpd_fault 90 - Service Indicator (Fault)

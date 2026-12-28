@@ -52,7 +52,7 @@ struct prop {
 struct node {
 	struct node *next;
 	int parent;		/* phandle; 0 for the root */
-	char name[80];
+	char name[96];
 	struct prop *props;
 };
 

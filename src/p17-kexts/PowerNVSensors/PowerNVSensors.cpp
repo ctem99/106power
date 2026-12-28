@@ -2,19 +2,21 @@
  * PowerNVSensors: the machine's sensors and service indicators, read through OPAL for whoever asks.
  *
  * It sits on the node /powernv,opal of the device tree, where the firmware layer has OPAL's nodes sensors and leds as skiboot made
- * them (core/sensor.c, hw/dts.c, hw/fsp/fsp-sensor.c, hw/fsp/fsp-leds.c). Nothing is read before a program asks, and nothing again by
- * itself. A program sets one of two properties of this entry, IORegistryEntrySetCFProperty, and finds the answer in the entry:
+ * them (core/sensor.c, hw/dts.c, hw/fsp/fsp-sensor.c, hw/fsp/fsp-leds.c), with "opal," before their names. Nothing is read before a
+ * program asks, and nothing again by itself. A program sets one of two properties of this entry, IORegistryEntrySetCFProperty, and
+ * finds the answer in the entry:
  *   Sensor      a number: sensor-data, sensor-status or sensor-id of a node below sensors. The value comes under Sensors, by the number
  *               in hex, 0x00800020, as OPAL gives it: degrees Celsius, revolutions a minute, watts
  *   Indicator   a location code: the name of a node below leds. The state comes under Indicators, by the location code: Identify,
  *               Fault and Attention, those the place has, true when it is lit
- * The status of the call says how it went; an answer that did not come takes the older one of that name away.
+ * The status of the call says how it went; a sensor that cannot be read loses its older value.
  *
- * A POWER8 core's temperature is there at once. A service processor is asked by a message, and OPAL says OPAL_ASYNC_COMPLETION: what
- * became of it comes later, under the number of the request (doc/opal-api/opal-sensor-read-88.rst, core/opal-msg.c). A request waits
- * for that WAIT times WAITS and no longer. OPAL may still write the value after that, so the page stays, and as long as the answer is
- * out every other request ends at once with kIOReturnBusy: a service processor that is silent costs a program one wait, not one for
- * each sensor. The indicators OPAL knows without asking (hw/fsp/fsp-leds.c, fsp_opal_leds_get_ind).
+ * No call waits. A POWER8 core's temperature is there at once, and so are the indicators, which OPAL holds. A service processor is asked
+ * by a message, and OPAL says OPAL_ASYNC_COMPLETION: what became of it comes later, under the number of the request
+ * (doc/opal-api/opal-sensor-read-88.rst, core/opal-msg.c). The call then ends with kIOReturnNotReady, and the program asks again for the
+ * same sensor until the value is there, for as long as it cares to wait. The service processor has one request at a time: until its
+ * answer is in, whoever asks for another of its sensors gets kIOReturnBusy. A request keeps its slot until then, for OPAL writes the
+ * value whenever it comes; the other slot is for the sensors that answer at once, so a silent service processor holds up only its own.
  */
 #include "PowerNVSensors.h"
 #include <IOKit/IODeviceTreeSupport.h>
@@ -38,16 +40,15 @@
 #define OPAL_BUSY_EVENT				-12
 #define OPAL_ASYNC_COMPLETION		-15
 #define NO_CALL						-1000	/* not OPAL's: this kernel has no way to it */
-#define NO_ANSWER					-1001	/* not OPAL's: none in time */
 
-#define REQUEST		0x73656e73		/* the number of the request, "sens"; no other driver has asynchronous ones */
-#define WAIT		10				/* ms between two looks */
-#define WAITS		500
+#define REQUEST		0x73656e73		/* the number of slot 0's request, "sens"; no other driver has asynchronous ones */
 #define PLACE		80				/* LOC_CODE_SIZE of skiboot */
+#define PART		"opal,"			/* before the name of each of OPAL's nodes in this tree */
 #define PAGE		4096
 
 struct org_106power_PowerNVSensors::Page {
-    volatile UInt64 value;				/* a sensor's, or which indicators are lit */
+    volatile UInt64 value[SLOTS];		/* the sensors' */
+    volatile UInt64 lit;				/* which indicators are lit */
     volatile UInt64 mask;				/* the indicators a place has */
     volatile UInt64 kinds;				/* how many kinds of them there are */
     volatile UInt64 message[9];			/* struct opal_msg: kind, eight parameters, the first the request, the second its end */
@@ -86,7 +87,7 @@ bool org_106power_PowerNVSensors::start(IOService *provider)
 
 void org_106power_PowerNVSensors::free(void)
 {
-    if (page && !late)
+    if (page && !awaited[0] && !awaited[1])
         IOFreeAligned(page, PAGE);
     if (lock)
         IOLockFree(lock);
@@ -105,13 +106,15 @@ SInt64 org_106power_PowerNVSensors::call(UInt32 token, UInt64 a0, UInt64 a1, UIn
     return result;
 }
 
-/* Has the request ended? Then how. OPAL_POLL_EVENTS lets OPAL take what the service processor sent */
-bool org_106power_PowerNVSensors::answered(SInt64 *result)
+/* Has the request of a slot ended? Then its value is published, and *how says how it went. OPAL_POLL_EVENTS lets OPAL take what the
+ * service processor sent */
+bool org_106power_PowerNVSensors::answered(int slot, IOReturn *how)
 {
     call(OPAL_POLL_EVENTS);
-    if (call(OPAL_CHECK_ASYNC_COMPLETION, AT(message), sizeof(page->message), REQUEST) != OPAL_SUCCESS)
+    if (call(OPAL_CHECK_ASYNC_COMPLETION, AT(message), sizeof(page->message), REQUEST + slot) != OPAL_SUCCESS)
         return false;
-    *result = (SInt64)page->message[2];
+    *how = ended(slot, awaited[slot], (SInt64)page->message[2]);
+    awaited[slot] = 0;
     return true;
 }
 
@@ -121,7 +124,7 @@ IOReturn org_106power_PowerNVSensors::told(SInt64 result)
         case OPAL_SUCCESS:		return kIOReturnSuccess;
         case OPAL_BUSY:
         case OPAL_BUSY_EVENT:	return kIOReturnBusy;
-        case NO_ANSWER:			return kIOReturnTimeout;
+        case OPAL_ASYNC_COMPLETION:	return kIOReturnNotReady;
         case OPAL_UNSUPPORTED:
         case NO_CALL:			return kIOReturnUnsupported;
         case OPAL_HARDWARE:		return kIOReturnNoDevice;
@@ -133,11 +136,16 @@ IOReturn org_106power_PowerNVSensors::told(SInt64 result)
 IORegistryEntry *org_106power_PowerNVSensors::entry(const char *list, const char *name, UInt32 sensor)
 {
     static const char *const numbers[] = { "sensor-data", "sensor-status", "sensor-id" };
-    IORegistryEntry *node = getProvider()->childFromPath(list, gIODTPlane), *found = 0, *child;
-    OSIterator *all = node ? node->getChildIterator(gIODTPlane) : 0;
+    char path[16];
+    IORegistryEntry *node, *found = 0, *child;
+    OSIterator *all;
+
+    snprintf(path, sizeof(path), PART "%s", list);
+    node = getProvider()->childFromPath(path, gIODTPlane);
+    all = node ? node->getChildIterator(gIODTPlane) : 0;
 
     while (all && !found && (child = OSDynamicCast(IORegistryEntry, all->getNextObject()))) {
-        if (name && !strcmp(child->getName(gIODTPlane), name))
+        if (name && !strncmp(child->getName(gIODTPlane), PART, sizeof(PART) - 1) && !strcmp(child->getName(gIODTPlane) + sizeof(PART) - 1, name))
             found = child;
         for (unsigned int i = 0; !name && !found && i < sizeof(numbers) / sizeof(numbers[0]); i++) {
             OSData *data = OSDynamicCast(OSData, child->getProperty(numbers[i]));
@@ -171,45 +179,53 @@ void org_106power_PowerNVSensors::publish(const char *list, const char *name, OS
     now->release();
 }
 
-IOReturn org_106power_PowerNVSensors::readSensor(UInt32 sensor)
+/* What became of a sensor: its value, or no value */
+IOReturn org_106power_PowerNVSensors::ended(int slot, UInt32 sensor, SInt64 result)
 {
-    IORegistryEntry *node = entry("sensors", 0, sensor);
+    UInt64 value = page->value[slot];
     OSNumber *number = 0;
-    SInt64 result = NO_ANSWER;
     char name[12];
 
-    if (!node)
-        return kIOReturnNotFound;
-    node->release();
-    if (late && !answered(&result))
-        return kIOReturnBusy;
-    late = false;
-    result = NO_ANSWER;
-    for (int i = 0; i < WAITS; i++) {
-        SInt64 now = OPAL_BUSY;
-
-        if (!late) {
-            page->value = 0;
-            now = call(wide ? OPAL_SENSOR_READ_U64 : OPAL_SENSOR_READ, sensor, REQUEST, AT(value));
-            late = now == OPAL_ASYNC_COMPLETION;
-        }
-        if (late && answered(&now))
-            late = false;
-        if (!late && now != OPAL_BUSY && now != OPAL_BUSY_EVENT) {
-            result = now;
-            break;
-        }
-        if (!late)
-            call(OPAL_POLL_EVENTS);
-        IOSleep(WAIT);
-    }
     if (result == OPAL_SUCCESS)
-        number = OSNumber::withNumber(wide ? page->value : page->value >> 32, 64);	/* the older call writes four bytes */
+        number = OSNumber::withNumber(wide ? value : value >> 32, 64);		/* the older call writes four bytes */
     snprintf(name, sizeof(name), "0x%08x", (unsigned int)sensor);
     publish("Sensors", name, number);
     if (number)
         number->release();
     return told(result);
+}
+
+IOReturn org_106power_PowerNVSensors::readSensor(UInt32 sensor)
+{
+    IORegistryEntry *node = entry("sensors", 0, sensor);
+    SInt64 result;
+    IOReturn how;
+    int slot, free = -1;
+
+    if (!node)
+        return kIOReturnNotFound;
+    node->release();
+    for (slot = 0; slot < SLOTS; slot++) {
+        UInt32 was = awaited[slot];
+
+        if (was && !answered(slot, &how)) {
+            if (was == sensor)
+                return kIOReturnNotReady;
+            continue;
+        }
+        if (was == sensor)
+            return how;
+        free = slot;
+    }
+    if (free < 0)
+        return kIOReturnBusy;
+    page->value[free] = 0;
+    result = call(wide ? OPAL_SENSOR_READ_U64 : OPAL_SENSOR_READ, sensor, REQUEST + free, AT(value) + free * sizeof(UInt64));
+    if (result == OPAL_ASYNC_COMPLETION)
+        awaited[free] = sensor;
+    if (result == OPAL_ASYNC_COMPLETION || result == OPAL_BUSY || result == OPAL_BUSY_EVENT)
+        return told(result);
+    return ended(free, sensor, result);
 }
 
 IOReturn org_106power_PowerNVSensors::readIndicator(const char *place)
@@ -226,20 +242,17 @@ IOReturn org_106power_PowerNVSensors::readIndicator(const char *place)
         return kIOReturnNotFound;
     }
     node->release();
-    if (late && !answered(&result))
-        return kIOReturnBusy;			/* the answer goes where this one would */
-    late = false;
     strlcpy(page->place, place, PLACE);
     page->mask = 0;
-    page->value = 0;
+    page->lit = 0;
     page->kinds = count;
-    result = call(OPAL_LEDS_GET_INDICATOR, AT(place), AT(mask), AT(value), AT(kinds));
+    result = call(OPAL_LEDS_GET_INDICATOR, AT(place), AT(mask), AT(lit), AT(kinds));
     if (result == OPAL_PARTIAL)			/* OPAL knows fewer kinds */
         result = OPAL_SUCCESS;
     if (result == OPAL_SUCCESS && (state = OSDictionary::withCapacity(count)))
         for (unsigned int i = 0; i < count; i++)
             if (page->mask >> i & 1)
-                state->setObject(kinds[i], page->value >> i & 1 ? kOSBooleanTrue : kOSBooleanFalse);
+                state->setObject(kinds[i], page->lit >> i & 1 ? kOSBooleanTrue : kOSBooleanFalse);
     publish("Indicators", place, state);
     if (state)
         state->release();
