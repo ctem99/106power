@@ -31,30 +31,56 @@ NSArray *portsOf(NSArray *named)
     return [ports sortedArrayUsingSelector:@selector(compare:)];
 }
 
-void switchOn(NSArray *ports)
+static NSArray *withoutEntry(NSArray *ports)     /* in the network settings, those of every location */
 {
     NSMutableArray *bare = [NSMutableArray arrayWithArray:ports];
     SCPreferencesRef settings = SCPreferencesCreate(NULL, CFSTR("powercluster"), NULL);
     NSEnumerator *entries = [[(NSArray *)(settings ? SCNetworkServiceCopyAll(settings) : NULL) autorelease] objectEnumerator];
     id entry;
-    struct ifaddrs *all, *a;
-    NSEnumerator *names;
-    NSString *name;
 
     while ((entry = [entries nextObject])) {
         SCNetworkInterfaceRef port = SCNetworkServiceGetInterface((SCNetworkServiceRef)entry);
         if (port && SCNetworkInterfaceGetBSDName(port)) [bare removeObject:(NSString *)SCNetworkInterfaceGetBSDName(port)];
     }
     if (settings) CFRelease(settings);
+    return bare;
+}
+
+static NSArray *switchedOn(void)
+{
+    return [[NSString stringWithContentsOfFile:@PORTS encoding:NSUTF8StringEncoding error:NULL] componentsSeparatedByString:@"\n"];
+}
+
+void switchOff(void)
+{
+    NSEnumerator *names = [withoutEntry(portsOf(switchedOn() ? switchedOn() : [NSArray array])) objectEnumerator];
+    NSString *name;
+
+    while ((name = [names nextObject])) {
+        run("/usr/sbin/ip6", "-d", [name UTF8String], NULL);
+        run("/sbin/ifconfig", [name UTF8String], "down", NULL);
+    }
+    unlink(PORTS);
+}
+
+void switchOn(NSArray *ports)
+{
+    NSMutableArray *bare = [NSMutableArray arrayWithArray:withoutEntry(ports)], *on = [NSMutableArray arrayWithArray:switchedOn()];
+    struct ifaddrs *all, *a;
+    NSEnumerator *names;
+    NSString *name;
+
     if (getifaddrs(&all)) return;
     for (a = all; a; a = a->ifa_next)
         if (a->ifa_addr && (a->ifa_addr->sa_family == AF_INET || a->ifa_addr->sa_family == AF_INET6)) [bare removeObject:[NSString stringWithUTF8String:a->ifa_name]];
     freeifaddrs(all);
     names = [bare objectEnumerator];
     while ((name = [names nextObject])) {
+        if (![on containsObject:name]) [on addObject:name];
         run("/sbin/ifconfig", [name UTF8String], "up", NULL);
         run("/usr/sbin/ip6", "-u", [name UTF8String], NULL);
     }
+    if ([bare count]) [[on componentsJoinedByString:@"\n"] writeToFile:@PORTS atomically:YES encoding:NSUTF8StringEncoding error:NULL];
 }
 
 NSString *textOf(const struct sockaddr *address)

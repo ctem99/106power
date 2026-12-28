@@ -595,8 +595,8 @@ static value *table(void)
     return whole;
 }
 
-/* Makes every node that answers take <meant> out; gives how many did. */
-static int tellAll(const char *meant)
+/* Makes every node that can be reached take <meant> out; gives how many did, and how many others there are. */
+static int tellAll(const char *meant, int *others)
 {
     struct { char uuid[37]; path *paths; int count; } *all;
     int told = 0, count = 0, i, k, s;
@@ -607,12 +607,13 @@ static int tellAll(const char *meant)
     for (n = nodes; n; n = n->next) count++;
     if (!(all = calloc(count + 1, sizeof *all))) abort();
     for (i = 0, n = nodes; n; n = n->next)
-        if (isUp(n)) { strcpy(all[i].uuid, n->uuid); all[i].count = addresses(n, &all[i].paths); i++; }
+        if (n->figures) { strcpy(all[i].uuid, n->uuid); all[i].count = addresses(n, &all[i].paths); i++; }
     pthread_mutex_unlock(&lock);
-    for (count = i, i = 0; i < count; i++) {
+    for (*others = count = i, i = 0; i < count; i++) {
         int heard = 0;
         for (k = 0; k < all[i].count && !heard; k++) {
-            if (!all[i].paths[k].at.ss_family || (s = reach(&all[i].paths[k].at, &took)) < 0) continue;
+            if (!all[i].paths[k].at.ss_family && !systemFind(all[i].uuid, all[i].paths[k].link, &all[i].paths[k].at)) continue;
+            if ((s = reach(&all[i].paths[k].at, &took)) < 0) continue;
             heard = ask(s, "forget", all[i].uuid, meant, NULL) == ANSWERED;
             close(s);
         }
@@ -639,10 +640,13 @@ static void *answeringHere(void *with)
             if (problem) set(found, "Problem", newText(problem));
         } else if (!strcmp(line, "nodes")) found = table();
         else if (v.root && sscanf(line, "forget %36s", uuid) == 1) {
+            int told, others;
             ownUUID(self);
             if (!strcmp(uuid, self)) leaving = 1;       /* from here on no node gets figures, so that none takes it in again */
             else forget(uuid);
-            set(found = newDict(), "Told", newNumber(tellAll(uuid)));
+            told = tellAll(uuid, &others);
+            set(found = newDict(), "Told", newNumber(told));
+            set(found, "Others", newNumber(others));
         }
     }
     if (found) {

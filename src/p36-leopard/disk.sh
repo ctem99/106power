@@ -45,6 +45,9 @@ service="for c in \"Delete $entry\" \"Add $entry dict\" \"Add $entry:HostSpecial
 reporter=/System/Library/SystemProfiler/SPExtensionsReporter.spreporter/Contents/MacOS/SPExtensionsReporter
 [ -z "$bits" ] || disk=$main/work/p36/leopard-10.5.8-64-$(cat "$profile" "$here/levels.sh" "$kextd/SPHardwareReporter.m" "$kextd/SPClusterReporter.m" | shasum -a 256 | cut -c1-12).qcow2
 fail() { echo "disk: $*" >&2; exit 1; }
+# src/p39-cluster: the service powerclusterd, which does nothing without settings of a cluster, and its command, in the lower layer
+cluster=$here/../p39-cluster
+[ -z "$bits" ] || disk=${disk%-*}-$({ basename "$disk"; cat "$cluster"/*.[chm] "$cluster/build.sh" "$cluster"/*.plist; } | shasum -a 256 | cut -c1-12).qcow2
 upper=''
 if [ -n "$kexts" ]; then
   kexts=$(cd "$kexts" && pwd) || fail "no folder of kexts"
@@ -118,8 +121,15 @@ if [ ! -s "$disk" ]; then
     cp "$tmp"/programs/bin/{SPHardwareReporter,SPClusterReporter} "$here/levels.sh" "$tmp/new/"
     put="$put && /bin/bash levels.sh SPHardwareReporter SPClusterReporter"
   fi
+  if [ -n "$bits" ]; then       # the cluster's service and command
+    "$cluster/build.sh" "$tmp/cluster" >&2 || fail "the service of the cluster is not built"
+    cp "$tmp"/cluster/bin/* "$cluster/org.106power.cluster.plist" "$tmp/new/"
+    put="$put && install -o root -g wheel -m 555 powerclusterd /usr/libexec/ && install -o root -g wheel -m 555 powercluster /usr/bin/ &&
+      install -o root -g wheel -m 644 org.106power.cluster.plist /Library/LaunchDaemons/ && cksum /usr/libexec/powerclusterd /usr/bin/powercluster"
+  fi
   is_lower() {
     local f
+    [ -z "$bits" ] || { arrived "$tmp/new/powerclusterd" /usr/libexec/powerclusterd; arrived "$tmp/new/powercluster" /usr/bin/powercluster; }
     arrived "$profile" /private/var/root/.profile
     [ -n "$bits" ] || return 0
     for f in SPHardwareReporter SPClusterReporter; do arrived "$tmp/new/$f" /Library/SystemProfiler/$f.spreporter/Contents/MacOS/$f; done

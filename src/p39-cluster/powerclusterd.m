@@ -271,6 +271,7 @@ int main(void)
         ownUUID(uuid);
         syslog(LOG_NOTICE, "this machine is the node %s of the cluster %s", uuid, [[settings objectForKey:@"ClusterName"] UTF8String]);
     }
+    else switchOff();
     if ((here = listenHere(SOCKET)) < 0) { syslog(LOG_ERR, "%s: %m", SOCKET); return 1; }
 
     for (;;) {
@@ -317,7 +318,8 @@ int main(void)
     }
     hideNode();
     unlink(SOCKET);
-    if (node && stateOfFiles()) saveNodes();            /* with the times of the last contacts */
+    if (!stateOfFiles()) switchOff();
+    else if (node) saveNodes();                         /* with the times of the last contacts */
     [whole release];
     _exit(0);
 }

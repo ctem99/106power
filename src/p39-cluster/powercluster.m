@@ -3,6 +3,7 @@
 #import "cluster.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,16 +29,18 @@ static const char usage[] =
     "-i      the Ethernet ports the cluster is on, such as en1,en2; without it, all\n"
     "All but nodes are for root: sudo powercluster ...\n";
 
+static BOOL there(const char *file) { struct stat about; return lstat(file, &about) == 0; }
+
 static void fail(NSString *form, ...)
 {
     va_list all;
+
+    if (!geteuid() && !there(SETTINGS)) switchOff();    /* ports that were switched on to reach a node */
 
     va_start(all, form);
     fprintf(stderr, "powercluster: %s\n", [[[[NSString alloc] initWithFormat:form arguments:all] autorelease] UTF8String]);
     exit(1);
 }
-
-static BOOL there(const char *file) { struct stat about; return lstat(file, &about) == 0; }
 
 /* A key file is never there with others' right to read it, and never there in part. */
 static void writeKey(NSString *text)
@@ -61,7 +64,7 @@ static void join(NSString *text, NSArray *ports)
     writeKey(text);
     if (![settings writeToFile:@SETTINGS atomically:YES] || chmod(SETTINGS, 0644)) fail(@"%s: %s", SETTINGS, strerror(errno));
     for (tries = 0; tries < 60; tries++) {              /* launchd sees the settings and starts the service */
-        NSDictionary *answer = askService(@"nodes");
+        NSDictionary *answer = askService(@"nodes", 10);
         if ([answer objectForKey:@"Problem"]) fail(@"%@", [answer objectForKey:@"Problem"]);
         if ([answer objectForKey:@"Nodes"]) return;
         sleep(1);
@@ -69,15 +72,29 @@ static void join(NSString *text, NSArray *ports)
     fail(@"the settings are written, but the service powerclusterd does not answer: see /var/log/system.log");
 }
 
+/* A port that was just switched on takes some seconds until names on its link are found. */
+static BOOL isFound(NSString *host)
+{
+    time_t end = time(NULL) + 30;
+    struct addrinfo *found;
+
+    do {
+        if (getaddrinfo([host UTF8String], "ssh", NULL, &found) == 0) { freeaddrinfo(found); return YES; }
+        sleep(1);
+    } while (time(NULL) < end);
+    return NO;
+}
+
 /* The key from a node, over ssh. ssh asks on the terminal for what it needs; the password for sudo is asked for here and goes in over the connection. */
 static NSString *fetch(NSString *from)
 {
     char *words[] = { "ssh", "-T", (char *)[from UTF8String], "sudo -k; sudo -S -p '' /usr/bin/powercluster key", NULL };
-    char *typed = getpass([[NSString stringWithFormat:@"Password of %@ for sudo: ", from] UTF8String]);
+    char *typed = isFound([from substringFromIndex:NSMaxRange([from rangeOfString:@"@" options:NSBackwardsSearch])]) ? getpass([[NSString stringWithFormat:@"Password of %@ for sudo: ", from] UTF8String]) : NULL;
     NSData *line = [[NSString stringWithFormat:@"%s\n", typed] dataUsingEncoding:NSUTF8StringEncoding], *answer;
     int in[2], out[2], status;
     pid_t child = -1;
 
+    if (!typed) fail(@"%@ is not found", from);
     if (pipe(in) || pipe(out) || (child = fork()) < 0) fail(@"%s", strerror(errno));
     if (!child) {
         dup2(in[0], 0); dup2(out[1], 1);
@@ -134,7 +151,7 @@ static NSString *programs(NSDictionary *kinds)          /* a kind that is transl
 
 static void nodes(void)
 {
-    NSDictionary *answer = askService(@"nodes"), *n;
+    NSDictionary *answer = askService(@"nodes", 10), *n;
     NSEnumerator *all = [[answer objectForKey:@"Nodes"] objectEnumerator];
     NSDateFormatter *clock = [[[NSDateFormatter alloc] init] autorelease];
     NSMutableArray *first = [NSMutableArray arrayWithObject:[@"Node Name,State,Local,CPUs,Cores,Threads,Memory,Smoothed RTT,Last Contact" componentsSeparatedByString:@","]];
@@ -166,32 +183,45 @@ static void nodes(void)
     show(second);
 }
 
+/* Has the service, and over it the other nodes, take a node out. */
+static void tell(NSString *uuid, NSString *done)
+{
+    NSDictionary *answer = askService([@"forget " stringByAppendingString:uuid], 120);
+    int told = [[answer objectForKey:@"Told"] intValue], others = [[answer objectForKey:@"Others"] intValue];
+
+    if (!answer) fail(@"the service powerclusterd does not answer");
+    if (told < others) printf("%d of %d other nodes %s; on the rest it is done by sudo powercluster forget.\n", told, others, [done UTF8String]);
+}
+
 static void forget(NSString *name)
 {
-    NSEnumerator *all = [[askService(@"nodes") objectForKey:@"Nodes"] objectEnumerator];
+    NSEnumerator *all = [[askService(@"nodes", 10) objectForKey:@"Nodes"] objectEnumerator];
     NSDictionary *n, *meant = nil;
 
     while ((n = [all nextObject])) {
         if (![name isEqual:[n objectForKey:@"NodeName"]] && [name caseInsensitiveCompare:[n objectForKey:@"UUID"]] != NSOrderedSame) continue;
-        if (meant) fail(@"more than one node has the name %@: give its UUID, which System Profiler shows", name);
+        if (meant && [[n objectForKey:@"Up"] boolValue]) continue;              /* one that is down is meant before one that is up */
+        if (meant && ![[meant objectForKey:@"Up"] boolValue]) fail(@"more than one node has the name %@: give its UUID, which System Profiler shows", name);
         meant = n;
     }
     if (!meant) fail(@"there is no node %@", name);
     if ([[meant objectForKey:@"Local"] boolValue]) fail(@"%@ is this machine: powercluster leave", name);
     if ([[meant objectForKey:@"Up"] boolValue]) fail(@"%@ is up: powercluster leave on it takes it out", name);
-    if (!askService([@"forget " stringByAppendingString:[meant objectForKey:@"UUID"]])) fail(@"the service powerclusterd does not answer");
+    tell([meant objectForKey:@"UUID"], [@"took out " stringByAppendingString:name]);
 }
 
 static void leave(void)
 {
-    NSEnumerator *all = [[askService(@"nodes") objectForKey:@"Nodes"] objectEnumerator];
+    NSEnumerator *all = [[askService(@"nodes", 10) objectForKey:@"Nodes"] objectEnumerator];
     NSDictionary *n;
+    int tries;
 
     while ((n = [all nextObject]))                      /* the others take it out, so that they do not list it as down */
-        if ([[n objectForKey:@"Local"] boolValue]) askService([@"forget " stringByAppendingString:[n objectForKey:@"UUID"]]);
+        if ([[n objectForKey:@"Local"] boolValue]) tell([n objectForKey:@"UUID"], @"took this machine out");
     if (unlink(SETTINGS) && errno != ENOENT) fail(@"%s: %s", SETTINGS, strerror(errno));
     unlink(KEY);
     unlink(MEMORY);
+    for (tries = 0; tries < 30 && there(SOCKET); tries++) sleep(1);     /* the service ends, and switches off the ports that were off before */
 }
 
 int main(int count, char **words)

@@ -13,6 +13,7 @@
 #define KEY      "/Library/Preferences/org.106power.cluster.key"        /* three lines: cluster <name>, uuid <UUID>, key <64 digits>; root's alone */
 #define MEMORY   "/var/db/org.106power.cluster.nodes"                   /* this node's UUID and what is known of the others; root's alone */
 #define SOCKET   "/var/run/org.106power.cluster"
+#define PORTS    "/var/run/org.106power.cluster.ports"                  /* the ports that were off and are on for the cluster */
 
 /* The three words of a key file; nil when it is none. */
 static inline NSDictionary *wordsOfKey(NSString *text)
@@ -28,11 +29,11 @@ static inline NSDictionary *wordsOfKey(NSString *text)
     return [[words objectForKey:@"cluster"] length] && [[words objectForKey:@"uuid"] length] == 36 && [[words objectForKey:@"key"] length] == 64 ? words : nil;
 }
 
-/* The answer of the service to one line; nil when it does not run. */
-static inline id askService(NSString *line)
+/* The answer of the service to one line; nil when it does not run or says nothing for so many seconds. */
+static inline id askService(NSString *line, int seconds)
 {
     struct sockaddr_un place = { .sun_family = AF_UNIX, .sun_path = SOCKET };
-    struct timeval patience = { 10, 0 };
+    struct timeval patience = { seconds, 0 };
     NSMutableData *answer = [NSMutableData data];
     const char *text = [[line stringByAppendingString:@"\n"] UTF8String];
     char part[4096];
@@ -64,5 +65,7 @@ static inline int run(const char *program, const char *a, const char *b, const c
 /* The Ethernet ports the cluster is on: all, or those the settings name. */
 NSArray *portsOf(NSArray *named);
 /* Mac OS X leaves a port off for which its network settings have no entry, as it is with one that was put in later. Such a port is switched on, with
- * the address IPv6 makes for the link by itself. One that has an entry, or an address, is not touched. */
+ * the address IPv6 makes for the link by itself, and without taking routes or addresses from a router there: the way to the internet, the DNS settings
+ * and the order of the services stay as they are. One that has an entry, or an address, is not touched. */
 void switchOn(NSArray *ports);
+void switchOff(void);           /* those that were off, when the machine is in a cluster no more */
