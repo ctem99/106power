@@ -43,7 +43,7 @@ service="for c in \"Delete $entry\" \"Add $entry dict\" \"Add $entry:HostSpecial
     /usr/libexec/PlistBuddy -c \"\$c\" $daemon || exit 1; done && chown root:wheel $daemon && chmod 644 $daemon &&
     ls -l $daemon && /usr/libexec/PlistBuddy -c Print $daemon"
 reporter=/System/Library/SystemProfiler/SPExtensionsReporter.spreporter/Contents/MacOS/SPExtensionsReporter
-[ -z "$bits" ] || disk=$main/work/p36/leopard-10.5.8-64-$(cat "$profile" "$here/levels.sh" "$kextd/SPHardwareReporter.m" | shasum -a 256 | cut -c1-12).qcow2
+[ -z "$bits" ] || disk=$main/work/p36/leopard-10.5.8-64-$(cat "$profile" "$here/levels.sh" "$kextd/SPHardwareReporter.m" "$kextd/SPClusterReporter.m" | shasum -a 256 | cut -c1-12).qcow2
 fail() { echo "disk: $*" >&2; exit 1; }
 upper=''
 if [ -n "$kexts" ]; then
@@ -115,13 +115,14 @@ if [ ! -s "$disk" ]; then
   put='install -o root -g wheel -m 644 profile /private/var/root/.profile && cksum /private/var/root/.profile'
   if [ -n "$bits" ]; then
     programs
-    cp "$tmp/programs/bin/SPHardwareReporter" "$here/levels.sh" "$tmp/new/"
-    put="$put && /bin/bash levels.sh SPHardwareReporter"
+    cp "$tmp"/programs/bin/{SPHardwareReporter,SPClusterReporter} "$here/levels.sh" "$tmp/new/"
+    put="$put && /bin/bash levels.sh SPHardwareReporter SPClusterReporter"
   fi
   is_lower() {
+    local f
     arrived "$profile" /private/var/root/.profile
-    [ -z "$bits" ] ||
-      arrived "$tmp/new/SPHardwareReporter" /Library/SystemProfiler/SPHardwareReporter.spreporter/Contents/MacOS/SPHardwareReporter
+    [ -n "$bits" ] || return 0
+    for f in SPHardwareReporter SPClusterReporter; do arrived "$tmp/new/$f" /Library/SystemProfiler/$f.spreporter/Contents/MacOS/$f; done
   }
   layer leopard-10.5.8.qcow2 "$disk" leopard-10.5.8-profile is_lower "$put"
   rm -rf "$tmp/new"

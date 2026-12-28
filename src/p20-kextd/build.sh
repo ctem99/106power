@@ -3,7 +3,7 @@
 # kextstat of kext_tools-180.2.1, with the kext library of IOKitUser-514.16.50 linked in, 32-bit PowerPC, for 10.5.
 # Mac OS X 10.5.8's own (kext_tools-117.4) ask the kernel by kmod_control(), which xnu-1504 answers with "not supported", and
 # judge an extension by the processor they run on, not by the kernel. With them come the programs of two lists of System Profiler:
-# the Extensions list, SPExtensionsReporter.m, on the same library, and the Hardware list, SPHardwareReporter.m.
+# the Extensions list, SPExtensionsReporter.m, on the same library, the Hardware list, SPHardwareReporter.m, and the part Cluster, SPClusterReporter.m.
 #
 # The sources are read from the archive of Apple's published source and changed by patches/ in order; compat.c holds what
 # the library asks for and 10.5 has not.
@@ -87,8 +87,8 @@ link kextd crt1.10.5.o "${daemon[@]}"
 link kextload crt1.10.5.o kextload_main.o
 link kextunload crt1.10.5.o kextunload_main.o
 link kextstat crt1.10.5.o kextstat_main.o
-for r in SPExtensionsReporter SPHardwareReporter; do
+for r in SPExtensionsReporter SPHardwareReporter SPClusterReporter; do
   compile "$here/$r.m" $r.o
-  link $r bundle1.o -bundle -exported_symbol .objc_class_name_$r $r.o -F"$libs/System/Library/PrivateFrameworks" -framework SPSupport -framework Foundation -lobjc
+  link $r bundle1.o -bundle -exported_symbol .objc_class_name_$r $r.o -F"$libs/System/Library/PrivateFrameworks" -framework SPSupport -framework Foundation -framework IOKit -lobjc
 done
 echo "$sum" > "$out/stamp"
