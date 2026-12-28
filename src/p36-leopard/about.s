@@ -3,7 +3,7 @@
  *   start     the speed: r9 has it in MHz, r30 takes it with 0 for its last digit, so that two decimals are cut and not rounded, as IBM
  *             does (2.328 GHz is "8-core 2.32 GHz POWER8 processor")
  *   cores     called in place of CFStringCreateWithFormat for the line of speed and name: r8, the third value of the format, is the
- *             cores of one CPU
+ *             cores of one CPU; with one core the format is Mac OS X's own, without a number of cores: 1 GHz POWER8
  *   threads   called in place of objc_msgSend for the line of the L3 cache: r7, the second value of the format, is the threads of one core
  * The addresses are those of functions and data in the slice: sysctlbyname's stub 0x46e38, CFStringCreateWithFormat's 0x454a8, "hw.packages"
  * 0x5c534, 0x40e14 the caller's own in r31; objc_msgSend is at 0xfffeff00 in every program.
@@ -17,7 +17,7 @@ start:	li 0,10
 	divwu 30,9,0
 	mulli 30,30,10
 	go b, 0x40af0
-	/* ratio: r3 by r4, names of sysctlbyname; 1 when one is not there */
+	/* ratio: r3 by r4, names of sysctlbyname the kernel has */
 ratio:	mflr 0
 	stw 0,8(1)
 	stwu 1,-80(1)
@@ -32,8 +32,6 @@ ratio:	mflr 0
 	li 6,0
 	li 7,0
 	go bl, 0x46e38
-	li 0,4
-	stw 0,68(1)
 	lwz 3,56(1)
 	addi 4,1,64
 	addi 5,1,68
@@ -45,14 +43,11 @@ ratio:	mflr 0
 	cmpwi 7,9,1
 	blt 7,1f
 	divwu 3,3,9
-1:	cmpwi 7,3,1
-	bge 7,2f
-	li 3,1
-2:	addi 1,1,80
+1:	addi 1,1,80
 	lwz 0,8(1)
 	mtlr 0
 	blr
-	/* cores: for CFStringCreateWithFormat, r8 = cores of a CPU */
+	/* cores: for CFStringCreateWithFormat, r8 = cores of a CPU; with one, r5 = Mac OS X's own "%1$@ %2$@" */
 cores:	mflr 0
 	stw 0,8(1)
 	stwu 1,-192(1)
@@ -62,6 +57,12 @@ cores:	mflr 0
 	addi 4,4,(0x5c534 - 0x40e14) - 0x20000
 	bl ratio
 	stw 3,76(1)
+	cmpwi 7,3,1
+	bne 7,2f
+	addis 5,31,2
+	addi 5,5,-2784
+	stw 5,64(1)
+2:
 	lmw 3,56(1)
 	addi 1,1,192
 	lwz 0,8(1)
