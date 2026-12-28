@@ -5,8 +5,10 @@
 #   System Profiler   a Hardware list of its own: /Library/SystemProfiler/SPHardwareReporter.spreporter, a copy of Mac OS X's
 #                     bundle made here with the program SPHardwareReporter (src/p20-kextd/) and its lines in it. It has the same
 #                     identifier, so System Profiler takes it in the place of the one in /System/Library
-#   About This Mac    (loginwindow) counts hw.packages, as it does for a processor it does not know, says POWER8, and gives the
-#                     L3 cache as a core's
+#   About This Mac    (loginwindow) is called About This System in English, after IBM's Power Systems; the other languages keep their
+#                     words. It counts hw.packages, as it does for a processor it does not know, and describes one as IBM does, its
+#                     cores first and the speed cut after two decimals: 10-core 3.42 GHz POWER8, 2 x 10-core 3.42 GHz POWER8.
+#                     The L3 cache is a core's, and below it stand the threads of a core. The code is about.s
 #   hostinfo          says cores and threads where it said processors
 #   vImage            starts a thread for each hardware thread, not for each core. The shared cache of libraries, which has it too,
 #                     is made again; dyld takes a library from the disk whose file is not the one in the cache
@@ -53,11 +55,49 @@ take /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow '17
 code 0xb51e8 4800004c             # the G5's branch goes to where hw.packages is read
 text 0xd1448 11 POWER8
 text 0xd1454 12 POWER8
+# about.s, and its two callers: the line of speed and name, the line of the L3 cache
+code $((0xb59b8 +   0)) 3800000a7fc903961fde000a4800012c7c0802a6900100089421ffb090810038380000009001003c9001004038000004
+code $((0xb59b8 +  48)) 900100443881003c38a1004438c0000038e000004800643d3800000490010044806100383881004038a1004438c00000
+code $((0xb59b8 +  96)) 38e000004800641d8061003c812100402f890001419c00087c634b962f830001409c0008386000013821005080010008
+code $((0xb59b8 + 144)) 7c0803a64e8000207c0802a6900100089421ff40bc610038387ffcb03c9f00023884b7204bffff5d9061004cb8610038
+code $((0xb59b8 + 192)) 382100c0800100087c0803a648004a247c0802a6900100089421ff40bc610038429f00057d2802a63869003b38890028
+code $((0xb59b8 + 240)) 4bffff2190610048b8610038382100c0800100087c0803a64bfeff0268772e706879736963616c6370755f6d61780068
+code $((0xb59b8 + 288)) 772e6c6f676963616c6370755f6d617800
+code 0xb6078 4bfff9d9
+code 0xa013c 4801594d
+# the first line's format under a name of its own: other programs read AppleSystemInfo.strings too
+text 0xd1660 19 CoresAndTypeFormat
 give
+for f in /System/Library/CoreServices/Resources/*.lproj/AppleSystemInfo.strings; do
+  edit "$f" -E -e 's/^("2xCPUFormat"[[:space:]]*=[[:space:]]*).*/\1"2 x %@";/' \
+    -e '/^"SpeedAndTypeFormat"/{' -e p -e 's/^"Speed/"Cores/' -e 's/= *"/= "%3$d-core /' -e '}'
+  [ "$(iconv -f UTF-16 -t UTF-8 "$f" | grep -cF -e '= "2 x %@";' -e '= "%3$d-core %')" = 2 ] || fail "$f has other lines for the processor"
+done
+# renamed <file> <how many>: the title in a file of text
+renamed() {
+  [ "$(grep -c '>About This Mac<' "$1")" = "$2" ] || fail "$1 has another title for About This Mac"
+  sed 's/>About This Mac</>About This System</' "$1" > "$new/titles"
+  cat "$new/titles" > "$1"
+}
+nib=/System/Library/CoreServices/loginwindow.app/Contents/Resources/English.lproj/AboutThisMac.nib/keyedobjects.nib
+plutil -convert xml1 -o "$new/window" "$nib"
+renamed "$new/window" 2
+# one line more, 14 high, for the threads below the L3 cache: the window, its content, the field, and all that stands above it
+placed() {
+  [ "$(grep -cF ">$1<" "$new/window")" = 1 ] || fail "the window has another layout: $1"
+  sed "s/>$1</>$2</" "$new/window" > "$new/titles"
+  cat "$new/titles" > "$new/window"
+}
+placed '{{412, 449}, {307, 377}}' '{{412, 449}, {307, 391}}'
+placed '{{1, 9}, {307, 377}}' '{{1, 9}, {307, 391}}'
+placed '{{97, 154}, {171, 14}}' '{{97, 154}, {171, 28}}'
+placed '{{0, 168}, {307, 194}}' '{{0, 182}, {307, 194}}'
+plutil -convert binary1 -o "$nib" "$new/window"
+renamed /System/Library/Frameworks/Carbon.framework/Frameworks/HIToolbox.framework/Resources/English.lproj/StandardMenus.nib/objects.xib 1
 for f in /System/Library/CoreServices/loginwindow.app/Contents/Resources/*.lproj/AboutThisMac.strings; do
-  edit "$f" -E 's/^("ABOUT_BOX_[A-Z_]*_L3CACHE_FORMAT"[[:space:]]*=[[:space:]]*).*/\1"%@ L3 cache per core";/'
+  edit "$f" -E 's/^("ABOUT_BOX_[A-Z_]*_L3CACHE_FORMAT"[[:space:]]*=[[:space:]]*).*/\1"%@ L3 cache per core\\n%d threads per core";/'
   names=$(iconv -f UTF-16 -t UTF-8 "$f")
-  [ "$(grep -c '^"ABOUT_BOX_[A-Z_]*_L3CACHE_FORMAT"' <<< "$names")" = "$(grep -c '"%@ L3 cache per core";$' <<< "$names")" ] ||
+  [ "$(grep -c '^"ABOUT_BOX_[A-Z_]*_L3CACHE_FORMAT"' <<< "$names")" = "$(grep -cF '"%@ L3 cache per core\n%d threads per core";' <<< "$names")" ] ||
     fail "$f has another line for the L3 cache"
 done
 
@@ -105,6 +145,7 @@ done << 'E'
 number_chips 21 Number Of Chips
 number_cores 22 Total Number Of Cores
 number_threads 23 Total Number Of Threads
+threads_core 24 Threads (per core)
 l3_cache_core 27 L3 Cache (per core)
 E
 for f in "$to"/Contents/Resources/*.lproj/Localizable.strings; do

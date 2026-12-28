@@ -89,6 +89,6 @@ link kextunload crt1.10.5.o kextunload_main.o
 link kextstat crt1.10.5.o kextstat_main.o
 for r in SPExtensionsReporter SPHardwareReporter; do
   compile "$here/$r.m" $r.o
-  link $r bundle1.o -bundle -exported_symbol .objc_class_name_$r $r.o -F"$libs/System/Library/PrivateFrameworks" -framework SPSupport -framework Foundation -lobjc
+  link $r bundle1.o -bundle -exported_symbol .objc_class_name_$r $r.o -F"$libs/System/Library/PrivateFrameworks" -framework SPSupport -framework Foundation -framework IOKit -lobjc
 done
 echo "$sum" > "$out/stamp"
