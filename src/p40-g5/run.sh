@@ -67,7 +67,7 @@ bootx=$work/bootx-$(sum "$root"/src/p2-snowleopard/bootx.sh "$root"/src/p2-snowl
 [ -s "$bootx/bootx.bootinfo" ] || "$root/src/p2-snowleopard/bootx.sh" -o "$bootx" > /dev/null || fail "BootX is not built"
 build=$(XNU_BUILD_KERNEL=1 XNU_BUILD_DIR=${P20_KERNEL:-$main/work/p20-xnu/$name} "$root/src/p20-xnu/build.sh") || fail "the kernel is not built"
 kernel=$build/xnu-1504.15.3.obj/RELEASE_PPC/mach_kernel
-sources=$(cd "$root" && git ls-files -co --exclude-standard src/p17-kexts src/p4-r7430 src/p40-g5 src/p20-xnu/drivers.sh src/p20-xnu/system_kext.py src/p2-kextbuild/kext.sh)
+sources=$(cd "$root" && git ls-files -co --exclude-standard src/p17-kexts src/p4-r7430 src/p40-g5/{build.sh,drivers.sh,kexts,patches} src/p20-xnu/drivers.sh src/p20-xnu/system_kext.py src/p2-kextbuild/kext.sh)
 drivers=$work/drivers-$(cd "$root" && while read -r f; do shasum -a 256 "$f"; done <<< "$sources" | cat - "$kernel" | shasum -a 256 | cut -c1-12)
 if [ ! -s "$drivers/Extensions.mkext" ]; then
   new=$(mktemp -d "$work/new.XXXXXX")
@@ -84,7 +84,7 @@ rm -f "$folder/head.img"
 (cd "$root" && git log -1 --format='commit %H'; shasum -a 256 "$kernel" "$drivers/Extensions.mkext" "$bootx/bootx.bootinfo" "$qemu") > "$folder/versions.txt"
 
 rm -f "$folder/serial" "$folder/monitor" "$folder/serial.txt"
-command=("$qemu" -name 'Leopard 10.5.8, 64-bit kernel, Power Mac G5' -M mac99,via=pmu -cpu 970fx -smp 2 -m 2048 -accel tcg -display none
+command=("$qemu" -name 'Leopard 10.5.8 on a Power Mac G5' -M mac99,via=pmu -cpu 970fx -smp 2 -m 2048 -accel tcg -display none
   -chardev "socket,id=scca,path=$folder/serial,server=on,wait=off,logfile=$folder/serial.txt" -serial chardev:scca
   -monitor "unix:$folder/monitor,server=on,wait=off"
   -drive "file=${folder//,/,,}/boot.img,format=raw,if=none,id=boot" -device ide-hd,bus=sata.0,drive=boot
