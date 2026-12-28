@@ -1,0 +1,240 @@
+Where the kernel reads an instruction of a program, or does a load or store for it, it goes by the byte order of the thread, MSR[LE] of its
+user state.
+- Emulate64.s turns the instruction, and the operands of the loads and stores it does byte by byte. lmw and stmw always come here from a
+  little-endian thread: they are "not supported in Little-Endian mode" and invoke the alignment error handler (Power ISA 2.07 B, Book I, page
+  93); each word is taken little-endian, as Linux does (arch/powerpc/lib/sstep.c, LOAD_MULTI). The string instructions have no meaning in
+  that mode; they are passed on and end as SIGBUS. dcbz is the 128-byte one there, and the replaced word of a 32-byte dcbz is not looked for.
+- trap.c knows the trap instruction of a debugger, of DTrace and of the diagnostics in either order.
+- An instruction that fasttrap has the kernel run in the program's place is put into the per_proc in the thread's order, with the trap behind
+  it, since MSR[LE] is on when it is fetched; its operands are then in the right order by themselves.
+
+--- a/osfmk/ppc/Emulate64.s
++++ b/osfmk/ppc/Emulate64.s
+@@ -51,6 +51,36 @@
+ // CR bit distinguishes between alignment and program exceptions:
+ #define	kAlignment	10
+ 
++// CR bit set if the thread is little-endian (MSR_LE_BIT).  The kernel reads and writes big-endian, so the instruction
++// and every operand are turned here.
++#define	kLittle	11
++
++
++// Turns the word in the first register, by way of the second.
++
++.macro a64Turn4
++        rlwinm	$1,$0,8,0,31			// 1234 to 2341
++        rlwimi	$1,$0,24,0,7			// 4341
++        rlwimi	$1,$0,24,16,23			// 4321
++        mr		$0,$1
++.endmacro
++
++
++// Turns the last bytes of r30, as many as there are from r17 to r7.  Uses r3-r5 and emfp0.
++
++.macro a64TurnOperand
++        std		r30,emfp0(r31)
++        li		r3,emfp0
++        lwbrx	r4,r3,r31				// the high word turned is the low one
++        li		r3,emfp0+4
++        lwbrx	r5,r3,r31				// and the low word the high one
++        sub		r3,r17,r7
++        rldimi	r4,r5,32,0				// all 8 bytes turned
++        addi	r3,r3,7					// 8 less the size
++        sldi	r3,r3,3
++        srd		r30,r4,r3				// those of the operand
++.endmacro
++
+ 
+ 
+ // *************************************
+@@ -86,8 +116,10 @@ a64HandleProgramInt:
+         beq		a64PassAlong					// No, must have been trap or priv violation etc
+ 
+ // A program's 32-byte dcbz, which this processor would do to 128 bytes: pmap.c has put primary opcode 5 for its 31.
+-// The word read here may again be the true one, when the page was written since.
++// The word read here may again be the true one, when the page was written since.  Little-endian code has no such word:
++// it is made for 128 bytes, and what pmap.c takes for one in it is another instruction (trap.c).
+ 
++        bt--	kLittle,a64NotDcbz32
+         rlwinm	r5,r20,0,21,10					// all but the registers' two fields
+         rlwinm	r6,r29,0,MSR_PR_BIT,MSR_PR_BIT	// was it a program?
+         xoris	r3,r5,0x1400					// opcode 5 gone...
+@@ -263,6 +295,11 @@ a64AlignAssistJoin:										// join here from program interrupt handler
+         bne--	a64RedriveAsISI		// got a DSI trying to fetch it, pretend it was an ISI
+         mtmsr	r26					// turn DR back off
+         isync						// wait for it to happen
++        rlwinm.	r0,r29,0,MSR_LE_BIT,MSR_LE_BIT	// is the thread little-endian?
++        crnot	kLittle,cr0_eq
++        bf++	kLittle,a64InstructionTurned
++        a64Turn4	r20,r3				// so is its instruction
++a64InstructionTurned:
+ 
+ 
+ // Set a few flags while we wait for the faulting instruction to arrive from cache.
+@@ -554,6 +591,7 @@ a64DcbzDcbz128:
+         li		r0,4				// assume 32-bit version, store 8 bytes 4x
+         rldicr	r17,r17,0,63-5		// 32-byte align EA
+ 		li		r4,_COMM_PAGE_BASE_ADDRESS
++        crandc	cr0_eq,cr0_eq,kLittle	// a little-endian thread has the 128-byte version only
+         beq		a64DcbzSetup		// it was the 32-byte version
+         rldicr	r17,r17,0,63-7		// zero low 7 bits of EA
+         li		r0,16				// store 8 bytes 16x
+@@ -595,6 +633,7 @@ a64LmwStmw:
+ // Load string word immediate (lswi)
+ 
+ a64Lswi:
++        bt--	kLittle,a64PassAlong	// not defined in little-endian mode
+         rlwinm	r22,r20,21,27,31	// get #bytes in r22
+         and		r17,r18,r15			// recompute EA as (RA|0), and clamp
+         subi	r3,r22,1			// r22==0?
+@@ -605,6 +644,7 @@ a64Lswi:
+ // Store string word immediate (stswi)
+ 
+ a64Stswi:
++        bt--	kLittle,a64PassAlong	// not defined in little-endian mode
+         rlwinm	r22,r20,21,27,31	// get #bytes in r22
+         and		r17,r18,r15			// recompute EA as (RA|0), and clamp
+         subi	r3,r22,1			// r22==0?
+@@ -616,6 +656,7 @@ a64Stswi:
+ 
+ a64LswxLwbrx:
+         bf		30,a64Lwbrx			// was lwbrx
++        bt--	kLittle,a64PassAlong	// lswx is not defined in little-endian mode
+         ld		r22,savexer(r13)	// get the xer
+         rlwinm	r22,r22,0,25,31		// isolate the byte count
+         b		a64LoadMultiple		// join common code
+@@ -625,6 +666,7 @@ a64LswxLwbrx:
+ 
+ a64StswxStwbrx:
+         bf		30,a64Stwbrx		// was stwbrx
++        bt--	kLittle,a64PassAlong	// stswx is not defined in little-endian mode
+         ld		r22,savexer(r13)	// get the xer
+         rlwinm	r22,r22,0,25,31		// isolate the byte count
+         b		a64StoreMultiple	// join common code
+@@ -662,6 +704,9 @@ a64Lm2:
+         rldimi	r30,r6,0,56
+         mtmsr	r26					// turn DR back off so we can store into register file
+         isync
++        bf++	kLittle,a64LmTurned
++        a64Turn4	r30,r3
++a64LmTurned:
+         addi	r17,r17,4			// bump EA
+         stdx	r30,r14,r21			// pack into register file
+         addi	r21,r21,8			// bump register file offset
+@@ -709,6 +754,9 @@ a64Sm2:
+         ldx		r30,r14,r21			// get next register
+         addi	r21,r21,8			// bump register file offset
+         rlwinm	r21,r21,0,24,28		// wrap around to 0
++        bf++	kLittle,a64SmTurned
++        a64Turn4	r30,r3
++a64SmTurned:
+         srwi	r3,r30,24			// shift the four bytes into position
+         srwi	r4,r30,16
+         srwi	r5,r30,8
+@@ -799,6 +847,8 @@ a64Load2:
+         isync
+         rldimi	r30,r3,8,48			// insert bytes 6 and 7 into r30
+         rldimi	r30,r4,0,56
++        bflr++	kLittle
++        a64TurnOperand
+         blr
+         
+         
+@@ -809,6 +859,9 @@ a64Store2Bytes:						// store bytes 6 and 7 of r30
+         and		r7,r7,r15			// clamp
+         cmpld	r7,r17				// address wrap?
+         blt--	a64PassAlong		// yes
++        bf++	kLittle,a64Store2Turned
++        a64TurnOperand
++a64Store2Turned:
+         mtmsr	r25					// turn on DR so we can access user space
+         isync						// wait for it to happen
+         cmpw	r0,r0				// set beq so we can check for DSI
+@@ -818,6 +871,9 @@ a64Store4Bytes:						// store bytes 4-7 of r30 (ie, low order word)
+         and		r7,r7,r15			// clamp
+         cmpld	r7,r17				// address wrap?
+         blt--	a64PassAlong		// yes
++        bf++	kLittle,a64Store4Turned
++        a64TurnOperand
++a64Store4Turned:
+         mtmsr	r25					// turn on DR so we can access user space
+         isync						// wait for it to happen
+         cmpw	r0,r0				// set beq so we can check for DSI
+@@ -827,6 +883,9 @@ a64Store8Bytes:						// r30 = bytes
+         and		r7,r7,r15			// clamp
+         cmpld	r7,r17				// address wrap?
+         blt--	a64PassAlong		// yes
++        bf++	kLittle,a64Store8Turned
++        a64TurnOperand
++a64Store8Turned:
+         mtmsr	r25					// turn on DR so we can access user space
+         isync						// wait for it to happen
+         cmpw	r0,r0				// set beq so we can check for DSI
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -3065,7 +3065,13 @@ ProgramChk:	lwz		r5,savesrr1+4(r13)				; Get the interrupt SRR1
+ 			mfsrr0	r4								; Get the PC
+ 			bne++	cr0,mustem						; This is not an injection exit...
+ 
+-			lwz		r4,0(r4)						; Get the trap instruction
++			lwz		r5,savesrr1+4(r13)				; Get the interrupt SRR1 again
++			mr		r6,r4							; Remember the PC
++			andi.	r5,r5,lo16(MASK(MSR_LE))		; Did it run little-endian?
++			lwz		r4,0(r6)						; Get the trap instruction
++			beq++	pcBigEndian						; No, this is it...
++			lwbrx	r4,0,r6							; Its bytes are the other way around
++pcBigEndian:
+ 			lis		r5,hi16(ijtrap)					; Get high half of inject exit trap
+ 			ori		r5,r5,lo16(ijtrap)				; And the low half
+ 			cmplw	r4,r5							; Correct trap instruction?
+@@ -3590,6 +3596,22 @@ ernoqfre64:	lwz		r30,SAVflags(r31)				; Pick up the flags
+ 			la		r26,ppInject(r29)				; This processor's place for them, by its real address
+ 			slwi	r25,r25,2						; Multiply by 4
+ 			
++			lwz		r0,savesrr1+4(r31)				; Get the MSR they will run with
++			andi.	r0,r0,lo16(MASK(MSR_LE))		; Is the thread little-endian?
++			beq++	injctit2						; No...
++
++injctit3:	lwzx	r6,r5,r3						; Pick up the instruction
++			stwbrx	r6,r5,r26						; Its bytes go the other way around: MSR[LE] is on when it is fetched
++			addi	r5,r5,4							; Bump offset
++			cmplw	r5,r25							; Have we hit the end?
++			blt--	injctit3						; Continue until we have copied all...
++			
++			lis		r3,0x0FFF						; Build our magic trap
++			ori		r3,r3,0xC9C9					; Build our magic trap
++			std		r31,ijsave(r29)					; Save the original savearea for injection
++			stwbrx	r3,r5,r26						; Save the magic trap, turned too
++			b		injctit4						; Join the others...
++
+ injctit2:	lwzx	r6,r5,r3						; Pick up the instruction
+ 			stwx	r6,r5,r26						; Inject into code buffer
+ 			addi	r5,r5,4							; Bump offset
+@@ -3601,7 +3623,7 @@ injctit2:	lwzx	r6,r5,r3						; Pick up the instruction
+ 			std		r31,ijsave(r29)					; Save the original savearea for injection
+ 			stwx	r3,r5,r26						; Save the magic trap
+ 
+-			dcbf	0,r26							; Flush the line
++injctit4:	dcbf	0,r26							; Flush the line
+ 			sync									; Hang on until it's done
+ 			
+ 			icbi	0,r26							; Flush instructions in the line
+--- a/osfmk/ppc/trap.c
++++ b/osfmk/ppc/trap.c
+@@ -62,6 +62,7 @@
+ #include <ppc/fpu_protos.h>
+ 
+ #include <sys/kdebug.h>
++#include <libkern/OSByteOrder.h>
+ 
+ volatile perfCallback perfTrapHook; /* Pointer to CHUD trap hook routine */
+ volatile perfCallback perfASTHook;  /* Pointer to CHUD AST hook routine */
+@@ -579,6 +580,8 @@ struct savearea *trap(int trapno,
+ 					unsigned int inst;
+ 	
+ 					if (copyin(ssp->save_srr0, (char *) &inst, 4 )) panic("copyin failed\n");
++					if (ssp->save_srr1 & MASK(MSR_LE))		/* A little-endian thread's instructions are little-endian */
++						inst = OSSwapInt32(inst);
+ 					
+ 					if(dgWork.dgFlags & enaDiagTrap) {	/* Is the diagnostic trap enabled? */
+ 						if((inst & 0xFFFFFFF0) == 0x0FFFFFF0) {	/* Is this a TWI 31,R31,0xFFFx? */
