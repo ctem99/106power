@@ -1,0 +1,119 @@
+The memory of a Power Mac is taken from boot_args.
+The 64-bit kernel takes the memory from the lists banks and ranges-in-use of /chosen/powernv,memory, which the firmware layer of a
+POWER8 enters into the device tree, and panics without them. BootX enters no such node: boot_args holds the banks, in bytes (version
+1) or in pages (version 2, for a root node with more than one address or size cell), and everything BootX loads lies below
+topOfKernelData. On a processor other than a POWER8 memory_handover() makes both lists from boot_args. The code that reads the lists
+is the same for both processors.
+
+diff --git a/osfmk/ppc/memory_handover.c b/osfmk/ppc/memory_handover.c
+index 0fc4f71..6024e95 100644
+--- a/osfmk/ppc/memory_handover.c
++++ b/osfmk/ppc/memory_handover.c
+@@ -1,10 +1,11 @@
+ /*
+- * The memory as the firmware layer of a POWER8 hands it to a 64-bit kernel (ppc/memory_handover.h).
++ * The memory as the loader hands it to a 64-bit kernel (ppc/memory_handover.h).
+  */
+ 
+ #include <mach/mach_types.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include <ppc/exception.h>
+ #include <ppc/memory_handover.h>
+ 
+ #define PIECE_WORDS		6					/* Three numbers of 64 bits */
+@@ -44,11 +45,56 @@ memory_list_find(DTEntry node, const char *name, struct memory_list *list)
+ 	return TRUE;
+ }
+ 
++static void
++memory_piece_make(uint32_t *w, uint64_t base, uint64_t size, uint64_t what)
++{
++	w[0] = (uint32_t)(base >> 32);
++	w[1] = (uint32_t)base;
++	w[2] = (uint32_t)(size >> 32);
++	w[3] = (uint32_t)size;
++	w[4] = (uint32_t)(what >> 32);
++	w[5] = (uint32_t)what;
++}
++
++/*
++ * BootX enters the banks into boot_args, in bytes (kBootArgsVersion1) or in pages (kBootArgsVersion2), and loads everything below
++ * topOfKernelData.  Open Firmware has ended and holds no memory.  Both lists have the form of those in the device tree.
++ */
++static uint32_t	args_banks[kMaxDRAMBanks][PIECE_WORDS];
++static uint32_t	args_in_use[1][PIECE_WORDS];
++
++static boolean_t
++memory_of_boot_args(struct memory_list *banks, struct memory_list *in_use)
++{
++	const boot_args	*args = (const boot_args *)PE_state.bootArgs;
++	unsigned int	shift = args->Version == kBootArgsVersion1 ? 0 : PAGE_SHIFT, n;
++	uint64_t		base, size, end = 0;
++
++	banks->words = &args_banks[0][0];
++	banks->count = 0;
++	for (n = 0; n < kMaxDRAMBanks; n++) {
++		base = (uint64_t)args->PhysicalDRAM[n].base << shift;
++		size = (uint64_t)args->PhysicalDRAM[n].size << shift;
++		if (size == 0)
++			continue;
++		if (base < end)
++			return FALSE;
++		end = base + size;
++		memory_piece_make(args_banks[banks->count++], base, size, ~0ULL);
++	}
++	memory_piece_make(args_in_use[0], 0, args->topOfKernelData, kMemoryKernel);
++	in_use->words = &args_in_use[0][0];
++	in_use->count = 1;
++	return banks->count != 0;
++}
++
+ boolean_t
+ memory_handover(struct memory_list *banks, struct memory_list *in_use)
+ {
+ 	DTEntry	node;
+ 
++	if (!(BootProcInfo.pf.Available & pfPower8))
++		return memory_of_boot_args(banks, in_use);
+ 	return DTLookupEntry(NULL, "/chosen/powernv,memory", &node) == kSuccess
+ 		&& memory_list_find(node, "banks", banks) && memory_list_find(node, "ranges-in-use", in_use);
+ }
+diff --git a/osfmk/ppc/memory_handover.h b/osfmk/ppc/memory_handover.h
+index b3b073c..08a33d2 100644
+--- a/osfmk/ppc/memory_handover.h
++++ b/osfmk/ppc/memory_handover.h
+@@ -1,5 +1,6 @@
+ /*
+- * The memory as the firmware layer of a POWER8 hands it to a 64-bit kernel.  boot_args' banks have 32-bit addresses and sizes;
++ * The memory as the loader hands it to a 64-bit kernel.  On a 970 both lists are made from boot_args.  On a POWER8 the firmware
++ * layer enters them into the device tree: boot_args' banks have 32-bit addresses and sizes;
+  * the node /chosen/powernv,memory of the device tree has all of it.  Its two properties are lists of any length, each of three
+  * 64-bit numbers, in address order:
+  *
+@@ -34,7 +35,7 @@ struct memory_list {
+ };
+ 
+ /*
+- * Finds both lists.  FALSE when the tree has no such node, or when a list is empty, not whole or not in address order.  Works as
++ * Finds both lists.  FALSE when a list is missing, or when one is empty, not whole or not in address order.  Works as
+  * soon as the tree can be read, with translation off as well.
+  */
+ extern boolean_t	memory_handover(struct memory_list *banks, struct memory_list *in_use);
+diff --git a/osfmk/ppc/ppc_init.c b/osfmk/ppc/ppc_init.c
+index 3ec344c..6e74038 100644
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -156,10 +156,8 @@ ppc_init_report(void)
+ 	printf("Processor version %08X, thread 0x%llX, MSR %016llX, stack at %p\n",
+ 		mfpvr(), pir, msr, __builtin_frame_address(0));
+ 
+-	if(!memory_handover(&banks, &in_use)) {
+-		if(BootProcInfo.pf.Available & pfPower8) panic("The device tree does not say what memory there is\n");
+-		return;											/* A 970's firmware has no such node */
+-	}
++	if(!memory_handover(&banks, &in_use))
++		panic("ppc_init: no memory banks from the loader\n");
+ 
+ 	printf("Memory: %llu bytes in %u banks, %llu bytes free, %u ranges in use\n",
+ 		memory_handover_size(&banks), banks.count, memory_handover_free(&banks, &in_use), in_use.count);

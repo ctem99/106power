@@ -1,0 +1,17 @@
+AppleFileSystemDriver for the headers of the 64-bit kernel: the name space of volume UUIDs is defined in the source.
+
+diff --git a/AppleFileSystemDriver.cpp b/AppleFileSystemDriver.cpp
+index 5eca341..17279aa 100644
+--- a/AppleFileSystemDriver.cpp
++++ b/AppleFileSystemDriver.cpp
+@@ -34,7 +34,9 @@
+ #include <hfs/hfs_format.h>
+ #include <libkern/crypto/md5.h>
+ #include <uuid/uuid.h>
+-#include <uuid/namespace.h>
++
++// uuid/namespace.h is not among the headers of the kernel. Value: kFSUUIDNamespaceSHA1 in fs.c of BootX-81, which makes boot-uuid with it
++static uuid_t kFSUUIDNamespaceSHA1 = {0xB3,0xE2,0x0F,0x39,0xF2,0x92,0x11,0xD6,0x97,0xA4,0x00,0x30,0x65,0x43,0xEC,0xAC};
+ 
+ //------------------------------------------
+ 

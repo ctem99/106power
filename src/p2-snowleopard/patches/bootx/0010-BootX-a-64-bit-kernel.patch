@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Sat, 26 Dec 2026 12:00:00 +0300
+Subject: [PATCH] BootX: a 64-bit kernel
+
+BootX-81 loads a 32-bit Mach-O only. This patch adds the ppc64 Mach-O: its
+segments (LC_SEGMENT_64) are placed at their addresses below kLoadAddr, and
+it is entered at srr0 of its thread state (PPC_THREAD_STATE64) in the state
+of a 32-bit kernel: 32-bit mode, translation off, boot_args in r3. The start
+code of xnu (osfmk/ppc/start.s) sets MSR[SF].
+
+A 64-bit kernel reads the ranges of /chosen/memory-map as pairs of 64-bit
+numbers. WidenMemoryRanges converts all of them before the device tree is
+flattened, since some are entered before the kernel is decoded. The symbols
+of such a kernel are in its segment __LINKEDIT; the range Kernel-__SYMTAB is
+left out. A fat driver is reduced to its ppc64 slice. A 10.6 kernel linked
+with its drivers holds them in __PRELINK_TEXT.
+
+A Mach-O that is not loadable is not passed to DecodeElf, which returns 0
+for a file that is no ELF.
+
+The loading of a 32-bit kernel is unchanged.
+---
+ bootx.tproj/include.subproj/sl.h |  2 ++
+ bootx.tproj/sl.subproj/macho.c   | 71 +++++++++++++++++++++++++++++++++-------
+ bootx.tproj/sl.subproj/main.c    | 53 ++++++++++++++++++++++++++++--
+ 3 files changed, 111 insertions(+), 15 deletions(-)
+
+diff --git a/bootx.tproj/include.subproj/sl.h b/bootx.tproj/include.subproj/sl.h
+index 99a1e84..c80ab4e 100644
+--- a/bootx.tproj/include.subproj/sl.h
++++ b/bootx.tproj/include.subproj/sl.h
+@@ -186,6 +186,7 @@ typedef struct Tag Tag, *TagPtr;
+ // Externs for main.c
+ extern char *gVectorSaveAddr;
+ extern long gKernelEntryPoint;
++extern long gKernelBits;		// 32 or 64; 0 while no kernel is decoded
+ extern long gDeviceTreeAddr;
+ extern long gDeviceTreeSize;
+ extern long gBootArgsAddr;
+@@ -233,6 +234,7 @@ extern long MatchThis(CICell phandle, char *string);
+ extern void *AllocateBootXMemory(long size);
+ extern long AllocateKernelMemory(long size);
+ extern long AllocateMemoryRange(char *rangeName, long start, long length);
++extern long WidenMemoryRanges(void);
+ extern unsigned long Adler32(unsigned char *buffer, long length);
+ 
+ // Externs for macho.c
+diff --git a/bootx.tproj/sl.subproj/macho.c b/bootx.tproj/sl.subproj/macho.c
+index 333cbe1..ccd9591 100644
+--- a/bootx.tproj/sl.subproj/macho.c
++++ b/bootx.tproj/sl.subproj/macho.c
+@@ -48,6 +48,7 @@ long ThinFatBinaryMachO(void **binary, unsigned long *length)
+   struct fat_header *fhp = (struct fat_header *)*binary;
+   struct fat_arch   *fap =
+     (struct fat_arch *)((unsigned long)*binary + sizeof(struct fat_header));
++  struct fat_arch   *found = 0;
+   
+   if (fhp->magic == FAT_MAGIC) {
+     nfat = fhp->nfat_arch;
+@@ -66,11 +67,19 @@ long ThinFatBinaryMachO(void **binary, unsigned long *length)
+       fap->size = NXSwapInt(fap->size);
+     }
+     
+-    if (fap->cputype == CPU_TYPE_POWERPC) {
+-      *binary = (void *) ((unsigned long)*binary + fap->offset);
+-      size = fap->size;
++    // Slice of a driver: the architecture of the kernel.  Slice of a kernel:
++    // ppc, or ppc64 in a file without ppc.
++    if (fap->cputype == ((gKernelBits == 64) ? CPU_TYPE_POWERPC64 :
++			 CPU_TYPE_POWERPC)) {
++      found = fap;
+       break;
+     }
++    if ((gKernelBits == 0) && (fap->cputype == CPU_TYPE_POWERPC64)) found = fap;
++  }
++  
++  if (found != 0) {
++    *binary = (void *) ((unsigned long)*binary + found->offset);
++    size = found->size;
+   }
+   
+   if (length != 0) *length = size;
+@@ -87,10 +96,16 @@ long DecodeMachO(void *binary)
+   gPPCAddress = (unsigned long)binary;
+   
+   headerBase = gPPCAddress;
+-  cmdBase = headerBase + sizeof(struct mach_header);
+   
++  gKernelBits = 0;
+   mH = (struct mach_header *)(headerBase);
+-  if (mH->magic != MH_MAGIC) return -1;
++  if (mH->magic == MH_MAGIC) {
++    gKernelBits = 32;
++    cmdBase = headerBase + sizeof(struct mach_header);
++  } else if ((mH->magic == MH_MAGIC_64) && (mH->cputype == CPU_TYPE_POWERPC64)) {
++    gKernelBits = 64;
++    cmdBase = headerBase + sizeof(struct mach_header_64);
++  } else return -1;
+   
+ #if 0
+   printf("magic:      %x\n", mH->magic);
+@@ -111,6 +126,7 @@ long DecodeMachO(void *binary)
+     switch (cmd) {
+       
+     case LC_SEGMENT:
++    case LC_SEGMENT_64:
+       ret = DecodeSegment(cmdBase);
+       break;
+       
+@@ -119,7 +135,8 @@ long DecodeMachO(void *binary)
+       break;
+       
+     case LC_SYMTAB:
+-      ret = DecodeSymbolTable(cmdBase);
++      // The symbols of a 64-bit kernel are in its segment __LINKEDIT.
++      if (gKernelBits != 64) ret = DecodeSymbolTable(cmdBase);
+       break;
+       
+     default:
+@@ -148,17 +165,37 @@ long DecodeMachO(void *binary)
+ static long DecodeSegment(long cmdBase)
+ {
+   struct segment_command *segCmd;
++  struct segment_command_64 *segCmd64;
+   char   rangeName[32];
+   char   *vmaddr, *fileaddr;
+   long   vmsize, filesize;
+   
+   segCmd = (struct segment_command *)cmdBase;
+   
+-  vmaddr = (char *)segCmd->vmaddr;
+-  vmsize = segCmd->vmsize;
+-  
+-  fileaddr = (char *)(gPPCAddress + segCmd->fileoff);
+-  filesize = segCmd->filesize;
++  if (segCmd->cmd == LC_SEGMENT_64) {
++    // segname has the same offset in both structures.  The memory for the
++    // kernel ends at kLoadAddr.  Of a segment with vmsize 0 (__CTF) nothing is
++    // loaded.
++    segCmd64 = (struct segment_command_64 *)cmdBase;
++    if ((segCmd64->vmaddr > kLoadAddr) ||
++	(segCmd64->vmsize > kLoadAddr - segCmd64->vmaddr) ||
++	(segCmd64->fileoff > kLoadSize)) {
++      printf("Not loaded: %s (not below %x)\n", segCmd64->segname, kLoadAddr);
++      return -1;
++    }
++    vmaddr = (char *)(unsigned long)segCmd64->vmaddr;
++    vmsize = segCmd64->vmsize;
++    
++    fileaddr = (char *)(gPPCAddress + (unsigned long)segCmd64->fileoff);
++    filesize = (segCmd64->filesize < segCmd64->vmsize) ?
++      segCmd64->filesize : segCmd64->vmsize;
++  } else {
++    vmaddr = (char *)segCmd->vmaddr;
++    vmsize = segCmd->vmsize;
++    
++    fileaddr = (char *)(gPPCAddress + segCmd->fileoff);
++    filesize = segCmd->filesize;
++  }
+   
+ #if 0
+   printf("segname: %s, vmaddr: %x, vmsize: %x, fileoff: %x, filesize: %x, nsects: %d, flags: %x.\n",
+@@ -170,7 +207,8 @@ static long DecodeSegment(long cmdBase)
+   sprintf(rangeName, "Kernel-%s", segCmd->segname);
+   AllocateMemoryRange(rangeName, (long)vmaddr, vmsize);
+ 
+-  if (vmsize && (strcmp(segCmd->segname, "__PRELINK") == 0))
++  if (vmsize && ((strcmp(segCmd->segname, "__PRELINK") == 0) ||
++		 (strcmp(segCmd->segname, "__PRELINK_TEXT") == 0)))
+     gHaveKernelCache = 1;
+   
+   // Handle special segments first.
+@@ -210,6 +248,7 @@ static long DecodeSegment(long cmdBase)
+ static long DecodeUnixThread(long cmdBase)
+ {
+   ppc_thread_state_t *ppcThreadState;
++  ppc_thread_state64_t *ppcThreadState64;
+   
+   // The PPC Thread State starts after the thread command stuct plus,
+   // 2 longs for the flaver an num longs.
+@@ -218,6 +257,14 @@ static long DecodeUnixThread(long cmdBase)
+   
+   gKernelEntryPoint = ppcThreadState->srr0;
+   
++  // PPC_THREAD_STATE64 has the same offset and 64-bit registers.  The kernel
++  // is entered in 32-bit mode; its start code sets MSR[SF].
++  if (*(unsigned long *)(cmdBase + sizeof(struct thread_command)) ==
++      PPC_THREAD_STATE64) {
++    ppcThreadState64 = (ppc_thread_state64_t *)ppcThreadState;
++    gKernelEntryPoint = ppcThreadState64->srr0;
++  }
++  
+ #if 0
+   printf("gKernelEntryPoint = %x\n", gKernelEntryPoint);
+ #endif
+diff --git a/bootx.tproj/sl.subproj/main.c b/bootx.tproj/sl.subproj/main.c
+index ee8319d..942268d 100644
+--- a/bootx.tproj/sl.subproj/main.c
++++ b/bootx.tproj/sl.subproj/main.c
+@@ -62,6 +62,7 @@ char *gVectorSaveAddr;
+ long gImageLastKernelAddr = 0;
+ long gImageFirstBootXAddr = kLoadAddr;
+ long gKernelEntryPoint;
++long gKernelBits = 0;
+ long gDeviceTreeAddr;
+ long gDeviceTreeSize;
+ long gBootArgsAddr;
+@@ -819,8 +820,10 @@ static long DecodeKernel(void *binary)
+   
+   ThinFatBinary(&binary, 0);
+   
++  // DecodeElf returns 0 for a file that is no ELF: only a file that is no
++  // Mach-O is passed on.
+   ret = DecodeMachO(binary);
+-  if (ret == -1) ret = DecodeElf(binary);
++  if ((ret == -1) && (gKernelBits == 0)) ret = DecodeElf(binary);
+   
+   return ret;
+ }
+@@ -1004,13 +1007,23 @@ static long SetUpBootArgs(void)
+   // The actuall address and size must be filled in later.
+   AllocateMemoryRange("DeviceTree", 0, 0);
+   
++  if (gKernelBits == 64) {
++    ret = WidenMemoryRanges();
++    if (ret != 0) return -1;
++  }
++  
+   ret = FlattenDeviceTree();
+   if (ret != 0) return -1;
+   
+   // Fill in the address and size of the device tree.
+   if (gDeviceTreeAddr) {
+-    gDeviceTreeMMTmp[0] = gDeviceTreeAddr;
+-    gDeviceTreeMMTmp[1] = gDeviceTreeSize;
++    if (gKernelBits == 64) {
++      gDeviceTreeMMTmp[1] = gDeviceTreeAddr;
++      gDeviceTreeMMTmp[3] = gDeviceTreeSize;
++    } else {
++      gDeviceTreeMMTmp[0] = gDeviceTreeAddr;
++      gDeviceTreeMMTmp[1] = gDeviceTreeSize;
++    }
+   }
+   
+   args->deviceTreeP = (void *)gDeviceTreeAddr;
+@@ -1697,6 +1710,40 @@ long AllocateMemoryRange(char *rangeName, long start, long length)
+   return 0;
+ }
+ 
++
++// A 64-bit kernel reads address and length of a range as 64-bit numbers.  Some
++// ranges are entered before the kernel is decoded: all are converted before the
++// device tree is flattened.
++long WidenMemoryRanges(void)
++{
++  char name[32], prevName[32];
++  long result, range[2], *buffer;
++  
++  prevName[0] = '\0';
++  while (1) {
++    result = NextProp(gMemoryMapPH, prevName, name);
++    if (result == -1) return -1;
++    if (result == 0) return 0;
++    
++    if (GetProp(gMemoryMapPH, name, (char *)range, sizeof(range)) ==
++	sizeof(range)) {
++      buffer = AllocateBootXMemory(4 * sizeof(long));
++      if (buffer == 0) return -1;
++      
++      buffer[0] = 0;
++      buffer[1] = range[0];
++      buffer[2] = 0;
++      buffer[3] = range[1];
++      
++      result = SetProp(gMemoryMapPH, name, (char *)buffer, 4 * sizeof(long));
++      if (result == -1) return -1;
++      
++      // SetProp may change the order of the properties: the search restarts.
++      prevName[0] = '\0';
++    } else strcpy(prevName, name);
++  }
++}
++
+ #define BASE 65521L /* largest prime smaller than 65536 */
+ #define NMAX 5000  
+ // NMAX (was 5521) the largest n such that 255n(n+1)/2 + (n+1)(BASE-1) <= 2^32-1
+-- 
+2.0
