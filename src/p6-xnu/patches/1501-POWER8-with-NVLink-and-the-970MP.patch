@@ -1,0 +1,117 @@
+The kernel starts on the POWER8 with NVLink and on the 970MP.
+processor_types had no entry for PVR 0x004C (POWER8 with NVLink, data sheet version 1.7, table 1-1) and 0x0044 (970MP), and a processor
+without an entry goes back to the loader.
+
+0x004C is POWER8's entry. The two places that ask the PVR itself, in start.s for LPCR[LPES] and in lowmem_vectors.s for the end of a
+nap, take 0x004B to 0x004D.
+0x0044 has the 970FX's features, capabilities and power modes and a start routine that differs from the 970's in the size of the L2
+alone, 1 MB for each core. The released PowerPC kernel of 10.6.8 has the same values.
+
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -1800,10 +1800,9 @@ xcp32xit:	mr		r14,r11							; Save the interrupt code across the call
+ 
+ rxNapEnd:	mfpvr	r13								; We may have no per_proc yet, so ask the processor
+ 			srwi	r13,r13,16						; Get the version alone
+-			cmplwi	r13,PROCESSOR_VERSION_POWER8	; Is it one POWER8...
+-			cmplwi	cr1,r13,PROCESSOR_VERSION_POWER8E	; or the other?
+-			cror	cr0_eq,cr0_eq,cr1_eq			; Either will do
+-			bne--	rxNoNap							; No, a 970 only sleeps this way, treat it as any reset...
++			subi	r13,r13,PROCESSOR_VERSION_POWER8E	; The three of POWER8 follow each other
++			cmplwi	r13,PROCESSOR_VERSION_POWER8-PROCESSOR_VERSION_POWER8E	; Is it one of them?
++			bgt--	rxNoNap							; No, a 970 only sleeps this way, treat it as any reset...
+ 
+ 			mfsprg	r12,0							; Get the per_proc
+ 			lwz		r11,pfAvailable(r12)			; Get the features
+--- a/osfmk/ppc/spec_reg.h
++++ b/osfmk/ppc/spec_reg.h
+@@ -43,7 +43,9 @@
+ #define PROCESSOR_VERSION_7447A		0x8003	/* ? */
+ #define PROCESSOR_VERSION_970		0x0039	/* ? */
+ #define PROCESSOR_VERSION_970FX		0x003C	/* ? */
++#define PROCESSOR_VERSION_970MP		0x0044
+ #define PROCESSOR_VERSION_POWER8E	0x004B	/* Murano */
++#define PROCESSOR_VERSION_POWER8NVL	0x004C	/* Naples */
+ #define PROCESSOR_VERSION_POWER8	0x004D	/* Venice */
+ 
+ #endif /* _PPC_SPEC_REG_H_ */
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -183,10 +183,9 @@ donePVR:	lwz		r20,ptInitRout(r26)					; Grab the special init routine
+ ;			firmware leaves it. We read SRR0 and SRR1. Each processor that starts or wakes passes here and has its own LPCR.
+ ;
+ 			srwi	r9,r27,16							; Get the version alone
+-			cmplwi	r9,PROCESSOR_VERSION_POWER8			; Is it one POWER8...
+-			cmplwi	cr1,r9,PROCESSOR_VERSION_POWER8E	; or the other?
+-			cror	cr0_eq,cr0_eq,cr1_eq				; Either will do
+-			bne		noLPES								; No, there is no such register...
++			subi	r9,r9,PROCESSOR_VERSION_POWER8E		; The three of POWER8 follow each other
++			cmplwi	r9,PROCESSOR_VERSION_POWER8-PROCESSOR_VERSION_POWER8E	; Is it one of them?
++			bgt		noLPES								; No, there is no such register...
+ 			mfspr	r9,lpcr								; Get the LPCR
+ 			ori		r9,r9,8								; Set LPES, bit 60
+ 			mtspr	lpcr,r9								; External interruptions use SRR0 and SRR1
+@@ -842,6 +841,10 @@ initPower8:
+ 			blr
+ 
+ 
++init970MP:
++			lis		r20,16								; Each core has an L2 of 1 MB
++			b		init970x							; The rest is as on the other 970s
++
+ init970:
+ 			lis		r20,8								; Set up for 512K L2
+ init970x:
+@@ -1329,6 +1332,26 @@ processor_types:
+ 			.long	42
+ 
+ 
++;	970MP
++
++			.align	2
++			.long	0xFFFF0000		; All versions so far
++			.short	PROCESSOR_VERSION_970MP
++			.short	0
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
++			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
++			.long	pmPowerTune
++			.long	PatchLwsync
++			.long	init970MP
++			.long	CPU_SUBTYPE_POWERPC_970
++			.long	128
++			.long	64*1024
++			.long	32*1024
++			.long	128
++			.long	65
++			.long	42
++
++
+ ;	POWER8 (Murano)
+ 
+ 			.align	2
+@@ -1348,6 +1371,25 @@ processor_types:
+ 			.long	65				; What the VSIDs made here are trimmed to, the processor has 68
+ 			.long	50
+ 
++;	POWER8 (Naples, with NVLink)
++
++			.align	2
++			.long	0xFFFF0000		; All revisions
++			.short	PROCESSOR_VERSION_POWER8NVL
++			.short	0
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pf64Bit | pfL2
++			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
++			.long	0
++			.long	PatchLwsync | PatchPower8
++			.long	initPower8
++			.long	CPU_SUBTYPE_POWERPC_970
++			.long	128
++			.long	32*1024
++			.long	64*1024
++			.long	128
++			.long	65				; What the VSIDs made here are trimmed to, the processor has 68
++			.long	50
++
+ ;	POWER8 (Venice)
+ 
+ 			.align	2
