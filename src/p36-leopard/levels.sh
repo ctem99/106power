@@ -5,6 +5,7 @@
 #   System Profiler   a Hardware list of its own: /Library/SystemProfiler/SPHardwareReporter.spreporter, a copy of Mac OS X's
 #                     bundle made here with the program SPHardwareReporter (src/p20-kextd/) and its lines in it. It has the same
 #                     identifier, so System Profiler takes it in the place of the one in /System/Library
+#                     Beside it the part Cluster, /Library/SystemProfiler/SPClusterReporter.spreporter
 #   About This Mac    (loginwindow) is called About This System in English, after IBM's Power Systems; the other languages keep their
 #                     words. It counts hw.packages, as it does for a processor it does not know, and describes one as IBM does, its
 #                     cores first and the speed cut after two decimals: 10-core 3.42 GHz POWER8, 2 x 10-core 3.42 GHz POWER8;
@@ -19,12 +20,12 @@
 # A file of Mac OS X is changed only when its checksum is that of 10.5.8's. The changed ones no longer match their signature,
 # which this system does not ask for when it starts a program.
 #
-# Usage: levels.sh <SPHardwareReporter>
+# Usage: levels.sh <SPHardwareReporter> <SPClusterReporter>
 # Exits 0 when all is in place, 1 when a file is another than expected or a step fails.
 set -euo pipefail
 
 fail() { echo "levels: $*" >&2; exit 1; }
-[ $# -eq 1 ] || fail "usage: levels.sh <SPHardwareReporter>"
+[ $# -eq 2 ] || fail "usage: levels.sh <SPHardwareReporter> <SPClusterReporter>"
 new=$(mktemp -d /tmp/levels.XXXXXX)
 trap 'rm -rf "$new"' EXIT
 
@@ -152,10 +153,28 @@ E
 for f in "$to"/Contents/Resources/*.lproj/Localizable.strings; do
   edit "$f" -e "\$r $new/names"
 done
-chown -R root:wheel /Library/SystemProfiler
-chmod -R u=rwX,go=rX /Library/SystemProfiler
 plutil -lint "$to/Contents/Info.plist" "$to/Contents/Resources/SPProperties.plist"
 cksum "$to/Contents/MacOS/SPHardwareReporter"
+
+# the part Cluster, made as the part Disc Burning is; its sentences are those of ATA, Serial-ATA and SAS for what a machine has not
+disc=/System/Library/SystemProfiler/SPDiscBurningReporter.spreporter
+to=/Library/SystemProfiler/SPClusterReporter.spreporter
+rm -rf "$to" && mkdir -p "$to/Contents/MacOS" "$to/Contents/Resources/English.lproj"
+install -m 755 "$2" "$to/Contents/MacOS/SPClusterReporter"
+cp "$disc/Contents/Info.plist" "$to/Contents/"
+/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable SPClusterReporter" -c "Set :CFBundleName SPClusterReporter" -c "Set :NSPrincipalClass SPClusterReporter" \
+  -c "Set :CFBundleIdentifier org.106power.SystemProfiler.SPClusterReporter" -c "Set :SPDataType SPClusterDataType" "$to/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :_name dict" -c "Add :_name:_isColumn string YES" -c "Add :_name:_order string 10" "$to/Contents/Resources/SPProperties.plist" > /dev/null
+iconv -f UTF-8 -t UTF-16 > "$to/Contents/Resources/English.lproj/Localizable.strings" << 'E'
+SPClusterDataType = "Cluster";
+_name = "Node Name";
+no_info_found = "This system does not contain any cluster nodes. If you have any cluster nodes installed, please check that they are connected and powered on.";
+reporter_error = "There was an error while scanning for cluster nodes.";
+E
+plutil -lint "$to/Contents/Info.plist" "$to/Contents/Resources/SPProperties.plist" "$to/Contents/Resources/English.lproj/Localizable.strings"
+cksum "$to/Contents/MacOS/SPClusterReporter"
+chown -R root:wheel /Library/SystemProfiler
+chmod -R u=rwX,go=rX /Library/SystemProfiler
 
 update_dyld_shared_cache -arch ppc
 ls -l /var/db/dyld
