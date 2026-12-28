@@ -6,7 +6,8 @@ call, it keeps of the order too.
 Two ways to set it:
 - the thread for itself: the fast trap 0x7FF6 (li r0,0x7FF6; sc). It goes on behind the sc in the other order; no register but r0 is lost, CR,
   LR, CTR and XER stay. It ends in the first-level handler, without a savearea and without translation, since a translated program changes the
-  order at each call of a library. The number was unassigned. Linux has the same call as 0x1ebe (arch/powerpc/kernel/exceptions-64s.S).
+  order at each call of a library. The number was unassigned. Linux has system call 363, switch_endian, for
+  the same (arch/powerpc/kernel/syscalls.c).
 - by a thread state: MSR_IMPORT_BITS has MSR[LE] already, so thread_set_state, thread_create_running and the LC_UNIXTHREAD of a program file
   set it with srr1. New: on a processor with one order the bit is dropped.
 sigreturn() cleared the bit as a "naughty" one, so that a little-endian thread went on big-endian after a signal. It keeps it now. A signal
