@@ -6,8 +6,7 @@
 #                     bundle made here with the program SPHardwareReporter (src/p20-kextd/) and its lines in it. It has the same
 #                     identifier, so System Profiler takes it in the place of the one in /System/Library
 #   About This Mac    (loginwindow) counts hw.packages, as it does for a processor it does not know, says POWER8, and gives the
-#                     L3 cache as a core's. The number of CPUs is a figure in every language: 2x 1 GHz POWER8, 13x 1 GHz POWER8;
-#                     one CPU has none
+#                     L3 cache as a core's
 #   hostinfo          says cores and threads where it said processors
 #   vImage            starts a thread for each hardware thread, not for each core. The shared cache of libraries, which has it too,
 #                     is made again; dyld takes a library from the disk whose file is not the one in the cache
@@ -60,12 +59,6 @@ for f in /System/Library/CoreServices/loginwindow.app/Contents/Resources/*.lproj
   names=$(iconv -f UTF-16 -t UTF-8 "$f")
   [ "$(grep -c '^"ABOUT_BOX_[A-Z_]*_L3CACHE_FORMAT"' <<< "$names")" = "$(grep -c '"%@ L3 cache per core";$' <<< "$names")" ] ||
     fail "$f has another line for the L3 cache"
-done
-for f in /System/Library/CoreServices/Resources/*.lproj/AppleSystemInfo.strings; do
-  edit "$f" -E -e 's/^("([234])xCPUFormat"[[:space:]]*=[[:space:]]*).*/\1"\2x %@";/' \
-    -e 's/^("NxCPUFormat"[[:space:]]*=[[:space:]]*).*/\1"%1$dx %2$@";/'
-  [ "$(iconv -f UTF-16 -t UTF-8 "$f" | grep -cF -e '= "2x %@";' -e '= "3x %@";' -e '= "4x %@";' -e '= "%1$dx %2$@";')" = 4 ] ||
-    fail "$f has other lines for the number of CPUs"
 done
 
 take /usr/bin/hostinfo '4270328701 38640'
