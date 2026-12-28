@@ -102,7 +102,10 @@
 #                   Microprocessor": "core runs at twice the bus speed")
 #                   POWER8: no processor bus and no bus frequency in the FDT; the G5 ratio is kept: half of
 #                   the FDT core node's clock-frequency (0x3b9aca00 on qemu powernv8, so 0x1dcd6500)
-#   Not presented: serial-number, customer-sw-config, pid#, scb#, copyright, system-id, AAPL,add-fcode-file
+#   serial-number   the machine's, 43 bytes                 of FDT system-id, laid out as xnu reads it (iokit/Kernel/
+#                   IOPlatformExpert.cpp, createSystemSerialNumberString) to make IOPlatformSerialNumber; not there
+#                   where the FDT has none ("unavailable" on qemu powernv8)
+#   Not presented: customer-sw-config, pid#, scb#, copyright, system-id, AAPL,add-fcode-file
 #   (ROM 32596-32643): read by neither xnu (section 1) nor BootX (section 2).
 #
 # /cpus  (ROM 34531-34544): #address-cells 1, #size-cells 0, unit address in hex (34562-34580)
@@ -112,8 +115,10 @@
 #                   case's string), 33621 (" 970" for case 39); POWER8: "PowerPC,POWER8", skiboot's name
 #   device_type     "cpu"                                ROM 33729-33730
 #   reg             n, the CPU number                    ROM 33731-33734; n = 0 the boot thread
-#   cpu-version     the PVR                              ROM 33735-33738 (pvr@); POWER8: FDT cpu-version
-#                   (0x4d0200 on qemu powernv8)
+#   cpu-version     the PVR                              ROM 33735-33738 (pvr@); POWER8: 0x0039, a 970's, and the
+#                   lower half of FDT cpu-version (0x390200 on qemu powernv8): of it Gestalt makes the processor's
+#                   type ('cput', 0x100 and the upper half), of which programs know Apple's list; the FDT's
+#                   cpu-version as it is stands in powernv,cpu-version (0x4d0200 there)
 #   state           "running" (CPU 0), "stopped"         ROM 33757-33765
 #   clock-frequency >cpuclock                            ROM 33766-33771; POWER8: FDT clock-frequency
 #                   (0x3b9aca00, 1 GHz, on qemu powernv8)
@@ -282,7 +287,7 @@ check /cpus/PowerPC,POWER8@* name str PowerPC,POWER8
 check /cpus/PowerPC,POWER8@* device_type str cpu
 check /cpus/PowerPC,POWER8@* reg thread-reg
 check /cpus/PowerPC,POWER8@* state thread-state
-check /cpus/PowerPC,POWER8@* cpu-version fdt cpu-version
+check /cpus/PowerPC,POWER8@* powernv,cpu-version fdt cpu-version
 check /cpus/PowerPC,POWER8@* clock-frequency fdt clock-frequency
 check /cpus/PowerPC,POWER8@* bus-frequency fdt-half clock-frequency
 check /cpus/PowerPC,POWER8@* timebase-frequency fdt timebase-frequency

@@ -1,0 +1,13 @@
+task_info(TASK_AFFINITY_TAG_INFO) answered and then fell into the refusal of the next case, a break is missing in xnu-1504.15.3; in
+xnu-1228.15.4 the call works.
+
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -1606,6 +1606,7 @@
+ 		}
+ 
+ 		error = task_affinity_info(task, task_info_out, task_info_count);
++		break;		/* xnu-1504.15.3 falls into the refusal below; xnu-1228.15.4 has it as here */
+ 	}
+ 
+ 	default:

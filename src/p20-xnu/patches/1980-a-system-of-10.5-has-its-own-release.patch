@@ -1,0 +1,55 @@
+The kernel knows whether the system on the disk is Mac OS X 10.5, from the build version that launchd gives it as its first act
+(kern.osversion, 9L31a), and then tells programs the release that belongs to that system: uname -r and kern.osrelease are 9.8.0, not
+10.8.0. Programs take the system's version from it: Apple's gcc sets the oldest system a program is made for to 10.<release - 4>
+(gcc_42, config/darwin-driver.c, darwin_default_min_version), so a program compiled under Leopard asked for 10.6 and for crt1.10.6.o.
+kern.version and uname -v name the kernel itself, as before. The flag, system_of_10_5, is there for the patches that follow.
+
+--- a/bsd/sys/sysctl.h
++++ b/bsd/sys/sysctl.h
+@@ -1093,6 +1093,7 @@
+ extern char	osrelease[];
+ extern char	ostype[];
+ extern char	osversion[];
++extern int	system_of_10_5;		/* the system on the disk is Mac OS X 10.5: kern_sysctl.c */
+ 
+ struct linker_set;
+ 
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2064,9 +2064,25 @@
+ SYSCTL_STRING(_kern, KERN_OSTYPE, ostype, 
+ 		CTLFLAG_RD | CTLFLAG_KERN, 
+ 		ostype, 0, "");
+-SYSCTL_STRING(_kern, KERN_OSRELEASE, osrelease, 
+-		CTLFLAG_RD | CTLFLAG_KERN, 
+-		osrelease, 0, "");
++
++/*
++ * Programs take the system's version from Darwin's: 10.x is release x + 4.  Apple's gcc does, config.guess, cmake and MacPorts do, and an installer
++ * may.  Mac OS X 10.5.8 on this kernel is Darwin 9.8.0 to them, as it is on its own kernel, xnu-1228.15.4; kern.version names the kernel that runs.
++ * The system says which it is when launchd sets kern.osversion, as its first process.
++ */
++int system_of_10_5;
++
++static int
++sysctl_osrelease(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	static char release_of_10_5[] = "9.8.0";
++
++	return sysctl_handle_string(oidp, system_of_10_5 ? release_of_10_5 : osrelease, 0, req);
++}
++
++SYSCTL_PROC(_kern, KERN_OSRELEASE, osrelease,
++		CTLFLAG_RD | CTLFLAG_KERN | CTLTYPE_STRING,
++		osrelease, 0, sysctl_osrelease, "A", "");
+ SYSCTL_INT(_kern, KERN_OSREV, osrevision, 
+ 		CTLFLAG_RD | CTLFLAG_KERN, 
+ 		(int *)NULL, BSD, "");
+@@ -2126,6 +2142,7 @@
+ 
+     if (req->newptr) {
+         IORegistrySetOSBuildVersion((char *)arg1); 
++        system_of_10_5 = osversion[0] == '9' && osversion[1] >= 'A' && osversion[1] <= 'Z';     /* 9L31a; 10.6 has 10K549 */
+     }
+ 
+     return rval;
