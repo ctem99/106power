@@ -66,11 +66,12 @@ code $((0xb59b8 + 240)) 4bffff2190610048b8610038382100c0800100087c0803a64bfeff02
 code $((0xb59b8 + 288)) 772e6c6f676963616c6370755f6d617800
 code 0xb6078 4bfff9c5
 code 0xa013c 4801594d
-# the first line's format under a name of its own: other programs read AppleSystemInfo.strings too
+# two formats under names of its own: Finder, System UI Server, Setup Assistant and others read AppleSystemInfo.strings too, and find Mac OS X's lines there
 text 0xd1660 19 CoresAndTypeFormat
+text 0xd1674 12 2xCPUNumber
 give
 for f in /System/Library/CoreServices/Resources/*.lproj/AppleSystemInfo.strings; do
-  edit "$f" -E -e 's/^("2xCPUFormat"[[:space:]]*=[[:space:]]*).*/\1"2 x %@";/' \
+  edit "$f" -E -e '/^"2xCPUFormat"/{' -e p -e 's/^"2xCPUFormat"([[:space:]]*=[[:space:]]*).*/"2xCPUNumber"\1"2 x %@";/' -e '}' \
     -e '/^"SpeedAndTypeFormat"/{' -e p -e 's/^"Speed/"Cores/' -e 's/= *"/= "%3$d-core /' -e '}'
   [ "$(iconv -f UTF-16 -t UTF-8 "$f" | grep -cF -e '= "2 x %@";' -e '= "%3$d-core %')" = 2 ] || fail "$f has other lines for the processor"
 done
