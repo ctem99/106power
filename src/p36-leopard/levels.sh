@@ -173,7 +173,8 @@ program() {
 }
 # lines <bundle>: from stdin the lines of a page, "key order how name": their place in the list, how they are shown (c, a column of the table
 # above; o, the column whose entries lie in each other; s, a line with a serial number, which a short report leaves out; - for none), and
-# their names, which go to $new/names. An order of - is a text without a place: a value, or a sentence
+# their names, which go to $new/names, one with a blank at its end in quotation marks. An order of - is a text without a place: a value, or a
+# sentence
 lines() {
   local key order how name plist=$1/Contents/Resources/SPProperties.plist
   : > "$new/names"
@@ -184,7 +185,8 @@ lines() {
       case $how in *o*) buddy -c "Add :$key:_isOutlineColumn string YES" "$plist" ;; esac
       case $how in *s*) buddy -c "Add :$key:_detailLevel string 0" "$plist" ;; esac
     fi
-    printf '"%s" = "%s";\n' "$key" "$name" >> "$new/names"
+    case $name in \"*\") ;; *) name=\"$name\" ;; esac
+    printf '"%s" = %s;\n' "$key" "$name" >> "$new/names"
   done
 }
 # whole <bundle>: its files are well made
@@ -193,8 +195,9 @@ whole() {
   cksum "$1"/Contents/MacOS/*
 }
 
-# page <program> <data type>: a part below Hardware, made as the part Disc Burning is, with the program and, from stdin, its lines. The
-# sentences are those of ATA, Serial-ATA and SAS for what a machine has not and for what cannot be read
+# page <program> <data type> [<bundle>]: a part below Hardware, made as the part Disc Burning is, with the program and, from stdin, its lines,
+# behind those of another bundle when one is given. The sentences are those of ATA, Serial-ATA and SAS for what a machine has not and for
+# what cannot be read
 page() {
   local to=/Library/SystemProfiler/$1.spreporter
   rm -rf "$to"
@@ -202,13 +205,57 @@ page() {
   cp /System/Library/SystemProfiler/SPDiscBurningReporter.spreporter/Contents/Info.plist "$to/Contents/"
   program "$1" "$to"
   buddy -c "Set :CFBundleIdentifier org.106power.SystemProfiler.$1" -c "Set :SPDataType $2" "$to/Contents/Info.plist"
+  : > "$new/texts"
+  if [ $# -gt 2 ]; then
+    cp "$3/Contents/Resources/SPProperties.plist" "$to/Contents/Resources/"
+    iconv -f UTF-16 -t UTF-8 "$3/Contents/Resources/English.lproj/Localizable.strings" | grep -v '^SPHardwareDataType' > "$new/texts"
+  fi
   lines "$to"
-  iconv -f UTF-8 -t UTF-16 "$new/names" > "$to/Contents/Resources/English.lproj/Localizable.strings"
+  cat "$new/names" >> "$new/texts"
+  iconv -f UTF-8 -t UTF-16 "$new/texts" > "$to/Contents/Resources/English.lproj/Localizable.strings"
   whole "$to"
 }
-page SPClusterReporter SPClusterDataType << 'E'
+# a node has the lines of the Hardware list, by its names and in its order, and those of Software and Network as Mac OS X names them
+page SPClusterReporter SPClusterDataType /Library/SystemProfiler/SPHardwareReporter.spreporter << 'E'
+_name 0 c Node Name
+node_state 1 c State Of Node
+_cpus 2 c CPUs
+_cores 3 c Cores
+_threads 4 c Threads
+_memory 5 c Memory
+node_local 6 - Local Node
+node_contact 7 - Last Contact
+node_uuid 8 s Node UUID
+node_host 9 - Host Of Node
+node_partition 9 - Partition
+cluster_name 1 - Cluster Name
+cluster_uuid 2 s Cluster UUID
+cluster_nodes 3 - Number Of Nodes In Cluster
+cluster_nodes_up 4 - Number Of Nodes Up
+cluster_cpus 5 - Total Number Of CPUs In Cluster
+cluster_cores 6 - Total Number Of Cores In Cluster
+cluster_threads 7 - Total Number Of Threads In Cluster
+cluster_memory 8 - Total Memory In Cluster
+os_version 110 - System Version
+kernel_version 120 - Kernel Version
+uptime 130 - Time since boot
+node_programs 140 - Programs
+interface 1 - BSD Device Name
+ethernet_address 2 s Ethernet Address
+ip_address 3 - IPv4 Addresses
+ipv6_addresses 4 - IPv6 Addresses
+link_cable 5 - Cable Type
+link_speed 6 - Speed
+link_status 7 - Status
+link_rtt 8 - Smoothed RTT To Node
 SPClusterDataType - - Cluster
-_name 10 c Node Name
+cluster_overview - - Cluster Overview
+uptime_days_format - - "%d days "
+uptime_one_day_format - - 1 day
+uptime_hours_and_minutes_format - - %d:%02d
+uptime_minutes_format - - %d minutes
+uptime_one_minute_format - - 1 minute
+uptime_seconds_format - - %d seconds
 no_info_found - - This system does not contain any cluster nodes. If you have any cluster nodes installed, please check that they are connected and powered on.
 reporter_error - - There was an error while scanning for cluster nodes.
 E
