@@ -1,0 +1,48 @@
+From: 106power <106power@local>
+Date: Mon, 28 Dec 2026 22:15:00 +0300
+Subject: [PATCH 220] ppc/powernv: the machine's own model, name and serial number
+
+The root is a Power Mac G5's, by which xnu and its platform driver go, and
+what the machine is was lost. skiboot has it in the root of its tree: model
+(8284-22A), model-name (IBM Power System S822; hdata/vpd.c, not on every
+machine) and system-id, the serial number. They go into this root under
+names of their own, powernv,model, powernv,model-name and powernv,system-id.
+---
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -105,6 +105,27 @@
+     return clock / 2;
+ }
+ 
++/* what skiboot says of the machine itself, for programs that show it */
++static void
++root_identity(phandle_t root)
++{
++    static const char *const names[][2] = {
++        { "model", "powernv,model" },
++        { "model-name", "powernv,model-name" },
++        { "system-id", "powernv,system-id" },
++    };
++    const void *fdt = powernv_fdt();
++    unsigned int i;
++    int len;
++
++    for (i = 0; fdt && i < sizeof(names) / sizeof(names[0]); i++) {
++        const char *p = pnv_fdt_prop(fdt, pnv_fdt_root(fdt), names[i][0], &len);
++
++        if (p && len > 1)
++            set_property(root, names[i][1], p, len);
++    }
++}
++
+ /*
+  * The root (Part2.of 32582-32639): model and the first compatible entry
+  * are the platform name, PowerMac7,2 for this ROM's machine
+@@ -122,6 +143,7 @@
+ 
+     set_property(root, "model", "PowerMac7,2", sizeof("PowerMac7,2"));
+     set_property(root, "compatible", compatible, sizeof(compatible));
++    root_identity(root);
+     set_int_property(root, "#address-cells", 2);
+     set_int_property(root, "#size-cells", 2);
+     if (bus)

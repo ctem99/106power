@@ -2,7 +2,7 @@
 # Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
 # with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window; with --system a build of Mac OS X 10.6.
 #
-#   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--folder <folder>]
+#   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--link <cable>:<end>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
 #   src/p36-leopard/run.sh types [--folder <folder>]
@@ -16,6 +16,9 @@
 #         (src/p4-r7430) runs: what the firmware and the kernel say until then is in serial.txt alone
 #         --second-card: another graphics device beside it, e.g. ati-r7-430,romfile=<file>; the screen stays on the first.
 #         Beside ati-radeon-9700 there is no room for the memory of ati-r7-430: take it beside bochs-display
+#         --card none, with --kernel 64: a machine without a graphics card, and so without a window; it is reached by ssh and over --link
+#         --link: a second Ethernet card, en1 in the guest, whose cable leads to another guest started with it: <cable> is a path both
+#         are given, <end> 1 for the one and 2 for the other. Neither needs to be there first; en1 has no address until it is given one
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
 #         drivers of src/p20-xnu/drivers.sh, on the card bochs-display unless --card names another. It has a
 #         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image, the one
@@ -62,7 +65,7 @@ login=$main/work/p2-guests/ssh
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
 folder='' system=''
 
-action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() now=''
+action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() link=() now=''
 case ${1:-} in start | stop | ssh | types | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
@@ -74,6 +77,14 @@ while [ $# -gt 0 ]; do
     start:--card) [ $# -ge 2 ] && [ -n "$2" ] || usage; card=$2; shift ;;
     start:--second-card) [ $# -ge 2 ] && [ -n "$2" ] || usage
       second=(-device xio3130-downstream,id=d5,bus=up,addr=4,chassis=105,slot=5 -device "$2,bus=d5,addr=0"); shift ;;
+    start:--link) [ $# -ge 2 ] || usage
+      cable=${2%:*} end=${2##*:}
+      case $2 in ?*:1) other=2 ;; ?*:2) other=1 ;; *) usage ;; esac
+      cable=$(cd "$(dirname "$cable")" && pwd -P)/$(basename "$cable")
+      [ ${#cable} -lt 100 ] || { echo "leopard: the path of $cable is too long for a socket" >&2; exit 1; }
+      cable=${cable//,/,,}
+      link=(-netdev "dgram,id=n1,local.type=unix,local.path=$cable.$end,remote.type=unix,remote.path=$cable.$other"
+        -device "e1000e,netdev=n1,mac=52:54:00:4c:4b:0$end,bus=pcie.2,addr=0"); shift ;;
     start:--petitboot) petitboot=1 ;;
     start:--no-window) window='' ;;
     stop:--now) now=--now ;;
@@ -92,6 +103,8 @@ title='Leopard 10.5.8'
 [ -z "$system" ] || { title="Snow Leopard $system"; folder=${folder:-$main/work/p37/$system}; }
 folder=${folder:-$main/work/p36/leopard$bits${petitboot:+-startup}}
 [ -n "$bits" ] && card=${card:-bochs-display} || card=${card:-ati-radeon-9700}
+[ -n "$bits" ] || { [ "$card" != none ] && [ ${#link[@]} -eq 0 ]; } || usage
+[ "$card" != none ] || window=''
 
 value() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$folder/machine.json" "$1"; }
 runs() { [ -e "$folder/lock" ] && ! /usr/bin/lockf -s -k -t 0 "$folder/lock" /usr/bin/true 2> /dev/null; }
@@ -203,6 +216,9 @@ if [ ! -e "$folder/nvram.pnor" ]; then
   install -m 644 "$flash" "$tmp/pnor"
   mv -n "$tmp/pnor" "$folder/nvram.pnor"
 fi
+cards=(-device xio3130-downstream,id=d1,bus=up,addr=0,chassis=101,slot=1 -device "$card,bus=d1,addr=0")
+[ "$card" != none ] || cards=()
+[ ${#link[@]} -eq 0 ] || rm -f "$cable.$end"      # the socket of an earlier run
 display=none
 if [ -n "$window" ]; then
   display=cocoa,zoom-to-fit=on
@@ -224,13 +240,13 @@ fi
 python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name "$title on POWER8" -M powernv8 -accel tcg -smp "$processors" -m "$memory" \
   -bios "$lid" "${boot[@]}" -vga none \
   -device x3130-upstream,id=up,bus=pcie.0,addr=0 \
-  -device xio3130-downstream,id=d1,bus=up,addr=0,chassis=101,slot=1 -device "$card,bus=d1,addr=0" \
+  ${cards[@]+"${cards[@]}"} \
   -device xio3130-downstream,id=d2,bus=up,addr=1,chassis=102,slot=2 -device ich9-ahci,id=sata0,bus=d2,addr=0 \
   -drive "file=${disk//,/,,},format=$format,if=none,id=hd" -device ide-hd,drive=hd,bus=sata0.0 \
   -drive "file=${folder//,/,,}/nvram.pnor,format=raw,if=mtd" \
   -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=103,slot=3 -device pci-ohci,id=usb0,bus=d3,addr=0 \
   -device usb-kbd,bus=usb0.0,port=1 -device usb-tablet,bus=usb0.0,port=2,edge-inset=15 \
-  "${net[@]}" ${second[@]+"${second[@]}"} \
+  "${net[@]}" ${second[@]+"${second[@]}"} ${link[@]+"${link[@]}"} \
   -netdev "user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:$P36_PORT-:22" -qmp "unix:${folder//,/,,}/qmp,server=on,wait=off" \
   -display "$display" -serial stdio -monitor none ||
   { tail -5 "$folder/serial.txt" >&2; fail "the kernel was not started: $folder/serial.txt"; }

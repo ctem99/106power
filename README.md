@@ -151,7 +151,7 @@ without a SAS adapter. Source: the records of the machines from November 2026.
 
 | Item | S822 #1 | S822 #2 |
 |---|---|---|
-| Processors | POWER8; number of modules and cores not recorded | As S822 #1 |
+| Processors | 2 × POWER8 with 10 cores each at 3.42 GHz; 20 cores, 160 threads | Not recorded |
 | Memory | Capacity not recorded | As S822 #1 |
 | Firmware | FW860.30, OPAL with petitboot | Not recorded |
 | Graphics | AMD Radeon R7 430 (Oland, PCI ID 1002:6611); IBM GXT145 | None |
