@@ -15,7 +15,8 @@
  * What is not the layer's here: the Forth words that make nodes (below), and powernv_fdt(), which on the
  * machine only checks that the tree lies below 4 GiB. On a little-endian machine the tree's header, the one
  * part the code reads as whole words, is turned round first; "reg" and "bank-sizes", which tree970.c builds as
- * arrays of words, and handover.c's lists, of 64-bit numbers, are turned round in the output. pci.c, which needs the machine, is left out.
+ * arrays of words, and handover.c's lists, of 64-bit numbers, are turned round in the output, but not what is below
+ * /powernv,opal, which is copied. pci.c, which needs the machine, is left out.
  * Exits 0 when all ran, 3 when the layer stops, 4 when it gives the kernel no banks.
  */
 #include <stdlib.h>
@@ -51,7 +52,7 @@ struct prop {
 struct node {
 	struct node *next;
 	int parent;		/* phandle; 0 for the root */
-	char name[64];
+	char name[80];
 	struct prop *props;
 };
 
@@ -121,9 +122,18 @@ static struct prop *put_prop(phandle_t ph, const char *name, const void *val, in
 	return p;
 }
 
+/* is the node one of those below /powernv,opal, which are skiboot's byte for byte? */
+static int as_it_was(int ph)
+{
+	for (; ph > 1; ph = node(ph)->parent)
+		if (!strcmp(node(ph)->name, "powernv,opal"))
+			return 1;
+	return 0;
+}
+
 void set_property(phandle_t ph, const char *name, const char *val, int len)
 {
-	put_prop(ph, name, val, len)->words = !strcmp(name, "reg") || !strcmp(name, "bank-sizes") ? 4 :
+	put_prop(ph, name, val, len)->words = as_it_was(ph) ? 0 : !strcmp(name, "reg") || !strcmp(name, "bank-sizes") ? 4 :
 		ph == find_dev("/chosen/powernv,memory") || ph == find_dev("/chosen/memory-map") ? 8 : 0;
 }
 
@@ -180,19 +190,17 @@ static uint32_t word(const char *p)
 	return v;
 }
 
-/* the unit address as OpenBIOS shows it: one cell for a child's child, those of /cpus, else the two address cells, "0" for 0 */
+/* a node's path with the unit address as OpenBIOS shows it: one cell for a child's child, those of /cpus, else the two address cells, "0" for 0 */
 static void path(int ph)
 {
 	struct prop *reg = find_prop(ph, "reg");
-	int parent = node(ph)->parent, below;
+	int parent = node(ph)->parent;
 
-	if (ph == 1) {
-		printf("node /\n");
+	if (ph == 1)
 		return;
-	}
-	below = parent != 1;
-	printf("node %s%s/%s", below ? "/" : "", below ? node(parent)->name : "", node(ph)->name);
-	if (below && reg) {
+	path(parent);
+	printf("/%s", node(ph)->name);
+	if (parent != 1 && reg) {
 		unsigned char *b = (unsigned char *)reg->val;
 
 		printf("@%x", (unsigned)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
@@ -204,7 +212,6 @@ static void path(int ph)
 		else
 			printf(lo ? "@0,%x" : "@0", lo);
 	}
-	printf("\n");
 }
 
 static void dump(void)
@@ -214,7 +221,9 @@ static void dump(void)
 	int i, j;
 
 	for (i = 1; i <= nnodes; i++) {
+		printf("node ");
 		path(i);
+		printf(i == 1 ? "/\n" : "\n");
 		for (p = nodes[i]->props; p; p = p->next) {
 			printf("prop %s ", p->name);
 			for (j = 0; j < p->len; j++) {
@@ -270,6 +279,7 @@ int main(int argc, char **argv)
 	powernv_tree970_cpus();
 	powernv_tree970_interrupts();
 	powernv_tree970_opal();
+	powernv_tree970_parts();
 	powernv_tree970_chosen();
 
 	if (argc == 7) {
