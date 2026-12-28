@@ -96,7 +96,7 @@ translated at that moment. Signals, 32-bit x86 programs and programs for Mac OS 
 
 ## Status
 
-State of 26 December 2026. All results come from QEMU. No part has been run on the S822.
+State of 29 December 2026. All results come from QEMU. No part has been run on the S822.
 
 | Part | State | Result |
 |---|---|---|
@@ -129,6 +129,7 @@ State of 26 December 2026. All results come from QEMU. No part has been run on t
 | 64-bit kernel | Shown | xnu-1504.15.3 for 64-bit PowerPC runs Leopard's desktop from its disk with 16 GB. Software draws the picture, since Apple's 32-bit graphics drivers do not load in this kernel |
 | Memory of the 64-bit kernel | Shown | On emulated machines with 4 to 128 GiB a program writes and reads back 3 to 6 GiB without an error, also with the memory of a second chip at 32 TiB. Leopard's desktop runs with 1 TiB, most of it unused |
 | Threads of the 64-bit kernel | Shown | Leopard runs on 2 processors with 16 threads in total. System Profiler counts processors, cores and threads separately |
+| Machines joined to a cluster | Shown | Two emulated machines on one cable, one of them without a graphics card, find each other without an address set by hand. System Profiler on each lists both with their processors, memory, versions and links, and shows a machine that was switched off as down. Not tried between real machines |
 | File systems of the 64-bit kernel | Shown | Leopard reads and writes HFS+, FAT and NTFS disks, mounts audio CDs, attaches disk images, and mounts Windows shares and WebDAV folders. An NTFS disk is mounted read-only until it is mounted again for writing. The shares came from servers in the guest itself |
 | 64-bit kernel on a Power Mac G5 | Shown on an emulated machine | Leopard's single-user shell runs on two PowerPC 970FX from the installed disk. Apple's drivers of the platform, the interrupt controller, the PCI bridges, the USB ports and the SATA disk are built for 64-bit PowerPC. The desktop does not run on it |
 | PPP on the 64-bit kernel | Shown | Leopard connects over pseudo terminals, and to a second emulated machine over PPPoE, L2TP without IPsec and PPTP with encryption. Neither machine needs a graphics device for it. No modem and no provider was called |
@@ -233,7 +234,8 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p6-xnu` | `trialpatch.py`: the 6 changes; `p8scan.py`: the list of instructions; `tools.sh`: the tools that Apple's makefiles require; `build.sh`: the kernel built from Apple's source, with or without the project's patches |
 | `src/p6-root` | Memory disk with a shell and test programs |
 | `src/p20-xnu` | The 64-bit kernel: patches for xnu-1504.15.3, `build.sh`, and `drivers.sh`, which builds and packs its kernel extensions |
-| `src/p20-kextd` | `kextd`, `kextload`, `kextunload` and `kextstat` for Leopard on the 64-bit kernel, and two reports of System Profiler |
+| `src/p20-kextd` | `kextd`, `kextload`, `kextunload` and `kextstat` for Leopard on the 64-bit kernel, and three reports of System Profiler |
+| `src/p39-cluster` | `powerclusterd` and `powercluster`: the service by which joined machines know each other, and its command. `PROTOCOL.md`: what the machines say to each other |
 | `src/p6-gdb` | gdb commands for 32-bit and 64-bit xnu: function names, back trace, panic, registers. `trace.sh`: the last functions that a kernel ran, and the functions that it reached |
 | `src/p17-kexts` | Drivers for `powernv8`. `PowerNVPCI` drives the PCI host bridge, `PowerNVXICS` the interrupt controller. `PowerNVPower` restarts the machine and switches it off. `AppleMacRISC4PE` is Apple's platform driver with patches for POWER8. `PowerNVAHCI` drives AHCI disks. For the 64-bit kernel: Apple's driver families, file systems, `BootCache` and PPP with PPPoE, L2TP and PPTP, built from their source with patches, and an own `DiskImages` |
 | `src/p2-kextbuild` | Toolchain and build script for PowerPC kernel extensions |
