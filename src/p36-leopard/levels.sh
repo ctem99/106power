@@ -266,11 +266,10 @@ accelerator_used 20 c Used By Mac OS X
 accelerator_engines 30 - Number Of Engines
 accelerator_cores 40 - Number Of Cores
 accelerator_chips 50 - Number Of Chips
-accelerator_bridges 60 - Number Of PCI Host Bridges
 842 - - Memory Compression (842)
+gzip - - Compression (gzip)
 aes - - Encryption (AES)
 rng - - Random Number Generator
-capi - - Coherent Accelerator Processor Interface (CAPI)
 no - - No
 no_info_found - - This system does not contain any accelerators. If you have any accelerators installed, please check that they are connected and powered on.
 reporter_error - - There was an error while scanning for accelerators.

@@ -1,5 +1,5 @@
 From: 106power <106power@local>
-Date: Tue, 29 Dec 2026 00:38:15 +0300
+Date: Tue, 29 Dec 2026 01:31:21 +0300
 Subject: [PATCH 230] ppc/powernv: the machine's parts, firmware and sensors
 
 A kernel had the machine's name from skiboot's tree and its memory modules, and
@@ -88,7 +88,7 @@ properties compatible and device_type.
                      set_property(ph, "os-may-write", "", 0);
                  nvram = 1;
              }
-@@ -892,6 +892,125 @@ powernv_tree970_opal(void)
+@@ -892,6 +892,126 @@ powernv_tree970_opal(void)
      printk("tree970: no OPAL node with a base and an entry\n");
  }
  
@@ -111,8 +111,7 @@ properties compatible and device_type.
 + * /ibm,opal/rtc for example, is not here. For the same reason no name in it
 + * is one a driver goes by, Mac OS X's or another's: "processor", which
 + * hdata/vpd.c has for a chip, is matched by Apple's. Each node's name has
-+ * "opal," before it, and so have the properties compatible and device_type. The host bridges have what they
-+ * say of CAPI in their own nodes (pci.c).
++ * "opal," before it, and so have the properties compatible and device_type.
 + */
 +
 +/* what stands before the names a driver could go by */
@@ -192,7 +191,9 @@ properties compatible and device_type.
 +        chip = pnv_fdt_prop(fdt, c, "ibm,chip-id", &len);
 +        for (n = pnv_fdt_first_child(fdt, c); n >= 0;
 +             n = pnv_fdt_next_sibling(fdt, n)) {
-+            if (!compatible_with(fdt, n, "ibm,power-nx"))
++            /* POWER8's, and POWER9's, which has no name in common with it */
++            if (!compatible_with(fdt, n, "ibm,power-nx") &&
++                !compatible_with(fdt, n, "ibm,power9-nx"))
 +                continue;
 +            ph = copy_whole(fdt, n);
 +            if (chip)
