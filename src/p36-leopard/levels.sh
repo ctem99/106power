@@ -156,7 +156,9 @@ done
 plutil -lint "$to/Contents/Info.plist" "$to/Contents/Resources/SPProperties.plist"
 cksum "$to/Contents/MacOS/SPHardwareReporter"
 
-# the part Cluster, made as the part Disc Burning is; its sentences are those of ATA, Serial-ATA and SAS for what a machine has not
+# the part Cluster, made as the part Disc Burning is; its sentences are those of ATA, Serial-ATA and SAS for what a machine has not. A node has the lines
+# of the Hardware list above, by its names and in its order, and those of Software and Network as Mac OS X names them
+hardware=$to/Contents/Resources
 disc=/System/Library/SystemProfiler/SPDiscBurningReporter.spreporter
 to=/Library/SystemProfiler/SPClusterReporter.spreporter
 rm -rf "$to" && mkdir -p "$to/Contents/MacOS" "$to/Contents/Resources/English.lproj"
@@ -164,13 +166,60 @@ install -m 755 "$2" "$to/Contents/MacOS/SPClusterReporter"
 cp "$disc/Contents/Info.plist" "$to/Contents/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable SPClusterReporter" -c "Set :CFBundleName SPClusterReporter" -c "Set :NSPrincipalClass SPClusterReporter" \
   -c "Set :CFBundleIdentifier org.106power.SystemProfiler.SPClusterReporter" -c "Set :SPDataType SPClusterDataType" "$to/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :_name dict" -c "Add :_name:_isColumn string YES" -c "Add :_name:_order string 10" "$to/Contents/Resources/SPProperties.plist" > /dev/null
-iconv -f UTF-8 -t UTF-16 > "$to/Contents/Resources/English.lproj/Localizable.strings" << 'E'
+cp "$hardware/SPProperties.plist" "$to/Contents/Resources/"
+iconv -f UTF-16 -t UTF-8 "$hardware/English.lproj/Localizable.strings" | grep -v '^SPHardwareDataType' > "$new/cluster"
+# a line: its place, c for a column of the table or 0 for one of the full profile alone, its name
+while read -r key order kind name; do
+  /usr/libexec/PlistBuddy -c "Add :$key dict" -c "Add :$key:_order string $order" "$to/Contents/Resources/SPProperties.plist"
+  [ "$kind" != c ] || /usr/libexec/PlistBuddy -c "Add :$key:_isColumn string YES" "$to/Contents/Resources/SPProperties.plist"
+  [ "$kind" != 0 ] || /usr/libexec/PlistBuddy -c "Add :$key:_detailLevel string 0" "$to/Contents/Resources/SPProperties.plist"
+  printf '"%s" = "%s";\n' "$key" "$name" >> "$new/cluster"
+done << 'E'
+_name 0 c Node Name
+node_state 1 c State Of Node
+_cpus 2 c CPUs
+_cores 3 c Cores
+_threads 4 c Threads
+_memory 5 c Memory
+node_local 6 - Local Node
+node_contact 7 - Last Contact
+node_uuid 8 0 Node UUID
+node_host 9 - Host Of Node
+node_partition 9 - Partition
+cluster_name 1 - Cluster Name
+cluster_uuid 2 0 Cluster UUID
+cluster_nodes 3 - Number Of Nodes In Cluster
+cluster_nodes_up 4 - Number Of Nodes Up
+cluster_cpus 5 - Total Number Of CPUs In Cluster
+cluster_cores 6 - Total Number Of Cores In Cluster
+cluster_threads 7 - Total Number Of Threads In Cluster
+cluster_memory 8 - Total Memory In Cluster
+os_version 110 - System Version
+kernel_version 120 - Kernel Version
+uptime 130 - Time since boot
+node_programs 140 - Programs
+interface 1 - BSD Device Name
+ethernet_address 2 0 Ethernet Address
+ip_address 3 - IPv4 Addresses
+ipv6_addresses 4 - IPv6 Addresses
+link_cable 5 - Cable Type
+link_speed 6 - Speed
+link_status 7 - Status
+link_rtt 8 - Smoothed RTT To Node
+E
+cat >> "$new/cluster" << 'E'
 SPClusterDataType = "Cluster";
-_name = "Node Name";
+cluster_overview = "Cluster Overview";
+uptime_days_format = "%d days ";
+uptime_one_day_format = "1 day";
+uptime_hours_and_minutes_format = "%d:%02d";
+uptime_minutes_format = "%d minutes";
+uptime_one_minute_format = "1 minute";
+uptime_seconds_format = "%d seconds";
 no_info_found = "This system does not contain any cluster nodes. If you have any cluster nodes installed, please check that they are connected and powered on.";
 reporter_error = "There was an error while scanning for cluster nodes.";
 E
+iconv -f UTF-8 -t UTF-16 "$new/cluster" > "$to/Contents/Resources/English.lproj/Localizable.strings"
 plutil -lint "$to/Contents/Info.plist" "$to/Contents/Resources/SPProperties.plist" "$to/Contents/Resources/English.lproj/Localizable.strings"
 cksum "$to/Contents/MacOS/SPClusterReporter"
 chown -R root:wheel /Library/SystemProfiler
