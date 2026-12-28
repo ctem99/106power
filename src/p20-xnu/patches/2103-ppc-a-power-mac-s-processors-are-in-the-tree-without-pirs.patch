@@ -1,0 +1,167 @@
+The processors of a Power Mac are numbered by the property reg of their nodes.
+The nodes under /cpus in the device tree of a Power Mac have no ibm,pir. cpu_table.c counted no processor there, and
+ml_processor_register() refused the second one. A node without ibm,pir counts when its device_type is cpu; its number is the value of
+reg. The boot processor is the node whose state is running. AppleMacRISC4PE passes the same number in ml_processor_info.pir.
+
+diff --git a/osfmk/ppc/cpu.c b/osfmk/ppc/cpu.c
+index 43e2688..777152f 100644
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -414,7 +414,10 @@ cpu_table_make(
+ 	if (cpu_tree.pirs) {
+ 		cpu_pir_map = map;
+ 		cpu_pir_count = cpu_tree.pirs;
+-		__asm__ volatile("mfspr %0,1023" : "=r" (BootProcInfo.ppPIR));
++		if (BootProcInfo.pf.Available & pfPower8)
++			__asm__ volatile("mfspr %0,1023" : "=r" (BootProcInfo.ppPIR));
++		else
++			BootProcInfo.ppPIR = cpu_tree_running();
+ 		cpu_numbers = cpu_tree_number(&cpu_tree, BootProcInfo.ppPIR, cpu_first, cpu_pir_map);
+ 	}
+ 	cpu_tree_places(&cpu_tree, cpu_first, cpu_pir_map, cpu_places, cpu_numbers);
+diff --git a/osfmk/ppc/cpu_table.c b/osfmk/ppc/cpu_table.c
+index 813dbfd..438f370 100644
+--- a/osfmk/ppc/cpu_table.c
++++ b/osfmk/ppc/cpu_table.c
+@@ -4,8 +4,12 @@
+  * Firmware knows a thread by its PIR: chip, core and thread in one number, with gaps where a chip has no core.  The kernel numbers
+  * the threads itself, so that its tables have no gaps; the map leads from the one to the other.  The cores, chips and packages the
+  * threads are in have names in the tree as well, and are numbered in the same way.
++ *
++ * The device tree of a Power Mac names no PIR.  The number of a processor is the value of "reg" in its node; the boot processor is
++ * the node whose "state" is "running".
+  */
+ 
++#include <string.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <ppc/cpu_table.h>
+@@ -17,23 +21,67 @@ struct numbering {
+ 	unsigned int	top;
+ };
+ 
++/* Nonzero when the property of the node has this text */
++static int
++cpu_tree_says(DTEntry node, const char *property, const char *text)
++{
++	char			*value;
++	unsigned int	size;
++
++	return DTGetProperty(node, property, (void **)&value, &size) == kSuccess && size >= strlen(text)
++		&& strncmp(value, text, size) == 0;
++}
++
++/* The PIR of a thread, without one the value of reg; CPU_NO_NUMBER for a node that is no processor */
++static uint32_t
++cpu_tree_pir(DTEntry node)
++{
++	uint32_t		*pir;
++	unsigned int	size;
++
++	if (DTGetProperty(node, "ibm,pir", (void **)&pir, &size) != kSuccess
++	    && (!cpu_tree_says(node, "device_type", "cpu") || DTGetProperty(node, "reg", (void **)&pir, &size) != kSuccess))
++		return CPU_NO_NUMBER;
++	return size != sizeof (*pir) || *pir >= CPU_NO_NUMBER ? CPU_NO_NUMBER : *pir;
++}
++
+ static int
+ cpu_tree_thread(DTEntry node, void *with)
+ {
+ 	struct numbering	*n = with;
+-	uint32_t			*pir;
+-	unsigned int		size;
++	uint32_t			pir = cpu_tree_pir(node);
+ 
+-	if (DTGetProperty(node, "ibm,pir", (void **)&pir, &size) != kSuccess || size != sizeof (*pir) || *pir >= CPU_NO_NUMBER)
++	if (pir == CPU_NO_NUMBER)
+ 		return kSuccess;
+ 	n->threads++;
+-	if (*pir >= n->top)
+-		n->top = *pir + 1;
+-	if (n->map && *pir < n->pirs)
+-		n->map[*pir] = 0;
++	if (pir >= n->top)
++		n->top = pir + 1;
++	if (n->map && pir < n->pirs)
++		n->map[pir] = 0;
+ 	return kSuccess;
+ }
+ 
++static int
++cpu_tree_is_running(DTEntry node, void *with)
++{
++	uint32_t *running = with;
++
++	if (*running == CPU_NO_NUMBER && cpu_tree_says(node, "state", "running"))
++		*running = cpu_tree_pir(node);
++	return kSuccess;
++}
++
++unsigned int
++cpu_tree_running(void)
++{
++	uint32_t	running = CPU_NO_NUMBER;
++	DTEntry		cpus;
++
++	if (DTLookupEntry(NULL, "/cpus", &cpus) == kSuccess)
++		(void)DTEachChild(cpus, cpu_tree_is_running, &running);
++	return running == CPU_NO_NUMBER ? 0 : running;
++}
++
+ static void
+ cpu_tree_threads(struct numbering *n)
+ {
+@@ -98,7 +146,7 @@ static int
+ cpu_tree_place(DTEntry node, void *with)
+ {
+ 	const struct placing	*p = with;
+-	uint32_t				pir = cpu_tree_name(node, "ibm,pir");
++	uint32_t				pir = cpu_tree_pir(node);
+ 	unsigned int			cpu;
+ 
+ 	if (pir >= p->tree->pirs || (cpu = p->map[pir]) >= p->numbers)
+diff --git a/osfmk/ppc/cpu_table.h b/osfmk/ppc/cpu_table.h
+index a13fca8..f3393e4 100644
+--- a/osfmk/ppc/cpu_table.h
++++ b/osfmk/ppc/cpu_table.h
+@@ -10,7 +10,7 @@
+ #define CPU_NO_NUMBER	0xFFFF						/* In a map: no thread has this PIR */
+ 
+ struct cpu_tree {
+-	unsigned int	threads;						/* Nodes of /cpus that name a PIR */
++	unsigned int	threads;						/* Nodes of /cpus with a PIR, or with device_type cpu and reg */
+ 	unsigned int	pirs;							/* The largest of their PIRs, and one */
+ };
+ 
+@@ -31,6 +31,9 @@ struct cpu_place {
+ /* Reads the device tree, without memory of its own */
+ void			cpu_tree_measure(struct cpu_tree *tree);
+ 
++/* The number of the boot processor in the device tree of a Power Mac: the node whose state is running */
++unsigned int	cpu_tree_running(void);
++
+ /*
+  * Fills map, which has tree->pirs places: the boot thread is 0, the others follow in the order of their PIRs, from first on.
+  * With first 1 no number is left out.  Returns the largest number, and one.
+diff --git a/osfmk/ppc/ppc_init.c b/osfmk/ppc/ppc_init.c
+index 6e74038..dcc6030 100644
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -57,6 +57,7 @@
+ #include <kern/pms.h>
+ #include <ppc/rtclock.h>
+ #include <ppc/memory_handover.h>
++#include <ppc/cpu_table.h>
+ 
+ #include <pexpert/pexpert.h>
+ 
+@@ -150,7 +151,8 @@ ppc_init_report(void)
+ 	uint64_t			msr, pir;
+ 
+ 	__asm__ volatile("mfmsr %0" : "=r" (msr));
+-	__asm__ volatile("mfspr %0,1023" : "=r" (pir));
++	if(BootProcInfo.pf.Available & pfPower8) __asm__ volatile("mfspr %0,1023" : "=r" (pir));
++	else pir = cpu_tree_running();						/* A Power Mac's device tree names no PIR */
+ 
+ 	printf_init();										/* printf writes to bsd's message buffer too */
+ 	printf("Processor version %08X, thread 0x%llX, MSR %016llX, stack at %p\n",

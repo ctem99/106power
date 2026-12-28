@@ -1,0 +1,642 @@
+AppleMacRISC4PE for ppc64.
+- Values of the device tree are read as 32-bit words.
+- U3.h: the registers of U3, U3 Heavy and U4, which the published source lacks, from the disassembled kext of Mac OS X 10.5.8.
+- U3.cpp: three lines with undeclared variables of the ECC handler are removed. The kext of 10.5.8 compares the syndromes of U3 Heavy
+  with a table before it reports an uncorrectable error; that part is not in the published source and is missing here.
+- U3.cpp: a flag replaces thread_call_is_delayed, which the 64-bit kernel does not have.
+- MacRISC4CPU: ml_processor_info.pir holds the value of reg. The driver of the PMU is found by a notification; start waited for it
+  without a limit.
+- IOPMSlotsMacRISC4: no clampPowerOn, which the 64-bit IOService does not have.
+
+diff --git a/IOPMSlotsMacRISC4.cpp b/IOPMSlotsMacRISC4.cpp
+index 982d7f2..486c137 100644
+--- a/IOPMSlotsMacRISC4.cpp
++++ b/IOPMSlotsMacRISC4.cpp
+@@ -82,7 +82,9 @@ bool IOPMSlotsMacRISC4::start ( IOService * nub )
+ 	registerPowerDriver(this,ourPowerStates,number_of_power_states);
+ 
+ 	//	 changePowerStateTo( number_of_power_states-1);			// clamp power on
++#ifndef __LP64__			// clampPowerOn is not part of the 64-bit interface
+ 	clampPowerOn (300*USEC_PER_SEC);
++#endif
+ 
+ 	setProperty ("IOClass", "IOPMSlotsMacRISC4");
+ 
+@@ -527,10 +529,10 @@ void IOPMSlotsMacRISC4::probePCIhardware ( IOPCIDevice * PCInub, bool * canSleep
+ 		if( ( data & kPCIPowerCapabilitiesPMCVersionBitMask ) >= kMinPCIPowerCapabilitiesVersion ) {
+ 			data = PCInub->configRead16(offset + kPCIPowerCapabilitiesPMCRegisterOffset);
+ 			tempData = ( data >> kPCIPowerCapabilitiesPMCAuxCurrentOffset ) & 7;
+-			milliwatts = kPCIPowerCapabilitiesAuxCurrentTable[tempData] * powerSupplyMillivolts / kMillivoltsPerVolt;
++			milliwatts = (UInt32)(kPCIPowerCapabilitiesAuxCurrentTable[tempData] * powerSupplyMillivolts / kMillivoltsPerVolt);
+ 		}
+ 		else {	// Device does not support PMIS so assume it may require up to 20mA.
+-			milliwatts = kPCIStandardSleepCurrentNeeded * powerSupplyMillivolts / kMillivoltsPerVolt;
++			milliwatts = (UInt32)(kPCIStandardSleepCurrentNeeded * powerSupplyMillivolts / kMillivoltsPerVolt);
+ 		}
+ 	}
+ 	
+diff --git a/IOPMUSBMacRISC4.cpp b/IOPMUSBMacRISC4.cpp
+index ea78a06..f5cff99 100644
+--- a/IOPMUSBMacRISC4.cpp
++++ b/IOPMUSBMacRISC4.cpp
+@@ -58,7 +58,7 @@ bool IOPMUSBMacRISC4::start ( IOService * nub )
+ // setPowerState
+ //
+ // **********************************************************************************
+-IOReturn IOPMUSBMacRISC4::setPowerState ( long powerStateOrdinal, IOService* whatDevice)
++IOReturn IOPMUSBMacRISC4::setPowerState (unsigned long powerStateOrdinal, IOService* whatDevice)
+ {
+   return IOPMAckImplied;
+ }
+diff --git a/IOPMUSBMacRISC4.h b/IOPMUSBMacRISC4.h
+index c584e05..72c49c3 100644
+--- a/IOPMUSBMacRISC4.h
++++ b/IOPMUSBMacRISC4.h
+@@ -36,7 +36,7 @@ public:
+ 
+ private:
+ 
+-    virtual  IOReturn setPowerState ( long, IOService* );
++    virtual  IOReturn setPowerState ( unsigned long, IOService* );
+     virtual  unsigned long maxCapabilityForDomainState ( IOPMPowerFlags );
+     virtual  unsigned long powerStateForDomainState ( IOPMPowerFlags );
+     unsigned long initialPowerStateForDomainState ( IOPMPowerFlags);
+diff --git a/MacRISC4CPU.cpp b/MacRISC4CPU.cpp
+index 4df47fd..262e951 100644
+--- a/MacRISC4CPU.cpp
++++ b/MacRISC4CPU.cpp
+@@ -170,7 +170,7 @@ bool MacRISC4CPU::start(IOService *provider)
+ 		(void) waitForService (resourceMatching ("BootCPU"));
+ 
+     // Limit the number of CPUs by the cpu=# boot arg.
+-    if (PE_parse_boot_arg("cpus", &maxCPUs))
++    if (PE_parse_boot_argn("cpus", &maxCPUs, sizeof (maxCPUs)))
+     {
+         if (numCPUs > maxCPUs) numCPUs = maxCPUs;
+     }
+@@ -262,7 +262,7 @@ bool MacRISC4CPU::start(IOService *provider)
+     // Get the physical CPU number from the "reg" property.
+     tmpData = OSDynamicCast(OSData, provider->getProperty("reg"));
+     if (tmpData == 0) return false;
+-    physCPU = *(long *)tmpData->getBytesNoCopy();
++    physCPU = *(SInt32 *)tmpData->getBytesNoCopy();
+     setCPUNumber(physCPU);
+ 
+ 	if (numCPUs > 1) {
+@@ -273,7 +273,7 @@ bool MacRISC4CPU::start(IOService *provider)
+ 			IOLog ("MacRISC4CPU::start - cpu(%ld) - no soft-reset property\n", physCPU);
+ 			return false;
+ 		} else
+-			soft_reset_offset = *(long *)tmpData->getBytesNoCopy();
++			soft_reset_offset = *(SInt32 *)tmpData->getBytesNoCopy();
+ 	}
+    
+     if (bootCPU)
+@@ -289,7 +289,7 @@ bool MacRISC4CPU::start(IOService *provider)
+     // Get the l2cr value from the property list.
+     tmpData = OSDynamicCast(OSData, provider->getProperty("l2cr"));
+     if (tmpData != 0)
+-        l2crValue = *(long *)tmpData->getBytesNoCopy() & 0x7FFFFFFF;
++        l2crValue = *(SInt32 *)tmpData->getBytesNoCopy() & 0x7FFFFFFF;
+ #if defined( __ppc__ )
+     else
+         l2crValue = mfl2cr() & 0x7FFFFFFF;
+@@ -417,7 +417,9 @@ bool MacRISC4CPU::start(IOService *provider)
+ 
+     if (physCPU < numCPUs)
+     {
++        bzero(&processor_info, sizeof(processor_info));
+         processor_info.cpu_id           = (cpu_id_t)this;
++        processor_info.pir              = physCPU;		// the value of "reg", as in osfmk/ppc/cpu_table.c
+         processor_info.boot_cpu         = bootCPU;
+         processor_info.start_paddr      = 0x0100;
+         processor_info.l2cr_value       = l2crValue;
+@@ -459,12 +461,9 @@ bool MacRISC4CPU::start(IOService *provider)
+     // Finds PMU so in quiesce we can put the machine to sleep.
+     // I can not put these calls there because quiesce runs in interrupt
+     // context and waitForService may block.
+-	if (!pmu) {
+-
+-		service = waitForService(resourceMatching("IOPMU"));
+-		if (service) 
+-			if (!(pmu = OSDynamicCast (IOService, service->getProperty("IOPMU")))) return false;
+-	}
++	// The PMU is needed for sleep only. A wait at this place does not end on a machine without a PMU driver.
++	if (!pmu)
++		addMatchingNotification(gIOPublishNotification, resourceMatching("IOPMU"), sPMUPublished, this);
+ 
+ 	// Some systems require special handling of Ultra-ATA at sleep.
+ 	// Call UniN to prepare for that, if necessary
+@@ -477,6 +476,12 @@ bool MacRISC4CPU::start(IOService *provider)
+     return true;
+ }
+ 
++bool MacRISC4CPU::sPMUPublished(void *target, void * /*refCon*/, IOService *resources, IONotifier * /*notifier*/)
++{
++	((MacRISC4CPU *)target)->pmu = OSDynamicCast (IOService, resources->getProperty("IOPMU"));
++	return true;
++}
++
+ /* initCPU - not called at interrupt context but must not block */
+ void MacRISC4CPU::initCPU(bool boot)
+ {
+@@ -533,8 +538,9 @@ void MacRISC4CPU::initCPU(bool boot)
+     } 
+ 	
+ 	// [5376988] - MPIC is no longer automatically setting priority to 0 so now must do this in all cases, not just non-boot case
+-	long priority = 0;
+-	mpic->callPlatformFunction(mpic_setCurrentTaskPriority, false, (void *)&priority, 0, 0, 0);
++	SInt32 priority = 0;
++	// Of this CPU only: another one may not have its interrupt handler yet
++	mpic->callPlatformFunction(mpic_setCurrentTaskPriority, false, (void *)&priority, (void *)(uintptr_t)(getCPUNumber() + 1), 0, 0);
+   
+     setCPUState(kIOCPUStateRunning);
+ 		
+@@ -601,7 +607,7 @@ void MacRISC4CPU::quiesceCPU(void)
+ /* startCPU - not called at interrupt context */
+ kern_return_t MacRISC4CPU::startCPU(vm_offset_t /*start_paddr*/, vm_offset_t /*arg_paddr*/)
+ {
+-    long            gpioOffset = soft_reset_offset;
++    UInt32          gpioOffset = soft_reset_offset;		// read as UInt32 by KeyLargo
+     unsigned long   strobe_value;
+ 
+ 	//kprintf("MacRISC4CPU::startCPU(%ld) - entered\n", getCPUNumber());
+@@ -793,7 +799,7 @@ void MacRISC4CPU::enableCPUTimeBase(bool enable)
+ 	
+ 		// read the byte register -- requires 7 bit slave address
+ 		sevenBitAddr = gTimeBaseParams->i2c_addr >> 1;
+-		if (kIOReturnSuccess == gI2CDriver->callPlatformFunction (i2c_readI2CBus, false, (void *)(UInt32)sevenBitAddr, (void *) (UInt32)gTimeBaseParams->i2c_subaddr, (void *)(UInt32)&buf, (void *)1)) {
++		if (kIOReturnSuccess == gI2CDriver->callPlatformFunction (i2c_readI2CBus, false, (void *)(UInt32)sevenBitAddr, (void *) (UInt32)gTimeBaseParams->i2c_subaddr, (void *)&buf, (void *)1)) {
+ 			// apply mask and value
+ 			tmp = enable ? gTimeBaseParams->enable_value : gTimeBaseParams->disable_value; 
+ 			buf = (buf & ~gTimeBaseParams->mask) | (tmp & gTimeBaseParams->mask);
+@@ -802,7 +808,7 @@ void MacRISC4CPU::enableCPUTimeBase(bool enable)
+ 			gI2CDriver->callPlatformFunction (i2c_setStandardSubMode, false, (void *)0,(void *) 0, (void *)0, (void *)0);
+ 
+ 			// Issue write for enable/disable
+-			gI2CDriver->callPlatformFunction (i2c_writeI2CBus, false, (void *)(UInt32)sevenBitAddr,(void *) (UInt32)gTimeBaseParams->i2c_subaddr, (void *)(UInt32)& buf, (void *)1);
++			gI2CDriver->callPlatformFunction (i2c_writeI2CBus, false, (void *)(UInt32)sevenBitAddr,(void *) (UInt32)gTimeBaseParams->i2c_subaddr, (void *)&buf, (void *)1);
+ 		} else {
+ 			kprintf ("MacRISC4CPU::enableCPUTimeBase - I2C read failed\n");
+ 			return;
+diff --git a/MacRISC4CPU.h b/MacRISC4CPU.h
+index 92bd61b..a94f29c 100644
+--- a/MacRISC4CPU.h
++++ b/MacRISC4CPU.h
+@@ -81,6 +81,7 @@ private:
+ 
+ 	static	void		sIPIHandler( OSObject* self, void* refCon, IOService* nub, int source );
+ 	virtual	void		ipiHandler(void *refCon, void *nub, int source);
++	static	bool		sPMUPublished(void *target, void *refCon, IOService *resources, IONotifier *notifier);
+ 
+     // callPlatformFunction symbols
+     const OSSymbol 		*mpic_dispatchIPI;
+diff --git a/MacRISC4PE.cpp b/MacRISC4PE.cpp
+index d8d010e..437bcfb 100644
+--- a/MacRISC4PE.cpp
++++ b/MacRISC4PE.cpp
+@@ -110,7 +110,7 @@ bool MacRISC4PE::start(IOService *provider)
+ 		kprintf ("MacRISC4PE::start - no clock-frequency property\n");
+ 		return false;
+ 	}
+-    macRISC4Speed[0] = *(unsigned long *)tmpData->getBytesNoCopy();
++    macRISC4Speed[0] = *(UInt32 *)tmpData->getBytesNoCopy();
+ 
+ 	spuNeedsRamFix = true;		// Assume we don't have the latest SPU
+ 	
+@@ -127,7 +127,7 @@ bool MacRISC4PE::start(IOService *provider)
+ 		minSPUVersion = 0x111f1;		// 1.1.1f1
+ 		spuVersionData = OSDynamicCast (OSData, spuRegEntry->getProperty ("version"));
+ 		if (spuVersionData) {
+-			currentSPUVersion = ((unsigned long *)spuVersionData->getBytesNoCopy())[0];
++			currentSPUVersion = ((UInt32 *)spuVersionData->getBytesNoCopy())[0];
+ 		
+ 			// Convert versions into numerically compareable values
+ 			if ((kDevelopmentPhase == (currentSPUVersion & ~kProjectPhaseMask)) ||  
+@@ -159,7 +159,7 @@ bool MacRISC4PE::start(IOService *provider)
+ 		uniNRegEntry = provider->childFromPath("u3", gIODTPlane);
+ 		if ((uniNRegEntry) && (tmpData = OSDynamicCast(OSData, uniNRegEntry->getProperty("device-rev"))))
+ 		{
+-			uniNVersion = ((unsigned long *)tmpData->getBytesNoCopy())[0];
++			uniNVersion = ((UInt32 *)tmpData->getBytesNoCopy())[0];
+ 
+ 		// Count the CPUs
+ 		aCPURegEntry = fromPath ("/cpus/@1", gIODTPlane);
+@@ -203,7 +203,7 @@ bool MacRISC4PE::start(IOService *provider)
+ 	if (powerMgtEntry) {
+ 		tmpData  = OSDynamicCast(OSData, powerMgtEntry->getProperty ("prim-info"));
+ 		if (tmpData != 0) {
+-			primInfo = (unsigned long *)tmpData->getBytesNoCopy();
++			primInfo = (UInt32 *)tmpData->getBytesNoCopy();
+ 			if (primInfo != 0) {
+ 				_pePMFeatures            = primInfo[3];
+ 				_pePrivPMFeatures        = primInfo[4];
+@@ -266,7 +266,7 @@ bool MacRISC4PE::start(IOService *provider)
+ 		// yes, sizeof( "IOPlatformFunctionNub" ), not "strlen()", because we want the \0 at the end for the C string termination
+ 		strncpy(tmpName, "IOPlatformFunctionNub", sizeof( "IOPlatformFunctionNub" ));
+ 		nameValueSymbol = OSSymbol::withCString(tmpName);
+-		nameValueData = OSData::withBytes(tmpName, strlen(tmpName)+1);
++		nameValueData = OSData::withBytes(tmpName, (unsigned) strlen(tmpName)+1);
+ 		platFuncDict->setObject ("name", nameValueData);
+ 		platFuncDict->setObject ("compatible", nameValueData);
+ 
+@@ -317,14 +317,14 @@ bool MacRISC4PE::start(IOService *provider)
+ 		platformPluginName = platformPluginNameString->getCStringNoCopy();
+ 		}
+ 
+-	platformPluginNameData = OSData::withBytes( platformPluginName, strlen( platformPluginName ) + 1 );
++	platformPluginNameData = OSData::withBytes( platformPluginName, (unsigned) strlen( platformPluginName ) + 1 );
+ 
+ 	if ( ( pluginDict = OSDictionary::withCapacity( 3 ) ) == NULL )
+ 		return( false );
+ 
+ 	const char*						ioPlatformPluginString = "IOPlatformPlugin";
+ 
+-	nameValueData = OSData::withBytes( ioPlatformPluginString, strlen( ioPlatformPluginString ) + 1 );
++	nameValueData = OSData::withBytes( ioPlatformPluginString, (unsigned) strlen( ioPlatformPluginString ) + 1 );
+ 
+ 	modelString = OSString::withCString( provider_name );
+ 
+@@ -757,7 +757,7 @@ void MacRISC4PE::PMInstantiatePowerDomains ( void )
+         return;
+     }
+ 
+-    if (PE_parse_boot_arg("hib", &hibEnable) && hibEnable)
++    if (PE_parse_boot_argn("hib", &hibEnable, sizeof (hibEnable)) && hibEnable)
+     {
+         root->publishFeature(kIOHibernateFeatureKey);
+     }
+diff --git a/MacRISC4PE.h b/MacRISC4PE.h
+index fc60bd4..784ed74 100644
+--- a/MacRISC4PE.h
++++ b/MacRISC4PE.h
+@@ -56,7 +56,7 @@ class MacRISC4PE : public ApplePlatformExpert
+   
+ private:
+     const char 				*provider_name;
+-    unsigned long			uniNVersion;
++    UInt32				uniNVersion;
+ 	MacRISC4CPU				*macRISC4CPU;
+ 	AppleU3					*uniN;
+     class IOPMSlotsMacRISC4	*slotsMacRISC4;
+diff --git a/U3.cpp b/U3.cpp
+index 7966af6..5702beb 100644
+--- a/U3.cpp
++++ b/U3.cpp
+@@ -193,19 +193,19 @@ IOReturn AppleU3::callPlatformFunction(const OSSymbol *functionName, bool waitFo
+     if (functionName == symsafeReadRegUInt32)
+     {
+         UInt32 *returnval = (UInt32 *)param2;
+-        *returnval = safeReadRegUInt32((UInt32)param1);
++        *returnval = safeReadRegUInt32((UInt32)(uintptr_t)param1);
+         return kIOReturnSuccess;
+     }
+ 	
+     if (functionName == symsafeWriteRegUInt32)
+     {
+-        safeWriteRegUInt32((UInt32)param1, (UInt32)param2, (UInt32)param3);
++        safeWriteRegUInt32((UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3);
+         return kIOReturnSuccess;
+     }
+ 
+     if (functionName == symUniNSetPowerState)
+     {
+-        uniNSetPowerState((UInt32)param1);
++        uniNSetPowerState((UInt32)(uintptr_t)param1);
+         return kIOReturnSuccess;
+     }
+ 	
+@@ -222,7 +222,7 @@ IOReturn AppleU3::callPlatformFunction(const OSSymbol *functionName, bool waitFo
+ 	}
+ 	
+     if (functionName == symSetHTLinkFrequency) {
+-		if (setHTLinkFrequency ((UInt32)param1))
++		if (setHTLinkFrequency ((UInt32)(uintptr_t)param1))
+ 			return kIOReturnSuccess;
+ 		return kIOReturnError;
+ 	}
+@@ -234,7 +234,7 @@ IOReturn AppleU3::callPlatformFunction(const OSSymbol *functionName, bool waitFo
+ 	}
+ 	
+     if (functionName == symSetHTLinkWidth) {
+-		if (setHTLinkWidth ((UInt32)param1, (UInt32)param2))
++		if (setHTLinkWidth ((UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2))
+ 			return kIOReturnSuccess;
+ 		return kIOReturnError;
+ 	}
+@@ -246,7 +246,7 @@ IOReturn AppleU3::callPlatformFunction(const OSSymbol *functionName, bool waitFo
+         
+     if (functionName == symreadUniNReg) {
+                 UInt32 *returnval = (UInt32 *)param2;
+-                *returnval = readUniNReg((UInt32)param1);
++                *returnval = readUniNReg((UInt32)(uintptr_t)param1);
+                 return kIOReturnSuccess;
+     }
+     
+@@ -335,7 +335,7 @@ void AppleU3::safeWriteRegUInt32(UInt32 offset, UInt32 mask, UInt32 data)
+ 	if ( mutex  != NULL )
+ 		intState = IOSimpleLockLockDisableInterrupt(mutex);
+ 
+-	if (mask == ~0UL)	// Just write out the data
++	if (mask == 0xFFFFFFFFU)	// Just write out the data
+ 		currentReg = data;
+ 	else {
+ 		// read, modify then write the data
+@@ -357,8 +357,6 @@ void AppleU3::safeWriteRegUInt32(UInt32 offset, UInt32 mask, UInt32 data)
+ // **********************************************************************************
+ void AppleU3::uniNSetPowerState (UInt32 state)
+ {
+-	UInt32 data;
+-
+ 	if (state == kUniNNormal)		// start and wake
+ 	{		
+ 		// Set MPIC interrupt enable bits in U3 toggle register, but only if MPIC is present
+@@ -369,17 +367,17 @@ void AppleU3::uniNSetPowerState (UInt32 state)
+ 				kU3MPICEnableOutputs);
+ 
+ 		// Set the running state for HWInit.
+-		safeWriteRegUInt32(kUniNHWInitState, ~0UL, kUniNHWInitStateRunning);
++		safeWriteRegUInt32(kUniNHWInitState, 0xFFFFFFFFU, kUniNHWInitStateRunning);
+ 
+-		safeWriteRegUInt32(kU3DARTCntlRegister, ~0UL, saveDARTCntl);
++		safeWriteRegUInt32(kU3DARTCntlRegister, 0xFFFFFFFFU, saveDARTCntl);
+ 
+ 		// ClockControl moved (and is saved by the SPU), and VSPSoftReset no longer exists, so
+ 		// don't touch them on Kodiak machines.
+ 
+ 		if (!IS_U4(uniNVersion))
+ 		{
+-			safeWriteRegUInt32(kU3PMClockControl, ~0UL, saveClockCntl);
+-			safeWriteRegUInt32(kUniNVSPSoftReset, ~0UL, saveVSPSoftReset);
++			safeWriteRegUInt32(kU3PMClockControl, 0xFFFFFFFFU, saveClockCntl);
++			safeWriteRegUInt32(kUniNVSPSoftReset, 0xFFFFFFFFU, saveVSPSoftReset);
+ 		}
+ 	}
+ 	else if (state == kUniNIdle2)
+@@ -402,7 +400,7 @@ void AppleU3::uniNSetPowerState (UInt32 state)
+ 			spu->callPlatformFunction (symSetSPUSleep, false, (void *)false, (void *)0, (void *)0, (void *)0);
+ 			
+ 		// Set the sleeping state for HWInit.  This tells OF we were sleeping
+-		safeWriteRegUInt32(kUniNHWInitState, ~0UL, kUniNHWInitStateSleeping);
++		safeWriteRegUInt32(kUniNHWInitState, 0xFFFFFFFFU, kUniNHWInitStateSleeping);
+ 	
+ 		// Clear MPIC interrupt output enable bit in U3 toggle register, but only if MPIC is present
+ 		if (mpicRegEntry)
+@@ -438,8 +436,8 @@ bool AppleU3::performFunction(const IOPlatformFunction *func, void *cpfParam1,
+ 	bool						ret;
+ 	IOPlatformFunctionIterator 	*iter;
+ 	UInt32 						offset, value, valueLen, mask, maskLen, data = 0, writeLen, 
+-									cmd, cmdLen, result, pHandle, lastCmd = 0,
+-									param1, param2, param3, param4, param5, 
++									cmd, cmdLen, result, pHandle, lastCmd = 0;
++	uintptr_t						param1, param2, param3, param4, param5, 
+ 									param6, param7, param8, param9, param10;
+ 
+ 	IOPCIDevice					*nub = NULL;
+@@ -471,9 +469,9 @@ bool AppleU3::performFunction(const IOPlatformFunction *func, void *cpfParam1,
+ 			// Examine the command - not all commands are supported
+ 			switch (cmd) {
+ 				case kCommandWriteReg32:
+-					offset = param1;
+-					value = param2;
+-					mask  = param3;
++					offset = (UInt32)param1;
++					value = (UInt32)param2;
++					mask  = (UInt32)param3;
+ 		// XXX This code is wrong  - it should just call safeWriteRegUInt32(offset, mask, value)
+ 		// XXX see also kCommandRMWConfig
+ 					// If mask isn't all ones, read data and mask it
+@@ -491,8 +489,8 @@ bool AppleU3::performFunction(const IOPlatformFunction *func, void *cpfParam1,
+ 		
+ 				// Currently only handle config reads of 4 bytes or less
+ 				case kCommandReadConfig:
+-					offset = param1;
+-					valueLen = param2;
++					offset = (UInt32)param1;
++					valueLen = (UInt32)param2;
+ 					
+ 					if (valueLen != 4) {
+ 						IOLog ("AppleU3::performFunction config reads cannot handle anything other than 4 bytes, found length %ld\n", valueLen);
+@@ -527,10 +525,10 @@ bool AppleU3::performFunction(const IOPlatformFunction *func, void *cpfParam1,
+ 						ret = false;
+ 					}
+ 					
+-					offset = param1;
+-					maskLen = param2;
+-					valueLen = param3;
+-					writeLen = param4;
++					offset = (UInt32)param1;
++					maskLen = (UInt32)param2;
++					valueLen = (UInt32)param3;
++					writeLen = (UInt32)param4;
+ 	
+ 					if (writeLen != 4) {
+ 						IOLog ("AppleU3::performFunction config read/modify/write cannot handle anything other than 4 bytes, found length %ld\n", writeLen);
+@@ -660,7 +658,7 @@ bool AppleU3::setHTLinkFrequency (UInt32 newFreq)
+ 	// Read current 32-bit value
+ 	freq = safeReadRegUInt32 (kU3HTLinkFreqRegister);
+ 	freq = (freq & 0xFFFFF0FF) | (newFreq << 8);
+-	safeWriteRegUInt32 (kU3HTLinkFreqRegister, ~0UL, freq);
++	safeWriteRegUInt32 (kU3HTLinkFreqRegister, 0xFFFFFFFFU, freq);
+ 	
+ 	return true;
+ }
+@@ -684,7 +682,7 @@ bool AppleU3::setHTLinkWidth (UInt32 newLinkOutWidth, UInt32 newLinkInWidth)
+ 
+ 	width = safeReadRegUInt32 (kU3HTLinkConfigRegister);
+ 	width = (width & 0x88FFFFFF) | (newLinkOutWidth << 28) | (newLinkInWidth << 24);
+-	safeWriteRegUInt32 (kU3HTLinkConfigRegister, ~0UL, width);
++	safeWriteRegUInt32 (kU3HTLinkConfigRegister, 0xFFFFFFFFU, width);
+ 	
+ 	return true;
+ }	
+@@ -697,7 +695,7 @@ void AppleU3::u3APIPhyDisableProcessor1 ( void )
+ {
+ 
+ 
+-	safeWriteRegUInt32 (kU3APIPhyConfigRegister1, ~0UL, 0);		// еее not correct for dual-core (but not fatal)
++	safeWriteRegUInt32 (kU3APIPhyConfigRegister1, 0xFFFFFFFFU, 0);		// еее not correct for dual-core (but not fatal)
+ 	return;
+ }
+ 
+@@ -750,9 +748,9 @@ IOReturn AppleU3::installChipFaultHandler ( IOService * provider )
+ 
+ 	// Mask all chip fault sources.  Bits that we want unmasked will be handled separately.
+ 	if ( IS_U4(uniNVersion) )
+-		safeWriteRegUInt32 ( kU4APIMask1Register, ~0UL, 0 );
++		safeWriteRegUInt32 ( kU4APIMask1Register, 0xFFFFFFFFU, 0 );
+ 	else
+-		safeWriteRegUInt32 ( kU3ChipFaultMaskRegister, ~0UL, 0 );
++		safeWriteRegUInt32 ( kU3ChipFaultMaskRegister, 0xFFFFFFFFU, 0 );
+ 
+ 	// register for notifications
+ 	return callPlatformFunction(symChipFaultFunc, TRUE,
+@@ -809,12 +807,12 @@ char	errstr[128];
+ 	if ( IS_U4(me->uniNVersion) )
+ 	{
+ 		savedMaskRegister = me->safeReadRegUInt32( kU4APIMask1Register );
+-		me->safeWriteRegUInt32 ( kU4APIMask1Register, ~0UL, 0 );
++		me->safeWriteRegUInt32 ( kU4APIMask1Register, 0xFFFFFFFFU, 0 );
+ 	}
+ 	else
+ 	{
+ 		savedMaskRegister = me->safeReadRegUInt32( kU3ChipFaultMaskRegister );
+-		me->safeWriteRegUInt32 ( kU3ChipFaultMaskRegister, ~0UL, 0 );
++		me->safeWriteRegUInt32 ( kU3ChipFaultMaskRegister, 0xFFFFFFFFU, 0 );
+ 	}
+ 
+ 	// read the APIEXCP register to find out the source of this event. 
+@@ -914,7 +912,7 @@ char	errstr[128];
+ 	// if this is U3 Heavy, Check for ECC errors
+ 	if ( IS_U3_HEAVY(me->uniNVersion) && (apiexcp & (kU3API_ECC_UE_H | kU3API_ECC_UE_L | kU3API_ECC_CE_H | kU3API_ECC_CE_L)) )
+ 	{
+-	UInt32	activeUEbits, activeCEbits, CEbitsToCheck = 0;
++	UInt32	activeUEbits, activeCEbits;
+ 
+ 		// interrogate U3 ECC registers
+ 		//
+@@ -930,10 +928,6 @@ char	errstr[128];
+ 		// grab the uncorrectable and correctable ECC bit settings
+ 		activeUEbits  = apiexcp & (kU3API_ECC_UE_H | kU3API_ECC_UE_L);
+ 		activeCEbits  = apiexcp & (kU3API_ECC_CE_H | kU3API_ECC_CE_L);
+-		// retrieve the upper/lower syndrome values
+-		syndromes     = mesr &  kU3MESR_ECC_SYNDROMES_mask;
+-		upperSyndrome = ( syndromes >> 8 ) & kU3MESR_ECC_SYNDROME_mask;
+-		lowerSyndrome =   syndromes        & kU3MESR_ECC_SYNDROME_mask;
+ 
+ 		// Check for uncorrectable errors
+ 		if ( activeUEbits & ( kU3API_ECC_UE_H | kU3API_ECC_UE_L ) )		// if EITHER the upper or lower uncorrectable error is indicated
+@@ -990,7 +984,7 @@ char	errstr[128];
+ 			IOSimpleLockUnlock( me->dimmLock );
+ 
+ 			// schedule a notification thread callout (if not already scheduled)
+-			if (thread_call_is_delayed( me->eccErrorCallout, NULL ) == FALSE)
++			if (OSCompareAndSwap( 0, 1, &me->eccCalloutPending ))
+ 			{
+ 			AbsoluteTime deadline;
+ 			
+@@ -1042,7 +1036,7 @@ char	errstr[128];
+ 		IOSimpleLockUnlock( me->dimmLock );
+ 
+ 		// schedule a notification thread callout (if not already scheduled)
+-		if (thread_call_is_delayed( me->eccErrorCallout, NULL ) == FALSE)
++		if (OSCompareAndSwap( 0, 1, &me->eccCalloutPending ))
+ 		{
+ 			AbsoluteTime deadline;
+ 			clock_interval_to_deadline( kU3ECCNotificationIntervalMS, kMillisecondScale, &deadline );
+@@ -1050,8 +1044,6 @@ char	errstr[128];
+ 		}
+ 	}
+ 
+-DART_CASCADE_SKIP:
+-
+ 	// Restore mask register.
+ 	if ( IS_U4(me->uniNVersion) )
+ 		me->safeWriteRegUInt32 ( kU4APIMask1Register, savedMaskRegister, savedMaskRegister );
+@@ -1085,6 +1077,8 @@ void AppleU3::sDispatchECCNotifier( void *self, void *refcon )
+ 
+ void AppleU3::eccNotifier( void * refcon )
+ {
++	OSCompareAndSwap( 1, 0, &eccCalloutPending );
++
+ 	UInt32 slot;
+ 	UInt32 * dimmErrorCounts;
+ 	u3_parity_error_msg_t msg;
+diff --git a/U3.h b/U3.h
+index 409fa0b..a505d15 100644
+--- a/U3.h
++++ b/U3.h
+@@ -38,6 +38,85 @@
+ #include "IOPlatformFunction.h"
+ 
+ 
++/*
++ * Registers of U3, U3 Heavy and U4. The published source contains no header with them. Offsets and bits: AppleMacRISC4PE 2.0.4d9 of
++ * Mac OS X 10.5.8, the functions of U3.cpp disassembled; the U3 registers in U3.h of AppleMacRISC4PE-102.2.1 have the same values.
++ */
++#define kUniNVersion				0x0000
++#define kUniNVersion3				0x0030		// U3
++#define kUniNRevision3_2_1			0x0032		// U3 2.1
++#define IS_U3_HEAVY(v)				(((v) & 0xFC) == 0x34)
++#define IS_U4(v)					(((v) & 0xF0) == 0x40)
++
++// states of uniNSetPowerState
++#define kUniNNormal					0
++#define kUniNIdle2					1
++#define kUniNSleep					2
++#define kUniNSave					3
++
++#define kUniNVSPSoftReset			0x0010
++#define kUniNHWInitState			0x0070
++#define kUniNHWInitStateSleeping	0x01
++#define kUniNHWInitStateRunning		0x02
++#define kU3ToggleRegister			0x00E0
++#define kU3MPICReset				0x02
++#define kU3MPICEnableOutputs		0x04
++#define kU3PMClockControl			0x0F00
++#define kU3APIPhyConfigRegister1	0x23030
++#define kU3DARTCntlRegister			0x33000
++#define kU3HTLinkConfigRegister		0x70110
++#define kU3HTLinkFreqRegister		0x70120
++
++// chip fault: sources and masks
++#define kU3APIExceptionRegister		0x30060
++#define kU3ChipFaultMaskRegister	0x30100
++#define kU3API_DARTExcp				0x80000000
++#define kU3API_ECC_CE_H				0x00800000
++#define kU3API_ECC_UE_H				0x00400000
++#define kU3API_ECC_CE_L				0x00200000
++#define kU3API_ECC_UE_L				0x00100000
++#define kU4APIExceptionRegister		0x300A0
++#define kU4APIMask1Register			0x300C0
++#define kU4API_DARTExcp				0x80000000
++#define kU4API_ECC_UEExcp			0x00400000
++#define kU4API_ECC_CEExcp			0x00200000
++
++#define kU3DARTExceptionRegister	0x33010
++#define kU3DARTExcpRQSRCMask		0x00000008
++#define kU3DARTExcpRQOPMask			0x00000004
++#define kU3DARTExcpXBEMask			0x00000002
++#define kU3DARTExcpXEEMask			0x00000001
++#define kU3DARTExcpLogAdrsMask		0xFFFFF000
++#define kU3DARTExcpLogAdrsShift		12
++#define kU4DARTExceptionRegister	0x33030
++#define kU4DARTExcpRQSRCMask		0x80000000
++#define kU4DARTExcpLogAdrsMask		0x7FFFFFF0
++#define kU4DARTExcpLogAdrsShift		4
++#define kU4DARTExcpRQOPMask			0x00000008
++#define kU4DARTExcpXCDMask			0x00000007
++
++// ECC memory. The binary combines the masks of kU3MemCheckCtrlRegister and of kU4MemCheckCtrlRegister; the order of their bits is unverified
++#define kU3MemCheckCtrlRegister		0x2440
++#define kU3MCCR_ECC_EN				0x80000000
++#define kU3MCCR_ECC_UE_MASK_H		0x08000000
++#define kU3MCCR_ECC_CE_MASK_H		0x04000000
++#define kU3MCCR_ECC_UE_MASK_L		0x02000000
++#define kU3MCCR_ECC_CE_MASK_L		0x01000000
++#define kU3MemErrorAddressRegister	0x2460
++#define kU3MEAR_RNK_A_mask			0x38000000
++#define kU3MEAR_RNK_A_shift			27
++#define kU3MemErrorSyndromeRegister	0x2470
++#define kU3MESR_ECC_SYNDROMES_mask	0xFFFF
++#define kU3MESR_ECC_SYNDROME_mask	0xFF
++#define kU4MemCheckCtrlRegister		0x2440
++#define kU4MCCR_ECC_UE_MASK			0x02000000
++#define kU4MCCR_ECC_CE_MASK			0x01000000
++#define kU4MemErrorAddressRegister1	0x2460
++#define kU4MemErrorAddressRegister2	0x2470
++#define kU4MEAR_RK_mask				0xE0000000
++#define kU4MEAR_RK_shift			29
++#define kU4MemErrorSyndromeRegister	0x2480
++
+ #define kIOPCICacheLineSize 	"IOPCICacheLineSize"
+ #define kIOPCITimerLatency		"IOPCITimerLatency"
+ #define kAAPLSuspendablePorts	"AAPL,SuspendablePorts"
+@@ -130,6 +209,7 @@ private:
+ 
+ 	// thread callout for servicing ecc errors without blocking the workloop
+ 	thread_call_t				eccErrorCallout;
++	volatile UInt32				eccCalloutPending;	// 1 from the scheduling of eccErrorCallout to its start
+ 
+ 	// this array holds DIMM slot names if ECC is enabled
+ 	UInt32						dimmCount;
