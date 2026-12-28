@@ -96,7 +96,7 @@ translated at that moment. Signals, 32-bit x86 programs and programs for Mac OS 
 
 ## Status
 
-State of 26 December 2026. All results come from QEMU. No part has been run on the S822.
+State of 29 December 2026. All results come from QEMU. No part has been run on the S822.
 
 | Part | State | Result |
 |---|---|---|
@@ -129,6 +129,7 @@ State of 26 December 2026. All results come from QEMU. No part has been run on t
 | 64-bit kernel | Shown | xnu-1504.15.3 for 64-bit PowerPC runs Leopard's desktop from its disk with 16 GB. Software draws the picture, since Apple's 32-bit graphics drivers do not load in this kernel |
 | Memory of the 64-bit kernel | Shown | On emulated machines with 4 to 128 GiB a program writes and reads back 3 to 6 GiB without an error, also with the memory of a second chip at 32 TiB. Leopard's desktop runs with 1 TiB, most of it unused |
 | Threads of the 64-bit kernel | Shown | Leopard runs on 2 processors with 16 threads in total. System Profiler counts processors, cores and threads separately |
+| Programs in little-endian byte order | Shown | The 64-bit kernel runs each thread of a program in big-endian or little-endian order, and a thread changes its order by itself. A static little-endian program for 64-bit PowerPC runs in Leopard. A static x86-64 program without SSE, translated to POWER8 code, runs there in either order and gives the same output. Shown in QEMU, not on a real POWER8 |
 | File systems of the 64-bit kernel | Shown | Leopard reads and writes HFS+, FAT and NTFS disks, mounts audio CDs, attaches disk images, and mounts Windows shares and WebDAV folders. An NTFS disk is mounted read-only until it is mounted again for writing. The shares came from servers in the guest itself |
 | PPP on the 64-bit kernel | Shown | Leopard connects over pseudo terminals, and to a second emulated machine over PPPoE, L2TP without IPsec and PPTP with encryption. Neither machine needs a graphics device for it. No modem and no provider was called |
 | OpenGL driver of the project for the Radeon 9700 | Shown | A 64-bit program draws through Mesa in Leopard on the emulated G5 machine. Not in use on `powernv8` |
