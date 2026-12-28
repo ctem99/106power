@@ -1,7 +1,7 @@
 /* The part Cluster of System Profiler for Mac OS X 10.5.8, below Hardware: an overview of the cluster this machine is in and an entry for each of its
  * nodes. The figures come from the service powerclusterd (src/p39-cluster), which has asked each node for its own; this program only lays them out.
  * Without settings of a cluster the report's list is empty, and System Profiler shows the sentence no_info_found of the bundle, as it does for SAS or
- * Serial-ATA on a machine without them. Without the list, as when the service does not answer, it shows reporter_error. src/p36-leopard/levels.sh
+ * Serial-ATA on a machine without them. After an exception, raised when the service does not answer, it shows reporter_error. src/p36-leopard/levels.sh
  * makes the bundle, with the names and places of the lines. */
 #import <Foundation/Foundation.h>
 #include <sys/socket.h>
@@ -216,10 +216,8 @@ static NSDictionary *node(NSDictionary *n, NSMutableDictionary *lines)
     [items removeAllObjects];
     if (![settings objectForKey:@"ClusterName"]) return report;
     cluster = askService();
-    if (![(nodes = [cluster objectForKey:@"Nodes"]) count]) {
-        [report removeObjectForKey:@"_items"];
-        return report;
-    }
+    if (![(nodes = [cluster objectForKey:@"Nodes"]) count])
+        [NSException raise:NSGenericException format:@"%@", [cluster objectForKey:@"Problem"] ? [cluster objectForKey:@"Problem"] : @"the service powerclusterd does not answer"];
     lines = [NSMutableDictionary dictionaryWithDictionary:[report objectForKey:@"_properties"]];
     [items addObject:overview(cluster, nodes)];
     all = [nodes objectEnumerator];
