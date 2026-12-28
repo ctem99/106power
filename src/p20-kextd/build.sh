@@ -2,15 +2,16 @@
 # Builds the programs that load kernel extensions for Mac OS X 10.5.8 on the 64-bit kernel: kextd, kextload, kextunload and
 # kextstat of kext_tools-180.2.1, with the kext library of IOKitUser-514.16.50 linked in, 32-bit PowerPC, for 10.5.
 # Mac OS X 10.5.8's own (kext_tools-117.4) ask the kernel by kmod_control(), which xnu-1504 answers with "not supported", and
-# judge an extension by the processor they run on, not by the kernel. With them come the programs of two lists of System Profiler:
-# the Extensions list, SPExtensionsReporter.m, on the same library, the Hardware list, SPHardwareReporter.m, and the part Cluster, SPClusterReporter.m.
+# judge an extension by the processor they run on, not by the kernel. With them come the programs of parts of System Profiler:
+# the Extensions list, SPExtensionsReporter.m, on the same library, and those of an IBM machine, on opaltree.h: Hardware (SPHardwareReporter.m), Memory
+# (SPMemorySlotsReporter.m), Cluster, Firmware, Vital Product Data, Sensors and Accelerators (SP<name>Reporter.m).
 #
 # The sources are read from the archive of Apple's published source and changed by patches/ in order; compat.c holds what
 # the library asks for and 10.5 has not.
 #
 # Usage: src/p20-kextd/build.sh <folder>
 #   The programs are in <folder>/bin, the changed sources in <folder>/src. A folder made from the same sources is left as it is.
-# Exits 0 when all six are there, 1 when a step fails, 2 on usage.
+# Exits 0 when all are there, 1 when a step fails, 2 on usage.
 set -euo pipefail
 
 [ $# -eq 1 ] || { sed -n 's/^# Usage: /usage: /p' "$0" >&2; exit 2; }
@@ -23,7 +24,7 @@ kit=$main/work/p2-kextbuild
 sdk=$kit/sdk/10A190 libs=$main/work/p36/MacOSX10.5.sdk gcc=$kit/gcc/usr/libexec/gcc
 fail() { echo "p20-kextd: $*" >&2; exit 1; }
 
-sum=$(cat "$here/build.sh" "$here"/*.[cm] "$here"/patches/*.patch | shasum -a 256 | cut -c1-64)
+sum=$(cat "$here/build.sh" "$here"/*.[chm] "$here"/patches/*.patch | shasum -a 256 | cut -c1-64)
 mkdir -p "$1"; out=$(cd "$1" && pwd)
 [ "$(cat "$out/stamp" 2>/dev/null)" != "$sum" ] || exit 0
 for d in "$sdk" "$libs" "$gcc" "$kit/ld64/ld64" "$darwin"; do [ -e "$d" ] || fail "$d is not there"; done
@@ -87,7 +88,8 @@ link kextd crt1.10.5.o "${daemon[@]}"
 link kextload crt1.10.5.o kextload_main.o
 link kextunload crt1.10.5.o kextunload_main.o
 link kextstat crt1.10.5.o kextstat_main.o
-for r in SPExtensionsReporter SPHardwareReporter SPClusterReporter; do
+for r in SPExtensionsReporter SPHardwareReporter SPMemorySlotsReporter SPClusterReporter SPFirmwareReporter SPVitalProductDataReporter SPSensorsReporter \
+  SPAcceleratorsReporter; do
   compile "$here/$r.m" $r.o
   link $r bundle1.o -bundle -exported_symbol .objc_class_name_$r $r.o -F"$libs/System/Library/PrivateFrameworks" -framework SPSupport -framework Foundation -framework IOKit -lobjc
 done
