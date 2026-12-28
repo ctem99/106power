@@ -9,7 +9,12 @@ Two ways to set it:
   order at each call of a library. The number was unassigned. Linux has system call 363, switch_endian, for
   the same (arch/powerpc/kernel/syscalls.c).
 - by a thread state: MSR_IMPORT_BITS has MSR[LE] already, so thread_set_state, thread_create_running and the LC_UNIXTHREAD of a program file
-  set it with srr1. New: on a processor with one order the bit is dropped.
+  set it with srr1.
+Whether a processor has both orders is a property of its own in the table of processors, pfByteOrders, which the two POWER8 have. For the
+970, "Little-endian mode is not supported (MSR[LE] and MSR[ILE] are treated as reserved)" (PowerPC 970FX User's Manual 1.7, PDF page 41);
+this kernel took the bit into the MSR of a thread there. Now a thread state with it is refused with KERN_NOT_SUPPORTED, and the thread keeps the state
+it had; the fast trap comes back big-endian with KERN_NOT_SUPPORTED in r0. A caller that does not know the processor puts the word 0x08000048
+behind the sc: a trap that is never taken (tdi 0,r0,72) in big-endian order, a branch over the next word in little-endian order.
 sigreturn() cleared the bit as a "naughty" one, so that a little-endian thread went on big-endian after a signal. It keeps it now. A signal
 handler and a new pthread begin big-endian as before (get_msr_exportmask, thread_set_wq_state64): their first instructions are the
 big-endian ones of the C library. The signal frame is big-endian too, and its srr1 tells the order of the interrupted code.
@@ -45,6 +50,47 @@ hw.optional.byteorders is 1 where the trap exists, and is absent elsewhere.
  
  	/* hw.cpufamily */
  	switch (cpusubtype) {
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -71,6 +71,8 @@ struct procFeatures {
+ #define pfCanNapb	5
+ #define pfCanDoze	0x02000000
+ #define pfCanDozeb	6
++#define pfByteOrders	0x00800000	/* MSR[LE] is there: a program runs big-endian or little-endian */
++#define pfByteOrdersb	8
+ #define pfSlowNap	0x00400000
+ #define pfSlowNapb	9
+ #define pfNoMuMMCK	0x00200000
+@@ -280,6 +282,8 @@ typedef struct patch_entry patch_entry_t;
+ #define PatchLwsyncb	1
+ #define PatchPower8		0x20000000
+ #define PatchPower8b	2
++#define PatchByteOrders	0x10000000
++#define PatchByteOrdersb	3
+ 
+ /* When an exception is taken, this info is accessed via sprg0 */
+ /* We should always have this one on a cache line boundary */
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -280,6 +280,8 @@ int main(int argc, char *argv[])
+     DECLARE("pf128Byteb",			pf128Byteb);
+     DECLARE("pfPower8",				pfPower8);
+     DECLARE("pfPower8b",			pfPower8b);
++    DECLARE("pfByteOrders",			pfByteOrders);
++    DECLARE("pfByteOrdersb",		pfByteOrdersb);
+     DECLARE("OPAL_RETURN_CPU",		OPAL_RETURN_CPU);
+     DECLARE("pf32Byte",				pf32Byte);
+     DECLARE("pf32Byteb",			pf32Byteb);
+@@ -552,6 +554,9 @@ int main(int argc, char *argv[])
+ 	DECLARE("PatchLwsyncb",			PatchLwsyncb);
+ 	DECLARE("PatchPower8",			PatchPower8);
+ 	DECLARE("PatchPower8b",			PatchPower8b);
++	DECLARE("PatchByteOrders",		PatchByteOrders);
++	DECLARE("PatchByteOrdersb",		PatchByteOrdersb);
++	DECLARE("KERN_NOT_SUPPORTED",	KERN_NOT_SUPPORTED);
+ 
+ 	DECLARE("RESET_HANDLER_REAL",	RESET_HANDLER_REAL);
+ 	DECLARE("RESETHANDLER_TYPE", 	offsetof(struct resethandler *, type));
 --- a/osfmk/ppc/lowmem_vectors.s
 +++ b/osfmk/ppc/lowmem_vectors.s
 @@ -816,6 +816,7 @@ EXT(exception_entry):
@@ -64,21 +110,27 @@ hw.optional.byteorders is 1 where the trap exists, and is absent elsewhere.
  			.short	uftNormalSyscall-baseR			; 0001 7  0x7FF7 is unassigned
  
  			.short	uftNormalSyscall-baseR			; 0010 0  0xFFFFFFF0 is unassigned
-@@ -1030,6 +1031,20 @@ uftFacilityStatus:
+@@ -1030,6 +1031,26 @@ uftFacilityStatus:
  			b		uftRFI							; done
  
  
 +;			Handle "Byte Order" UFT (0x7FF6): the thread goes on behind the sc in the other byte order, its registers unchanged.
-+;			The rfid that ends the UFT loads MSR[LE] from SRR1. On a processor with one order the number stays unassigned.
++;			The rfid that ends the UFT loads MSR[LE] from SRR1. On a processor with one order the thread goes on behind the sc as
++;			it was, with KERN_NOT_SUPPORTED in r0.
 +
 +uftByteOrder:
 +			.globl	EXT(uft_byte_order)
 +LEXT(uft_byte_order)
-+			b		uftNormalSyscall				; patched to a no-op for a processor that has both orders
++			b		uftOneOrder						; patched to a no-op for a processor that has both orders
 +			mtctr	r13								; restore callers ctr
 +			mfsrr1	r13								; get callers MSR
 +			xori	r13,r13,lo16(MASK(MSR_LE))		; the other order
 +			mtsrr1	r13								; from the rfid on
++			b		uftRFI							; done
++
++uftOneOrder:
++			li		r0,KERN_NOT_SUPPORTED			; there is no other order
++			mtctr	r13								; restore callers ctr
 +			b		uftRFI							; done
 +
 +
@@ -99,10 +151,38 @@ hw.optional.byteorders is 1 where the trap exists, and is absent elsewhere.
  	{&extPatchP8Exit,		0x60000000, PATCH_FEATURE, PatchPower8},
  	{&extPatchP8Ppr,		0x7f80e3a6, PATCH_FEATURE, PatchPower8},	/* mtspr ppr,r28 */
  	{&extPatchP8Nap,		0x38200000, PATCH_FEATURE, PatchPower8},	/* li r1,0 */
-+	{&uft_byte_order,		0x60000000, PATCH_FEATURE, PatchPower8},
++	{&uft_byte_order,		0x60000000, PATCH_FEATURE, PatchByteOrders},
      {NULL,                  0x00000000, PATCH_END_OF_TABLE, 0}
  	};
  
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -1366,10 +1366,10 @@ processor_types:
+ 			.long	0xFFFF0000		; All revisions
+ 			.short	PROCESSOR_VERSION_POWER8E
+ 			.short	0
+-			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pf64Bit | pfL2
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pfByteOrders | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+-			.long	PatchLwsync | PatchPower8
++			.long	PatchLwsync | PatchPower8 | PatchByteOrders
+ 			.quad	initPower8
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+@@ -1385,10 +1385,10 @@ processor_types:
+ 			.long	0xFFFF0000		; All revisions
+ 			.short	PROCESSOR_VERSION_POWER8
+ 			.short	0
+-			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pf64Bit | pfL2
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pfByteOrders | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+-			.long	PatchLwsync | PatchPower8
++			.long	PatchLwsync | PatchPower8 | PatchByteOrders
+ 			.quad	initPower8
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
 --- a/osfmk/ppc/status.c
 +++ b/osfmk/ppc/status.c
 @@ -74,6 +74,7 @@ unsigned int get_msr_exportmask(void);
@@ -113,26 +193,26 @@ hw.optional.byteorders is 1 where the trap exists, and is absent elsewhere.
  void thread_set_child(thread_t child, int pid);
  void thread_set_parent(thread_t parent, int pid);
  void thread_set_cthreadself(thread_t thread, uint64_t pself, int isLP64);
-@@ -782,6 +783,9 @@ machine_thread_set_state(
- 
- 			genuser->save_srr1 = MSR_PREPARE_FOR_IMPORT(genuser->save_srr1, ts->srr1);	/* Set the bits we can change */
- 
-+			if(!thread_byte_orders())
-+				genuser->save_srr1 &= ~MASK(MSR_LE);				/* This processor has one byte order */
-+
- 			genuser->save_srr1 |= MSR_EXPORT_MASK_SET;
- 		
- 			genuser->save_srr1 &= ~(MASK(MSR_FP) | MASK(MSR_VEC));	/* Make sure we don't enable the floating point unit */
-@@ -840,6 +844,9 @@ machine_thread_set_state(
- 
- 			genuser->save_srr1 = MSR_PREPARE_FOR_IMPORT(genuser->save_srr1, xts->srr1);	/* Set the bits we can change */
- 
-+			if(!thread_byte_orders())
-+				genuser->save_srr1 &= ~MASK(MSR_LE);				/* This processor has one byte order */
-+
- 			genuser->save_srr1 |= MSR_EXPORT_MASK_SET;
- 		
- 			genuser->save_srr1 &= ~(MASK(MSR_FP) | MASK(MSR_VEC));	/* Make sure we don't enable the floating point unit */
+@@ -688,6 +689,9 @@ machine_thread_set_state(
+ 			if (clgn < PPC_THREAD_STATE_COUNT)  {			/* Is it too short? */
+ 				return KERN_INVALID_ARGUMENT;				/* Yeah, just leave... */
+ 			}
++			if ((((struct ppc_thread_state *)tstate)->srr1 & MASK(MSR_LE)) && !thread_byte_orders()) {
++				return KERN_NOT_SUPPORTED;					/* A little-endian thread, and the processor has one order */
++			}
+ 			break;
+ 	
+ 		case PPC_THREAD_STATE64:
+@@ -695,6 +699,9 @@ machine_thread_set_state(
+ 			if (clgn < PPC_THREAD_STATE64_COUNT)  {			/* Is it too short? */
+ 				return KERN_INVALID_ARGUMENT;				/* Yeah, just leave... */
+ 			}
++			if ((((struct ppc_thread_state64 *)tstate)->srr1 & MASK(MSR_LE)) && !thread_byte_orders()) {
++				return KERN_NOT_SUPPORTED;					/* A little-endian thread, and the processor has one order */
++			}
+ 			break;
+ 			
+ 		case PPC_EXCEPTION_STATE:
 @@ -1486,9 +1493,19 @@ unsigned int get_msr_exportmask(void)
          return (MSR_EXPORT_MASK_SET);
  }
@@ -144,7 +224,7 @@ hw.optional.byteorders is 1 where the trap exists, and is absent elsewhere.
 + */
 +boolean_t thread_byte_orders(void)
 +{
-+	return ((BootProcInfo.pf.Available & pfPower8) != 0);
++	return ((BootProcInfo.pf.Available & pfByteOrders) != 0);
 +}
 +
  unsigned int get_msr_nbits(void)

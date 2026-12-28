@@ -344,7 +344,7 @@ threads of both kinds, a translated one, probes are for the big-endian libraries
  void thread_set_parent(thread_t parent, int pid);
  void thread_set_cthreadself(thread_t thread, uint64_t pself, int isLP64);
 @@ -1503,6 +1504,26 @@ boolean_t thread_byte_orders(void)
- 	return ((BootProcInfo.pf.Available & pfPower8) != 0);
+ 	return ((BootProcInfo.pf.Available & pfByteOrders) != 0);
  }
  
 +/*

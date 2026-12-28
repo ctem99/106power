@@ -172,7 +172,7 @@ user state.
          cmpw	r0,r0				// set beq so we can check for DSI
 --- a/osfmk/ppc/lowmem_vectors.s
 +++ b/osfmk/ppc/lowmem_vectors.s
-@@ -3065,7 +3065,13 @@ ProgramChk:	lwz		r5,savesrr1+4(r13)				; Get the interrupt SRR1
+@@ -3071,7 +3071,13 @@ ProgramChk:	lwz		r5,savesrr1+4(r13)				; Get the interrupt SRR1
  			mfsrr0	r4								; Get the PC
  			bne++	cr0,mustem						; This is not an injection exit...
  
@@ -187,7 +187,7 @@ user state.
  			lis		r5,hi16(ijtrap)					; Get high half of inject exit trap
  			ori		r5,r5,lo16(ijtrap)				; And the low half
  			cmplw	r4,r5							; Correct trap instruction?
-@@ -3590,6 +3596,22 @@ ernoqfre64:	lwz		r30,SAVflags(r31)				; Pick up the flags
+@@ -3596,6 +3602,22 @@ ernoqfre64:	lwz		r30,SAVflags(r31)				; Pick up the flags
  			la		r26,ppInject(r29)				; This processor's place for them, by its real address
  			slwi	r25,r25,2						; Multiply by 4
  			
@@ -210,7 +210,7 @@ user state.
  injctit2:	lwzx	r6,r5,r3						; Pick up the instruction
  			stwx	r6,r5,r26						; Inject into code buffer
  			addi	r5,r5,4							; Bump offset
-@@ -3601,7 +3623,7 @@ injctit2:	lwzx	r6,r5,r3						; Pick up the instruction
+@@ -3607,7 +3629,7 @@ injctit2:	lwzx	r6,r5,r3						; Pick up the instruction
  			std		r31,ijsave(r29)					; Save the original savearea for injection
  			stwx	r3,r5,r26						; Save the magic trap
  
