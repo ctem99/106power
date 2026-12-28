@@ -1,0 +1,122 @@
+MacIOGPIO and AppleGPIO for ppc64: parameters of platform functions are uintptr_t.
+
+diff --git a/AppleGPIO.cpp b/AppleGPIO.cpp
+index 3a5dabf..4ad58f3 100644
+--- a/AppleGPIO.cpp
++++ b/AppleGPIO.cpp
+@@ -388,7 +388,7 @@ IOReturn AppleGPIO::callPlatformFunction(const OSSymbol *functionName,
+ {
+ 	DLOG("AppleGPIO::callPlatformFunction %s %s %08lx %08lx %08lx %08lx\n",
+ 			functionName->getCStringNoCopy(), waitForFunction ? "TRUE" : "FALSE",
+-			(UInt32)param1, (UInt32)param2, (UInt32)param3, (UInt32)param4);
++			(UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3, (UInt32)(uintptr_t)param4);
+ 
+ 	if (fPlatformFuncArray)
+ 	{
+@@ -494,7 +494,8 @@ bool AppleGPIO::performFunction(IOPlatformFunction *func, void *pfParam1 = 0,
+ {
+ 	IOReturn					ret;
+ 	IOPlatformFunctionIterator 	*iter;
+-	UInt32 						data, cmd, cmdLen, result, param1, param2, param3, param4, param5, 
++	UInt32 						data, cmd, cmdLen, result;
++	uintptr_t					param1, param2, param3, param4, param5, 
+ 									param6, param7, param8, param9, param10;
+ 	
+ 	DLOG ("AppleGPIO::performFunction - entered\n");
+@@ -565,9 +566,9 @@ bool AppleGPIO::performFunction(IOPlatformFunction *func, void *pfParam1 = 0,
+ 				//DLOG("AppleGPIO::performFunction got %08lx from read to parent\n",
+ 				//		data);
+ 	
+-				result   = (data & param1);
++				result   = (UInt32)(data & param1);
+ 				result >>= param2;
+-				result  ^= param3;
++				result  ^= (UInt32)param3;
+ 				
+ 				*(UInt32 *)pfParam1 = result;
+ 	
+@@ -754,7 +755,7 @@ bool AppleGPIO::registerClient(void *param1, void *param2,
+ 	AppleGPIOCallbackInfo *newClient, *tmpClient;
+ 
+ 	DLOG("AppleGPIO::registerClient %08lx %08lx %08lx\n",
+-			(UInt32)param1, (UInt32)param2, (UInt32)param3);
++			(UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3);
+ 	
+ 	// verify the handler address 
+ 	if (param1 == 0) return(false);
+@@ -821,7 +822,7 @@ bool AppleGPIO::unregisterClient(void *param1, void *param2,
+ 	bool found = false;
+ 
+ 	DLOG("AppleGPIO::unregisterClient %08lx %08lx %08lx\n",
+-			(UInt32)param1, (UInt32)param2, (UInt32)param3);
++			(UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3);
+ 
+ 	// grab the client list mutex so nothing changes under our nose
+ 	IOSimpleLockLock(fClientsLock);
+@@ -894,7 +895,7 @@ bool AppleGPIO::enableClient(void *param1, void *param2, void *param3 = 0)
+ 	bool found = false;
+ 
+ 	DLOG("AppleGPIO::enableClient %08lx %08lx %08lx\n",
+-			(UInt32)param1, (UInt32)param2, (UInt32)param3);
++			(UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3);
+ 
+ 	//IOSimpleLockLock(fClientsLock);
+ 
+@@ -946,7 +947,7 @@ bool AppleGPIO::disableClient(void *param1, void *param2, void *param3 = 0)
+ 	bool found = false;
+ 
+ 	DLOG("AppleGPIO::disableClient %08lx %08lx %08lx\n",
+-			(UInt32)param1, (UInt32)param2, (UInt32)param3);
++			(UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3);
+ 
+ 	//IOSimpleLockLock(fClientsLock);
+ 
+diff --git a/MacIOGPIO.cpp b/MacIOGPIO.cpp
+index 97cd4b0..d99e24d 100644
+--- a/MacIOGPIO.cpp
++++ b/MacIOGPIO.cpp
+@@ -137,7 +137,7 @@ IOReturn MacIOGPIO::callPlatformFunction(const OSSymbol *functionName,
+ 
+ 	DLOG("MacIOGPIO::callPlatformFunction %s %s %08lx %08lx %08lx %08lx\n",
+ 			functionNameStr, waitForFunction ? "TRUE" : "FALSE",
+-			(UInt32)param1, (UInt32)param2, (UInt32)param3, (UInt32)param4);
++			(UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3, (UInt32)(uintptr_t)param4);
+ 
+ 	if (strcmp(functionNameStr, kSymGPIOParentIntCapable) == 0)
+ 	{
+@@ -146,7 +146,7 @@ IOReturn MacIOGPIO::callPlatformFunction(const OSSymbol *functionName,
+ 	}
+ 	else if (strcmp(functionNameStr, kSymGPIOParentWriteGPIO) == 0)
+ 	{
+-		offset = (UInt32)param1;
++		offset = (UInt32)(uintptr_t)param1;
+ 
+ //		DLOG("MacIOGPIO::callPlatformFunction reading keylargo addr 0x%08lx\n", offset);
+ 
+@@ -158,7 +158,7 @@ IOReturn MacIOGPIO::callPlatformFunction(const OSSymbol *functionName,
+ 	}
+ 	else if (strcmp(functionNameStr, kSymGPIOParentReadGPIO) == 0)
+ 	{
+-		offset = (UInt32)param1;
++		offset = (UInt32)(uintptr_t)param1;
+ 
+ 		offset += fGPIOBaseAddress;
+ 
+@@ -310,7 +310,7 @@ bool MacIOGPIO::registerClient(void *param1, void *param2,
+ 	IOReturn				status;
+ 
+ 	DLOG("MacIOGPIO::registerClient %08lx %08lx %08lx %08lx\n",
+-			(UInt32)param1, (UInt32)param2, (UInt32)param3, (UInt32)param4);
++			(UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3, (UInt32)(uintptr_t)param4);
+ 
+ 	// verify args:
+ 	// param1 is gpioid (don't care about this one)
+@@ -404,7 +404,7 @@ bool MacIOGPIO::unregisterClient(void *param1, void *param2,
+ 	bool found = false;
+ 
+ 	DLOG("MacIOGPIO::unregisterClient %08lx %08lx %08lx %08lx\n",
+-			(UInt32)param1, (UInt32)param2, (UInt32)param3, (UInt32)param4);
++			(UInt32)(uintptr_t)param1, (UInt32)(uintptr_t)param2, (UInt32)(uintptr_t)param3, (UInt32)(uintptr_t)param4);
+ 	
+ 	if (fClients == 0) return(false);
+ 

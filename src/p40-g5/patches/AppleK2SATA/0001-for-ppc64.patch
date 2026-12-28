@@ -1,0 +1,64 @@
+AppleK2SATA for ppc64: addresses in the scatter list are uintptr_t, lengths are converted to 32 bits.
+
+diff --git a/AppleK2SATA.cpp b/AppleK2SATA.cpp
+index 38ab42b..d54587d 100644
+--- a/AppleK2SATA.cpp
++++ b/AppleK2SATA.cpp
+@@ -736,7 +736,7 @@ AppleK2SATA::handleTimeout( void )
+ 	{
+ 		kprintf("  PRD %2d  Target phys addr = %8X  count = %4X  flags = %4X\n", 
+ 		i,  
+-		OSSwapLittleToHostInt32((uintptr_t)_prdTable[i].bufferPtr),
++		OSSwapLittleToHostInt32(_prdTable[i].bufferPtr),
+ 		OSSwapLittleToHostInt16(_prdTable[i].byteCount),
+ 		OSSwapLittleToHostInt16(_prdTable[i].flags) );
+ 		
+@@ -2081,14 +2081,14 @@ AppleK2SATA::createChannelCommands(void)
+ 					       					xfrPosition,
+ 					       					&physSegment,
+ 					     					1,
+-					     					bytesRemaining,  // limit to the requested number of bytes in the event the descriptors is larger
++					     					(UInt32) bytesRemaining,  // limit to the requested number of bytes in the event the descriptors is larger
+ 					       					&transferSize) )
+ 		{
+ 				       					
+ 			xferDataPtr = (UInt8*) physSegment.location;
+-			xferCount = physSegment.length;
++			xferCount = (UInt32) physSegment.length;
+ 	
+-			if( (UInt32)xferDataPtr & 0x01)
++			if( (uintptr_t)xferDataPtr & 0x01)
+ 			{
+ 				kprintf("AppleK2SATA@%d, target DMA address is odd addr = %X xferCount  = %X.\n", busChildNumber, xferDataPtr, xferCount);
+ 				kprintf("AppleK2SATA@%d, transfer command xfer length is 0x%X \n",  busChildNumber, _currentCommand->getByteCount() );
+@@ -2101,7 +2101,7 @@ AppleK2SATA::createChannelCommands(void)
+ 			xfrPosition += xferCount;
+ 			
+ 			// now we have to examine the segment to see whether it crosses (a) 64k boundary(s)
+-			starting64KBlock = (UInt8*) ( (UInt32) xferDataPtr & 0xffff0000);
++			starting64KBlock = (UInt8*) ( (uintptr_t) xferDataPtr & ~(uintptr_t)0xffff);
+ 			ptr2EndData = xferDataPtr + xferCount;
+ 			next64KBlock  = (starting64KBlock + 0x10000);
+ 
+@@ -2113,10 +2113,10 @@ AppleK2SATA::createChannelCommands(void)
+ 			{
+ 				if ( false ) //ptr2EndData > next64KBlock)
+ 				{
+-					count2Next64KBlock = next64KBlock - xferDataPtr;
++					count2Next64KBlock = (UInt32) (next64KBlock - xferDataPtr);
+ 					if (index < kATAMaxDMADesc)
+ 					{
+-						if( (UInt32) xferDataPtr & 0x01)
++						if( (uintptr_t) xferDataPtr & 0x01)
+ 						{
+ 							kprintf("AppleK2SATA@%d, 64k boundary crossed target DMA address is odd addr = %X bytes remaining = %X.\n", busChildNumber, xferDataPtr,bytesRemaining);
+ 							kprintf("AppleK2SATA@%d, PRD chain index %ld \n", busChildNumber, index);
+@@ -2140,7 +2140,7 @@ AppleK2SATA::createChannelCommands(void)
+ 				
+ 					if (index < kATAMaxDMADesc)
+ 					{
+-						if( ((UInt32) xferDataPtr & 0x01) || (xferCount & 0x01))
++						if( ((uintptr_t) xferDataPtr & 0x01) || (xferCount & 0x01))
+ 						{
+ 							kprintf("AppleK2SATA@%d, target DMA address is odd addr = %X bytes remaining = %X.\n", busChildNumber, xferDataPtr, bytesRemaining);
+ 							kprintf("AppleK2SATA@%d, PRD chain index %ld \n", busChildNumber, index);

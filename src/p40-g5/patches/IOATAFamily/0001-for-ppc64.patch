@@ -1,0 +1,43 @@
+IOATAFamily for ppc64: explicit conversions of lengths to 32 bits.
+
+diff --git a/IOPCIATA.cpp b/IOPCIATA.cpp
+index b1e628d..07d71ad 100644
+--- a/IOPCIATA.cpp
++++ b/IOPCIATA.cpp
+@@ -539,12 +539,12 @@ IOPCIATA::createChannelCommands(void)
+ 					       					xfrPosition,
+ 					       					&physSegment,
+ 					     					1,
+-					     					bytesRemaining,  // limit to the requested number of bytes in the event the descriptors is larger
++					     					(UInt32) bytesRemaining,  // limit to the requested number of bytes in the event the descriptors is larger
+ 					       					&transferSize) )
+ 		{
+ 				       					
+ 			xferDataPtr = (UInt8*) physSegment.location;
+-			xferCount = physSegment.length;
++			xferCount = (UInt32) physSegment.length;
+ 			
+ 			// update the bytes remaining after this pass
+ 			bytesRemaining -= xferCount;
+@@ -563,7 +563,7 @@ IOPCIATA::createChannelCommands(void)
+ 			{
+ 				if (ptr2EndData > next64KBlock)
+ 				{
+-					count2Next64KBlock = next64KBlock - xferDataPtr;
++					count2Next64KBlock = (UInt32) (next64KBlock - xferDataPtr);
+ 					if (index < kATAMaxDMADesc)
+ 					{
+ 						setPRD(xferDataPtr, (UInt16)count2Next64KBlock, &_prdTable[index], kContinue_PRD);
+diff --git a/MacIOATA.cpp b/MacIOATA.cpp
+index 758e530..8b72a93 100644
+--- a/MacIOATA.cpp
++++ b/MacIOATA.cpp
+@@ -849,7 +849,7 @@ MacIOATA::createChannelCommands(void)
+ 				       					xfrPosition,
+ 				       					_descriptors,
+ 				     					kATAXferDMADesc,
+-				     					bytesRemaining,  // limit to the requested number of bytes in the event the descriptors is larger
++				     					(UInt32) bytesRemaining,  // limit to the requested number of bytes in the event the descriptors is larger
+ 				       					&transferSize);
+ 				       					
+ 	if( transferSize > bytesRemaining)
