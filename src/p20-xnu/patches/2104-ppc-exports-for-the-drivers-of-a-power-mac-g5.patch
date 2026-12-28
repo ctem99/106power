@@ -1,0 +1,18 @@
+Exports of iokit for AppleMacRiscPCI and IOATAFamily in 64-bit code.
+IOMapper::NewARTTable, FreeARTTable and iovmFreeDMACommand and IODBDMAMemoryCursor::withSpecification are in IOKit.ppc.exports with the
+names they have with 32-bit types. Private.ppc64.exports names them with the 64-bit types of a page number and a length.
+
+diff --git a/config/Private.ppc64.exports b/config/Private.ppc64.exports
+index 30d47aa..82b4709 100644
+--- a/config/Private.ppc64.exports
++++ b/config/Private.ppc64.exports
+@@ -144,3 +144,9 @@ __ZTVN19ApplePlatformExpert9MetaClassE
+ __ZTVN8AppleCPU9MetaClassE
+ __ZTVN8AppleNMI9MetaClassE
+ _gGetDefaultBusSpeedsKey
++# iokit/Kernel: IOMapper.cpp and IOMemoryCursor.cpp, for the DART of a Power Mac G5 and its ATA controllers. The lists of the 32-bit
++# kernel name them with 32-bit types.
++__ZN19IODBDMAMemoryCursor17withSpecificationEyyy
++__ZN8IOMapper11NewARTTableEyPPvPy
++__ZN8IOMapper12FreeARTTableEP6OSDatay
++__ZN8IOMapper18iovmFreeDMACommandEP12IODMACommandyj

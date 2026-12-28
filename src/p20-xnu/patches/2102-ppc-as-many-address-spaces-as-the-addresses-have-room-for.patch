@@ -1,0 +1,129 @@
+The number of address spaces follows from the width of the processor's virtual addresses.
+A virtual address has 65 bits on a 970 and 68 on a POWER8 (pfMaxVAddr). An address space takes 51 of them (VM_MAX_ADDRESS_BITS); 14
+and 17 are left for its number. mapping_init() panicked on a 970, since the number had 17 bits on every processor. ppc_max_adrsp is
+1 << 14 on a 970 and 1 << 17 on a POWER8, and pmap_create() gives no higher number. The layout of a VSID is unchanged: on a 970 bits
+14 to 16 of the number are 0, and the VSID has 37 bits.
+
+diff --git a/osfmk/ppc/mappings.c b/osfmk/ppc/mappings.c
+index 7dd9223..8feee7a 100644
+--- a/osfmk/ppc/mappings.c
++++ b/osfmk/ppc/mappings.c
+@@ -75,7 +75,7 @@ vm_map_t        mapping_map = VM_MAP_NULL;
+ unsigned int	incrVSID = 0;						/* VSID increment value */
+ unsigned int	mappingdeb0 = 0;						
+ unsigned int	mappingdeb1 = 0;
+-int ppc_max_adrsp;									/* Maximum address spaces */			
++unsigned int ppc_max_adrsp;								/* Maximum address spaces */			
+ 				
+ addr64_t		*mapdebug;							/* (BRINGUP) */
+ extern unsigned int DebugWork;						/* (BRINGUP) */
+@@ -119,7 +119,8 @@ vm_prot_t getProtPPC(int key, boolean_t disable_NX) {
+  *
+  *			Each pmap has an address space ID that no other pmap has while it lives.  The VSID is made of it and
+  *			of the segment (pmap.h, VSID_SPACE).  An ID has 17 bits, what the 68 bit addresses of POWER8 leave of
+- *			a space of 51 bits, so 2^17 (131072) pmaps can live at a time.
++ *			a space of 51 bits, so 2^17 (131072) pmaps can live at a time.  The addresses of a 970 have 65 bits: an
++ *			ID has 14 bits there, for 2^14 (16384) pmaps.
+  *
+  *			Yet another consideration is the hardware use of the VSID.  It is used as part of the hash
+  *			calculation for virtual address lookup.  An improperly chosen value could potentially cause
+@@ -165,11 +166,13 @@ void mapping_init(void) {
+ 
+ 	unsigned int tmp, rwidth;
+ 	
+-	ppc_max_adrsp = maxAdrSp;									/* Set maximum address spaces */			
++	tmp = PerProcTable[0].ppe_vaddr->pf.pfMaxVAddr;				/* The processor's virtual addresses */
++	if(tmp < VM_MAX_ADDRESS_BITS + VSID_ESID_SHIFT)				/* The kernel's own map and the hash need all of them */
++		panic("mapping_init: %d bits of virtual address are too few for a space of %d\n", tmp, VM_MAX_ADDRESS_BITS);
++	tmp = tmp - VM_MAX_ADDRESS_BITS;							/* Bits left for the address space ID */
++	if(tmp > maxAdrSpb) tmp = maxAdrSpb;						/* Limit: the bits of an ID in the VSID */
++	ppc_max_adrsp = 1 << tmp;									/* Set maximum address spaces */			
+ 	
+-	rwidth = PerProcTable[0].ppe_vaddr->pf.pfMaxVAddr - maxAdrSpb;		/* Reduce address width by width of address space ID */
+-	if(rwidth < VM_MAX_ADDRESS_BITS)							/* The kernel's own map and the hash need all of them */
+-		panic("mapping_init: %d bits of virtual address are too few for a space of %d\n", rwidth + maxAdrSpb, VM_MAX_ADDRESS_BITS);
+ 	rwidth = VM_MAX_ADDRESS_BITS;								/* No more than have a segment number of their own */
+ 	
+ 	vm_max_address = 0xFFFFFFFFFFFFFFFFULL >> (64 - rwidth);		/* Get maximum effective address supported */
+diff --git a/osfmk/ppc/pmap.c b/osfmk/ppc/pmap.c
+index f1b4a7a..060cf42 100644
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -183,14 +183,14 @@ static unsigned int	space_num_last;
+ static unsigned int __attribute__((noinline))
+ space_of_num(unsigned int num)
+ {
+-	return (num * incrVSID) & (maxAdrSp - 1);
++	return (num * incrVSID) & (ppc_max_adrsp - 1);
+ }
+ 
+ /*
+  *	space_num_next(num, want)
+  *
+  *	The next number after num that is in use (want 1) or free (want 0), round the end; num itself comes last.
+- *	maxAdrSp when there is none.
++ *	ppc_max_adrsp when there is none.
+  */
+ static unsigned int
+ space_num_next(unsigned int num, int want)
+@@ -198,14 +198,14 @@ space_num_next(unsigned int num, int want)
+ 	unsigned int	i, at;
+ 	uint64_t		bits;
+ 
+-	num = (num + 1) & (maxAdrSp - 1);
+-	for (i = 0; i <= maxAdrSp / 64; i++) {						/* The first word comes a second time for what is below num */
+-		at = (num / 64 + i) & (maxAdrSp / 64 - 1);
++	num = (num + 1) & (ppc_max_adrsp - 1);
++	for (i = 0; i <= ppc_max_adrsp / 64; i++) {	/* The first word comes a second time for what is below num */
++		at = (num / 64 + i) & (ppc_max_adrsp / 64 - 1);
+ 		bits = want ? space_nums[at] : ~space_nums[at];
+ 		if (i == 0) bits &= ~0ULL << (num & 63);
+ 		if (bits) return at * 64 + __builtin_ctzll(bits);
+ 	}
+-	return maxAdrSp;
++	return ppc_max_adrsp;
+ }
+ 
+ /*
+@@ -858,7 +858,7 @@ void
+ pmap_init(void)
+ {
+ 
+-	pmap_zone = zinit(pmapSize, maxAdrSp * pmapSize, 4096, "pmap");
++	pmap_zone = zinit(pmapSize, ppc_max_adrsp * pmapSize, 4096, "pmap");
+ #if	ZONE_DEBUG
+ 	zone_debug_disable(pmap_zone);		/* Can't debug this one 'cause it messes with size and alignment */
+ #endif	/* ZONE_DEBUG */
+@@ -969,8 +969,8 @@ pmap_create(vm_map_size_t size, __unused boolean_t is_64bit)
+ 		simple_lock(&free_pmap_lock);				/* Lock it back up	*/
+ 		
+ 		currSID = space_num_next(space_num_last, 0);	/* Get the next free one in the sequence */
+-		if(currSID < maxAdrSp && space_of_num(currSID) == invalSpace) currSID = space_num_next(currSID, 0);	/* Skip the space we have reserved */
+-		if(currSID == maxAdrSp || space_of_num(currSID) == invalSpace) {	/* All are in use, the caller has to do without */
++		if(currSID < ppc_max_adrsp && space_of_num(currSID) == invalSpace) currSID = space_num_next(currSID, 0);	/* Skip the space we have reserved */
++		if(currSID == ppc_max_adrsp || space_of_num(currSID) == invalSpace) {	/* All are in use, the caller has to do without */
+ 			simple_unlock(&free_pmap_lock);
+ 			splx(s);
+ 			zfree(pmap_zone, pmap);
+diff --git a/osfmk/ppc/pmap.h b/osfmk/ppc/pmap.h
+index 7af5b3c..78325a1 100644
+--- a/osfmk/ppc/pmap.h
++++ b/osfmk/ppc/pmap.h
+@@ -239,7 +239,7 @@ extern acidTabEnt *acidFree;			/* List of free acid entries */
+ extern pmap_t	cursor_pmap;			/* The pmap to start allocations with */
+ extern pmap_t	sharedPmap;
+ extern unsigned int sharedPage;
+-extern int ppc_max_adrsp;				/* Maximum number of concurrent address spaces allowed. */	
++extern unsigned int ppc_max_adrsp;				/* Maximum number of concurrent address spaces allowed. */	
+ extern addr64_t vm_max_address;			/* Maximum effective address supported */
+ extern addr64_t vm_max_physical;		/* Maximum physical address supported */
+ extern pmapTransTab *pmapTrans;			/* Space to pmap translate table */
+@@ -259,6 +259,8 @@ extern pmapTransTab *pmapTrans;			/* Space to pmap translate table */
+  * number in bits 0 to 16, its low 6 bits in 17 to 22, the whole again in 23 to 39.  No two pairs of number and ESID
+  * give the same VSID: bits 0 to 13 are the number's own, bits 37 to 39 are bits 14 to 16 of it, and what is left
+  * after the number is taken away is the ESID.  VSID_TO_SPACE() reads it back.
++ *
++ * On a 970, with 65 bits, the number has 14 bits and a VSID 37: ppc_max_adrsp is the limit.
+  */
+ #define maxAdrSpb 17
+ #define maxAdrSp (1 << maxAdrSpb)
