@@ -27,7 +27,7 @@ static const char usage[] =
     "leave   takes this machine out of its cluster\n"
     "\n"
     "-i      the Ethernet ports the cluster is on, such as en1,en2; without it, all\n"
-    "All but nodes are for root: sudo powercluster ...\n";
+    "All but nodes require root: sudo powercluster ...\n";
 
 static BOOL there(const char *file) { struct stat about; return lstat(file, &about) == 0; }
 
@@ -237,7 +237,7 @@ int main(int count, char **words)
         fputs(usage, stderr);
         return 2;
     }
-    if (geteuid()) fail(@"this is for root: sudo powercluster %@", what);
+    if (geteuid()) fail(@"root is required: sudo powercluster %@", what);
     if (joins && there(SETTINGS)) fail(@"this machine is in a cluster already: powercluster leave takes it out");
     if (ports && [portsOf(ports) count] != [ports count]) fail(@"%s: the Ethernet ports of this machine are %@", words[4], [portsOf(nil) componentsJoinedByString:@","]);
 

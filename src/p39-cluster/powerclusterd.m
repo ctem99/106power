@@ -39,9 +39,9 @@ static NSNumber *kernelNumber(const char *name)         /* nil when the kernel h
 
 static void put(NSMutableDictionary *list, NSString *k, id value) { if (value) [list setObject:value forKey:k]; }
 
-/* What this machine can run, all by the system's own answers. The kinds of programs: those of the kernel itself, by its processor type, and those
- * for which it has a translator, kern.exec.archhandler.<kind>, the path of one that is there. The features: those hw.optional names, which are the ones
- * the kernel lets programs use. A kernel with little-endian threads says so by hw.optional.littleendian. */
+/* What this machine can run, all by the kernel's own answers. The kinds of programs: those of its processor type and byte order; those it says it takes
+ * beside them, hw.optional.<kind>; and those for which it has a translator, kern.exec.archhandler.<kind>, the path of one that is there. The features:
+ * those hw.optional names, which are the ones it lets programs use. A kernel whose threads can have either byte order has hw.optional.byteorders. */
 static NSDictionary *whatRuns(NSString *processor)
 {
     static const struct { NSString *name; const char *asked; } features[] = {
@@ -54,7 +54,7 @@ static NSDictionary *whatRuns(NSString *processor)
     NSRange version = [processor rangeOfString:@" ("];
     NSString *own = [kernelNumber("hw.byteorder") intValue] == 4321 ? @"big" : @"little", *generation = version.length ? [processor substringToIndex:version.location] : processor;
     NSNumber *threads = kernelNumber("hw.logicalcpu"), *cores = kernelNumber("hw.physicalcpu"), *most = kernelNumber("hw.logicalcpu_max"), *all = kernelNumber("hw.physicalcpu_max");
-    BOOL power = [kernelNumber("hw.cputype") intValue] == CPU_TYPE_POWERPC, both = kernelNumber("hw.optional.littleendian") != nil;
+    BOOL power = [kernelNumber("hw.cputype") intValue] == CPU_TYPE_POWERPC, both = kernelNumber("hw.optional.byteorders") != nil, big = [own isEqual:@"big"];
     unsigned i;
 
     if ([generation hasPrefix:@"G"]) generation = [@"PowerPC " stringByAppendingString:generation];     /* the Hardware list leaves that word out */
@@ -68,17 +68,17 @@ static NSDictionary *whatRuns(NSString *processor)
     put(whole, @"Processor", chip);
 
     [orders addObject:own];
-    if (both) [orders addObject:[own isEqual:@"big"] ? @"little" : @"big"];
+    if (both) [orders addObject:big ? @"little" : @"big"];
     put(whole, @"ByteOrder", own);
     put(whole, @"ByteOrders", orders);
     put(whole, @"PageBytes", kernelNumber("hw.pagesize"));
 
-    if (power && [orders containsObject:@"big"]) put(programs, @"ppc", @"native");
-    if (power && [orders containsObject:@"big"] && kernelNumber("hw.cpu64bit_capable")) put(programs, @"ppc64", @"native");
-    if (power && [orders containsObject:@"little"]) put(programs, @"ppc64le", @"native");
+    if (power && big) put(programs, @"ppc", @"native");
+    if (power && kernelNumber("hw.cpu64bit_capable")) put(programs, big ? @"ppc64" : @"ppc64le", @"native");
     for (i = 0; i < sizeof kinds / sizeof *kinds; i++) {
         char path[1024] = "";
         size_t size = sizeof path - 1;
+        if (kernelNumber([[@"hw.optional." stringByAppendingString:kinds[i]] UTF8String])) put(programs, kinds[i], @"native");
         if (![programs objectForKey:kinds[i]] && !sysctlbyname([[@"kern.exec.archhandler." stringByAppendingString:kinds[i]] UTF8String], path, &size, NULL, 0) && path[0] && !access(path, X_OK))
             put(programs, kinds[i], @"translated");
     }
@@ -317,9 +317,12 @@ int main(void)
         [pool release];
     }
     hideNode();
-    unlink(SOCKET);
-    if (!stateOfFiles()) switchOff();
+    if (!stateOfFiles()) {
+        sleep(2);                                       /* Bonjour says goodbye on the links before they are switched off */
+        switchOff();
+    }
     else if (node) saveNodes();                         /* with the times of the last contacts */
+    unlink(SOCKET);
     [whole release];
     _exit(0);
 }
