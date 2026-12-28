@@ -467,7 +467,8 @@ OWN = {
     "src/p17-kexts/AppleMacRISC4PE": "the platform expert as built for this machine; the G5 takes Apple's own way through the same source",
     "src/p17-kexts/PowerNVPCI": "PCI host bridge", "src/p17-kexts/PowerNVXICS": "interrupt controller",
     "src/p17-kexts/PowerNVClock": "real-time clock", "src/p17-kexts/PowerNVPower": "power off and restart",
-    "src/p17-kexts/PowerNVNVRAM": "NVRAM", "src/p17-kexts/PowerNVAHCI": "SATA controller", "src/p17-kexts/PowerNVATAPI": "CD and DVD drives on it",
+    "src/p17-kexts/PowerNVNVRAM": "NVRAM", "src/p17-kexts/PowerNVSensors": "sensors and service indicators",
+    "src/p17-kexts/PowerNVAHCI": "SATA controller", "src/p17-kexts/PowerNVATAPI": "CD and DVD drives on it",
     "src/p17-kexts/PowerNVE1000e": "network card", "src/p4-r7430": "graphics driver of the Radeon R7 430"}
 PARTIAL = {"cf": "the published source leaves parts out (its folder holds BuildCFLite)"}
 KNOWN = {

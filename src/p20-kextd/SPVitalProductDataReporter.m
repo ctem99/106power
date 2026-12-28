@@ -1,8 +1,9 @@
 /* The part Vital Product Data of System Profiler for Mac OS X 10.5.8 on an IBM machine: the parts it is made of, each inside the one it sits
  * in, as the service processor lists them and OPAL's device tree has them in the node vpd (skiboot doc/device-tree/vpd.rst, hdata/vpd.c).
  * A part is called by its node, whose name skiboot has from IBM's list of kinds: power-supply is Power Supply. Its lines are the part's
- * description, location code, CCIN, the numbers of the field replaceable unit and of the part, and the serial number; and, where the place
- * has service indicators, whether Identify and Fault are lit, asked of OPAL through PowerNVSensors when the page is made.
+ * description, its place, which is the end of the location code, the whole of that code, which has the enclosure's serial number in it, CCIN,
+ * the numbers of the field replaceable unit and of the part, and the serial number; and, where the place has service indicators, whether
+ * Identify and Fault are lit, asked of OPAL through PowerNVSensors when the page is made.
  * src/p36-leopard/levels.sh makes the bundle. */
 #import "opaltree.h"
 
@@ -46,6 +47,7 @@ static NSMutableDictionary *part(NSDictionary *node, BOOL *silent)
 
     for (i = 0; i < sizeof lines / sizeof *lines; i++)
         if ((text = textOf(node, lines[i][0]))) [item setObject:text forKey:lines[i][1]];
+    if (location && ![placeOf(location) isEqualToString:location]) [item setObject:placeOf(location) forKey:@"vpd_place"];
     lit = location ? asked(@"Indicator", location, @"Indicators", location, silent) : nil;
     for (i = 0; i < sizeof lights / sizeof *lights; i++)
         if ([lit objectForKey:lights[i][0]]) [item setObject:[[lit objectForKey:lights[i][0]] boolValue] ? @"on" : @"off" forKey:lights[i][1]];

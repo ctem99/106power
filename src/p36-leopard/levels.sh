@@ -233,12 +233,13 @@ page SPVitalProductDataReporter SPVitalProductDataType << 'E'
 SPVitalProductDataType - - Vital Product Data
 _name 10 co Part
 vpd_description 20 c Description
-vpd_location 30 cs Location Code
-vpd_ccin 40 - CCIN
-vpd_fru 50 - FRU Number
-vpd_part 60 - Part Number
-vpd_serial 70 s Serial Number
-vpd_identify 80 - Service Indicator (Identify)
+vpd_place 30 c Location
+vpd_location 40 s Location Code
+vpd_ccin 50 - CCIN
+vpd_fru 60 - FRU Number
+vpd_part 70 - Part Number
+vpd_serial 80 s Serial Number
+vpd_identify 85 - Service Indicator (Identify)
 vpd_fault 90 - Service Indicator (Fault)
 vpd_attention 100 - System Attention Indicator
 on - - On
