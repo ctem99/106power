@@ -1,0 +1,245 @@
+hw.cpugeneration (970, POWER8, POWER9, Power10, Power11), hw.cpuversion (the PVR), hw.powerisa (2070 is Power ISA 2.07), hw.pagesizes (the
+sizes of page a program's map can have, as text), and below hw.optional the names vsx, vectorcrypto, decimalfloat, quadatomics,
+targetregister, streamcontrol, eventbranch, branchhistory, transactions, storagekeys, strongorder, scv, copypaste, darn, prefixed, mma,
+isa207, isa300 and isa310.
+As for the older names of hw.optional, one that is there can be used without a crash: a name is registered when the processor has the
+feature and the kernel lets programs use it. On a POWER8 branchhistory, transactions, storagekeys and strongorder are so left out until the
+kernel serves them (cpu_features_given in osfmk/ppc/facilities.c); on a 970 all of them are. hw.cputype and hw.cpusubtype stay.
+
+machdep.dscr_default is the DSCR of all threads that have set none of their own; root can set it. It is there where hw.optional.streamcontrol
+is.
+
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -110,6 +110,9 @@ extern vm_map_t bsd_pageable_map;
+ 
+ #include <machine/machine_routines.h>
+ #include <machine/cpu_capabilities.h>
++#ifdef __ppc__
++#include <ppc/facility.h>	/* for cpu_generation() and facility_dscr */
++#endif
+ 
+ #include <mach/mach_host.h>		/* for host_info() */
+ 
+@@ -452,6 +455,85 @@ SYSCTL_INT(_hw_optional, OID_AUTO, dcba, CTLFLAG_RD | CTLFLAG_NOAUTO | CTLFLAG_K
+ SYSCTL_INT(_hw_optional, OID_AUTO, datastreams, CTLFLAG_RD | CTLFLAG_NOAUTO | CTLFLAG_KERN, &datastreams_flag, 0, "");
+ SYSCTL_INT(_hw_optional, OID_AUTO, dcbtstreams, CTLFLAG_RD | CTLFLAG_NOAUTO | CTLFLAG_KERN, &dcbtstreams_flag, 0, "");
+ SYSCTL_INT(_hw_optional, OID_AUTO, byteorders, CTLFLAG_RD | CTLFLAG_NOAUTO | CTLFLAG_KERN, &byteorders_flag, 0, "");	/* the fast trap 0x7FF6 */
++/* hw.cpugeneration: 970, POWER8 and so on; hw.cpuversion: the PVR; hw.powerisa: 2070 is Power ISA 2.07 */
++static char	cpugeneration[16];
++static int	cpuversion, powerisa;
++SYSCTL_STRING(_hw, OID_AUTO, cpugeneration, CTLFLAG_RD | CTLFLAG_KERN, cpugeneration, 0, "");
++SYSCTL_INT(_hw, OID_AUTO, cpuversion, CTLFLAG_RD | CTLFLAG_KERN, &cpuversion, 0, "");
++SYSCTL_INT(_hw, OID_AUTO, powerisa, CTLFLAG_RD | CTLFLAG_KERN, &powerisa, 0, "");
++
++/* The sizes of page a program's map can have, smallest first; hw.pagesize is the one it has when it asks for none */
++static char	pagesizes[] = "4096";
++SYSCTL_STRING(_hw, OID_AUTO, pagesizes, CTLFLAG_RD | CTLFLAG_KERN, pagesizes, 0, "");
++
++/*
++ * What later processors have.  A name is there, with 1, when the processor has it and the kernel lets programs use it.
++ */
++#define OPTIONAL_FEATURE(name)	\
++	SYSCTL_INT(_hw_optional, OID_AUTO, name, CTLFLAG_RD | CTLFLAG_NOAUTO | CTLFLAG_KERN, (int *)NULL, 1, "")
++OPTIONAL_FEATURE(vsx);
++OPTIONAL_FEATURE(vectorcrypto);
++OPTIONAL_FEATURE(decimalfloat);
++OPTIONAL_FEATURE(quadatomics);
++OPTIONAL_FEATURE(targetregister);
++OPTIONAL_FEATURE(streamcontrol);
++OPTIONAL_FEATURE(eventbranch);
++OPTIONAL_FEATURE(branchhistory);
++OPTIONAL_FEATURE(transactions);
++OPTIONAL_FEATURE(storagekeys);
++OPTIONAL_FEATURE(strongorder);
++OPTIONAL_FEATURE(scv);
++OPTIONAL_FEATURE(copypaste);
++OPTIONAL_FEATURE(darn);
++OPTIONAL_FEATURE(prefixed);
++OPTIONAL_FEATURE(mma);
++OPTIONAL_FEATURE(isa207);
++OPTIONAL_FEATURE(isa300);
++OPTIONAL_FEATURE(isa310);
++
++static const struct {
++	uint32_t			has;
++	struct sysctl_oid	*oid;
++} optional_features[] = {
++	{CPU_HAS_VSX,	&sysctl__hw_optional_vsx},
++	{CPU_HAS_VECTORCRYPTO,	&sysctl__hw_optional_vectorcrypto},
++	{CPU_HAS_DECIMALFLOAT,	&sysctl__hw_optional_decimalfloat},
++	{CPU_HAS_QUADATOMICS,	&sysctl__hw_optional_quadatomics},
++	{CPU_HAS_TARGETREGISTER,	&sysctl__hw_optional_targetregister},
++	{CPU_HAS_STREAMCONTROL,	&sysctl__hw_optional_streamcontrol},
++	{CPU_HAS_EVENTBRANCH,	&sysctl__hw_optional_eventbranch},
++	{CPU_HAS_BRANCHHISTORY,	&sysctl__hw_optional_branchhistory},
++	{CPU_HAS_TRANSACTIONS,	&sysctl__hw_optional_transactions},
++	{CPU_HAS_STORAGEKEYS,	&sysctl__hw_optional_storagekeys},
++	{CPU_HAS_STRONGORDER,	&sysctl__hw_optional_strongorder},
++	{CPU_HAS_SCV,	&sysctl__hw_optional_scv},
++	{CPU_HAS_COPYPASTE,	&sysctl__hw_optional_copypaste},
++	{CPU_HAS_DARN,	&sysctl__hw_optional_darn},
++	{CPU_HAS_PREFIXED,	&sysctl__hw_optional_prefixed},
++	{CPU_HAS_MMA,	&sysctl__hw_optional_mma},
++	{CPU_HAS_ISA207,	&sysctl__hw_optional_isa207},
++	{CPU_HAS_ISA300,	&sysctl__hw_optional_isa300},
++	{CPU_HAS_ISA310,	&sysctl__hw_optional_isa310},
++};
++
++/*
++ * machdep.dscr_default: the DSCR of the threads that have set none of their own (Power ISA 2.07B, Book II 4.2: bits 39 to 63).
++ */
++static int
++sysctl_dscr_default(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	uint64_t	value = facility_dscr;
++	int			error = SYSCTL_OUT(req, &value, sizeof(value));
++
++	if (error || req->newptr == USER_ADDR_NULL)
++		return(error);
++	if ((error = SYSCTL_IN(req, &value, sizeof(value))))
++		return(error);
++	if (value & ~0x1FFFFFFULL)
++		return(EINVAL);
++	return(facility_set_dscr(value) ? 0 : EBUSY);
++}
++SYSCTL_PROC(_machdep, OID_AUTO, dscr_default, CTLTYPE_QUAD | CTLFLAG_RW | CTLFLAG_NOAUTO, 0, 0, sysctl_dscr_default, "Q", "");
+ #elif defined (__i386__) || defined (__x86_64__)
+ int mmx_flag = -1;
+ int sse_flag = -1;
+@@ -584,6 +666,20 @@ sysctl_mib_init(void)
+ 		sysctl_register_oid(&sysctl__hw_optional_byteorders);
+ 	}
+ 
++	{
++		uint32_t		given = cpu_features_given();
++		unsigned int	i;
++
++		for (i = 0; i < sizeof(optional_features) / sizeof(optional_features[0]); i++)
++			if (given & optional_features[i].has)
++				sysctl_register_oid(optional_features[i].oid);
++		if (given & CPU_HAS_STREAMCONTROL)
++			sysctl_register_oid(&sysctl__machdep_dscr_default);
++	}
++	strlcpy(cpugeneration, cpu_generation()->name, sizeof(cpugeneration));
++	cpuversion = mfpvr();
++	powerisa = cpu_generation()->isa;
++
+ 	/* hw.cpufamily */
+ 	switch (cpusubtype) {
+ 	case CPU_SUBTYPE_POWERPC_750:
+--- a/osfmk/ppc/facilities.c
++++ b/osfmk/ppc/facilities.c
+@@ -13,6 +13,7 @@
+ #include <ppc/cpu_internal.h>
+ #include <ppc/machine_cpu.h>
+ #include <ppc/exception.h>
++#include <ppc/spec_reg.h>
+ #include <ppc/misc_protos.h>
+ #include <ppc/fpu_protos.h>
+ #include <ppc/savearea.h>
+@@ -544,3 +545,53 @@ facility_set_dscr(uint64_t value)
+ 	facility_dscr_busy = 0;
+ 	return TRUE;
+ }
++
++/*
++ * The generations.  Which of them has what: the feature nodes of skiboot (core/cpufeatures.c) and Power ISA 2.07B, 3.0B and 3.1B; no
++ * transactions from POWER9 on, no strong ordering pages in 3.1.  A PowerPC 970 is an implementation of version 2.01 (PowerPC 970FX
++ * User's Manual 1.7).
++ */
++#define HAS_207	(CPU_HAS_VSX | CPU_HAS_VECTORCRYPTO | CPU_HAS_DECIMALFLOAT | CPU_HAS_QUADATOMICS | CPU_HAS_TARGETREGISTER | \
++				CPU_HAS_STREAMCONTROL | CPU_HAS_EVENTBRANCH | CPU_HAS_BRANCHHISTORY | CPU_HAS_STORAGEKEYS | CPU_HAS_ISA207)
++#define HAS_300	(HAS_207 | CPU_HAS_SCV | CPU_HAS_COPYPASTE | CPU_HAS_DARN | CPU_HAS_ISA300)
++#define HAS_310	(HAS_300 | CPU_HAS_PREFIXED | CPU_HAS_MMA | CPU_HAS_ISA310)
++#define HAS_POWER8	(HAS_207 | CPU_HAS_STRONGORDER | CPU_HAS_TRANSACTIONS)
++
++static const struct cpu_generation	cpu_generations[] = {
++	{PROCESSOR_VERSION_970,			2010, "970",		0},
++	{PROCESSOR_VERSION_970FX,		2010, "970",		0},
++	{PROCESSOR_VERSION_970MP,		2010, "970",		0},
++	{PROCESSOR_VERSION_POWER8E,		2070, "POWER8",		HAS_POWER8},
++	{PROCESSOR_VERSION_POWER8NVL,	2070, "POWER8",		HAS_POWER8},
++	{PROCESSOR_VERSION_POWER8,		2070, "POWER8",		HAS_POWER8},
++	{PROCESSOR_VERSION_POWER9,		3000, "POWER9",		HAS_300 | CPU_HAS_STRONGORDER},
++	{PROCESSOR_VERSION_POWER10,		3100, "Power10",	HAS_310},
++	{PROCESSOR_VERSION_POWER11,		3100, "Power11",	HAS_310},
++	{0,								0, "unknown",		0}
++};
++
++const struct cpu_generation *
++cpu_generation(void)
++{
++	const struct cpu_generation	*g;
++	unsigned int				pvr = mfpvr();
++
++	for (g = cpu_generations; g->version && g->version != pvr >> 16; g++)
++		continue;
++	return g;
++}
++
++/*
++ * Those a program can use: the processor has them, and the kernel keeps their registers or they have none.  Transactions, branch
++ * history, storage keys and strong ordering pages need more of the kernel than it does today, as do scv, copy and paste.
++ */
++uint32_t
++cpu_features_given(void)
++{
++	uint32_t	given = CPU_HAS_VECTORCRYPTO | CPU_HAS_DECIMALFLOAT | CPU_HAS_QUADATOMICS | CPU_HAS_DARN | CPU_HAS_ISA207 |
++						CPU_HAS_ISA300 | CPU_HAS_ISA310;
++
++	if (facility_known())
++		given |= CPU_HAS_VSX | CPU_HAS_TARGETREGISTER | CPU_HAS_STREAMCONTROL | CPU_HAS_EVENTBRANCH;
++	return given & cpu_generation()->has;
++}
+--- a/osfmk/ppc/facility.h
++++ b/osfmk/ppc/facility.h
+@@ -75,4 +75,37 @@ extern boolean_t			task_facilities(task_t task);
+ extern boolean_t			thread_facilities(thread_t thread);
+ extern boolean_t			facility_set_dscr(uint64_t value);
+ 
++/*
++ * What this processor is and has, for sysctl
++ */
++struct cpu_generation {
++	unsigned short		version;					/* Upper half of the PVR */
++	unsigned short		isa;						/* 2070 is Power ISA 2.07 */
++	const char			*name;
++	uint32_t			has;						/* CPU_HAS_ */
++};
++
++#define CPU_HAS_VSX				0x00000001
++#define CPU_HAS_VECTORCRYPTO	0x00000002
++#define CPU_HAS_DECIMALFLOAT	0x00000004
++#define CPU_HAS_QUADATOMICS		0x00000008
++#define CPU_HAS_TARGETREGISTER	0x00000010
++#define CPU_HAS_STREAMCONTROL	0x00000020
++#define CPU_HAS_EVENTBRANCH		0x00000040
++#define CPU_HAS_BRANCHHISTORY	0x00000080
++#define CPU_HAS_TRANSACTIONS	0x00000100
++#define CPU_HAS_STORAGEKEYS		0x00000200
++#define CPU_HAS_STRONGORDER		0x00000400
++#define CPU_HAS_SCV				0x00000800
++#define CPU_HAS_COPYPASTE		0x00001000
++#define CPU_HAS_DARN			0x00002000
++#define CPU_HAS_PREFIXED		0x00004000
++#define CPU_HAS_MMA				0x00008000
++#define CPU_HAS_ISA207			0x00010000
++#define CPU_HAS_ISA300			0x00020000
++#define CPU_HAS_ISA310			0x00040000
++
++extern const struct cpu_generation	*cpu_generation(void);
++extern uint32_t				cpu_features_given(void);
++
+ #endif	/* _PPC_FACILITY_H_ */
+--- a/osfmk/ppc/spec_reg.h
++++ b/osfmk/ppc/spec_reg.h
+@@ -47,5 +47,8 @@
+ #define PROCESSOR_VERSION_POWER8E	0x004B	/* Murano */
+ #define PROCESSOR_VERSION_POWER8NVL	0x004C	/* Naples */
+ #define PROCESSOR_VERSION_POWER8	0x004D	/* Venice */
++#define PROCESSOR_VERSION_POWER9	0x004E
++#define PROCESSOR_VERSION_POWER10	0x0080
++#define PROCESSOR_VERSION_POWER11	0x0082
+ 
+ #endif /* _PPC_SPEC_REG_H_ */

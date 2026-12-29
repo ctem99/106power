@@ -1,0 +1,33 @@
+A misaligned lqarx, sthcx., stq, or load or store of VSX is passed up as an alignment exception.
+The emulation after an alignment interruption finds an instruction by a hash of its opcode that is unique among those of a 970 only. It
+took lqarx for lhzx, sthcx. for stswi, stq for std and lxvd2x for ld, and changed a register or storage in place of a signal 10.
+
+--- a/osfmk/ppc/Emulate64.s
++++ b/osfmk/ppc/Emulate64.s
+@@ -356,6 +356,26 @@ a64InstructionTurned:
+ //		cr7 = bits 28-31 of CR are bits 28-31 of opcode if X-form, or 0 if D-form
+ 
+ a64GotInstruction:					// here from program interrupt with instruction in r20
++
++// Instructions a 970 does not have would hash to others: loads and stores of VSX (the last 6 bits of the extended opcode
++// are 12), lqarx (276) and sthcx. (726), and stq (62, a DS field of 2).  They are not emulated.
++
++        rlwinm	r3,r20,6,26,31		// primary opcode
++        rlwinm	r4,r20,31,22,31		// extended opcode
++        rlwinm	r5,r20,31,26,31		// its last 6 bits
++        cmpwi	cr0,r3,31
++        cmpwi	cr1,r5,12			// VSX ?
++        cmpwi	cr4,r4,276			// lqarx ?
++        cmpwi	cr5,r4,726			// sthcx. ?
++        cror	cr1_eq,cr1_eq,cr4_eq
++        rlwinm	r5,r20,0,30,31		// DS field
++        cror	cr1_eq,cr1_eq,cr5_eq
++        cmpwi	cr4,r3,62
++        crand	cr0_eq,cr0_eq,cr1_eq
++        cmpwi	cr5,r5,2			// stq ?
++        crand	cr4_eq,cr4_eq,cr5_eq
++        cror	cr0_eq,cr0_eq,cr4_eq
++        beq--	a64PassAlong
+         rlwinm	r21,r20,6+6,20,25	// move the primary opcode (bits 0-6) to bits 20-25
+         la		r14,saver0(r13)		// r14 <- base address of GPR registers
+         xori	r19,r21,0x07C0		// iff primary opcode is 31, set r19 to 0
