@@ -18,7 +18,6 @@
 #endif
 
 extern int __sandbox_ms(const char *policy, int call, void *argument);        /* libsyscall's */
-int sandbox_check(pid_t, const char *, int, ...);
 
 const char kSBXProfileNoInternet[] = "no-internet";
 const char kSBXProfileNoNetwork[] = "no-network";
@@ -93,19 +92,19 @@ sandbox_free_error(char *errorbuf)
 
 /* 0: allowed; 1: denied; -1: not known, with errno */
 int
-sandbox_check(pid_t pid, const char *operation, int type, ...)
+sandbox_check(pid_t pid, const char *operation, enum sandbox_filter_type type, ...)
 {
 	uint64_t allowed[1] = {0}, arguments[5] = {0};
 	va_list more;
 
-	if (type < 0 || type > 3) {
+	if ((unsigned int)type > SANDBOX_FILTER_LOCAL_NAME) {
 		errno = EINVAL;
 		return -1;
 	}
 	arguments[0] = (uint64_t)(uintptr_t)allowed;
 	arguments[1] = (uint64_t)(int64_t)pid;
 	arguments[2] = (uint64_t)(uintptr_t)operation;
-	if (type != 0) {
+	if (type != SANDBOX_FILTER_NONE) {
 		static const int kinds[] = {0, 1, 4, 5};
 		va_start(more, type);
 		arguments[3] = kinds[type];
