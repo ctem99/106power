@@ -1,0 +1,153 @@
+IOPlatformFunction for ppc64.
+The parameters of a command are passed as uintptr_t: for a command of variable length a parameter is an address.
+
+diff --git a/IOPlatformFunction/IOPlatformFunction.cpp b/IOPlatformFunction/IOPlatformFunction.cpp
+index 59428f0..9d286c5 100644
+--- a/IOPlatformFunction/IOPlatformFunction.cpp
++++ b/IOPlatformFunction/IOPlatformFunction.cpp
+@@ -198,7 +198,7 @@ bool IOPlatformFunction::initWithPlatformDoFunction(OSSymbol *functionName, OSDa
+ 	 * create a new IOPlatformFunction object to handle it
+ 	 */
+ 	if (moreData) {
+-		totalLen += (sizeof(UInt32) * 2);	// Account for pHandle & flags
++		totalLen += ((UInt32)sizeof(UInt32) * 2);	// Account for pHandle & flags
+ 		*moreFunctionData = OSData::withBytes (moreData, (platformFunctionDataLen - totalLen));
+ 		
+ 		platformFunctionDataLen = totalLen;				// Save adjusted length
+@@ -455,9 +455,9 @@ bool
+ IOPlatformFunctionIterator::
+ #endif
+ 	getNextCommand(UInt32 *cmd, UInt32 *cmdLen,
+-					UInt32 *param1, UInt32 *param2, UInt32 *param3, UInt32 *param4, 
+-					UInt32 *param5, UInt32 *param6, UInt32 *param7, UInt32 *param8, 
+-					UInt32 *param9, UInt32 *param10, UInt32 *result)
++					uintptr_t *param1, uintptr_t *param2, uintptr_t *param3, uintptr_t *param4, 
++					uintptr_t *param5, uintptr_t *param6, uintptr_t *param7, uintptr_t *param8, 
++					uintptr_t *param9, uintptr_t *param10, UInt32 *result)
+ {
+ 	if (commandDone) {
+ 		*result = kIOPFNoError;
+@@ -471,7 +471,7 @@ IOPlatformFunctionIterator::
+ 	if (commandPtr == platformFunction->platformFunctionPtr) {
+ #endif
+ 		commandPtr += 2;		// Skip pHandle and flags and adjust length remaining
+-		dataLengthRemaining -= 2 * sizeof(UInt32);
++		dataLengthRemaining -= 2 * (UInt32)sizeof(UInt32);
+ 
+ 		// If this is also a command list then skip over the commandList command and return the first real command
+ 		if (isCommandList) {
+@@ -515,12 +515,13 @@ IOPlatformFunctionIterator::
+ #endif
+ 	scanSubCommand (UInt32 *cmdPtr, UInt32 lenRemaining,
+ 					bool quickScan, UInt32 *cmd, UInt32 *cmdLen,
+-					UInt32 *param1, UInt32 *param2, UInt32 *param3, UInt32 *param4, 
+-					UInt32 *param5, UInt32 *param6, UInt32 *param7, UInt32 *param8, 
+-					UInt32 *param9, UInt32 *param10, UInt32 *result)
++					uintptr_t *param1, uintptr_t *param2, uintptr_t *param3, uintptr_t *param4, 
++					uintptr_t *param5, uintptr_t *param6, uintptr_t *param7, uintptr_t *param8, 
++					uintptr_t *param9, uintptr_t *param10, UInt32 *result)
+ {
+ 	SInt32		fixedLen, *cmdDescPtr, paramDesc, descIndex;
+-	UInt32		*cmdBase, cmdLongLen, paramsUsed = 0, tmpLen, *paramPtr = NULL;
++	UInt32		*cmdBase, cmdLongLen, paramsUsed = 0, tmpLen;
++	uintptr_t	*paramPtr = NULL;
+ 	
+ 	*result = kIOPFNoError;
+ 	cmdBase = cmdPtr;
+@@ -541,7 +542,7 @@ IOPlatformFunctionIterator::
+ 		totalCommandCount = *(cmdPtr++);
+ 		DLOG ("IOPFI::scanSubCommand(0x%lx) - got commandList, totalCmdCount %ld\n", mypfobject, totalCommandCount);
+ 		cmdLongLen += kCommandCommandListLength;
+-		*cmdLen = cmdLongLen * sizeof(UInt32);
++		*cmdLen = cmdLongLen * (UInt32)sizeof(UInt32);
+ 		if (*cmdLen > lenRemaining)
+ 			*result = kIOPFBadCmdLength;		// Too many parameters to return or not enough data
+ 		else
+@@ -562,7 +563,7 @@ IOPlatformFunctionIterator::
+ 		if (((tmpLen - 1) > kIOPFMaxParams) || ((tmpLen * sizeof(UInt32)) > lenRemaining))
+ 			*result = kIOPFBadCmdLength;		// Too many parameters to return or not enough data
+ 		else {
+-			*cmdLen = cmdLongLen * sizeof(UInt32);		// return byte length
++			*cmdLen = cmdLongLen * (UInt32)sizeof(UInt32);		// return byte length
+ 			tmpLen--;
+ 			if (quickScan) {
+ 				// Just need to calculate the length, not return any data
+@@ -600,7 +601,7 @@ IOPlatformFunctionIterator::
+ 			}
+ 		}
+ 		if (fixedLen < 0) {				// Deal with variable portion of command - the current assumption is all other data is variable
+-			*cmdLen = cmdLongLen * sizeof (UInt32);	// byte length, so far
++			*cmdLen = cmdLongLen * (UInt32)sizeof (UInt32);	// byte length, so far
+ 			descIndex = cmdLongLen;		// Index of start of variable data in command descriptor array
+ 			while ((paramDesc = cmdDescPtr[descIndex]) != kCommandDescTerminator) {
+ 				// paramDesc is the index into the fixed portion of the command sequence for the word
+@@ -646,7 +647,7 @@ IOPlatformFunctionIterator::
+ 						default:
+ 							break;
+ 					}
+-					*paramPtr = (UInt32)cmdPtr;
++					*paramPtr = (uintptr_t)cmdPtr;
+ 					paramsUsed++;
+ 				}
+ 				cmdPtr = (UInt32 *)((UInt8 *)cmdPtr + cmdBase[paramDesc]);
+@@ -724,7 +725,7 @@ IOPlatformFunctionIterator::
+ 	// Remember pHandle and flags
+ 	*pHandle = *(cmdPtr++);
+ 	*flags = *(cmdPtr++);
+-	dataLen -= 2 * sizeof(UInt32);		// Adjust for pHandle and flags
++	dataLen -= 2 * (UInt32)sizeof(UInt32);		// Adjust for pHandle and flags
+ 	
+ 	DLOG ("IOPFI::scanCommand: pHandle 0x%lx, flags 0x%lx, len left %ld\n", *pHandle, *flags, dataLen);
+ 	
+diff --git a/IOPlatformFunction/IOPlatformFunction.h b/IOPlatformFunction/IOPlatformFunction.h
+index a8475cc..bd147e3 100644
+--- a/IOPlatformFunction/IOPlatformFunction.h
++++ b/IOPlatformFunction/IOPlatformFunction.h
+@@ -374,9 +374,9 @@ public:
+ 		@discussion This is the primary iterate function and the only one which should be called by other objects
+     */
+     virtual bool getNextCommand(UInt32 *cmd, UInt32 *cmdLen,
+-					UInt32 *param1, UInt32 *param2, UInt32 *param3, UInt32 *param4, 
+-					UInt32 *param5, UInt32 *param6, UInt32 *param7, UInt32 *param8, 
+-					UInt32 *param9, UInt32 *param10, UInt32 *result);
++					uintptr_t *param1, uintptr_t *param2, uintptr_t *param3, uintptr_t *param4, 
++					uintptr_t *param5, uintptr_t *param6, uintptr_t *param7, uintptr_t *param8, 
++					uintptr_t *param9, uintptr_t *param10, UInt32 *result);
+ 
+     /*!
+         @function scanSubCommand
+@@ -393,9 +393,9 @@ public:
+     */
+ 	virtual UInt32 *scanSubCommand (UInt32 *cmdPtr,  UInt32 lenRemaining,
+ 					bool quickScan, UInt32 *cmd, UInt32 *cmdLen,
+-					UInt32 *param1, UInt32 *param2, UInt32 *param3, UInt32 *param4, 
+-					UInt32 *param5, UInt32 *param6, UInt32 *param7, UInt32 *param8, 
+-					UInt32 *param9, UInt32 *param10, UInt32 *result);
++					uintptr_t *param1, uintptr_t *param2, uintptr_t *param3, uintptr_t *param4, 
++					uintptr_t *param5, uintptr_t *param6, uintptr_t *param7, uintptr_t *param8, 
++					uintptr_t *param9, uintptr_t *param10, UInt32 *result);
+     
+     /*!
+         @function scanCommand
+@@ -437,15 +437,15 @@ public:
+ 
+ __BEGIN_DECLS
+ bool getNextCommand(UInt32 *cmd, UInt32 *cmdLen,
+-					UInt32 *param1, UInt32 *param2, UInt32 *param3, UInt32 *param4, 
+-					UInt32 *param5, UInt32 *param6, UInt32 *param7, UInt32 *param8, 
+-					UInt32 *param9, UInt32 *param10, UInt32 *result);
++					uintptr_t *param1, uintptr_t *param2, uintptr_t *param3, uintptr_t *param4, 
++					uintptr_t *param5, uintptr_t *param6, uintptr_t *param7, uintptr_t *param8, 
++					uintptr_t *param9, uintptr_t *param10, UInt32 *result);
+ 					
+ UInt32 *scanSubCommand (UInt32 *cmdPtr, UInt32 lenRemaining,
+ 					bool quickScan, UInt32 *cmd, UInt32 *cmdLen,
+-					UInt32 *param1, UInt32 *param2, UInt32 *param3, UInt32 *param4, 
+-					UInt32 *param5, UInt32 *param6, UInt32 *param7, UInt32 *param8, 
+-					UInt32 *param9, UInt32 *param10, UInt32 *result);
++					uintptr_t *param1, uintptr_t *param2, uintptr_t *param3, uintptr_t *param4, 
++					uintptr_t *param5, uintptr_t *param6, uintptr_t *param7, uintptr_t *param8, 
++					uintptr_t *param9, uintptr_t *param10, UInt32 *result);
+ 					
+ UInt32 *scanCommand (UInt32 *cmdPtr, UInt32 dataLen, UInt32 *cmdTotalLen,
+ 					UInt32 *flags, UInt32 *pHandle, UInt32 *result);

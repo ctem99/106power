@@ -1,0 +1,149 @@
+IOATABlockStorage for ppc64: the interface of the 64-bit IOBlockStorageDevice.
+doAsyncReadWrite takes 64-bit block numbers, storage attributes and a pointer to the completion. The transfer limits are the
+properties kIOMaximumBlockCountReadKey and kIOMaximumBlockCountWriteKey.
+
+diff --git a/IOATABlockStorageCommands.cpp b/IOATABlockStorageCommands.cpp
+index 77a493f..cffbdff 100644
+--- a/IOATABlockStorageCommands.cpp
++++ b/IOATABlockStorageCommands.cpp
+@@ -1374,7 +1374,11 @@ IOATABlockStorageDriver::sHandleCommandCompletion ( IOATACommand * cmd )
+ 		clientData.self->returnATACommandObject ( cmd );
+ 		
+ 		// Signal the completion routine that the request has been completed.
++#ifdef __LP64__
++		IOStorage::complete ( &clientData.completion.async,
++#else
+ 		IOStorage::complete ( clientData.completion.async,
++#endif
+ 							  result,
+ 							  bytesTransferred );
+ 		
+@@ -1541,13 +1545,13 @@ IOATABlockStorageDriver::sSetCommandBuffers ( IOATACommand *		cmd,
+ 	clientData = ( ATAClientData * ) cmd->refCon;
+ 	
+ 	cmd->setBuffer 				( buffer );
+-	cmd->setPosition 			( offset );
+-	cmd->setByteCount 			( numBlocks * kATADefaultSectorSize );
++	cmd->setPosition 			( ( IOByteCount ) offset );
++	cmd->setByteCount 			( ( IOByteCount ) numBlocks * kATADefaultSectorSize );
+ 	cmd->setTransferChunkSize 	( kATADefaultSectorSize );
+ 	
+ 	clientData->buffer 			= buffer;
+-	clientData->bufferOffset 	= offset;
+-	clientData->numberOfBlocks 	= numBlocks;
++	clientData->bufferOffset 	= ( UInt32 ) offset;
++	clientData->numberOfBlocks 	= ( UInt32 ) numBlocks;
+ 	
+ }
+ 
+diff --git a/IOATABlockStorageDevice.cpp b/IOATABlockStorageDevice.cpp
+index bca6060..f9bb7d6 100644
+--- a/IOATABlockStorageDevice.cpp
++++ b/IOATABlockStorageDevice.cpp
+@@ -76,6 +76,16 @@ IOATABlockStorageDevice::attach ( IOService * provider )
+ 		
+ 	}
+ 	
++#ifdef __LP64__
++	// The 64-bit interface has no reportMax methods: the limits are properties
++	UInt64	limit;
++	
++	if ( fProvider->reportMaxReadTransfer ( 512, &limit ) == kIOReturnSuccess )
++		setProperty ( kIOMaximumBlockCountReadKey, limit / 512, 64 );
++	if ( fProvider->reportMaxWriteTransfer ( 512, &limit ) == kIOReturnSuccess )
++		setProperty ( kIOMaximumBlockCountWriteKey, limit / 512, 64 );
++#endif
++	
+ 	reserved = IONew ( ExpansionData, 1 );
+ 	if ( reserved == NULL )
+ 	{
+@@ -428,6 +438,31 @@ IOATABlockStorageDevice::setProperties ( OSObject * properties )
+ 
+ 
+ 
++#ifdef __LP64__
++//---------------------------------------------------------------------------
++// doAsyncReadWrite - 	64-bit interface.
++//---------------------------------------------------------------------------
++
++IOReturn
++IOATABlockStorageDevice::doAsyncReadWrite (
++											IOMemoryDescriptor *	buffer,
++											UInt64					block,
++											UInt64					nblks,
++											IOStorageAttributes *	attributes,
++											IOStorageCompletion *	completion )
++{
++	
++	if ( ( block + nblks ) > 0xFFFFFFFFULL )
++	{
++		return kIOReturnBadArgument;
++	}
++	
++	return doAsyncReadWrite ( buffer, ( UInt32 ) block, ( UInt32 ) nblks, *completion );
++	
++}
++#endif
++
++
+ //---------------------------------------------------------------------------
+ // 
+ 
+diff --git a/IOATABlockStorageDevice.h b/IOATABlockStorageDevice.h
+index a4da907..963a4d6 100644
+--- a/IOATABlockStorageDevice.h
++++ b/IOATABlockStorageDevice.h
+@@ -68,6 +68,14 @@ public:
+     virtual IOReturn	setProperties ( OSObject * properties );
+ 	
+ 	
++#ifdef __LP64__
++	// 64-bit interface; block numbers of more than 32 bits are refused
++	virtual IOReturn	doAsyncReadWrite ( 	IOMemoryDescriptor *	buffer,
++											UInt64					block,
++											UInt64					nblks,
++											IOStorageAttributes *	attributes,
++											IOStorageCompletion *	completion );
++#endif
+ 	virtual IOReturn	doAsyncReadWrite ( 	IOMemoryDescriptor *	buffer,
+ 											UInt32					block,
+ 											UInt32					nblks,
+diff --git a/IOATABlockStorageDriver.cpp b/IOATABlockStorageDriver.cpp
+index fd2128a..31cfa3b 100644
+--- a/IOATABlockStorageDriver.cpp
++++ b/IOATABlockStorageDriver.cpp
+@@ -773,7 +773,7 @@ IOATABlockStorageDriver::getAdditionalDeviceInfoString ( void )
+ {
+ 
+ 	STATUS_LOG ( ( "IOATABlockStorageDriver::getAdditionalDeviceInfoString called.\n" ) );
+-	return ( "[ATA]" );
++	return ( ( char * ) "[ATA]" );
+ 	
+ }
+ 
+diff --git a/IOATABlockStorageDriver.h b/IOATABlockStorageDriver.h
+index 1556ede..bad2af6 100644
+--- a/IOATABlockStorageDriver.h
++++ b/IOATABlockStorageDriver.h
+@@ -382,7 +382,7 @@ public:
+ 	// The initialPowerStateForDomainState() method is called by the power manager
+ 	// to ask us what state we should be in based on the power flags of our parent
+ 	// in the power tree.
+-	virtual UInt32		initialPowerStateForDomainState ( IOPMPowerFlags flags );
++	virtual unsigned long	initialPowerStateForDomainState ( IOPMPowerFlags flags );
+ 	
+ 	virtual IOReturn 	setPowerState ( UInt32			powerStateOrdinal,
+ 										IOService * 	whatDevice );
+diff --git a/IOATABlockStorageDriverPM.cpp b/IOATABlockStorageDriverPM.cpp
+index 1150a68..9aa518e 100644
+--- a/IOATABlockStorageDriverPM.cpp
++++ b/IOATABlockStorageDriverPM.cpp
+@@ -172,7 +172,7 @@ IOATABlockStorageDriver::powerDownHandler (	void * 			refCon,
+ //										initial state the device should be in.
+ //---------------------------------------------------------------------------
+ 
+-UInt32
++unsigned long
+ IOATABlockStorageDriver::initialPowerStateForDomainState (
+ 											IOPMPowerFlags	flags )
+ {

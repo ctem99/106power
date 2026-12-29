@@ -1,0 +1,137 @@
+# The kernel extensions of a Power Mac G5, for ppc64. The keys are in the head of build.sh.
+
+# IOPlatformFunction: the "platform-do-" functions of the device tree. AppleMacRISC4PE: platform expert, U3 and U4, processors
+kext IOPlatformFunction
+tag AppleMacRISC2PE AppleMacRISC2PE-187.0.5
+plist AppleMacRISC2PE.xcodeproj/project.pbxproj:IOPlatformFunction
+strict
+-D _BIG_ENDIAN
+-I IOPlatformFunction
+file IOPlatformFunction/IOPlatformFunction.cpp
+file IOPlatformFunction/IOPlatformFunctionDriver.cpp
+
+kext AppleMacRISC4PE
+tag AppleMacRISC4PE AppleMacRISC4PE-204.0.9
+plist AppleMacRISC4PE.xcodeproj/project.pbxproj:AppleMacRISC4PE
+strict
+-C -Wno-deprecated-declarations
+-D _BIG_ENDIAN
+uses AppleMacRISC2PE AppleMacRISC2PE-187.0.5 IOPlatformFunction .
+without IOPlatformFunction.h
+file MacRISC4PE.cpp
+file MacRISC4CPU.cpp
+file U3.cpp
+file IOPMSlotsMacRISC4.cpp
+file IOPMUSBMacRISC4.cpp
+
+# AppleMacRiscPCI: the HyperTransport, AGP and PCI Express bridges, and the DART, the address translation of device accesses
+kext AppleMacRiscPCI
+tag AppleMacRiscPCI AppleMacRiscPCI-3.4
+plist AppleMacRiscPCI.pbproj/project.pbxproj:AppleMacRiscPCI
+strict
+-I .
+file AppleMacRiscPCI.cpp
+file AppleDART.cpp
+
+# AppleMPIC: the interrupt controllers of K2 and U3
+kext AppleMPIC
+tag AppleMPIC AppleMPIC-1.5.3
+plist AppleMPIC.pbproj/project.pbxproj:AppleMPIC
+strict
+-D _BIG_ENDIAN
+file AppleMPIC.cpp
+
+# AppleK2: the mac-io chip K2. AppleGPIO: its GPIOs, with the function that stops the time bases (platform-do-cpu-timebase)
+kext IOKeyLargo
+tag AppleKeyLargo AppleKeyLargo-172.3.1
+plist Info-IOKeyLargo.plist
+strict
+-D _BIG_ENDIAN
+-C -mno-string
+file KeyLargo.cpp
+file KeyLargoWatchDogTimer.cpp
+file USBKeyLargo.cpp
+file BusTimings.s
+
+kext AppleK2
+tag AppleKeyLargo AppleKeyLargo-172.3.1
+plist Info-AppleK2.plist
+strict
+-D _BIG_ENDIAN
+-C -mno-string
+uses AppleMacRISC2PE AppleMacRISC2PE-187.0.5 IOPlatformFunction .
+without IOPlatformFunction.h
+file AppleK2.cpp
+
+kext MacIOGPIO
+tag AppleGPIO AppleGPIO-131.0.0
+plist AppleGPIO.pbproj/project.pbxproj:MacIOGPIO
+strict
+-D _BIG_ENDIAN
+file MacIOGPIO.cpp
+
+kext AppleGPIO
+tag AppleGPIO AppleGPIO-131.0.0
+plist AppleGPIO.pbproj/project.pbxproj:AppleGPIO
+strict
+-D _BIG_ENDIAN
+uses AppleMacRISC2PE AppleMacRISC2PE-187.0.5 IOPlatformFunction .
+without IOPlatformFunction.h
+file AppleGPIO.cpp
+
+# ATA family, disk driver and the SATA controller of K2
+kext IOATAFamily
+tag IOATAFamily IOATAFamily-251.0.1
+plist Info-IOATAFamily.plist
+strict
+-C -Wno-deprecated-declarations
+file IOATABusCommand.cpp
+file IOATABusInfo.cpp
+file IOATACommand.cpp
+file IOATAController.cpp
+file IOATADevConfig.cpp
+file IOATADevice.cpp
+file ATADeviceNub.cpp
+file ATATimerEventSource.cpp
+file IOPCIATA.cpp
+file MacIOATA.cpp
+
+kext IOATABlockStorage
+tag IOATABlockStorage IOATABlockStorage-130.3.1
+plist IOATABlockStorage.pbproj/project.pbxproj:IOATABlockStorage
+strict
+-C -Wno-deprecated-declarations
+uses IOATAFamily IOATAFamily-251.0.1 . IOKit/ata
+uses IOATABlockStorage IOATABlockStorage-130.3.1 . IOKit/storage/ata
+uses IOATABlockStorage IOATABlockStorage-130.3.1 UserClientLib .
+file IOATABlockStorageCommands.cpp
+file IOATABlockStorageDevice.cpp
+file IOATABlockStorageDriver.cpp
+file IOATABlockStorageDriverPM.cpp
+
+kext AppleK2SATARoot
+tag AppleK2SATARoot AppleK2SATARoot-105.2.2
+plist AppleK2SATARoot.pbproj/project.pbxproj:AppleK2SATARoot
+strict
+uses IOATAFamily IOATAFamily-251.0.1 . IOKit/ata
+file AppleK2SATARoot.cpp
+
+kext AppleK2SATA
+tag AppleK2SATA AppleK2SATA-104.3.2
+plist AppleK2SATA.pbproj/project.pbxproj:AppleK2SATA
+strict
+-C -Wno-deprecated-declarations
+uses IOATAFamily IOATAFamily-251.0.1 . IOKit/ata
+uses AppleK2SATARoot AppleK2SATARoot-105.2.2 . .
+file AppleK2SATA.cpp
+
+# AppleFileSystemDriver: the resource boot-uuid-media for the volume whose UUID BootX enters into /chosen as boot-uuid
+kext AppleFileSystemDriver
+tag AppleFileSystemDriver AppleFileSystemDriver-13
+plist Info.plist
+fill EXECUTABLE_NAME=AppleFileSystemDriver
+fill PRODUCT_NAME=AppleFileSystemDriver
+fill MODULE_NAME=com.apple.driver.AppleFileSystemDriver
+strict
+also apple.powerpc.darwin10 75d0b0d8f7aeae488f0a2a4c400d1d8ff0a1b025 src/releases/10.6.8/AppleRAID-4.0.6/AppleRAIDUserLib.h AppleRAIDUserLib.h
+file AppleFileSystemDriver.cpp
