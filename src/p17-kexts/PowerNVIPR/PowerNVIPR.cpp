@@ -1007,14 +1007,18 @@ IOReturn org_106power_PowerNVIPR::halt(void)
     UInt8 command[16];
     UInt32 code = 0, n, i;
     IOReturn status;
-    bool busy = running;
+    bool busy = true, overdue = false;
+    int tries;
 
     if (!running)
         return kIOReturnNotReady;
-    while (busy && !faults() && milliseconds() < begun + VOLUME_TIME * 1000ULL) {
+    while (busy && milliseconds() < begun + VOLUME_TIME * 1000ULL) {
         collect();
+        work();                                         /* a fault is repaired first */
+        if (!running)
+            return kIOReturnNotResponding;
         for (n = 0, busy = false; n < count; n++)
-            busy |= disks[n]->busy();
+            busy |= disks[n]->tick(&overdue);
         if (busy)
             IOSleep(1);
     }
@@ -1029,6 +1033,8 @@ IOReturn org_106power_PowerNVIPR::halt(void)
     command[0] = SHUT_DOWN;
     command[1] = SHUT_DOWN_WHOLLY;
     status = ask(0, KIND_ADAPTER, command, 0, false, SHUTDOWN_TIME, &code);
+    for (tries = 0; status != kIOReturnSuccess && tries < 1 && bringUpAgain(true); tries++)
+        status = ask(0, KIND_ADAPTER, command, 0, false, SHUTDOWN_TIME, &code);
     if (status == kIOReturnSuccess)
         IOLog(NAME "%s: shut down, its cache is on the disks, after %u ms\n", card->getName(), (unsigned)(milliseconds() - begun));
     else
@@ -1309,6 +1315,7 @@ void org_106power_PowerNVIPRDisk::take(const UInt8 *entry)
     IOSimpleLockLock(lock);
     handle = get32(entry + ENTRY_HANDLE);
     sync = true;                                        /* C 4846-4847 */
+    asleep = false;
     seen = true;
     IOSimpleLockUnlock(lock);
 }
@@ -1730,7 +1737,7 @@ void org_106power_PowerNVIPRDisk::ended(UInt64 done)
 
             /* the first and the last failure of a request are said */
             again = verdict != FAIL && ++tries[slot] <= (verdict == LATER || verdict == START ? NOT_READY_TRIES : TRIES);
-            if (verdict != GOOD && (!again || tries[slot] == 1))
+            if (verdict != GOOD && (!again || (tries[slot] == 1 && !(verdict == START && asleep))))
                 IOLog(NAME "%s: %s of %lld blocks at %lld ends with 0x%08x%s\n", name, what, request->blocks, request->block,
                       (unsigned)code, again ? ", tried again" : "");
             if (!request->memory && (code & 0xffffff00) == CODE_INVALID_COMMAND)
@@ -1741,8 +1748,10 @@ void org_106power_PowerNVIPRDisk::ended(UInt64 done)
                 if (starting & bit)                     /* the unit is started, or not: the request itself says it */
                     verdict = verdict == GOOD ? AGAIN : LATER;
                 starting &= ~bit;
-                if (verdict == START)
+                if (verdict == START) {
                     starting |= bit;
+                    asleep = true;                      /* said once after each reset, not for each request */
+                }
                 result = kIOReturnSuccess;
                 if (gone)
                     result = kIOReturnNotResponding;
