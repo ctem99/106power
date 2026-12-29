@@ -1,7 +1,8 @@
 #!/bin/bash
 # Makes what the first start (first.sh) needs beside the kernel and the firmware layer, for one kernel: its drivers, and the memory disk
 # with the programs of checks.tsv. Both are kept in the main checkout's work/p7/ and made anew when something they are made of has changed.
-# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh> [text | card | whole]
+# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh> [bare | text | card | whole]
+#   bare   as text, without the PCI host bridges: no card is touched by the kernel
 #   text   the machine itself: processors, interrupts, clock, power, NVRAM, sensors, PCI. No driver of a disk, USB, network, screen or
 #          file system: the start runs from memory, and what is not there cannot write
 #   card   the same with the driver of the Radeon R7 430 and the graphics family (default)
@@ -33,6 +34,7 @@ trap 'exit 1' INT TERM
 
 kept=(AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM PowerNVSensors IOPCIFamily PowerNVPCI)
 case $set in
+  bare) kept=(${kept[@]/PowerNVPCI/}) ;;
   text) ;;
   card) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland) ;;
   whole) kept=() ;;

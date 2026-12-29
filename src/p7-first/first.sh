@@ -17,7 +17,8 @@
 #   --files <folder>      no start: writes the files of one into the folder, for the machine's own disk
 #   --from <path>         that folder on the Linux at SCSI 0:2:2, which petitboot mounts read-only; the files are taken from there when
 #                         their sums are those of this start, else from this Mac
-#   --set text|card|whole the drivers: text has none for a screen, card has the Radeon R7 430's (default), whole all of drivers.sh
+#   --set bare|text|card|whole   the drivers (parts.sh says which): bare touches no card, text has the PCI host bridges, card the Radeon
+#                         R7 430 as well (default), whole all of drivers.sh
 #   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-outside-programs)
 #   --drivers <mkext>     another driver package than that of parts.sh
 #   --disk <image>        another memory disk than that of parts.sh; none: no memory disk, the root is where --args says
@@ -67,7 +68,7 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
-case $set in text | card | whole) ;; *) usage ;; esac
+case $set in bare | text | card | whole) ;; *) usage ;; esac
 case $bootargs in *[\'\"\\\$\`]*) fail 'the boot-args have quotation marks or signs of the shell' ;; esac
 [ -x "$ipmi" ] || fail "cannot run $ipmi"
 command -v ipmitool > /dev/null || fail 'ipmitool is not there (brew install ipmitool)'

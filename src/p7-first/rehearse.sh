@@ -6,7 +6,8 @@
 #   -s  a machine laid out as an S822: four chips with five cores, a switch with the SAS adapter and a card of four network ports, a
 #       Radeon R7 430, a switch with an xHCI and two empty ports, a display behind a bridge to PCI. The disk at SCSI 0:2:2 has a menu whose
 #       default entry petitboot starts by itself when nothing stops it. It and three others, 0:2:0, 0:2:1 and 0:2:4, are compared at the
-#       end: nothing may have been written to them. Needs a QEMU with ati-r7-430 and ibm-ipr (src/p16-qemu/patches/r7430, ipr)
+#       end: nothing may have been written to them. Needs a QEMU with ati-r7-430, ibm-ipr and the option
+#       dual-chip-modules (src/p16-qemu/patches/r7430, ipr, dual-chip-modules); without the last the chips are numbered 0 to 3
 #   -f  with -s: a folder made by first.sh --files, which the Linux on 0:2:2 then has as /root/first
 #   -p  QEMU's -smp (10,sockets=1,cores=10,threads=1)     -m  its -m (8G)
 #   REHEARSE_LID=<file>    another skiboot         REHEARSE_IMAGE=<file>  another petitboot
@@ -60,6 +61,10 @@ end() {
 }
 trap end EXIT
 trap 'exit 1' INT TERM
+machine=powernv8
+if [ -n "$like" ]; then
+  "$qemu" -M powernv8,help | grep -q dual-chip-modules && machine+=,dual-chip-modules=on || echo 'rehearse: this QEMU numbers the chips 0 to 3' >&2
+fi
 cards=(-device e1000e,netdev=lan,bus=pcie.1,addr=0 -netdev user,id=lan)
 if [ -n "$like" ]; then
   mkdir "$tmp/files"
@@ -89,7 +94,7 @@ if [ -n "$like" ]; then
 fi
 printf '#!/bin/sh\nexec ipmitool -I lanplus -C 3 -H 127.0.0.1 -p %s -U bench -P bench "$@"\n' "$port" > "$tmp/ipmi"
 chmod +x "$tmp/ipmi"
-"$python" "$here/bench.py" --port "$port" ${options[@]+"${options[@]}"} "$tmp/bench" -- "$qemu" -M powernv8 -m "$memory" -smp "$smp" \
+"$python" "$here/bench.py" --port "$port" ${options[@]+"${options[@]}"} "$tmp/bench" -- "$qemu" -M "$machine" -m "$memory" -smp "$smp" \
   -bios "$lid" -kernel "$image" -append 'console=tty0 console=hvc0 quiet nowatchdog' -vga none -display none -net none -monitor none \
   "${cards[@]}" ${more[@]+"${more[@]}"} 2> "$tmp/python.txt" &
 bench=$!

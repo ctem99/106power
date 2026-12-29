@@ -89,13 +89,19 @@ static int handler SYSCTL_HANDLER_ARGS
 {
 	char line[200];
 	UInt32 ncpu = 0, i, k, count, changed = 0, sets = 0;
-	size_t size = sizeof(ncpu);
+	OSIterator *processors;
 	thread_t thread;
 	int error = 0;
 
 	if (!req->oldptr)
 		return SYSCTL_OUT(req, NULL, 8192);
-	if (sysctlbyname("hw.ncpu", &ncpu, &size, NULL, 0) || !ncpu)
+	/* hw.ncpu cannot be asked for here: the lock of the sysctls is held */
+	processors = IOService::getMatchingServices(IOService::serviceMatching("IOCPU"));
+	while (processors && processors->getNextObject())
+		ncpu++;
+	if (processors)
+		processors->release();
+	if (!ncpu)
 		return EIO;
 	look = (typeof(look))IOMalloc(sizeof(*look));
 	if (!look)
