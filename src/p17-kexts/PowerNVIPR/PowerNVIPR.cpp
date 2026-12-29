@@ -7,9 +7,10 @@
  *     ipr_write=0:2:<n>[@<device id>][,...]
  * names it, by the name Linux gives it: host 0, bus 2, target n, in the order of the adapter's table (C 7036-7062, 1151-1155). <device id>
  * is the adapter's own number for the volume, in hexadecimal, as the log and Linux's attribute device_id show it; with it the volume is
- * only written to when it is that one. A list with an error in it names nothing. Never written to, even when named, are the volumes in
- * never[] and any that begins as a disk of AIX does. The numbers move when a volume is missing: a disk of AIX that is not in never[]
- * shows that they have, and then only volumes named with their device id are written to.
+ * only written to when it is that one. A list with an error in it names nothing, nor does one where only some have a device id: the
+ * firmware's prompt cuts a long line off (80 characters), and the last name must not pass without its id. Never written to, even when
+ * named, are the volumes in never[] and any that begins as a disk of AIX does. The numbers move when a volume is missing: a disk of AIX
+ * that is not in never[] shows that they have, and then only volumes named with their device id are written to.
  * This is decided three times: the volume says that it is write-protected, so that nothing opens it for writing; add() refuses a write;
  * and send(), the only function that gives a command to the adapter, reads the finished request block once more. It lets nothing pass that
  * is not in the table orders[], and the commands there that write only for a volume that may be written to, within its blocks. No
@@ -26,9 +27,10 @@
  *
  * How a request goes. Any thread hands one in (doAsyncReadWrite). It joins the volume's queue and, while one of the volume's 64 slots is
  * free, goes on to the adapter from that same thread; so many processors start requests at once, on 15 volumes 960 of them, within the
- * 1000 the adapter takes (C 143). The adapter writes the number of a request that is done into one answer queue in memory and interrupts,
- * by message where that works, else by the line. The driver's work loop takes the answers. One queue is enough here: the
- * volumes are disks, and all of them together make some thousand answers a second.
+ * 1000 the adapter takes (C 143); for one volume IBM's tools allow 128 and more (iprutils 2d546786d0c1, iprlib.c 9644-9655). The adapter
+ * writes the number of a request that is done into one answer queue in memory and interrupts, by message where that works, else by the
+ * line. The driver's work loop takes the answers. One queue is enough here: the volumes are disks, and all of them together make some
+ * thousand answers a second.
  *
  * Errors. A request that ends with a passing cause is sent again, up to TRIES times. When the adapter stops, says so, or does not answer
  * a request within VOLUME_TIME, it is reset and started anew, up to four times; what it had is then sent once more, and a request that
@@ -227,6 +229,8 @@ static Verdict judge(UInt32 code)
         return START;
     case CODE_RESET_REQUIRED:
         return RESET;
+    case CODE_DEVICE_STATUS:            /* with SCSI's status in the last byte: BUSY, TASK SET FULL */
+        return (code & 0xff) == 0x08 || (code & 0xff) == 0x28 ? LATER : AGAIN;
     }
     switch (code >> 24) {               /* the sense key */
     case 0: case 1:
@@ -1005,14 +1009,18 @@ IOReturn org_106power_PowerNVIPR::halt(void)
     UInt8 command[16];
     UInt32 code = 0, n, i;
     IOReturn status;
-    bool busy = running;
+    bool busy = true, overdue = false;
+    int tries;
 
     if (!running)
         return kIOReturnNotReady;
-    while (busy && !faults() && milliseconds() < begun + VOLUME_TIME * 1000ULL) {
+    while (busy && milliseconds() < begun + VOLUME_TIME * 1000ULL) {
         collect();
+        work();                                         /* a fault is repaired first */
+        if (!running)
+            return kIOReturnNotResponding;
         for (n = 0, busy = false; n < count; n++)
-            busy |= disks[n]->busy();
+            busy |= disks[n]->tick(&overdue);
         if (busy)
             IOSleep(1);
     }
@@ -1027,6 +1035,8 @@ IOReturn org_106power_PowerNVIPR::halt(void)
     command[0] = SHUT_DOWN;
     command[1] = SHUT_DOWN_WHOLLY;
     status = ask(0, KIND_ADAPTER, command, 0, false, SHUTDOWN_TIME, &code);
+    for (tries = 0; status != kIOReturnSuccess && tries < 1 && bringUpAgain(true); tries++)
+        status = ask(0, KIND_ADAPTER, command, 0, false, SHUTDOWN_TIME, &code);
     if (status == kIOReturnSuccess)
         IOLog(NAME "%s: shut down, its cache is on the disks, after %u ms\n", card->getName(), (unsigned)(milliseconds() - begun));
     else
@@ -1094,7 +1104,7 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
 {
     char named[256];
     const char *at;
-    UInt32 low, masked, alerts, target, n;
+    UInt32 low, masked, alerts, target, names, ids, n;
     UInt64 device;
     bool hard, moved = false;
 
@@ -1149,10 +1159,12 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
     if (!PE_parse_boot_argn("ipr_write", named, sizeof(named)))
         named[0] = 0;
     else {
-        for (at = named; at && *at; )
+        for (at = named, names = ids = 0; at && *at; names++) {
             at = readName(at, &target, &device);
-        if (!at || !named[0] || strlen(named) >= sizeof(named) - 2) {
-            IOLog(NAME "ipr_write is not a list of volumes such as 0:2:3,0:2:5: nothing is written to\n");
+            ids += at && device;
+        }
+        if (!at || !named[0] || (ids && ids != names) || strlen(named) >= sizeof(named) - 2) {
+            IOLog(NAME "ipr_write is not a list of volumes such as 0:2:3,0:2:5, all with @<device id> or none: nothing is written to\n");
             named[0] = 0;
         }
     }
@@ -1181,7 +1193,7 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
     for (n = 0; n < count; n++)
         if (!disks[n]->isGone()) {
             disks[n]->registerService();
-            disks[n]->waitQuiet(PATIENCE_SECONDS * 1000000000ULL);                      /* so that disk0, disk1, ... are in the order of the volumes */
+            disks[n]->waitQuiet(PATIENCE_SECONDS * 1000000000ULL);      /* so that disk0, disk1, ... are in the volumes' order */
         }
     PMinit();
     provider->joinPMtree(this);
@@ -1307,6 +1319,7 @@ void org_106power_PowerNVIPRDisk::take(const UInt8 *entry)
     IOSimpleLockLock(lock);
     handle = get32(entry + ENTRY_HANDLE);
     sync = true;                                        /* C 4846-4847 */
+    asleep = false;
     seen = true;
     IOSimpleLockUnlock(lock);
 }
@@ -1436,7 +1449,8 @@ void org_106power_PowerNVIPRDisk::decide(const char *named, bool moved)
         at = readName(at, &target, &wanted);
         if (at && target == number) {
             may = wanted ? wanted == device : !moved;
-            why = may ? 0 : wanted ? "ipr_write names another volume by this number" : "the numbers have moved, and it is named without device id";
+            why = may ? 0 : wanted ? "ipr_write names another volume by this number" :
+                "the numbers have moved, and it is named without device id";
         }
     }
     if (forbidden(number))
@@ -1728,7 +1742,7 @@ void org_106power_PowerNVIPRDisk::ended(UInt64 done)
 
             /* the first and the last failure of a request are said */
             again = verdict != FAIL && ++tries[slot] <= (verdict == LATER || verdict == START ? NOT_READY_TRIES : TRIES);
-            if (verdict != GOOD && (!again || tries[slot] == 1))
+            if (verdict != GOOD && (!again || (tries[slot] == 1 && !(verdict == START && asleep))))
                 IOLog(NAME "%s: %s of %lld blocks at %lld ends with 0x%08x%s\n", name, what, request->blocks, request->block,
                       (unsigned)code, again ? ", tried again" : "");
             if (!request->memory && (code & 0xffffff00) == CODE_INVALID_COMMAND)
@@ -1739,8 +1753,10 @@ void org_106power_PowerNVIPRDisk::ended(UInt64 done)
                 if (starting & bit)                     /* the unit is started, or not: the request itself says it */
                     verdict = verdict == GOOD ? AGAIN : LATER;
                 starting &= ~bit;
-                if (verdict == START)
+                if (verdict == START) {
                     starting |= bit;
+                    asleep = true;                      /* said once after each reset, not for each request */
+                }
                 result = kIOReturnSuccess;
                 if (gone)
                     result = kIOReturnNotResponding;
