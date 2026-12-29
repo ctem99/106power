@@ -251,7 +251,7 @@ class Part:
                 command[0] = WORK + "/bin/c++"
             if path.endswith((".s", ".S")):
                 command += ["-x", "assembler-with-cpp", "-force_cpusubtype_ALL"] + \
-                    [f for f in list(flags) + own if not re.match(r"-(std|f(?!orce)|O|include)", f)]
+                    [f for f in list(flags) + own if not re.match(r"-(std|f(?!orce|dollars)|O|include)", f)]
             else:
                 command += list(flags) + own
             jobs.append((o, path, command + ["-MD", "-MF", o + ".d", "-c", path, "-o", o]))
@@ -311,6 +311,9 @@ class Part:
     def link(self, path, arguments, unstripped=True):
         """Links; path is the file's place in the system. With unstripped the file with its symbols stays in the objects' folder."""
         o = self.obj + "/" + os.path.basename(path)
+        first = self.out + "/usr/lib/dylib1.10.5.o"
+        if "-dylib" in arguments and first not in arguments and os.path.exists(first):
+            arguments = [first] + list(arguments)
         run([WORK + "/bin/ld", "-arch", self.arch, "-syslibroot", self.root, "-no_function_starts",
              "-no_version_load_command"] + list(arguments) + ["-o", o], self.log)
         target = self.out + path

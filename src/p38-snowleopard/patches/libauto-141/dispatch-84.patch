@@ -1,0 +1,87 @@
+libauto-141 is of 10.6; the queues of 10.6.8's libdispatch are asked for by other names. And two blocks less for the compiler.
+--- a/AutoZone.cpp
++++ b/AutoZone.cpp
+@@ -109,7 +109,7 @@
+ 
+         // check to see if global information initialized
+         static dispatch_once_t is_auto_initialized = 0;
+-        dispatch_once(&is_auto_initialized, ^{ setup_shared(); });
++        dispatch_once_f(&is_auto_initialized, NULL, (dispatch_function_t)setup_shared);
+         
+         // zone is at the beginning of data
+         void *next = displace(this, admin_offset());
+@@ -576,6 +576,18 @@
+     // since we don't want the scanner to see an object at one instant and then have the
+     // memory (or isa reference) go crazy on us.
+     // 
++    // Not blocks for the queue, here and in the constructor: GCC 4.2 ends with a fault on those of member functions.
++    struct large_deallocation {
++        Zone *zone;
++        void *block;
++    };
++
++    void Zone::deallocate_large_block(void *work) {
++        large_deallocation *large = (large_deallocation *)work;
++        large->zone->deallocate_large(large->block);
++        aux_free(large);
++    }
++
+     void Zone::block_deallocate(void *block) {
+         
+         // explicitly deallocated blocks must have no associations.
+@@ -615,8 +627,10 @@
+             // use the dispatch queue to deallocate the block "immediately"
+             // note that we keep a refcount on block so it won't also be found by the collector
+             if (collection_queue) {
+-                Zone *zone = this;
+-                dispatch_async(collection_queue, ^{ zone->deallocate_large(block); });
++                large_deallocation *work = (large_deallocation *)aux_malloc(sizeof(large_deallocation));
++                work->zone = this;
++                work->block = block;
++                dispatch_async_f(collection_queue, work, deallocate_large_block);
+             }
+ #else
+             block_decrement_refcount(block);
+--- a/AutoZone.h
++++ b/AutoZone.h
+@@ -342,6 +342,7 @@
+         // thread safe Large deallocation routines.
+         //
+         void deallocate_large(void *block);
++        static void deallocate_large_block(void *work);
+         
+         //
+         // allocate_region
+--- a/auto_zone.cpp
++++ b/auto_zone.cpp
+@@ -28,6 +28,7 @@
+ #include "auto_weak.h"
+ #include "AutoReferenceRecorder.h"
+ #include "auto_trace.h"
++#include <dispatch/private.h>
+ #include "auto_dtrace.h"
+ #include "AutoZone.h"
+ #include "AutoLock.h"
+@@ -759,7 +760,7 @@
+     char *notify_name = getenv("AUTO_COLLECT_EXHAUSTIVE_NOTIFICATION");
+     if (notify_name != NULL) {
+         int token;
+-        notify_register_dispatch(notify_name, &token, dispatch_get_concurrent_queue(DISPATCH_QUEUE_PRIORITY_HIGH), ^(int token) {
++        notify_register_dispatch(notify_name, &token, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^(int token) {
+             auto_collect((auto_zone_t *)azone, AUTO_COLLECT_EXHAUSTIVE_COLLECTION, NULL);
+         });
+     }
+@@ -1254,11 +1255,8 @@
+         // But we don't want the collector to be kept waiting while long running jobs generate garbage.
+         // We avoid collection latency using a special attribute which tells dispatch this queue should 
+         // service jobs immediately even if that requires exceeding the usual concurrent limit.
+-        dispatch_queue_attr_t collection_queue_attrs = dispatch_queue_attr_create();
+-        dispatch_queue_attr_set_flags(collection_queue_attrs, DISPATCH_QUEUE_OVERCOMMIT);
+-        dispatch_queue_attr_set_priority(collection_queue_attrs, DISPATCH_QUEUE_PRIORITY_HIGH);
+-        azone->collection_queue = dispatch_queue_create("Garbage Collection Work Queue", collection_queue_attrs);
+-        dispatch_release(collection_queue_attrs);
++        azone->collection_queue = dispatch_queue_create("Garbage Collection Work Queue", NULL);
++        dispatch_set_target_queue(azone->collection_queue, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, DISPATCH_QUEUE_OVERCOMMIT));
+ #else
+         azone->collection_queue = dispatch_queue_create("Garbage Collection Work Queue", NULL);
+ #endif

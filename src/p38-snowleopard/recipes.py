@@ -74,7 +74,11 @@ def headers(p):
             (dyld + "mach-o/dyld_priv.h", local + "mach-o/"), (dyld + "mach-o/dyld_gdb.h", local + "mach-o/"),
             (dyld + "dlfcn.h", public)):
         build.install(s + "/" + source, target + os.path.basename(source))
-    for h in ("Availability", "AvailabilityInternal", "AvailabilityMacros", "TargetConditionals"):
+    build.install(build.MAIN + "/work/p2-kextbuild/sdk/10A190/usr/include/TargetConditionals.h", public + "TargetConditionals.h")
+    for h in glob.glob(s + "/cctools-750/include/mach-o/*.h"):
+        if not h.endswith("/dyld.h"):
+            build.install(h, public + "mach-o/" + os.path.basename(h))
+    for h in ("Availability", "AvailabilityInternal", "AvailabilityMacros"):
         build.install("%s/CarbonHeaders-18.1/%s.h" % (s, h), public + h + ".h")
     build.install(build.HERE + "/quarantine/quarantine.h", local + "quarantine.h")
     for h in glob.glob(s + "/CommonCrypto-36064/CommonCrypto/*.h"):
@@ -142,6 +146,21 @@ def libc(p):
     for name in ("libc.a", "libc-dyld.a"):
         build.install(p.obj + "/" + name, p.archives + "/" + name.replace("libc.a", "libc-partial.a"))
     p.say("libc-partial.a, libc-dyld.a")
+
+
+def static(p):
+    """Libc and the system calls for programs without dyld, as dyld itself is one: without locks and without cancellation. -static leaves
+    code that only runs where it is linked, below 2 GB; dyld's 64-bit address wants -fPIC beside it."""
+    p.make(p.src, ["libc_static.a"], OBJROOT=p.obj, OBJSUFFIX="o", RC_NONARCH_CFLAGS="-fPIC", MAKEOBJDIR=p.obj)
+    build.install(p.obj + "/libc_static.a", p.archives + "/libc_static.a")
+    p.say("libc_static.a")
+
+
+def static_syscalls(p):
+    shared = p.obj.replace("syscall_static", "libsyscall")
+    p.make(p.src + "/libsyscall", ["libsyscall_static.a"], CFLAGS="-arch %s -fPIC" % p.arch, OBJROOT=shared, MAKEOBJDIR=shared, SYMROOT=shared + "/sym")
+    build.install(shared + "/libsyscall_static.a", p.archives + "/libsyscall_static.a")
+    p.say("libsyscall_static.a")
 
 
 def xcode_archive(name, archive, folder="", extra=(), leave=(), headers=True, given=None):
@@ -228,13 +247,15 @@ def libstdcxx(p):
     build.run(["/usr/bin/make", "-j%d" % p.jobs, "SHELL=/bin/bash", "SUBDIRS=include libmath libsupc++ src po"], p.log, cwd=made, env=e)
     # the header folder the compiler looks into for this processor
     where = p.root + "/usr/include/c++/4.2.1/powerpc-apple-darwin10" + ("/ppc64" if p.arch == "ppc64" else "") + "/bits"
+    if os.path.islink(os.path.dirname(where)):      # the SDK's own points at a 10.5 folder that is not there
+        os.remove(os.path.dirname(where))
     os.makedirs(where, exist_ok=True)
     for h in glob.glob(made + "/include/%s/bits/*.h" % host):
         build.install(os.path.realpath(h), where + "/" + os.path.basename(h))
     build.install(made + "/src/.libs/libstdc++.a", p.archives + "/libstdc++-static.a")
-    libraries = [os.path.join(made, "libsupc++/.libs/libsupc++convenience.a"), os.path.join(made, "src/.libs/libstdc++.a")]
     p.link("/usr/lib/libstdc++.6.0.9.dylib", ["-dylib", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libstdc++.6.dylib",
-           "-compatibility_version", "7", "-current_version", "7.9", "-all_load", libraries[1], "-lSystem.B"])
+           "-compatibility_version", "7", "-current_version", "7.9"] + sorted(glob.glob(made + "/src/*.o") + glob.glob(made + "/libsupc++/*.o")
+           + glob.glob(made + "/libmath/*.o")) + [p.libgcc() + "/libgcc.a", "-lSystem.B"])
     p.into_root("/usr/lib/libstdc++.6.0.9.dylib")
 
 
@@ -244,19 +265,22 @@ def cxx_flags(p):
 
 def libauto(p):
     """The garbage collector's memory, which the Objective-C runtime links."""
+    for h in ("auto_zone.h", "auto_weak.h", "auto_gdb_interface.h"):
+        build.install(p.src + "/" + h, p.root + "/usr/local/include/" + h)
     t = p.target("autodylib")
-    objects = p.built(t, cxx_flags(p) + ["-I" + p.src])
+    os.makedirs(p.obj + "/made", exist_ok=True)
+    build.run([build.WORK + "/bin/dtrace", "-o", p.obj + "/made/auto_dtrace.h", "-h", "-s", p.src + "/auto_dtrace.d"], p.log)
+    objects = p.built(t, cxx_flags(p) + ["-I" + p.src, "-I" + p.src + "/auto_tester"])
     p.link("/usr/lib/libauto.dylib", ["-dylib", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libauto.dylib", "-compatibility_version", "1",
            "-current_version", "1", "-exported_symbols_list", p.src + "/auto_exports"] + objects + ["-lstdc++.6", p.libgcc() + "/libgcc.a", "-lSystem.B"])
     p.into_root("/usr/lib/libauto.dylib")
-    for h in ("auto_zone.h", "auto_weak.h", "auto_gdb_interface.h"):
-        build.install(p.src + "/" + h, p.root + "/usr/local/include/" + h)
 
 
 def objc4(p):
     t = p.target("objc")
     p.headers(t, "/usr/include/objc", "/usr/local/include/objc")
     flags = [f for f in p.flags(t) if "**" not in f] + cxx_flags(p) + ["-I" + p.src + "/runtime", "-I" + p.obj + "/made"]
+    os.makedirs(p.obj + "/made", exist_ok=True)
     build.run([build.WORK + "/bin/dtrace", "-o", p.obj + "/made/objc-probes.h", "-h", "-s", p.src + "/runtime/objc-probes.d"], p.log)
     sources = [(s, own) for s, own, _ in t.sources if not s.endswith(".d")]
     if not any(s.endswith("objc-msg-ppc64.s") for s, _ in sources):
@@ -277,7 +301,7 @@ def dyld(p):
     build.write(p.obj + "/version.c", 'const char dyldVersionString[] = "@(#)PROGRAM:dyld  PROJECT:dyld-132.13\\n";\n'
                 "const double dyldVersionNumber = 132.13;\n")
     objects += p.compile([p.obj + "/version.c"])
-    libraries = ["%s/%s.a" % (p.archives, n) for n in ("libc-dyld", "libc-partial", "libsyscall")]
+    libraries = ["%s/%s.a" % (p.archives, n) for n in ("libc-dyld", "libc_static", "libsyscall_static")]
     p.link("/usr/lib/dyld", ["-dylinker", "-dylinker_install_name", "/usr/lib/dyld", "-e", "__dyld_start", "-seg1addr", base, "-macosx_version_min", "10.6",
            "-exported_symbols_list", p.src + "/src/dyld.exp"] + objects + [p.archives + "/libstdc++-static.a"] + libraries
            + [p.libgcc() + "/libgcc_eh.a", p.libgcc() + "/libgcc.a"])
@@ -443,5 +467,7 @@ PARTS = {
     "libstdcxx": ("libstdcxx-39", libstdcxx),
     "libauto": ("libauto-141", libauto),
     "objc4": ("objc4-437.3", objc4),
+    "syscall_static": ("xnu-1504.15.3", static_syscalls),
+    "libc_static": ("Libc-594.9.5", static),
     "dyld": ("dyld-132.13", dyld),
 }
