@@ -303,6 +303,7 @@
 
 /* the PHY */
 #define BRGPHY_MII_PHY_EXTCTL		0x10	/* PHY extended control */
+#define BRGPHY_PHY_EXTCTL_LED_OFF	0x0008	/* Force LEDs off */
 #define BRGPHY_PHY_EXTCTL_HIGH_LA	0x0001	/* GMII Fifo Elasticy (?) */
 #define BRGPHY_MII_AUXCTL		0x18	/* AUX control */
 #define BRGPHY_AUXCTL_LONG_PKT		0x4000	/* RX long packets */

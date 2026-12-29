@@ -19,7 +19,8 @@
 #         --card none, with --kernel 64: a machine without a graphics card, and so without a window; it is reached by ssh and over --link
 #         --network: with --kernel 64, another network card than e1000e. bcm5719: Broadcom's chip of four ports as in IBM's S822
 #         (src/p16-qemu/patches/bcm5719), en0 to en3 in the guest. The ssh connection leads to en0; each of the others has a network of
-#         its own with nothing in it but what gives the address. Options of the device follow it, e.g. bcm5719,ape=off
+#         its own with nothing in it but what gives the address. Options of the device follow it, e.g. bcm5719,ape=off. With --link
+#         the cable is in en1 of the chip, and there is no second card
 #         --link: a second Ethernet card, en1 in the guest, whose cable leads to another guest started with it: <cable> is a path both
 #         are given, <end> 1 for the one and 2 for the other. Neither needs to be there first; en1 has no address until it is given one
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
@@ -184,8 +185,14 @@ net=(-device xio3130-downstream,id=d4,bus=up,addr=3,chassis=4,slot=4 -device e10
 if [[ $network = bcm5719* ]]; then
   net=(-device "$network,netdev=n0,bus=pcie.1,addr=0.0,multifunction=on,mac=52:54:00:57:19:00")
   for port in 1 2 3; do
-    net+=(-netdev "user,id=port$port,restrict=on,net=10.0.$((port + 2)).0/24"
-      -device "$network,netdev=port$port,bus=pcie.1,addr=0.$port,mac=52:54:00:57:19:0$port")
+    if [ $port -eq 1 ] && [ ${#link[@]} -gt 0 ]; then
+      net+=("${link[@]:0:2}" -device "$network,netdev=n1,bus=pcie.1,addr=0.1,mac=52:54:00:4c:4b:0$end")
+      link=()
+      rm -f "$cable.$end"
+    else
+      net+=(-netdev "user,id=port$port,restrict=on,net=10.0.$((port + 2)).0/24"
+        -device "$network,netdev=port$port,bus=pcie.1,addr=0.$port,mac=52:54:00:57:19:0$port")
+    fi
   done
 fi
 words="-v${bits:+ slto_us=2000000}"      # the limit in microseconds: src/p20-xnu/patches/1315-*

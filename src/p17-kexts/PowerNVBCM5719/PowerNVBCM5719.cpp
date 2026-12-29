@@ -317,15 +317,16 @@ void org_106power_PowerNVBCM5719::phyStart(void)
     up = (phyGet(PHY_STATUS) & PHY_LINK) && (control & PHY_NEGOTIATE) && !(control & (PHY_OFF | PHY_ISOLATED));
     LOG("PHY %04x:%04x at %u, control 0x%04x, %s", phyGet(PHY_ID1), phyGet(PHY_ID2), (unsigned)phy, control,
         up ? "its link is up and is kept" : "a link is negotiated");
+    phySet(BRGPHY_MII_AUXCTL, 2);               /* tg3.c tg3_setup_copper_phy: out of the low power Linux leaves it in */
     if (!up && (control & (PHY_OFF | PHY_ISOLATED))) {
         phySet(PHY_CONTROL, PHY_RESET);
         for (int i = 0; i < 100 && (phyGet(PHY_CONTROL) & PHY_RESET); i++)
             IOSleep(1);
+        phySet(BRGPHY_MII_AUXCTL, 2);
     }
-    /* tg3.c tg3_phy_reset, tg3_setup_copper_phy: out of its low power; frames above 1518 bytes; a lower speed on a bad cable */
-    phySet(BRGPHY_MII_AUXCTL, 2);
+    /* tg3.c tg3_phy_reset: frames above 1518 bytes; the lamps on again; a lower speed on a bad cable */
     phySet(BRGPHY_MII_AUXCTL, phyShadow(0) | BRGPHY_AUXCTL_LONG_PKT);
-    phySet(BRGPHY_MII_PHY_EXTCTL, phyGet(BRGPHY_MII_PHY_EXTCTL) | BRGPHY_PHY_EXTCTL_HIGH_LA);
+    phySet(BRGPHY_MII_PHY_EXTCTL, (phyGet(BRGPHY_MII_PHY_EXTCTL) & ~BRGPHY_PHY_EXTCTL_LED_OFF) | BRGPHY_PHY_EXTCTL_HIGH_LA);
     phySet(BRGPHY_MII_AUXCTL, phyShadow(BRGPHY_AUXCTL_SHADOW_MISC) | BRGPHY_AUXCTL_MISC_WRITE_EN | BRGPHY_AUXCTL_MISC_WIRESPEED_EN |
            BRGPHY_AUXCTL_SHADOW_MISC);
     if (up)
@@ -412,7 +413,8 @@ void org_106power_PowerNVBCM5719::link(void)
 
 /* ---- the chip ----------------------------------------------------------------------------------------------------------- */
 
-/* full power, the memory's and the bus master's bits, which petitboot's Linux has taken away */
+/* full power, and the way to its registers, which petitboot's Linux has closed. It is not bus master before its reset: whatever rings
+   it still knows are another system's */
 bool org_106power_PowerNVBCM5719::wake(void)
 {
     UInt8 power = 0;
@@ -426,8 +428,8 @@ bool org_106power_PowerNVBCM5719::wake(void)
             IOSleep(20);
         }
     }
+    card->setBusMasterEnable(false);
     card->setMemoryEnable(true);
-    card->setBusMasterEnable(true);
     return (card->configRead32(kIOPCIConfigBaseAddress0) & ~15) || card->configRead32(kIOPCIConfigBaseAddress1);
 }
 
@@ -1259,6 +1261,7 @@ bool org_106power_PowerNVBCM5719::start(IOService *provider)
         return false;
     }
     quiet();
+    card->setBusMasterEnable(true);
     apeTell(STOPPING);                          /* until the interface goes up */
 
     /* the boot code has left the address in the chip's memory; else it is where the MAC compares it. tg3.c tg3_get_device_address */
@@ -1331,8 +1334,10 @@ IOReturn org_106power_PowerNVBCM5719::shutDown(OSObject *owner, void *, void *, 
 {
     org_106power_PowerNVBCM5719 *self = (org_106power_PowerNVBCM5719 *)owner;
 
-    if (self->running)
+    if (self->running) {
         self->down();
+        self->say("given back to its firmware");
+    }
     return kIOReturnSuccess;
 }
 

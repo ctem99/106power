@@ -52,13 +52,13 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
  system_ss.add(when: 'CONFIG_IGB_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
 --- /dev/null
 +++ b/hw/net/bcm5719.c
-@@ -0,0 +1,1833 @@
+@@ -0,0 +1,1837 @@
 +/*
 + * Broadcom BCM5719, a gigabit Ethernet controller of four ports (PCI
 + * 14e4:1657, revision A1), as a driver of its host rings meets it.
 + *
 + *   -device bcm5719,netdev=<id>[,mac=<address>][,partner-speed=10|100|1000]
-+ *           [,ape=off][,mailbox=off]
++ *           [,ape=off][,mailbox=off][,msi=off]
 + *
 + * One device is one port, a PCI function of its own. The whole chip:
 + *
@@ -69,6 +69,7 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 + *          when a driver comes and goes
 + * mailbox  the boot code leaves the station address in the chip's memory
 + *          (default); without it the address is in the MAC's registers alone
++ * msi      the function can send its interrupts as messages (default)
 + *
 + * What the chip does is written here after its programmer's guide
 + * (Broadcom 571X-5720-PG102, called PG below, with its sections); where that
@@ -315,7 +316,7 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +    NICState *nic;
 +    NICConf conf;
 +    uint32_t partner_speed;
-+    bool ape, mailbox;
++    bool ape, mailbox, msi;
 +
 +    MemoryRegion bar0, bar2;
 +    uint32_t regs[WINDOW / 4];
@@ -1793,9 +1794,11 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +                     PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar2);
 +
 +    if (pci_pm_init(dev, CFG_PM, errp) < 0 ||
-+        msi_init(dev, CFG_MSI, 1, true, false, errp) < 0) {
++        (s->msi && msi_init(dev, CFG_MSI, 1, true, false, errp) < 0)) {
 +        return;
 +    }
++    /* No Soft Reset (PG 13.2.18): what is in configuration space stays */
++    dev->config[CFG_PM + PCI_PM_CTRL] |= PCI_PM_CTRL_NO_SOFT_RESET;
 +    if (pcie_endpoint_cap_init(dev, CFG_PCIE) < 0) {
 +        error_setg(errp, "bcm5719: no place for the PCI Express capability");
 +        return;
@@ -1840,6 +1843,7 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +    DEFINE_PROP_UINT32("partner-speed", Bcm5719State, partner_speed, 1000),
 +    DEFINE_PROP_BOOL("ape", Bcm5719State, ape, true),
 +    DEFINE_PROP_BOOL("mailbox", Bcm5719State, mailbox, true),
++    DEFINE_PROP_BOOL("msi", Bcm5719State, msi, true),
 +};
 +
 +static const VMStateDescription bcm5719_vmstate = {
