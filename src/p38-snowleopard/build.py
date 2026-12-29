@@ -9,9 +9,10 @@ PART: a name of PARTS in recipes.py; without one, all of them in their order. A 
   command, its source or a header it read has changed; --fresh removes the part's objects first.
 --jobs: compilers at once (default 3). --keep-going: go on after a file that fails, to see all of them.
 In work/p38/build64/ of the main checkout (P38_BUILD=<folder> for another one):
-  tools/      Apple's gcc 4.2.1, its assembler, bsdmake, mig's compiler and the rest from the 10A190 DVD, all with an x86_64 slice,
-              which macOS runs through Rosetta; bin/ what makefiles call by name
-  root/       what is compiled and linked against: 10A190's 10.6 SDK, over it the headers of 10.6.8's projects, and in
+  tools/      Apple's gcc 4.2.1 (build 5646), its assembler, bsdmake and the rest from the DVD of the released 10.6 (10A432), all with an x86_64
+              slice, which macOS runs through Rosetta; bin/ what makefiles call by name. The compiler of the developer build
+              10A190 (5621) is no choice: its blocks have another form than those of the released 10.6
+  root/       what is compiled and linked against: the DVD's 10.6 SDK, over it the headers of 10.6.8's projects, and in
               usr/local/lib/system the parts libSystem is put together from
   src/<project>/, obj/<part>/     the source with patches/<project>/*.patch, and what is made of it; obj/<part>/log.txt
   out/<arch>/ the finished files at their places in the system, one processor's slice each
@@ -37,7 +38,7 @@ import xcode  # noqa: E402
 
 R = "/Volumes/osport/resources"
 SOURCE = R + "/os/src/macosx/apple.powerpc.darwin10/src/releases/10.6.8"
-DVD = R + "/os/install/macosx/MacOSX-10.6-10A190/10.6_snowleopard_10a190_clientdvd.iso"
+DVD = R + "/os/install/macosx/MacOSX-10.6-10A432/Mac_OS_X_Snow_Leopard_10.6_10a432.dmg"
 MAIN = os.path.dirname(subprocess.run(["git", "-C", HERE, "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                       capture_output=True, text=True, check=True).stdout.strip())
 WORK = os.environ.get("P38_BUILD") or MAIN + "/work/p38/build64"
@@ -94,7 +95,7 @@ def prepare():
     for d in ("tmp", "bin", "src", "obj", "out"):
         os.makedirs(WORK + "/" + d, exist_ok=True)
     tools = WORK + "/tools"
-    if not os.path.exists(tools + "/usr/bin/" + GCC):
+    if not os.path.exists(tools + "/usr/bin/" + GCC) or not os.path.exists(WORK + "/root/usr/include"):
         from_dvd(tools)
     xnu = MAIN + "/work/p6-xnu/tools"
     if not os.path.exists(xnu + "/1504/usr/bin/mig"):
@@ -176,33 +177,26 @@ exec arch -x86_64 %s/usr/bin/ar "$@"
     for name in ("libtool", "nm", "strip"):
         if os.path.exists(tools + "/usr/bin/" + name):
             write(WORK + "/bin/" + name, "#!/bin/bash\nexec arch -x86_64 %s/usr/bin/%s \"$@\"\n" % (tools, name), 0o755)
-    root = WORK + "/root"
-    if not os.path.exists(root + "/.sdk"):
-        sdk = MAIN + "/work/p2-kextbuild/sdk/10A190"
-        if not os.path.isdir(sdk):
-            run([HERE + "/../p2-kextbuild/toolchain.sh"], env=dict(os.environ))
-        shutil.rmtree(root, ignore_errors=True)
-        run(["/bin/cp", "-c", "-R", sdk, root])
-        run(["/bin/chmod", "-R", "u+w", root])
-        write(root + "/.sdk", "10A190's MacOSX10.6.sdk\n")
 
 
 def from_dvd(tools):
     import tempfile
-    packages = "Optional Installs.localized/Xcode Tools/Packages/"
+    packages = "Optional Installs.localized/Packages/"
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:      # the osport volume refuses mount points
         mount = tmp + "/dvd"
         os.mkdir(mount)
         run(["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-noverify", "-noautofsck", "-shadow", tmp + "/shadow",
              "-mountpoint", mount, DVD])
         try:
-            for package, what in (("gcc4.2", ["--exclude", "./usr/share/*"]),
-                                  ("DeveloperToolsCLI", sum((["--include", "./usr/" + p] for p in
+            for package, to, what in (("MacOSX10.6", WORK + "/sdk", []), ("gcc4.2", tools, ["--exclude", "./usr/share/*"]),
+                                  ("DeveloperToolsCLI", tools, sum((["--include", "./usr/" + p] for p in
                                    ("bin/*", "share/mk/*", "libexec/gcc/*", "lib/*", "share/bison*")), []))):
                 run(["/usr/bin/xar", "-xf", mount + "/" + packages + package + ".pkg", "-C", tmp, "Payload"])
-                os.makedirs(tools, exist_ok=True)
-                run(["/usr/bin/bsdtar", "-xf", tmp + "/Payload", "-C", tools] + what)
-                run(["/bin/chmod", "-R", "u+rwX", tools])
+                os.makedirs(to, exist_ok=True)
+                run(["/usr/bin/bsdtar", "-xf", tmp + "/Payload", "-C", to] + what)
+                run(["/bin/chmod", "-R", "u+rwX", to])
+            os.rename(WORK + "/sdk/SDKs/MacOSX10.6.sdk", WORK + "/root")
+            shutil.rmtree(WORK + "/sdk")
         finally:
             run(["/usr/bin/hdiutil", "detach", mount])
 

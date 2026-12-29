@@ -74,7 +74,6 @@ def headers(p):
             (dyld + "mach-o/dyld_priv.h", local + "mach-o/"), (dyld + "mach-o/dyld_gdb.h", local + "mach-o/"),
             (dyld + "dlfcn.h", public)):
         build.install(s + "/" + source, target + os.path.basename(source))
-    build.install(build.MAIN + "/work/p2-kextbuild/sdk/10A190/usr/include/TargetConditionals.h", public + "TargetConditionals.h")
     for h in glob.glob(s + "/cctools-750/include/mach-o/*.h"):
         if not h.endswith("/dyld.h"):
             build.install(h, public + "mach-o/" + os.path.basename(h))
@@ -475,7 +474,7 @@ PARTS = {
     "liblaunch": ("launchd-329.3.3", xcode_archive("liblaunch", "liblaunch.a", extra=["-I%s/src/launchd-329.3.3/launchd/src" % build.WORK], headers=False)),
     "keymgr": ("keymgr-22", keymgr),
     "commoncrypto": ("CommonCrypto-36064", xcode_archive("commonCrypto", "libcommonCrypto.a", leave=["AESedp/Intel", "sha1edpLittle"], headers=False)),
-    "libclosure": ("libclosure-38", few("libclosure.a", ["runtime.c", "data.c", build.HERE + "/libclosure/older_names.c"])),
+    "libclosure": ("libclosure-38", few("libclosure.a", ["runtime.c", "data.c"])),
     "quarantine": ("libclosure-38", few("libquarantine.a", [build.HERE + "/quarantine/quarantine.c"], ["-Wall", "-Werror", "-std=gnu99"])),
     "copyfile": ("copyfile-66.1", few("libcopyfile.a", ["copyfile.c"], ["-D__DARWIN_NOW_CANCELABLE=1"])),
     "removefile": ("removefile-17", few("libremovefile.a", ["removefile.c", "removefile_random.c", "removefile_sunlink.c",
