@@ -1,0 +1,34 @@
+The restart after a panic does not wait by a time base that stands still.
+When OPAL cannot start the time base again after an error (2244), the kernel panics, and the 60 s before the restart (2262) never ended. Then
+the polls of OPAL are counted instead, and the restart comes at once.
+
+--- a/osfmk/ppc/panic_restart.c
++++ b/osfmk/ppc/panic_restart.c
+@@ -4,6 +4,7 @@
+ 
+ #include <ppc/machine_host.h>
+ #include <ppc/kept.h>
++#include <ppc/machine_faults.h>
+ #include <ppc/panic_restart.h>
+ #include <pexpert/device_tree.h>
+ 
+@@ -21,6 +22,7 @@
+ #define OPAL_TOKEN_PRESENT			1
+ 
+ #define RESTART_SECONDS		20					/* An OPAL that has not restarted the machine after this time does not */
++#define RESTART_POLLS		10000				/* In the place of any time, without a time base */
+ 
+ static uint32_t		restart_wait = PANIC_RESTART_SECONDS;
+ static uint64_t		restart_to, restart_room;	/* What is left of the memory for the copies */
+@@ -71,9 +73,9 @@
+ static void
+ restart_poll(uint64_t seconds)
+ {
+-	uint64_t start = host_time();
++	uint64_t start = host_time(), polls = 0;
+ 
+-	while (host_time() - start < seconds * host_second())
++	while (machine_fault_no_time ? polls++ < RESTART_POLLS : host_time() - start < seconds * host_second())
+ 		(void)restart_call(OPAL_POLL_EVENTS, 0, 0, 0, 0);
+ }
+ 
