@@ -565,7 +565,8 @@ class First:
                 self.machine["hid0"] = re.findall(r"0x[0-9a-f]{16}", found[0])[-1]
 
     def volumes(self):
-        """What PowerNVIPR said of each volume: into volumes.txt, compared with the list Linux gave. Without ipr_write all are read-only."""
+        """What PowerNVIPR said of each volume: into volumes.txt, compared with the list Linux gave. Without ipr_write all are read-only. A
+        volume of another system that wants START UNIT does not get it: the driver leaves it alone and has no device id to show."""
         with open(os.path.join(self.o.record, "console.txt")) as f:
             text = re.sub(r"(?m)^ *[0-9.]+ ", "", f.read())
         lines = sorted(set(re.findall(r"PowerNVIPR: (0:2:\d+: handle .*)", text)))
@@ -574,6 +575,9 @@ class First:
         with open(os.path.join(self.o.record, "volumes.txt"), "w") as f:
             print("\n".join(lines), file=f)
         here, wrong = {}, []
+        asleep = set(re.findall(r"PowerNVIPR: (0:2:\d+): it wants START UNIT, which this volume does not get", text))
+        if asleep:
+            say(f"  left alone, since they want START UNIT and are other systems': {', '.join(sorted(asleep))}")
         for line in lines:
             say(f"  {line}")
             name, device, aix, rest = re.match(r"(0:2:\d+): .*?device id ([0-9a-f]+),.*AIX's label (yes|no), (.*)", line).groups()
@@ -584,7 +588,7 @@ class First:
             with open(self.o.volumes) as f:
                 linux = {name: device for name, device in re.findall(r"(?m)^== (0:2:\d+):0\n(?:  .*\n)*?  device_id=0x([0-9a-f]+)", f.read())}
             wrong += [f"{name} is {here.get(name, 'not there')}, Linux has {linux.get(name, 'none')}" for name in sorted(here | linux)
-                      if here.get(name) != linux.get(name)]
+                      if here.get(name) != linux.get(name) and name not in asleep]
             say(f"{len(here)} volumes, {len(linux)} in Linux's list: " + ("; ".join(wrong) or "the same device ids by the same names"))
         if wrong or not here:
             self.bad.append("volumes")

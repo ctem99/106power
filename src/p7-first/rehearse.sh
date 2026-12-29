@@ -5,7 +5,7 @@
 # Usage: src/p7-first/rehearse.sh [-s [-f <folder>] [-d <disk>]] [-p <processors>] [-m <memory>] [-q "<QEMU arguments>"] [-b "<options of bench.py>"] [-- <option of first.sh> ...]
 #   -s  a machine laid out as an S822: four chips with five cores, a switch with the SAS adapter and a card of four network ports, a
 #       Radeon R7 430, a switch with an xHCI and two empty ports, a display behind a bridge to PCI. The disk at SCSI 0:2:2 has a menu whose
-#       default entry petitboot starts by itself when nothing stops it. It and three others, 0:2:0, 0:2:1 and 0:2:4, are compared at the
+#       default entry petitboot starts by itself when nothing stops it. It and four others, 0:2:0, 0:2:1, 0:2:3 and 0:2:4, are compared at the
 #       end: nothing may have been written to them. Needs a QEMU with ati-r7-430, ibm-ipr and the option
 #       dual-chip-modules (src/p16-qemu/patches/r7430, ipr, dual-chip-modules); without the last the chips are numbered 0 to 3
 #   -d  with -s: a startup disk of src/p35-startup as the volume 0:2:5 (REHEARSE_OWN: another number). What is written to it is thrown away
@@ -75,7 +75,7 @@ if [ -n "$like" ]; then
   if [ -n "$folder" ]; then mkdir "$tmp/files/root"; cp -R "$folder" "$tmp/files/root/first"; fi
   "$brew/opt/e2fsprogs/sbin/mke2fs" -q -t ext4 -L OTHER -E root_owner=0:0 -d "$tmp/files" "$tmp/disk2.img" 256m
   drives=() volumes=''
-  for n in 0 1 2 4; do
+  for n in 0 1 2 3 4; do       # without a gap: the adapter's volumes are numbered in their order
     [ -z "$own" ] || [ $n != "${REHEARSE_OWN:-5}" ] || continue
     [ $n = 2 ] || python3 -I -c 'import sys; open(sys.argv[1], "wb").write(sys.argv[2].encode() * (4 << 20))' "$tmp/disk$n.img" "AIX disk $n     "
     drives+=(-drive "file=$tmp/disk$n.img,format=raw,if=none,id=volume$n") volumes+=,drive$n=volume$n
@@ -112,6 +112,6 @@ done
 rc=0
 "$here/first.sh" --ipmi "$tmp/ipmi" --serve 10.0.2.2 --slow 10 --record "$record" "$@" || rc=$?
 if [ -n "$like" ]; then
-  if [ "$(disks)" = "$before" ]; then echo 'rehearse: the four disks are as they were'; else echo 'rehearse: A DISK WAS WRITTEN TO'; rc=1; fi
+  if [ "$(disks)" = "$before" ]; then echo 'rehearse: the other disks are as they were'; else echo 'rehearse: A DISK WAS WRITTEN TO'; rc=1; fi
 fi
 exit $rc
