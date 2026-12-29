@@ -99,7 +99,9 @@ def libsyscall(p):
               p.log, env=build.environment(MAKEFILEPATH=build.WORK + "/mk", OBJROOT=p.obj))
     build.run(["/usr/bin/rsync", "-rc", "--delete", made + ".new/", made + "/"], p.log)      # a stub as before is not assembled again
     os.makedirs(p.root + "/usr/include/servers", exist_ok=True)
-    p.make(folder, ["installhdrs"], MIGDEFINES="-DLIBSYSCALL_INTERFACE=1", MAKEOBJDIR=p.obj)
+    # in a folder of its own: what mig makes for the headers has the 32-bit programs' messages for vm_allocate and its like
+    os.makedirs(p.obj + "/headers", exist_ok=True)
+    p.make(folder, ["installhdrs"], MIGDEFINES="-DLIBSYSCALL_INTERFACE=1", MAKEOBJDIR=p.obj + "/headers")
     p.make(folder, ["installhdrs-md"], MAKEOBJDIR=p.obj)
     p.make(folder, ["libsyscall.a"], CFLAGS="-arch " + p.arch)
     build.install(p.obj + "/libsyscall.a", p.archives + "/libsyscall.a")
@@ -216,8 +218,10 @@ def libinfo(p):
                          ("membership", ["-D__MigTypeCheck=1", "-DDS_AVAILABLE"]), ("netinfo", []), ("nis", []), ("rpc", []), ("util", ["-DINET6=1"])):
         text = open("%s/%s.subproj/Makefile" % (p.src, folder)).read().replace("\\\n", " ")
         files = [f for line in re.findall(r"^CFILES\s*\+?=(.*)$", text, re.M) for f in line.split() if re.match(r"\w+\.c$", f)]
-        objects += p.compile(["%s.subproj/%s" % (folder, f) for f in files], ["-I%s/%s.subproj" % (p.src, folder)] + common + more)
-    p.archive("libinfo.a", objects)
+        # the answer to a question asked for libresolv is taken in older_names/libinfo_async.c, not thrown away
+        files = [(f, ["-DlibinfoDSmig_do_Response_async=no_answer_wanted", "-DLI_DSLookupGetProcedureNumber=own_procedure_number"] if f == "ds_module.c" else []) for f in files]
+        objects += p.compile([("%s.subproj/%s" % (folder, f), own) for f, own in files], ["-I%s/%s.subproj" % (p.src, folder)] + common + more)
+    p.archive("libinfo.a", objects + p.compile([build.HERE + "/older_names/libinfo_async.c"], common))
 
 
 def few(archive, sources, flags=()):
@@ -273,9 +277,12 @@ def libauto(p):
     t = p.target("autodylib")
     os.makedirs(p.obj + "/made", exist_ok=True)
     build.run([build.WORK + "/bin/dtrace", "-o", p.obj + "/made/auto_dtrace.h", "-h", "-s", p.src + "/auto_dtrace.d"], p.log)
-    objects = p.built(t, cxx_flags(p) + ["-I" + p.src, "-I" + p.src + "/auto_tester"])
+    flags = cxx_flags(p) + ["-I" + p.src, "-I" + p.src + "/auto_tester"]
+    objects = p.built(t, flags) + p.compile([build.HERE + "/older_names/libauto.cpp"], p.flags(t) + flags)
+    names = p.obj + "/auto_exports"
+    build.write(names, open(p.src + "/auto_exports").read() + "\n_auto_zone_set_layout_type\n_auto_zone_write_barrier_range\n")
     p.link("/usr/lib/libauto.dylib", ["-dylib", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libauto.dylib", "-compatibility_version", "1",
-           "-current_version", "1", "-exported_symbols_list", p.src + "/auto_exports"] + objects + ["-lstdc++.6", p.libgcc() + "/libgcc.a", "-lSystem.B"])
+           "-current_version", "1", "-exported_symbols_list", names] + objects + ["-lstdc++.6", p.libgcc() + "/libgcc.a", "-lSystem.B"])
     p.into_root("/usr/lib/libauto.dylib")
 
 
@@ -289,7 +296,8 @@ def objc4(p):
     if not any(s.endswith("objc-msg-ppc64.s") for s, _ in sources):
         sources.append((p.src + "/runtime/Messengers.subproj/objc-msg-ppc64.s", []))
     p.link("/usr/lib/libobjc.A.dylib", ["-dylib", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libobjc.A.dylib", "-compatibility_version", "1",
-           "-current_version", "227", "-unexported_symbols_list", p.src + "/unexported_symbols"] + p.compile(sources, flags)
+           "-current_version", "227", "-unexported_symbols_list", p.src + "/unexported_symbols"]
+           + p.compile(sources + [build.HERE + "/older_names/objc4.m"], flags)
            + ["-lauto", "-lstdc++.6", p.libgcc() + "/libgcc.a", "-lSystem.B"])
     p.into_root("/usr/lib/libobjc.A.dylib")
 

@@ -121,3 +121,4 @@ ___udivmodti4
 ___udivti3
 ___umoddi3
 ___umodti3
+___eprintf
