@@ -76,7 +76,7 @@ give
 for f in /System/Library/CoreServices/Resources/*.lproj/AppleSystemInfo.strings; do
   edit "$f" -E -e '/^"2xCPUFormat"/{' -e p -e 's/^"2xCPUFormat"([[:space:]]*=[[:space:]]*).*/"2xCPUNumber"\1"2 x %@";/' -e '}' \
     -e '/^"SpeedAndTypeFormat"/{' -e p -e 's/^"Speed/"Cores/' -e 's/= *"/= "%3$d-core /' -e '}'
-  [ "$(iconv -f UTF-16 -t UTF-8 "$f" | grep -cF -e '= "2 x %@";' -e '= "%3$d-core %')" = 2 ] || fail "$f has other lines for the processor"
+  [ "$(iconv -f UTF-16 -t UTF-8 "$f" | grep -cE -e '^"2xCPUNumber".*= "2 x %@";' -e '^"CoresAndTypeFormat".*= "%3[$]d-core %')" = 2 ] || fail "$f has other lines for the processor"
 done
 # renamed <file> <how many>: the title in a file of text
 renamed() {
