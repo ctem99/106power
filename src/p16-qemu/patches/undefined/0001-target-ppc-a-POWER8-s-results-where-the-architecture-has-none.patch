@@ -1,0 +1,290 @@
+From: 106power
+Subject: [PATCH] target/ppc: a POWER8's results where the architecture has none
+
+Origin: 106power P20
+
+QEMU gave the dividend as the quotient of a division by 0, so that a kernel
+that divides by 0 ran there and failed on the machine. For the POWER8 models:
+
+- divw, divwu, divd and divdu by 0, and of the most negative number by -1,
+  give 0, in CR0 too. POWER8 User's Manual 3.1.4.11, p. 67: "If the divisor is
+  0, RT is set to zero. If Rc = '1' also, CR0 is set to '0010'"; both cases
+  read on a POWER8, PVR 004b0201, under Linux on 2026-12-30.
+- mulhw and mulhwu: "RT[0:31] contains the same result as RT[32:63]" (same
+  page, same reading).
+- an update form in 32-bit mode leaves all 64 bits of the sum in RA: "effective
+  address computations use all 64 bits of the relevant registers ... and
+  produce a 64-bit result", of which 32-bit mode ignores the high half for
+  the access (Power ISA 2.07B Book I 1.5.1).
+
+The property "strict" reports each undefined quotient, once for each address
+of an instruction: "strict-power8: division at ...".
+
+The processor's results, by which these were checked with the same program
+(shown for one dividend; the others are alike):
+
+  divd   8000000000000000 by 0 = 0000000000000000, by -1 = 0000000000000000
+  divdu  ffffffffbffff000 by 0 = 0000000000000000, by -1 = 0000000000000000
+  divw   0000000080000000 by 0 = 0000000000000000, by -1 = 0000000000000000
+  divw   0000000000000001 by 0 = 0000000000000000, by -1 = 00000000ffffffff
+  divwu  1234567889abcdef by 0 = 0000000000000000, by -1 = 0000000000000000
+  divde  1234567889abcdef by 0 = 0000000000000000, by -1 = 0000000000000000
+  divdeu 1234567889abcdef by 0 = 0000000000000000, by -1 = 1234567889abcdef
+  divwe  1234567889abcdef by 0 = 0000000000000000, by -1 = 0000000000000000
+  divweu 1234567889abcdef by 0 = 0000000000000000, by -1 = 0000000089abcdef
+  mulhw  1234567889abcdef by 1234567889abcdef = 36b1b9d836b1b9d8
+  mulhwu 1234567889abcdef by 1234567889abcdef = 4a0955b64a0955b6
+  XER after divwo. and divduo. by 0: c0000000; CR0 after divdu. by 0, SO
+  set: 3
+---
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -687,6 +687,7 @@
+         env, tl, tl, i32)
+ DEF_HELPER_5(strict_tlbie, void, env, tl, tl, tl, i32)
+ DEF_HELPER_4(strict_mtspr, void, env, i32, tl, tl)
++DEF_HELPER_3(strict_divide, void, env, tl, i32)
+ DEF_HELPER_3(strict_denormal, noreturn, env, i32, tl)
+ DEF_HELPER_2(strict_fsel, void, env, i32)
+ DEF_HELPER_2(strict_written, void, env, i32)
+--- a/target/ppc/strict-power8.c
++++ b/target/ppc/strict-power8.c
+@@ -32,6 +32,10 @@
+  *   the difference, and a register written by a debugger keeps its mark.
+  *   Which instructions these are is in strict-power8-vsr.c.
+  *
++ * - A quotient the architecture leaves undefined is reported. That it is 0,
++ *   and not the dividend, is so for the POWER8 models without the property
++ *   too.
++ *
+  * A case is reported once for each address of an instruction, in the log (-d,
+  * -D) or, when there is none, on stderr. Its line starts "strict-power8: ".
+  *
+@@ -75,6 +79,7 @@
+     STRICT_MTSPR,
+     STRICT_CACHED,
+     STRICT_DENORMAL,
++    STRICT_DIVIDE,
+ } StrictKind;
+ 
+ static QemuMutex strict_lock;
+@@ -566,6 +571,18 @@
+ }
+ 
+ /* The registers */
++
++/* @undefined: the divisor is 0, or the division the most negative by -1 */
++void helper_strict_divide(CPUPPCState *env, target_ulong pc, uint32_t undefined)
++{
++    if (undefined) {
++        strict_report(STRICT_DIVIDE, 0, pc,
++                      "division at 0x%016" PRIx64 " (%s): by 0, or of the most "
++                      "negative number by -1, the quotient is undefined",
++                      (uint64_t)pc,
++                      FIELD_EX64(env->msr, MSR, PR) ? "program" : "system");
++    }
++}
+ 
+ void helper_strict_mtspr(CPUPPCState *env, uint32_t sprn, target_ulong val,
+                          target_ulong pc)
+--- a/target/ppc/translate/fixedpoint-impl.c.inc
++++ b/target/ppc/translate/fixedpoint-impl.c.inc
+@@ -24,7 +24,7 @@
+ static bool do_ldst(DisasContext *ctx, int rt, int ra, TCGv displ, bool update,
+                     bool store, MemOp mop)
+ {
+-    TCGv ea;
++    TCGv ea, sum;
+ 
+     if (update && (ra == 0 || (!store && ra == rt))) {
+         gen_invalid(ctx);
+@@ -33,6 +33,7 @@
+     gen_set_access_type(ctx, ACCESS_INT);
+ 
+     ea = do_ea_calc(ctx, ra, displ);
++    sum = update ? do_ea_update(ctx, ra, displ, ea) : ea;
+     mop ^= ctx->default_tcg_memop_mask;
+     if (store) {
+         tcg_gen_qemu_st_tl(cpu_gpr[rt], ea, ctx->mem_idx, mop);
+@@ -40,7 +41,7 @@
+         tcg_gen_qemu_ld_tl(cpu_gpr[rt], ea, ctx->mem_idx, mop);
+     }
+     if (update) {
+-        tcg_gen_mov_tl(cpu_gpr[ra], ea);
++        tcg_gen_mov_tl(cpu_gpr[ra], sum);
+     }
+     return true;
+ }
+@@ -499,6 +500,13 @@
+     tcg_gen_trunc_tl_i32(t1, cpu_gpr[a->rb]);
+     helper(t0, t1, t0, t1);
+     tcg_gen_extu_i32_tl(cpu_gpr[a->rt], t1);
++#if defined(TARGET_PPC64)
++    if (is_power8(ctx)) {
++        /* The high half, undefined, is the low one (UM 3.1.4.11) */
++        tcg_gen_deposit_i64(cpu_gpr[a->rt], cpu_gpr[a->rt], cpu_gpr[a->rt],
++                            32, 32);
++    }
++#endif
+     if (unlikely(a->rc)) {
+         gen_set_Rc0(ctx, cpu_gpr[a->rt]);
+     }
+--- a/target/ppc/translate/fp-impl.c.inc
++++ b/target/ppc/translate/fp-impl.c.inc
+@@ -889,7 +889,7 @@
+ static bool do_lsfpsd(DisasContext *ctx, int rt, int ra, TCGv displ,
+                       bool update, bool store, bool single)
+ {
+-    TCGv ea;
++    TCGv ea, sum;
+     TCGv_i64 t0;
+     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
+     REQUIRE_FPU(ctx);
+@@ -900,6 +900,7 @@
+     gen_set_access_type(ctx, ACCESS_FLOAT);
+     t0 = tcg_temp_new_i64();
+     ea = do_ea_calc(ctx, ra, displ);
++    sum = update ? do_ea_update(ctx, ra, displ, ea) : ea;
+     if (store) {
+         get_fpr(t0, rt);
+         if (single) {
+@@ -916,7 +917,7 @@
+         set_fpr(rt, t0);
+     }
+     if (update) {
+-        tcg_gen_mov_tl(cpu_gpr[ra], ea);
++        tcg_gen_mov_tl(cpu_gpr[ra], sum);
+     }
+     return true;
+ }
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -1811,6 +1811,38 @@
+     }
+ }
+ 
++/*
++ * The models whose results are those of the POWER8 User's Manual, 3.1.4.11,
++ * where the architecture leaves them undefined
++ */
++static bool is_power8(DisasContext *ctx)
++{
++    return (ctx->insns_flags2 & (PPC2_ISA207S | PPC2_ISA300)) == PPC2_ISA207S;
++}
++
++/*
++ * A quotient the architecture leaves undefined (@undefined is not 0): by 0,
++ * or of the most negative number by -1. A POWER8 gives 0, and CR0 says so
++ * (User's Manual 3.1.4.11 for the divisor 0; both read on PVR 004b0201). The
++ * CPU property "strict" reports them.
++ */
++static void gen_undefined_quotient_i32(DisasContext *ctx, TCGv_i32 quotient,
++                                       TCGv_i32 undefined)
++{
++    if (is_power8(ctx)) {
++        TCGv_i32 zero = tcg_constant_i32(0);
++
++        tcg_gen_movcond_i32(TCG_COND_NE, quotient, undefined, zero, zero,
++                            quotient);
++    }
++#if defined(TARGET_PPC64) && !defined(CONFIG_USER_ONLY)
++    if (unlikely(ctx->strict)) {
++        gen_helper_strict_divide(tcg_env, tcg_constant_tl(ctx->cia),
++                                 undefined);
++    }
++#endif
++}
++
+ static inline void gen_op_arith_divw(DisasContext *ctx, TCGv ret,
+                                      TCGv arg1, TCGv arg2, bool sign,
+                                      bool compute_ov, bool compute_rc0)
+@@ -1831,12 +1863,14 @@
+         tcg_gen_movi_i32(t3, 0);
+         tcg_gen_movcond_i32(TCG_COND_NE, t1, t2, t3, t2, t1);
+         tcg_gen_div_i32(t3, t0, t1);
++        gen_undefined_quotient_i32(ctx, t3, t2);
+         tcg_gen_extu_i32_tl(ret, t3);
+     } else {
+         tcg_gen_setcondi_i32(TCG_COND_EQ, t2, t1, 0);
+         tcg_gen_movi_i32(t3, 0);
+         tcg_gen_movcond_i32(TCG_COND_NE, t1, t2, t3, t2, t1);
+         tcg_gen_divu_i32(t3, t0, t1);
++        gen_undefined_quotient_i32(ctx, t3, t2);
+         tcg_gen_extu_i32_tl(ret, t3);
+     }
+     if (compute_ov) {
+@@ -1853,6 +1887,25 @@
+ }
+ 
+ #if defined(TARGET_PPC64)
++static void gen_undefined_quotient_i64(DisasContext *ctx, TCGv_i64 quotient,
++                                       TCGv_i64 undefined)
++{
++    if (is_power8(ctx)) {
++        TCGv_i64 zero = tcg_constant_i64(0);
++
++        tcg_gen_movcond_i64(TCG_COND_NE, quotient, undefined, zero, zero,
++                            quotient);
++    }
++#if !defined(CONFIG_USER_ONLY)
++    if (unlikely(ctx->strict)) {
++        TCGv_i32 t = tcg_temp_new_i32();
++
++        tcg_gen_extrl_i64_i32(t, undefined);
++        gen_helper_strict_divide(tcg_env, tcg_constant_tl(ctx->cia), t);
++    }
++#endif
++}
++
+ static inline void gen_op_arith_divd(DisasContext *ctx, TCGv ret,
+                                      TCGv arg1, TCGv arg2, bool sign,
+                                      bool compute_ov, bool compute_rc0)
+@@ -1873,11 +1926,13 @@
+         tcg_gen_movi_i64(t3, 0);
+         tcg_gen_movcond_i64(TCG_COND_NE, t1, t2, t3, t2, t1);
+         tcg_gen_div_i64(ret, t0, t1);
++        gen_undefined_quotient_i64(ctx, ret, t2);
+     } else {
+         tcg_gen_setcondi_i64(TCG_COND_EQ, t2, t1, 0);
+         tcg_gen_movi_i64(t3, 0);
+         tcg_gen_movcond_i64(TCG_COND_NE, t1, t2, t3, t2, t1);
+         tcg_gen_divu_i64(ret, t0, t1);
++        gen_undefined_quotient_i64(ctx, ret, t2);
+     }
+     if (compute_ov) {
+         tcg_gen_mov_tl(cpu_ov, t2);
+@@ -2622,6 +2677,22 @@
+ 
+ #if defined(TARGET_PPC64)
+ /* EA <- (ra == 0) ? 0 : GPR[ra] */
++/*
++ * What an update form leaves in RA. In 32-bit mode the high half of the sum
++ * is ignored for the access only (Power ISA 2.07B Book I 1.5.1): RA gets all
++ * 64 bits. Call it before the access, which may change the registers.
++ */
++static TCGv do_ea_update(DisasContext *ctx, int ra, TCGv displ, TCGv ea)
++{
++    if (NARROW_MODE(ctx) && is_power8(ctx)) {
++        TCGv sum = tcg_temp_new();
++
++        tcg_gen_add_tl(sum, cpu_gpr[ra], displ);
++        return sum;
++    }
++    return ea;
++}
++
+ static TCGv do_ea_calc_ra(DisasContext *ctx, int ra)
+ {
+     TCGv EA = tcg_temp_new();
+@@ -3287,11 +3358,6 @@
+ #endif
+ 
+ /* A POWER8 checks the address first, whatever the reservation is */
+-static bool is_power8(DisasContext *ctx)
+-{
+-    return (ctx->insns_flags2 & (PPC2_ISA207S | PPC2_ISA300)) == PPC2_ISA207S;
+-}
+-
+ static void gen_conditional_store(DisasContext *ctx, MemOp memop)
+ {
+     TCGLabel *lfail;
