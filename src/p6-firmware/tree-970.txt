@@ -151,6 +151,11 @@
 #   The order: the boot thread (mfspr PIR, as skiboot's "CPU: Boot CPU PIR is ..." line) is CPU 0, then every
 #   other thread of every FDT core node in the FDT's order.
 #
+# /cpus/ibm,powerpc-cpu-features, behind the threads; no G5 has it, and an old skiboot has none
+#   The node of that name in the FDT with all below it, unchanged (tree970.c copy_unchanged): a node for each feature
+#   of the processors (skiboot core/cpufeatures.c, doc/device-tree/ibm,powerpc-cpu-features/binding.rst), whole names,
+#   phandle and dependencies too. The 64-bit kernel narrows by it what it knows of a processor's version.
+#
 # /memory  (ROM 35238-35252; reg by make-memory-"reg" 112166-112211, encode-2ints and encode-int)
 #   name, device_type "memory"
 #   reg             (address hi, address lo, size hi, size lo): the FDT memory nodes' reg pairs (FDT root
