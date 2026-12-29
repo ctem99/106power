@@ -1,0 +1,169 @@
+What the 64-bit PowerPC kernel xnu-1504.15.3 needs of the rest of the family.
+
+Byte order: IOUSBFamily-424.4.1 still turns the packet size of an endpoint descriptor around, this source no longer does; the bytes for
+each interval of a super speed endpoint, the version and the maker of a device and the characteristics of a hub are the same case.
+
+The published source lacks AppleUSBHubPort::HandleLinkState, which is written here from its caller and from USB 3.0. The message that a
+device has woken the machine has its number in later kernels only.
+
+--- a/AppleUSBHub/Classes/AppleUSBHub.cpp
++++ b/AppleUSBHub/Classes/AppleUSBHub.cpp
+@@ -51,6 +51,10 @@
+ #include "AppleUSBHubPort.h"
+ #include "USBTracepoints.h"
+ 
++#ifndef kIOMessageDeviceSignaledWakeup
++#define kIOMessageDeviceSignaledWakeup  iokit_common_msg(0x350)
++#endif
++
+ //================================================================================================
+ //
+ //   Local Definitions
+@@ -1213,7 +1217,7 @@ AppleUSBHub::ConfigureHub()
+ 
+     hsFlags |= (_hubDescriptor.numPorts << kUSBHSHubFlagsNumPortsShift);
+ 	
+-	hubTTThinkTime = ((_hubDescriptor.characteristics & kHubTTThinkTimeMask) >> kHubTTThinkTimeShift);
++	hubTTThinkTime = ((USBToHostWord(_hubDescriptor.characteristics) & kHubTTThinkTimeMask) >> kHubTTThinkTimeShift);
+ 	
+ 	hsFlags |= (hubTTThinkTime << kUSBHSHubFlagsTTThinkTimeShift);
+ 	hsFlags |= kUSBHSHubFlagsMoreInfoMask;										// these fields are now valid
+--- a/AppleUSBHub/Classes/AppleUSBHubPort.cpp
++++ b/AppleUSBHub/Classes/AppleUSBHubPort.cpp
+@@ -3165,6 +3165,23 @@ AppleUSBHubPort::DefaultPortLinkStateChangeHandler(UInt16 changeFlags, UInt16 st
+ }
+ 
+ 
++// A super speed link in SS.Inactive or Compliance Mode leaves it by a warm reset only (USB 3.0, 7.5.4 and 7.5.10); every other state is
++// part of the link's normal life
++IOReturn 
++AppleUSBHubPort::HandleLinkState(UInt16 changeFlags, UInt16 statusFlags)
++{
++	UInt16		linkState = GETLINKSTATE(statusFlags);
++	IOReturn	kr = kIOReturnSuccess;
++	
++	if (!_hub->_ssHub || (linkState != kSSHubPortLinkStateSSInactive && linkState != kSSHubPortLinkStateComplianceMode))
++		return kr;
++	SetPortVector(&AppleUSBHubPort::DefaultResetChangeHandler, kHubPortBeingReset);
++	kr = _hub->SetPortFeature(kUSBHubPortBHPortResetFeature, _portNum);
++	USBLog(1, "AppleUSBHubPort[%p]::HandleLinkState - Port %d of Hub at 0x%x (0x%04x,0x%04x) In %s, warm reset returned 0x%x", this, _portNum, (uint32_t)_hub->_locationID, statusFlags, changeFlags, _hub->LinkStateName(linkState), kr);
++	return kr;
++}
++
++
+ IOReturn 
+ AppleUSBHubPort::DefaultPortConfigErrChangeHandler(UInt16 changeFlags, UInt16 statusFlags)
+ {
+--- a/IOUSBFamily/Classes/IOUSBDevice.cpp
++++ b/IOUSBFamily/Classes/IOUSBDevice.cpp
+@@ -431,7 +431,7 @@ IOUSBDevice::start( IOService * provider )
+         USBLog(3,"%s[%p]::start USB Device specified bNumConfigurations of 0, which is not legal", getName(), this);
+     }
+ 	
+-	if  ((_descriptor.idVendor == 0x13FE) &&  ((_descriptor.idProduct == 0x1E00) ||(_descriptor.idProduct == 0x1F00)) )
++	if  ((USBToHostWord(_descriptor.idVendor) == 0x13FE) &&  ((USBToHostWord(_descriptor.idProduct) == 0x1E00) ||(USBToHostWord(_descriptor.idProduct) == 0x1F00)) )
+ 	{
+ 		//  Workaround for a faulty device that needs to be enumerated (rdar://5877895&6282251)
+ 		setName("USB HD");
+--- a/IOUSBFamily/Classes/IOUSBInterface.cpp
++++ b/IOUSBFamily/Classes/IOUSBInterface.cpp
+@@ -2339,13 +2339,13 @@ IOUSBInterface::CalculateFullMaxPacketSize(IOUSBEndpointDescriptor *ed, IOUSBSup
+         // HS Isoch may have a multiplier in the higher bits of the wMaxPacketSize field. no other speeds should have any bits
+         // at all in the higher bits. SS devices have a _different_ multiplier which is found in a different field
+         
+-        baseMPS = (ed->wMaxPacketSize & kUSB_EPDesc_wMaxPacketSize_MPS_Mask) >> kUSB_EPDesc_wMaxPacketSize_MPS_Shift;
++        baseMPS = (USBToHostWord(ed->wMaxPacketSize) & kUSB_EPDesc_wMaxPacketSize_MPS_Mask) >> kUSB_EPDesc_wMaxPacketSize_MPS_Shift;
+         transferType = (ed->bmAttributes & kUSB_EPDesc_bmAttributes_TranType_Mask) >> kUSB_EPDesc_bmAttributes_TranType_Shift;
+         
+         if ((transferType == kUSBInterrupt) || (transferType == kUSBIsoc))
+         {
+             // if the mult value calculated here is non-zero, then this endpoint must be on a USB 2.0 device and not a USB3.0 device
+-            mult    = (ed->wMaxPacketSize & kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Mask) >> kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Shift;
++            mult    = (USBToHostWord(ed->wMaxPacketSize) & kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Mask) >> kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Shift;
+         }
+         
+         if (sscd)
+@@ -2393,7 +2393,7 @@ IOUSBInterface::GetEndpointPropertiesV3(IOUSBEndpointProperties *properties)
+     const IOUSBInterfaceDescriptor 	*ifdesc = NULL;
+     IOUSBEndpointDescriptor         *endp = NULL;
+     UInt8							endpointAddress = properties->bEndpointNumber | ((properties->bDirection == kUSBIn) ? 0x80 : 0x00);
+-	UInt16							usbVers = _device ? _device->_descriptor.bcdUSB : 0;				// 0x210, 0x300, etc..
++	UInt16							usbVers = _device ? USBToHostWord(_device->_descriptor.bcdUSB) : 0;				// 0x210, 0x300, etc..
+ 	IOReturn						ret = kIOUSBEndpointNotFound;
+ 	UInt8							transferType;
+ 	
+@@ -2447,13 +2447,13 @@ IOUSBInterface::GetEndpointPropertiesV3(IOUSBEndpointProperties *properties)
+                         {
+                             properties->bMaxStreams = 0;
+                             properties->bMult = (sscd->bmAttributes & kUSB_SSCompDesc_Isoc_Mult_Mask) >> kUSB_SSCompDesc_Bulk_MaxStreams_Shift;
+-                            properties->wBytesPerInterval = sscd->wBytesPerInterval;
++                            properties->wBytesPerInterval = USBToHostWord(sscd->wBytesPerInterval);
+                         }
+                         else if ( transferType == kUSBInterrupt)
+                         {
+                             properties->bMaxStreams = 0;
+                             properties->bMult = 0;
+-                            properties->wBytesPerInterval = sscd->wBytesPerInterval;
++                            properties->wBytesPerInterval = USBToHostWord(sscd->wBytesPerInterval);
+                         }
+                         else
+                         {
+@@ -2479,7 +2479,7 @@ IOUSBInterface::GetEndpointPropertiesV3(IOUSBEndpointProperties *properties)
+                         // the only field in USB2 which is different than the corresponding field in USB3 is bMult
+ 						if ((transferType == kUSBInterrupt) || (transferType == kUSBIsoc))
+                         {
+-                            properties->bMult = (endp->wMaxPacketSize & kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Mask) >> kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Shift;
++                            properties->bMult = (USBToHostWord(endp->wMaxPacketSize) & kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Mask) >> kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Shift;
+                         }
+ 						else
+ 						{
+@@ -2497,7 +2497,7 @@ IOUSBInterface::GetEndpointPropertiesV3(IOUSBEndpointProperties *properties)
+ 					properties->bTransferType = transferType;
+ 					
+ 					// note that the maxPacketSize is returned as the base MPS, not multipled by anything
+-					properties->wMaxPacketSize = (endp->wMaxPacketSize & kUSB_EPDesc_wMaxPacketSize_MPS_Mask) >> kUSB_EPDesc_wMaxPacketSize_MPS_Shift;
++					properties->wMaxPacketSize = (USBToHostWord(endp->wMaxPacketSize) & kUSB_EPDesc_wMaxPacketSize_MPS_Mask) >> kUSB_EPDesc_wMaxPacketSize_MPS_Shift;
+ 					properties->bInterval = endp->bInterval;
+ 					if ((properties->bTransferType == kUSBInterrupt) || (properties->bTransferType == kUSBIsoc))
+ 					{
+--- a/IOUSBFamily/Classes/IOUSBPipe.cpp
++++ b/IOUSBFamily/Classes/IOUSBPipe.cpp
+@@ -137,10 +137,10 @@ IOUSBPipe::InitToEndpoint(const IOUSBEndpointDescriptor *ed, UInt8 speed, USBDev
+ 	// HS Isoch may have a multiplier in the higher bits of the wMaxPacketSize field. no other speeds should have any bits
+ 	// at all in the higher bits. SS devices have a _different_ multiplier which is found in a different field
+ 	
+-	baseMPS = (ed->wMaxPacketSize & kUSB_EPDesc_wMaxPacketSize_MPS_Mask) >> kUSB_EPDesc_wMaxPacketSize_MPS_Shift;
++	baseMPS = (USBToHostWord(ed->wMaxPacketSize) & kUSB_EPDesc_wMaxPacketSize_MPS_Mask) >> kUSB_EPDesc_wMaxPacketSize_MPS_Shift;
+ 	
+ 	// this is safe to do even for SS devices because the actual mult field moved
+-	mult    = (ed->wMaxPacketSize & kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Mask) >> kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Shift;
++	mult    = (USBToHostWord(ed->wMaxPacketSize) & kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Mask) >> kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Shift;
+ 	if (mult > 2)
+ 	{
+ 		mult = 2;
+--- a/IOUSBFamily/Classes/IOUSBPipeV2.cpp
++++ b/IOUSBFamily/Classes/IOUSBPipeV2.cpp
+@@ -144,12 +144,12 @@ IOUSBPipeV2::InitToEndpoint(const IOUSBEndpointDescriptor *ed, IOUSBSuperSpeedEn
+ 	// we will keep the _endpoint.maxPacketSize as the full interval MPS for these types of endpoints, but we will calculate that further down
+ 	// For other types of endpoints, we will not multiply by the burst (and they don't have a multiplier)
+ 	
+-	_endpoint.maxPacketSize = (ed->wMaxPacketSize & kUSB_EPDesc_wMaxPacketSize_MPS_Mask) >> kUSB_EPDesc_wMaxPacketSize_MPS_Shift;
++	_endpoint.maxPacketSize = (USBToHostWord(ed->wMaxPacketSize) & kUSB_EPDesc_wMaxPacketSize_MPS_Mask) >> kUSB_EPDesc_wMaxPacketSize_MPS_Shift;
+ 	
+ 	// This mult will only be >0 for HSHB endpoints, and not for SS, because the mult bits for SS moved
+ 	if ((sscd == NULL) && ((_endpoint.transferType == kUSBIsoc) || (_endpoint.transferType == kUSBInterrupt)))
+ 	{
+-		_mult    = (ed->wMaxPacketSize & kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Mask) >> kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Shift;
++		_mult    = (USBToHostWord(ed->wMaxPacketSize) & kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Mask) >> kUSB_HSFSEPDesc_wMaxPacketSize_Mult_Shift;
+ 		if (_mult > 2)
+ 		{
+ 			_mult = 2;
+@@ -180,7 +180,7 @@ IOUSBPipeV2::InitToEndpoint(const IOUSBEndpointDescriptor *ed, IOUSBSuperSpeedEn
+ 	if (_sscd != NULL)
+ 	{
+         _maxBurst = _sscd->bMaxBurst;
+-		_bytesPerInterval = _sscd->wBytesPerInterval;
++		_bytesPerInterval = USBToHostWord(_sscd->wBytesPerInterval);
+ 		
+ 		if (_endpoint.transferType == kUSBBulk)
+ 		{

@@ -9,7 +9,7 @@
 # disks of disk images (src/p17-kexts/DiskImages), the read-ahead of a start (src/p17-kexts/BootCache), PPP with its tunnels PPPoE,
 # L2TP and PPTP (src/p17-kexts/PPP), IOGraphicsFamily and IONDRVSupport (src/p17-kexts/IOGraphicsFamily) for the display the firmware
 # set up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for keyboards and mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI
-# controller they are on, IONetworkingFamily (src/p17-kexts/IONetworkingFamily) with the driver of a network card, and the driver of
+# and xHCI controllers they are on, IONetworkingFamily (src/p17-kexts/IONetworkingFamily) with the driver of a network card, and the driver of
 # the Radeon R7 430 (src/p4-r7430). They are built against the headers of the kernel they are for.
 #
 # Usage: src/p20-xnu/drivers.sh <build folder> <mach_kernel> <out folder>
@@ -95,7 +95,7 @@ python3 -I "$root/src/p20-xnu/system_kext.py" -o "$out" "$source" "$kernel" > "$
 packed=("$out"/System.kext)
 for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM PowerNVSensors IOPCIFamily PowerNVPCI IOStorageFamily PowerNVAHCI \
   IOGraphicsFamily IONDRVSupport IOHIDFamily IOHIDSystem IOHIDUserClient IOHIDEventDriver IOHIDEventDriverSafeBoot IOUSBFamily \
-  IOUSBUserClient AppleUSBOHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver IOUSBHIDDriverSafeBoot; do
+  IOUSBUserClient AppleUSBOHCI AppleUSBXHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver IOUSBHIDDriverSafeBoot; do
   packed+=("$out/$name.kext")
 done
 for name in IOCDStorageFamily IODVDStorageFamily IOSCSIArchitectureModelFamily IOSCSIBlockCommandsDevice IOSCSIMultimediaCommandsDevice \

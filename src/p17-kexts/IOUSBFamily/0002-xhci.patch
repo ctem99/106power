@@ -1,0 +1,2040 @@
+xHCI on 64-bit PowerPC, behind a PCI host bridge with its own DMA mapper, and the TUSB73x0 of Texas Instruments (104c:8241).
+
+Byte order: rings, contexts and registers are little-endian. The source has the macros for it, but not everywhere: the type and the cycle
+bit of a command, the addresses in the device context array and the scratchpad array, four fields of an endpoint context, the hub bit, the
+port of a status change and the address of SetAddress are put right. A 64-bit register is read and written as two of 32 bits.
+
+Order: IOSync is a sync, for memory against registers; lwsync stands between the word that hands a descriptor or an event over and the
+rest of it, for the controller and for the ring between the interrupt filter and the work loop.
+
+DMA: a buffer keeps its IODMACommand, and with it its mapping, until ReleaseBuffer. With 64-bit addresses the bridge's table is passed by
+(kBypassed), else it is used (kMapped).
+
+Start: any controller of xHCI 0.96 or later. Whatever ran it before, firmware or a system that has started this one: its bus mastering
+goes off, it is taken from the firmware, halted, reset, and waited for until it is ready (USBSTS, CNR). The interrupt is set up after that. A
+register that reads as ones ends all access. A controller with one interrupter has one event ring.
+
+TUSB73x0: "TUSB73x0 USB3.0 xHCI Controller Errata" (SLLZ067), "Driver Workarounds for TUSB73x0 USB3.0 xHCI Host Controller Errata"
+(SLLZ076) and the data sheet (SLLSE76); the places name the item. Its version is 0.96, in which the size of a transfer descriptor is
+counted in KiB and the fields for the transfer type and for bursts are reserved. Not followed: item 6, a split transaction that a Stop
+Endpoint cuts off, because nothing says when it has ended; item 5, the length in an event after a short packet, which Linux uses too.
+
+Mended for every controller: an endpoint that is not one of streams starts again after an error of one of its transfers; a transfer that
+moves to another queue keeps no link to the queue it was in; an endpoint in the error state gets a new dequeue pointer; the memory of the
+rings is given back in the size it was taken; the last slot is looked at too; a port's changes are not lost when its warm reset change is
+cleared at the start; no index past the last port.
+
+What the log gets: a line for each stage of the start, each refusal with its reason, and for a command without an answer what the
+controller, its interrupt and its event ring say.
+
+--- a/AppleUSBXHCI/Classes/AppleUSBXHCIUIM.cpp
++++ b/AppleUSBXHCI/Classes/AppleUSBXHCIUIM.cpp
+@@ -154,11 +154,12 @@ static ErrataListEntry  errataList[] = {
+     
+     {0x1033, 0x0194, 0, 0xffff,	kXHCIErrata_NEC},	// NEC XHCI, check firmware
+     {0x1b73, 0x1000, 0, 0xffff,	kXHCIErrata_NoMSI},	// Fresco Logic XHCI
+-    {0x8086, 0x1e31, 0, 0xffff,	kXHCIErrataPPT | kXHCIErrataPPTMux | kXHCIErrata_EnableAutoCompliance | kErrataSWAssistXHCIIdle | kXHCIErrata_ParkRing},	// Intel Panther Point
++    {0x8086, 0x1e31, 0, 0xffff,	kXHCIErrataPPT | kXHCIErrataPPTMux | kXHCIErrata_EnableAutoCompliance | kXHCIErrata_ParkRing},	// Intel Panther Point
+     {0x1b21, 0, 0, 0xffff,	kXHCIErrata_ASMedia},   // ASMedia XHCI
+ 	{0x1b73, 0,	0, 0xffff, kXHCIErrata_FrescoLogic},// Fresco Logic
+ 	{0x1b73, 0x1100, 0, 16, kXHCIErrata_FL1100_Ax},	// Fresco Logic FL1100-Ax
+-	{0x1b6f, 0x7052, 1, 0xffff, kXHCIErrata_Etron7052}
++	{0x1b6f, 0x7052, 1, 0xffff, kXHCIErrata_Etron7052},
++	{0x104c, 0x8241, 0, 0xffff, kXHCIErrata_TUSB73x0}	// Texas Instruments TUSB7320 and TUSB7340
+ };
+ 
+ #define errataListLength (sizeof(errataList)/sizeof(ErrataListEntry))
+@@ -241,11 +242,14 @@ UInt32 AppleUSBXHCI::Read32Reg(volatile UInt32 *addr)
+     
+     if (!_lostRegisterAccess)
+     {		
++		if (_portsOff && PortIsOff(addr))
++			return 0;
+ 		value = OSReadLittleInt32(addr, 0);
+ 
+-		if ( (value == (UInt32) -1) && (_v3ExpansionData->_onThunderbolt) )
++		if (value == (UInt32) -1)
+ 		{
+             _lostRegisterAccess = true;
++			XHCIReport("Not reachable: register 0x%lx reads as ones (cut off by the PCI bridge, or gone)", (unsigned long)((uintptr_t)addr - (uintptr_t)_pXHCICapRegisters));
+             USBLog(3, "AppleUSBXHCI[%p]::Read32Reg got invalid register base = %p reg addr =%p", this, _pXHCICapRegisters, addr);
+ 		}
+ 	}
+@@ -257,96 +261,18 @@ UInt32 AppleUSBXHCI::Read32Reg(volatile UInt32 *addr)
+     return value;
+ }
+ 
++// A 64-bit register is read and written as two of 32 bits, the low one first, which each controller takes (xHCI 1.0, 5.1)
+ UInt64 AppleUSBXHCI::Read64Reg(volatile UInt64 *addr)
+ {
+-    UInt64	value = -1ULL;
+-    
+-	do
+-	{
+-		if (_lostRegisterAccess)
+-		{
+-			break;
+-		}
+-		
+-		if(_AC64)
+-		{
+-#if __LP64__
+-			// If its not Fresco logic proceed as normal
+-			if ((_errataBits & kXHCIErrata_FrescoLogic) == 0)
+-			{
+-				value = *addr;
+-				if ( (value == (UInt64)-1) && (_v3ExpansionData->_onThunderbolt) )
+-				{
+-                    _lostRegisterAccess = true;
+-                    USBLog(3, "AppleUSBXHCI[%p]::Read64Reg got invalid register base = %p reg addr = %p", this, _pXHCICapRegisters, addr);
+-                    break;
+-				}
+-			}
+-			// If its Fresco split up their 64 bit registers into two
+-			else
+-			{
+-				UInt32 dwordLo = *(UInt32 *) addr;
+-				if ( (dwordLo == (UInt32)-1) && (_v3ExpansionData->_onThunderbolt) )
+-				{
+-                    _lostRegisterAccess = true;
+-                    USBLog(3, "AppleUSBXHCI[%p]::Read64Reg Got invalid register base = %p reg addr = %p", this, _pXHCICapRegisters, addr);
+-                    break;
+-				}
+-				
+-				UInt32 dwordHi = *((UInt32 *)addr + 1);
+-				if ( (dwordHi == (UInt32)-1) && (_v3ExpansionData->_onThunderbolt) )
+-				{
+-                    _lostRegisterAccess = true;
+-                    USBLog(3, "AppleUSBXHCI[%p]::Read64Reg got invalid register base = %p reg addr =%p", this, _pXHCICapRegisters, addr);
+-                    break;
+-				}
+-				
+-				value = (((UInt64) dwordHi) << 32) | dwordLo;
+-			}
+-#else
+-			UInt32 dwordLo = *(UInt32 *) addr;
+-			if ( (dwordLo == (UInt32)-1) && (_v3ExpansionData->_onThunderbolt) )
+-			{
+-                _lostRegisterAccess = true;
+-                USBLog(3, "AppleUSBXHCI[%p]::Read64Reg got invalid register base = %p reg addr = %p", this, _pXHCICapRegisters, addr);
+-                break;
+-			}
+-			
+-			UInt32 dwordHi = *((UInt32 *)addr + 1);
+-			if ( (dwordLo == (UInt32)-1) && (_v3ExpansionData->_onThunderbolt) )
+-			{
+-                _lostRegisterAccess = true;
+-                USBLog(3, "AppleUSBXHCI[%p]::Read64Reg got invalid register base = %p reg addr = %p", this, _pXHCICapRegisters, addr);
+-                break;
+-			}
+-			
+-			value = (((UInt64) dwordHi) << 32) | dwordLo;
+-#endif
+-		}
+-		else
+-		{
+-			UInt32 dword = *(UInt32 *)addr;
+-			if ( (dword == (UInt32)-1) && (_v3ExpansionData->_onThunderbolt) )
+-			{
+-				_lostRegisterAccess = true;
+-				USBLog(3, "AppleUSBXHCI[%p]::Read64Reg got invalid register base = %p reg addr =%p", this, _pXHCICapRegisters, addr);
+-				break;
+-			}
+-			
+-			value = dword;
+-		}
+-	} while (0);
+-	
+-#if DEBUG_LEVEL != DEBUG_LEVEL_PRODUCTION
+-	USBTrace(kUSBTXHCI, kTPXHCIRead64Reg, (uintptr_t)this, (uintptr_t)addr, OSSwapLittleToHostInt64(value),  (uintptr_t)_pXHCICapRegisters);
+-#endif
++	UInt32		lo = Read32Reg((volatile UInt32 *)addr);
++	UInt32		hi = _AC64 ? Read32Reg((volatile UInt32 *)addr + 1) : 0;
+ 	
+-    return OSSwapLittleToHostInt64(value);
++	return _lostRegisterAccess ? -1ULL : ((UInt64)hi << 32) | lo;
+ }
+ 
+ void AppleUSBXHCI::Write32Reg(volatile UInt32 *addr, UInt32 value)
+ {
+-    if(!_lostRegisterAccess)
++    if(!_lostRegisterAccess && !(_portsOff && PortIsOff(addr)))
+     {
+ 		OSWriteLittleInt32(addr, 0, value);
+     }
+@@ -358,60 +284,18 @@ void AppleUSBXHCI::Write32Reg(volatile UInt32 *addr, UInt32 value)
+ 
+ void AppleUSBXHCI::Write64Reg(volatile UInt64 *addr, UInt64 value, bool quiet)
+ {
+-	if (_lostRegisterAccess)
+-	{
+-		return;
+-	}
++#pragma unused (quiet)
++	Write32Reg((volatile UInt32 *)addr, (UInt32)value);
++	IOSync();
++	Write32Reg((volatile UInt32 *)addr + 1, (UInt32)(value >> 32));
++}
+ 
+-	if(_AC64)
+-	{
+-#if __LP64__
+-		if(!quiet)
+-		{
+-			USBLog(7, "AppleUSBXHCI[%p]::Write64Reg - writing 64bits %llx to offset %x", this, value, (int)((UInt8 *)addr - (UInt8 *)_pXHCICapRegisters));
+-		}
+-		
+-		if((_errataBits & kXHCIErrata_FrescoLogic) == 0)
+-		{
+-			OSWriteLittleInt64(addr, 0, value);
+-		}
+-		else
+-		{
+-			value = OSSwapHostToLittleInt64(value);
+-			
+-			UInt32 *dwordLo = (UInt32 *) addr;
+-			UInt32 *dwordHi = dwordLo + 1;
+-			
+-			*dwordLo = (UInt32)(value & 0xFFFFFFFF);
+-			*dwordHi = (UInt32)((value >> 32) & 0xFFFFFFFF);
+-		}
+-#else
+-		if(!quiet)
+-		{
+-			USBLog(7, "AppleUSBXHCI[%p]::Write64Reg - writing 2x32bits %llx to offset %x", this, value, (int)((UInt8 *)addr - (UInt8 *)_pXHCICapRegisters));
+-		}
+-		
+-		value = OSSwapHostToLittleInt64(value);
+-		
+-		UInt32 *dwordLo = (UInt32 *) addr;
+-		UInt32 *dwordHi = dwordLo + 1;
+-		
+-		*dwordLo = (UInt32)(value & 0xFFFFFFFF);
+-		*dwordHi = (UInt32)((value >> 32) & 0xFFFFFFFF);
+-#endif
+-	}
+-	else
+-	{
+-		if(!quiet)
+-		{
+-			USBLog(7, "AppleUSBXHCI[%p]::Write64Reg - writing 32bits %llx to offset %x", this, value, (int)((UInt8 *)addr - (UInt8 *)_pXHCICapRegisters));
+-		}
+-		OSWriteLittleInt32(addr, 0, (UInt32)value);
+-	}
++
++bool AppleUSBXHCI::PortIsOff(volatile UInt32 *addr)
++{
++	uintptr_t	offset = (uintptr_t)addr - (uintptr_t)&_pXHCIRegisters->PortReg[0];
+ 	
+-#if DEBUG_LEVEL != DEBUG_LEVEL_PRODUCTION
+-	USBTrace(kUSBTXHCI, kTPXHCIWrite64Reg, (uintptr_t)this, (uintptr_t)addr, value, (uintptr_t)_pXHCICapRegisters);
+-#endif
++	return _pXHCIRegisters && offset < 32 * sizeof(XHCPortReg) && ((_portsOff >> (offset / sizeof(XHCPortReg))) & 1);
+ }
+ 
+ #if (DEBUG_REGISTER_READS == 1)
+@@ -433,7 +317,9 @@ void AppleUSBXHCI::Write64Reg(volatile UInt64 *addr, UInt64 value, bool quiet)
+ 
+ int AppleUSBXHCI::DiffTRBIndex(USBPhysicalAddress64 t1, USBPhysicalAddress64 t2)
+ {
+-	return(   ((int)(t1-t2))/(int)sizeof(TRB));
++	SInt64		index = (SInt64)(t1 - t2) / (SInt64)sizeof(TRB);
++	
++	return index != (int)index ? -1 : (int)index;		// two rings can lie more than 32 bits apart
+ }
+ 
+ 
+@@ -534,9 +420,8 @@ IOReturn AppleUSBXHCI::MakeBuffer(IOOptionBits options, mach_vm_size_t size, mac
+ 	UInt64							offset = 0, maxSegmentSize;
+ 	IODMACommand::Segment64			segments;
+ 	UInt32							numSegments = 1;
+-    IOPhysicalAddress				physPtr;
+ 	
+-    if(!_AC64)
++    if(!_AC64 && !_mapper)
+     {   // Force allocation into lower 32 bit, controller does not support 64 bit.
+         mask &= kXHCIAC32Mask;
+     }
+@@ -567,7 +452,7 @@ IOReturn AppleUSBXHCI::MakeBuffer(IOOptionBits options, mach_vm_size_t size, mac
+ 		maxSegmentSize = size;
+ 	}
+ 	
+-	dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, size, (IODMACommand::MappingOptions)(IODMACommand::kMapped | IODMACommand::kIterateOnly));
++	dmaCommand = GetNewDMACommand();
+ 	if (!dmaCommand)
+ 	{
+ 		USBError(1, "AppleUSBXHCI[%p]::MakeBuffer - could not get IODMACommand", this);
+@@ -602,18 +487,46 @@ IOReturn AppleUSBXHCI::MakeBuffer(IOOptionBits options, mach_vm_size_t size, mac
+         return err;
+ 	}
+ 	
+-	physPtr = (IOPhysicalAddress)segments.fIOVMAddr;
+-	
+-	//USBLog(6, "AppleUSBXHCI[%p]::MakeBuffer - pPhysical[%p] pLogical[%p]", this, (void*)physPtr, *logical);
++	*physical = segments.fIOVMAddr;
+ 	
+-    *physical = HostToUSBLong(physPtr);
+-	
+-	dmaCommand->clearMemoryDescriptor();
++	// The controller has the buffer as long as the command does: ReleaseBuffer ends both
++	if (!_bufferCommands)
++		_bufferCommands = OSArray::withCapacity(16);
++	if (!_bufferCommands || !_bufferCommands->setObject(dmaCommand))
++	{
++		dmaCommand->clearMemoryDescriptor();
++		dmaCommand->release();
++		(*buffer)->complete();
++		(*buffer)->release();
++		(*buffer) = NULL;
++		return kIOReturnNoMemory;
++	}
+ 	dmaCommand->release();
+ 	
+ 	return(kIOReturnSuccess);
+ }
+ 
++void AppleUSBXHCI::ReleaseBuffer(IOBufferMemoryDescriptor **buffer)
++{
++	IODMACommand	*command;
++	
++	if (!*buffer)
++		return;
++	for (unsigned int i = 0; _bufferCommands && (command = (IODMACommand *)_bufferCommands->getObject(i)); i++)
++	{
++		if (command->getMemoryDescriptor() == *buffer)
++		{
++			command->clearMemoryDescriptor();
++			_bufferCommands->removeObject(i);
++			break;
++		}
++	}
++	(*buffer)->complete();
++	(*buffer)->release();
++	*buffer = NULL;
++}
++
++
+ IOReturn AppleUSBXHCI::AllocStreamsContextArray(XHCIRing *ringX, UInt32 maxStream)
+ {
+ 	IOReturn err;
+@@ -873,7 +786,7 @@ UInt8 AppleUSBXHCI::GetEpCtxEpType(Context * ctx)
+ 
+ UInt8 AppleUSBXHCI::GetEPCtxInterval(Context * ctx)
+ {
+-	return(USBToHostLong((ctx->offs00 & kXHCIEpCtx_Interval_Mask) >> kXHCIEpCtx_Interval_Shift));
++	return((USBToHostLong(ctx->offs00) & kXHCIEpCtx_Interval_Mask) >> kXHCIEpCtx_Interval_Shift);
+ }
+ 
+ void AppleUSBXHCI::SetEPCtxInterval(Context * ctx, UInt8 interval)
+@@ -890,7 +803,7 @@ UInt16 AppleUSBXHCI::GetEpCtxMPS(Context * ctx)
+ {
+ 	UInt16 mps;
+ 	
+-	mps = USBToHostLong((ctx->offs04 & kXHCIEpCtx_MPS_Mask) >> kXHCIEpCtx_MPS_Shift);
++	mps = (USBToHostLong(ctx->offs04) & kXHCIEpCtx_MPS_Mask) >> kXHCIEpCtx_MPS_Shift;
+ 
+ 	return mps;
+ }
+@@ -912,7 +825,7 @@ void AppleUSBXHCI::SetEPCtxMaxBurst(Context * ctx, UInt16 maxBurst)
+ 
+ UInt16 AppleUSBXHCI::GetEPCtxMaxBurst(Context * ctx)
+ {
+-	return(USBToHostLong((ctx->offs04 & kXHCIEpCtx_MaxBurst_Mask) >> kXHCIEpCtx_MaxBurst_Shift));
++	return((USBToHostLong(ctx->offs04) & kXHCIEpCtx_MaxBurst_Mask) >> kXHCIEpCtx_MaxBurst_Shift);
+ }
+ 
+ void AppleUSBXHCI::SetEPCtxCErr(Context * ctx, UInt32 cerr)
+@@ -928,7 +841,7 @@ void AppleUSBXHCI::SetEPCtxLSA(Context * ctx, int state)
+ 	}
+ 	else
+ 	{
+-		ctx->offs00 &= HostToUSBLong(kXHCIEpCtx_LSA);
++		ctx->offs00 &= ~HostToUSBLong(kXHCIEpCtx_LSA);
+ 	}
+ }
+ 
+@@ -1316,7 +1229,7 @@ IOReturn AppleUSBXHCI::EnqueCMD(TRB *trb, int type, CMDComplete callBackFn, SInt
+     _CMDCompletions[_CMDRingEnqueueIdx].parameter = CMD_NOT_COMPLETED;
+ 	*param = &_CMDCompletions[_CMDRingEnqueueIdx].parameter;
+ 	
+-	offsC = trb->offsC;
++	offsC = USBToHostLong(trb->offsC);
+ 	offsC &= ~(kXHCITRB_Type_Mask | kXHCITRB_C);	// Clear type and cycle state fields
+ 	offsC |= type << kXHCITRB_Type_Shift;
+ 	if(_CMDRingPCS)
+@@ -1328,7 +1241,7 @@ IOReturn AppleUSBXHCI::EnqueCMD(TRB *trb, int type, CMDComplete callBackFn, SInt
+     USBLog(7, "AppleUSBXHCI[%p]::EnqueCMD - _CMDRingEnqueueIdx= %d  %p(%p)", this, (int)_CMDRingEnqueueIdx, callBackFn, param);
+ 	IOSync();
+ 	
+-	_CMDRing[_CMDRingEnqueueIdx].offsC = offsC;
++	_CMDRing[_CMDRingEnqueueIdx].offsC = HostToUSBLong(offsC);
+ 	IOSync();
+ 	
+ 	//PrintTRB(&_CMDRing[_CMDRingEnqueueIdx], "CMDRing");
+@@ -1362,7 +1275,7 @@ void AppleUSBXHCI::ClearTRB(TRB *trb,  bool clearCCS)
+ 	}
+ 	else
+ 	{
+-		trb->offsC &= kXHCITRB_C;
++		trb->offsC &= HostToUSBLong(kXHCITRB_C);
+ 	}
+     
+ }
+@@ -2004,7 +1917,7 @@ SInt32 AppleUSBXHCI::WaitForCMD(TRB *t, int command, CMDComplete callBackF)
+ 	UInt32      count = 0;
+ 	SInt32      *ret;
+ 	IOReturn    kr = 0;
+-    UInt32      timeout = 100;
++    UInt32      timeout = 500;
+     SInt32      retval = CMD_NOT_COMPLETED;
+ 
+     if((Read32Reg(&_pXHCIRegisters->USBSTS) & kXHCIHSEBit) != 0)
+@@ -2124,6 +2037,7 @@ SInt32 AppleUSBXHCI::WaitForCMD(TRB *t, int command, CMDComplete callBackF)
+ 	{
+         if(*ret == CMD_NOT_COMPLETED)
+         {
++            ReportCommand(command, *ret);
+             Write64Reg(&_pXHCIRegisters->CRCR, kXHCI_CA, false);    // Note writes to CMD ring pointer are ignored while command ring is running.
+             _waitForCommandRingStoppedEvent = true;
+ 
+@@ -2168,6 +2082,23 @@ SInt32 AppleUSBXHCI::WaitForCMD(TRB *t, int command, CMDComplete callBackF)
+ 	return (retval);
+ }
+ 
++// Why a command has no answer: what the first run on a machine has to say when interrupts or DMA do not work
++void AppleUSBXHCI::ReportCommand(int command, SInt32 result)
++{
++	XHCIInterrupter	*ring = &_events[kPrimaryInterrupter];
++	UInt32			status = Read32Reg(&_pXHCIRegisters->USBSTS);
++	bool			event = (USBToHostLong(ring->EventRing[ring->EventRingDequeueIdx].offsC) & kXHCITRB_C) == ring->EventRingCCS;
++	
++	XHCIReport("%s: no answer (%d): %s; USBCMD 0x%x, USBSTS 0x%x, CRCR 0x%x, IMAN 0x%x, %u interrupts, PCI status 0x%x", TRBType(command), (int)result,
++		status & kXHCIHSEBit ? "the controller has met an error of its DMA" :
++		status & kXHCIHCHaltedBit ? "the controller is halted" :
++		event ? "the event is in memory, but no interrupt has come" : "no event in memory",
++		(unsigned)Read32Reg(&_pXHCIRegisters->USBCMD), (unsigned)status, (unsigned)Read32Reg((volatile UInt32 *)&_pXHCIRegisters->CRCR),
++		(unsigned)Read32Reg(&_pXHCIRuntimeReg->IR[kPrimaryInterrupter].IMAN), (unsigned)_numPrimaryInterrupts,
++		(unsigned)_device->configRead16(kIOPCIConfigStatus));
++}
++
++
+ void AppleUSBXHCI::ResetEndpoint(int slotID, int EndpointID)
+ {
+ 	TRB t;
+@@ -2591,7 +2522,7 @@ int AppleUSBXHCI::SetTRDQPtr(int slotID, int EndpointID, UInt32 stream, int dQin
+ 	epState = GetEpCtxEpState(epCtx);
+ 	
+ 	// Dequeue pointer should not be changed if the endpoint is already running
+-	if(epState != kXHCIEpCtx_State_Stopped)
++	if(epState != kXHCIEpCtx_State_Stopped && epState != kXHCIEpCtx_State_Error)
+ 	{
+ 		// For streams endpoints setting dequeue pointer is allowed if the enq and dq indexes are the same
+ 		if(IsStreamsEndpoint(slotID, EndpointID))
+@@ -2686,7 +2617,8 @@ bool AppleUSBXHCI::FilterEventRing(int IRQ, bool *needsSignal)
+ 	{	// New event to dequeue
+ 		int				enque2Idx;
+ 		
+-		nextEvent.offsC = offsC;
++		XHCIMemoryBarrier();						// the rest of the event is there once its cycle bit is
++        nextEvent.offsC = offsC;
+ 		nextEvent.offs8 = _events[IRQ].EventRing[_events[IRQ].EventRingDequeueIdx].offs8;
+ 		nextEvent.offs4 = _events[IRQ].EventRing[_events[IRQ].EventRingDequeueIdx].offs4;
+ 		nextEvent.offs0 = _events[IRQ].EventRing[_events[IRQ].EventRingDequeueIdx].offs0;
+@@ -2933,6 +2865,7 @@ bool AppleUSBXHCI::FilterEventRing(int IRQ, bool *needsSignal)
+ 			{
+ 				//USBLog(2, "AppleUSBXHCI[%p]::FilterEventRing - enqueing at: %d", this, _EventRing2EnqueueIdx);
+ 				_events[IRQ].EventRing2[_events[IRQ].EventRing2EnqueueIdx] = nextEvent;
++				XHCIMemoryBarrier();
+ 				_events[IRQ].EventRing2EnqueueIdx = enque2Idx;
+ 				USBTrace_End(kUSBTXHCIInterrupts, kTPXHCIFilterEventRing,  (uintptr_t)this, 1, 1, 0);
+ 				return (true);
+@@ -2949,7 +2882,7 @@ bool AppleUSBXHCI::FilterEventRing(int IRQ, bool *needsSignal)
+     {
+         USBPhysicalAddress64 phys;
+         
+-        if( (_errataBits & kXHCIErrata_NoMSI) != 0)
++        if (!_byMessage)
+         {	// Not using MSI, so need to clear IP bit
+             Write32Reg(&_pXHCIRuntimeReg->IR[IRQ].IMAN, Read32Reg(&_pXHCIRuntimeReg->IR[IRQ].IMAN));
+             if (_lostRegisterAccess)
+@@ -3112,6 +3045,7 @@ void AppleUSBXHCI::PollForCMDCompletions(int IRQ)
+         TRB						nextEvent;
+ 		int						newDQIdx;	
+        
++        XHCIMemoryBarrier();
+         nextEvent = _events[IRQ].EventRing2[dqIndex];
+ 
+ 		type = GetTRBType(&nextEvent);
+@@ -3239,6 +3173,7 @@ bool AppleUSBXHCI::PollEventRing2(int IRQ)
+ 		int newDQIdx, index0;	
+ 
+         index0 = _events[IRQ].EventRing2DequeueIdx;
++        XHCIMemoryBarrier();
+         nextEvent = _events[IRQ].EventRing2[_events[IRQ].EventRing2DequeueIdx];
+         //USBLog(1, "AppleUSBXHCI[%p]::PollEventRing2 - nextEvent: %d", this, _EventRing2DequeueIdx);
+         // PrintTRB(&nextEvent, "pollEventRing21");
+@@ -3251,6 +3186,7 @@ bool AppleUSBXHCI::PollEventRing2(int IRQ)
+ 		{
+ 			newDQIdx = 0;
+ 		}
++		XHCIMemoryBarrier();
+ 		_events[IRQ].EventRing2DequeueIdx = newDQIdx;
+ 		//USBLog(2, "AppleUSBXHCI[%p]::PollEventRing2 - Updating _EventRing2DequeueIdx, after: %d", this, _EventRing2DequeueIdx);
+ 		
+@@ -3539,7 +3475,7 @@ bool AppleUSBXHCI::PollEventRing2(int IRQ)
+                 USBLog(2, "AppleUSBXHCI[%p]::PollEventRing2 - This NEC XHCI controller needs a firmware upgrade before it will work. (Current:%x, needed:%x)",this, (unsigned)_NECControllerVersion, (unsigned)kXHCI_MIN_NEC);
+             }
+ 
+-			portID = nextEvent.offs0 >> kXHCITRB_Port_Shift;
++			portID = USBToHostLong(nextEvent.offs0) >> kXHCITRB_Port_Shift;
+ 			USBLog(5, "AppleUSBXHCI[%p]::pollEventRing2x - Port status change event port:%d portSC:%x, portPMSC:%x, portLI:%x", this, (int)portID, 
+ 				   Read32Reg(&_pXHCIRegisters->PortReg[portID-1].PortSC), Read32Reg(&_pXHCIRegisters->PortReg[portID-1].PortPMSC), Read32Reg(&_pXHCIRegisters->PortReg[portID-1].PortLI));
+ 
+@@ -3564,7 +3500,7 @@ bool AppleUSBXHCI::PollEventRing2(int IRQ)
+         }
+ 		else
+ 		{
+-            if((nextEvent.offsC & ~kXHCITRB_C) != 0)    // If offsC is all zeros (except cycle bit), this was probably handled polled.
++            if((USBToHostLong(nextEvent.offsC) & ~kXHCITRB_C) != 0)    // If offsC is all zeros (except cycle bit), this was probably handled polled.
+             {
+                 USBLog(1, "AppleUSBXHCI[%p]::PollEventRing2 - Unhandled event type: %d", this, type);
+                 PrintTRB(1, &nextEvent, "pollEventRing29");
+@@ -3732,7 +3668,9 @@ AppleUSBXHCI::PrimaryInterruptFilter(OSObject *owner, IOFilterInterruptEventSour
+     
+     controller->_filterInterruptActive = true;
+     (void) controller->FilterInterrupt(kPrimaryInterrupter);
+-    result = controller->FilterInterrupt(kTransferInterrupter);
++    result = false;
++    if (controller->_transferInterrupter != kPrimaryInterrupter)
++    	result = controller->FilterInterrupt(controller->_transferInterrupter);
+     controller->_filterInterruptActive = false;
+     USBTrace_End( kUSBTXHCIInterrupts, kTPXHCIInterruptsPrimaryInterruptFilter,  (uintptr_t)controller, 0, 0, 0 );
+ 	
+@@ -3946,30 +3884,14 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+             err = kIOReturnNoResources;
+             break;
+         }
++		if (!_mapper)
++			_mapper = IOMapper::copyMapperForDevice(_device);
+ 		// Initialise the errata
+ 		// ** Do this properly sometime
+ 		SetVendorInfo();
+ 		_errataBits |= GetErrataBits(_vendorID, _deviceID, _revisionID);
+ 		USBLog(3, "AppleUSBXHCI[%p]::UIMInitialize - PCI Vendor:%x, device: %x, rev: %x, errata: %x", this,_vendorID, _deviceID, _revisionID, (unsigned int)_errataBits);
+ 
+-		if( (_errataBits & (kXHCIErrataPPT | kXHCIErrata_FrescoLogic | kXHCIErrata_ASMedia |kXHCIErrata_Etron7052)) == 0)
+-		{
+-			// By default we will not support XHCI controllers other than PantherPoint and Fresco Logic and ASMedia.  However, we can override this with a boot-arg
+-			// or with a property list in the driver's personality
+-			OSBoolean * allowAnyXHCIControllerProp = OSDynamicCast(OSBoolean, getProperty("AllowAnyXHCI"));
+-			bool		allowAnyXHCIController = (gUSBStackDebugFlags & kUSBEnableAllXHCIControllersMask);
+-			
+-			if ( allowAnyXHCIController || ( allowAnyXHCIControllerProp && allowAnyXHCIControllerProp->isTrue()) )
+-			{
+-				USBLog(1, "AppleUSBXHCI[%p]::UIMInitialize - unsupported XHCI controller, but boot-arg set (%d) or plist override (%p)", this, allowAnyXHCIController, allowAnyXHCIControllerProp);
+-			}
+-			else
+-			{
+-				USBLog(1, "AppleUSBXHCI[%p]::UIMInitialize - unsupported XHCI controller", this);
+-				err = kIOReturnUnsupported;
+-				break;
+-			}
+-		}
+         
+ 		if (!_v3ExpansionData->_onThunderbolt)
+ 		{
+@@ -3984,7 +3906,9 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+         // enable the card registers
+ 		if(!_lostRegisterAccess)
+ 		{
+-			_device->configWrite16(kIOPCIConfigCommand, kIOPCICommandMemorySpace);
++			// no DMA before the reset: what the controller was last told is another system's memory
++			_device->setBusMasterEnable(false);
++			_device->setMemoryEnable(true);
+ 		}
+ 		else
+ 		{
+@@ -3994,16 +3918,18 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		
+ 		// Since we have wild cards to support all controllers from some vendors
+ 		// make sure we don't operate pre v1.00 controllers
+-		HCIVersion = Read16Reg(&_pXHCICapRegisters->HCIVersion);
++		CapLength = Read32Reg((volatile UInt32 *)&_pXHCICapRegisters->CapLength);			// one word: length, reserved, version
++		_HCIVersion = HCIVersion = CapLength >> 16;
++		CapLength &= 0xff;
+ 		if(_lostRegisterAccess)
+ 		{
+ 			err = kIOReturnNoDevice;
+ 			break;
+ 		}
+ 		
+-		if(HCIVersion < kXHCIVersion0100)
++		if(HCIVersion < kXHCIVersion0096)
+ 		{
+-			USBLog(1, "AppleUSBXHCI[%p]::UIMInitialize - unsupported XHCI version 0x%x", this, HCIVersion);
++			XHCIReport("Not started: xHCI version %x.%02x (0.96 or later is needed)", HCIVersion >> 8, HCIVersion & 0xff);
+ 			err = kIOReturnUnsupported;
+ 			break;
+ 		}
+@@ -4019,73 +3945,6 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		
+ 		USBLog(2, "AppleUSBXHCI[%p]::UIMInitialize - _MaxInterrupters:%d", this, (int)_MaxInterrupters);
+ 		
+-		{
+-			int msi_interrupt_index = 0;
+-			bool msi_interrupt_found = false;
+-			int legacy_interrupt_index = 0;
+-			int interrupt_index_count = 0;
+-			int interrupt_type = 0;
+-			
+-			while( _device->getInterruptType( interrupt_index_count, &interrupt_type) == kIOReturnSuccess )
+-			{
+-				USBLog(2, "AppleUSBXHCI[%p]::UIMInitialize - Found interrupt #%d, type: %x", this, interrupt_index_count, interrupt_type);
+-				// Use MSI if available
+-				if( interrupt_type & kIOInterruptTypePCIMessaged )
+-				{
+-                    if(!msi_interrupt_found)
+-                    {
+-                        msi_interrupt_index = interrupt_index_count;
+-                        msi_interrupt_found = true;
+-                    }
+-					//break;
+-				}
+-				else
+-				{
+-					legacy_interrupt_index = interrupt_index_count;
+-				}
+-                
+-				interrupt_index_count++;
+-			}
+-			
+-			if(msi_interrupt_found && ( (_errataBits & kXHCIErrata_NoMSI) == 0))
+-			{
+-				USBLog(2, "AppleUSBXHCI[%p]::UIMInitialize - Using MSI interrupts", this);
+-				_filterInterruptSource = IOFilterInterruptEventSource::filterInterruptEventSource(this,
+-																								  AppleUSBXHCI::InterruptHandler,	
+-																								  AppleUSBXHCI::PrimaryInterruptFilter,
+-																								  _device, msi_interrupt_index );
+-			}
+-			else
+-			{
+-				USBLog(2, "AppleUSBXHCI[%p]::UIMInitialize - Using legacy interrupts", this);
+-				_filterInterruptSource = IOFilterInterruptEventSource::filterInterruptEventSource(this,
+-																								  AppleUSBXHCI::InterruptHandler,	
+-																								  AppleUSBXHCI::PrimaryInterruptFilter,
+-																								  _device, legacy_interrupt_index );
+-			}
+-			
+-		}
+-		
+-        
+-		USBLog(2, "AppleUSBXHCI[%p]::UIMInitialize - _filterInterruptSource:%p", this, _filterInterruptSource);
+-        
+-        if ( !_filterInterruptSource )
+-        {
+-            USBError(1,"AppleUSBXHCI[%p]: unable to get filterInterruptEventSource",  this);
+-            err = kIOReturnNoResources;
+-            break;
+-        }
+-        
+-        err = _workLoop->addEventSource(_filterInterruptSource);
+-        if ( err != kIOReturnSuccess )
+-        {
+-            USBError(1,"AppleUSBXHCI[%p]: unable to add filter event source: 0x%x",  this, err);
+-            err = kIOReturnNoResources;
+-            break;
+-        }
+-		
+-		// Enable the interrupt delivery.
+-		_workLoop->enableAllInterrupts();
+ 		
+ #endif		
+ 		
+@@ -4104,12 +3963,6 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		}
+ 		
+ 		
+-	   	CapLength  = Read8Reg(&_pXHCICapRegisters->CapLength);
+-		if(_lostRegisterAccess)
+-		{
+-			err = kIOReturnNoDevice;
+-			break;
+-		}
+ 		
+ 		USBLog(3, "AppleUSBXHCI[%p]::UIMInitialize - CapLength:%lx", this, (long unsigned int)CapLength);
+ 		
+@@ -4159,41 +4012,95 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		PrintCapRegs();
+ 		PrintRuntimeRegs();
+ 		
+-		// Reset the chip
+-		// this sets r/s to stop
+-		Write32Reg(&_pXHCIRegisters->USBCMD, 0);
+-		if (_lostRegisterAccess)
++		if (!TakeOver())
+ 		{
+-			err = kIOReturnNoDevice;
++			err = _lostRegisterAccess ? kIOReturnNoDevice : kIOReturnInternalError;
+ 			break;
+-		} 							
+-        IOSync();
+-		
+-		for (i=0; (i < 100) && !(Read32Reg(&_pXHCIRegisters->USBSTS) & kXHCIHCHaltedBit) && !(_lostRegisterAccess); i++)
+-		{
+-			IOSleep(1);
+ 		}
+-		
+-		if(_lostRegisterAccess)
+-		{
+-			err = kIOReturnNoDevice;
++		err = ResetController();
++		if (err != kIOReturnSuccess)
+ 			break;
+-		}
++		// the controller reads the table of an event ring as soon as it has its address
++		_device->setBusMasterEnable(true);
+ 		
+-		if (i >= 100)
+ 		{
+-            USBError(1, "AppleUSBXHCI[%p]::UIMInitialize - could not get chip to halt within 100 ms",  this);
+-			err = kIOReturnInternalError;
+-			break;
++			int msi_interrupt_index = 0;
++			bool msi_interrupt_found = false;
++			int legacy_interrupt_index = 0;
++			int interrupt_index_count = 0;
++			int interrupt_type = 0;
++			
++			while( _device->getInterruptType( interrupt_index_count, &interrupt_type) == kIOReturnSuccess )
++			{
++				USBLog(2, "AppleUSBXHCI[%p]::UIMInitialize - Found interrupt #%d, type: %x", this, interrupt_index_count, interrupt_type);
++				// Use MSI if available
++				if( interrupt_type & kIOInterruptTypePCIMessaged )
++				{
++                    if(!msi_interrupt_found)
++                    {
++                        msi_interrupt_index = interrupt_index_count;
++                        msi_interrupt_found = true;
++                    }
++					//break;
++				}
++				else
++				{
++					legacy_interrupt_index = interrupt_index_count;
++				}
++                
++				interrupt_index_count++;
++			}
++			
++			if(msi_interrupt_found && ( (_errataBits & kXHCIErrata_NoMSI) == 0))
++			{
++				_byMessage = true;
++				_filterInterruptSource = IOFilterInterruptEventSource::filterInterruptEventSource(this,
++																								  AppleUSBXHCI::InterruptHandler,	
++																								  AppleUSBXHCI::PrimaryInterruptFilter,
++																								  _device, msi_interrupt_index );
++			}
++			else
++			{
++				USBLog(2, "AppleUSBXHCI[%p]::UIMInitialize - Using legacy interrupts", this);
++				_filterInterruptSource = IOFilterInterruptEventSource::filterInterruptEventSource(this,
++																								  AppleUSBXHCI::InterruptHandler,	
++																								  AppleUSBXHCI::PrimaryInterruptFilter,
++																								  _device, legacy_interrupt_index );
++			}
++			
+ 		}
+ 		
+-        IOReturn status = ResetController();
+         
+-        if( status != kIOReturnSuccess )
++		USBLog(2, "AppleUSBXHCI[%p]::UIMInitialize - _filterInterruptSource:%p", this, _filterInterruptSource);
++        
++        if ( !_filterInterruptSource )
+         {
++            XHCIReport("Not started: no interrupt");
++            err = kIOReturnNoResources;
+             break;
+         }
+- 
++        
++        err = _workLoop->addEventSource(_filterInterruptSource);
++        if ( err != kIOReturnSuccess )
++        {
++            USBError(1,"AppleUSBXHCI[%p]: unable to add filter event source: 0x%x",  this, err);
++            err = kIOReturnNoResources;
++            break;
++        }
++		
++		_laterSource = IOInterruptEventSource::interruptEventSource(this, AppleUSBXHCI::CompleteThem);
++		if (!_laterSource || _workLoop->addEventSource(_laterSource) != kIOReturnSuccess)
++		{
++			err = kIOReturnNoResources;
++			break;
++		}
++		
++		// Enable the interrupt delivery.
++		_workLoop->enableAllInterrupts();
++		// One ring for all events where the controller has one interrupter, or fails with more (SLLZ076, 3), or has the line alone,
++		// which speaks for interrupter 0 only
++		_transferInterrupter = _byMessage && _MaxInterrupters > 1 && !(_errataBits & kXHCIErrata_TUSB73x0) ? 1 : kPrimaryInterrupter;
++		
+ 		_rootHubNumPorts = (Read32Reg(&_pXHCICapRegisters->HCSParams1) & kXHCINumPortsMask) >> kXHCINumPortsShift;
+ 		if(_lostRegisterAccess)
+ 		{
+@@ -4202,6 +4109,16 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		}
+ 		USBLog(3, "AppleUSBXHCI[%p]::UIMInitialize - _rootHubNumPorts:%lx", this, (long unsigned int)_rootHubNumPorts);
+ 		
++		if (_rootHubNumPorts > kMaxPorts)
++			_rootHubNumPorts = kMaxPorts;
++		DecodeExtendedCapability();
++		SetPortsOff();
++		XHCIReport("xHCI %x.%02x, %u slots, contexts of %u bytes, addresses of %u bits, USB 2 ports %u to %u, USB 3 ports %u to %u, interrupts by %s, %s",
++			_HCIVersion >> 8, _HCIVersion & 0xff, (unsigned)(Read32Reg(&_pXHCICapRegisters->HCSParams1) & kXHCINumDevsMask), _Contexts64 ? 64 : 32,
++			_AC64 ? 64 : 32, _v3ExpansionData->_rootHubPortsHSStartRange, _v3ExpansionData->_rootHubPortsHSStartRange + _v3ExpansionData->_rootHubNumPortsHS - 1,
++			_v3ExpansionData->_rootHubPortsSSStartRange, _v3ExpansionData->_rootHubPortsSSStartRange + _v3ExpansionData->_rootHubNumPortsSS - 1,
++			_byMessage ? "message" : "the line", _transferInterrupter == kPrimaryInterrupter ? "one event ring" : "two event rings");
++		
+ 		// If the WRC is set, clear it
+ 		for (i=1; i <= _rootHubNumPorts; i++ )
+ 		{
+@@ -4215,8 +4132,7 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		
+ 			if (portSC & kXHCIPortSC_WRC)
+ 			{
+-				portSC |= (UInt32) kXHCIPortSC_WRC;
+-				Write32Reg(&_pXHCIRegisters->PortReg[i-1].PortSC, portSC);
++				Write32Reg(&_pXHCIRegisters->PortReg[i-1].PortSC, GetPortSCForWriting(i) | kXHCIPortSC_WRC);	// and no other change bit
+ 				IOSync();
+ 			}
+ 			
+@@ -4281,7 +4197,7 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		
+ 		if(err != kIOReturnSuccess)
+ 		{
+-			return(err);
++			break;
+ 		}
+ 		USBLog(3, "AppleUSBXHCI[%p]::UIMInitialize - DCBAA - pPhysical[%p] pLogical[%p]", this, (void*)_DCBAAPhys, _DCBAA);
+ 		
+@@ -4299,7 +4215,10 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		
+ 		_CMDCompletions = IONew(XHCICommandCompletion, _numCMDs);
+ 		if(_CMDCompletions == NULL)
++		{
++			err = kIOReturnNoMemory;
+ 			break;
++		}
+ 		bzero(_CMDCompletions, _numCMDs * sizeof (XHCICommandCompletion));
+               
+ 		err = MakeBuffer(kIOMemoryUnshared | kIODirectionInOut | kIOMemoryPhysicallyContiguous, _numCMDs*sizeof(TRB), kXHCICMDRingPhysMask,
+@@ -4345,7 +4264,8 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		{
+ 			break;
+ 		}
+-		err = InitAnEventRing(kTransferInterrupter);
++		if (_transferInterrupter != kPrimaryInterrupter)
++			err = InitAnEventRing(_transferInterrupter);
+ 		if(err != kIOReturnSuccess)
+ 		{
+ 			break;
+@@ -4432,6 +4352,7 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 				{
+ 					break;
+ 				}
++				_SBA[i] = OSSwapHostToLittleInt64(_SBA[i]);
+ 				_ScratchPadBuffs->setObject(scratchpadBuf);
+ 				scratchpadBuf->release();
+ 			}
+@@ -4439,7 +4360,7 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 			{
+ 				break;
+ 			}
+-			_DCBAA[0] = _SBAPhys;
++			_DCBAA[0] = OSSwapHostToLittleInt64(_SBAPhys);
+ 		}
+ 		
+ 		// Initialise some state variables
+@@ -4488,8 +4409,6 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 		
+ 		bzero(_slots, sizeof(_slots));
+ 
+-		// Process Extended Capability	
+-		DecodeExtendedCapability();
+ 
+ 		gotThreads = true;
+ 		for (i=0; i < _rootHubNumPorts; i++)
+@@ -4503,7 +4422,10 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 			}
+ 		}
+ 		if (!gotThreads)
+-			continue;
++		{
++			err = kIOReturnNoMemory;
++			break;
++		}
+ 		
+         
+ 		CheckSleepCapability();
+@@ -4518,7 +4440,7 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 	} while (false);
+ 	
+ 	// There was an error, clean up
+-    
++	XHCIReport("Not started: error 0x%x", err);
+ 	UIMFinalize();
+ 	
+     return(err);
+@@ -4527,71 +4449,130 @@ IOReturn AppleUSBXHCI::UIMInitialize(IOService * provider)
+ 
+ void AppleUSBXHCI::DecodeSupportedProtocol(XHCIXECPRegistersPtr protocolBase)
+ {
+-	XHCIXECPProtoRegistersPtr CurrentProtoBase = (XHCIXECPProtoRegistersPtr)protocolBase;
++	volatile UInt32	*words = (volatile UInt32 *)protocolBase;		// xHCI 1.0, 7.2
++	UInt8			major = Read32Reg(&words[0]) >> 24;
++	UInt32			ports = Read32Reg(&words[2]);
+ 	
+-	USBLog(3, "AppleUSBXHCI[%p]::DecodeSupportedProtocol - xEP CapabilityID %d", this, CurrentProtoBase->Header.CapabilityID);
+-
+-	USBLog(3, "AppleUSBXHCI[%p]::DecodeSupportedProtocol portSpeed: %d startPort: %d endPort: %d nameString: 0x%lx", this, (int)CurrentProtoBase->MajRevision, 
+-		   (int)CurrentProtoBase->compatiblePortOffset, (int)CurrentProtoBase->compatiblePortOffset+CurrentProtoBase->compatiblePortCount, (long unsigned int)CurrentProtoBase->NameString);
+-	
+-	if( CurrentProtoBase->MajRevision == kUSBSSMajversion && CurrentProtoBase->NameString == kUSBNameString )
++	if (Read32Reg(&words[1]) != kUSBNameString)
++		return;
++	if (major == kUSBSSMajversion)
+ 	{
+-		// Initialize SS Root Hub Ports
+-		_v3ExpansionData->_rootHubNumPortsSS = CurrentProtoBase->compatiblePortCount;
+-		_v3ExpansionData->_rootHubPortsSSStartRange = CurrentProtoBase->compatiblePortOffset;
++		_v3ExpansionData->_rootHubNumPortsSS = (ports >> 8) & 0xff;
++		_v3ExpansionData->_rootHubPortsSSStartRange = ports & 0xff;
+ 	}
+-	else if ( CurrentProtoBase->MajRevision == kUSBHSMajversion && CurrentProtoBase->NameString == kUSBNameString )
++	else if (major == kUSBHSMajversion)
+ 	{
+-		// Initialize HS Root Hub Ports
+-		_v3ExpansionData->_rootHubNumPortsHS = CurrentProtoBase->compatiblePortCount;
+-		_v3ExpansionData->_rootHubPortsHSStartRange = CurrentProtoBase->compatiblePortOffset;
++		_v3ExpansionData->_rootHubNumPortsHS = (ports >> 8) & 0xff;
++		_v3ExpansionData->_rootHubPortsHSStartRange = ports & 0xff;
+ 	}
+ }
+ 
+ void AppleUSBXHCI::DecodeExtendedCapability()
+ {
+-	UInt32	HCSParams	= Read32Reg(&_pXHCICapRegisters->HCCParams);
+-	UInt32	xECP		= (HCSParams & kXHCIxECP_Mask) >> kXHCIxECP_Shift;
+-	XHCIXECPRegistersPtr CurrentXECPBase;
++	UInt32				next = (Read32Reg(&_pXHCICapRegisters->HCCParams) & kXHCIxECP_Mask) >> kXHCIxECP_Shift;
++	volatile UInt32		*words = (volatile UInt32 *)_pXHCICapRegisters;
++	UInt32				word;
+ 	
+-	if (_lostRegisterAccess)
++	_pXHCIXECPRegistersBase = (XHCIXECPRegistersPtr)(words + next);
++	for (int count = 0; next && count < 64 && !_lostRegisterAccess; count++)
+ 	{
+-		return;
++		words += next;
++		word = Read32Reg(words);
++		if ((word & 0xff) == kXHCISupportedProtocol)
++			DecodeSupportedProtocol((XHCIXECPRegistersPtr)words);
++		next = (word >> 8) & 0xff;
+ 	}
++}
++
++
++// From the firmware or the system before this one, which may have left the controller running. Its bus mastering is off, so that it can
++// be halted and reset in peace. The words of the legacy support say who owns it (xHCI 1.0, 7.1); a TUSB73x0 never gives itself up, and
++// is taken, as Linux does (drivers/usb/host/pci-quirks.c, quirk_usb_handoff_xhci).
++bool AppleUSBXHCI::TakeOver(void)
++{
++	enum { kOwnedByFirmware = kXHCIBit16, kOwnedBySystem = kXHCIBit24 };
++	UInt32				next = (Read32Reg(&_pXHCICapRegisters->HCCParams) & kXHCIxECP_Mask) >> kXHCIxECP_Shift, word = 0, command, status;
++	volatile UInt32		*words = (volatile UInt32 *)_pXHCICapRegisters;
++	int					i, count;
+ 	
+-	CurrentXECPBase = _pXHCIXECPRegistersBase = (XHCIXECPRegistersPtr) ( ((uintptr_t)_pXHCICapRegisters) + ((xECP) << 2) );
++	for (count = 0; next && count < 64 && !_lostRegisterAccess; count++, next = (word >> 8) & 0xff)
++	{
++		words += next;
++		word = Read32Reg(words);
++		if ((word & 0xff) != kXHCILegacySupport)
++			continue;
++		Write32Reg(words, word | kOwnedBySystem);
++		for (i = 0; i < 1000 && !(_errataBits & kXHCIErrata_TUSB73x0) && (Read32Reg(words) & kOwnedByFirmware); i++)
++			IOSleep(1);
++		if (Read32Reg(words) & kOwnedByFirmware)
++			Write32Reg(words, (word | kOwnedBySystem) & ~kOwnedByFirmware);
++		// no interrupt to the firmware any more, and those that wait cleared
++		Write32Reg(words + 1, (Read32Reg(words + 1) & (XHCIBitRange(1, 3) | XHCIBitRange(5, 12) | XHCIBitRange(17, 19))) | XHCIBitRange(29, 31));
++	}
++	if (!WaitUntilReady(5000))
++		return false;
++	command = Read32Reg(&_pXHCIRegisters->USBCMD);
++	Write32Reg(&_pXHCIRegisters->USBCMD, command & ~(kXHCICMDRunStop | kXHCICMDINTE | kXHCICMDEWE));
++	IOSync();
++	for (i = 0; i < 100 && !((status = Read32Reg(&_pXHCIRegisters->USBSTS)) & kXHCIHCHaltedBit) && !_lostRegisterAccess; i++)
++		IOSleep(1);
++	if (_lostRegisterAccess)
++		return false;
++	// The reset that comes now ends one that does not halt, too
++	XHCIReport("%s, %s", command & kXHCICMDRunStop ? "found running" : "found halted",
++		status & kXHCIHCHaltedBit ? "halted" : "does not halt within 100 ms");
++	return true;
++}
++
++
++bool AppleUSBXHCI::WaitUntilReady(int milliseconds)
++{
++	int		i;
+ 	
+-	// Decode extended capability list
+-	do{
+-		switch (CurrentXECPBase->Header.CapabilityID)
++	for (i = 0; (Read32Reg(&_pXHCIRegisters->USBSTS) & kXHCICNR) && !_lostRegisterAccess; i++)
++	{
++		if (i >= milliseconds)
+ 		{
+-			case kXHCISupportedProtocol:
+-				DecodeSupportedProtocol(CurrentXECPBase);
+-				break;
+-				
+-			default:
+-				USBLog(3, "AppleUSBXHCI[%p]::DecodeExtendedCapability - xEP CapabilityID  %d not implemented", this, CurrentXECPBase->Header.CapabilityID);
+-				break;
++			XHCIReport("Not ready within %d ms: USBSTS 0x%x", milliseconds, (unsigned)Read32Reg(&_pXHCIRegisters->USBSTS));
++			return false;
+ 		}
+-		
+-		if(CurrentXECPBase->Header.NextPtr == 0)
+-			break;
+-		
+-		CurrentXECPBase = (XHCIXECPRegistersPtr) ( ((uintptr_t)CurrentXECPBase) + ((CurrentXECPBase->Header.NextPtr) << 2) );	
+-	}while(1);
++		IOSleep(1);
++	}
++	return !_lostRegisterAccess;
++}
++
++
++// What a TUSB73x0 needs of its ports after a reset, once it is known which they are
++void AppleUSBXHCI::SetPortsOff(void)
++{
++	enum { kUSBControl = 0xE0, kPort1Off = kXHCIBit8, kPorts = 4 };			// SLLSE76R, 8.1.64
++	UInt32		control;
++	int			ss = _v3ExpansionData->_rootHubPortsSSStartRange - 1, hs = _v3ExpansionData->_rootHubPortsHSStartRange - 1;
++	
++	_portsOff = 0;
++	if (!(_errataBits & kXHCIErrata_TUSB73x0) || ss < 0 || hs < 0)
++		return;
++	control = _device->configRead32(kUSBControl);
++	for (int i = 0; i < kPorts; i++)
++	{
++		if (control & (kPort1Off << i))
++			_portsOff |= (1 << (ss + i)) | (1 << (hs + i));
++	}
++	for (int i = 0; i < _v3ExpansionData->_rootHubNumPortsSS; i++)
++		Write32Reg(&_pXHCIRegisters->PortReg[ss + i].PortPMSC, 0xffff);		// time until U1 and U2: never (SLLZ076, 1)
++	XHCIReport("USB control 0x%x: %s", (unsigned)control, _portsOff ? "ports are switched off, their registers are left alone" : "all ports are on");
+ }
+ 
+ void AppleUSBXHCI::FinalizeAnEventRing(int IRQ)
+ {
+     if (_events[IRQ].EventRingBuffer)
+     {
+-        _events[IRQ].EventRingBuffer->complete();
+-        _events[IRQ].EventRingBuffer->release();
+-        _events[IRQ].EventRingBuffer = 0;
++		ReleaseBuffer(&_events[IRQ].EventRingBuffer);
+     }
+ 	if (_events[IRQ].EventRing2)
+ 	{
+ 		IOFree(_events[IRQ].EventRing2, kXHCISoftwareEventRingBufferSize);
++		_events[IRQ].EventRing2 = NULL;
+ 	}
+     
+ }
+@@ -4610,12 +4591,32 @@ IOReturn AppleUSBXHCI::UIMFinalize()
+ 		_acpiDevice = NULL;
+ 	}
+ 	
++	// Remove the interruptEventSource we created
++    //
++    if (_filterInterruptSource && _workLoop)
++    {
++        _workLoop->removeEventSource(_filterInterruptSource);
++        _filterInterruptSource->release();
++        _filterInterruptSource = NULL;
++    }
++	
++	if (_laterSource)
++	{
++		CompleteThem(this, _laterSource, 0);
++		if (_workLoop)
++			_workLoop->removeEventSource(_laterSource);
++		_laterSource->release();
++		_laterSource = NULL;
++	}
++	
++	// from here on the controller reaches no memory
++	if (_device && _deviceBase)
++		_device->setBusMasterEnable(false);
++	
+ 	// Cleanup some stuff
+  	if (_DCBAABuffer)
+ 	{
+-		_DCBAABuffer->complete();
+-		_DCBAABuffer->release();
+-		_DCBAABuffer = 0;
++		ReleaseBuffer(&_DCBAABuffer);
+ 	}
+ 	
+ 	if (_CMDCompletions)
+@@ -4626,19 +4627,16 @@ IOReturn AppleUSBXHCI::UIMFinalize()
+ 	
+ 	if (_CMDRingBuffer)
+ 	{
+-		_CMDRingBuffer->complete();
+-		_CMDRingBuffer->release();
+-		_CMDRingBuffer = 0;
++		ReleaseBuffer(&_CMDRingBuffer);
+ 	}
+ 	
+ 	FinalizeAnEventRing(kPrimaryInterrupter);
+-	FinalizeAnEventRing(kTransferInterrupter);
++	if (_transferInterrupter != kPrimaryInterrupter)
++		FinalizeAnEventRing(_transferInterrupter);
+ 	
+ 	if (_inputContextBuffer)
+ 	{
+-		_inputContextBuffer->complete();
+-		_inputContextBuffer->release();
+-		_inputContextBuffer = 0;
++		ReleaseBuffer(&_inputContextBuffer);
+ 	}
+ 	
+ 	if (_ScratchPadBuffs)
+@@ -4646,7 +4644,8 @@ IOReturn AppleUSBXHCI::UIMFinalize()
+ 		for (i=0; i < (int)_ScratchPadBuffs->getCount(); i++)
+ 		{
+ 			scratchpadBuf = (IOBufferMemoryDescriptor *)_ScratchPadBuffs->getObject(i);
+-			scratchpadBuf->complete();
++			scratchpadBuf->retain();				// the array gives its own back below
++			ReleaseBuffer(&scratchpadBuf);
+ 		}
+ 		_ScratchPadBuffs->flushCollection();
+ 		_ScratchPadBuffs->release();
+@@ -4655,20 +4654,10 @@ IOReturn AppleUSBXHCI::UIMFinalize()
+     
+ 	if (_SBABuffer)
+ 	{
+-		_SBABuffer->complete();
+-		_SBABuffer->release();
+-		_SBABuffer = 0;
++		ReleaseBuffer(&_SBABuffer);
+ 	}
+ 	
+ 	
+-	// Remove the interruptEventSource we created
+-    //
+-    if (_filterInterruptSource && _workLoop)
+-    {
+-        _workLoop->removeEventSource(_filterInterruptSource);
+-        _filterInterruptSource->release();
+-        _filterInterruptSource = NULL;
+-    }
+ 	
+ 	if (_deviceBase)
+ 	{
+@@ -4696,12 +4685,22 @@ IOReturn AppleUSBXHCI::UIMFinalize()
+     {
+         if(_DummyBuffer)
+         {
+-            _DummyBuffer->complete();
+-            _DummyBuffer->release();
+-            _DummyBuffer = 0;
++		ReleaseBuffer(&_DummyBuffer);
+         }
+     }
+     
++	_pXHCIRegisters = NULL;
++	if (_bufferCommands)
++	{
++		_bufferCommands->release();
++		_bufferCommands = NULL;
++	}
++	if (_mapper)
++	{
++		_mapper->release();
++		_mapper = NULL;
++	}
++	
+    _uimInitialized = false;
+ 	
+ 	return kIOReturnSuccess;
+@@ -4723,30 +4722,6 @@ AppleUSBXHCI::message( UInt32 type, IOService * provider,  void * argument )
+ 	
+ 	switch (type)
+ 	{
+-		case kIOUSBMessageMuxFromXHCIToEHCI:
+-			controller = kControllerEHCI;
+-			// intentional fall through..
+-			
+-		case kIOUSBMessageMuxFromEHCIToXHCI:
+-			// Make sure we are ON before we handle mux hand offs from EHCI -> XHCI
+-			if(_lostRegisterAccess)
+-			{
+-				USBLog(3, "AppleUSBXHCI[%p]::message type: %p, argument = %p Controller Not Available",  this, (void*)type,  argument);
+-				return returnValue;
+-			}
+-			
+-			if ( !disableMuxedPorts && _device && !isInactive() )
+-			{
+-				// Panther point, switch the mux.
+-				if( (_errataBits & kXHCIErrataPPTMux) != 0)
+-				{	
+-					HCSelect((UInt8)(uint64_t)argument, controller);
+-
+-					USBLog(3, "AppleUSBXHCI[%p]::message type: %p port: %d to %s controller [HCSEL: %lx]", this, (void*)type, (UInt8)(uint64_t)argument, (controller == kControllerEHCI) ? "EHCI" : "XHCI", (long unsigned int)_device->configRead32(kXHCI_XUSB2PR));
+-				}
+-			}
+-			break;
+-
+         case kIOUSBMessageHubPortDeviceDisconnected:
+ 			// Make sure we are ON before we handle mux hand offs from EHCI -> XHCI
+ 			if(_lostRegisterAccess)
+@@ -4828,7 +4803,7 @@ void AppleUSBXHCI::CompleteNECVendorCommand(TRB *t, void *param)
+ 	
+ 	if(CC == kXHCITRB_CC_Success)
+ 	{
+-		res = (t->offs8 & 0xffff);
++		res = (USBToHostLong(t->offs8) & 0xffff);
+ 	}
+ 	else
+ 	{
+@@ -5010,7 +4985,7 @@ IOReturn AppleUSBXHCI::AddressDevice(UInt32 slotID, UInt16 maxPacketSize, bool s
+ 	}
+ 	USBLog(3, "AppleUSBXHCI[%p]::AddressDevice - Port %d speed is: %d, device speed is: %d", this, (int)rootHubPort, (int)portSpeed, GetSlCtxSpeed(inputContext));
+ 	
+-	SetSlCtxInterrupter(inputContext, kTransferInterrupter);
++	SetSlCtxInterrupter(inputContext, _transferInterrupter);
+ 	SetSlCtxRouteString(inputContext, routeString);
+ 	
+ 	if(portSpeed >= kXHCISpeed_Super)
+@@ -5131,7 +5106,7 @@ AppleUSBXHCI::configureHub(UInt32 address, UInt32 flags)
+ 	slotContext = GetSlotContext(slotID);
+ 	*inputContext = *slotContext;
+ 	
+-	inputContext->offs00 |= kXHCISlCtx_HubBit; // Its a hub
++	inputContext->offs00 |= HostToUSBLong(kXHCISlCtx_HubBit); // Its a hub
+ 	SetSlCtxMTT(inputContext, multiTT);
+ 	
+ 	ResetSlCtxNumPorts(inputContext, NumPorts);
+@@ -5557,7 +5532,8 @@ AppleUSBXHCI::GetNextTRB(XHCIRing *ring, void *xhciTD, TRB **StartofFragment, bo
+                 //USBLog(2, "AppleUSBXHCI[%p]::GetNextTRB - setting chain on link", this);
+                 offsC |= HostToUSBLong(kXHCITRB_CH);
+             }
+-            (**StartofFragment).offsC = offsC;
++            IOSync();
++			(**StartofFragment).offsC = offsC;
+ 			PrintTransferTRB(*StartofFragment, ring, (int)(*StartofFragment - ring->transferRing));
+             //     PrintTRB(*StartofFragment, "StartofFragment");
+             //     PrintTRB(&ring->transferRing[startIndex0], "startIndex0");
+@@ -5836,7 +5812,7 @@ AppleUSBXHCI::_createTransfer(void			*xhciTD,
+ 		remainingSize						      = asyncTD->remAfterThisTD;
+ 		startOffset								  = asyncTD->startOffset;
+ 
+-        UInt8 trbType = ((USBToHostLong(offsCOverride) & kXHCITRB_Type_Mask) >> kXHCITRB_Type_Shift);
++        UInt8 trbType = ((offsCOverride & kXHCITRB_Type_Mask) >> kXHCITRB_Type_Shift);
+         if (trbType == kXHCITRB_TrNoOp || trbType == kXHCITRB_Status)
+         {
+             noOpTransfer = true;
+@@ -5983,7 +5959,11 @@ AppleUSBXHCI::_createTransfer(void			*xhciTD,
+ 		}
+ 		
+ 		// Req is now the bytes to be transferred after this TRB, so calculate TDSize.
+-		TDSize = (UInt32)((transferSize + remainingSize + maxPacketSize -1) / maxPacketSize);
++		// xHCI 0.96 counts in KiB, with this TRB (Linux drivers/usb/host/xhci-ring.c, xhci_td_remainder).
++		if (_HCIVersion < kXHCIVersion0100)
++			TDSize = (UInt32)((bytesThisTRB + transferSize + remainingSize) >> 10);
++		else
++			TDSize = (UInt32)((transferSize + remainingSize + maxPacketSize -1) / maxPacketSize);
+ 		if (TDSize > 31)
+ 		{
+ 			TDSize = 31;
+@@ -5996,8 +5976,8 @@ AppleUSBXHCI::_createTransfer(void			*xhciTD,
+         }
+         // else         // ENT zero
+ 		
+-        // Set Interruptor target to kTransferInterrupter
+-        newTRB->offs8 = HostToUSBLong(kTransferInterrupter << kXHCITRB_InterrupterTarget_Shift);
++        // Set Interruptor target to _transferInterrupter
++        newTRB->offs8 = HostToUSBLong(_transferInterrupter << kXHCITRB_InterrupterTarget_Shift);
+ 
+         if (!noOpTransfer)
+         {
+@@ -6171,7 +6151,7 @@ AppleUSBXHCI::_createTransfer(void			*xhciTD,
+         USBTrace( kUSBTXHCI, kTPXHCIUIMCreateTransfer,  (uintptr_t)this, 4, index, (int)(ringX->transferRingPhys + index * sizeof(TRB)));
+ 		
+         
+-        newTRB->offs8 = HostToUSBLong(kTransferInterrupter << kXHCITRB_InterrupterTarget_Shift);
++        newTRB->offs8 = HostToUSBLong(_transferInterrupter << kXHCITRB_InterrupterTarget_Shift);
+         
+         // ^ is XOR, flip the bit
+         offsC = (USBToHostLong(newTRB->offsC) & kXHCITRB_C) ^ kXHCITRB_C;	
+@@ -6308,7 +6288,7 @@ AppleUSBXHCI::CreateTransfer(IOUSBCommand* command, UInt32 stream)
+ 	}
+     if(_slots[slotID].deviceNeedsReset)
+     {
+-        return(AddDummyCommand(ringX, command));
++        return CompleteLater(command, kIOReturnNotResponding, (UInt32)command->GetReqCount());
+     }
+ 	if(ringX->beingDeleted)
+     {
+@@ -6361,47 +6341,53 @@ AppleUSBXHCI::CreateTransfer(IOUSBCommand* command, UInt32 stream)
+ 	return(status);
+ }
+ 
+-IOReturn AppleUSBXHCI::AddDummyCommand(XHCIRing *ringX, IOUSBCommand *command)
++// A request that no transfer is made for completes from the work loop, once its caller has returned. A no-op on the ring of the endpoint
++// would do the same (xHCI 1.0, 4.11.7), but not on every controller: the one of QEMU gives none on a control endpoint an event.
++IOReturn AppleUSBXHCI::CompleteLater(IOUSBCommand *command, IOReturn status, UInt32 shortfall)
+ {
+-    IOReturn status;
+-    UInt32   offsCOverrride;
+-    
+-    offsCOverrride = 0;
+-    UInt8 immediateTransferSize = 0;
+-    UInt8 immediateBuffer[kMaxImmediateTRBTransferSize];
+-    
+-    bzero(immediateBuffer, kMaxImmediateTRBTransferSize);
+-    
+-    USBLog(1, "AppleUSBXHCI[%p]::AddDummyCommand - Device needs to be reset", this);
+-    
+-    offsCOverrride |= kXHCITRB_IOC;				// We want an interrupt
+-    offsCOverrride |= (kXHCITRB_TrNoOp << kXHCITRB_Type_Shift);
++	XHCILater	*later = (XHCILater *)IOMalloc(sizeof(XHCILater));
++	
++	if (!later || !_laterSource)
++	{
++		if (later)
++			IOFree(later, sizeof(XHCILater));
++		return kIOReturnNoMemory;
++	}
++	later->next = NULL;
++	later->completion = command->GetUSLCompletion();
++	later->status = status;
++	later->shortfall = shortfall;
++	if (_laterEnd)
++		_laterEnd->next = later;
++	else
++		_laterStart = later;
++	_laterEnd = later;
++	_laterSource->interruptOccurred(0, 0, 0);
++	return kIOReturnSuccess;
++}
+ 
+-    AppleXHCIAsyncEndpoint *pAsyncEP = OSDynamicCast(AppleXHCIAsyncEndpoint, (AppleXHCIAsyncEndpoint*)ringX->pEndpoint);
+-    
+-    if (pAsyncEP == NULL)
+-    {
+-        USBLog(1, "AppleUSBXHCI[%p]::UIMCreateControlTransfer - Endpoint not found", this);
+-        return kIOUSBEndpointNotFound;        
+-    }
+-    
+-    if (pAsyncEP->_aborting)
+-    {
+-        USBLog(3, "AppleUSBXHCI[%p]::UIMCreateControlTransfer - sent request while aborting endpoint. Returning kIOReturnNotPermitted", this);
+-        return kIOReturnNotPermitted;        
+-    }
+-    
+-    //
+-    // CreateTDs will soft queue the command request into fragments and will schedule the fragments to the ring
+-    status = pAsyncEP->CreateTDs(command, kNoStreamID, offsCOverrride, immediateTransferSize, immediateBuffer);
+-    
+-    //
+-    // Add requests to the schedule
+-    pAsyncEP->ScheduleTDs();
+-    
+-	return(status);
++
++void AppleUSBXHCI::CompleteThem(OSObject *owner, IOInterruptEventSource *source, int count)
++{
++#pragma unused (source, count)
++	AppleUSBXHCI	*me = (AppleUSBXHCI *)owner;
++	XHCILater		*later;
++	
++	while ((later = me->_laterStart))
++	{
++		XHCILater	one = *later;
++		
++		me->_laterStart = later->next;
++		if (!me->_laterStart)
++			me->_laterEnd = NULL;
++		IOFree(later, sizeof(XHCILater));
++		me->Complete(one.completion, one.status, one.shortfall);
++	}
+ }
+ 
++
++
++
+ bool AppleUSBXHCI::IsStillConnectedAndEnabled(int SlotID)
+ {
+     int     port;
+@@ -6429,6 +6415,8 @@ bool AppleUSBXHCI::IsStillConnectedAndEnabled(int SlotID)
+ 			break;
+ 		}
+ 		//USBLog(7, "AppleUSBXHCI[%p]::IsStillConnectedAndEnabled - Port:%d, PortSC:%x, ?:%d", this, port, (unsigned)portSC, (portSC & (kXHCIPortSC_CCS|kXHCIPortSC_PED) ) == (kXHCIPortSC_CCS|kXHCIPortSC_PED));
++		if ((_errataBits & kXHCIErrata_TUSB73x0) && ((portSC & kXHCIPortSC_LinkState_Mask) >> kXHCIPortSC_LinkState_Shift) == kXHCIPortSC_PLS_Inactive)
++			portSC &= ~kXHCIPortSC_PED;			// SLLZ076, 9
+ 		status = ((portSC & (kXHCIPortSC_CCS|kXHCIPortSC_PED)) == (kXHCIPortSC_CCS|kXHCIPortSC_PED));
+ 
+ 		
+@@ -6486,7 +6474,7 @@ AppleUSBXHCI::UIMCreateControlTransfer(	short					functionNumber,
+ 	
+     if(_slots[slotID].deviceNeedsReset)
+     {
+-        return(AddDummyCommand(ringX, command));
++        return CompleteLater(command, kIOReturnNotResponding, (UInt32)command->GetReqCount());
+     }
+     
+ 	if(ringX->beingDeleted)
+@@ -6589,7 +6577,7 @@ AppleUSBXHCI::UIMCreateControlTransfer(	short					functionNumber,
+ 			Context * epContext;
+             Context * slotContext;
+ 			
+-			newAddress          = request.wValue;
++			newAddress          = USBToHostWord(request.wValue);
+ 			
+ 			epContext           = GetEndpointContext(slotID, 1);
+ 			maxPacketSize       = GetEpCtxMPS(epContext);
+@@ -6617,11 +6605,8 @@ AppleUSBXHCI::UIMCreateControlTransfer(	short					functionNumber,
+ 			_devZeroHub = 0;
+ 			_devZeroPort = 0;
+ 			
+-			// Now insert TRB as no-op, to get out of thread callback
+-			// ENT zero
+-			// CH zero
+-			offsCOverrride |= kXHCITRB_IOC;				// We want an interrupt
+-			offsCOverrride |= (kXHCITRB_TrNoOp << kXHCITRB_Type_Shift);
++			// the command has done what the request asks for: it completes without a transfer
++			return CompleteLater(command, kIOReturnSuccess, 0);
+ 		}
+ 		else
+ 		{
+@@ -6653,7 +6638,8 @@ AppleUSBXHCI::UIMCreateControlTransfer(	short					functionNumber,
+ 				TRT = kXHCI_TRT_OutData;
+ 			}
+             
+-			offsCOverrride |= TRT << kXHCITRB_TRT_Shift;
++			if (_HCIVersion >= kXHCIVersion0100)			// reserved before
++				offsCOverrride |= TRT << kXHCITRB_TRT_Shift;
+             immediateTransferSize = 8;
+             bcopy(&request, &immediateBuffer, kMaxImmediateTRBTransferSize);
+ 		}
+@@ -6694,10 +6680,7 @@ AppleUSBXHCI::UIMCreateControlTransfer(	short					functionNumber,
+             
+ 			_fakedSetaddress = false;	
+             
+-			// Now insert TRB as no-op for completion
+-			// ENT zero
+-			// CH zero
+-			offsCOverrride |= (kXHCITRB_TrNoOp << kXHCITRB_Type_Shift);
++			return CompleteLater(command, kIOReturnSuccess, 0);
+ 		}
+ 		else
+ 		{
+@@ -7315,6 +7298,9 @@ AppleUSBXHCI::CreateEndpoint(int						slotID,
+ 	// MaxPStreams zero
+ 	// LSA zero
+ 	inputContext = GetInputContextByIndex(endpointIdx + 1);
++	// SLLZ076, 4: the scheduler of a TUSB73x0 refuses an endpoint once 128 of longer intervals have been added
++	if ((_errataBits & kXHCIErrata_TUSB73x0) && !pIsochEP && pollingRate > 6)
++		pollingRate = 6;
+ 	SetEPCtxInterval(inputContext, pollingRate);
+ 	
+ 	// CErr = 3
+@@ -7387,7 +7373,7 @@ AppleUSBXHCI::CreateEndpoint(int						slotID,
+ 	}
+ 	
+ 	SetEPCtxAveTRBLen(inputContext, maxPacketSize /* ave TRB len initial */);
+-	if(pollingRate != 0)
++	if(pIsochEP || epType == kXHCIEpCtx_EPType_IntIn || epType == kXHCIEpCtx_EPType_IntOut)
+ 	{   // Only valid for periodic endpoints
+ 		SetEPCtxMaxESITPayload(inputContext, maxPacketSize * (maxBurst+1));
+ 	}
+@@ -8560,9 +8546,7 @@ void AppleUSBXHCI::DeallocRing(XHCIRing *ring)
+         if(ring->TRBBuffer != NULL)
+         {
+             USBLog(2, "AppleUSBXHCI[%p]::DeallocRing - completing phys:%llx, siz:%x, TRBBuffer:%p", this, ring->transferRingPhys, (unsigned int)ring->transferRingSize, ring->TRBBuffer);
+-            ring->TRBBuffer->complete();
+-            ring->TRBBuffer->release();
+-            ring->TRBBuffer = 0;
++            ReleaseBuffer(&ring->TRBBuffer);
+         }
+         ring->transferRing = 0;
+         ring->transferRingPhys = 0;
+@@ -8792,7 +8776,7 @@ IOReturn AppleUSBXHCI::UIMDeleteEndpoint(short				functionNumber,
+ 		}
+         
+ 		DeallocRing(ringX);
+-		IOFree(ringX, sizeof(XHCIRing)* (_slots[slotID].maxStream[endpointIdx]+1));
++		IOFree(ringX, sizeof(XHCIRing)* (_slots[slotID].potentialStreams[endpointIdx]+1));
+         _slots[slotID].potentialStreams[endpointIdx] = 0;
+         _slots[slotID].maxStream[endpointIdx] = 0;
+         _slots[slotID].rings[endpointIdx] = NULL;
+@@ -8828,12 +8812,10 @@ IOReturn AppleUSBXHCI::UIMDeleteEndpoint(short				functionNumber,
+     _slots[slotID].deviceContext = NULL;    // Do this first to mark its deleted.
+ 	_slots[slotID].deviceContext64 = NULL;
+     
+-    SetDCBAAAddr64(&_DCBAA[slotID], NULL);
++    SetDCBAAAddr64(&_DCBAA[slotID], 0);
+     
+     // Relase the output context
+-    _slots[slotID].buffer->complete();
+-    _slots[slotID].buffer->release();
+-    _slots[slotID].buffer = 0;
++    ReleaseBuffer(&_slots[slotID].buffer);
+     _slots[slotID].deviceContextPhys = 0;
+     _slots[slotID].deviceNeedsReset = false;
+ 
+@@ -9243,7 +9225,8 @@ void 		AppleUSBXHCI::PollInterrupts( IOUSBCompletionAction safeAction)
+ 	USBTrace_Start( kUSBTXHCIInterrupts, kTPXHCIInterruptsPollInterrupts, (uintptr_t)this, (uintptr_t)0, 0, 0 );
+ 	
+ 	while(PollEventRing2(kPrimaryInterrupter)) ;
+-	while(PollEventRing2(kTransferInterrupter)) ;
++	if (_transferInterrupter != kPrimaryInterrupter)
++	while(PollEventRing2(_transferInterrupter)) ;
+ 	
+ 	USBTrace_End( kUSBTXHCIInterrupts, kTPXHCIInterruptsPollInterrupts, (uintptr_t)this, 0, 0, 0 );
+ }
+@@ -9269,6 +9252,8 @@ AppleUSBXHCI::StopUSBBus()
+ 	if( CMD & kXHCICMDRunStop )
+ 	{	
+ 		// Stop the controller
++		if (_errataBits & kXHCIErrata_TUSB73x0)
++			IOSleep(2);			// it may not halt right after a control transfer (SLLZ076, 10)
+ 		CMD &= ~kXHCICMDRunStop;
+ 		Write32Reg(&_pXHCIRegisters->USBCMD, CMD);
+ 		
+@@ -9362,47 +9347,39 @@ IOReturn
+ AppleUSBXHCI::ResetController()
+ {
+     int i;
+-	UInt32 CMD;
+     IOReturn status = kIOReturnSuccess;
+-	volatile UInt32 val = 0;
+-	volatile UInt32 * addr;
+ 
+ 	
+ 	// Issue HCRST
+ 	Write32Reg(&_pXHCIRegisters->USBCMD, kXHCICMDHCReset); // set the reset bit
+ 	IOSync();
+ 	
+-	CMD = Read32Reg(&_pXHCIRegisters->USBCMD);
+-	
+-	for (i=0; (i < 1000) && (CMD & kXHCICMDHCReset); i++)
++	for (i = 0; (Read32Reg(&_pXHCIRegisters->USBCMD) & kXHCICMDHCReset) && !_lostRegisterAccess; i++)
+ 	{
+-		if (_lostRegisterAccess)
++		if (i >= 10000)
+ 		{
+-			status = kIOReturnNoDevice;
+-			break;
++			XHCIReport("Not reset: does not come out of it within %d ms", i);
++			return kIOReturnInternalError;
+ 		}
+-		
+ 		IOSleep(1);
+-		if (i >= 1000)
+-		{
+-			USBError(1, "AppleUSBXHCI[%p]::ResetController - could not get chip to come out of reset within %d ms",  this, i);
+-			status = kIOReturnInternalError;
+-            break;
+-		}
+-		if(i > 100)
+-		{
+-			USBLog(3, "AppleUSBXHCI[%p]::ResetController - took: %dms to come out of reset", this, i);
+-		}
++	}
++	if (_lostRegisterAccess)
++		return kIOReturnNoDevice;
++	if (!WaitUntilReady(10000))
++		return _lostRegisterAccess ? kIOReturnNoDevice : kIOReturnInternalError;
++	if ((_errataBits & kXHCIErrata_TUSB73x0) && _deviceBase->getLength() > 0xC130)
++	{
++		volatile UInt32		*rxThreshold = (volatile UInt32 *)((uintptr_t)_pXHCICapRegisters + 0xC10C);
++		volatile UInt32		*control = (volatile UInt32 *)((uintptr_t)_pXHCICapRegisters + 0xC12C);
++		UInt32				was[2] = { Read32Reg(rxThreshold), Read32Reg(control) };
+ 		
+-		CMD = Read32Reg(&_pXHCIRegisters->USBCMD);
+-		if (_lostRegisterAccess)
+-		{
+-			status = kIOReturnNoDevice;
+-			break;
+-		}
++		Write32Reg(control, 0x0002403F);			// a transaction may take 200 microseconds (SLLZ076, 11)
++		Write32Reg(rxThreshold, 0x28400000);		// SLLZ076, 12
++		IOSync();
++		XHCIReport("reset; receive threshold 0x%x, was 0x%x; control 0x%x, was 0x%x", (unsigned)Read32Reg(rxThreshold), (unsigned)was[0],
++			(unsigned)Read32Reg(control), (unsigned)was[1]);
+ 	}
+ 
+-	
+     return status;
+ }
+ 
+@@ -9804,7 +9781,7 @@ void AppleUSBXHCI::UIMCheckForTimeouts(void)
+ 	{
+ 		USBLog(3, "AppleUSBXHCI[%p]::UIMCheckForTimeouts - Controller is not available - complete outstanding requests", this);
+ 		
+-		for(slot = 0; slot<_numDeviceSlots; slot++)
++		for(slot = 0; slot<=_numDeviceSlots; slot++)
+ 		{
+ 			CheckSlotForTimeouts(slot, 0);
+ 		}
+@@ -9823,7 +9800,7 @@ void AppleUSBXHCI::UIMCheckForTimeouts(void)
+ 	}
+ 
+ 	// Return any transactions for a disconnected device before we check to see if the power is stable
+-	for(slot = 0; slot<_numDeviceSlots; slot++)
++	for(slot = 0; slot<=_numDeviceSlots; slot++)
+ 	{
+ 		if ( !IsStillConnectedAndEnabled(slot) )
+ 		{
+@@ -9862,7 +9839,7 @@ void AppleUSBXHCI::UIMCheckForTimeouts(void)
+ 	
+     
+ 	//USBLog(3, "AppleUSBXHCI[%p]::UIMCheckForTimeouts - num interrupts: %d, num primary: %d, inactive:%d, unavailable:%d, is controller available:%d", this, (int)_numInterrupts, (int)_numPrimaryInterrupts, (int)_numInactiveInterrupts, (int)_numUnavailableInterrupts, (int)_controllerAvailable);
+-	for(slot = 0; slot<_numDeviceSlots; slot++)
++	for(slot = 0; slot<=_numDeviceSlots; slot++)
+ 	{
+ 		CheckSlotForTimeouts(slot, curFrame);
+ 	}
+@@ -10028,46 +10005,13 @@ AppleUSBXHCI::HCSelect ( UInt8 port, UInt8 controllerType )
+ bool 
+ AppleUSBXHCI::DiscoverMuxedPorts( )
+ {
+-	UInt8   port;
+-    UInt32  locationID;
+-    UInt8   totalMuxedPorts = 0; 
+-    
+-    if (_rootHubDeviceSS && !_muxedPorts && ((_errataBits & kXHCIErrataPPTMux) != 0) )
+-    {
+-        OSNumber *locationIDProperty = (OSNumber *)_rootHubDeviceSS->getProperty(kUSBDevicePropertyLocationID);
+-        if ( locationIDProperty )
+-        {
+-            locationID  = locationIDProperty->unsigned32BitValue();
+-            
+-            // We release _acpiDevice in UIMFinalize and DiscoverMuxedPorts will be called only once.
+-            _acpiDevice = CopyACPIDevice(_device);
+-            
+-            if (_acpiDevice)
+-            {
+-                for(port = 1; port < kMaxHCPortMethods; port++)
+-                {
+-                    if( IsPortMuxed(_device, port, locationID, ehciMuxedPorts[port-1]) )
+-                    {
+-                        USBLog(6, "AppleUSBXHCI[%p]::DiscoverMuxedPorts port %d method %s", this, port, ehciMuxedPorts[port-1]);
+-                        totalMuxedPorts++; 
+-                    }
+-                }
+-            }
+-        }
+-    }
+-    
+-    if( totalMuxedPorts > 0 )
+-    {
+-        _muxedPorts = true;
+-    }
+-    
+-    _discoveredMuxedPorts = true;
+-    
+-	USBLog(6, "AppleUSBXHCI[%p]::DiscoverMuxedPorts returning %s", this, _muxedPorts ? "TRUE" : "FALSE");
+-	
++	_discoveredMuxedPorts = true;			// a machine with OPAL or Open Firmware has no ACPI and none of these ports
+ 	return _muxedPorts;
+ }
+ 
++
++
++
+ bool 
+ AppleUSBXHCI::HasMuxedPorts( )
+ {
+@@ -10569,6 +10513,9 @@ IODMACommand*
+ AppleUSBXHCI::GetNewDMACommand()
+ {
+ 	USBLog(7, "AppleUSBXHCI[%p]::GetNewDMACommand - creating %d bit IODMACommand", this, _AC64 ? 64 : 32);
+-	return IODMACommand::withSpecification(kIODMACommandOutputHost64, _AC64 ? 64 : 32, 0);
++	// By the mapper of the bridge the controller is on: with 64-bit addresses past its table, else through it
++	if (_mapper && _AC64)
++		return IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kBypassed, 0, 1, _mapper);
++	return IODMACommand::withSpecification(kIODMACommandOutputHost64, _AC64 ? 64 : 32, 0, IODMACommand::kMapped, 0, 1, _mapper);
+ }
+ 
+--- a/AppleUSBXHCI/Classes/AppleUSBXHCI_AsyncQueues.cpp
++++ b/AppleUSBXHCI/Classes/AppleUSBXHCI_AsyncQueues.cpp
+@@ -263,6 +263,7 @@ AppleXHCIAsyncEndpoint::PutTD(AppleXHCIAsyncTransferDescriptor **qStart, AppleXH
+     }
+     
+     // no matter what we are the new tail
++	pTD->_logicalNext = NULL;		// it may still name its neighbour in the queue it comes from
+     *qEnd = pTD;
+ 	(*qCount)++;
+ }
+@@ -991,7 +992,7 @@ AppleXHCIAsyncEndpoint::ScavengeTDs(AppleXHCIAsyncTransferDescriptor *pActiveATD
+         // Start the endpoint
+         if (activeQueue)
+         {
+-            if(_xhciUIM->IsStreamsEndpoint(_ring->slotID, _ring->endpointID))
++            if(!_xhciUIM->IsStreamsEndpoint(_ring->slotID, _ring->endpointID))
+             {
+                 _xhciUIM->StartEndpoint(_ring->slotID, _ring->endpointID); 
+             }
+--- a/AppleUSBXHCI/Classes/AppleUSBXHCI_IsocQueues.cpp
++++ b/AppleUSBXHCI/Classes/AppleUSBXHCI_IsocQueues.cpp
+@@ -1073,7 +1073,7 @@ AppleUSBXHCI::AddIsocFramesToSchedule(AppleXHCIIsochEndpoint* pEP)
+                             frameID = kXHCITRB_SIA;
+                    }
+                     
+-                    offsC |= HostToUSBLong(frameID);
++                    offsC |= frameID;
+                     // Calculate the Trasfer Burst Count and Transfer Last Busrt Packet Count
+                     // See 4.11.2.3
+                     // note that pEP->maxBurst has already been converted to one-based (i.e. is Max Burst Size + 1)
+@@ -1096,8 +1096,11 @@ AppleUSBXHCI::AddIsocFramesToSchedule(AppleXHCIIsochEndpoint* pEP)
+                     USBTrace(kUSBTXHCI, kTPXHCIAddIsochFramesToSchedule, (uintptr_t)pEP, (uint32_t)pEP->maxPacketSize, (uint32_t)pEP->maxBurst, 12);
+                     USBTrace(kUSBTXHCI, kTPXHCIAddIsochFramesToSchedule, (uintptr_t)pEP, (uint32_t)TDPC, (uint32_t)IsochBurstResiduePackets, 13);
+ 
+-                    offsC |= HostToUSBLong( (TBC << kXHCITRB_TBC_Shift) & kXHCITRB_TBC_Mask);
+-                    offsC |= HostToUSBLong( (TLBPC << kXHCITRB_TLBPC_Shift) & kXHCITRB_TLBPC_Mask);
++                    if (_HCIVersion >= kXHCIVersion0100)                                                                        // reserved before
++                    {
++                        offsC |= (TBC << kXHCITRB_TBC_Shift) & kXHCITRB_TBC_Mask;
++                        offsC |= (TLBPC << kXHCITRB_TLBPC_Shift) & kXHCITRB_TLBPC_Mask;
++                    }
+                     
+                     USBLogKP(7, "AppleUSBXHCI[%p]::AddIsocFramesToSchedule - calling _createTransfer offsC(%08x) interruptThisTD(%s)\n", this, (int)offsC, pXTD->interruptThisTD ? "true" : "false");
+                     pXTD->statusUpdated[i] = false;
+--- a/AppleUSBXHCI/Classes/AppleUSBXHCI_PwrMgmt.cpp
++++ b/AppleUSBXHCI/Classes/AppleUSBXHCI_PwrMgmt.cpp
+@@ -195,6 +195,8 @@ AppleUSBXHCI::RestartControllerFromReset(void)
+         }
+         		
+         UInt8    portIndex = 0, deviceIndex = 0;
++		
++		SetPortsOff();
+ 
+ 		// If the WRC is set, clear it
+ 		for ( portIndex=1; portIndex<=_rootHubNumPorts; portIndex++ )
+@@ -208,8 +210,7 @@ AppleUSBXHCI::RestartControllerFromReset(void)
+ 			
+ 			if (portSC & kXHCIPortSC_WRC)
+ 			{
+-				portSC |= (UInt32) kXHCIPortSC_WRC;
+-				Write32Reg(&_pXHCIRegisters->PortReg[portIndex-1].PortSC, portSC);
++				Write32Reg(&_pXHCIRegisters->PortReg[portIndex-1].PortSC, GetPortSCForWriting(portIndex) | kXHCIPortSC_WRC);	// and no other change bit
+ 				IOSync();
+ 			}
+ 			
+@@ -231,7 +232,7 @@ AppleUSBXHCI::RestartControllerFromReset(void)
+         UInt16 slot, endp;
+         XHCIRing *ring = NULL;
+ 
+-        for( slot = 0; slot < _numDeviceSlots; slot++ )
++        for( slot = 0; slot<=_numDeviceSlots; slot++ )
+         {
+             if( _slots[slot].buffer != NULL )
+             {
+@@ -263,7 +264,7 @@ AppleUSBXHCI::RestartControllerFromReset(void)
+                         
+                         // DeallocRing - frees the array for holding IOUSBCommands
+                         DeallocRing(ring);
+-                        IOFree(ring, sizeof(XHCIRing)* (_slots[slot].maxStream[endp]+1));
++                        IOFree(ring, sizeof(XHCIRing)* (_slots[slot].potentialStreams[endp]+1));
+                         _slots[slot].potentialStreams[endp] = 0;
+                         _slots[slot].maxStream[endp] = 0;
+                         _slots[slot].rings[endp] = NULL;
+@@ -276,9 +277,7 @@ AppleUSBXHCI::RestartControllerFromReset(void)
+                 _slots[slot].deviceContext64 = NULL;
+ 				
+                 // Relase the output context
+-                _slots[slot].buffer->complete();
+-                _slots[slot].buffer->release();
+-                _slots[slot].buffer = 0;
++                ReleaseBuffer(&_slots[slot].buffer);
+                 _slots[slot].deviceContextPhys = 0;
+             }
+         } // end of deallocate slot and endpoint 
+@@ -325,13 +324,14 @@ AppleUSBXHCI::RestartControllerFromReset(void)
+         
+         InitEventRing(kPrimaryInterrupter, true);
+         
+-        USBLog(3, "AppleUSBXHCI[%p]::RestartControllerFromReset - Event Ring %d - pPhysical[%p] pLogical[%p], num Events: %d", this, kTransferInterrupter, (void*)_events[kTransferInterrupter].EventRingPhys, _events[kTransferInterrupter].EventRing, _events[kTransferInterrupter].numEvents);        
++        USBLog(3, "AppleUSBXHCI[%p]::RestartControllerFromReset - Event Ring %d - pPhysical[%p] pLogical[%p], num Events: %d", this, _transferInterrupter, (void*)_events[_transferInterrupter].EventRingPhys, _events[_transferInterrupter].EventRing, _events[_transferInterrupter].numEvents);        
+         
+-        InitEventRing(kTransferInterrupter, true);
++        if (_transferInterrupter != kPrimaryInterrupter)
++        	InitEventRing(_transferInterrupter, true);
+         
+         if(_numScratchpadBufs != 0)
+         {
+-            _DCBAA[0] = _SBAPhys;
++            _DCBAA[0] = OSSwapHostToLittleInt64(_SBAPhys);
+         }
+         
+ 		_CCEPhysZero = 0;
+@@ -427,7 +427,8 @@ AppleUSBXHCI::SaveControllerStateForSleep(void)
+ 	}
+     
+ 	SaveAnInterrupter(kPrimaryInterrupter);
+-	SaveAnInterrupter(kTransferInterrupter);
++	if (_transferInterrupter != kPrimaryInterrupter)
++		SaveAnInterrupter(_transferInterrupter);
+     
+     // Section 4.23.2 of XHCI doesn't require us to save/restore the CRCR state.
+ 	//_savedRegisters.CRCR = Read64Reg(&_pXHCIRegisters->CRCR);
+@@ -591,7 +592,8 @@ AppleUSBXHCI::RestoreControllerStateFromSleep(void)
+ 		Write32Reg(&_pXHCIRegisters->Config, _savedRegisters.Config);
+ 		
+         RestoreAnInterrupter(kPrimaryInterrupter);
+-        RestoreAnInterrupter(kTransferInterrupter);
++        if (_transferInterrupter != kPrimaryInterrupter)
++        	RestoreAnInterrupter(_transferInterrupter);
+ 		
+         // Step 5
+ 		CMD = Read32Reg(&_pXHCIRegisters->USBCMD);
+@@ -636,7 +638,7 @@ AppleUSBXHCI::RestoreControllerStateFromSleep(void)
+ 			int i;
+ 			USBLog(1, "AppleUSBXHCI[%p]::RestoreControllerStateFromSleep - Error restoring controller state USBSTS = 0x%x", this, STS);
+ 			Write32Reg(&_pXHCIRuntimeReg->IR[kPrimaryInterrupter].IMAN, 0);	// Disable the interrupt.
+-			Write32Reg(&_pXHCIRuntimeReg->IR[kTransferInterrupter].IMAN, 0);	// Disable the interrupt.
++			Write32Reg(&_pXHCIRuntimeReg->IR[_transferInterrupter].IMAN, 0);	// Disable the interrupt.
+ 			Write32Reg(&_pXHCIRegisters->USBCMD, 0);  		// this sets r/s to stop
+ 			IOSync();
+ 			
+@@ -672,7 +674,7 @@ AppleUSBXHCI::RestoreControllerStateFromSleep(void)
+     DisableComplianceMode();
+         
+     // Restart all endpoints
+-    for(slot = 0; slot<_numDeviceSlots; slot++)
++    for(slot = 0; slot<=_numDeviceSlots; slot++)
+ 	{
+ 		if(_slots[slot].buffer != NULL)
+ 		{
+@@ -875,7 +877,7 @@ AppleUSBXHCI::QuiesceAllEndpoints ( )
+     }
+     
+     // Stop all endpoints
+-    for(slot = 0; slot<_numDeviceSlots; slot++)
++    for(slot = 0; slot<=_numDeviceSlots; slot++)
+     {
+         if(_slots[slot].buffer != NULL)
+         {
+--- a/AppleUSBXHCI/Classes/AppleUSBXHCI_RootHub.cpp
++++ b/AppleUSBXHCI/Classes/AppleUSBXHCI_RootHub.cpp
+@@ -315,7 +315,7 @@ AppleUSBXHCI::GetRootHubConfDescriptor(OSData *desc)
+ 		kUSBSuperSpeedEndpointCompanion,					// UInt8 descriptorType
+ 		0,													// UInt8 bMaxBurst;
+ 		0,													// UInt8 bmAttributes
+-		2													// UInt16 wBytesPerInterval
++		HostToUSBWord(2)													// UInt16 wBytesPerInterval
+ 	};
+ 	
+ 	if (!desc)
+@@ -516,7 +516,7 @@ AppleUSBXHCI::GetRootHub3Descriptor(IOUSB3HubDescriptor *desc)
+     hubDesc.powerOnToGood = 50;	// It don't tell us??
+     hubDesc.hubCurrent = 0;
+ 	hubDesc.hubHdrDecLat = 0;
+-	hubDesc.hubDelay = 10;			// 10 ns -- made it up
++	hubDesc.hubDelay = HostToUSBWord(10);			// 10 ns -- made it up
+ 	
+     numBytes = (hubDesc.numPorts + 1) / 8 + 1;
+     
+@@ -617,7 +617,7 @@ AppleUSBXHCI::GetRootHubPortErrorCount(UInt16 port, UInt16 *count)
+ 	// (the AdjustRootHubPortNumbers() call will actually modify the parameter to return an index
+ 	AdjustRootHubPortNumbers(kUSBDeviceSpeedSuper, &adjustedPortIndex);
+ 
+-	*count = Read32Reg(&_pXHCIRegisters->PortReg[adjustedPortIndex].PortLI);
++	*count = Read32Reg(&_pXHCIRegisters->PortReg[adjustedPortIndex-1].PortLI);
+ 	USBLog(6, "AppleUSBXHCI[%p]::GetRootHubPortErrorCount - PORTLI[%d]: 0x%04x", this, (int)adjustedPortIndex, *count);
+ 	
+ 	if (_lostRegisterAccess)
+@@ -895,6 +895,8 @@ AppleUSBXHCI::GetRootHubPortStatus(IOUSBHubPortStatus *status, UInt16 port)
+ 			statusFlags |= kHubPortSuspend;
+ 		}
+ 		
++		if (PLS == kXHCIPortSC_PLS_Inactive && (_errataBits & kXHCIErrata_TUSB73x0))
++			statusFlags &= ~kXHCIPortSC_PED;			// SLLZ076, 9
+ 		statusFlags |= (PLS << kSSHubPortStatusLinkStateShift);
+ 		
+ 		if(portSC & kXHCIPortSC_PP)
+@@ -967,7 +969,7 @@ AppleUSBXHCI::GetRootHubPortStatus(IOUSBHubPortStatus *status, UInt16 port)
+ 	{
+ 		status->changeFlags = 0;
+ 		status->statusFlags = HostToUSBWord(statusFlags);
+-		status->statusFlags |= kHubPortConnection;
++		status->statusFlags |= HostToUSBWord(kHubPortConnection);
+         
+         USBLog(6, "AppleUSBXHCI[%p]::GetRootHubPortStatus port: %d _portIsWaitingForWRC[%d]==TRUE. Not reporting a change, status: 0x%04x",  this, port+1, port, status->statusFlags);
+ 		
+@@ -1788,8 +1790,8 @@ AppleUSBXHCI::XHCIRootHubClearPortConnectionChange(UInt16 port)
+ 	
+     // If we are clearing a connection, we should indicate that the
+     // port is not being debounced anymore.
+-    _portIsDebouncing[port] = false;
+-	_debouncingADisconnect[port] = false;
++    _portIsDebouncing[port-1] = false;
++	_debouncingADisconnect[port-1] = false;
+ 
+ 	return kIOReturnSuccess;
+ }
+--- a/AppleUSBXHCI/Headers/AppleUSBXHCIUIM.h
++++ b/AppleUSBXHCI/Headers/AppleUSBXHCIUIM.h
+@@ -16,6 +16,7 @@
+ //================================================================================================
+ //
+ #include <IOKit/IOFilterInterruptEventSource.h>
++#include <IOKit/IOMapper.h>
+ 
+ #include <IOKit/usb/IOUSBLog.h>
+ #include <IOKit/usb/IOUSBControllerV3.h>
+@@ -37,12 +38,23 @@
+ //
+ //================================================================================================
+ //
+-#ifdef __ppc__
+-#define IOSync eieio
++#if defined(__ppc__) || defined(__ppc64__)
++#define IOSync() __asm__ __volatile__ ( "sync" : : : "memory" )
+ #else
+ #define IOSync() __asm__ __volatile__ ( "mfence" : : : "memory" )
+ #endif
+ 
++// Orders memory against memory: what the controller, or the interrupt filter on another processor, wrote before the word that says so
++#if defined(__ppc__) || defined(__ppc64__)
++#define XHCIMemoryBarrier() __asm__ __volatile__ ( "lwsync" : : : "memory" )
++#else
++#define XHCIMemoryBarrier() __asm__ __volatile__ ( "" : : : "memory" )
++#endif
++
++// One line in the system's log
++#define XHCIReport( FORMAT, ARGS... )	IOLog( "AppleUSBXHCI: %04x:%04x at %s: " FORMAT "\n", _vendorID, _deviceID, _device ? _device->getName() : "?", ## ARGS )
++
++
+ // Define this to check read buffer for usage
+ #define DEBUG_BUFFER (0)
+ // Define this to print out isoc completions, not compatible with DEBUG_BUFFER
+@@ -139,6 +151,12 @@ enum
+ 	kXHCIErrata_ASMedia = kXHCIBit10,
+ 	
+ 	kXHCIErrata_Etron7052 = kXHCIBit11,
++	
++	// Texas Instruments TUSB73x0. What is done for it, by the numbers of "Driver Workarounds for TUSB73x0 USB3.0 xHCI Host Controller
++	// Errata" (SLLZ076): 1 no U1 and U2; 3 one event ring; 4 no interval above 64 microframes; 9 no enabled port in SS.Inactive;
++	// 10 time after a control transfer before a halt; 11 and 12 two registers set after each reset. SLLZ067: no access to the registers
++	// of a port that is switched off.
++	kXHCIErrata_TUSB73x0 = kXHCIBit12,
+     
+     kXHCI_MIN_NEC = 0x3028,
+ 	
+@@ -182,7 +200,6 @@ enum{
+ 	kMaxStreamsPerEndpoint = 256,
+     kMaxInterrupters = 16,
+     kPrimaryInterrupter = 0,
+-    kTransferInterrupter = 1,
+     
+     // Tuning parameter, try to close a fragment  
+     // if it uses more than this many TRBs.
+@@ -262,6 +279,14 @@ XHCIInterrupter __attribute__((aligned(64)));
+ 
+ OSCompileAssert ( sizeof ( XHCIInterrupter ) == 64 );
+ 
++struct XHCILater
++{
++	XHCILater			*next;
++	IOUSBCompletion		completion;
++	IOReturn			status;
++	UInt32				shortfall;
++};
++
+ class AppleUSBXHCI : public IOUSBControllerV3
+ {
+     
+@@ -285,6 +310,14 @@ protected:
+     UInt16									_rootHubFuncAddressSS;				// Function Address for the XHCI Root hub SS
+     UInt16									_rootHubFuncAddressHS;				// Function Address for the XHCI Root hub HS
+     IOFilterInterruptEventSource			*_filterInterruptSource;
++	IOInterruptEventSource					*_laterSource;						// completes the requests of the list below
++	XHCILater								*_laterStart, *_laterEnd;
++	IOMapper								*_mapper;							// of the bridge the controller is on, or NULL
++	OSArray									*_bufferCommands;					// one for each buffer of MakeBuffer: hold its mapping
++	UInt16									_HCIVersion;
++	UInt8									_transferInterrupter;				// the events of transfers: 1, or kPrimaryInterrupter for one ring
++	UInt32									_portsOff;							// ports whose registers are not to be read, bit 0 for PortReg[0]
++	bool									_byMessage;							// the interrupt is a message
+     static void								InterruptHandler(OSObject *owner, IOInterruptEventSource * source, int count);
+     static bool								PrimaryInterruptFilter(OSObject *owner, IOFilterInterruptEventSource *source);
+     bool									FilterInterrupt(int index);
+@@ -552,7 +585,8 @@ private:
+     void PrintRing(XHCIRing *ring);
+     
+     bool IsStillConnectedAndEnabled(int SlotID);
+-    IOReturn AddDummyCommand(XHCIRing *ringX, IOUSBCommand *command);
++	IOReturn CompleteLater(IOUSBCommand *command, IOReturn status, UInt32 shortfall);
++	static void CompleteThem(OSObject *owner, IOInterruptEventSource *source, int count);
+ 	void CompleteSlotCommand(TRB *t, void *p);
+ 	void CompleteNECVendorCommand(TRB *t, void *p);
+     
+@@ -962,6 +996,12 @@ public:
+ 	virtual IOUSBControllerIsochEndpoint*			AllocateIsochEP();
+ 	
+ 	virtual IODMACommand*							GetNewDMACommand();
++	void											ReleaseBuffer(IOBufferMemoryDescriptor **buffer);
++	bool											PortIsOff(volatile UInt32 *addr);
++	bool											TakeOver(void);
++	bool											WaitUntilReady(int milliseconds);
++	void											SetPortsOff(void);
++	void											ReportCommand(int command, SInt32 result);
+ 	
+     // Internal routines
+     IOReturn  XHCIRootHubPower(bool on);
+--- a/AppleUSBXHCI/Headers/XHCI.h
++++ b/AppleUSBXHCI/Headers/XHCI.h
+@@ -343,6 +343,7 @@ enum
+ 
+ enum
+ {
++	kXHCIVersion0096 = 0x0096,
+ 	kXHCIVersion0100 = 0x0100,
+ };
+ 
+@@ -411,6 +412,7 @@ enum
+     kXHCIHSEBit = kXHCIBit2,
+ 	kXHCIEINT = kXHCIBit3,
+     kXHCIPCD = kXHCIBit4,
++    kXHCICNR				= kXHCIBit11,						// not ready: no write to a register but those of the capabilities
+ 	kXHCISSS = kXHCIBit8,
+ 	kXHCIRSS = kXHCIBit9,
+ 	kXHCISRE = kXHCIBit10,
+@@ -533,7 +535,7 @@ enum
+ 
+ 
+ 
+-#if 0
++#if 1
+ // These need 64 byte alignment, but can't span a page, so make the alignment pagesized.
+ #define kXHCIDCBAAPhysMask    (0xFFFFFFFFFFFFF000ULL)
+ 
+@@ -546,6 +548,7 @@ enum
+ #define kXHCIInputContextPhysMask  (0xFFFFFFFFFFFFF000ULL)
+ #define kXHCIContextPhysMask  (0xFFFFFFFFFFFFF000ULL)
+ #define kXHCITransferRingPhysMask  (0xFFFFFFFFFFFFF000ULL)
++#define kXHCIStreamContextPhysMask		(0xFFFFFFFFFFFFF000ULL)
+ 
+ #else
+ // These need 64 byte alignment, but can't span a page, so make the alignment pagesized.
