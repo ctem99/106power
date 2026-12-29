@@ -1,0 +1,140 @@
+diff --git a/crates/metal2vulkan-validation/src/candidate/platform/acceptance.rs b/crates/metal2vulkan-validation/src/candidate/platform/acceptance.rs
+index 98b064595..d0ed6c842 100644
+--- a/crates/metal2vulkan-validation/src/candidate/platform/acceptance.rs
++++ b/crates/metal2vulkan-validation/src/candidate/platform/acceptance.rs
+@@ -41,6 +41,108 @@ impl Drop for LayoutObjects<'_> {
+     }
+ }
+ 
++/// One draw of three vertices with the pipeline, nothing bound, into attachments of 4 by 4: a driver that makes its machine
++/// code at the first draw makes it here. For a driver told not to run it (llvmpipe with LP_COMPILE_ONLY).
++unsafe fn draw_once(
++    context: &VulkanContext,
++    objects: &Objects<'_>,
++    graphics: &metal2vulkan::pipeline::GraphicsState,
++) -> Result<(), vk::Result> {
++    let device = &context.device;
++    let samples: vk::SampleCountFlags = graphics.rasterization_samples.into();
++    let types = context.instance.get_physical_device_memory_properties(context.physical);
++    let mut views = Vec::new();
++    let mut made = Vec::new();
++    let mut formats: Vec<(vk::Format, bool)> = (graphics.color_attachments.iter().flatten())
++        .map(|state| (state.format.into(), false))
++        .collect();
++    if let Ok(Some(format)) = graphics_pipeline::depth_stencil_format(graphics) {
++        formats.push((format, true));
++    }
++    for (format, depth) in formats {
++        let usage = if depth {
++            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
++        } else {
++            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT
++        };
++        let info = vk::ImageCreateInfo::default()
++            .image_type(vk::ImageType::TYPE_2D)
++            .format(format)
++            .extent(vk::Extent3D { width: 4, height: 4, depth: 1 })
++            .mip_levels(1)
++            .array_layers(1)
++            .samples(samples)
++            .usage(usage);
++        let image = device.create_image(&info, None)?;
++        let needs = device.get_image_memory_requirements(image);
++        let kind = (0..types.memory_type_count).find(|i| needs.memory_type_bits >> i & 1 == 1);
++        let info = vk::MemoryAllocateInfo::default()
++            .allocation_size(needs.size)
++            .memory_type_index(kind.unwrap_or(0));
++        let memory = device.allocate_memory(&info, None)?;
++        device.bind_image_memory(image, memory, 0)?;
++        let aspect = match (depth, graphics_pipeline::has_depth(format)) {
++            (false, _) => vk::ImageAspectFlags::COLOR,
++            (true, true) => vk::ImageAspectFlags::DEPTH,
++            (true, false) => vk::ImageAspectFlags::STENCIL,
++        };
++        let info = vk::ImageViewCreateInfo::default()
++            .image(image)
++            .view_type(vk::ImageViewType::TYPE_2D)
++            .format(format)
++            .subresource_range(vk::ImageSubresourceRange {
++                aspect_mask: aspect,
++                base_mip_level: 0,
++                level_count: 1,
++                base_array_layer: 0,
++                layer_count: 1,
++            });
++        views.push(device.create_image_view(&info, None)?);
++        made.push((image, memory));
++    }
++    let info = vk::FramebufferCreateInfo::default()
++        .render_pass(objects.render_pass)
++        .attachments(&views)
++        .width(4)
++        .height(4)
++        .layers(1);
++    let framebuffer = device.create_framebuffer(&info, None)?;
++    let pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default(), None)?;
++    let info = vk::CommandBufferAllocateInfo::default()
++        .command_pool(pool)
++        .command_buffer_count(1);
++    let buffer = device.allocate_command_buffers(&info)?[0];
++    device.begin_command_buffer(buffer, &vk::CommandBufferBeginInfo::default())?;
++    let area = vk::Rect2D {
++        offset: vk::Offset2D::default(),
++        extent: vk::Extent2D { width: 4, height: 4 },
++    };
++    let info = vk::RenderPassBeginInfo::default()
++        .render_pass(objects.render_pass)
++        .framebuffer(framebuffer)
++        .render_area(area);
++    device.cmd_begin_render_pass(buffer, &info, vk::SubpassContents::INLINE);
++    device.cmd_bind_pipeline(buffer, vk::PipelineBindPoint::GRAPHICS, objects.pipeline);
++    let viewport = vk::Viewport { x: 0.0, y: 0.0, width: 4.0, height: 4.0, min_depth: 0.0, max_depth: 1.0 };
++    device.cmd_set_viewport(buffer, 0, &[viewport]);
++    device.cmd_set_scissor(buffer, 0, &[area]);
++    device.cmd_draw(buffer, 3, 1, 0, 0);
++    device.cmd_end_render_pass(buffer);
++    device.end_command_buffer(buffer)?;
++    let buffers = [buffer];
++    let submit = [vk::SubmitInfo::default().command_buffers(&buffers)];
++    device.queue_submit(context.queue, &submit, vk::Fence::null())?;
++    device.queue_wait_idle(context.queue)?;
++    device.destroy_command_pool(pool, None);
++    device.destroy_framebuffer(framebuffer, None);
++    for (view, (image, memory)) in views.into_iter().zip(made) {
++        device.destroy_image_view(view, None);
++        device.destroy_image(image, None);
++        device.free_memory(memory, None);
++    }
++    Ok(())
++}
++
+ /// Every object one acceptance attempt creates beyond the layout, destroyed on every exit path
+ /// (before the layout, a field declared after them).
+ struct Objects<'a> {
+@@ -210,6 +312,11 @@ fn create(
+     match created {
+         Ok((created, create)) => {
+             objects.pipeline = created;
++            if std::env::var_os("LP_COMPILE_ONLY").is_some() {
++                // SAFETY: the handles are live, and the queue is waited for before any is destroyed.
++                unsafe { draw_once(context, &objects, &pipeline.graphics) }
++                    .map_err(|error| AcceptanceError::Tooling(format!("draw: {error}")))?;
++            }
+             Ok(Acceptance::Created { create })
+         }
+         Err(error) => unmodelled_or_refused(error),
+diff --git a/crates/metal2vulkan-validation/src/candidate/platform/runtime_acceptance.rs b/crates/metal2vulkan-validation/src/candidate/platform/runtime_acceptance.rs
+index e8559030c..467a2fbd4 100644
+--- a/crates/metal2vulkan-validation/src/candidate/platform/runtime_acceptance.rs
++++ b/crates/metal2vulkan-validation/src/candidate/platform/runtime_acceptance.rs
+@@ -220,6 +220,10 @@ fn dispatched(
+     encoder.set_compute_pipeline_state(state)?;
+     encoder.dispatch_threadgroups([1, 1, 1], threads_per_threadgroup)?;
+     encoder.end_encoding();
++    if std::env::var_os("LP_COMPILE_ONLY").is_some() {
++        command_buffer.commit()?;
++        command_buffer.wait_until_completed()?;
++    }
+     Ok(())
+ }
+ 
