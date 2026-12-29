@@ -115,6 +115,13 @@ for a; do
     *) args+=("$a") ;;
   esac
 done
+# the assembler refuses position-independent calls in a file for static programs: such a file is compiled as a shared one that takes
+# itself for static
+case " ${args[*]} " in
+  *" -static "*" -fPIC "* | *" -fPIC "*" -static "*)
+    for i in "${!args[@]}"; do [ "${args[i]}" != -static ] || unset "args[i]"; done
+    args+=(-U__DYNAMIC__ -D__STATIC__) ;;
+esac
 exec %(tools)s/usr/bin/%(name)s -B%(work)s/bin/ $sdk "${args[@]}"
 """
     for name, real in (("cc", GCC), ("gcc", GCC), ("gcc-4.2", GCC), ("c++", GCC.replace("gcc", "g++")), ("g++", GCC.replace("gcc", "g++")),

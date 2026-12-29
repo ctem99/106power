@@ -151,6 +151,8 @@ def libc(p):
 def static(p):
     """Libc and the system calls for programs without dyld, as dyld itself is one: without locks and without cancellation. -static leaves
     code that only runs where it is linked, below 2 GB; dyld's 64-bit address wants -fPIC beside it."""
+    if not os.path.lexists(p.obj + "/Frameworks"):
+        os.symlink(os.path.dirname(p.obj) + "/libc/Frameworks", p.obj + "/Frameworks")
     p.make(p.src, ["libc_static.a"], OBJROOT=p.obj, OBJSUFFIX="o", RC_NONARCH_CFLAGS="-fPIC", MAKEOBJDIR=p.obj)
     build.install(p.obj + "/libc_static.a", p.archives + "/libc_static.a")
     p.say("libc_static.a")
@@ -289,6 +291,14 @@ def objc4(p):
            "-current_version", "227", "-unexported_symbols_list", p.src + "/unexported_symbols"] + p.compile(sources, flags)
            + ["-lauto", "-lstdc++.6", p.libgcc() + "/libgcc.a", "-lSystem.B"])
     p.into_root("/usr/lib/libobjc.A.dylib")
+
+
+def libgcc(p):
+    """libgcc_s for programs of 10.5, which take the compiler's runtime from it: it hands on libSystem's. In 10.6.8 its name is a link to
+    libSystem; builds before it have a library there, which gets this slice."""
+    build.write(p.obj + "/empty.s", "\t.text\n")
+    p.link("/usr/lib/libgcc_s.1.dylib", ["-dylib", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libgcc_s.1.dylib", "-compatibility_version", "1",
+           "-current_version", "1"] + p.compile([p.obj + "/empty.s"]) + ["-reexport_library", p.out + "/usr/lib/libSystem.B.dylib"])
 
 
 def dyld(p):
@@ -464,6 +474,7 @@ PARTS = {
     "runtime": ("libgcc-13", runtime),
     "csu": ("Csu-79", csu),
     "libsystem": ("Libsystem-125.2.11", libsystem),
+    "libgcc": ("libgcc-13", libgcc),
     "libstdcxx": ("libstdcxx-39", libstdcxx),
     "libauto": ("libauto-141", libauto),
     "objc4": ("objc4-437.3", objc4),
