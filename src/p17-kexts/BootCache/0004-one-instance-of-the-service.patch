@@ -1,0 +1,54 @@
+One instance of the service of BootCache.
+BC_load() clears the control structure, which is the only one. A second instance of com_apple_BootCache cleared it while the first was in
+use: BC_strategy stayed in the table of block devices with c_strategy and c_dev zero, and the next request to the disk jumped to address
+0. The kextd of Mac OS X 10.6 (builds 10A96 and 10A190) also sends the personality of the BootCache.kext on the disk, which has no ppc64
+code. Its IOMatchCategory is "BootCache", the one of the driver package "com_apple_BootCache", so that the kernel starts an instance for
+each. The start of a second instance is now refused.
+
+--- a/kext/kext_glue.cpp
++++ b/kext/kext_glue.cpp
+@@ -3,6 +3,7 @@
+ //
+ 
+ #include <IOKit/IOService.h>
++#include <libkern/OSAtomic.h>
+ 
+ /*
+  * Hooks from c++ glue to the cache core.
+@@ -21,17 +22,21 @@
+ 
+ OSDefineMetaClassAndStructors(com_apple_BootCache, IOService);
+ 
++/* the instance that BC_load() was called for; the cache core has one control structure */
++static com_apple_BootCache *	BC_instance;
++
+ bool
+ com_apple_BootCache::start(IOService *provider)
+ {
+-	bool	result;
+-
+-	result = IOService::start(provider);
+-	if (result == true) {
+-		BC_load();
+-		provider->retain();
++	if (!OSCompareAndSwapPtr(NULL, this, &BC_instance))
++		return(false);
++	if (!IOService::start(provider)) {
++		BC_instance = NULL;
++		return(false);
+ 	}
+-	return(result);
++	BC_load();
++	provider->retain();
++	return(true);
+ }
+ 
+ void
+@@ -39,6 +44,7 @@
+ {
+ 	if (BC_unload())
+ 		return;	// refuse unload?
++	BC_instance = NULL;
+ 	provider->release();
+ 	IOService::stop(provider);
+ }
