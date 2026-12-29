@@ -309,7 +309,8 @@ class Part:
     def link(self, path, arguments, unstripped=True):
         """Links; path is the file's place in the system. With unstripped the file with its symbols stays in the objects' folder."""
         o = self.obj + "/" + os.path.basename(path)
-        run([WORK + "/bin/ld", "-arch", self.arch, "-syslibroot", self.root] + list(arguments) + ["-o", o], self.log)
+        run([WORK + "/bin/ld", "-arch", self.arch, "-syslibroot", self.root, "-no_function_starts",
+             "-no_version_load_command"] + list(arguments) + ["-o", o], self.log)
         target = self.out + path
         os.makedirs(os.path.dirname(target), exist_ok=True)
         if os.path.lexists(target):

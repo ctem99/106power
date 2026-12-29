@@ -183,15 +183,16 @@ def libm(p):
 
 def libinfo(p):
     ds = build.SOURCE + "/DirectoryService-621.12/Server/"
-    private, objects = "-I" + p.root + SYSTEM, []
-    common = ["-Os", "-D__DARWIN_NON_CANCELABLE=1", private] + ["-I%s/%s.subproj" % (p.src, d) for d in ("gen", "dns", "lookup", "membership", "rpc", "nis", "netinfo")]
+    made = p.mig(ds + "DSlibinfoMIG.defs") + p.mig(ds + "DSlibinfoMIGAsyncReply.defs", ("Server",)) + p.mig(ds + "DSmemberdMIG.defs")
+    common = ["-Os", "-D__DARWIN_NON_CANCELABLE=1", "-I" + p.obj + "/made", "-I" + p.root + SYSTEM] + \
+        ["-I%s/%s.subproj" % (p.src, d) for d in ("gen", "dns", "lookup", "membership", "rpc", "nis", "netinfo")] + ["-I" + ds]
+    objects = p.compile(made + [version(p, "Libinfo")], ["-D__MigTypeCheck=1"] + common)
     for folder, more in (("dns", []), ("gen", ["-DINET6=1"]), ("lookup", ["-D__MigTypeCheck=1", "-DCONFIG_MAC", "-DDS_AVAILABLE", "-DSYNTH_ROOTFS"]),
                          ("membership", ["-D__MigTypeCheck=1", "-DDS_AVAILABLE"]), ("netinfo", []), ("nis", []), ("rpc", []), ("util", ["-DINET6=1"])):
         text = open("%s/%s.subproj/Makefile" % (p.src, folder)).read().replace("\\\n", " ")
         files = [f for line in re.findall(r"^CFILES\s*\+?=(.*)$", text, re.M) for f in line.split() if re.match(r"\w+\.c$", f)]
-        objects += p.compile(["%s.subproj/%s" % (folder, f) for f in files], ["-I%s/%s.subproj" % (p.src, folder), "-I" + p.obj + "/made"] + common + more)
-    made = p.mig(ds + "DSlibinfoMIG.defs") + p.mig(ds + "DSlibinfoMIGAsyncReply.defs", ("Server",)) + p.mig(ds + "DSmemberdMIG.defs")
-    p.archive("libinfo.a", objects + p.compile(made + [version(p, "Libinfo")], ["-D__MigTypeCheck=1", "-I" + p.obj + "/made", "-I" + ds] + common))
+        objects += p.compile(["%s.subproj/%s" % (folder, f) for f in files], ["-I%s/%s.subproj" % (p.src, folder)] + common + more)
+    p.archive("libinfo.a", objects)
 
 
 def few(archive, sources, flags=()):
@@ -221,7 +222,7 @@ PARTS = {
     "libc": ("Libc-594.9.5", libc),
     "libdispatch": ("libdispatch-84.5.5", xcode_archive("libdispatch", "libdispatch.a")),
     "libnotify": ("Libnotify-54.3", xcode_archive("libnotify", "libnotify.a")),
-    "liblaunch": ("launchd-329.3.3", xcode_archive("liblaunch", "liblaunch.a", headers=False)),
+    "liblaunch": ("launchd-329.3.3", xcode_archive("liblaunch", "liblaunch.a", extra=["-I%s/src/launchd-329.3.3/launchd/src" % build.WORK], headers=False)),
     "keymgr": ("keymgr-22", keymgr),
     "commoncrypto": ("CommonCrypto-36064", xcode_archive("commonCrypto", "libcommonCrypto.a", leave=["AESedp/Intel", "sha1edpLittle"], headers=False)),
     "libclosure": ("libclosure-38", few("libclosure.a", ["runtime.c", "data.c"])),
@@ -232,7 +233,8 @@ PARTS = {
     "unc": ("UserNotification-22", few("libunc.a", ["Libunc/UNCUserNotification.c"])),
     "macho": ("cctools-750", few("libmacho.a", ["libmacho/%s.c" % n for n in ("arch getsecbyname getsegbyname get_end swap hppa_swap i386_swap "
               "m68k_swap sparc_swap ppc_swap i860_swap m88k_swap").split()], ["-I%s/include" % (build.SOURCE + "/cctools-750"), "-D__DYNAMIC__"])),
-    "dns_sd": ("mDNSResponder-258.21", xcode_archive("libdns_sd", "libdns_sd.a", "mDNSMacOSX", headers=False)),
+    "dns_sd": ("mDNSResponder-258.21", xcode_archive("libdns_sd", "libdns_sd.a", "mDNSMacOSX",
+               ["-I%s/src/mDNSResponder-258.21/%s" % (build.WORK, d) for d in ("mDNSMacOSX", "mDNSShared")], headers=False)),
     "dnsinfo": ("configd-293.8", dnsinfo),
     "libinfo": ("Libinfo-330.10", libinfo),
     "dyldapis": ("dyld-132.13", dyldapis),
