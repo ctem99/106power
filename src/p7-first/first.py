@@ -12,7 +12,6 @@ import sys, threading, time, tty
 HERE = os.path.dirname(os.path.abspath(__file__))
 # All that the service processor is ever asked. No word of it changes a setting; "sol activate" is the console
 ASKED = {"status": ("chassis", "power", "status"), "on": ("chassis", "power", "on"), "off": ("chassis", "power", "off"),
-         "soft": ("chassis", "power", "soft"),              # a running system is asked to shut down by itself
          "free": ("sol", "deactivate"), "console": ("sol", "activate", "usesolkeepalive")}
 CODES = re.compile(rb"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|[()][0-9A-Z]|[^\[()])|[\x00-\x08\x0b-\x1f\x7f]")
 CUT = re.compile(rb"\x1b(?:\[[0-9;?]*[ -/]*|[()])?\Z")
@@ -36,9 +35,10 @@ STAGES = [
     ("OpenBIOS runs", r">> OpenBIOS [^\n]*\n", 120),
     ("the kernel is started", r">> macosx: starting the kernel[^\n]*\n", 180),
     ("the kernel speaks", r"Darwin Kernel Version[^\n]*\n", 180),
-    ("the memory disk is the root", r"BSD root: md0[^\n]*\n", 300),
-    ("the shell", MAC, 300),
+    ("the root is there", r"BSD root: \w+[^\n]*\n", 300),
 ]
+SHELL = ("the shell", MAC, 300)                             # with -s among the boot-args
+WHOLE = ("the login window", r"Login Window[^\n]*\n", 900)  # without: the whole system of a disk
 # What ends the wait at once: the machine says that it does not go on, or it has started again
 DEAD = {"panic": r"panic\(cpu [^\n]*\n|We are hanging here", "the layer gives up": r"p6-firmware: [^\n]*powering down",
         "Linux panics": r"Kernel panic - not syncing[^\n]*\n", "the machine started again": MENU,
@@ -356,6 +356,7 @@ class First:
     def __init__(self, o, console, server, guard):
         self.o, self.console, self.server, self.guard = o, console, server, guard
         self.machine = {}
+        self.single = "-s" in o.words.split()
         self.where = "untouched"        # untouched, petitboot, on, off: what the end of the run rests on
         self.bad = []
 
@@ -371,9 +372,10 @@ class First:
         if code:
             raise Failed(f"the service processor does not answer: {words}")
         say(f"the service processor answers: {words}")
-        if "is on" in words and self.o.restart:
-            code, words = ask(self.o.ipmi, "soft")
-            say(f"the running system is asked to shut down: {words}")
+        if "is on" in words and self.o.shut_down:
+            say(f"the running system is asked to shut down: {self.o.shut_down}")
+            done = subprocess.run(self.o.shut_down, shell=True, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+            say(f"  ends with {done.returncode} {(done.stdout + done.stderr).strip()[-300:]}")
             end = time.monotonic() + 600 * self.o.slow
             while time.monotonic() < end and "is off" not in words:
                 time.sleep(10)
@@ -428,7 +430,7 @@ class First:
                 if not self.leave_menu():
                     continue
             if name in ("the Mac's shell", "a login", "another system"):
-                raise Failed(f"{name} is on the console, not petitboot" + ("" if new else "; first.sh --restart has it shut down first"))
+                raise Failed(f"{name} is on the console, not petitboot" + ("" if new else "; it is to be shut down first (first.sh --shut-down)"))
             code, _ = self.console.run("[ -d /var/petitboot ]", 30 * self.o.slow)
             if code:
                 raise Failed("the shell on the console is not petitboot's")
@@ -525,7 +527,7 @@ class First:
         self.where = "on"
         say("kexec: the layer and the kernel take over")
         self.console.type("\x15kexec -e -f\r")
-        for name, pattern, seconds in STAGES:
+        for name, pattern, seconds in STAGES + [SHELL if self.single else WHOLE]:
             dead = {k: v for k, v in DEAD.items() if not (name == "the layer runs" and k == "the machine started again")}
             end, came = time.monotonic() + seconds * self.o.slow, None
             while not came:                                 # a driver may speak into the prompt: ENTER, when it is quiet, gives another
@@ -536,6 +538,8 @@ class First:
                 self.console.settle(20 * self.o.slow, 120 * self.o.slow)
                 raise Failed(f"{came} before \"{name}\": {found[0].strip()[:200]}")
             say(f"{name}: {found[0].strip()[:200]}")
+            if name == "the root is there" and ("rd=md0" in self.o.words.split()) != ("md0" in found[0]):
+                raise Failed("the root is not the one asked for")
             if name.startswith("interrupts"):
                 self.machine["hid0"] = re.findall(r"0x[0-9a-f]{16}", found[0])[-1]
 
@@ -584,13 +588,15 @@ class First:
             say("only read, as asked")
             return
         self.start()
-        self.checks()
+        if self.single:
+            self.checks()
 
     def finish(self, went):
         """Brings the machine to its end state and says it. After the kexec, and when it is not known what runs, that is off, unless
         the system came to its shell and is to stay."""
-        if went and self.o.stay and not self.o.only_read:
-            say("the system is at its shell and stays, as asked; first.sh --only-off switches the machine off")
+        if went and (self.o.stay or not self.single) and not self.o.only_read:
+            say("the system runs and stays" + ("" if self.single else ", it is to be shut down by itself")
+                + "; first.sh --only-off switches the machine off at once")
             self.guard.arm(False)
             return True
         if self.where == "untouched":
@@ -611,10 +617,11 @@ class First:
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("ipmi", "serve", "www", "record", "machine", "checks"):
+    for name in ("ipmi", "serve", "www", "record", "machine", "checks", "words"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--from", dest="source", default="")
-    for name in ("restart", "only-read", "only-off", "stay"):
+    parser.add_argument("--shut-down", default="")
+    for name in ("only-read", "only-off", "stay"):
         parser.add_argument(f"--{name}", action="store_true")
     parser.add_argument("--power-on", type=float, default=2700)
     parser.add_argument("--slow", type=float, default=1)

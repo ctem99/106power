@@ -11,9 +11,11 @@
 # Usage: src/p7-first/first.sh [option ...]
 #   --only-read           ends in petitboot after the reading, and switches the machine off
 #   --only-off            switches the machine off at once, nothing else
-#   --restart             a running system is asked to shut down first, by the service processor's soft power-off, and is given 10 minutes.
-#                         Without it a machine that is on is left alone unless petitboot shows
-#   --stay                the machine stays at the shell at the end, when all went well
+#   --shut-down <command> when the machine is on, this command of the Mac's shell is run first, e.g. "ssh root@<machine> poweroff", and the
+#                         system has 10 minutes to end. Without it a machine that is on is left alone unless petitboot shows. (The service
+#                         processor's own soft power-off does not reach a system under OPAL: skiboot 5.4.11 has it in hw/ipmi/ipmi-sel.c only)
+#   --stay                the system stays at its shell at the end, when all went well. One started without -s among its boot-args, a whole
+#                         system from a disk, always stays: it is to be shut down by itself, so that its disk is written out
 #   --files <folder>      no start: writes the files of one into the folder, for the machine's own disk
 #   --from <path>         that folder on the Linux at SCSI 0:2:2, which petitboot mounts read-only; the files are taken from there when
 #                         their sums are those of this start, else from this Mac
@@ -48,9 +50,9 @@ set=card files='' drivers='' disk='' checks=$here/checks.tsv bootargs='rd=md0 -v
 command=$(printf ' %q' "$0" "$@")
 while [ $# -gt 0 ]; do
   case $1 in
-    --only-read | --restart | --stay) pass+=("$1"); shift; continue ;;
+    --only-read | --stay) pass+=("$1"); shift; continue ;;
     --only-off) off=1; pass+=("$1"); shift; continue ;;
-    --files | --from | --set | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow) [ $# -ge 2 ] || usage ;;
+    --files | --from | --set | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow | --shut-down) [ $# -ge 2 ] || usage ;;
     *) usage ;;
   esac
   case $1 in
@@ -129,7 +131,7 @@ fi
 
 # A signal goes on to first.py, which brings the machine to its end state. This Mac does not fall asleep before that
 python3 -I "$here/first.py" --ipmi "$ipmi" --serve "$serve" --www "$www" --record "$record" --machine "$record/machine" \
-  --checks "$checks" ${pass[@]+"${pass[@]}"} &
+  --checks "$checks" --words "$bootargs" ${pass[@]+"${pass[@]}"} &
 pid=$! rc=0
 trap 'kill -TERM $pid 2> /dev/null || true' INT TERM HUP
 caffeinate -i -w $pid &
