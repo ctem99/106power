@@ -1,5 +1,6 @@
 // The part of the arm64 bench's adapter that runs on the POWER8 side: carries the bench's state (bench.h of the arm64 bench) into the
 // engine's and back, and goes from region to region while control stays inside the code of a case.
+#include "../arm64/exact.h"
 #include "../arm64/state.h"
 #include P18_ARM64_BENCH_H
 
@@ -36,7 +37,8 @@ region p18_find(p18::state *s, u64 address) {
 static p18::state *engine(state *s) { return reinterpret_cast<p18::state *>(s); }
 
 u64 p18_arm64_trap(state *s, u64 what, u64) {
-    s->scratch[0] = trap(what) == trap::breakpoint ? a64_breakpoint : trap(what) == trap::alignment ? a64_alignment : a64_undefined;
+    s->scratch[0] = trap(what) == trap::breakpoint ? a64_breakpoint : trap(what) == trap::alignment ? a64_alignment :
+                    trap(what) == trap::floating ? a64_floating : a64_undefined;
     p18_drop_stack(engine(s), s->pc);
 }
 
@@ -75,6 +77,7 @@ void p18_arm64_code_changed(state *, u64) {}
     pc = b->pc;
     const u32 count = code->count;
     length = 4ull * (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ ? count : __builtin_bswap32(count));
+    p18_arm64_enter_floats(&s);
     if (__builtin_setjmp(buffer))
         pc = s.scratch[2];
     while (!s.scratch[0]) {
@@ -91,7 +94,7 @@ void p18_arm64_code_changed(state *, u64) {}
     b->nzcv = p18_arm64_flags(s.flag_kind, s.flag_result, s.flag_operand, s.flag_bits);
     b->tpidr = s.tpidr;
     b->fpcr = s.fpcr;
-    b->fpsr = s.fpsr;
+    b->fpsr = p18_arm64_read_fpsr(&s);
     b->pc = pc;
     b->exception = s.scratch[0];
 }

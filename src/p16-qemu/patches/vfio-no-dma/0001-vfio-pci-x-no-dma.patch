@@ -1,0 +1,59 @@
+vfio/pci: x-no-dma, a passed card without access to the guest's memory
+
+The IOMMU of powernv8's PHB3 only translates and tells nobody of its
+mappings: VFIO can neither replay nor follow them. With x-no-dma=on the
+card's container gets an address space with nothing in it, for a driver
+that works by the card's registers and memory alone.
+
+Origin: 106power P16
+--- a/hw/vfio/pci.h
++++ b/hw/vfio/pci.h
+@@ -175,6 +175,7 @@
+     bool has_flr;
+     bool has_pm_reset;
+     bool rom_read_failed;
++    bool no_dma;
+     bool no_kvm_intx;
+     bool no_kvm_msi;
+     bool no_kvm_msix;
+--- a/hw/vfio/pci.c
++++ b/hw/vfio/pci.c
+@@ -3570,6 +3570,22 @@
+     return true;
+ }
+ 
++/*
++ * An address space with nothing in it, for x-no-dma: the IOMMU of powernv8's
++ * PHB3 only translates, so VFIO can neither replay nor follow its mappings.
++ */
++static AddressSpace *vfio_pci_no_dma_as(void)
++{
++    static AddressSpace as;
++    static MemoryRegion mr;
++
++    if (!as.root) {
++        memory_region_init(&mr, NULL, "vfio-no-dma", UINT64_MAX);
++        address_space_init(&as, &mr, "vfio-no-dma");
++    }
++    return &as;
++}
++
+ static void vfio_pci_realize(PCIDevice *pdev, Error **errp)
+ {
+     ERRP_GUARD();
+@@ -3622,6 +3638,7 @@
+     }
+ 
+     if (!vfio_device_attach(name, vbasedev,
++                            vdev->no_dma ? vfio_pci_no_dma_as() :
+                             pci_device_iommu_address_space(pdev), errp)) {
+         goto error;
+     }
+@@ -3906,6 +3923,7 @@
+     DEFINE_PROP_BOOL("x-no-mmap", VFIOPCIDevice, vbasedev.no_mmap, false),
+     DEFINE_PROP_BOOL("x-balloon-allowed", VFIOPCIDevice,
+                      vbasedev.ram_block_discard_allowed, false),
++    DEFINE_PROP_BOOL("x-no-dma", VFIOPCIDevice, no_dma, false),
+     DEFINE_PROP_BOOL("x-no-kvm-intx", VFIOPCIDevice, no_kvm_intx, false),
+     DEFINE_PROP_BOOL("x-no-kvm-msi", VFIOPCIDevice, no_kvm_msi, false),
+     DEFINE_PROP_BOOL("x-no-kvm-msix", VFIOPCIDevice, no_kvm_msix, false),

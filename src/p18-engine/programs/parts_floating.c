@@ -1,8 +1,11 @@
-/* Floating point one number at a time, in parts (parts.h): scalar SSE and SSE2, then the x87. */
+/* Floating point one number at a time, in parts (parts.h): scalar SSE and SSE2, then the x87. For arm64 the same parts but the last;
+ * with -DVECTORS the compiler may make vectors of the loops. */
 #include "parts.h"
 
 /* GCC would turn some of these loops into packed ones, which are parts_sse.c's. */
+#ifndef VECTORS
 #pragma GCC optimize("no-tree-vectorize")
+#endif
 
 static double real(void) { return (double)(long)(random_number() >> 12) * 0x1p-52 + 0.5; }     /* from 0.5 to 1.5 */
 
@@ -60,8 +63,13 @@ static u64 roots(u64 length)
         for (int k = 0; k < 80; k++) {
             double r;
             float f = (float)x, g;
+#ifdef __aarch64__
+            __asm__("fsqrt %d0, %d1" : "=w"(r) : "w"(x));
+            __asm__("fsqrt %s0, %s1" : "=w"(g) : "w"(f));
+#else
             __asm__("sqrtsd %1, %0" : "=x"(r) : "x"(x));
             __asm__("sqrtss %1, %0" : "=x"(g) : "x"(f));
+#endif
             sum += r / (x + 1.0) + (double)g;
             x = x * 0.75 + 0.25 / r;
         }
@@ -95,8 +103,13 @@ static u64 compare(u64 length)
     while (length--) {
         for (int k = 0; k < 64; k++) {
             double d = numbers[k], sized = __builtin_fabs(d);
+#ifdef __aarch64__
+            __asm__("fmin %d0, %d0, %d1" : "+w"(least) : "w"(d));
+            __asm__("fmax %d0, %d0, %d1" : "+w"(greatest) : "w"(d));
+#else
             __asm__("minsd %1, %0" : "+x"(least) : "x"(d));
             __asm__("maxsd %1, %0" : "+x"(greatest) : "x"(d));
+#endif
             if (d > 0.125)
                 above++;
             else if (sized < 0.25)
@@ -107,6 +120,31 @@ static u64 compare(u64 length)
     }
     return bits(least) ^ bits(greatest) ^ bits(whole) ^ above;
 }
+
+#ifdef __aarch64__
+
+/* what the vector unit has beside the operations: estimates with their steps, whole numbers, the least and the greatest */
+
+static u64 functions(u64 length)
+{
+    static float a[64], b[64];
+    float sum = 0;
+    for (int k = 0; k < 64; k++)
+        a[k] = (float)real();
+    while (length--) {
+        for (int k = 0; k < 64; k += 4) {
+            __asm__("ldr q0, [%0]\n\tfrsqrte v1.4s, v0.4s\n\tfmul v2.4s, v0.4s, v1.4s\n\tfrsqrts v2.4s, v2.4s, v1.4s\n\tfmul v1.4s, v1.4s, v2.4s\n\t"
+                    "frecpe v3.4s, v0.4s\n\tfrecps v4.4s, v3.4s, v0.4s\n\tfmul v3.4s, v3.4s, v4.4s\n\tfaddp v1.4s, v1.4s, v3.4s\n\tfrintm v5.4s, v1.4s\n\t"
+                    "fsub v1.4s, v1.4s, v5.4s\n\tfmax v1.4s, v1.4s, v0.4s\n\tfcvtn v6.4h, v1.4s\n\tfcvtl v6.4s, v6.4h\n\tstr q6, [%1]"
+                    : : "r"(a + k), "r"(b + k) : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "memory");
+        }
+        for (int k = 0; k < 64; k++)
+            sum += b[k], a[k] = a[k] * 0.5f + b[63 - k] * 0.25f + 0.125f;
+    }
+    return bits((double)sum);
+}
+
+#else
 
 /* the x87's functions */
 
@@ -125,6 +163,8 @@ static u64 functions(u64 length)
         }
     return bits((double)sum);
 }
+
+#endif
 
 static const part parts[] = {
     {"equations", equations}, {"equations_float", equations_float}, {"polynomial", polynomial}, {"roots", roots},

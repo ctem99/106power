@@ -266,7 +266,7 @@ struct sse_fp {
         all_of_it->usable(a, true);
         all_of_it->usable(b, true);
         auto number = [&](Value *v) { return v->getType()->isVectorTy() ? ir.CreateFPExt(f.extract(v, 0), ir.getDoubleTy()) : v; };
-        llvm::CallInst *c = chain::compared(ir, "xscmpudp ", 7, true, number(a), number(b));
+        llvm::CallInst *c = frame::compared(ir, "xscmpudp ", 7, true, number(a), number(b));
         auto flag = [&](u32 n, u32 at) { return ir.CreateShl(ir.CreateZExt(ir.CreateExtractValue(c, n), ir.getInt64Ty()), at); };
         f.set_eflags(ir.CreateOr(flag(0, at_cf), flag(2, at_zf)), six_flags);
         return outcome::translated;
