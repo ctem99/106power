@@ -1,0 +1,24 @@
+From: 106power
+Subject: [PATCH] gdbstub: registers behind a gap in the numbers
+
+Origin: 106power P20
+
+power-fpu.xml begins at register 71, and power64-core.xml ends at 69. The
+stub put the feature at 71, as gdb does, but counted on from 70: every
+register after it had one number less than gdb gives it by the same
+description. gdb showed vr1 for vr0, the second half of VSR 1 for that of
+VSR 0, and for each special-purpose register the next one.
+---
+--- a/gdbstub/gdbstub.c
++++ b/gdbstub/gdbstub.c
+@@ -638,8 +638,8 @@
+     }
+     gdb_register_feature(cpu, base_reg, get_reg, set_reg, feature);
+ 
+-    /* Add to end of list.  */
+-    cpu->gdb_num_regs += feature->num_regs;
++    /* The next one comes behind it, and behind the gap before it if any */
++    cpu->gdb_num_regs = base_reg + feature->num_regs;
+ }
+ 
+ void gdb_unregister_coprocessor_all(CPUState *cpu)

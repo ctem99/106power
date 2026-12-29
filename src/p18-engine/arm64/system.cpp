@@ -26,8 +26,8 @@ static int field_of(u32 reg) {
     }
 }
 
-// The bits that can be written; those of FPCR and FPSR are what the presented processor keeps of all ones.
-static u64 kept_bits(u32 reg) { return reg == dit ? 1u << 24 : reg == ssbs ? 1u << 12 : reg == fpcr ? 0x07FF9F00 : reg == fpsr ? 0x0800009F : ~u64{0}; }
+// The bits that can be written; exact.h has those of FPCR and FPSR.
+static u64 kept_bits(u32 reg) { return reg == dit ? 1u << 24 : reg == ssbs ? 1u << 12 : ~u64{0}; }
 
 // What of the register a program may see, the counter and the processor's description too, is the runtime's to know.
 static outcome move(frame &f, const insn &i) {
@@ -35,10 +35,13 @@ static outcome move(frame &f, const insn &i) {
     const int at = field_of(reg);
     llvm::Type *i64 = f.ir.getInt64Ty();
     if (i.op == op_mrs) {
-        Value *v = reg == nzcv ? f.nzcv() : at >= 0 ? f.field(u64(at), i64) : f.call_with_state("p18_arm64_read_system", i64, {f.number(64, reg)}, false);
+        Value *v = reg == nzcv ? f.nzcv() : reg == fpsr ? f.call_with_state("p18_arm64_read_fpsr", i64, {}, false) : at >= 0 ? f.field(u64(at), i64) : f.call_with_state("p18_arm64_read_system", i64, {f.number(64, reg)}, false);
         f.set_x(i.rd, v);
     } else if (reg == nzcv) {
         f.set_nzcv(f.x(i.rd));
+    } else if (reg == fpcr || reg == fpsr) {
+        f.call_with_state(reg == fpcr ? "p18_arm64_write_fpcr" : "p18_arm64_write_fpsr", f.ir.getVoidTy(), {f.x(i.rd)}, false);
+        f.look_at_mode();
     } else if (at >= 0 && reg != tpidrro) {
         f.set_field(u64(at), f.ir.CreateAnd(f.x(i.rd), f.number(64, kept_bits(reg))));
     } else {

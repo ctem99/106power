@@ -1,0 +1,37 @@
+From: 106power <106power@local>
+Date: Tue, 29 Dec 2026 07:20:00 +0300
+Subject: [PATCH 275] ppc/powernv: a long property name does not end the node
+
+A property's name has at most 31 characters in the tree a Mac OS X kernel gets.
+A longer one ended the list of the node's properties: of /ibm,opal everything
+behind ibm,associativity-reference-points was missing, ibm,heartbeat-ms, the
+interrupts OPAL handles and their parent among it. Now that property alone is
+left out.
+---
+--- a/arch/ppc/powernv/macosx.c
++++ b/arch/ppc/powernv/macosx.c
+@@ -443,7 +443,7 @@
+ dt_node(phandle_t ph)
+ {
+     uint32_t *node = (uint32_t *)dt_cur, nprops = 1, nchildren = 0, *value;
+-    char name[32], *path, *unit;
++    char name[128], *path, *unit;
+     phandle_t child;
+     int len;
+ 
+@@ -471,12 +471,14 @@
+             break;
+         len = POP();
+         next = (const char *)cell2pointer(POP());
+-        if (len > 31) {
++        if (len >= (int)sizeof(name)) {
+             printk("macosx: property name too long: %s\n", next);
+             break;
+         }
+         memcpy(name, next, len);
+         name[len] = 0;
++        if (len > 31)			/* Apple's format has no room for it */
++            continue;
+         val = get_property(ph, name, &len);
+         value = dt_prop(name, val, len > 0 ? len : 0);
+         if (ph == memory_map && !strcmp(name, "DeviceTree"))

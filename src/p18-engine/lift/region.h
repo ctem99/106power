@@ -88,6 +88,10 @@ public:
     value insert(value v, value x, u32 n) { return ir.CreateInsertElement(v, x, lane(v->getType()->getScalarSizeInBits(), n)); }
     value shuffle(value a, value b, llvm::ArrayRef<int> mask);     // mask in the guest's lanes: 0 to n-1 of a, n to 2n-1 of b
 
+    // An instruction of the host that answers in a field of CR, the bits of which are given as {i1, i1, i1, i1}; `raises`:
+    // it may raise flags in FPSCR.
+    static llvm::CallInst *compared(llvm::IRBuilder<> &ir, const std::string &name, u32 field, bool raises, value a, value b);
+
     // Fields of the state block that are no slots; written after the last access, like a register.
     value field(u64 at, llvm::Type *type);
     void set_field(u64 at, value v);
