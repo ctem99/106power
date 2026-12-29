@@ -428,6 +428,7 @@ class First:
             if name == "menu":
                 say("petitboot's menu")
                 if self.o.entry:
+                    self.console.type(UP)                           # ends the countdown in every version
                     self.console.settle(20, 90 * self.o.slow)       # the disks are found one after another
                     if not self.choose(self.o.entry):
                         self.where = "petitboot"
