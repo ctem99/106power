@@ -38,8 +38,7 @@ extern "C" u64 p18_arm64_crc32(u64 sum, u64 number, u64 bytes) { return checksum
 extern "C" u64 p18_arm64_crc32c(u64 sum, u64 number, u64 bytes) { return checksum(sum, number, bytes, 0x82F63B78); }
 
 // A system register that a program may read and the state block has not: op0:op1:CRn:CRm:op2 of its name. The description is that of
-// the presented processor as arm64 Linux gives it to a program; the counter
-// goes at 24 MHz, as its frequency says, and is made of POWER8's time base of 512 MHz (POWER8 user manual, "Time base").
+// the presented processor as arm64 Linux gives it to a program, read there; the counter goes at 24 MHz, as its frequency says, and is made of POWER8's time base of 512 MHz (POWER8 user manual, "Time base").
 extern "C" u64 p18_arm64_read_system(state *s, u64 reg) {
     switch (reg) {
     case 0xD801: return 0x9444C004;                      // CTR_EL0: lines of 64 bytes

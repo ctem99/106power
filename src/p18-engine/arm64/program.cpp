@@ -129,7 +129,7 @@ extern "C" u64 p18_arm64_syscall(state *s, u64) {     // svc with any number is 
 // Where a thread of the program's would begin (system.h); no call that makes one is answered.
 extern "C" void p18_thread_begin(void *) { (say() << "a thread began that nobody made").end(); }
 
-// The features an arm64 Linux tells a program of the presented processor (asm/hwcap.h).
+// The features an arm64 Linux tells a program of the presented processor: AT_HWCAP and AT_HWCAP2 (asm/hwcap.h) as read on it.
 constexpr u64 features = 0x2FB3FFFF, more_features = 0x181;
 
 void start(const start_values &v) {

@@ -369,20 +369,20 @@ loads	STNP_32_ldstnapair_offs	ldstnapair_offs	0010100000xxxxxxxxxxxxxxxxxxxxxx		
 loads	STTRB_32_ldst_unpriv	ldst_unpriv	00111000000xxxxxxxxx10xxxxxxxxxx		STTRB <Wt>, [<Xn|SP>{, #<simm>}]	0	0	0	0
 atomics	STLR_SL64_ldstord	ldstord	11001000100xxxxx1xxxxxxxxxxxxxxx		STLR <Xt>, [<Xn|SP>{, #0}]	654772	2053	86586	405
 atomics	LDADD_32_memop	memop	10111000001xxxxx000000xxxxxxxxxx	LSE	LDADD <Ws>, <Wt>, [<Xn|SP>]	446902	216	669	47
-atomics	LDAPRB_32L_memop	memop	00111000101xxxxx110000xxxxxxxxxx	LRCPC	LDAPRB <Wt>, [<Xn|SP> {, #0}]	168176	441	1604	65
+atomics	LDAPRB_32L_memop	memop	0011100010111111110000xxxxxxxxxx	LRCPC	LDAPRB <Wt>, [<Xn|SP> {, #0}]	168175	440	1604	65
 atomics	LDADD_64_memop	memop	11111000001xxxxx000000xxxxxxxxxx	LSE	LDADD <Xs>, <Xt>, [<Xn|SP>]	121660	386	36551	59
 atomics	LDADDAL_32_memop	memop	10111000111xxxxx000000xxxxxxxxxx	LSE	LDADDAL <Ws>, <Wt>, [<Xn|SP>]	104790	351	2911	65
 atomics	LDADDAL_64_memop	memop	11111000111xxxxx000000xxxxxxxxxx	LSE	LDADDAL <Xs>, <Xt>, [<Xn|SP>]	88273	456	339	65
 atomics	LDADDL_32_memop	memop	10111000011xxxxx000000xxxxxxxxxx	LSE	LDADDL <Ws>, <Wt>, [<Xn|SP>]	51981	36	1148	10
 atomics	LDAR_LR64_ldstord	ldstord	11001000110xxxxx1xxxxxxxxxxxxxxx		LDAR <Xt>, [<Xn|SP>{, #0}]	35849	278	616	46
 atomics	CASL_C64_comswap	comswap	11001000101xxxxx111111xxxxxxxxxx	LSE	CASL <Xs>, <Xt>, [<Xn|SP>{, #0}]	22867	71	9	4
-atomics	LDAPR_64L_memop	memop	11111000101xxxxx110000xxxxxxxxxx	LRCPC	LDAPR <Xt>, [<Xn|SP> {, #0}]	16044	198	689	18
+atomics	LDAPR_64L_memop	memop	1111100010111111110000xxxxxxxxxx	LRCPC	LDAPR <Xt>, [<Xn|SP> {, #0}]	16044	198	689	18
 atomics	CASLB_C32_comswap	comswap	00001000101xxxxx111111xxxxxxxxxx	LSE	CASLB <Ws>, <Wt>, [<Xn|SP>{, #0}]	15933	16	0	0
 atomics	CASAB_C32_comswap	comswap	00001000111xxxxx011111xxxxxxxxxx	LSE	CASAB <Ws>, <Wt>, [<Xn|SP>{, #0}]	13499	16	4	1
 atomics	LDARB_LR32_ldstord	ldstord	00001000110xxxxx1xxxxxxxxxxxxxxx		LDARB <Wt>, [<Xn|SP>{, #0}]	12645	286	512	47
 atomics	LDAR_LR32_ldstord	ldstord	10001000110xxxxx1xxxxxxxxxxxxxxx		LDAR <Wt>, [<Xn|SP>{, #0}]	11192	292	594	44
 atomics	CASA_C64_comswap	comswap	11001000111xxxxx011111xxxxxxxxxx	LSE	CASA <Xs>, <Xt>, [<Xn|SP>{, #0}]	11187	30	2	1
-atomics	LDAPR_32L_memop	memop	10111000101xxxxx110000xxxxxxxxxx	LRCPC	LDAPR <Wt>, [<Xn|SP> {, #0}]	10058	130	292	7
+atomics	LDAPR_32L_memop	memop	1011100010111111110000xxxxxxxxxx	LRCPC	LDAPR <Wt>, [<Xn|SP> {, #0}]	10058	130	292	7
 atomics	CAS_C64_comswap	comswap	11001000101xxxxx011111xxxxxxxxxx	LSE	CAS <Xs>, <Xt>, [<Xn|SP>{, #0}]	9441	110	61	4
 atomics	STLRB_SL32_ldstord	ldstord	00001000100xxxxx1xxxxxxxxxxxxxxx		STLRB <Wt>, [<Xn|SP>{, #0}]	7852	344	412	57
 atomics	SWPAL_64_memop	memop	11111000111xxxxx100000xxxxxxxxxx	LSE	SWPAL <Xs>, <Xt>, [<Xn|SP>]	7316	84	167	10
@@ -423,7 +423,7 @@ atomics	LDCLRALB_32_memop	memop	00111000111xxxxx000100xxxxxxxxxx	LSE	LDCLRALB <W
 atomics	LDEORALB_32_memop	memop	00111000111xxxxx001000xxxxxxxxxx	LSE	LDEORALB <Ws>, <Wt>, [<Xn|SP>]	51	6	0	0
 atomics	LDSETALH_32_memop	memop	01111000111xxxxx001100xxxxxxxxxx	LSE	LDSETALH <Ws>, <Wt>, [<Xn|SP>]	48	7	0	0
 atomics	SWPA_64_memop	memop	11111000101xxxxx100000xxxxxxxxxx	LSE	SWPA <Xs>, <Xt>, [<Xn|SP>]	48	19	0	0
-atomics	LDAPRH_32L_memop	memop	01111000101xxxxx110000xxxxxxxxxx	LRCPC	LDAPRH <Wt>, [<Xn|SP> {, #0}]	42	8	1	1
+atomics	LDAPRH_32L_memop	memop	0111100010111111110000xxxxxxxxxx	LRCPC	LDAPRH <Wt>, [<Xn|SP> {, #0}]	42	8	1	1
 atomics	STXRB_SR32_ldstexclr	ldstexclr	00001000000xxxxx0xxxxxxxxxxxxxxx		STXRB <Ws>, <Wt>, [<Xn|SP>{, #0}]	30	8	10	4
 atomics	LDCLRALH_32_memop	memop	01111000111xxxxx000100xxxxxxxxxx	LSE	LDCLRALH <Ws>, <Wt>, [<Xn|SP>]	35	7	0	0
 atomics	SWP_32_memop	memop	10111000001xxxxx100000xxxxxxxxxx	LSE	SWP <Ws>, <Wt>, [<Xn|SP>]	28	16	4	4
@@ -599,6 +599,7 @@ system	MRS_RS_systemmove	systemmove	110101010011xxxxxxxxxxxxxxxxxxxx		MRS <Xt>, 
 system	DMB_BO_barriers	barriers	11010101000000110011xxxx10111111		DMB (<option>|#<imm>)	53853	184	457	33
 system	NOP_HI_hints	hints	11010101000000110010000000011111		NOP	28375	168	530	40
 system	SYS_CR_systeminstrs	systeminstrs	1101010100001xxxxxxxxxxxxxxxxxxx		SYS #<op1>, <Cn>, <Cm>, #<op2>{, <Xt>}	7396	7	2	1
+system	MSR_SI_pstate	pstate	1101010100000xxx0100xxxxxxx11111		MSR <pstatefield>, #<imm>	3989	23	8	2
 system	MSR_SR_systemmove	systemmove	110101010001xxxxxxxxxxxxxxxxxxxx		MSR (<systemreg>|S<op0>_<op1>_<Cn>_<Cm>_<op2>), <Xt>	2287	35	36	7
 system	PACIA1716_HI_hints	hints	11010101000000110010000100011111	PAuth	PACIA1716	1879	322	274	72
 system	PACIB1716_HI_hints	hints	11010101000000110010000101011111	PAuth	PACIB1716	1923	6	0	0
@@ -608,7 +609,7 @@ system	BTI_HB_hints	hints	110101010000001100100100xx011111	BTI	BTI {<targets>}	2
 system	DSB_BO_barriers	barriers	11010101000000110011xxxx10011111		DSB (<option>|#<imm>)	118	11	8	3
 system	YIELD_HI_hints	hints	11010101000000110010000000111111		YIELD	19	5	0	0
 system	CLREX_BN_barriers	barriers	11010101000000110011xxxx01011111		CLREX {#<imm>}	9	5	0	0
-system	SB_only_barriers	barriers	11010101000000110011xxxx11111111	SB	SB	7	7	2	2
+system	SB_only_barriers	barriers	11010101000000110011000011111111	SB	SB	7	7	2	2
 system	WFE_HI_hints	hints	11010101000000110010000001011111		WFE	5	5	0	0
 system	AUTIA1716_HI_hints	hints	11010101000000110010000110011111	PAuth	AUTIA1716	0	0	0	0
 system	AUTIASP_HI_hints	hints	11010101000000110010001110111111	PAuth	AUTIASP	0	0	0	0
@@ -1560,7 +1561,6 @@ later	ptrue_pn_i_	sve	00100101xx1000000111100000010xxx	SME2 SVE2p1	PTRUE <PNd>.<
 later	orr_z_zz_	sve	00000100011xxxxx001100xxxxxxxxxx	SME SVE	ORR <Zd>.D, <Zn>.D, <Zm>.D	4811	8	0	0
 later	fmops_za_pp_zz_32	sme	10000000100xxxxxxxxxxxxxxxx100xx	SME	FMOPS <ZAda>.S, <Pn>/M, <Pm>/M, <Zn>.S, <Zm>.S	4390	6	0	0
 later	ld1d_z_p_bi_u64	sve	101001011110xxxx101xxxxxxxxxxxxx	SME SVE	LD1D { <Zt>.D }, <Pg>/Z, [<Xn|SP>{, #<imm>, MUL VL}]	4320	3	0	0
-later	MSR_SI_pstate	pstate	1101010100000xxx0100xxxxxxx11111		MSR <pstatefield>, #<imm>	3989	9	8	2
 later	mova_mz4_za_w1	sme	1100000010000110xxx001000xxxxx00	SME2	MOVA { <Zd1>.S-<Zd4>.S }, <ZAn><HV>.S[<Ws>, <offs1>:<offs4>]	3861	7	0	0
 later	fadd_za_zw_4x4_32	sme	11000001101000010xx111xxx0000xxx	SME2	FADD ZA.S[<Wv>, <offs>{, VGx4}], { <Zm1>.S-<Zm4>.S }	3689	6	0	0
 later	fmops_za_pp_zz_64	sme	10000000110xxxxxxxxxxxxxxxx10xxx	SME_F64F64	FMOPS <ZAda>.D, <Pn>/M, <Pm>/M, <Zn>.D, <Zm>.D	3069	3	0	0

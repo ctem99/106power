@@ -26,7 +26,7 @@ static int field_of(u32 reg) {
     }
 }
 
-// The bits that can be written; those of FPCR and FPSR as the presented processor has them.
+// The bits that can be written; those of FPCR and FPSR are what the presented processor keeps of all ones.
 static u64 kept_bits(u32 reg) { return reg == dit ? 1u << 24 : reg == ssbs ? 1u << 12 : reg == fpcr ? 0x07FF9F00 : reg == fpsr ? 0x0800009F : ~u64{0}; }
 
 // What of the register a program may see, the counter and the processor's description too, is the runtime's to know.
