@@ -1,0 +1,128 @@
+sendit, recvit, getsockaddr and getsockaddr_s are called from bsd/kern/uipc_later.c too, and what connect does after it has read the address
+is a function of its own, connectit.
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -132,13 +132,15 @@ static pid_t last_pid_4056224 = 0;
+ /* TODO: should be in header file */
+ int falloc_locked(proc_t, struct fileproc **, int *, vfs_context_t, int);
+ 
+-static int sendit(struct proc *, int, struct user_msghdr *, uio_t, int,
++/* these are used by uipc_later.c too */
++int sendit(struct proc *, int, struct user_msghdr *, uio_t, int,
+     int32_t *);
+-static int recvit(struct proc *, int, struct user_msghdr *, uio_t, user_addr_t,
++int recvit(struct proc *, int, struct user_msghdr *, uio_t, user_addr_t,
+     int32_t *);
+-static int getsockaddr(struct socket *, struct sockaddr **, user_addr_t,
++int connectit(struct socket *, struct sockaddr *, int *);
++int getsockaddr(struct socket *, struct sockaddr **, user_addr_t,
+     size_t, boolean_t);
+-static int getsockaddr_s(struct socket *, struct sockaddr_storage *,
++int getsockaddr_s(struct socket *, struct sockaddr_storage *,
+     user_addr_t, size_t, boolean_t);
+ #if SENDFILE
+ static void alloc_sendpkt(int, size_t, unsigned int *, struct mbuf **,
+@@ -578,7 +580,6 @@ connect_nocancel(__unused proc_t p, struct connect_nocancel_args *uap, __unused
+ 	struct socket *so;
+ 	struct sockaddr_storage ss;
+ 	struct sockaddr *sa = NULL;
+-	lck_mtx_t *mutex_held;
+ 	boolean_t want_free = TRUE;
+ 	int error;
+ 	int fd = uap->s;
+@@ -620,24 +621,37 @@ connect_nocancel(__unused proc_t p, struct connect_nocancel_args *uap, __unused
+ 		goto out;
+ 	}
+ #endif /* MAC_SOCKET_SUBSET */
+-	socket_lock(so, 1);
++	error = connectit(so, sa, NULL);
++	if (want_free)
++		FREE(sa, M_SONAME);
++out:
++	file_drop(fd);
++	return (error);
++}
++
++/*
++ * Connects, and waits until that is done unless the socket does not wait (EINPROGRESS). *begun is set when the
++ * protocol has taken the call, whatever comes of the connection.
++ */
++int
++connectit(struct socket *so, struct sockaddr *sa, int *begun)
++{
++	lck_mtx_t *mutex_held;
++	int error;
+ 
++	socket_lock(so, 1);
+ 	if ((so->so_state & SS_NBIO) && (so->so_state & SS_ISCONNECTING)) {
+-		if (want_free)
+-			FREE(sa, M_SONAME);
+ 		socket_unlock(so, 1);
+-		error = EALREADY;
+-		goto out;
++		return (EALREADY);
+ 	}
+ 	error = soconnectlock(so, sa, 0);
+ 	if (error)
+ 		goto bad;
++	if (begun != NULL)
++		*begun = 1;
+ 	if ((so->so_state & SS_NBIO) && (so->so_state & SS_ISCONNECTING)) {
+-		if (want_free)
+-			FREE(sa, M_SONAME);
+ 		socket_unlock(so, 1);
+-		error = EINPROGRESS;
+-		goto out;
++		return (EINPROGRESS);
+ 	}
+ 	while ((so->so_state & SS_ISCONNECTING) && so->so_error == 0) {
+ 		if (so->so_proto->pr_getlock != NULL)
+@@ -659,12 +673,8 @@ connect_nocancel(__unused proc_t p, struct connect_nocancel_args *uap, __unused
+ bad:
+ 	so->so_state &= ~SS_ISCONNECTING;
+ 	socket_unlock(so, 1);
+-	if (want_free)
+-		FREE(sa, M_SONAME);
+ 	if (error == ERESTART)
+ 		error = EINTR;
+-out:
+-	file_drop(fd);
+ 	return (error);
+ }
+ 
+@@ -795,7 +805,7 @@ free1:
+  *	<pru_sosend>:???		[value from so_error]
+  *	sockargs:???
+  */
+-static int
++int
+ sendit(struct proc *p, int s, struct user_msghdr *mp, uio_t uiop,
+     int flags, int32_t *retval)
+ {
+@@ -1100,7 +1110,7 @@ done:
+  *		depend on protocols other than TCP or AF_UNIX, which are
+  *		documented above.
+  */
+-static int
++int
+ recvit(struct proc *p, int s, struct user_msghdr *mp, uio_t uiop,
+     user_addr_t namelenp, int32_t *retval)
+ {
+@@ -1913,7 +1923,7 @@ sockargs(struct mbuf **mp, user_addr_t data, int buflen, int type)
+  *		ENOMEM			Not enough space
+  *		copyin:EFAULT		Bad address
+  */
+-static int
++int
+ getsockaddr(struct socket *so, struct sockaddr **namp, user_addr_t uaddr,
+     size_t len, boolean_t translate_unspec)
+ {
+@@ -1951,7 +1961,7 @@ getsockaddr(struct socket *so, struct sockaddr **namp, user_addr_t uaddr,
+ 	return (error);
+ }
+ 
+-static int
++int
+ getsockaddr_s(struct socket *so, struct sockaddr_storage *ss,
+     user_addr_t uaddr, size_t len, boolean_t translate_unspec)
+ {
