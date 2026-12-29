@@ -11,6 +11,15 @@ extern "C" u64 p18_arm64_flags(u64 kind, u64 result, u64 operand, u64 bits) {
         return bits & 15ull << at_v;
     const u64 mask = size == 64 ? ~u64{0} : (u64{1} << size) - 1, top = u64{1} << (size - 1);
     result &= mask, operand &= mask;
+    if (kind == flags_floats) {
+        const u64 infinite = size == 64 ? 0x7FF0000000000000 : 0x7F800000, a = result & (top - 1), b = operand & (top - 1);
+        if (a > infinite || b > infinite)
+            return u64{1} << at_c | u64{1} << at_v;
+        if (result == operand || !(a | b))
+            return u64{1} << at_z | u64{1} << at_c;
+        const bool less = result & top ? !(operand & top) || a > b : !(operand & top) && a < b;
+        return less ? u64{1} << at_n : u64{1} << at_c;
+    }
     u64 flags = (result & top ? u64{1} << at_n : 0) | (result ? 0 : u64{1} << at_z);
     if (kind == flags_result)
         return flags;

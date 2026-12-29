@@ -1,0 +1,6 @@
+# Files taken whole from a later xnu, by src/p20-xnu/build.sh, before the patches, which adapt them; they are not stored here.
+# Columns, by tabs: the file in that xnu, its tag, and where it goes when that is another place. A newer tag is tried by changing the word.
+bsd/kern/kern_guarded.c	xnu-12377.121.6
+bsd/sys/guarded.h	xnu-12377.121.6
+bsd/sys/reason.h	xnu-12377.121.6
+osfmk/kern/exc_guard.h	xnu-12377.121.6

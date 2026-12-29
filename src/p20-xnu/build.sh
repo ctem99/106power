@@ -1,6 +1,7 @@
 #!/bin/bash
-# P20: compiles tag xnu-1504.15.3 for 64-bit PowerPC on this Mac: RELEASE PPC with -arch ppc64, by the tag's own makefiles,
-# headers, MIG and config, with the tools of src/p6-xnu/tools.sh and src/p20-xnu/patches/*.patch (patch -p1 -F0, in name order).
+# P20: compiles tag xnu-1504.15.3 for 64-bit PowerPC on this Mac, or its common part for 32-bit: RELEASE PPC with -arch ppc64, by the tag's own makefiles,
+# headers, MIG and config, with the tools of src/p6-xnu/tools.sh. On the tag's files come the project's own, src/p20-xnu/files/<path>,
+# then files of a later xnu, src/p20-xnu/later.tsv (its head), then src/p20-xnu/patches/*.patch (patch -p1 -F0, in name order).
 # With XNU_BUILD_KERNEL=1 all of it, linked into the kernel: .obj/RELEASE_PPC/mach_kernel, and mach_kernel.sys with its symbols.
 # Without it osfmk, libkern, pexpert, iokit and libsa, and no kernel: osfmk/ppc and osfmk/chud/ppc, the machine's own part, are
 # left out of the list of files (osfmk/conf/files.ppc) in the work copy, and with them assym.s, which is made from osfmk/ppc.
@@ -13,6 +14,8 @@
 #   XNU_BUILD_MACHINE=1      with the 64-bit files of osfmk/ppc; give it an XNU_BUILD_DIR of its own
 #   XNU_BUILD_BSD=1          bsd and security too
 #   XNU_BUILD_KERNEL=1       the whole kernel; give it an XNU_BUILD_DIR of its own
+#   XNU_BUILD_ARCH=ppc       32-bit objects of the same source and the same lists, for the 32-bit kernel (plan: P38), into common32 beside
+#                            common: with XNU_BUILD_BSD=1 or without, not with the machine's part, whose patches are for 64 bits only
 #   XNU_BUILD_FRESH=1        compile everything anew: the objects of earlier runs in the folder are removed first
 #   XNU_BUILD_KEEP=1         go on after a file that fails, to see all of them (still exits 1)
 # In the folder: xnu-1504.15.3/ the patched source, .obj/ and .sym/ beside it (objects under .obj/RELEASE_PPC/<part>/RELEASE),
@@ -41,8 +44,14 @@ if [ $# -ne 0 ] || ! [[ $jobs =~ ^[1-9][0-9]*$ ]]; then echo "usage: $0" >&2; ex
 export LC_ALL=C
 
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
+arch=${XNU_BUILD_ARCH:-ppc64}
 name=common
-[ "$root" = "$main" ] || name=common-$(basename "$root")
+case $arch in
+  ppc64) ;;
+  ppc) name=common32; [ -z "${XNU_BUILD_KERNEL:-}${XNU_BUILD_MACHINE:-}" ] || fail "osfmk/ppc is for 64 bits only: XNU_BUILD_ARCH=ppc without XNU_BUILD_KERNEL and XNU_BUILD_MACHINE" ;;
+  *) echo "build: XNU_BUILD_ARCH is ppc64 or ppc" >&2; exit 2 ;;
+esac
+[ "$root" = "$main" ] || name=$name-$(basename "$root")
 dir=${XNU_BUILD_DIR:-$main/work/p20-xnu/$name}
 tools=$("$root/src/p6-xnu/tools.sh") || fail "no tools (src/p6-xnu/tools.sh)"
 mkdir -p "$dir"
@@ -56,6 +65,19 @@ trap 'rm -rf "${tmp:?}"' EXIT
 # the source as it is to be
 mkdir "$tmp/x" "$tmp/t"
 git -C "$xnu" archive "$tag" | /usr/bin/bsdtar -xf - -C "$tmp/x"
+# whole files: a change to a file of the tag is a patch, never a file
+(cd "$here/files" && find . -type f ! -name '.*') > "$tmp/own"
+while IFS= read -r f; do
+  [ ! -e "$tmp/x/$f" ] || fail "src/p20-xnu/files/${f#./} is a file of $tag: it takes a patch"
+  mkdir -p "$(dirname "$tmp/x/$f")"
+  cat "$here/files/$f" > "$tmp/x/$f"
+done < "$tmp/own"
+while IFS=$'\t' read -r from later to; do
+  case $from in '' | '#'*) continue ;; esac
+  to=${to:-$from}
+  mkdir -p "$(dirname "$tmp/x/$to")"
+  git -C "$xnu" show "$later:$from" > "$tmp/x/$to" || fail "later.tsv: no $from in $later"
+done < "$here/later.tsv"
 for p in "$patches"/*.patch; do
   [ -e "$p" ] || fail "no patches in $patches"
   /usr/bin/patch -s -N -E -p1 -F0 -d "$tmp/x" < "$p" > "$tmp/patch.txt" 2>&1 || fail "$p does not apply: $(paste -sd ' ' - < "$tmp/patch.txt")"
@@ -63,6 +85,11 @@ done
 find "$tmp/x" -name '*.orig' -delete
 # config is where the tools are
 sed -i '' "s|^set CONFIG_DIR=/usr/bin\$|set CONFIG_DIR=$tools/usr/bin|" "$tmp"/x/*/conf/tools/doconf/doconf.csh
+if [ $arch = ppc ]; then  # what patch 0101 changed for 64 bits, back as the tag has it
+  sed -i '' -e 's/^\(ARCH_FLAGS_PPC[[:space:]]*= -arch ppc\)64$/\1/' -e '/^export CFLAGS_PPC/,/[^\\]$/{s/ -D__ppc__//;s/ -DLP64//;s/-Wshorten-64-to-32 //;}' \
+    -e '/^export CFLAGS_[A-Z]*PPC[[:space:]]*=/s/-mcpu=970/-mcpu=750 -mmultiple/' "$tmp/x/makedefs/MakeInc.def"
+  ! grep -E '^(ARCH_FLAGS_PPC|export CFLAGS_[A-Z]*PPC).*(ppc64|LP64|970)' "$tmp/x/makedefs/MakeInc.def" >&2 || fail "makedefs/MakeInc.def still names 64 bits"
+fi
 if [ -z "${XNU_BUILD_KERNEL:-}" ]; then  # no kernel is linked; the machine's part is left out
   sed -i '' 's/^do_build_all: do_build_mach_kernel$/do_build_all:/' "$tmp/x/makedefs/MakeInc.rule"
   awk -v kept="${XNU_BUILD_MACHINE:+${machine//$'\n'/ }}" '

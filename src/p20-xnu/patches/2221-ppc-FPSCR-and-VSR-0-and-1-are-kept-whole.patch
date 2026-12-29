@@ -153,7 +153,7 @@ as wide.
  	DECLARE64("prSetPower8",		prSetPower8);
 --- a/osfmk/ppc/lowmem_vectors.s
 +++ b/osfmk/ppc/lowmem_vectors.s
-@@ -1867,6 +1867,8 @@ rxNapEnd:	ld		r13,lgProperties(0)				; Get what the processor has: we may have n
+@@ -1863,6 +1863,8 @@ rxNapEnd:	ld		r13,lgProperties(0)				; Get what the processor has: we may have n
  extEntry64:	mfsprg  r13,0							; Load per_proc
  			ld		r13,next_savearea(r13)			; Get the exception save area
  			std		r0,saver0(r13)					; Save register 0
@@ -162,7 +162,7 @@ as wide.
  			lis		r0,hi16(MASK(MSR_VEC)|MASK(MSR_FP)|MASK(MSR_ME))	; Set up the MSR we will use throughout. Note that ME come on here if MCK
  			std		r1,saver1(r13)					; Save register 1
  			ori		r1,r0,lo16(MASK(MSR_VEC)|MASK(MSR_FP)|MASK(MSR_ME))	; Rest of MSR
-@@ -2195,18 +2197,33 @@ xcpCommon:
+@@ -2191,18 +2193,33 @@ xcpCommon:
  ;			kernel.
  ;
  
@@ -200,7 +200,7 @@ as wide.
  
  			bf		featAltivec,noavec				; No Altivec on this CPU...
  			
-@@ -3755,9 +3772,15 @@ noinject4:	ld		r2,saver2(r31)					; Restore R2
+@@ -3751,9 +3768,15 @@ noinject4:	ld		r2,saver2(r31)					; Restore R2
  noavec2s:	mtspr	vrsave,r27						; Set the vrsave
  
  			lwz		r28,saveexception(r31)			; Get exception type
@@ -216,7 +216,7 @@ as wide.
  			lfd		f0,emfp0(r29)					; Restore the used register
  			ld		r16,saver16(r31)				; Restore R16
  			lwz		r30,spcFlags(r29)				; Get the special flags from per_proc
-@@ -3871,6 +3894,8 @@ LEXT(exception_exit)
+@@ -3867,6 +3890,8 @@ LEXT(exception_exit)
  			mtcrf	0x04,r29						; Set the features			
  			li		r0,1							; Get this just in case		
  			mtcrf	0x02,r29						; Set the features			
@@ -245,7 +245,7 @@ as wide.
    sv->save_vscr[3] = 0x00010000;						/* Supress java mode */
 --- a/osfmk/ppc/ppc_init.c
 +++ b/osfmk/ppc/ppc_init.c
-@@ -93,6 +93,16 @@ extern unsigned int extPatchP8Entry;
+@@ -92,6 +92,16 @@ extern unsigned int extPatchP8Entry;
  extern unsigned int extPatchP8Exit;
  extern unsigned int extPatchP8Ppr;
  extern unsigned int extPatchP8Nap;
@@ -262,7 +262,7 @@ as wide.
  extern unsigned int uft_byte_order;
  
  int forcenap = 0;
-@@ -128,6 +138,16 @@ patch_entry_t patch_table[] = {
+@@ -127,6 +137,16 @@ patch_entry_t patch_table[] = {
  	{&extPatchP8Exit,		0x60000000, PATCH_PROPERTY,		prThreadRegs},
  	{&extPatchP8Ppr,		0x7f80e3a6, PATCH_PROPERTY,		prThreadRegs},	/* mtspr ppr,r28 */
  	{&extPatchP8Nap,		0x38200000, PATCH_NO_PROPERTY,	prHID},	/* li r1,0 */
@@ -307,8 +307,8 @@ as wide.
  #define prLwsyncb			19
  #define pr32Bit				0x00000800ULL		/* A processor of 32 bits */
  #define pr32Bitb			20
-+#define prDecimal			0x00000400ULL		/* Decimal numbers: FPSCR has 64 bits, with their rounding mode */
-+#define prDecimalb			21
++#define prDecimal			0x00000200ULL		/* Decimal numbers: FPSCR has 64 bits, with their rounding mode */
++#define prDecimalb			22
  
  /* The sets known by version */
  

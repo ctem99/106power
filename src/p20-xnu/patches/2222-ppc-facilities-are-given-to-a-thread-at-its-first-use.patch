@@ -39,7 +39,7 @@ program, which would otherwise run it again without end.
  
 --- a/osfmk/conf/files.ppc
 +++ b/osfmk/conf/files.ppc
-@@ -69,6 +69,7 @@ osfmk/ppc/Emulate.s			standard
+@@ -66,6 +66,7 @@ osfmk/ppc/Emulate.s			standard
  osfmk/ppc/Emulate64.s		standard
  osfmk/ppc/AltiAssist.s		standard
  osfmk/ppc/facility.s		standard
@@ -1421,7 +1421,7 @@ program, which would otherwise run it again without end.
  			b		.L_exception_entry				; Join common...
  
  /*
-@@ -2306,7 +2303,7 @@ xcpTable:
+@@ -2302,7 +2299,7 @@ xcpTable:
  			.quad	PassUpRupt						; T_SYSTEM_MANAGEMENT		
  			.quad	EXT(AltivecAssist)				; T_ALTIVEC_ASSIST		
  			.quad	PassUpRupt						; T_THERMAL				
@@ -1430,7 +1430,7 @@ program, which would otherwise run it again without end.
  			.quad	PassUpTrap						; T_INVALID_EXCP6			
  			.quad	PassUpTrap						; T_INVALID_EXCP7			
  			.quad	PassUpTrap						; T_INVALID_EXCP8			
-@@ -3227,6 +3224,12 @@ PassUpVMX:	lis		r20,hi16(EXT(vec_switch))		; Get VMX switcher address
+@@ -3223,6 +3220,12 @@ PassUpVMX:	lis		r20,hi16(EXT(vec_switch))		; Get VMX switcher address
  	
  			.align	5
  	
@@ -1628,14 +1628,14 @@ program, which would otherwise run it again without end.
 +++ b/osfmk/ppc/properties.h
 @@ -61,15 +61,21 @@
  #define pr32Bitb			20
- #define prDecimal			0x00000400ULL		/* Decimal numbers: FPSCR has 64 bits, with their rounding mode */
- #define prDecimalb			21
-+#define prTAR				0x00000200ULL		/* The target address register, given by FSCR */
-+#define prTARb				22
-+#define prDSCR				0x00000100ULL		/* DSCR, for programs by SPR 3, given by FSCR */
-+#define prDSCRb				23
-+#define prEBB				0x00000080ULL		/* Event-based branches, given by FSCR */
-+#define prEBBb				24
+ #define prDecimal			0x00000200ULL		/* Decimal numbers: FPSCR has 64 bits, with their rounding mode */
+ #define prDecimalb			22
++#define prTAR				0x00000100ULL		/* The target address register, given by FSCR */
++#define prTARb				23
++#define prDSCR				0x00000080ULL		/* DSCR, for programs by SPR 3, given by FSCR */
++#define prDSCRb				24
++#define prEBB				0x00000040ULL		/* Event-based branches, given by FSCR */
++#define prEBBb				25
  
  /* The sets known by version */
  
