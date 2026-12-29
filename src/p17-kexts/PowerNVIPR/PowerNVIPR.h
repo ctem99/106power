@@ -150,6 +150,7 @@ class org_106power_PowerNVIPRDisk : public IOBlockStorageDevice
     UInt64 later;                       /* to be sent at the timer's next tick */
     UInt64 starting;                    /* its block holds START UNIT, sent for the request in it */
     bool sync;                          /* the next command is to say that the queue goes on */
+    bool asleep;                        /* it has wanted START UNIT since the last reset */
     bool gone;
 
     UInt64 blocks;
@@ -186,7 +187,6 @@ public:
     const char *mayNot(const UInt8 *command, UInt32 bytes) const;
     const char *called(void) const { return name; }
     bool isGone(void) const { return gone; }
-    bool busy(void) const { return active != 0; }
 
     void hold(void);
     void ended(UInt64 done);

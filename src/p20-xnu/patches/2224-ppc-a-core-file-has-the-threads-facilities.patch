@@ -1,0 +1,32 @@
+The core file of a program that has used VSX, TAR, DSCR or event-based branches has the flavours PPC_VSX_STATE, PPC_TAR_STATE,
+PPC_DSCR_STATE and PPC_EBB_STATE for each thread, behind the four it has always had. The core files of other programs are as before.
+
+--- a/bsd/kern/kern_core.c
++++ b/bsd/kern/kern_core.c
+@@ -87,6 +87,15 @@ mythread_state_flavor_t thread_flavor_array[]={
+ 		{PPC_VECTOR_STATE, PPC_VECTOR_STATE_COUNT}
+ 		};
+ 
++/* behind either of them for a program that has used one of these */
++static const mythread_state_flavor_t thread_flavor_facilities[]={
++		{PPC_VSX_STATE, PPC_VSX_STATE_COUNT},
++		{PPC_TAR_STATE, PPC_TAR_STATE_COUNT},
++		{PPC_DSCR_STATE, PPC_DSCR_STATE_COUNT},
++		{PPC_EBB_STATE, PPC_EBB_STATE_COUNT}
++		};
++extern boolean_t task_facilities(task_t task);
++
+ #elif defined (__i386__) || defined (__x86_64__)
+ mythread_state_flavor_t thread_flavor_array [] = { 
+ 		{x86_THREAD_STATE, x86_THREAD_STATE_COUNT},
+@@ -330,6 +339,10 @@ coredump(proc_t core_proc)
+ 		bcopy(thread_flavor_array, flavors,sizeof(thread_flavor_array));
+ #if defined (__ppc__)
+ 	}
++	if (task_facilities(task)) {
++		bcopy(thread_flavor_facilities, &flavors[tir1.flavor_count], sizeof(thread_flavor_facilities));
++		tir1.flavor_count += sizeof(thread_flavor_facilities)/sizeof(mythread_state_flavor_t);
++	}
+ #endif	/* __ppc __ */
+ 	tstate_size = 0;
+ 	for (i = 0; i < tir1.flavor_count; i++)
