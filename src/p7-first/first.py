@@ -67,8 +67,9 @@ def ask(command, what, seconds=60):
 
 
 def switch_off(command, slow=1, tell=say):
-    """True when the service processor says that the machine is off."""
-    end, again = time.monotonic() + 900 * slow, 0
+    """True when the service processor says twice, 20 s apart, that the machine is off: one of this kind may begin a new start by itself
+    after it was switched off (open-power/op-test cf5d72c, OpTestFSP.py wait_for_standby)."""
+    end, again, off = time.monotonic() + 900 * slow, 0, 0
     while time.monotonic() < end:
         if time.monotonic() >= again:
             code, words = ask(command, "off")
@@ -76,8 +77,13 @@ def switch_off(command, slow=1, tell=say):
             again = time.monotonic() + (120 if code == 0 else 15)
         code, words = ask(command, "status")
         if code == 0 and "is off" in words:
-            tell("the machine is off")
-            return True
+            if off:
+                tell("the machine is off")
+                return True
+            off, again = 1, time.monotonic() + 60
+            time.sleep(20)
+            continue
+        off = 0
         time.sleep(5)
     return False
 
@@ -357,13 +363,16 @@ class First:
             self.guard.arm(True)
             if not switch_off(self.o.ipmi, self.o.slow):
                 raise Failed("the machine does not go off")
-            time.sleep(10)
         elif "is on" in words:
             return False
         self.where = "on"
         self.guard.arm(True)
-        code, words = ask(self.o.ipmi, "on")
-        if code:
+        for _ in range(20):                                 # just after it was switched off it does not take the word yet
+            code, words = ask(self.o.ipmi, "on")
+            if not code:
+                break
+            time.sleep(15)
+        else:
             raise Failed(f"the machine is not switched on: {words}")
         say("the machine is switched on; its own firmware comes first and is silent for minutes")
         return True
@@ -453,6 +462,7 @@ class First:
         os.makedirs(folder, exist_ok=True)
         with open(self.o.checks) as f:
             rows = [line.rstrip("\n").split("\t") for line in f if line.strip() and not line.startswith("#")]
+        self.console.settle(5, 60 * self.o.slow)            # drivers still speak when the first prompt is there
         for name, seconds, right, command in rows:
             command = command.format(**names)
             try:
