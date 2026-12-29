@@ -6,7 +6,8 @@
  *   sysctl -n debug.look
  *
  * gives a line for each set of values found, with the number of processors that have it, and a last line with the outcome. More threads
- * than there are processors run at once until each processor has had one, or for 20 s. Nothing is written to a register.
+ * than there are processors run at once until each processor has had one, or for 20 s; they end by themselves, since they come before
+ * every program. Nothing is written to a register.
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -35,8 +36,9 @@ struct values {
 
 static struct {
 	struct values	of[PIRS];
-	volatile SInt32	found, left, stop;
-	UInt32			wanted;
+	volatile SInt32	found, left;
+	SInt32			wanted;
+	UInt64			end;
 } *look;
 
 #define SPR(number) ({ UInt64 v; __asm__ volatile("mfspr %0," #number : "=r" (v)); v; })
@@ -63,7 +65,7 @@ static void read(void)
 
 static void run(void *, wait_result_t)
 {
-	while (!look->stop) {
+	while (look->found < look->wanted && mach_absolute_time() < look->end) {
 		read();
 		for (volatile int i = 0; i < 20000; i++)
 			;
@@ -99,7 +101,8 @@ static int handler SYSCTL_HANDLER_ARGS
 	if (!look)
 		return ENOMEM;
 	bzero(look, sizeof(*look));
-	look->wanted = ncpu;
+	look->wanted = (SInt32)ncpu;
+	clock_interval_to_deadline(SECONDS, kSecondScale, &look->end);
 	for (i = 0; i < 2 * ncpu; i++) {
 		OSIncrementAtomic(&look->left);
 		if (kernel_thread_start(run, NULL, &thread) == KERN_SUCCESS)
@@ -107,9 +110,6 @@ static int handler SYSCTL_HANDLER_ARGS
 		else
 			OSDecrementAtomic(&look->left);
 	}
-	for (i = 0; i < SECONDS * 100 && (UInt32)look->found < ncpu; i++)
-		IOSleep(10);
-	look->stop = 1;
 	while (look->left)
 		IOSleep(10);
 

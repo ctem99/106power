@@ -116,4 +116,15 @@ pid=$! rc=0
 trap 'kill -TERM $pid 2> /dev/null || true' INT TERM HUP
 caffeinate -i -w $pid &
 while kill -0 $pid 2> /dev/null; do rc=0; wait $pid || rc=$?; done
+if [ $rc -gt 3 ]; then
+  # first.py did not come to its end: its second process switches the machine off, in 15 minutes at most
+  echo "first: first.py ended with $rc; the machine is being switched off"
+  for ((i = 0; i < 200; i++)); do
+    ! grep -q 'guard: \(the machine is off\|THE STATE\)' "$record/report.txt" || break
+    sleep 5
+  done
+  grep 'guard: ' "$record/report.txt" || true
+  rc=1
+  grep -q 'guard: the machine is off' "$record/report.txt" || rc=3
+fi
 exit $rc
