@@ -4,9 +4,10 @@
  *             does (2.328 GHz is "8-core 2.32 GHz POWER8 processor")
  *   cores     called in place of CFStringCreateWithFormat for the line of speed and name: r8, the third value of the format, is the
  *             cores of one CPU; with one core the format is Mac OS X's own, without a number of cores: 1 GHz POWER8
- *   threads   called in place of objc_msgSend for the line of the L3 cache: r7, the second value of the format, is the threads of one core
+ *   threads   called in place of objc_msgSend for the line of the L3 cache: r7, the second value of the format, is the threads of one core,
+ *             and r8, the third, the ending of the word: "s", or nothing for one thread
  * The addresses are those of functions and data in the slice: sysctlbyname's stub 0x46e38, CFStringCreateWithFormat's 0x454a8, "hw.packages"
- * 0x5c534, 0x40e14 the caller's own in r31; objc_msgSend is at 0xfffeff00 in every program.
+ * 0x5c534, 0x47bda the last letter of a text that ends in s, 0x40e14 the caller's own in r31; objc_msgSend is at 0xfffeff00 in every program.
  * To bytes: powerpc64-linux-gnu-as -a32 -mppc about.s, then objcopy -O binary -j .text */
 	.machine ppc
 	.set at, 0x409b8
@@ -22,15 +23,14 @@ ratio:	mflr 0
 	stw 0,8(1)
 	stwu 1,-80(1)
 	stw 4,56(1)
-	li 0,0
-	stw 0,60(1)
-	stw 0,64(1)
+	li 6,0
+	li 7,0
+	stw 6,60(1)
+	stw 6,64(1)
 	li 0,4
 	stw 0,68(1)
 	addi 4,1,60
 	addi 5,1,68
-	li 6,0
-	li 7,0
 	go bl, 0x46e38
 	lwz 3,56(1)
 	addi 4,1,64
@@ -68,7 +68,7 @@ cores:	mflr 0
 	lwz 0,8(1)
 	mtlr 0
 	go b, 0x454a8
-	/* threads: for objc_msgSend, r7 = threads of a core */
+	/* threads: for objc_msgSend, r7 = threads of a core, r8 = the "s" in memory, or the 0 behind it when r7 is 1 */
 threads: mflr 0
 	stw 0,8(1)
 	stwu 1,-192(1)
@@ -78,12 +78,17 @@ threads: mflr 0
 	addi 3,9,logic - 3b
 	addi 4,9,phys - 3b
 	bl ratio
-	stw 3,72(1)
+4:	stw 3,72(1)
+	mflr 9
+	addi 9,9,0x47bda - (at + (4b - start))
+	subfic 0,3,1
+	addze 9,9
+	stw 9,76(1)
 	lmw 3,56(1)
 	addi 1,1,192
 	lwz 0,8(1)
 	mtlr 0
 	ba 0xfffeff00
 phys:	.asciz "hw.physicalcpu_max"
-logic:	.asciz "hw.logicalcpu_max"
+logic:	.asciz "hw.ncpu"
 end:

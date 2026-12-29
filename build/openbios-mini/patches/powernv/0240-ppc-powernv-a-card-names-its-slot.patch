@@ -1,0 +1,137 @@
+From: 106power <106power@local>
+Date: Tue, 29 Dec 2026 01:31:21 +0300
+Subject: [PATCH 240] ppc/powernv: a card names its slot
+
+System Profiler of Mac OS X shows the slot of a card from AAPL,slot-name, which a
+Mac's Open Firmware gives its device. skiboot has the place in ibm,loc-code of the
+device's node (core/pci.c pci_add_loc_code, platforms/ibm-fsp/firenze-pci.c
+firenze_pci_add_loc_code): its end, as IBM labels the slot, goes into that property,
+P1-C6 of U78C9.001.<number>-P1-C6. The nodes are paired by device and function, for
+skiboot numbers the buses otherwise. A module's slot is named by the same routine;
+a location code of another form is now taken whole there too.
+---
+--- a/arch/ppc/powernv/pci.c
++++ b/arch/ppc/powernv/pci.c
+@@ -650,17 +650,36 @@ radeon_9700_node(phandle_t ph, const struct fn *f)
+     set_property(ph, "ATY,Fcode", "1.88", sizeof("1.88"));
+ }
+ 
++/* skiboot's node of a function below its node of the bus; -1 without one.
++   The buses have other numbers there, device and function are the same */
++static int
++fdt_fn(int bus, const struct fn *f)
++{
++    const void *fdt = powernv_fdt();
++    const uint32_t *reg;
++    int c, len;
++
++    for (c = bus < 0 ? -1 : pnv_fdt_first_child(fdt, bus); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c))
++        if ((reg = pnv_fdt_prop(fdt, c, "reg", &len)) && len >= 4 &&
++            (reg[0] >> 8 & 0xff) == (f->bdfn & 0xff))
++            return c;
++    return -1;
++}
++
++/* bus: skiboot's node of the bus the function is on, or -1 */
+ static void
+ fn_node(const struct phb *phb, const struct fn *f, uint32_t pins[4][3],
+-        uint32_t turn)
++        uint32_t turn, int bus)
+ {
+     uint32_t vendor = f->id & 0xffff, device = f->id >> 16;
+     uint32_t class = f->class_rev >> 8, v;
+     uint32_t unit = f->bus << 16 | (f->bdfn & 0xff) << 8;
+     uint32_t reg[5 * 8], assigned[5 * 7];
+     char name[24], compatible[96];
++    const char *place;
+     phandle_t ph;
+-    int i, n;
++    int i, n, there = fdt_fn(bus, f);
+ 
+     snprintf(name, sizeof(name), "pci%x,%x", vendor, device);
+     n = snprintf(compatible, sizeof(compatible), "%s", name) + 1;
+@@ -698,6 +717,10 @@ fn_node(const struct phb *phb, const struct fn *f, uint32_t pins[4][3],
+         set_int_property(ph, "subsystem-vendor-id", v & 0xffff);
+         set_int_property(ph, "subsystem-id", v >> 16);
+     }
++    /* the slot, which System Profiler of Mac OS X shows */
++    if (!f->bridge && there >= 0 &&
++        (place = powernv_place(powernv_fdt(), there)))
++        set_property(ph, "AAPL,slot-name", place, strlen(place) + 1);
+     /* a root port's own pin has no way in skiboot's tree */
+     if (pins && f->bus && (v = cfg_read(phb, f->bdfn, CFG_INT_PIN, 1)) && v < 5)
+         set_int_property(ph, "interrupts", v);
+@@ -722,7 +745,7 @@ fn_node(const struct phb *phb, const struct fn *f, uint32_t pins[4][3],
+             interrupt_map(ph, f, pins, turn);
+         BIND_NODE_METHODS(ph, pnv_pci_bus);
+         for (c = f->children; c; c = c->next)
+-            fn_node(phb, c, pins, turn);
++            fn_node(phb, c, pins, turn, there);
+     } else if (class >> 16 == 3) {
+         push_str("display");
+         fword("device-type");
+@@ -769,7 +792,7 @@ phb_node(struct phb *phb)
+                          powernv_ics_phandle(parent));
+     BIND_NODE_METHODS(phb->node, pnv_pci_bus);
+     for (f = phb->devices; f; f = f->next)
+-        fn_node(phb, f, mapped ? pins : NULL, 0);
++        fn_node(phb, f, mapped ? pins : NULL, 0, phb->fdt_node);
+     device_end();
+ }
+ 
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -141,6 +141,7 @@ extern void powernv_tree970_interrupts(void);
+ extern void powernv_tree970_opal(void);
+ extern void powernv_tree970_parts(void);
+ extern void powernv_tree970_chosen(void);
++extern const char *powernv_place(const void *fdt, int node);
+ 
+ #include "kernel.h"
+ #endif
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -483,21 +483,32 @@ slot_size(const void *fdt, int node, int module)
+     return size;
+ }
+ 
+-/* the name of a slot: where the module sits, the end of ibm,loc-code
++/* where a module or a card sits, as IBM labels it: the end of ibm,loc-code
+    without the enclosure's number before it (P1-C16 of
+-   U78C9.001.<number>-P1-C16), else the node's name */
+-static const char *
+-slot_name(const void *fdt, int node)
++   U78C9.001.<number>-P1-C16), the whole of one of another form; NULL where
++   skiboot gives none */
++const char *
++powernv_place(const void *fdt, int node)
+ {
+     int len, i;
+     const char *s = pnv_fdt_prop(fdt, node, "ibm,loc-code", &len);
+ 
+-    if (s && len > 0 && !s[len - 1])
+-        for (i = len - 3; i > 0; i--)
+-            if (s[i - 1] == '-' && s[i] == 'P' && s[i + 1] >= '0' &&
+-                s[i + 1] <= '9')
+-                return s + i;
+-    return pnv_fdt_name(fdt, node);
++    if (!s || len < 2 || s[len - 1])
++        return NULL;
++    for (i = len - 3; i > 0; i--)
++        if (s[i - 1] == '-' && s[i] == 'P' && s[i + 1] >= '0' &&
++            s[i + 1] <= '9')
++            return s + i;
++    return s;
++}
++
++/* the name of a slot: its place, else the node's name */
++static const char *
++slot_name(const void *fdt, int node)
++{
++    const char *place = powernv_place(fdt, node);
++
++    return place ? place : pnv_fdt_name(fdt, node);
+ }
+ 
+ /* a module's text for one of the lists, "" when skiboot has none */
