@@ -1439,7 +1439,8 @@ void org_106power_PowerNVIPRDisk::describe(void)
         { link, kIOPropertyPhysicalInterconnectTypeKey, kIOPropertyPhysicalInterconnectTypeSerialAttachedSCSI },
         { link, kIOPropertyPhysicalInterconnectLocationKey, kIOPropertyInternalKey },
     };
-    static const struct { const char *key; UInt64 value; } limits[] = {
+    const struct { const char *key; UInt64 value; } limits[] = {
+        { kIOMaximumBlockCountReadKey, MAX_BYTES / blockSize }, { kIOMaximumBlockCountWriteKey, MAX_BYTES / blockSize },  /* newfs_hfs */
         { kIOMaximumByteCountReadKey, MAX_BYTES }, { kIOMaximumByteCountWriteKey, MAX_BYTES },
         { kIOMaximumSegmentCountReadKey, PIECES }, { kIOMaximumSegmentCountWriteKey, PIECES },
         { kIOMaximumSegmentByteCountReadKey, MAX_BYTES }, { kIOMaximumSegmentByteCountWriteKey, MAX_BYTES },
@@ -1871,9 +1872,13 @@ void org_106power_PowerNVIPRDisk::lose(const char *why)
 IOReturn org_106power_PowerNVIPRDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
                                                        IOStorageAttributes *attributes, IOStorageCompletion *completion)
 {
-    if (!buffer || (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut) || !nblks ||
+    if (!buffer || (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut) ||
         nblks > MAX_BYTES / blockSize || block >= blocks || nblks > blocks - block)
         return kIOReturnBadArgument;
+    if (!nblks) {
+        IOStorage::complete(completion, kIOReturnSuccess, 0);
+        return kIOReturnSuccess;
+    }
     return add(buffer, block, nblks, attributes && (attributes->options & kIOStorageOptionForceUnitAccess), completion);
 }
 
