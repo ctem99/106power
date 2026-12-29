@@ -159,7 +159,8 @@
 #                   reg for the size of a slot
 #   bank-sizes      two banks for each slot, each in the root's #size-cells: the slot's size, then 0
 #   slot-names      a mask of the slots (4 bytes), then a string for each
-#   dimm-types, dimm-part-number, dimm-serial-number   a string for each slot, "" where the FDT has none; the
+#   dimm-types, dimm-part-number, dimm-serial-number, and with patches/powernv/0250 dimm-speeds ("1600 MHz", of
+#                   ibm,memory-bus-frequency) and dimm-manufacturer (vendor)   a string for each slot, "" where the FDT has none; the
 #                   whole property is left out when it has none at all, and System Profiler shows "unknown"
 #                   The slots are the FDT's memory modules, the nodes ms-dimm@* below /vpd (skiboot hdata/memory.c
 #                   vpd_add_ram_area 298, hdata/vpd.c 135): size from size (a string, MB), name from the end of
@@ -209,7 +210,17 @@
 #   (src/p17-kexts/AppleMacRISC4PE/patches/0003); and /ibm,opal/nvram (patches/powernv/0090), the NVRAM, compatible
 #   with ibm,opal-nvram: every property as in the FDT, and under QEMU, where the FDT's root is compatible with
 #   qemu,powernv, the empty os-may-write, without which src/p17-kexts/PowerNVNVRAM does not write it. The others
-#   (consoles, flash, sensors) are not: no driver serves them, and the kernel's console is terminal 0 without asking
+#   (consoles, flash) are not: no driver serves them, and the kernel's console is terminal 0 without asking
+#
+# /powernv,opal, what a program shows of the machine, made by patches/powernv/0230 (tree970.c powernv_tree970_parts)
+#   G5: nothing like it. Its children are nodes of the FDT with all below them, properties, bytes and order as there. Each node's name
+#   has "opal," before it, and so have the properties compatible and device_type: a driver goes by those, and processor, a chip's node in
+#   vpd, is matched by one of Apple's. Left out are phandle, what ties a node to an interrupt, and a property with a name of more than 31
+#   characters. The nodes, by their names in the FDT:
+#   vpd, ibm,firmware-versions, hwrng@<address>, and those compatible with ibm,centaur: of the FDT's root
+#   nx@<address>    one for each chip, from its xscom node, with the chip's ibm,chip-id added
+#   firmware, leds, sensors   of the FDT's /ibm,opal. src/p17-kexts/PowerNVSensors sits on /powernv,opal and reads the last two
+#   src/p20-kextd's pages of System Profiler show it (opaltree.h)
 #
 # /pciex@<hi>,<lo>, the PCI host bridges (PHB3), made by patches/powernv/0030 (arch/ppc/powernv/pci.c) after the
 # IEEE 1275 PCI binding; what a G5 has as /pci, /ht and /pci@0,f0000000 with Apple's own bridges
@@ -223,7 +234,9 @@
 #     number and pin, in place of skiboot's by pin alone
 #   display@<device>, pci<vendor>,<device>@<device>  a device: reg, assigned-addresses (its BARs as placed, its
 #     ROM's last and closed; one in I/O space is left out, a PHB3 has none), compatible, vendor-id, device-id, revision-id, class-code,
-#     subsystem-vendor-id, subsystem-id, interrupts (the pin). The display the console is on has AAPL,boot-display
+#     subsystem-vendor-id, subsystem-id, interrupts (the pin). A device has
+#     AAPL,slot-name, where it sits (patches/powernv/0240): the end of the FDT's ibm,loc-code as IBM labels a slot,
+#     P1-C6, or the whole of one of another form. The display the console is on has AAPL,boot-display
 #     (IONDRVFramebuffer, IOBootFramebuffer); 1002:4e44 also has the Mac card's VRAM,totalsize, model, ATY,Rom#,
 #     ATY,Card#, ATY,Fcode. An Ethernet card (class 0200xx) has the empty built-in: IONetworkingFamily's IOBuiltin,
 #     from which configd makes IOPlatformUUID
