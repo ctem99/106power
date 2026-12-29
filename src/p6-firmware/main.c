@@ -290,6 +290,45 @@ static void exc_install(void)
 	cache_sync(EXC_COPY_START, len);
 }
 
+/* --- where OPAL is --- */
+
+/*
+ * r8 and r9 hold OPAL's base and entry when skiboot or the kernel's own loader (kexec -s) starts the layer. The
+ * kexec of a petitboot of 2017 loads by kexec -l alone and leaves in them what Linux had there (kexec-lite
+ * 2d3dbf7 kexec_trampoline.S, "Kernel calling convention": r3, r4 and r5). The tree has both in /ibm,opal
+ * (skiboot core/opal.c add_opal_node), and what it says holds.
+ */
+static void opal_by_tree(const void *fdt, uint64_t *base, uint64_t *entry)
+{
+	const struct fdt_hdr *h = fdt;
+	const uint8_t *p = (const uint8_t *)fdt + h->off_dt_struct;
+	const uint8_t *end = p + h->size_dt_struct;
+	const char *strs = (const char *)fdt + h->off_dt_strings;
+	uint64_t b = 0, e = 0;
+
+	while (p < end) {
+		uint32_t tok = be32(p), plen;
+
+		p += 4;
+		if (tok == 1) {
+			p += (str_len((const char *)p) + 4) & ~3UL;
+		} else if (tok == 3) {
+			plen = be32(p);
+			if (plen == 8 && str_eq(strs + be32(p + 4), "opal-base-address"))
+				b = be64(p + 8);
+			if (plen == 8 && str_eq(strs + be32(p + 4), "opal-entry-address"))
+				e = be64(p + 8);
+			p += 8 + ((plen + 3) & ~3U);
+		} else if (tok != 2 && tok != 4) {
+			break;
+		}
+	}
+	if (b && e) {
+		*base = b;
+		*entry = e;
+	}
+}
+
 /* --- the threads kexec may have left waiting --- */
 
 /* the threads of a cpu node are its ibm,ppc-interrupt-server#s (skiboot core/cpu.c lines 1351-1361) */
@@ -850,6 +889,9 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry, uint64_t here)
 	uint64_t msr = mfmsr();
 	unsigned int i;
 
+	/* before the first line: without OPAL there is no console to say anything on */
+	if (fdt && h->magic == 0xd00dfeed)
+		opal_by_tree(fdt, &opal_base, &opal_entry);
 	p6_opal_base = opal_base;
 	p6_opal_entry = opal_entry;
 
