@@ -13,6 +13,7 @@ enum flag_kind : u64 {
     flags_add,            // result = a + operand + carry; the carry that went in is bit 0 of flag_bits
     flags_sub,            // result = a - operand - borrow; the borrow that went in is bit 0 of flag_bits. C is 1 without a borrow
     flags_result,         // N and Z by the result; C and V are 0
+    flags_floats,         // of a compare of two floating-point numbers, whose bits are result and operand
 };
 enum flag_place : u64 { at_v = 28, at_c = 29, at_z = 30, at_n = 31 };      // ARM C5.2, NZCV
 
@@ -26,7 +27,7 @@ struct state {
     u64 exclusive;        // what a load exclusive has marked: address | log2 of the bytes + 1, from bit 56 on; 0: nothing. The
                           // reservation is the host's; it says nothing of the address and size (Power ISA 2.07B, stdcx.)
     u64 tpidr, tpidrro;   // the thread's own registers, the second for reading only
-    u64 fpcr, fpsr;
+    u64 fpcr, fpsr;       // exact.h says what of FPSR lies elsewhere
     u64 dit, ssbs;        // PSTATE's bits, at their places; nothing here depends on them
     u64 pad;
     alignas(16) u64 v[32][2];                 // the low half first
@@ -39,7 +40,7 @@ static_assert(__builtin_offsetof(state, lookup) == __builtin_offsetof(p18::state
 static_assert(sizeof(state) == 0x40 + 45 * 8 + 8 + 512 && __builtin_offsetof(state, v) % 16 == 0);
 
 // Exceptions, as p18_arm64_trap gets them: what an arm64 Linux makes a signal of.
-enum class trap : u64 { undefined, breakpoint, alignment };
+enum class trap : u64 { undefined, breakpoint, alignment, floating };         // floating: `number` has the flags, at their places in FPSR
 
 extern "C" {
 // Routines (routines.cpp)

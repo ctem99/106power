@@ -60,11 +60,6 @@ public:
     llvm::Value *xmm(u32 n);
     void set_xmm(u32 n, llvm::Value *v);
 
-    // An instruction of the host that answers in a field of CR, the bits of which are given as {i1, i1, i1, i1}; `raises`:
-    // it may raise flags in FPSCR.
-    static llvm::CallInst *compared(llvm::IRBuilder<> &ir, const std::string &name, u32 field, bool raises, llvm::Value *a,
-                                    llvm::Value *b);
-
 private:
     enum shape { one_double, two_doubles, four_floats, shapes };
     struct place {                                       // a word of a value, counted from the left

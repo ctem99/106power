@@ -7,8 +7,9 @@ namespace p18::arm64 {
 using llvm::Value;
 
 using lift_function = outcome (*)(frame &, const insn &);
-static const lift_function lifts[families] = {lift_integer, lift_branches, lift_loads, lift_atomics, lift_system};
-static_assert(family_integer == 0 && family_branches == 1 && family_loads == 2 && family_atomics == 3 && family_system == 4);
+static const lift_function lifts[families] = {lift_integer, lift_branches, lift_loads, lift_atomics, lift_system, lift_structures, lift_floats, lift_vectors};
+static_assert(family_integer == 0 && family_branches == 1 && family_loads == 2 && family_atomics == 3 && family_system == 4 && family_structures == 5 &&
+              family_floats == 6 && family_vectors == 7);
 
 // slots and the state block
 
@@ -29,6 +30,7 @@ void frame::make_slots() {
             slot[n] = ir.CreateAlloca(n < slot_v ? ir.getInt64Ty() : xmm_type);
     for (llvm::AllocaInst *&f : one_flag)
         f = ir.CreateAlloca(ir.getInt1Ty());
+    ordinary = ir.CreateAlloca(ir.getInt1Ty());
     for (llvm::AllocaInst **f : {&less, &less_equal, &higher})
         *f = ir.CreateAlloca(ir.getInt1Ty());
     of_flags.assign(one_flag, one_flag + 4);
@@ -44,7 +46,12 @@ void frame::fill() {
     for (u32 f = 0; f < 4; f++)
         ir.CreateStore(ir.CreateTrunc(ir.CreateLShr(flags, at_v + f), ir.getInt1Ty()), one_flag[f]);
     derive_flags();
+    look_at_mode();
     reload();
+}
+
+void frame::look_at_mode() {
+    ir.CreateStore(ir.CreateICmpEQ(ir.CreateAnd(field(offsetof(state, fpcr), ir.getInt64Ty()), number(64, fpcr_unusual)), number(64, 0)), ordinary);
 }
 
 frame::frame(llvm::Module &m, const options &o, const std::string &name, const code &c, u64 entry)
@@ -66,10 +73,22 @@ bool frame::lift_instruction(u32 *family) {
         trap(arm64::trap::undefined);
         return true;
     }
-    if (opt.first)
-        opt.first(*this, i);
     *family = i.family;
-    return opt.lifted >> i.family & 1 && lifts[i.family] && lifts[i.family](*this, i) == outcome::translated;
+    if (!(opt.lifted >> i.family & 1) || !lifts[i.family])
+        return false;
+    if (blocks.count(pc))                                // several ways may lead here
+        facts = {};
+    if (by_mode(i) && !opt.only_search) {
+        run();
+        return true;
+    }
+    return lift_one(i);
+}
+
+bool frame::lift_one(const insn &i) {
+    if (opt.first && !careful)
+        opt.first(*this, i);
+    return lifts[i.family](*this, i) == outcome::translated;
 }
 
 bool frame::before(u64 at, u64 *from, insn *i) const {
@@ -205,6 +224,19 @@ void frame::set_flags_sub(Value *a, Value *b, Value *result, Value *borrow) {
     set_record(flags_sub, result->getType()->getIntegerBitWidth(), result, b, borrow ? ir.CreateZExt(borrow, ir.getInt64Ty()) : number(64, 0));
 }
 
+// N, Z, C and V are less, equal, not less and unordered (ARM, shared pseudocode function FPCompare).
+void frame::set_flags_floats(llvm::CallInst *cr, Value *a, Value *b, u32 bits) {
+    Value *lt = ir.CreateExtractValue(cr, 0), *gt = ir.CreateExtractValue(cr, 1), *eq = ir.CreateExtractValue(cr, 2), *none = ir.CreateExtractValue(cr, 3);
+    ir.CreateStore(lt, one_flag[u32(flag::n)]);
+    ir.CreateStore(eq, one_flag[u32(flag::z)]);
+    ir.CreateStore(ir.CreateNot(lt), one_flag[u32(flag::c)]);
+    ir.CreateStore(none, one_flag[u32(flag::v)]);
+    ir.CreateStore(ir.CreateNot(ir.CreateOr(gt, eq)), less);
+    ir.CreateStore(ir.CreateNot(gt), less_equal);
+    ir.CreateStore(ir.CreateNot(ir.CreateOr(lt, eq)), higher);
+    set_record(flags_floats, bits, a, b, nullptr);
+}
+
 Value *frame::flag_word() {
     Value *word = number(64, 0);
     for (u32 f = 0; f < 4; f++)
@@ -234,6 +266,29 @@ void frame::set_flags_if(Value *when, Value *a, Value *b, bool add, u32 other) {
     for (auto [at, plain] : all)
         ir.CreateStore(ir.CreateSelect(when, ir.CreateLoad(ir.getInt1Ty(), at), ir.getInt1(plain)), at);
     set_record(flags_plain, 0, nullptr, nullptr, flag_word());
+}
+
+// vector registers
+
+Value *frame::lowest(Value *v) {
+    const u32 bits = v->getType()->getScalarSizeInBits(), n = 128 / bits;
+    std::vector<int> mask(n, int(n));
+    mask[0] = 0;
+    return shuffle(as(v, ir.getIntNTy(bits)), nothing(bits), mask);
+}
+
+Value *frame::exact_vector(const exact::request &r) {
+    exact_number(r);
+    Value *now = slot_from_state(slot_v + r.rd);
+    set_v(r.rd, now);
+    return now;
+}
+
+// SAT of the host's VSCR is QC (exact.h): bytes of all ones added to themselves saturate.
+void frame::raise_saturation(Value *mask) {
+    llvm::FunctionType *t = llvm::FunctionType::get(xmm_type, {xmm_type}, false);
+    llvm::CallInst *c = ir.CreateCall(t, llvm::InlineAsm::get(t, "vaddubs $0,$1,$1", "=v,v", true), {as_xmm(mask)});
+    c->setDoesNotThrow();
 }
 
 // accesses

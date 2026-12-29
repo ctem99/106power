@@ -323,6 +323,24 @@ Value *region_frame::shuffle(Value *a, Value *b, llvm::ArrayRef<int> mask) {
     return ir.CreateShuffleVector(a, b, turned);
 }
 
+// All four bits are named, since it writes them all. One that raises flags in FPSCR stays where it is: before an access that
+// faults they would be up too early.
+llvm::CallInst *region_frame::compared(llvm::IRBuilder<> &ir, const std::string &name, u32 field, bool raises, Value *a, Value *b) {
+    const std::string cr = "cr" + std::to_string(field), wa = a->getType()->isVectorTy() ? ",^wa" : ",^ws";
+    const std::string text = name + std::to_string(field) + ",${4:x}" + (b ? ",${5:x}" : "");
+    const std::string constraints = "={" + cr + "lt},={" + cr + "gt},={" + cr + "eq},={" + cr + "un}" + wa + (b ? wa : "");
+    llvm::Type *bit = ir.getInt1Ty(), *bits = llvm::StructType::get(bit, bit, bit, bit);
+    llvm::SmallVector<Value *, 2> operands{a};
+    if (b)
+        operands.push_back(b);
+    auto *type = llvm::FunctionType::get(bits, llvm::SmallVector<llvm::Type *, 2>(operands.size(), a->getType()), false);
+    llvm::CallInst *c = ir.CreateCall(type, llvm::InlineAsm::get(type, text, constraints, raises), operands);
+    if (!raises)
+        c->setDoesNotAccessMemory();
+    c->addFnAttr(llvm::Attribute::NoUnwind);
+    c->addFnAttr(llvm::Attribute::WillReturn);
+    return c;
+}
 
 // control
 

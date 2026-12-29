@@ -131,6 +131,7 @@ void shift_by(u32 w, bool left, insn &i) {
 bool list_of_structures(u32 w, insn &i) {
     i.rd = u8(field(w, 4, 0)), i.rn = u8(field(w, 9, 5));
     i.lane = u8(8u << field(w, 11, 10));
+    i.vector = 1;
     const bool post = i.layout == layout_asisdlsep || i.layout == layout_asisdlsop;
     u32 bytes;
     if (i.layout == layout_asisdlse || i.layout == layout_asisdlsep) {
