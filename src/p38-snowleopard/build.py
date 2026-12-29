@@ -129,6 +129,19 @@ done
 tool=$1; shift
 if [ -n "$find" ]; then command -v "$tool"; else exec "$tool" "$@"; fi
 """, 0o755)
+    # probes need the linker to write a table for the guest's DTrace, which only Apple's own linker with the target's libdtrace does:
+    # a provider's header gives each probe as nothing, so the libraries made here have no probes of their own
+    write(WORK + "/bin/dtrace", """#!/usr/bin/env python3
+import re, sys
+out, source = sys.argv[sys.argv.index("-o") + 1], sys.argv[sys.argv.index("-s") + 1]
+text = re.sub(r"/\\*.*?\\*/", "", open(source).read(), flags=re.S)
+with open(out, "w") as f:
+    for provider, body in re.findall(r"provider\\s+(\\w+)\\s*\\{(.*?)\\};", text, re.S):
+        for probe, arguments in re.findall(r"probe\\s+(\\w+)\\s*\\((.*?)\\)", body, re.S):
+            name = (provider + "_" + probe.replace("__", "_")).upper()
+            count = len(arguments.split(",")) if arguments.strip() else 0
+            f.write("#define %s(%s) do { } while (0)\\n#define %s_ENABLED() (0)\\n" % (name, ", ".join("a%d" % i for i in range(count)), name))
+""", 0o755)
     # the order of members in an archive does not matter to today's linkers; each file is named to tsort beside itself
     write(WORK + "/bin/lorder", "#!/bin/bash\nfor f; do echo \"$f $f\"; done\n", 0o755)
     # nobody is root here; the disk's owner and group are given where the files go onto it

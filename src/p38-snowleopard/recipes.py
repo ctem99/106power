@@ -132,7 +132,7 @@ def libc(p):
         shutil.rmtree(p.obj + "/Frameworks", ignore_errors=True)
         build.run([p.src + "/patchHeaders", p.root + system + "/PrivateHeaders", changed + "/Versions/B"], p.log, cwd=p.src)
         os.symlink("Versions/B/PrivateHeaders", changed + "/PrivateHeaders")
-    p.make(p.src, ["libc.a"])
+    p.make(p.src, ["libc.a"], OBJSUFFIX="So")
     for name in ("libc.a", "libc-dyld.a"):
         build.install(p.obj + "/" + name, p.archives + "/" + name.replace("libc.a", "libc-partial.a"))
     p.say("libc-partial.a, libc-dyld.a")
@@ -155,14 +155,82 @@ def keymgr(p):
     p.archive("libkeymgr.a", objects)
 
 
+def version(p, name):
+    """The file with a library's version that Apple's builds add to it."""
+    path = p.obj + "/made/%s_version.c" % name
+    build.write(path, 'const char __%s_version[] = "@(#) %s";\n' % (name, p.project))
+    return path
+
+
+def libm(p):
+    """The mathematics, and libmathCommon, which holds what 32-bit and 64-bit long doubles have in common."""
+    if p.arch != "ppc64":
+        raise build.Failed("only ppc64 is written down so far")
+    t = p.target("Libm.a")
+    sources = [(path, own) for path, own, _ in t.sources if "/PowerPC/" in path or path.endswith("version_info.c")]
+    p.archive("libm.a", p.compile(sources, p.flags(t) + ["-I" + p.src + "/Source/PowerPC", "-I" + p.src + "/Source"]))
+    t = p.target("libmathCommon.o")
+    sources = [(path, own) for path, own, _ in t.sources if "/PowerPC/" in path]
+    objects = p.compile(sources, p.flags(t) + ["-I" + p.src + "/Source/PowerPC", "-I" + p.src + "/Source"], "common")
+    p.link("/usr/lib/system/libmathCommon.A.dylib", ["-dylib", "-macosx_version_min", "10.6", "-compatibility_version", "1", "-current_version", "315",
+           "-install_name", "/usr/lib/system/libmathCommon.A.dylib", "-umbrella", "System",
+           "-exported_symbols_list", p.src + "/Exports/libmathCommonPowerPC.exp"] + objects)
+    p.into_root("/usr/lib/system/libmathCommon.A.dylib")
+
+
+def libinfo(p):
+    ds = build.SOURCE + "/DirectoryService-621.12/Server/"
+    private, objects = "-I" + p.root + SYSTEM, []
+    common = ["-Os", "-D__DARWIN_NON_CANCELABLE=1", private] + ["-I%s/%s.subproj" % (p.src, d) for d in ("gen", "dns", "lookup", "membership", "rpc", "nis", "netinfo")]
+    for folder, more in (("dns", []), ("gen", ["-DINET6=1"]), ("lookup", ["-D__MigTypeCheck=1", "-DCONFIG_MAC", "-DDS_AVAILABLE", "-DSYNTH_ROOTFS"]),
+                         ("membership", ["-D__MigTypeCheck=1", "-DDS_AVAILABLE"]), ("netinfo", []), ("nis", []), ("rpc", []), ("util", ["-DINET6=1"])):
+        text = open("%s/%s.subproj/Makefile" % (p.src, folder)).read().replace("\\\n", " ")
+        files = [f for line in re.findall(r"^CFILES\s*\+?=(.*)$", text, re.M) for f in line.split() if re.match(r"\w+\.c$", f)]
+        objects += p.compile(["%s.subproj/%s" % (folder, f) for f in files], ["-I%s/%s.subproj" % (p.src, folder), "-I" + p.obj + "/made"] + common + more)
+    made = p.mig(ds + "DSlibinfoMIG.defs") + p.mig(ds + "DSlibinfoMIGAsyncReply.defs", ("Server",)) + p.mig(ds + "DSmemberdMIG.defs")
+    p.archive("libinfo.a", objects + p.compile(made + [version(p, "Libinfo")], ["-D__MigTypeCheck=1", "-I" + p.obj + "/made", "-I" + ds] + common))
+
+
+def few(archive, sources, flags=()):
+    """A static library of a few files."""
+    def recipe(p):
+        name = os.path.splitext(archive)[0][3:]
+        p.archive(archive, p.compile(list(sources) + [version(p, name)], ["-Os", "-I" + p.src, "-I" + p.root + SYSTEM] + list(flags)))
+    return recipe
+
+
+def dnsinfo(p):
+    t = p.target("DNSConfiguration", {"ARCHS": p.arch})
+    sources = [(s, own) for s, own, _ in t.sources if s.endswith(".c")] + [(s, []) for s in p.mig("dnsinfo/shared_dns_info.defs", flags=["-DLIBDNSINFO"])]
+    p.archive("libdnsinfo.a", p.compile(sources, p.flags(t) + ["-I" + p.src + "/dnsinfo", "-I" + p.root + SYSTEM]))
+
+
+def dyldapis(p):
+    t = p.target("libdyld")
+    objects = p.built(t, ["-I" + p.root + SYSTEM, "-I" + p.root + "/usr/local/include"], ["version.c$"])
+    p.archive("libdyldapis.a", objects + p.compile([version(p, "dyld")]))
+
+
 PARTS = {
     "xnu": ("xnu-1504.15.3", headers_xnu),
     "headers": ("libclosure-38", headers),
     "libsyscall": ("xnu-1504.15.3", libsyscall),
     "libc": ("Libc-594.9.5", libc),
+    "libdispatch": ("libdispatch-84.5.5", xcode_archive("libdispatch", "libdispatch.a")),
     "libnotify": ("Libnotify-54.3", xcode_archive("libnotify", "libnotify.a")),
     "liblaunch": ("launchd-329.3.3", xcode_archive("liblaunch", "liblaunch.a", headers=False)),
     "keymgr": ("keymgr-22", keymgr),
     "commoncrypto": ("CommonCrypto-36064", xcode_archive("commonCrypto", "libcommonCrypto.a", leave=["AESedp/Intel", "sha1edpLittle"], headers=False)),
-    "libdispatch": ("libdispatch-84.5.5", xcode_archive("libdispatch", "libdispatch.a")),
+    "libclosure": ("libclosure-38", few("libclosure.a", ["runtime.c", "data.c"])),
+    "copyfile": ("copyfile-66.1", few("libcopyfile.a", ["copyfile.c"], ["-D__DARWIN_NOW_CANCELABLE=1"])),
+    "removefile": ("removefile-17", few("libremovefile.a", ["removefile.c", "removefile_random.c", "removefile_sunlink.c",
+                                        "removefile_rename_unlink.c", "removefile_tree_walker.c"], ["-D__DARWIN_NON_CANCELABLE=1"])),
+    "unc": ("UserNotification-22", few("libunc.a", ["Libunc/UNCUserNotification.c"])),
+    "macho": ("cctools-750", few("libmacho.a", ["libmacho/%s.c" % n for n in ("arch getsecbyname getsegbyname get_end swap hppa_swap i386_swap "
+              "m68k_swap sparc_swap ppc_swap i860_swap m88k_swap").split()], ["-I%s/include" % (build.SOURCE + "/cctools-750"), "-D__DYNAMIC__"])),
+    "dns_sd": ("mDNSResponder-258.21", xcode_archive("libdns_sd", "libdns_sd.a", "mDNSMacOSX", headers=False)),
+    "dnsinfo": ("configd-293.8", dnsinfo),
+    "libinfo": ("Libinfo-330.10", libinfo),
+    "dyldapis": ("dyld-132.13", dyldapis),
+    "libm": ("Libm-315", libm),
 }
