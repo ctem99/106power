@@ -10,6 +10,7 @@
 #include <IOKit/IOMapper.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -157,6 +158,7 @@ public:
     virtual bool start(IOService *provider);
     virtual void stop(IOService *provider);
     virtual void free(void);
+    virtual IOReturn registerWithPolicyMaker(IOService *policyMaker);
     virtual void systemWillShutdown(IOOptionBits specifier);
 
     virtual bool createWorkLoop(void);

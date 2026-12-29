@@ -1341,6 +1341,18 @@ IOReturn org_106power_PowerNVBCM5719::shutDown(OSObject *owner, void *, void *, 
     return kIOReturnSuccess;
 }
 
+/* only a driver in the power plane is told of a shutdown, and the family takes one out that has no power states. There must be two
+   (xnu's IOService::registerPowerDriver); both are the same here, on */
+IOReturn org_106power_PowerNVBCM5719::registerWithPolicyMaker(IOService *policyMaker)
+{
+    static IOPMPowerState on[2] = {
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+
+    return policyMaker->registerPowerDriver(this, on, 2);
+}
+
 /* the chip must not write to the memory of what comes next, and its firmware is told that the driver goes */
 void org_106power_PowerNVBCM5719::systemWillShutdown(IOOptionBits specifier)
 {
