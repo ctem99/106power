@@ -26,7 +26,7 @@
  *
  * How a request goes. Any thread hands one in (doAsyncReadWrite). It joins the volume's queue and, while one of the volume's 64 slots is
  * free, goes on to the adapter from that same thread; so many processors start requests at once, on 15 volumes 960 of them, within the
- * 1000 the adapter takes (C 143). The adapter writes the number of a request that is done into one answer queue in memory and interrupts,
+ * 1000 the adapter takes (C 143); for one volume IBM's tools allow 128 and more (iprutils 2d546786d0c1, iprlib.c 9644-9655). The adapter writes the number of a request that is done into one answer queue in memory and interrupts,
  * by message where that works, else by the line. The driver's work loop takes the answers. One queue is enough here: the
  * volumes are disks, and all of them together make some thousand answers a second.
  *
@@ -227,6 +227,8 @@ static Verdict judge(UInt32 code)
         return START;
     case CODE_RESET_REQUIRED:
         return RESET;
+    case CODE_DEVICE_STATUS:            /* with SCSI's status in the last byte: BUSY, TASK SET FULL */
+        return (code & 0xff) == 0x08 || (code & 0xff) == 0x28 ? LATER : AGAIN;
     }
     switch (code >> 24) {               /* the sense key */
     case 0: case 1:
