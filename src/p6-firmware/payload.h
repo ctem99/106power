@@ -12,6 +12,7 @@
 #define OPAL_CONSOLE_WRITE	1	/* doc/opal-api/opal-console-read-write-1-2.rst line 10 */
 #define OPAL_CONSOLE_READ	2	/* R/tools/ibmpower/skiboot/include/opal-api.h line 51 */
 #define OPAL_CEC_POWER_DOWN	5	/* R/tools/ibmpower/skiboot/include/opal-api.h line 54 */
+#define OPAL_POLL_EVENTS	10	/* the same, line 59 */
 #define OPAL_START_CPU		41	/* the same, line 90 */
 #define OPAL_QUERY_CPU_STATUS	42	/* the same, line 91 */
 #define OPAL_RETURN_CPU		69	/* the same, line 118 */
@@ -152,8 +153,8 @@ name:						\
 #endif /* __ASSEMBLER__ && __powerpc64__ */
 
 /*
- * The entry table of OpenBIOS for PowerNV (build/openbios-mini/patches/powernv/0001 and, for version 4,
- * 0110: arch/ppc/powernv/powernv.h): at the image base + 0x10, big-endian. OpenBIOS sets magic and version;
+ * The entry table of OpenBIOS for PowerNV (build/openbios-mini/patches/powernv/0001 and, for version 5,
+ * 0260: arch/ppc/powernv/powernv.h): at the image base + 0x10, big-endian. OpenBIOS sets magic and version;
  * the payload fills the rest, with the address of its own list of reserved ranges, before it enters the image in 32-bit big-endian mode with MSR[HV] set. The console hooks are
  * 32-bit SysV-ABI functions int f(char *buf, int len) returning the bytes moved, 0 for none now, a
  * negative value on an error; opal_call is int f(const uint64_t args[7], uint32_t token), any OPAL call.
@@ -161,7 +162,7 @@ name:						\
  */
 #define OFW_TABLE_OFFSET	0x10
 #define OFW_TABLE_MAGIC		0x504e4f46	/* "PNOF" */
-#define OFW_TABLE_VERSION	4
+#define OFW_TABLE_VERSION	5
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -183,9 +184,9 @@ struct ofw_table {
 	uint32_t timebase_freq;		/* 0x30 Hz, 0: OpenBIOS's default */
 	uint32_t nr_reserved;		/* 0x34 */
 	uint32_t reserved;		/* 0x38 address of the list of reserved ranges, in the payload's memory */
-	uint32_t pad2;			/* 0x3c */
+	uint32_t kept;			/* 0x3c address of the text kept over a restart (kept.h), 0: none */
 	uint32_t opal_call;		/* 0x40 */
-	uint32_t pad;			/* 0x44 */
+	uint32_t kept_size;		/* 0x44 */
 };
 
 _Static_assert(sizeof(struct ofw_table) == 0x48, "entry table size");
