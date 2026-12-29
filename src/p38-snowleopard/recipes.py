@@ -81,14 +81,15 @@ def headers(p):
 def libsyscall(p):
     """The system calls and Mach's messages; the list of calls is made of the kernel's syscalls.master (BSDmakefile there)."""
     folder, made = p.src + "/libsyscall", p.obj + "/sys"
-    if not os.path.exists(made + "/Makefile.inc"):
-        os.makedirs(made, exist_ok=True)
-        # the stubs with two underscores stay inside libSystem
-        for h in ("ppc/mode_independent_asm.h", "i386/asm_help.h"):
-            text = open(p.root + "/usr/include/architecture/" + h).read()
-            build.write(p.obj + "/include/architecture/" + h, re.sub(r"^(\s*)\.globl", r"\1.private_extern", text, flags=re.M))
-        build.run(["/usr/bin/perl", folder + "/create-syscalls.pl", p.src + "/bsd/kern/syscalls.master", folder + "/custom", made],
-                  p.log, env=build.environment(MAKEFILEPATH=build.WORK + "/mk", OBJROOT=p.obj))
+    shutil.rmtree(made + ".new", ignore_errors=True)
+    os.makedirs(made + ".new")
+    # the stubs with two underscores stay inside libSystem
+    for h in ("ppc/mode_independent_asm.h", "i386/asm_help.h"):
+        text = open(p.root + "/usr/include/architecture/" + h).read()
+        build.write(p.obj + "/include/architecture/" + h, text.replace(".globl", ".private_extern"))
+    build.run(["/usr/bin/perl", folder + "/create-syscalls.pl", p.src + "/bsd/kern/syscalls.master", folder + "/custom", made + ".new"],
+              p.log, env=build.environment(MAKEFILEPATH=build.WORK + "/mk", OBJROOT=p.obj))
+    build.run(["/usr/bin/rsync", "-rc", "--delete", made + ".new/", made + "/"], p.log)      # a stub as before is not assembled again
     os.makedirs(p.root + "/usr/include/servers", exist_ok=True)
     p.make(folder, ["installhdrs"], MIGDEFINES="-DLIBSYSCALL_INTERFACE=1", MAKEOBJDIR=p.obj)
     p.make(folder, ["installhdrs-md"], MAKEOBJDIR=p.obj)
@@ -98,8 +99,39 @@ def libsyscall(p):
     p.say("libsyscall.a")
 
 
+def rune32(p):
+    """Offsets of the locale files, which 32-bit programs wrote. Libc runs a 32-bit program for them, which macOS 27 does not:
+    they are read from what the compiler makes of its table."""
+    if p.arch != "ppc64":
+        return
+    made = p.src + "/locale/rune32.h"
+    build.run(["/bin/cp", p.src + "/locale/FreeBSD/rune.c", p.src + "/locale/rune-fbsd.c"], p.log)
+    build.run(["/usr/bin/patch", p.src + "/locale/rune-fbsd.c", p.src + "/locale/FreeBSD/rune.c.patch"], p.log)
+    build.write(p.obj + "/rune32.c", '#include <runetype.h>\nint entry[] = {sizeof(_RuneEntry), 0};\n')
+    values = {}
+    for name, source in (("entry", p.obj + "/rune32.c"), ("off64", p.src + "/locale/rune-fbsd.c")):
+        asm = p.obj + "/%s.s" % name
+        build.run([build.WORK + "/bin/cc", "-arch", "ppc", "-D_LIBC_NO_FEATURE_VERIFICATION", "-I" + p.src + "/include", "-DRUNEOFF32",
+                   "-S", "-o", asm, source], p.log)
+        table = re.search(r"^_%s:\n((?:\t\.long\t\d+\n)+)" % name, open(asm).read(), re.M)
+        if not table:
+            raise build.Failed("no table in " + asm)
+        values[name] = re.findall(r"\d+", table.group(1))
+    build.write(made, "#define SIZEOF32_RUNEENTRY %s\n#define SIZEOF32_RUNELOCALE %s\nint off32[] = {\n%s};\n"
+                % (values["entry"][0], values["off64"][-1], "".join("\t%s,\n" % v for v in values["off64"])))
+    os.utime(made)      # newer than the file it is made of
+
+
 def libc(p):
+    """Libc with its forms of names for older systems and for cancellation; libc-partial.a lacks only the system calls."""
     p.make(p.src, ["copyhdrs"])
+    rune32(p)
+    p.make(p.src, ["autopatch"])
+    changed, system = p.obj + "/Frameworks/System.framework", "/System/Library/Frameworks/System.framework/Versions/B"
+    if not os.path.exists(changed + "/PrivateHeaders/pthread_machdep.h"):
+        shutil.rmtree(p.obj + "/Frameworks", ignore_errors=True)
+        build.run([p.src + "/patchHeaders", p.root + system + "/PrivateHeaders", changed + "/Versions/B"], p.log, cwd=p.src)
+        os.symlink("Versions/B/PrivateHeaders", changed + "/PrivateHeaders")
     p.make(p.src, ["libc.a"])
     for name in ("libc.a", "libc-dyld.a"):
         build.install(p.obj + "/" + name, p.archives + "/" + name.replace("libc.a", "libc-partial.a"))

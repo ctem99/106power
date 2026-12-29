@@ -50,7 +50,7 @@ class Failed(Exception):
 def run(command, log=None, **kw):
     kw.setdefault("env", environment())
     r = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
-    if log:
+    if log and os.path.isdir(os.path.dirname(log)):
         with open(log, "ab") as f:
             f.write(("$ " + " ".join(command) + "\n").encode() + r.stdout)
     if r.returncode:
@@ -136,15 +136,23 @@ if [ -n "$find" ]; then command -v "$tool"; else exec "$tool" "$@"; fi
 args=() skip=
 for a; do
   [ -z "$skip" ] || { skip=; continue; }
-  case $a in -o | -g) skip=1 ;; *) args+=("$a") ;; esac
+  case $a in -o | -g) skip=1 ;; 444) args+=(644) ;; *) args+=("$a") ;; esac      # makefiles edit installed headers
 done
 exec /usr/bin/install "${args[@]}"
 """, 0o755)
     write(WORK + "/bin/unifdef", "#!/bin/bash\nexec %s/usr/bin/unifdef \"$@\"\n" % xnu, 0o755)
-    for name in ("lex", "yacc", "m4", "gm4", "flex"):
+    for name in ("lex", "yacc", "m4", "gm4", "flex", "tsort"):
         if os.path.exists(xnu + "/usr/bin/" + name):
             write(WORK + "/bin/" + name, "#!/bin/bash\nexec %s/usr/bin/%s \"$@\"\n" % (xnu, name), 0o755)
-    for name in ("libtool", "ranlib", "ar", "nm", "strip"):
+    # ar starts a ranlib of its own from /usr/bin, macOS 27's, which knows no PowerPC; libtool makes archive and list in one
+    write(WORK + "/bin/ar", """#!/bin/bash
+case $1 in
+  cq | cru | rc | cr | rcs) a=$2; shift 2; exec %s/bin/libtool -static -o "$a" "$@" ;;
+esac
+exec arch -x86_64 %s/usr/bin/ar "$@"
+""" % (WORK, tools), 0o755)
+    write(WORK + "/bin/ranlib", "#!/bin/bash\nexit 0\n", 0o755)
+    for name in ("libtool", "nm", "strip"):
         if os.path.exists(tools + "/usr/bin/" + name):
             write(WORK + "/bin/" + name, "#!/bin/bash\nexec arch -x86_64 %s/usr/bin/%s \"$@\"\n" % (tools, name), 0o755)
     root = WORK + "/root"
@@ -387,7 +395,14 @@ class Part:
         os.makedirs(given["SYMROOT"], exist_ok=True)
         e = environment(**{k: v for k, v in given.items()})
         run([WORK + "/tools/usr/bin/bsdmake", "-m", WORK + "/mk", "-m", WORK + "/tools/usr/share/mk", "-j", str(self.jobs)]
-            + (["-k"] if self.keep else []) + ["-f", "Makefile"] + list(goals), self.log, cwd=folder, env=e)
+            + (["-k"] if self.keep else []) + ["-f", "Makefile"] + list(goals), self.obj + "/make.txt", cwd=folder, env=e)
+        said = open(self.obj + "/make.txt", errors="replace").read()
+        with open(self.log, "a") as f:
+            f.write(said)
+        os.remove(self.obj + "/make.txt")
+        if "*** Error code" in said:      # with -k bsdmake ends with 0 all the same
+            raise Failed("bsdmake %s (%s)\n    %s" % (" ".join(goals), self.log, "\n    ".join(
+                [x for x in said.split("\n") if re.search(r"error|rror:|undefined|No such", x)][:40])))
 
 
 CPU = {"ppc64": 0x01000012, "ppc": 18}
