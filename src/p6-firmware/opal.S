@@ -45,3 +45,5 @@ OPAL_CALL(opal_query_cpu_status, OPAL_QUERY_CPU_STATUS)
 OPAL_CALL(opal_start_cpu, OPAL_START_CPU)
 /* long opal_reinit_cpus(uint64_t flags) */
 OPAL_CALL(opal_reinit_cpus, OPAL_REINIT_CPUS)
+/* long opal_poll_events(uint64_t *events) */
+OPAL_CALL(opal_poll_events, OPAL_POLL_EVENTS)

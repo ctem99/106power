@@ -81,6 +81,7 @@ struct fdt_info {
 	const uint8_t *rsv;			/* the root's reserved-ranges */
 	uint32_t rsv_len;
 	uint32_t timebase;
+	struct ofw_range kept;			/* the text kept over a restart, size 0 for none: the caller's */
 };
 
 /*
@@ -271,14 +272,14 @@ static unsigned int rsv_count(void *fdt, const struct fdt_info *in)
 
 /*
  * The table's values out of the tree; fdt_at is the tree's real address, image_end the end of the layer's
- * own image and lists, which start at 0x20000000. The ranges go to list, room for rsv_count() + 2: the
- * layer's image, skiboot's reserved-ranges, the reservation block without the initrd, and the tree. The
- * caller enters the list's address.
+ * own image and lists, which start at 0x20000000. The ranges go to list, room for rsv_count() + 3: the
+ * layer's image, the text kept over a restart, skiboot's reserved-ranges, the reservation block without the
+ * initrd, and the tree. The caller enters the list's address.
  */
 static void table_fill(struct ofw_table *t, struct ofw_range *list, void *fdt, uint64_t fdt_at,
 		       const struct fdt_info *in, uint64_t image_end)
 {
-	struct rsv_list rsv = { .r = list, .n = 0, .room = rsv_count(fdt, in) + 2 };
+	struct rsv_list rsv = { .r = list, .n = 0, .room = rsv_count(fdt, in) + 3 };
 	const uint8_t *e;
 	unsigned int i;
 
@@ -296,7 +297,11 @@ static void table_fill(struct ofw_table *t, struct ofw_range *list, void *fdt, u
 	t->fdt = fdt_at;
 	t->timebase_freq = in->timebase;
 
+	t->kept = (uint32_t)in->kept.base;
+	t->kept_size = (uint32_t)in->kept.size;
+
 	rsv_add(&rsv, 0x20000000, image_end - 0x20000000);
+	rsv_add(&rsv, in->kept.base, in->kept.size);
 	for (i = 0; in->rsv && i + 16 <= in->rsv_len; i += 16)
 		rsv_add(&rsv, be64(in->rsv + i), be64(in->rsv + i + 8));
 	for (e = (const uint8_t *)rsvmap(fdt); be64(e + 8); e += 16)
