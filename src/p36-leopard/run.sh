@@ -1,8 +1,8 @@
 #!/bin/bash
 # Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
-# with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window.
+# with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window; with --system a build of Mac OS X 10.6.
 #
-#   src/p36-leopard/run.sh [start] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--link <cable>:<end>] [--folder <folder>]
+#   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--link <cable>:<end>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
 #   src/p36-leopard/run.sh types [--folder <folder>]
@@ -31,6 +31,9 @@
 # ssh     a shell in the guest, or one command
 # types   gives the guest's DTrace the types and symbols of the 64-bit kernel that runs. Its disk has those of the kernel it was made
 #         with: after a change of the kernel's structures D scripts would read them at the old places
+# --system  10A96 or 10A190, Apple's PowerPC builds of Mac OS X 10.6, in place of 10.5.8. The 64-bit kernel is used, --kernel is not needed,
+#         --petitboot is not available. The guest's folder is work/p37/<build>/, its disk <build>.qcow2; stop, ssh, types and status accept
+#         --system for the same folder
 # The guest's folder, --folder, is work/p36/leopard/ of the main checkout. In it are
 #   leopard.qcow2   the disk, kept from start to start: what is done in the guest is still there. It is an overlay of
 #                   src/p36-leopard/disk.sh's image, which must stay. For a fresh system move leopard.qcow2 away
@@ -47,6 +50,7 @@
 # each other than the 250 ms after which that kernel stops. Behind them come those set in the guest, sudo nvram boot-args="...",
 # at each start and restart; one of the same name there takes the place of the one from here. With --petitboot they are the set's alone.
 # FAST_INSTALL=<folder>   another QEMU than the project's, work/p16-qemu/<architecture>/install
+# P36_BUNDLE=<file>       bundle of an earlier start, used in place of a new one; set by src/p36-leopard/disk.sh
 # P20_KERNEL=<folder>     where the 64-bit kernel is built: work/p20-xnu/kernel, or kernel-<name> for a worktree, when not given
 # Exits 0 when it is done; 1 when not, or when status finds no guest running; 2 on a usage error. ssh gives the command's status.
 set -euo pipefail
@@ -59,13 +63,14 @@ root=$(cd "$here/../.." && pwd)
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
 login=$main/work/p2-guests/ssh
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
-folder=''
+folder='' system=''
 
 action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() link=() now=''
 case ${1:-} in start | stop | ssh | types | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
     *:--folder) [ $# -ge 2 ] && [ -n "$2" ] || usage; folder=$2; shift ;;
+    *:--system) case ${2:-} in 10A96 | 10A190) system=$2 ;; *) usage ;; esac; shift ;;
     start:--memory) [ $# -ge 2 ] || usage; memory=$2; shift ;;
     start:--processors) [ $# -ge 2 ] || usage; processors=$2; shift ;;
     start:--kernel) [ $# -ge 2 ] || usage; kernel=$2; shift ;;
@@ -90,9 +95,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 bits=''
-[ -z "$petitboot" ] || [ -n "$kernel" ] || kernel=64
+[ -z "$petitboot" ] || [ -z "$system" ] || usage
+[ -z "$petitboot$system" ] || [ -n "$kernel" ] || kernel=64
 [ "$kernel" != 64 ] || bits=64 kernel=''
-[ -z "$petitboot" ] || [ -n "$bits" ] || usage
+[ -z "$petitboot$system" ] || [ -n "$bits" ] || usage
+title='Leopard 10.5.8'
+[ -z "$system" ] || { title="Snow Leopard $system"; folder=${folder:-$main/work/p37/$system}; }
 folder=${folder:-$main/work/p36/leopard$bits${petitboot:+-startup}}
 [ -n "$bits" ] && card=${card:-bochs-display} || card=${card:-ati-radeon-9700}
 [ -n "$bits" ] || { [ "$card" != none ] && [ ${#link[@]} -eq 0 ]; } || usage
@@ -151,7 +159,7 @@ done
 mkdir -p "$folder"
 folder=$(cd "$folder" && pwd -P)
 [ $((${#folder} + 4)) -lt 104 ] || fail "the path of $folder is too long for QEMU's socket"
-disk=$folder/leopard.qcow2 format=qcow2
+disk=$folder/${system:-leopard}.qcow2 format=qcow2
 [ -z "$petitboot" ] || disk=$folder/startup.raw format=raw
 exec 8>> "$folder/lock"
 /usr/bin/lockf -s -t 1 8 || fail "a guest runs from $disk already: $me status, $me stop"
@@ -167,7 +175,10 @@ rm -f "$folder/machine.json" "$folder/qmp"
 net=(-device xio3130-downstream,id=d4,bus=up,addr=3,chassis=4,slot=4 -device e1000-82545em,netdev=n0,bus=d4,addr=0)
 [ -z "$bits" ] || net=(-device e1000e,netdev=n0,bus=pcie.1,addr=0)
 words="-v${bits:+ slto_us=2000000}"      # the limit in microseconds: src/p20-xnu/patches/1315-*
-if [ -z "$petitboot" ] || [ ! -e "$disk" ]; then
+if [ -n "${P36_BUNDLE:-}" ]; then
+  cp "$P36_BUNDLE" "$folder/bundle"
+  layer=$("$here/layer.sh" "$folder/layer.txt" 8>&-) || fail "no firmware"
+elif [ -z "$petitboot" ] || [ ! -e "$disk" ]; then
   # what is built must not hold the lock: 8 is closed for it
   echo "leopard: preparing kernel, drivers and firmware" >&2
   rm -f "$folder/types"
@@ -188,7 +199,7 @@ if [ -z "$petitboot" ] || [ ! -e "$disk" ]; then
   python3 -I "$root/src/p6-firmware/bundle.py" -o "$tmp/bundle" --drivers "$drivers" "$kernel" > "$tmp/bundle.txt" || fail "no bundle"
   mv -f "$tmp/bundle" "$folder/bundle"
   if [ ! -e "$disk" ]; then
-    base=$("$here/disk.sh" ${bits:+--kernel64 "$tmp/kexts" "$folder/types"} 8>&-) || fail "no disk"
+    base=$(P36_BUNDLE=$folder/bundle "$here/disk.sh" ${system:+--system "$system"} ${bits:+--kernel64 "$tmp/kexts" "$folder/types"} 8>&-) || fail "no disk"
     if [ -n "$petitboot" ]; then
       raw=$main/work/p35/$(basename "$base" .qcow2).raw
       [ -e "$raw" ] || "$root/src/p35-startup/disk.sh" "$base" "$raw" 8>&- > /dev/null || fail "no startup disk"
@@ -226,7 +237,7 @@ else
   export P36_ARGS=$words
 fi
 
-python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on POWER8' -M powernv8 -accel tcg -smp "$processors" -m "$memory" \
+python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name "$title on POWER8" -M powernv8 -accel tcg -smp "$processors" -m "$memory" \
   -bios "$lid" "${boot[@]}" -vga none \
   -device x3130-upstream,id=up,bus=pcie.0,addr=0 \
   ${cards[@]+"${cards[@]}"} \
@@ -242,8 +253,9 @@ python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name 'Leopard 10.5.8 on
 
 more=''
 [ "$folder" = "$main/work/p36/leopard" ] || more=" --folder $folder"
+[ -z "$system" ] || [ "$folder" != "$main/work/p37/$system" ] || more=" --system $system"
 cat <<T
-Mac OS X 10.5.8 is starting; its desktop comes in one to three minutes.
+$title is starting; its desktop comes in one to three minutes.
   a shell in it:  $me ssh$more        (port $P36_PORT of this Mac)
   end it:         $me stop$more       or Shut Down in its Apple menu
   its disk:       $disk

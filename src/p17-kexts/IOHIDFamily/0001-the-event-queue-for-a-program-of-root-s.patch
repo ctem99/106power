@@ -1,0 +1,52 @@
+Access to the event queue of IOHIDSystem for a task whose real user is root.
+In the PowerPC builds of 10.6 the event thread of the window server opens IOHIDSystem for the event queue after hidd has created it. The
+open is limited to root. The window server changes its effective user to _windowserver during its start; when hidd was delayed, the
+open came after that change and was refused, and neither keyboard nor mouse had an effect. A task whose real user is root, and which
+can restore that effective user at any time, is now accepted.
+
+--- a/IOHIDSystem/IOHIDUserClient.cpp
++++ b/IOHIDSystem/IOHIDUserClient.cpp
+@@ -31,6 +31,8 @@
+ #include <IOKit/IOLib.h>
+ #include <libkern/c++/OSContainers.h>
+ #include <sys/proc.h>
++#include <sys/kauth.h>
++#include <sys/ucred.h>
+ 
+ #include "IOHIDUserClient.h"
+ #include "IOHIDParameter.h"
+@@ -347,6 +349,24 @@
+ 	return (eventQueue);
+ }
+ 
++extern "C" void * get_bsdtask_info(task_t);
++
++/* True when the real user of the task is root, whatever its effective user. */
++static bool isTaskOfRoot(task_t task)
++{
++    proc_t          process = (proc_t)get_bsdtask_info(task);
++    kauth_cred_t    credential;
++    bool            root;
++
++    if ( !process )
++        return false;
++
++    credential = kauth_cred_proc_ref(process);
++    root = credential->cr_ruid == 0;
++    kauth_cred_unref(&credential);
++    return root;
++}
++
+ bool IOHIDEventSystemUserClient::
+ initWithTask(task_t owningTask, void * /* security_id */, UInt32 /* type */)
+ {
+@@ -355,7 +375,8 @@
+     }
+         
+     if ( IOUserClient::clientHasPrivilege(owningTask, 
+-                kIOClientPrivilegeAdministrator) != kIOReturnSuccess ) {
++                kIOClientPrivilegeAdministrator) != kIOReturnSuccess
++            && !isTaskOfRoot(owningTask) ) {
+         IOLog("%s: Client task not privileged to open IOHIDSystem for mapping memory\n", __PRETTY_FUNCTION__);
+         
+         return false;

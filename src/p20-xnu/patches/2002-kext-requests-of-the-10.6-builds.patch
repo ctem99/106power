@@ -1,0 +1,163 @@
+kext_request in the form of the PowerPC builds of 10.6.
+All requests of the kext tools to the kernel use this call, number 425 of host_priv.defs. The C libraries of 10A96 and 10A190 send
+it without log flags, in 52 bytes instead of 56, and expect the reply without log messages, in 56 bytes instead of 72. xnu-1504 rejects
+the shorter request. 10.5 has no call with this number. The earlier form has a definition of its own and is selected by the size of the
+request.
+
+--- a/libkern/OSKextLib.cpp
++++ b/libkern/OSKextLib.cpp
+@@ -391,7 +391,34 @@
+     return result;
+ }
+ 
++#if defined(__ppc__)
+ /*********************************************************************
++* kext_request() in the form of the PowerPC builds of 10.6: without log
++* flags and without log messages in the reply (mach/host_priv_older.defs).
++*********************************************************************/
++kern_return_t kext_request_older(
++    host_priv_t                             hostPriv,
++    /* in only */  vm_offset_t              requestIn,
++    /* in only */  mach_msg_type_number_t   requestLengthIn,
++    /* out only */ vm_offset_t            * responseOut,
++    /* out only */ mach_msg_type_number_t * responseLengthOut,
++    /* out only */ kern_return_t          * op_result)
++{
++    kern_return_t           result;
++    vm_offset_t             logData       = 0;
++    mach_msg_type_number_t  logDataLength = 0;
++
++    result = kext_request(hostPriv, /* clientLogSpec */ 0,
++        requestIn, requestLengthIn, responseOut, responseLengthOut,
++        &logData, &logDataLength, op_result);
++    if (logData) {
++        vm_map_copy_discard((vm_map_copy_t)logData);
++    }
++    return result;
++}
++#endif
++
++/*********************************************************************
+ * Gets the vm_map for the current kext
+ *********************************************************************/
+ extern vm_offset_t sectPRELINKB;
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -206,6 +206,7 @@
+ ./mach/exc_user.c			standard
+ ./mach/exc_server.c			optional mach_bsd
+ ./mach/host_priv_server.c		standard
++./mach/host_priv_older_server.c		standard
+ ./mach/host_security_server.c		standard
+ ./mach/ledger_server.c			standard
+ ./mach/lock_set_server.c		standard
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -90,6 +90,7 @@
+ #include <mach/mach_port_server.h>
+ #include <mach/mach_host_server.h>
+ #include <mach/host_priv_server.h>
++#include <mach/host_priv_older_server.h>
+ #include <mach/host_security_server.h>
+ #include <mach/clock_server.h>
+ #include <mach/clock_priv_server.h>
+@@ -297,7 +298,32 @@
+ 				head->msgh_size = ipc_kobject_older_replies[i].size;
+ 			return;
+ 		}
++}
++
++#if defined(__ppc__)
++/*
++ *	Routine:	ipc_kobject_older_routine
++ *	Purpose:
++ *		Returns the routine of a call whose request has become longer
++ *		under the same number since the PowerPC builds of 10.6. The
++ *		earlier form is identified by its size. Returns NULL for
++ *		every other message.
++ *	Conditions:
++ *		Nothing locked.
++ */
++static mig_routine_t
++ipc_kobject_older_routine(
++	mach_msg_header_t	*request)
++{
++	const struct mig_subsystem *older =
++		(const struct mig_subsystem *)&host_priv_older_subsystem;
++
++	if (request->msgh_id != older->start ||
++	    request->msgh_size != (mach_msg_size_t)sizeof(__Request__kext_request_older_t))
++		return NULL;
++	return older->routine[0].stub_routine;
+ }
++#endif
+ 
+ /*
+  *	Routine:	ipc_kobject_server
+@@ -379,7 +405,14 @@
+ 	 */
+ 	{
+ 	    if (ptr) {	
+-		(*ptr->routine)(request->ikm_header, reply->ikm_header);
++		mig_routine_t routine = ptr->routine;
++#if defined(__ppc__)
++		mig_routine_t older = ipc_kobject_older_routine(request->ikm_header);
++
++		if (older)	/* the reply is shorter too */
++			routine = older;
++#endif
++		(*routine)(request->ikm_header, reply->ikm_header);
+ 		ipc_kobject_fit_reply(reply, ptr->num, request->ikm_reply_room);
+ 		kernel_task->messages_received++;
+ 	    }
+--- a/osfmk/mach/Makefile
++++ b/osfmk/mach/Makefile
+@@ -68,6 +68,7 @@
+ 
+ 
+ MACH_PRIVATE_DEFS = \
++	host_priv_older.defs \
+ 	mach_notify.defs \
+ 	memory_object.defs \
+ 	memory_object_control.defs \
+@@ -270,6 +271,7 @@
+ 	clock_priv_server.h \
+ 	exc_server.h \
+ 	host_priv_server.h \
++	host_priv_older_server.h \
+ 	host_security_server.h \
+ 	ledger_server.h \
+ 	lock_set_server.h \
+@@ -296,6 +298,7 @@
+ 	clock_priv_server.c \
+ 	exc_server.c \
+ 	host_priv_server.c \
++	host_priv_older_server.c \
+ 	host_security_server.c \
+ 	ledger_server.c \
+ 	lock_set_server.c \
+--- /dev/null
++++ b/osfmk/mach/host_priv_older.defs
+@@ -0,0 +1,22 @@
++/*
++ *	kext_request of host_priv.defs in the form of the C library of the
++ *	PowerPC builds of 10.6 (10A96, 10A190).  The number is the same;
++ *	ipc_kobject_server() selects the routine by the size of the message.
++ */
++
++subsystem
++#if	KERNEL_SERVER
++	  KernelServer
++#endif	/* KERNEL_SERVER */
++	  host_priv_older 425;
++
++#include <mach/std_types.defs>
++#include <mach/mach_types.defs>
++
++routine kext_request_older(
++        host_priv      : host_priv_t;
++    in  request_data   : pointer_t;
++    out response_data  : pointer_t;
++    out op_result      : kern_return_t);
++
++/* vim: set ft=c : */

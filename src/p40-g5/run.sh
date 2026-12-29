@@ -1,7 +1,7 @@
 #!/bin/bash
 # Mac OS X 10.5.8 with the 64-bit kernel of src/p20-xnu on QEMU's Power Mac G5 (PowerMac7,3): two 970FX, 2 GiB, emulated (TCG).
 #
-#   src/p40-g5/run.sh [start] [--args <boot-args>] [--folder <folder>] [--disk <image>] [--gdb <port>]
+#   src/p40-g5/run.sh [start] [--args <boot-args>] [--folder <folder>] [--disk <image>] [--quad] [--window] [--gdb <port>]
 #   src/p40-g5/run.sh shell [--folder <folder>] [<command> ...]
 #   src/p40-g5/run.sh stop [--folder <folder>]
 #
@@ -9,6 +9,8 @@
 #         disk (bootdisk.sh) and starts the machine from it; returns while the guest starts. The root is the Leopard disk, the second one,
 #         an overlay of work/p2-guests/leopard-g5-10.5.8.qcow2, or of --disk.
 #         --args: default "-v -s serial=3 debug=0x8": verbose, single user, console on the first serial line, kprintf there too
+#         --quad: the four cores of two 970MP in place of two 970FX
+#         --window: the screen in a window of this Mac
 #         --gdb: the port of 127.0.0.1 for QEMU's gdb stub (src/p6-gdb/gdb.sh)
 # shell   sends each command to the root shell on the serial line and prints the answers
 # stop    ends QEMU
@@ -26,12 +28,14 @@ root=$(cd "$here/../.." && pwd)
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
 work=$main/work/p40
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
-folder=$work/leopard64 args='-v -s serial=3 debug=0x8' base=$main/work/p2-guests/leopard-g5-10.5.8.qcow2 gdb=''
+folder=$work/leopard64 args='-v -s serial=3 debug=0x8' base=$main/work/p2-guests/leopard-g5-10.5.8.qcow2 gdb='' cpu=970fx cores=2 title='Leopard 10.5.8 on a Power Mac G5' display=none
 
 action=start
 case ${1:-} in start | shell | stop) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
+    start:--quad) cpu=970mp cores=4 title='Leopard 10.5.8 on four 970MP cores'; shift; continue ;;
+    start:--window) display=cocoa; shift; continue ;;
     *:--folder | start:--args | start:--disk | start:--gdb) [ $# -ge 2 ] || usage ;;
     shell:-* | start:* | stop:*) usage ;;
     *) break ;;
@@ -84,7 +88,7 @@ rm -f "$folder/head.img"
 (cd "$root" && git log -1 --format='commit %H'; shasum -a 256 "$kernel" "$drivers/Extensions.mkext" "$bootx/bootx.bootinfo" "$qemu") > "$folder/versions.txt"
 
 rm -f "$folder/serial" "$folder/monitor" "$folder/serial.txt"
-command=("$qemu" -name 'Leopard 10.5.8 on a Power Mac G5' -M mac99,via=pmu -cpu 970fx -smp 2 -m 2048 -accel tcg -display none
+command=("$qemu" -name "$title" -M mac99,via=pmu -cpu "$cpu" -smp "$cores" -m 2048 -accel tcg -display "$display"
   -chardev "socket,id=scca,path=$folder/serial,server=on,wait=off,logfile=$folder/serial.txt" -serial chardev:scca
   -monitor "unix:$folder/monitor,server=on,wait=off"
   -drive "file=${folder//,/,,}/boot.img,format=raw,if=none,id=boot" -device ide-hd,bus=sata.0,drive=boot

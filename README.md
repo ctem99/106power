@@ -64,7 +64,7 @@ drivers, on a FAT partition beside the Mac OS X volume. The kernel's arguments n
 |---|---|---|
 | Trial | xnu-1228.15.4 (Mac OS X 10.5.8), 32-bit, PowerDarwin's build with 6 changes written into the binary (`src/p6-xnu/trialpatch.py`) | Finds what POWER8 requires |
 | 32-bit | xnu-1228.15.4 built from Apple's source (`src/p6-xnu/build.sh`) | Carries the changes for POWER8 in source (`src/p6-xnu/patches`) and still starts on `mac99` |
-| Present | xnu-1504.15.3 (Mac OS X 10.6.8) as a 64-bit PowerPC kernel (`src/p20-xnu/build.sh`) | Runs Leopard without the memory limits of a 32-bit kernel. |
+| Present | xnu-1504.15.3 (Mac OS X 10.6.8) as a 64-bit PowerPC kernel (`src/p20-xnu/build.sh`) | Runs Leopard and Apple's Snow Leopard builds without the memory limits of a 32-bit kernel |
 
 The 6 changes of the trial and of the 32-bit kernel:
 
@@ -119,7 +119,7 @@ State of 29 December 2026. All results come from QEMU. No part has been run on t
 | Changes for POWER8 in the source of xnu | Shown | The kernel built from source with the 6 changes reaches the same prompt on `powernv8`. The same kernel starts PowerDarwin on `mac99` |
 | Programs that use the 32-byte `dcbz` | Shown | The kernel replaces the instruction in memory when the program first executes the page, and clears 32 bytes when the replacement traps. The program's file stays unchanged. Shown in QEMU, not on a real POWER8 |
 | Kernel extensions built on the development Mac | Shown | Load and run in a PowerPC guest |
-| Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches |
+| Snow Leopard kernel, build 10A190 | Shown in part | Starts on `powernv8` and stops where no platform driver matches. The builds run on the 64-bit kernel instead |
 | Strict POWER8 mode of the project's QEMU | Shown | Keeps an old address translation until the correct instruction removes it, and reports instructions that POWER8 executes differently. Raises the interrupt of POWER8 at an instruction that does not accept a single-precision denormal |
 | x86 decoder | Shown | Agrees with LLVM and GNU objdump in 135,911,409 cases, except for listed differences |
 | Translation of x86-64 programs ahead of time | Shown in part | Static Linux programs, among them busybox and bash, give the same output as in QEMU's x86-64 emulation. A second start uses the translation kept on disk. Programs with 8 threads run. Shown in emulation, not on a real POWER8: the order in which its processors see the accesses of others is not shown |
@@ -129,10 +129,12 @@ State of 29 December 2026. All results come from QEMU. No part has been run on t
 | 64-bit kernel | Shown | xnu-1504.15.3 for 64-bit PowerPC runs Leopard's desktop from its disk with 16 GB. Software draws the picture, since Apple's 32-bit graphics drivers do not load in this kernel |
 | Memory of the 64-bit kernel | Shown | On emulated machines with 4 to 128 GiB a program writes and reads back 3 to 6 GiB without an error, also with the memory of a second chip at 32 TiB. Leopard's desktop runs with 1 TiB, most of it unused |
 | Threads of the 64-bit kernel | Shown | Leopard runs on 2 processors with 16 threads in total. System Profiler counts processors, cores and threads separately |
+| Programs in little-endian byte order | Shown | The 64-bit kernel runs each thread of a program in big-endian or little-endian order, and a thread changes its order by itself. A static little-endian program for 64-bit PowerPC runs in Leopard. A static x86-64 program without SSE, translated to POWER8 code, runs there in either order and gives the same output. On the emulated Power Mac G5, whose processor has one order, the kernel refuses the other one with an error. Shown in QEMU, not on a real POWER8 |
 | Machines joined to a cluster | Shown | Two emulated machines on one cable, one of them without a graphics card, find each other without an address set by hand. System Profiler on each lists both with their processors, memory, versions and links, and shows a machine that was switched off as down. Not tried between real machines |
 | File systems of the 64-bit kernel | Shown | Leopard reads and writes HFS+, FAT and NTFS disks, mounts audio CDs, attaches disk images, and mounts Windows shares and WebDAV folders. An NTFS disk is mounted read-only until it is mounted again for writing. The shares came from servers in the guest itself |
 | 64-bit kernel on a Power Mac G5 | Shown on an emulated machine | Leopard's single-user shell runs on two PowerPC 970FX from the installed disk. Apple's drivers of the platform, the interrupt controller, the PCI bridges, the USB ports and the SATA disk are built for 64-bit PowerPC. The desktop does not run on it |
 | PPP on the 64-bit kernel | Shown | Leopard connects over pseudo terminals, and to a second emulated machine over PPPoE, L2TP without IPsec and PPTP with encryption. Neither machine needs a graphics device for it. No modem and no provider was called |
+| Snow Leopard, builds 10A96 and 10A190, on the 64-bit kernel | Shown | Both start from their own disks to the desktop, which accepts input. Software draws the picture |
 | OpenGL driver of the project for the Radeon 9700 | Shown | A 64-bit program draws through Mesa in Leopard on the emulated G5 machine. Not in use on `powernv8` |
 | Programs in the ROM of the R7 430 | Shown | The start of the card and the tables of one mode set, 1024x768, run to their end as a program on the Mac, with no card. A big-endian build writes the same log. The answers of the card are invented where a program waits |
 | Driver for the R7 430 | Shown on a model of the card | In Leopard on the 64-bit kernel the driver starts a model of the card in QEMU from its power-on: the start-up program of the card's own ROM, the memory controller, a mode over DisplayPort. The kernel's text and Leopard's desktop, drawn by software, appear on it. A damaged ROM is refused. Not tried on a real card |
@@ -250,7 +252,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p10-atom` | The programs in the ROM of the Radeon R7 430, run without the card; list of the registers they use |
 | `src/p4-cards` | Start of Leopard with the emulated Radeon 9700 |
 | `src/p4-r7430` | The driver for the Radeon R7 430, made on the hardware library of Firebrand. The model of the card is in `src/p16-qemu/patches/r7430` |
-| `src/p36-leopard` | `run.sh`, which starts Leopard on `powernv8` with one command, directly or by petitboot from a startup disk; its disk and driver package; a QEMU plugin that finds each 32-byte `dcbz` a guest executes |
+| `src/p36-leopard` | `run.sh`, which starts Leopard or a Snow Leopard build on `powernv8` with one command, Leopard also by petitboot from a startup disk; its disk and driver package; a QEMU plugin that finds each 32-byte `dcbz` a guest executes |
 | `src/p40-g5` | Leopard on the 64-bit kernel on an emulated Power Mac G5: `run.sh`, which starts it with one command, its boot disk, and patches that bring Apple's drivers for the G5 to 64-bit PowerPC |
 | `src/p36-accel`, `src/p36-gl`, `src/p36-r300` | The project's driver for the emulated Radeon 9700: kernel extension, OpenGL bundle made from Mesa, and a trial of Mesa's r300 driver on the card's model |
 | `src/p2-snowleopard` | List of the PowerPC parts that Snow Leopard needs, with their state in each build, the adaptation of `ApplePMU.kext`, and `build.sh`, which builds the missing kernel extensions from Apple's source with the patches here |

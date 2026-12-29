@@ -1,0 +1,166 @@
+A program that uses a facility of the processor that is switched off ends with an illegal instruction.
+Power ISA 2.07B, Book III-S: an instruction of a facility that FSCR, MSR or MMCR0 refuses goes to 0xF60 with SRR0 and SRR1 (6.2.10,
+p. 970), one that HFSCR refuses to 0xF80 with HSRR0 and HSRR1 (6.2.11, pp. 971-972). Both places were empty, so that mfspr of TAR or
+tbegin. in any program ended in "0x700 - Program" at 0xF60 inside the kernel, a panic.
+
+The two vectors have exception codes of their own, T_FACILITY and T_HV_FACILITY, which xcpTable sends to osfmk/ppc/facility.s.
+No facility is given there yet: the program gets what an illegal instruction gives (EXC_BAD_INSTRUCTION, signal 4). A facility
+with state of its own for each thread can be given in facility.s, without a change of the vectors: the first byte of FSCR or HFSCR
+names the facility and savesrr0 the instruction, which runs again when the exception ends with T_IN_VAIN.
+The kernel runs in hypervisor state, which HFSCR does not concern; so 0xF80 comes from programs alone and may use SRR0 and SRR1.
+
+0xEA0, hypervisor virtualization, is there from Power ISA 3.0 on and off while LPCR[HVICE] is 0; it counts and returns, as 0xE80 does.
+The three counts are in the reserved words of the per_proc's counters, whose offsets stay.
+
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -64,6 +64,7 @@ osfmk/ppc/machine_task.c	standard
+ osfmk/ppc/Emulate.s			standard
+ osfmk/ppc/Emulate64.s		standard
+ osfmk/ppc/AltiAssist.s		standard
++osfmk/ppc/facility.s		standard
+ osfmk/ppc/conf.c			standard
+ osfmk/ppc/etimer.c		standard
+ osfmk/ppc/rtclock.c			standard
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -207,7 +207,10 @@ struct hwCtrs {
+ 	unsigned int 	hwhdec;					/* 0B4 Hypervisor decrementer */
+ 
+ 	unsigned int	hwhdbell;				/* 0B8 Hypervisor doorbell */
+-	unsigned int	hwspare0[10];			/* 0BC Reserved */
++	unsigned int	hwFacilities;			/* 0BC Facility unavailable */
++	unsigned int	hwHvFacilities;			/* 0C0 Hypervisor facility unavailable */
++	unsigned int	hwhvirt;				/* 0C4 Hypervisor virtualization */
++	unsigned int	hwspare0[7];			/* 0C8 Reserved */
+ 	unsigned int	hwspare0a;				/* 0E4 Reserved */
+ 	unsigned int	hwspare0b;				/* 0E8 Reserved */
+ 	unsigned int	hwspare0c;				/* 0EC Reserved */
+@@ -688,6 +691,8 @@ extern const char *trap_type[];
+ #define T_HDEC					(0x2D * T_VECTOR_SIZE)
+ #define T_INJECT_EXIT			(0x2E * T_VECTOR_SIZE)
+ #define T_DTRACE_RET			T_INJECT_EXIT
++#define T_FACILITY				(0x2F * T_VECTOR_SIZE)	/* The cause is in FSCR */
++#define T_HV_FACILITY			(0x30 * T_VECTOR_SIZE)	/* The cause is in HFSCR */
+ 
+ #define T_AST					(0x100 * T_VECTOR_SIZE) 
+ #define T_MAX					T_CHOKE		 /* Maximum exception no */
+--- /dev/null
++++ b/osfmk/ppc/facility.s
+@@ -0,0 +1,28 @@
++/*
++ * A program has used a facility of the processor that is switched off for it.
++ *
++ * lowmem_vectors.s comes here through xcpTable, from 0xF60 with T_FACILITY and from 0xF80 with T_HV_FACILITY, all registers saved,
++ * translation and external interrupts off, with the per_proc in r2, the exception code in r11 and the savearea in r13.  The first
++ * byte of FSCR (T_FACILITY) or HFSCR (T_HV_FACILITY) names the facility (Power ISA 2.07B, Book III-S, 6.2.10 and 6.2.11) and
++ * stays until the next interruption of its kind on this processor.  savesrr0 is the address of the instruction, which has not run:
++ * a return through EmulExit with T_IN_VAIN runs it again.
++ *
++ * No facility has its state saved for a thread, so none is given: the instruction is one the system does not have.
++ */
++
++#include <ppc/asm.h>
++#include <ppc/proc_reg.h>
++#include <ppc/exception.h>
++#include <assym.s>
++
++			.text
++			.align	5
++			.globl	EXT(FacilityUnavailable)
++
++LEXT(FacilityUnavailable)
++			lwz		r3,savesrr1+4(r13)				; Get the interrupted MSR
++			li		r11,T_PROGRAM					; What an illegal instruction is
++			oris	r3,r3,hi16(MASK(SRR1_PRG_ILL_INS))	; Say that it is one
++			stw		r11,saveexception(r13)			; Change the exception code
++			stw		r3,savesrr1+4(r13)				; Where a program interruption has it
++			b		EXT(EmulExit)					; Pass it up
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -505,6 +505,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("hwIgnored",			offsetof(struct per_proc_info *, hwCtr.hwIgnored));
+ 	DECLARE("hwhdec",				offsetof(struct per_proc_info *, hwCtr.hwhdec));
+ 	DECLARE("hwhdbell",				offsetof(struct per_proc_info *, hwCtr.hwhdbell));
++	DECLARE("hwhvirt",				offsetof(struct per_proc_info *, hwCtr.hwhvirt));
+ 	DECLARE("hwSteals",				offsetof(struct per_proc_info *, hwCtr.hwSteals));
+ 	
+ 	DECLARE("hwWalkPhys",			offsetof(struct per_proc_info *, hwCtr.hwWalkPhys));
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -472,6 +472,17 @@ notDCache:	mtcrf	255,r13							; Restore CRs
+ 			std		r11,hvR11(r13)					; Save R11
+ 			b		hvDbell         				; There is no room for the rest before the next vector
+ 
++/*
++ *			Hypervisor virtualization - from POWER9 on, and nothing here turns a source of it on
++ */
++
++			. = 0xEA0
++.L_handlerEA0:
++			mtspr	hsprg1,r13						; Save R13, not in an SPRG: this can come to any code
++			mfsprg	r13,0							; Get the per_proc
++			std		r11,hvR11(r13)					; Save R11
++			b		hvVirt          				; There is no room for the rest before the next vector
++
+ 
+ /*
+  *			Performance monitor interruption
+@@ -510,6 +521,33 @@ VMXhandler:
+ 			li		r11,T_PROGRAM					; Set program interruption code
+ 			b		.L_exception_entry				; Join common...
+ 
++/*
++ *			Facility unavailable - FSCR, MSR or MMCR0 has it off. facility.s says what becomes of the program
++ */
++
++			. = 0xF60
++.L_handlerF60:
++			mtsprg	2,r13							; Save R13
++			mtsprg	3,r11							; Save R11
++			li		r11,T_FACILITY					; Set 'rupt code
++			b		.L_exception_entry				; Join common...
++
++/*
++ *			Hypervisor facility unavailable - HFSCR has it off. It comes from problem state alone, as the kernel runs in hypervisor
++ *			state, so SRR0, SRR1, SPRG2 and SPRG3 are free
++ */
++
++			. = 0xF80
++.L_handlerF80:
++			mtsprg	2,r13							; Save R13
++			mtsprg	3,r11							; Save R11
++			mfspr	r13,hsrr0						; Get the address of the instruction
++			mfspr	r11,hsrr1						; Get the interrupted MSR
++			mtsrr0	r13								; Hand on the address
++			mtsrr1	r11								; Hand on the MSR
++			li		r11,T_HV_FACILITY				; Set 'rupt code
++			b		.L_exception_entry				; Join common...
++
+ 	
+ 
+ ;
+@@ -664,6 +702,13 @@ hvDbell:	lwz		r11,hwhdbell(r13)				; Get the count of these
+ 			stw		r11,hwhdbell(r13)				; Save it
+ 			b		hvReturn11						; Go back...
+ 
++;			Hypervisor virtualization: LPCR[HVICE] is off, so there is nobody to ask for it
++
++hvVirt:		lwz		r11,hwhvirt(r13)				; Get the count of these
++			addi	r11,r11,1						; Count this one
++			stw		r11,hwhvirt(r13)				; Save it
++			b		hvReturn11						; Go back...
++
+ ;			Hypervisor maintenance: keep the cause and clear it. The bits of HMER stay until they are cleared, and mtspr ands
+ ;			into it, so that a bit that comes meanwhile is kept for the next interruption. A bit that does not go
+ ;			would bring us here without end: its source is turned off.
+@@ -2249,6 +2294,9 @@ xcpTable:
+ 			.quad	WhoaBaby						; T_INSTRUMENTATION		
+ 			.quad	WhoaBaby						; T_ARCHDEP0
+ 			.quad	EatRupt							; T_HDEC
++			.quad	WhoaBaby						; T_INJECT_EXIT, only passed up
++			.quad	EXT(FacilityUnavailable)		; T_FACILITY
++			.quad	EXT(FacilityUnavailable)		; T_HV_FACILITY
+ ;
+ ;			Just what the heck happened here???? 
+ ;           NB: also get here from UFT dispatch table, on bogus index

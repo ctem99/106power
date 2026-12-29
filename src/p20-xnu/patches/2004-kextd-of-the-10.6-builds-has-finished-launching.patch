@@ -1,0 +1,86 @@
+End of the busy count of the registry with the kextd of the PowerPC builds of 10.6.
+IOStartIOKit() gives the registry a busy count, which is removed when kextd reports the end of its launch. The report is flag 7 of
+io_catalog_send_data in the kernels of 10A96 and 10A190, as in 10.5. In xnu-1504 it is flag 8, and flag 7 reports that kextd accepts
+requests, before the personalities are sent. The kextd of these builds sends flag 7 alone, after the personalities, so that the registry
+stayed busy: configd and hidd waited until their time limits, hidd did not open IOHIDSystem, and the window server received no events
+from it. Flag 7 after personalities now has the earlier meaning.
+
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3745,7 +3745,24 @@
+ 
+     return( err);
+ }
++
++#if !NO_KEXTD
++/* Removes the busy count set by IOStartIOKit() for the launch of kextd.
++ */
++static void kextdFinishedLaunching(void)
++{
++    static bool clearedBusy = false;
+ 
++    if (!clearedBusy) {
++        IOService * serviceRoot = IOService::getServiceRoot();
++        if (serviceRoot) {
++            serviceRoot->adjustBusy(-1);
++            clearedBusy = true;
++        }
++    }
++}
++#endif
++
+ /* Routine io_catalog_send_data */
+ kern_return_t is_io_catalog_send_data(
+         mach_port_t		master_port,
+@@ -3754,6 +3771,9 @@
+         mach_msg_type_number_t 	inDataCount,
+         kern_return_t *		result)
+ {
++#if defined(__ppc__)
++    static bool personalitiesSent = false;
++#endif
+     OSObject * obj = 0;
+     vm_offset_t data;
+     kern_return_t kr = kIOReturnError;
+@@ -3803,6 +3823,9 @@
+                                           flag == kIOCatalogAddDrivers) ) {
+                         kr = kIOReturnError;
+                     }
++#if defined(__ppc__)
++                    personalitiesSent = true;
++#endif
+                 }
+                 else {
+                     kr = kIOReturnBadArgument;
+@@ -3854,21 +3877,22 @@
+             * down on request.
+             */
+             OSKext::flushNonloadedKexts( /* flushPrelinkedKexts */ false);
++#if defined(__ppc__)
++           /* In the PowerPC builds of 10.6 this number means "finished
++            * launching" and is sent after the personalities; later
++            * versions of kextd send it before them.
++            */
++            if (personalitiesSent) {
++                kextdFinishedLaunching();
++            }
+ #endif
++#endif
+             kr = kIOReturnSuccess;
+             break;
+ 
+         case kIOCatalogKextdFinishedLaunching: {
+ #if !NO_KEXTD
+-                static bool clearedBusy = false;
+-
+-                if (!clearedBusy) {
+-                    IOService * serviceRoot = IOService::getServiceRoot();
+-                    if (serviceRoot) {
+-                        serviceRoot->adjustBusy(-1);
+-                        clearedBusy = true;
+-                    }
+-                }
++                kextdFinishedLaunching();
+ #endif
+                 kr = kIOReturnSuccess;
+             }

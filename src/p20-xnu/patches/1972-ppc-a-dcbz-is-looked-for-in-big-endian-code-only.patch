@@ -1,0 +1,149 @@
+phys_dcbz32 (1102) replaces the 32-byte dcbz of a program's page in a second page, and reads the words big-endian. In little-endian code the
+same four bytes are another instruction: fnmsubs with FRT 0 to 7, FRA 7, 15, 23 or 31, FRB 0 to 3 and FRC 1, 5, 9 and so on. The replaced word
+is then an extended opcode of 59, xxx00 01010, that the Power ISA 2.07 B does not have (Book Appendices, table 16, page 1420), so a
+little-endian thread that comes there has an illegal instruction. trap.c then asks pmap_fetch_little(), which puts the true word back where the
+thread executes it, for that word alone, and the thread goes on. Big-endian code in the same page keeps its replaced words.
+The word can also lie in a page of the program's own: replaced there in place (a wired page, or one that stores into itself), or copied there by the
+program, whose loads from a page it executes read the second page. It is put back there too, but never in a page of a file without a second one:
+there it is the file's own word and an illegal instruction.
+With it goes a mistake of 1102: a page of a local queue has the queue's number in wire_count and was taken for a wired one, so that its words
+were replaced in the page itself. VM_PAGE_WIRED() tells the two apart.
+
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -576,6 +576,10 @@ pmap_steal_window(vm_size_t size)
+  *	mappings are left alone and it is looked through at each fetch fault.
+  *
+  *	The state of a page and its twin change under the lock of the page's object.
++ *
++ *	The words are looked for in big-endian order. In little-endian code dcbz has its bytes the other way around and
++ *	stays: such code is made for the 128 bytes. A word of it that reads as a 32-byte dcbz is fnmsubs, and the
++ *	replaced one an extended opcode of 59 that POWER8 and POWER9 do not have: pmap_fetch_little.
+  */
+ 
+ #define FETCH_CHECKED	1							/* looked through, and mapped nowhere writable since */
+@@ -600,6 +604,7 @@ struct {
+ 	unsigned int	ended;							/* Checked pages written again */
+ 	unsigned int	mixed;							/* Pages that store into themselves */
+ 	unsigned int	nopage;							/* No memory for a twin, fetched again */
++	unsigned int	little;							/* Words put back for a little-endian thread */
+ } pmap_fetch_count;
+ 
+ void pmap_fetch_init(void) {								/* When the kernel can allocate, before the first program */
+@@ -747,6 +752,85 @@ void pmap_fetch_end(ppnum_t pa) {
+ 	else (void)pmap_fetch_drop(pa);
+ }
+ 
++/*
++ *	Whether a page that is mapped at va belongs to the program alone and to no file.
++ */
++static boolean_t pmap_fetch_own(vm_map_t map, addr64_t va, ppnum_t page) {
++
++	vm_map_entry_t	entry;
++	vm_object_t		object;
++	vm_page_t		m;
++	boolean_t		own = FALSE;
++	
++	vm_map_lock_read(map);
++	if(vm_map_lookup_entry(map, vm_map_trunc_page(va), &entry) && !entry->is_sub_map &&
++		(object = entry->object.vm_object) != VM_OBJECT_NULL) {
++		vm_object_lock_shared(object);
++		if(object->internal) {
++			m = vm_page_lookup(object, vm_map_trunc_page(va) - entry->vme_start + entry->offset);
++			own = (m != VM_PAGE_NULL) && (m->phys_page == page);
++		}
++		vm_object_unlock(object);
++	}
++	vm_map_unlock_read(map);
++	return own;
++}
++
++/*
++ *	A little-endian thread met an illegal instruction.  If it is a replaced word, the true one is put back where the
++ *	thread executes it, for this word alone: big-endian code in the same page keeps its own.  The word is in a twin; or
++ *	in a page of no file, replaced in place or copied there by the program, whose loads from its code read the twin.
++ *	True: the thread fetches again.
++ */
++boolean_t pmap_fetch_little(vm_map_t map, addr64_t va) {
++
++	addr64_t		pa, nextva;
++	mapping_t		*mp;
++	ppnum_t			page, own;						/* The page mapped; the one found to be the program's own */
++	vm_page_t		twin;
++	unsigned int	i, word;
++	boolean_t		replaced, put;
++	spl_t			spl;
++	
++	if(!pmap_fetch_split) return FALSE;
++	
++	for(own = 0;; own = page) {
++		spl = splhigh();
++		mp = mapping_find(map->pmap, va, &nextva, 1);	/* Busy: the page stays what it is until we drop it */
++		if(!mp) {
++			splx(spl);
++			return TRUE;							/* Taken away meanwhile */
++		}
++		page = mp->mpPAddr + (ppnum_t)(((va & -4096LL) - (mp->mpVAddr & -4096LL)) >> 12);
++		pa = ptoa_64(page) | (va & 4092);
++		word = ml_phys_read_64(pa);
++		replaced = (word & 0xFFE007FF) == 0x140007EC;
++		put = FALSE;
++		twin = 0;
++		
++		if(replaced) {
++			simple_lock(&pmap_twin_lock);
++			for(i = 0; (i < TWIN_HEADS) && !twin; i++)
++				for(twin = pmap_twin_head[i]; twin && (twin->phys_page != page); twin = (vm_page_t)twin->pageq.next);
++			if(twin) put = ml_phys_read_64(ptoa_64((ppnum_t)twin->offset) | (va & 4092)) == (word ^ 0x68000000);
++			else put = (own == page);
++			if(put) {
++				ml_phys_write_64(pa, word ^ 0x68000000);
++				sync_cache64(pa, 4);
++				pmap_fetch_count.little++;
++			}
++			simple_unlock(&pmap_twin_lock);
++		}
++		
++		mapping_drop_busy(mp);
++		splx(spl);
++		if(put) return TRUE;
++		if(!replaced) return (word & 0xFFE007FF) == 0x7C0007EC;	/* Another processor put it back before us */
++		if(own) return own != page;					/* Another page meanwhile: the thread fetches again */
++		if(twin || !pmap_fetch_own(map, va, page)) return FALSE;
++	}
++}
++
+ boolean_t pmap_fetch_anywhere(pmap_t pmap) {		/* May this program execute what is not mapped for it? */
+ 
+ 	return pmap && (!nx_enabled || (pmap->pmapFlags & pmapNXdisabled));	/* A submap may have no pmap */
+@@ -771,7 +855,7 @@ kern_return_t pmap_enter_split(pmap_t pmap, vm_map_offset_t va, vm_page_t m, vm_
+ 		return KERN_SUCCESS;
+ 	}
+ 	
+-	held = wired || m->wire_count;
++	held = wired || VM_PAGE_WIRED(m);				/* wire_count is the queue's number in a page of a local queue */
+ 	state = pmap_fetch_get(pa);
+ 	twin = (state & FETCH_TWIN) ? pmap_twin_find(pa) : 0;
+ 	
+--- a/osfmk/ppc/pmap.h
++++ b/osfmk/ppc/pmap.h
+@@ -330,6 +330,7 @@ extern void sync_cache64(addr64_t pa, unsigned length);
+ extern void sync_ppage(ppnum_t pa);
+ extern unsigned int phys_dcbz32(ppnum_t src, ppnum_t dst);
+ extern void pmap_fetch_init(void);
++extern boolean_t pmap_fetch_little(vm_map_t map, addr64_t va);
+ extern void	sync_cache_virtual(vm_offset_t va, unsigned length);
+ extern void flush_dcache(vm_offset_t va, unsigned length, boolean_t phys);
+ extern void flush_dcache64(addr64_t va, unsigned length, boolean_t phys);
+--- a/osfmk/ppc/trap.c
++++ b/osfmk/ppc/trap.c
+@@ -566,6 +566,9 @@ struct savearea *trap(int trapno,
+ 				} 	
+ 				else if (ssp->save_srr1 & MASK(SRR1_PRG_ILL_INS)) {
+ 					
++					if ((ssp->save_srr1 & MASK(MSR_LE)) && pmap_fetch_little(thread->map, ssp->save_srr0))
++						break;								/* It was taken for a dcbz; the true word is there now */
++
+ 					UPDATE_PPC_EXCEPTION_STATE
+ 					exception = EXC_BAD_INSTRUCTION;
+ 					code = EXC_PPC_UNIPL_INST;

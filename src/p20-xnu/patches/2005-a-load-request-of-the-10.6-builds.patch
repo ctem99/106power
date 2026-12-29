@@ -1,0 +1,33 @@
+Load request of a kext in the form of the PowerPC builds of 10.6.
+The arguments of a load request (identifier, exclude levels, personalities) are a dictionary. The kext library of 10A96 and 10A190 places
+this dictionary in an array of one element under the key "Kext Load Requests". xnu-1504 found no identifier and rejected every load
+request of a program of these builds, for example the one of autofsd for autofs.kext.
+
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -2951,6 +2951,25 @@
+         goto finish;
+     }
+ 
++#if defined(__ppc__)
++   /* In the PowerPC builds of 10.6 the arguments are the one element of an
++    * array of requests.
++    */
++    {
++        OSArray      * loadRequests = NULL;  // do not release
++        OSDictionary * loadRequest  = NULL;  // do not release
++
++        loadRequests = OSDynamicCast(OSArray,
++            requestArgs->getObject(kKextRequestArgumentLoadRequestsKey));
++        if (loadRequests && loadRequests->getCount() == 1) {
++            loadRequest = OSDynamicCast(OSDictionary, loadRequests->getObject(0));
++        }
++        if (loadRequest) {
++            requestArgs = loadRequest;
++        }
++    }
++#endif
++
+     kextIdentifier = OSDynamicCast(OSString,
+         requestArgs->getObject(kKextRequestArgumentBundleIdentifierKey));
+     if (!kextIdentifier) {
