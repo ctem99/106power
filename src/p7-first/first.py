@@ -427,6 +427,15 @@ class First:
                 continue
             if name == "menu":
                 say("petitboot's menu")
+                if self.o.entry:
+                    self.console.settle(20, 90 * self.o.slow)       # the disks are found one after another
+                    if not self.choose(self.o.entry):
+                        self.where = "petitboot"
+                        raise Failed(f"no entry \"{self.o.entry}\" in the menu; the last words: {self.console.last()}")
+                    say(f"started: {self.o.entry}")
+                    self.where = "on"
+                    self.guard.arm(True)
+                    return
                 if not self.leave_menu():
                     continue
             if name in ("the Mac's shell", "a login", "another system"):
@@ -435,8 +444,20 @@ class First:
             if code:
                 raise Failed("the shell on the console is not petitboot's")
             self.where = "petitboot"
+            self.guard.arm(True)
             say("petitboot's shell")
             return
+
+    def choose(self, entry):
+        """Moves the cursor up until the screen, drawn anew, has the mark at the entry, and starts it; False when it is not found."""
+        for _ in range(40):
+            self.console.type(REDRAW)
+            self.console.settle(1, 5)
+            if re.search(rf"\*{re.escape(entry)}\b", self.console.text[self.console.text.rfind("Petitboot ("):]):
+                self.console.type(ENTER)
+                return True
+            self.console.type(UP)
+        return False
 
     def leave_menu(self):
         """x is the way out of the menu; where it is not taken, "Exit to shell" is selected with the cursor and started, and only when the
@@ -445,13 +466,7 @@ class First:
         try:
             if self.console.wait({"shell": LINUX}, 60 * self.o.slow, quiet=8)[0]:
                 return True
-            for _ in range(20):
-                self.console.type(REDRAW)
-                self.console.settle(1, 5)
-                if re.search(r"\*Exit to shell", self.console.text[self.console.text.rfind("Petitboot ("):]):
-                    self.console.type(ENTER)
-                    return bool(self.console.wait({"shell": LINUX}, 60 * self.o.slow)[0])
-                self.console.type(UP)
+            return self.choose("Exit to shell") and bool(self.console.wait({"shell": LINUX}, 60 * self.o.slow)[0])
         except Late:
             pass
         return False
@@ -515,6 +530,12 @@ class First:
                 raise Failed(f"this machine does not run OPAL: {m['compatible']!r}")
 
     def start(self):
+        self.load()
+        say("kexec: the layer and the kernel take over")
+        self.console.type("\x15kexec -e -f\r")
+        self.follow()
+
+    def load(self):
         folder = ""
         if self.o.source:
             found = None
@@ -525,8 +546,8 @@ class First:
             folder = found[1] if found else ""
         self.part(f"load {folder}", 900)
         self.where = "on"
-        say("kexec: the layer and the kernel take over")
-        self.console.type("\x15kexec -e -f\r")
+
+    def follow(self):
         for name, pattern, seconds in STAGES + [SHELL if self.single else WHOLE]:
             dead = {k: v for k, v in DEAD.items() if not (name == "the layer runs" and k == "the machine started again")}
             end, came = time.monotonic() + seconds * self.o.slow, None
@@ -543,6 +564,32 @@ class First:
             if name.startswith("interrupts"):
                 self.machine["hid0"] = re.findall(r"0x[0-9a-f]{16}", found[0])[-1]
 
+    def volumes(self):
+        """What PowerNVIPR said of each volume: into volumes.txt, compared with the list Linux gave. Without ipr_write all are read-only."""
+        with open(os.path.join(self.o.record, "console.txt")) as f:
+            text = re.sub(r"(?m)^ *[0-9.]+ ", "", f.read())
+        lines = sorted(set(re.findall(r"PowerNVIPR: (0:2:\d+: handle .*)", text)))
+        if "PowerNVIPR" not in text:
+            return
+        with open(os.path.join(self.o.record, "volumes.txt"), "w") as f:
+            print("\n".join(lines), file=f)
+        here, wrong = {}, []
+        for line in lines:
+            say(f"  {line}")
+            name, device, aix, rest = re.match(r"(0:2:\d+): .*?device id ([0-9a-f]+),.*AIX's label (yes|no), (.*)", line).groups()
+            here[name] = device
+            if rest.startswith("WRITABLE") and not re.search(rf"\bipr_write=\S*\b{name}\b", self.o.words):
+                wrong.append(f"{name} may be written to")
+        if os.path.exists(self.o.volumes):
+            with open(self.o.volumes) as f:
+                linux = {name: device for name, device in re.findall(r"(?m)^== (0:2:\d+):0\n(?:  .*\n)*?  device_id=0x([0-9a-f]+)", f.read())}
+            wrong += [f"{name} is {here.get(name, 'not there')}, Linux has {linux.get(name, 'none')}" for name in sorted(here | linux)
+                      if here.get(name) != linux.get(name)]
+            say(f"{len(here)} volumes, {len(linux)} in Linux's list: " + ("; ".join(wrong) or "the same device ids by the same names"))
+        if wrong or not here:
+            self.bad.append("volumes")
+            say("BAD  volumes: " + ("; ".join(wrong) or "none is named on the console"))
+
     # --- at the Mac's shell
 
     def checks(self):
@@ -553,6 +600,7 @@ class First:
         with open(self.o.checks) as f:
             rows = [line.rstrip("\n").split("\t") for line in f if line.strip() and not line.startswith("#")]
         self.console.settle(5, 60 * self.o.slow)            # drivers still speak when the first prompt is there
+        self.volumes()
         for name, seconds, right, command in rows:
             command = command.format(**names)
             try:
@@ -585,6 +633,11 @@ class First:
 
     def go(self):
         self.petitboot(self.power())
+        if self.o.entry:
+            self.follow()
+            if self.single:
+                self.checks()
+            return
         self.read()
         if self.o.only_read:
             say("only read, as asked")
@@ -619,10 +672,11 @@ class First:
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("ipmi", "serve", "www", "record", "machine", "checks", "words"):
+    for name in ("ipmi", "serve", "www", "record", "machine", "checks", "words", "volumes"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--from", dest="source", default="")
     parser.add_argument("--shut-down", default="")
+    parser.add_argument("--entry", default="")
     for name in ("only-read", "only-off", "stay"):
         parser.add_argument(f"--{name}", action="store_true")
     parser.add_argument("--power-on", type=float, default=2700)

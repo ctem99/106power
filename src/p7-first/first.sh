@@ -16,11 +16,14 @@
 #                         processor's own soft power-off does not reach a system under OPAL: skiboot 5.4.11 has it in hw/ipmi/ipmi-sel.c only)
 #   --stay                the system stays at its shell at the end, when all went well. One started without -s among its boot-args, a whole
 #                         system from a disk, always stays: it is to be shut down by itself, so that its disk is written out
+#   --entry <name>        starts this entry of petitboot's menu, e.g. "Mac OS X" of a disk of src/p35-startup, in place of the files of this
+#                         Mac, and follows it; --args then says only what the disk's entry has (without it: "-v")
 #   --files <folder>      no start: writes the files of one into the folder, for the machine's own disk
 #   --from <path>         that folder on the Linux at SCSI 0:2:2, which petitboot mounts read-only; the files are taken from there when
 #                         their sums are those of this start, else from this Mac
-#   --set bare|text|card|whole   the drivers (parts.sh says which): bare touches no card, text has the PCI host bridges, card the Radeon
-#                         R7 430 as well (default), whole all of drivers.sh
+#   --set bare|text|card|sas|whole   the drivers (parts.sh says which): bare touches no card, text has the PCI host bridges, card the
+#                         Radeon R7 430 as well (default), sas also the SAS adapter with its volumes, whole all of drivers.sh
+#   --volumes <file>      the volumes as Linux sees them, to compare with (without it: work/s822/ipr-linux.txt, when it is there)
 #   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-s822-first)
 #   --drivers <mkext>     another driver package than that of parts.sh
 #   --disk <image>        another memory disk than that of parts.sh; none: no memory disk, the root is where --args says
@@ -48,23 +51,25 @@ fail() { echo "first: $*" >&2; exit 2; }
 
 ipmi=$root/tools/s822-access/ipmi
 own=1 kernel=${P20_KERNEL:-$main/work/p20-xnu/kernel-s822-first}
-set=card files='' drivers='' disk='' checks=$here/checks.tsv bootargs='rd=md0 -v -s serial=2 panic_restart=600' serve='' record='' pass=() off=''
+entry='' set=card volumes=$main/work/s822/ipr-linux.txt files='' drivers='' disk='' checks=$here/checks.tsv bootargs='rd=md0 -v -s serial=2 panic_restart=600' serve='' record='' pass=() off='' given=''
 command=$(printf ' %q' "$0" "$@")
 while [ $# -gt 0 ]; do
   case $1 in
     --only-read | --stay) pass+=("$1"); shift; continue ;;
     --only-off) off=1; pass+=("$1"); shift; continue ;;
-    --files | --from | --set | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow | --shut-down) [ $# -ge 2 ] || usage ;;
+    --files | --from | --entry | --set | --volumes | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow | --shut-down) [ $# -ge 2 ] || usage ;;
     *) usage ;;
   esac
   case $1 in
     --files) files=$2 ;;
+    --entry) entry=$2; pass+=("$1" "$2") ;;
     --set) set=$2 ;;
+    --volumes) volumes=$2 ;;
     --kernel) kernel=$2 ;;
     --drivers) drivers=$2 ;;
     --disk) disk=$2 ;;
     --checks) checks=$2 ;;
-    --args) bootargs=$2 ;;
+    --args) bootargs=$2 given=1 ;;
     --serve) serve=$2 ;;
     --ipmi) ipmi=$2 own='' ;;
     --record) record=$2 ;;
@@ -72,7 +77,8 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
-case $set in bare | text | card | whole) ;; *) usage ;; esac
+[ -z "$entry" ] || [ -n "$given" ] || bootargs=-v
+case $set in bare | text | card | sas | whole) ;; *) usage ;; esac
 case $bootargs in *[\'\"\\\$\`]*) fail 'the boot-args have quotation marks or signs of the shell' ;; esac
 [ -x "$ipmi" ] || fail "cannot run $ipmi"
 command -v ipmitool > /dev/null || fail 'ipmitool is not there (brew install ipmitool)'
@@ -133,7 +139,7 @@ fi
 
 # A signal goes on to first.py, which brings the machine to its end state. This Mac does not fall asleep before that
 python3 -I "$here/first.py" --ipmi "$ipmi" --serve "$serve" --www "$www" --record "$record" --machine "$record/machine" \
-  --checks "$checks" --words "$bootargs" ${pass[@]+"${pass[@]}"} &
+  --checks "$checks" --words "$bootargs" --volumes "$volumes" ${pass[@]+"${pass[@]}"} &
 pid=$! rc=0
 trap 'kill -TERM $pid 2> /dev/null || true' INT TERM HUP
 caffeinate -i -w $pid &

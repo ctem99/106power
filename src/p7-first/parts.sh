@@ -1,11 +1,12 @@
 #!/bin/bash
 # Makes what the first start (first.sh) needs beside the kernel and the firmware layer, for one kernel: its drivers, and the memory disk
 # with the programs of checks.tsv. Both are kept in the main checkout's work/p7/ and made anew when something they are made of has changed.
-# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh> [bare | text | card | whole]
+# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh> [bare | text | card | sas | whole]
 #   bare   as text, without the PCI host bridges: no card is touched by the kernel
 #   text   the machine itself: processors, interrupts, clock, power, NVRAM, sensors, PCI. No driver of a disk, USB, network, screen or
 #          file system: the start runs from memory, and what is not there cannot write
 #   card   the same with the driver of the Radeon R7 430 and the graphics family (default)
+#   sas    the same with IBM's SAS RAID adapter and the disk family: the volumes are read-only unless the boot-arg ipr_write names one
 #   whole  all that src/p20-xnu/drivers.sh packs, for a system with a disk: disks can be written then
 # Prints two lines, the path of the driver package and that of the disk. Exits 0; 1 when a step fails, 2 on usage.
 set -euo pipefail
@@ -37,6 +38,7 @@ case $set in
   bare) kept=(${kept[@]/PowerNVPCI/}) ;;
   text) ;;
   card) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland) ;;
+  sas) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland IOStorageFamily PowerNVIPR) ;;
   whole) kept=() ;;
   *) echo "parts: no set $set" >&2; exit 2 ;;
 esac
