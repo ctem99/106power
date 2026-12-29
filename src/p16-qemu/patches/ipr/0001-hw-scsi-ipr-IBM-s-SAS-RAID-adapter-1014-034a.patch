@@ -1,0 +1,2334 @@
+hw/scsi/ipr: IBM's SAS RAID adapter 1014:034a subsystem 1014:03ff (57D7)
+
+The device ibm-ipr is the adapter's side of the SIS-64 interface as Linux's
+drivers/scsi/ipr.c and ipr.h describe it. Up to eight drives of QEMU are its
+volumes at SCSI bus 2, targets 0 to 7, "IBM IPR-0". What the description
+does not contain is refused and written to a log with its reason; faults are
+switched by properties, also while the machine runs. The options stand at
+the head of hw/scsi/ipr.c.
+
+Origin: 106power P8
+--- a/hw/scsi/Kconfig
++++ b/hw/scsi/Kconfig
+@@ -1,6 +1,12 @@
+ config SCSI
+     bool
+ 
++config IPR_SCSI_PCI
++    bool
++    default y if PCI_DEVICES
++    depends on PCI
++    select SCSI
++
+ config LSI_SCSI_PCI
+     bool
+     default y if PCI_DEVICES
+--- /dev/null
++++ b/hw/scsi/ipr.c
+@@ -0,0 +1,2296 @@
++/*
++ * IBM SAS RAID adapter 1014:034a, subsystem 1014:03ff (57D7), interface SIS-64
++ *
++ * The registers, control blocks, commands and codes are those of Linux's
++ * driver, drivers/scsi/ipr.c and ipr.h (Copyright (C) 2003, 2004 IBM
++ * Corporation, GPL-2.0-or-later), which is the only description used; "ipr.c"
++ * and "ipr.h" with a function or structure name below mean these files. What
++ * they leave open and the model had to settle is marked "own choice".
++ *
++ * The model is strict. What the description does not contain, or contains in
++ * another order, is refused and written to the log with its reason.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Use:
++ *   -drive if=none,id=d0,file=a.img,format=raw
++ *   -device ibm-ipr,id=raid,bus=pcie.0,drive0=d0[,drive1=...drive7=...]
++ * A drive is a volume of its own at SCSI bus 2, target 0 to 7, "IBM IPR-0".
++ *
++ * Options at the start:
++ *   log=<file>          every command (opcode, volume, block, length), every
++ *                       change of the adapter's state and every refusal, one
++ *                       line each; refusals also go to QEMU's own log
++ *                       (-d guest_errors)
++ *   members=on|off      each volume's disk and array are resources too (on)
++ *   dual-raid=on|off    inquiry page D0 names two-adapter RAID (off)
++ *   page-28=on|off      mode page 28 exists (on)
++ *   start-unit=on|off   after a reset a volume wants START UNIT first (on)
++ *   stages=on|off       the start reports its stages (on)
++ *   msix=on|off, msi=on|off   which messages the adapter offers (both on)
++ *   bist-ms, stage-ms   length of the self-test (1900) and of one stage (300)
++ *   reverse=on|off      the configuration table's order turns with each reset
++ *                       (off)
++ * Faults, also while the machine runs (monitor: qom-set raid <name> <value>):
++ *   x-fail-count=<n>    the next n commands that match fail with x-fail-ioasc
++ *                       (046e0000); they match by x-fail-volume,
++ *                       x-fail-opcode and x-fail-lba, each any by default.
++ *                       The volume does not see them, an error log says so
++ *   x-mute-count=<n>    the next n volume commands are never answered
++ *   x-ask-reset=<n>     at the n-th volume command from now the adapter asks
++ *                       for a reset by an error log (02048000)
++ *   x-unit-check=<n>    at the n-th volume command from now it stops with a
++ *                       unit check; its record is x-unit-check-ioasc (04448600)
++ *   x-lose-volume=<v>, x-return-volume=<v>
++ * To be read: commands, writes, refusals (qom-get), counted from the start.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/pci/msi.h"
++#include "hw/pci/msix.h"
++#include "hw/pci/pci_device.h"
++#include "hw/pci/pcie.h"
++#include "hw/scsi/scsi.h"
++#include "migration/vmstate.h"
++#include "qemu/cutils.h"
++#include "qemu/log.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++#include "scsi/constants.h"
++#include "scsi/utils.h"
++#include "system/block-backend.h"
++
++#define TYPE_IPR "ibm-ipr"
++OBJECT_DECLARE_SIMPLE_TYPE(IprState, IPR)
++
++#define IPR_VOLUMES             8
++#define IPR_QUEUES              16      /* ipr.h IPR_MAX_HRRQ_NUM */
++#define IPR_VECTORS             16      /* ipr.h IPR_MAX_MSIX_VECTORS */
++#define IPR_VOLUME_CHANNEL      2       /* ipr.h IPR_VSET_VIRTUAL_BUS */
++#define IPR_BAR_SIZE            0x1000  /* own choice */
++
++/* Registers, ipr.c ipr_chip_cfg[] "CRoC": 64 bits wide, high word first */
++#define R_SENSE_INT             0x00
++#define R_SENSE_INT32           0x04
++#define R_CLR_INT               0x08
++#define R_CLR_INT32             0x0c
++#define R_SET_MASK              0x10
++#define R_SET_MASK32            0x14
++#define R_CLR_MASK              0x18
++#define R_CLR_MASK32            0x1c
++#define R_UPROC                 0x20
++#define R_UPROC32               0x24
++#define R_MAILBOX               0x44
++#define R_FEEDBACK              0x5c
++#define R_DUMP_ADDR             0x64
++#define R_DUMP_DATA             0x68
++#define R_IOARRIN               0x70
++#define R_IOARRIN32             0x74
++#define R_ENDIAN                0x84
++#define ENDIAN_KEY              0x00080800u
++
++/* Interrupt bits, ipr.h: of the high word and of the low word */
++#define HI(x)                   ((uint64_t)(x) << 32)
++#define INT_STAGE_CHANGE        HI(0x80000000u)
++#define INT_MAILBOX_STABLE      HI(0x80000000u >> 4)
++#define INT_CRITICAL            HI(0x80000000u >> 6)
++#define INT_TRANS_TO_OPER       (0x80000000u >> 0)
++#define INT_IOARCB_XFER_FAILED  (0x80000000u >> 3)
++#define INT_UNIT_CHECKED        (0x80000000u >> 4)
++#define INT_NO_HOST_RRQ         (0x80000000u >> 5)
++#define INT_IO_DEBUG_ACK        (0x80000000u >> 7)
++#define INT_IOARRIN_LOST        (0x80000000u >> 27)
++#define INT_MMIO_ERROR          (0x80000000u >> 28)
++#define INT_HRRQ_UPDATED        (0x80000000u >> 30)
++#define INT_ERRORS              (INT_IOARCB_XFER_FAILED | INT_UNIT_CHECKED | \
++                                 INT_NO_HOST_RRQ | INT_IOARRIN_LOST | \
++                                 INT_MMIO_ERROR)
++#define INT_SOURCES             (INT_STAGE_CHANGE | INT_ERRORS | \
++                                 INT_HRRQ_UPDATED | INT_TRANS_TO_OPER | \
++                                 INT_IO_DEBUG_ACK)
++#define INT_CLEARABLE           INT_SOURCES
++
++#define UPROC_RESET_ALERT       (0x80000000u >> 7)
++#define UPROC_START_BIST        (0x80000000u >> 23)
++#define UPROC_DOORBELL          0x82800000u
++#define UPROC_RUNTIME_RESET     0x40000000u
++
++/* The start's feedback register, ipr.h IPR_IPL_INIT_STAGE_* */
++#define STAGE_FIRST             0x50000000u     /* own choice */
++#define STAGE_TRANSOP           0xb0000000u
++
++/* The IOARCB, ipr.h struct ipr_ioarcb; all of it big-endian */
++#define CB_PA                   0
++#define CB_RES_HANDLE           8
++#define CB_RSP_HANDLE           12
++#define CB_RESERVED1            16
++#define CB_DATA_LEN             28
++#define CB_READ_DATA_LEN        32
++#define CB_WRITE_IOADL          36
++#define CB_IOADL_LEN            40
++#define CB_READ_IOADL           44
++#define CB_READ_IOADL_LEN       48
++#define CB_IOASA32              52
++#define CB_IOASA_LEN            56
++#define CB_RESERVED4            58
++#define CB_PKT_RESERVED         60
++#define CB_HRRQ                 61
++#define CB_TYPE                 62
++#define CB_PKT_RESERVED2        63
++#define CB_FLAGS_HI             64
++#define CB_FLAGS_LO             65
++#define CB_CDB                  66
++#define CB_ADD_OFFSET           84
++#define CB_ADD_LEN              86
++#define CB_IOASA                88
++#define CB_IOADL                96
++#define CB_RESERVED5            104
++#define CB_SIZE                 128
++#define IOADL_SIZE              16
++#define IOADL_MAX               64      /* ipr.h IPR_MAX_SGLIST */
++
++#define RQ_SCSI                 0x00
++#define RQ_IOA                  0x01
++#define RQ_HCAM                 0x02
++#define FHI_WRITE               0x80
++#define FHI_NO_ULEN_CHK         0x20
++#define FHI_KNOWN               0xbc
++#define FLO_ALIGNED             0x20
++#define FLO_KNOWN               0x3e
++#define DL_READ                 0x48000000u
++#define DL_WRITE                0x68000000u
++#define DL_LAST                 0x01000000u
++
++/* The IOASA, ipr.h struct ipr_ioasa64 */
++#define SA_SIZE                 152
++#define SA_HDR                  32
++#define SA_AUTOSENSE            52
++#define SA_FIELD_POINTER        (0x80000000u >> 8)
++
++/* Resource handles and types, ipr.h */
++#define RES_IOA                 0xffffffffu
++#define RES_TYPE_DISK           0x00
++#define RES_TYPE_VOLUME         0x02
++#define RES_TYPE_ARRAY          0x05
++#define RES_TYPE_IOA            0xff
++#define CFG_HDR                 16
++#define CFG_ENTRY               128
++
++/* Adapter commands, ipr.h */
++#define OP_CANCEL               0xc0
++#define OP_QUERY_RESOURCE       0xc2
++#define OP_RESET_DEVICE         0xc3
++#define OP_IDENTIFY_HRRQ        0xc4
++#define OP_QUERY_CONFIG         0xc5
++#define OP_CANCEL_ALL           0xce
++#define OP_HCAM                 0xcf
++#define OP_SERVICE_ACTION       0xd2
++#define OP_SHUTDOWN             0xf7
++#define OP_SET_SUPPORTED        0xfb
++
++/* Host resource control block, ipr.h struct ipr_hcam */
++#define HCAM_HDR                24
++#define HCAM_SIZE               3120
++#define HCAM_CONFIG             1
++#define HCAM_LOG                2
++#define ERR64_HDR               64
++
++/* IOASCs, ipr.h and ipr.c ipr_error_table[] */
++#define IOASC_UNDERLENGTH_SOFT  0x00330000u
++#define IOASC_CANCEL_NOT_FOUND  0x005a0000u
++#define IOASC_INIT_REQUIRED     0x02040200u
++#define IOASC_RESET_REQUIRED    0x02048000u
++#define IOASC_IS_SHUT_DOWN      0x025a0000u
++#define IOASC_MEDIUM            0x03110c00u
++#define IOASC_NO_SELECTION      0x04050000u
++#define IOASC_UNDERLENGTH       0x04330000u
++#define IOASC_OVERLENGTH        0x04338000u
++#define IOASC_PCI_BUS           0x04418000u
++#define IOASC_DISK_PROBLEM      0x04440000u
++#define IOASC_BAD_OPCODE        0x05200000u
++#define IOASC_BAD_PACKET        0x05240000u
++#define IOASC_BAD_HANDLE        0x05250000u
++#define IOASC_NOT_ALLOWED       0x05258000u
++#define IOASC_BAD_PARAMETER     0x05260200u
++#define IOASC_BAD_SEQUENCE      0x052c0000u
++#define IOASC_WAS_RESET         0x06290000u
++#define IOASC_ARRAY_MISSING     0x07278600u
++#define IOASC_ABORTED           0x0b5a0000u
++
++/* The adapter's own memory as the dump registers show it (own choice) */
++#define MEM_SDT                 0x00100000u
++#define MEM_SDT_SIZE            (16 + 0xfff * 16)
++#define MEM_RECORD              0x00200000u
++#define SDT_READY               0xc4d4e3f3u
++
++#define ANY                     0xffffffffu
++#define ANY_OPCODE              0x100
++
++typedef enum {
++    IPR_BIST,           /* the self-test runs; nothing answers */
++    IPR_WAITING,        /* waits for the doorbell */
++    IPR_STARTING,       /* rings through its stages */
++    IPR_OPERATIONAL,
++    IPR_SHUT,           /* after the shutdown command */
++    IPR_CHECKED,        /* stopped by a unit check */
++} IprStage;
++
++static const char *const ipr_stage_name[] = {
++    "in its self-test", "waiting for the doorbell", "starting",
++    "operational", "shut down", "stopped by a unit check",
++};
++
++typedef struct IprSg {
++    uint64_t addr;
++    uint32_t len;
++} IprSg;
++
++typedef struct IprCmd {
++    IprState *s;
++    uint64_t pa;
++    uint32_t res_handle, rsp_handle;
++    uint8_t queue, type, flags_hi, flags_lo;
++    uint8_t cdb[16];
++    uint64_t ioasa;
++    uint16_t ioasa_len;
++    uint32_t data_len;
++    unsigned nsg;
++    IprSg sg[IOADL_MAX];
++    int volume;                 /* -1: not of a volume */
++    bool waits;                 /* an HCAM, or a command never answered */
++    SCSIRequest *req;
++    uint32_t moved;
++    uint32_t cancel_ioasc;      /* 0: dropped without an answer */
++    /* What goes into the IOASA beside the IOASC */
++    uint32_t specific;
++    uint32_t ilid;
++    uint64_t failing_lba;
++    QTAILQ_ENTRY(IprCmd) next;
++} IprCmd;
++
++typedef struct IprQueue {
++    bool known;
++    uint64_t addr;
++    uint32_t entries, at, toggle, outstanding;
++    unsigned vector;
++} IprQueue;
++
++typedef struct IprVolume {
++    BlockBackend *blk;
++    SCSIDevice *dev;
++    bool lost;
++    bool wants_start;
++} IprVolume;
++
++typedef struct IprEvent {
++    uint8_t type;
++    uint32_t len;
++    uint8_t data[HCAM_SIZE];
++} IprEvent;
++
++struct IprState {
++    PCIDevice parent_obj;
++
++    MemoryRegion bar;
++    SCSIBus bus;
++    IprVolume volume[IPR_VOLUMES];
++    QEMUBH *fetch_bh, *bist_bh;
++    QEMUTimer *stage_timer, *mailbox_timer, *critical_timer;
++
++    /* options */
++    char *log_name;
++    FILE *log;
++    bool members, dual_raid, page_28, start_unit, stages, msix, msi, reverse;
++    uint32_t bist_ms, stage_ms, firmware;
++
++    /* faults */
++    uint32_t fail_count, fail_volume, fail_opcode, fail_ioasc;
++    uint64_t fail_lba;
++    uint32_t mute_count, ask_reset, unit_check, unit_check_ioasc;
++
++    /* state */
++    IprStage stage;
++    bool resetting;             /* our own reset, not the machine's */
++    uint64_t sense, mask, was_pending;
++    uint32_t uproc, feedback, dump_addr, ioarrin_hi;
++    bool ioarrin_half, key_written, config_read;
++    uint32_t generation;
++    IprQueue queue[IPR_QUEUES];
++    GQueue ioarrin;
++    QTAILQ_HEAD(, IprCmd) commands;
++    GQueue events;
++    bool events_lost;
++    bool record_valid, record_shown;
++    uint32_t record_len;
++    uint8_t record[HCAM_SIZE];
++
++    uint64_t n_commands, n_writes, n_refusals;
++};
++
++/* ---- the log ---- */
++
++static void G_GNUC_PRINTF(2, 0) ipr_vlog(IprState *s, const char *fmt,
++                                         va_list ap)
++{
++    int64_t us = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
++
++    fprintf(s->log, "[%5" PRId64 ".%06" PRId64 "] ", us / 1000000,
++            us % 1000000);
++    vfprintf(s->log, fmt, ap);
++    fputc('\n', s->log);
++}
++
++static void G_GNUC_PRINTF(2, 3) ipr_log(IprState *s, const char *fmt, ...)
++{
++    va_list ap;
++
++    if (s->log) {
++        va_start(ap, fmt);
++        ipr_vlog(s, fmt, ap);
++        va_end(ap);
++    }
++}
++
++static void G_GNUC_PRINTF(2, 3) ipr_refuse(IprState *s, const char *fmt, ...)
++{
++    g_autofree char *text = NULL;
++    va_list ap;
++
++    s->n_refusals++;
++    va_start(ap, fmt);
++    text = g_strdup_vprintf(fmt, ap);
++    va_end(ap);
++    qemu_log_mask(LOG_GUEST_ERROR, "ibm-ipr: refused: %s\n", text);
++    ipr_log(s, "refused: %s", text);
++}
++
++/* ---- interrupts ---- */
++
++static bool ipr_messages(IprState *s)
++{
++    PCIDevice *d = PCI_DEVICE(s);
++
++    return msix_enabled(d) || msi_enabled(d);
++}
++
++static void ipr_message(IprState *s, unsigned vector)
++{
++    PCIDevice *d = PCI_DEVICE(s);
++
++    if (msix_enabled(d)) {
++        msix_notify(d, vector);
++    } else {
++        msi_notify(d, vector);
++    }
++}
++
++/* A line follows the unmasked bits; a message is sent for each that rises */
++static void ipr_update_irq(IprState *s)
++{
++    uint64_t pending = s->sense & ~s->mask & INT_SOURCES;
++
++    if (ipr_messages(s)) {
++        if (pending & ~s->was_pending) {
++            ipr_message(s, 0);
++        }
++    } else {
++        pci_set_irq(PCI_DEVICE(s), pending != 0);
++    }
++    s->was_pending = pending;
++}
++
++static void ipr_raise(IprState *s, uint64_t bits)
++{
++    s->sense |= bits;
++    ipr_update_irq(s);
++}
++
++/* ---- memory of the host ---- */
++
++static bool ipr_dma(IprState *s, uint64_t addr, void *buf, uint32_t len,
++                    bool to_host, const char *what)
++{
++    PCIDevice *d = PCI_DEVICE(s);
++    MemTxResult r;
++
++    if (!(pci_get_word(d->config + PCI_COMMAND) & PCI_COMMAND_MASTER)) {
++        ipr_refuse(s, "DMA of %s at 0x%" PRIx64 " (%u bytes): bus mastering "
++                   "is off", what, addr, len);
++        return false;
++    }
++    r = to_host ? pci_dma_write(d, addr, buf, len)
++                : pci_dma_read(d, addr, buf, len);
++    if (r != MEMTX_OK) {
++        ipr_refuse(s, "DMA of %s %s 0x%" PRIx64 " (%u bytes): the bridge "
++                   "gives no access to it", what, to_host ? "to" : "from",
++                   addr, len);
++        return false;
++    }
++    return true;
++}
++
++/* Moves the next len bytes of a command's data along its IOADL */
++static bool ipr_move(IprCmd *c, uint8_t *buf, uint32_t len, bool to_host)
++{
++    uint32_t skip = c->moved;
++
++    for (unsigned i = 0; i < c->nsg && len; i++) {
++        uint32_t n = c->sg[i].len;
++
++        if (skip >= n) {
++            skip -= n;
++            continue;
++        }
++        n = MIN(n - skip, len);
++        if (!ipr_dma(c->s, c->sg[i].addr + skip, buf, n, to_host, "data")) {
++            return false;
++        }
++        skip = 0;
++        buf += n;
++        len -= n;
++        c->moved += n;
++    }
++    return len == 0;
++}
++
++/* ---- the end of a command ---- */
++
++static void ipr_forget(IprCmd *c)
++{
++    IprState *s = c->s;
++
++    QTAILQ_REMOVE(&s->commands, c, next);
++    s->queue[c->queue].outstanding--;
++    g_free(c);
++}
++
++/*
++ * The IOASA is written only where it says something: ipr_reinit_ipr_cmnd()
++ * clears the IOASC and the residual length before every command, so a host
++ * may not count on finding them written (own choice).
++ */
++static void ipr_finish(IprCmd *c, uint32_t ioasc, uint32_t residual)
++{
++    IprState *s = c->s;
++    IprQueue *q = &s->queue[c->queue];
++    uint8_t sa[SA_SIZE] = { };
++    uint8_t entry[4];
++
++    if (ioasc) {
++        ipr_log(s, "end op=%02x volume=%d ioasc=%08x residual=%u handle=0x%x",
++                c->cdb[0], c->volume, ioasc, residual, c->rsp_handle);
++    }
++    if (ioasc || residual) {
++        uint32_t len = MIN(c->ioasa_len, SA_SIZE);
++
++        stl_be_p(sa, ioasc);
++        stw_be_p(sa + 4, len);
++        stw_be_p(sa + 6, SA_SIZE);
++        stl_be_p(sa + 8, residual);
++        stl_be_p(sa + 12, c->ilid);
++        stl_be_p(sa + 16, ioasc);
++        stl_be_p(sa + 24, c->res_handle);
++        stl_be_p(sa + 28, c->specific);
++        stq_be_p(sa + 40, c->failing_lba);
++        if (!ipr_dma(s, c->ioasa, sa, len, true, "an IOASA")) {
++            ipr_forget(c);
++            ipr_raise(s, INT_IOARCB_XFER_FAILED);
++            return;
++        }
++    }
++    stl_be_p(entry, c->rsp_handle | q->toggle);
++    if (!ipr_dma(s, q->addr + q->at * 4, entry, 4, true, "a response")) {
++        ipr_forget(c);
++        ipr_raise(s, INT_NO_HOST_RRQ);
++        return;
++    }
++    if (++q->at == q->entries) {
++        q->at = 0;
++        q->toggle ^= 1;
++    }
++    ipr_forget(c);
++    /*
++     * With messages the driver never clears HRRQ_UPDATED (ipr.c clear_isr),
++     * so the bit is not set then and only the toggle bit counts (own choice).
++     */
++    if (!ipr_messages(s)) {
++        ipr_raise(s, INT_HRRQ_UPDATED);
++    } else if (!(s->mask & INT_HRRQ_UPDATED)) {
++        ipr_message(s, q->vector);
++    }
++}
++
++/* A field of the IOARCB is at fault, ipr.c ipr_gen_sense() */
++static void G_GNUC_PRINTF(4, 5)
++ipr_bad(IprCmd *c, uint32_t ioasc, unsigned field, const char *fmt, ...)
++{
++    g_autofree char *text = NULL;
++    va_list ap;
++
++    va_start(ap, fmt);
++    text = g_strdup_vprintf(fmt, ap);
++    va_end(ap);
++    ipr_refuse(c->s, "op=%02x resource=%08x: %s (ioasc=%08x)", c->cdb[0],
++               c->res_handle, text, ioasc);
++    c->specific = SA_FIELD_POINTER | field;
++    ipr_finish(c, ioasc, c->data_len);
++}
++
++/* Data the adapter itself has for the host; what does not fit is cut */
++static void ipr_answer(IprCmd *c, uint8_t *buf, uint32_t len)
++{
++    uint32_t residual;
++
++    len = MIN(len, c->data_len);
++    if (!ipr_move(c, buf, len, true)) {
++        ipr_finish(c, IOASC_PCI_BUS, c->data_len);
++        return;
++    }
++    residual = c->data_len - len;
++    ipr_finish(c, residual && c->type != RQ_HCAM &&
++               !(c->flags_hi & FHI_NO_ULEN_CHK) ? IOASC_UNDERLENGTH_SOFT : 0,
++               residual);
++}
++
++/* Takes a command back; ioasc 0: without an answer */
++static void ipr_cancel(IprCmd *c, uint32_t ioasc)
++{
++    if (c->req) {
++        c->cancel_ioasc = ioasc;
++        scsi_req_cancel(c->req);
++    } else if (ioasc) {
++        ipr_finish(c, ioasc, c->data_len);
++    } else {
++        ipr_forget(c);
++    }
++}
++
++/* Every command of a volume (-1: of all resources); returns how many */
++static unsigned ipr_cancel_volume(IprState *s, int volume, uint32_t ioasc)
++{
++    unsigned n = 0;
++    IprCmd *c;
++
++again:
++    QTAILQ_FOREACH(c, &s->commands, next) {
++        if (volume < 0 || (c->volume == volume && c->type == RQ_SCSI)) {
++            /* The list may change by more than this command */
++            ipr_cancel(c, ioasc);
++            n++;
++            goto again;
++        }
++    }
++    return n;
++}
++
++/* ---- resources ---- */
++
++/*
++ * A handle holds for one start: ipr_update_res_entry() takes it anew from the
++ * table after each reset, so an old one is refused (own choice).
++ */
++static uint32_t ipr_handle(IprState *s, uint8_t type, int volume)
++{
++    return type == RES_TYPE_IOA ? RES_IOA
++           : 0x01000000u | (s->generation & 0xff) << 16 | type << 8 |
++             (volume + 1);
++}
++
++static int ipr_find(IprState *s, uint32_t handle, uint8_t *type)
++{
++    for (int v = 0; v < IPR_VOLUMES; v++) {
++        static const uint8_t types[] = {
++            RES_TYPE_VOLUME, RES_TYPE_ARRAY, RES_TYPE_DISK
++        };
++
++        if (!s->volume[v].dev || s->volume[v].lost) {
++            continue;
++        }
++        for (int i = 0; i < (s->members ? 3 : 1); i++) {
++            if (handle == ipr_handle(s, types[i], v)) {
++                *type = types[i];
++                return v;
++            }
++        }
++    }
++    return -1;
++}
++
++static uint32_t ipr_volume_number(int v)
++{
++    return 0x10600000u | v << 8;        /* own choice */
++}
++
++/* ipr.h struct ipr_std_inq_data, 44 bytes */
++static void ipr_std_inquiry(IprState *s, uint8_t *p, uint8_t type, int v)
++{
++    g_autofree char *product = NULL, *serial = NULL;
++
++    memset(p, 0, 44);
++    switch (type) {
++    case RES_TYPE_IOA:
++        /* ipr_ioafp_page0_inquiry() reads the first four digits */
++        product = g_strdup("57D7001SISIOA");
++        serial = g_strdup("00106034");
++        p[0] = TYPE_STORAGE_ARRAY;
++        break;
++    case RES_TYPE_VOLUME:
++        product = g_strdup_printf("IPR-0   %08X", ipr_volume_number(v));
++        serial = g_strdup_printf("%08X", ipr_volume_number(v));
++        p[0] = TYPE_DISK;
++        break;
++    case RES_TYPE_ARRAY:
++        product = g_strdup_printf("IPR-0   %08X", ipr_volume_number(v) + 1);
++        serial = g_strdup_printf("%08X", ipr_volume_number(v) + 1);
++        p[0] = TYPE_STORAGE_ARRAY;
++        break;
++    default:
++        product = g_strdup("MODELDISK");
++        serial = g_strdup_printf("%08X", ipr_volume_number(v) + 2);
++        p[0] = TYPE_DISK;
++        break;
++    }
++    p[2] = 3;
++    p[3] = 2;
++    p[4] = 44 - 5;
++    p[7] = 2;
++    strpadcpy((char *)p + 8, 8, "IBM", ' ');
++    strpadcpy((char *)p + 16, 16, product, ' ');
++    strpadcpy((char *)p + 32, 4, "", ' ');
++    strpadcpy((char *)p + 36, 8, serial, ' ');
++}
++
++/* The bytes of the path are the model's own but for their end, 0xff */
++static void ipr_path(uint8_t *p, uint8_t type, int v)
++{
++    memset(p, 0xff, 8);
++    switch (type) {
++    case RES_TYPE_IOA:
++        p[0] = 0xfe;
++        break;
++    case RES_TYPE_VOLUME:
++        p[0] = 0xfd;
++        p[1] = v;
++        break;
++    case RES_TYPE_ARRAY:
++        p[0] = 0xfc;
++        p[1] = v;
++        break;
++    default:                    /* ipr_is_device(): 00, and byte 2 not ff */
++        p[0] = 0x00;
++        p[1] = 0x0c;
++        p[2] = v;
++        break;
++    }
++}
++
++/* ipr.h struct ipr_config_table_entry64 */
++static void ipr_config_entry(IprState *s, uint8_t *p, uint8_t type, int v)
++{
++    memset(p, 0, CFG_ENTRY);
++    p[0] = type;
++    p[2] = type == RES_TYPE_VOLUME ? v : 0xff;
++    p[3] = type == RES_TYPE_IOA ? 0xff : v;
++    stl_be_p(p + 8, ipr_handle(s, type, v));
++    stq_be_p(p + 16, 0x1060000000000000ull | (uint64_t)type << 32 | (v + 1));
++    stq_be_p(p + 32, 0x1060000100000000ull | type << 16 | (v + 1));
++    ipr_path(p + 48, type, v);
++    ipr_std_inquiry(s, p + 56, type, v);
++}
++
++/* ---- what the adapter reports by itself ---- */
++
++static void ipr_deliver(IprState *s)
++{
++    IprCmd *c, *n;
++
++    QTAILQ_FOREACH_SAFE(c, &s->commands, next, n) {
++        if (c->type != RQ_HCAM) {
++            continue;
++        }
++        for (GList *l = s->events.head; l; l = l->next) {
++            IprEvent *e = l->data;
++
++            if (e->type != c->cdb[1]) {
++                continue;
++            }
++            g_queue_delete_link(&s->events, l);
++            if (s->events_lost && e->type == HCAM_LOG) {
++                e->data[2] = 0x80;
++                s->events_lost = false;
++            }
++            ipr_log(s, "report type=%u notify=%02x overlay=%02x ioasc=%08x",
++                    e->type, e->data[1], e->data[4],
++                    e->type == HCAM_LOG ? ldl_be_p(e->data + HCAM_HDR) : 0);
++            ipr_answer(c, e->data, e->len);
++            g_free(e);
++            break;
++        }
++    }
++}
++
++static void ipr_report(IprState *s, uint8_t type, uint8_t notify,
++                       uint8_t overlay, const uint8_t *body, uint32_t len)
++{
++    IprEvent *e;
++
++    if (g_queue_get_length(&s->events) >= 16) {
++        s->events_lost = true;
++        ipr_log(s, "a report is lost: 16 wait for a buffer of the host");
++        return;
++    }
++    e = g_new0(IprEvent, 1);
++    e->type = type;
++    e->len = HCAM_HDR + len;
++    e->data[0] = type == HCAM_CONFIG ? 0xe1 : 0xe2;
++    e->data[1] = notify;
++    e->data[4] = overlay;
++    stl_be_p(e->data + 20, len);
++    memcpy(e->data + HCAM_HDR, body, len);
++    g_queue_push_tail(&s->events, e);
++    ipr_deliver(s);
++}
++
++/* ipr.h struct ipr_hostrcb64_error, its head */
++static void ipr_error_head(IprState *s, uint8_t *p, uint32_t ioasc,
++                           uint8_t type, int v)
++{
++    memset(p, 0, ERR64_HDR);
++    stl_be_p(p, ioasc);
++    stl_be_p(p + 4, s->firmware);
++    stl_be_p(p + 8, ipr_handle(s, type, v));
++    ipr_path(p + 32, type, v);
++}
++
++/* ipr.h struct ipr_hostrcb_type_21_error, shown by ipr_log_sis64_device_error */
++static void ipr_report_failed(IprCmd *c, uint32_t ioasc)
++{
++    uint8_t p[ERR64_HDR + 144 + 16] = { }, *e = p + ERR64_HDR;
++
++    ipr_error_head(c->s, p, ioasc, RES_TYPE_DISK, c->volume);
++    stl_be_p(e + 8, 0x10600001);
++    stl_be_p(e + 12, c->volume);
++    ipr_path(e + 16, RES_TYPE_DISK, c->volume);
++    pstrcpy((char *)e + 24, 32, "Command failed by x-fail-count");
++    pstrcpy((char *)e + 56, 32, "none");
++    e[88] = 0x70;
++    e[90] = ioasc >> 24;
++    e[95] = 10;
++    e[100] = ioasc >> 16;
++    e[101] = ioasc >> 8;
++    memcpy(e + 120, c->cdb, 16);
++    stl_be_p(e + 136, c->data_len);
++    stl_be_p(e + 140, 16);
++    ipr_report(c->s, HCAM_LOG, 0x10, 0x21, p, sizeof(p));
++}
++
++static void ipr_ext_vpd(IprState *s, uint8_t *p, uint8_t type, int v)
++{
++    uint8_t inq[44];
++
++    ipr_std_inquiry(s, inq, type, v);
++    memcpy(p, inq + 8, 24);
++    memcpy(p + 24, inq + 36, 8);
++    stl_be_p(p + 32, 0x10600001);
++    stl_be_p(p + 36, type << 8 | (v + 1));
++}
++
++/* ipr.h struct ipr_hostrcb_type_24_error, shown by ipr_log_sis64_array_error */
++static void ipr_report_missing(IprState *s, int v)
++{
++    uint8_t p[ERR64_HDR + 168 + 60] = { }, *e = p + ERR64_HDR;
++
++    ipr_error_head(s, p, IOASC_ARRAY_MISSING, RES_TYPE_ARRAY, v);
++    ipr_ext_vpd(s, e, RES_TYPE_IOA, -1);
++    ipr_ext_vpd(s, e + 40, RES_TYPE_IOA, -1);
++    e[82] = 0xff;
++    e[83] = v;
++    ipr_path(e + 84, RES_TYPE_VOLUME, v);
++    pstrcpy((char *)e + 92, 8, "0");
++    ipr_ext_vpd(s, e + 100, RES_TYPE_ARRAY, v);
++    e[167] = 1;
++    ipr_ext_vpd(s, e + 168, RES_TYPE_DISK, v);
++    ipr_path(e + 168 + 44, RES_TYPE_DISK, v);
++    memset(e + 168 + 52, 0xff, 8);
++    ipr_report(s, HCAM_LOG, 0x10, 0x24, p, sizeof(p));
++}
++
++static void ipr_report_change(IprState *s, uint8_t notify, int v)
++{
++    static const uint8_t types[] = {
++        RES_TYPE_VOLUME, RES_TYPE_ARRAY, RES_TYPE_DISK
++    };
++    uint8_t p[CFG_ENTRY];
++
++    for (int i = 0; i < (s->members ? 3 : 1); i++) {
++        ipr_config_entry(s, p, types[i], v);
++        ipr_report(s, HCAM_CONFIG, notify, 0, p, sizeof(p));
++    }
++}
++
++static void ipr_ask_reset(IprState *s)
++{
++    uint8_t p[ERR64_HDR + 16] = { };
++
++    ipr_log(s, "fault: the adapter asks for a reset");
++    ipr_error_head(s, p, IOASC_RESET_REQUIRED, RES_TYPE_IOA, -1);
++    ipr_report(s, HCAM_LOG, 0x10, 0xff, p, sizeof(p));
++}
++
++static void ipr_check_unit(IprState *s)
++{
++    uint8_t *p = s->record;
++
++    ipr_log(s, "fault: unit check, ioasc=%08x", s->unit_check_ioasc);
++    memset(p, 0, sizeof(s->record));
++    p[0] = 0xe2;
++    p[1] = 0x10;
++    p[4] = 0xff;
++    stl_be_p(p + 20, ERR64_HDR + 16);
++    ipr_error_head(s, p + HCAM_HDR, s->unit_check_ioasc, RES_TYPE_IOA, -1);
++    s->record_len = HCAM_HDR + ERR64_HDR + 16;
++    s->record_valid = true;
++    s->record_shown = false;
++    s->stage = IPR_CHECKED;
++    ipr_raise(s, INT_UNIT_CHECKED);
++}
++
++/* ---- volumes ---- */
++
++static void ipr_scsi_transfer(SCSIRequest *req, uint32_t len)
++{
++    IprCmd *c = req->hba_private;
++
++    if (!ipr_move(c, scsi_req_get_buf(req), len,
++                  req->cmd.mode == SCSI_XFER_FROM_DEV)) {
++        c->cancel_ioasc = IOASC_PCI_BUS;
++        scsi_req_cancel(req);
++        return;
++    }
++    scsi_req_continue(req);
++}
++
++static void ipr_scsi_complete(SCSIRequest *req, size_t residual)
++{
++    IprCmd *c = req->hba_private;
++    uint32_t left = c->data_len - c->moved, ioasc = 0;
++
++    c->req = NULL;
++    if (req->status == CHECK_CONDITION) {
++        SCSISense sense = scsi_parse_sense_buf(req->sense, req->sense_len);
++
++        ioasc = sense.key << 24 | sense.asc << 16 | sense.ascq << 8;
++        if (sense.key == ABORTED_COMMAND || sense.key == MEDIUM_ERROR ||
++            sense.key == HARDWARE_ERROR) {
++            c->failing_lba = req->cmd.lba;
++            ioasc = req->cmd.mode == SCSI_XFER_TO_DEV ? IOASC_DISK_PROBLEM
++                                                      : IOASC_MEDIUM;
++        }
++    } else if (req->status != GOOD) {
++        ioasc = IOASC_DISK_PROBLEM;
++    } else if (left && !(c->flags_hi & FHI_NO_ULEN_CHK)) {
++        ioasc = IOASC_UNDERLENGTH_SOFT;
++    }
++    scsi_req_unref(req);
++    ipr_finish(c, ioasc, left);
++}
++
++static void ipr_scsi_cancelled(SCSIRequest *req)
++{
++    IprCmd *c = req->hba_private;
++
++    c->req = NULL;
++    scsi_req_unref(req);
++    if (c->cancel_ioasc) {
++        ipr_finish(c, c->cancel_ioasc, c->data_len - c->moved);
++    } else {
++        ipr_forget(c);
++    }
++}
++
++static const SCSIBusInfo ipr_scsi_info = {
++    .tcq = true,
++    .max_channel = IPR_VOLUME_CHANNEL,
++    .max_target = IPR_VOLUMES - 1,
++    .max_lun = 0,
++    .transfer_data = ipr_scsi_transfer,
++    .complete = ipr_scsi_complete,
++    .cancel = ipr_scsi_cancelled,
++};
++
++typedef struct IprOpcode {
++    uint8_t op;
++    const char *name;
++    bool moves;         /* its blocks and its data have to agree */
++    bool writes;
++} IprOpcode;
++
++/* What a volume takes (own choice: what Linux's disk driver may send) */
++static const IprOpcode ipr_opcodes[] = {
++    { TEST_UNIT_READY, "TEST UNIT READY" },
++    { REQUEST_SENSE, "REQUEST SENSE" },
++    { READ_6, "READ(6)", true },
++    { WRITE_6, "WRITE(6)", true, true },
++    { INQUIRY, "INQUIRY" },
++    { MODE_SENSE, "MODE SENSE(6)" },
++    { START_STOP, "START STOP UNIT" },
++    { READ_CAPACITY_10, "READ CAPACITY(10)" },
++    { READ_10, "READ(10)", true },
++    { WRITE_10, "WRITE(10)", true, true },
++    { SYNCHRONIZE_CACHE, "SYNCHRONIZE CACHE(10)" },
++    { MODE_SENSE_10, "MODE SENSE(10)" },
++    { READ_16, "READ(16)", true },
++    { WRITE_16, "WRITE(16)", true, true },
++    { SYNCHRONIZE_CACHE_16, "SYNCHRONIZE CACHE(16)" },
++    { SERVICE_ACTION_IN_16, "READ CAPACITY(16)" },
++    { READ_12, "READ(12)", true },
++    { WRITE_12, "WRITE(12)", true, true },
++};
++
++static bool ipr_matches(IprState *s, IprCmd *c, uint64_t lba, uint32_t blocks)
++{
++    return (s->fail_volume == ANY || s->fail_volume == c->volume) &&
++           (s->fail_opcode == ANY_OPCODE || s->fail_opcode == c->cdb[0]) &&
++           (s->fail_lba == UINT64_MAX ||
++            (lba != UINT64_MAX && s->fail_lba >= lba &&
++             s->fail_lba < lba + blocks));
++}
++
++static void ipr_volume_command(IprCmd *c)
++{
++    IprState *s = c->s;
++    IprVolume *v = &s->volume[c->volume];
++    const IprOpcode *o = NULL;
++    SCSICommand cmd = { };
++    uint64_t lba = UINT64_MAX;
++    uint32_t blocks = 0;
++    int32_t n;
++
++    for (unsigned i = 0; i < ARRAY_SIZE(ipr_opcodes); i++) {
++        if (ipr_opcodes[i].op == c->cdb[0]) {
++            o = &ipr_opcodes[i];
++        }
++    }
++    if (!o || scsi_req_parse_cdb(v->dev, &cmd, c->cdb, sizeof(c->cdb))) {
++        ipr_bad(c, IOASC_BAD_OPCODE, CB_CDB, "volume %d has no such command",
++                c->volume);
++        return;
++    }
++    if (o->moves) {
++        lba = cmd.lba;
++        blocks = cmd.xfer / v->dev->blocksize;
++    }
++    s->n_commands++;
++    ipr_log(s, "cmd volume=%d op=%02x %s lba=%" PRId64 " blocks=%u bytes=%u "
++            "dir=%s queue=%u handle=0x%x", c->volume, c->cdb[0], o->name,
++            o->moves ? (int64_t)lba : -1, blocks, c->data_len,
++            !c->data_len ? "none" : c->flags_hi & FHI_WRITE ? "write" : "read",
++            c->queue, c->rsp_handle);
++
++    /* The faults, which the volume does not see */
++    if (s->unit_check && !--s->unit_check) {
++        c->waits = true;
++        ipr_check_unit(s);
++        return;
++    }
++    if (s->ask_reset && !--s->ask_reset) {
++        ipr_ask_reset(s);
++    }
++    if (s->mute_count) {
++        s->mute_count--;
++        c->waits = true;
++        ipr_log(s, "fault: handle=0x%x is never answered", c->rsp_handle);
++        return;
++    }
++    if (s->fail_count && ipr_matches(s, c, lba, blocks)) {
++        s->fail_count--;
++        ipr_log(s, "fault: handle=0x%x fails, the volume does not see it",
++                c->rsp_handle);
++        c->ilid = 1;
++        c->failing_lba = o->moves ? lba : 0;
++        ipr_report_failed(c, s->fail_ioasc);
++        ipr_finish(c, s->fail_ioasc, c->data_len);
++        return;
++    }
++
++    if (o->moves && cmd.xfer != c->data_len) {
++        ipr_bad(c, c->data_len < cmd.xfer ? IOASC_OVERLENGTH
++                                          : IOASC_UNDERLENGTH, CB_DATA_LEN,
++                "the command moves %zu bytes, the IOARCB says %u", cmd.xfer,
++                c->data_len);
++        return;
++    }
++    if (cmd.xfer > c->data_len) {
++        ipr_bad(c, IOASC_OVERLENGTH, CB_DATA_LEN, "the command may answer %zu "
++                "bytes, the IOARCB has room for %u", cmd.xfer, c->data_len);
++        return;
++    }
++    /* ipr.h IPR_VSET_MAX_SECTORS, ipr_sdev_configure() */
++    if (c->data_len > 512 * 512) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_DATA_LEN, "%u bytes; a volume takes "
++                "512 sectors of 512 bytes at once", c->data_len);
++        return;
++    }
++    if (v->wants_start) {
++        if (c->cdb[0] == START_STOP && (c->cdb[4] & 1)) {
++            v->wants_start = false;
++        } else if (c->cdb[0] != INQUIRY && c->cdb[0] != REQUEST_SENSE) {
++            ipr_finish(c, IOASC_INIT_REQUIRED, c->data_len);
++            return;
++        }
++    }
++
++    /* The adapter tells its host of resets by itself */
++    v->dev->unit_attention = SENSE_CODE(NO_SENSE);
++    if (o->writes) {
++        s->n_writes++;
++    }
++    c->req = scsi_req_new(v->dev, c->rsp_handle, 0, c->cdb, sizeof(c->cdb), c);
++    n = scsi_req_enqueue(c->req);
++    if (n) {
++        scsi_req_continue(c->req);
++    }
++}
++
++/* ---- the adapter's own commands ---- */
++
++static void ipr_identify(IprCmd *c)
++{
++    IprState *s = c->s;
++    const uint8_t *cdb = c->cdb;
++    bool selects = cdb[1] & 2;
++    unsigned index = selects ? cdb[9] : 0, vector = selects ? cdb[14] : 0;
++    uint64_t addr = (uint64_t)ldl_be_p(cdb + 10) << 32 | ldl_be_p(cdb + 2);
++    uint32_t bytes = lduw_be_p(cdb + 7);
++    PCIDevice *d = PCI_DEVICE(s);
++    unsigned vectors = msix_enabled(d) ? IPR_VECTORS
++                       : msi_enabled(d) ? msi_nr_vectors_allocated(d) : 1;
++    g_autofree uint8_t *old = NULL;
++    IprQueue *q;
++
++    if ((cdb[1] & ~3) || !(cdb[1] & 1)) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 1, "byte 1 is %02x; bit 0 says "
++                "SIS-64, bit 1 that a queue is chosen", cdb[1]);
++    } else if (!selects && (cdb[9] || cdb[14])) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 9, "a queue number without the "
++                "bit that chooses one");
++    } else if (index >= IPR_QUEUES) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 9, "queue %u of %u", index,
++                IPR_QUEUES);
++    } else if (vector >= vectors) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 14, "message %u, %u are enabled",
++                vector, vectors);
++    } else if (!bytes || bytes % 4 || addr % 4) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 7, "a queue of %u bytes at 0x%"
++                PRIx64 "; its entries have 4", bytes, addr);
++    } else if (c->data_len) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_DATA_LEN, "the command has no data");
++    } else if (s->queue[index].outstanding > (index == c->queue ? 1 : 0)) {
++        ipr_bad(c, IOASC_BAD_SEQUENCE, CB_CDB, "queue %u has %u commands "
++                "outstanding", index, s->queue[index].outstanding);
++    } else {
++        old = g_malloc(bytes);
++        if (!ipr_dma(s, addr, old, bytes, false, "a response queue")) {
++            ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 2, "the queue cannot be "
++                    "reached");
++            return;
++        }
++        if (!buffer_is_zero(old, bytes)) {
++            ipr_log(s, "note: queue %u is not zero before it is identified; "
++                    "old toggle bits may be taken for responses", index);
++        }
++        q = &s->queue[index];
++        q->known = true;
++        q->addr = addr;
++        q->entries = bytes / 4;
++        q->at = 0;
++        q->toggle = 1;
++        q->vector = vector;
++        ipr_log(s, "queue %u: %u entries at 0x%" PRIx64 ", message %u", index,
++                q->entries, addr, vector);
++        ipr_finish(c, 0, 0);
++    }
++}
++
++static void ipr_inquiry(IprCmd *c)
++{
++    IprState *s = c->s;
++    uint8_t p[100] = { };
++    uint32_t len = 0;
++
++    if (c->cdb[4] != c->data_len || c->cdb[3] || (c->cdb[1] & ~1)) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 4, "INQUIRY of %u bytes, the "
++                "IOARCB says %u", c->cdb[4], c->data_len);
++        return;
++    }
++    if (!(c->cdb[1] & 1)) {             /* struct ipr_ioa_vpd */
++        if (c->cdb[2]) {
++            ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 2, "a page without the bit "
++                    "that asks for one");
++            return;
++        }
++        ipr_std_inquiry(s, p, RES_TYPE_IOA, -1);
++        memset(p + 44, ' ', 56);
++        p[4] = 100 - 5;
++        len = 100;
++    } else {
++        p[0] = TYPE_STORAGE_ARRAY;
++        p[1] = c->cdb[2];
++        switch (c->cdb[2]) {
++        case 0x00:                      /* struct ipr_inquiry_page0 */
++            p[4] = 0x00;
++            p[5] = 0x03;
++            p[6] = 0xc4;
++            p[7] = 0xd0;
++            p[3] = 4;
++            len = 8;
++            break;
++        case 0x03:                      /* struct ipr_inquiry_page3 */
++            p[3] = 20;
++            p[4] = 16;
++            stl_be_p(p + 12, s->firmware);
++            len = 24;
++            break;
++        case 0xc4:                      /* struct ipr_inquiry_pageC4 */
++            p[3] = 24;
++            p[4] = 0x08;                /* IPR_CAP_SYNC_CACHE */
++            len = 28;
++            break;
++        case 0xd0:                      /* struct ipr_inquiry_cap */
++            p[3] = 20;
++            p[8] = s->dual_raid ? 0x80 : 0;
++            len = 24;
++            break;
++        default:
++            ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 2, "no inquiry page %02x",
++                    c->cdb[2]);
++            return;
++        }
++    }
++    ipr_answer(c, p, len);
++}
++
++static void ipr_query_config(IprCmd *c)
++{
++    IprState *s = c->s;
++    uint32_t bytes = c->cdb[6] << 16 | lduw_be_p(c->cdb + 7), n = 0;
++    uint8_t p[CFG_HDR + (1 + 3 * IPR_VOLUMES) * CFG_ENTRY] = { };
++
++    if (bytes != c->data_len) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 6, "a table of %u bytes, the "
++                "IOARCB says %u", bytes, c->data_len);
++        return;
++    }
++    ipr_config_entry(s, p + CFG_HDR + n++ * CFG_ENTRY, RES_TYPE_IOA, -1);
++    for (int i = 0; i < IPR_VOLUMES; i++) {
++        int v = s->reverse && (s->generation & 1) ? IPR_VOLUMES - 1 - i : i;
++
++        if (!s->volume[v].dev || s->volume[v].lost) {
++            continue;
++        }
++        if (s->members) {
++            ipr_config_entry(s, p + CFG_HDR + n++ * CFG_ENTRY, RES_TYPE_DISK,
++                             v);
++            ipr_config_entry(s, p + CFG_HDR + n++ * CFG_ENTRY, RES_TYPE_ARRAY,
++                             v);
++        }
++        ipr_config_entry(s, p + CFG_HDR + n++ * CFG_ENTRY, RES_TYPE_VOLUME, v);
++    }
++    stw_be_p(p, n);
++    if (bytes < CFG_HDR + n * CFG_ENTRY) {
++        ipr_bad(c, IOASC_BAD_PARAMETER, CB_CDB + 6, "the table has %u bytes, "
++                "the host's buffer %u", CFG_HDR + n * CFG_ENTRY, bytes);
++        return;
++    }
++    ipr_log(s, "configuration table: %u resources", n);
++    s->config_read = true;
++    ipr_answer(c, p, CFG_HDR + n * CFG_ENTRY);
++}
++
++/* ipr.h struct ipr_mode_pages with page 24 or page 28, one bus */
++static void ipr_mode_sense(IprCmd *c)
++{
++    IprState *s = c->s;
++    uint8_t p[24] = { };
++
++    if (c->cdb[4] != c->data_len || c->cdb[1] || c->cdb[3]) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 4, "MODE SENSE of %u bytes, the "
++                "IOARCB says %u", c->cdb[4], c->data_len);
++    } else if (c->cdb[2] == 0x24 && s->dual_raid) {
++        p[0] = 4 + 3 - 1;
++        p[4] = 0x24;
++        p[5] = 1;
++        ipr_answer(c, p, 7);
++    } else if (c->cdb[2] == 0x28 && s->page_28) {
++        p[0] = 4 + 20 - 1;
++        p[4] = 0x28;
++        p[5] = 18;
++        p[6] = 1;
++        p[7] = 16;
++        p[14] = 16;                     /* bus_width */
++        stl_be_p(p + 16, 3000);
++        ipr_answer(c, p, 24);
++    } else {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 2, "no mode page %02x",
++                c->cdb[2]);
++    }
++}
++
++static void ipr_mode_select(IprCmd *c)
++{
++    IprState *s = c->s;
++    uint8_t p[255] = { };
++    uint32_t len = c->data_len;
++
++    if (c->cdb[4] != len || len < 6) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 4, "MODE SELECT of %u bytes, "
++                "the IOARCB says %u", c->cdb[4], len);
++    } else if (c->cdb[1] != 0x11) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 1, "byte 1 is %02x, not 11",
++                c->cdb[1]);
++    } else if (!ipr_move(c, p, len, false)) {
++        ipr_finish(c, IOASC_PCI_BUS, len);
++    } else if (p[0] || p[3] ||
++               !((p[4] == 0x24 && s->dual_raid && len == 7 && p[5] == 1) ||
++                 (p[4] == 0x28 && s->page_28 && len == 24 && p[5] == 18 &&
++                  p[6] == 1 && p[7] == 16 && !p[8] && p[14] == 16))) {
++        ipr_bad(c, IOASC_BAD_PARAMETER, 0, "MODE SELECT with page %02x, "
++                "length byte %u, %u bytes: not as it was read", p[4], p[0],
++                len);
++    } else {
++        ipr_log(s, "mode page %02x set", p[4]);
++        ipr_finish(c, 0, 0);
++    }
++}
++
++/* ipr.h struct ipr_supported_device, 44 bytes */
++static void ipr_set_supported(IprCmd *c)
++{
++    uint8_t p[44];
++
++    if (lduw_be_p(c->cdb + 7) != c->data_len || c->data_len != sizeof(p) ||
++        c->cdb[1] != 0x80) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 7, "a record of %u bytes, the "
++                "IOARCB says %u, it has 44", lduw_be_p(c->cdb + 7),
++                c->data_len);
++    } else if (!ipr_move(c, p, sizeof(p), false)) {
++        ipr_finish(c, IOASC_PCI_BUS, c->data_len);
++    } else if (lduw_be_p(p) != sizeof(p) || p[3] != 1) {
++        ipr_bad(c, IOASC_BAD_PARAMETER, 0, "the record says %u bytes, %u "
++                "records", lduw_be_p(p), p[3]);
++    } else {
++        ipr_log(c->s, "supported device: %.24s", p + 4);
++        ipr_finish(c, 0, 0);
++    }
++}
++
++static void ipr_shutdown(IprCmd *c)
++{
++    IprState *s = c->s;
++
++    if (c->cdb[1] != 0x00 && c->cdb[1] != 0x40 && c->cdb[1] != 0x80) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 1, "no such kind of shutdown: "
++                "%02x", c->cdb[1]);
++        return;
++    }
++    for (int v = 0; v < IPR_VOLUMES; v++) {
++        if (s->volume[v].dev) {
++            BlockBackend *blk = s->volume[v].dev->conf.blk;
++
++            blk_drain(blk);
++            if (blk_is_writable(blk)) {
++                blk_flush(blk);
++            }
++        }
++    }
++    ipr_log(s, "shutdown %02x: the volumes are written out", c->cdb[1]);
++    if (c->cdb[1] != 0x40) {
++        s->stage = IPR_SHUT;
++    }
++    ipr_finish(c, 0, 0);
++}
++
++static void ipr_cancel_command(IprCmd *c)
++{
++    IprState *s = c->s;
++    uint64_t pa = (uint64_t)ldl_be_p(c->cdb + 10) << 32 | ldl_be_p(c->cdb + 2);
++    IprCmd *o;
++
++    if (c->cdb[1] != 1) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 1, "byte 1 is %02x; 01 says a "
++                "64-bit address", c->cdb[1]);
++        return;
++    }
++    QTAILQ_FOREACH(o, &s->commands, next) {
++        if (o != c && o->pa == pa) {
++            ipr_log(s, "cancelled: op=%02x handle=0x%x", o->cdb[0],
++                    o->rsp_handle);
++            ipr_cancel(o, IOASC_ABORTED);
++            ipr_finish(c, 0, 0);
++            return;
++        }
++    }
++    ipr_finish(c, IOASC_CANCEL_NOT_FOUND, 0);
++}
++
++static void ipr_hcam(IprCmd *c)
++{
++    if (c->cdb[1] != HCAM_CONFIG && c->cdb[1] != HCAM_LOG) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 1, "no report of type %02x",
++                c->cdb[1]);
++    } else if (lduw_be_p(c->cdb + 7) != c->data_len) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 7, "a report of %u bytes, the "
++                "IOARCB says %u", lduw_be_p(c->cdb + 7), c->data_len);
++    } else if (c->data_len < HCAM_SIZE) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_DATA_LEN, "a buffer of %u bytes; a "
++                "report has up to %u", c->data_len, HCAM_SIZE);
++    } else {
++        c->waits = true;
++        ipr_log(c->s, "buffer for reports of type %u, handle=0x%x", c->cdb[1],
++                c->rsp_handle);
++        ipr_deliver(c->s);
++    }
++}
++
++static void ipr_adapter_command(IprCmd *c)
++{
++    IprState *s = c->s;
++    uint8_t op = c->cdb[0];
++    uint8_t type = op == OP_HCAM ? RQ_HCAM : op >= 0xc0 ? RQ_IOA : RQ_SCSI;
++    bool writes = op == MODE_SELECT || op == OP_SET_SUPPORTED;
++
++    if (c->type != type) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_TYPE, "request type %u, not %u",
++                c->type, type);
++        return;
++    }
++    if (c->data_len && writes != !!(c->flags_hi & FHI_WRITE)) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_FLAGS_HI, "the data goes the other "
++                "way");
++        return;
++    }
++    ipr_log(s, "ioa op=%02x %02x %02x bytes=%u queue=%u handle=0x%x", op,
++            c->cdb[1], c->cdb[2], c->data_len, c->queue, c->rsp_handle);
++    if (s->stage == IPR_SHUT && op != OP_CANCEL) {
++        ipr_finish(c, IOASC_IS_SHUT_DOWN, c->data_len);
++        return;
++    }
++    switch (op) {
++    case OP_IDENTIFY_HRRQ:
++        ipr_identify(c);
++        break;
++    case INQUIRY:
++        ipr_inquiry(c);
++        break;
++    case OP_QUERY_CONFIG:
++        ipr_query_config(c);
++        break;
++    case MODE_SENSE:
++        ipr_mode_sense(c);
++        break;
++    case MODE_SELECT:
++        ipr_mode_select(c);
++        break;
++    case OP_SET_SUPPORTED:
++        ipr_set_supported(c);
++        break;
++    case OP_SERVICE_ACTION:
++        if (c->cdb[1] != 0x14 || c->cdb[2] != 0x40 || c->data_len) {
++            ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 1, "no service action "
++                    "%02x %02x", c->cdb[1], c->cdb[2]);
++        } else {
++            ipr_finish(c, 0, 0);
++        }
++        break;
++    case OP_SHUTDOWN:
++        ipr_shutdown(c);
++        break;
++    case OP_CANCEL:
++        ipr_cancel_command(c);
++        break;
++    case OP_HCAM:
++        ipr_hcam(c);
++        break;
++    case WRITE_BUFFER:
++        ipr_bad(c, IOASC_NOT_ALLOWED, CB_CDB, "a microcode download");
++        break;
++    default:
++        ipr_bad(c, op < 0xc0 ? IOASC_BAD_OPCODE : IOASC_BAD_PACKET, CB_CDB,
++                "the adapter has no such command");
++        break;
++    }
++}
++
++/* Commands to a volume, its disk or its array */
++static void ipr_resource_command(IprCmd *c, uint8_t type)
++{
++    IprState *s = c->s;
++    uint8_t op = c->cdb[0], p[44];
++
++    if (c->type != (op >= 0xc0 ? RQ_IOA : RQ_SCSI)) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_TYPE, "request type %u for this "
++                "command", c->type);
++    } else if (s->stage == IPR_SHUT) {
++        ipr_finish(c, IOASC_IS_SHUT_DOWN, c->data_len);
++    } else if (!s->config_read) {
++        ipr_bad(c, IOASC_BAD_SEQUENCE, CB_CDB, "a command to a resource "
++                "before the configuration table was read");
++    } else if (op == OP_CANCEL_ALL || op == OP_RESET_DEVICE) {
++        unsigned n = ipr_cancel_volume(s, c->volume, op == OP_CANCEL_ALL ?
++                                       IOASC_ABORTED : IOASC_WAS_RESET);
++
++        ipr_log(s, "%s volume=%d: %u commands returned", op == OP_CANCEL_ALL ?
++                "cancel all" : "reset", c->volume, n);
++        ipr_finish(c, 0, 0);
++    } else if (op >= 0xc0) {
++        ipr_bad(c, IOASC_BAD_PACKET, CB_CDB, "the resource has no such "
++                "command, or its answer is not described");
++    } else if (type == RES_TYPE_VOLUME) {
++        ipr_volume_command(c);
++    } else if (op == TEST_UNIT_READY && !c->data_len) {
++        ipr_finish(c, 0, 0);
++    } else if (op == INQUIRY && !(c->cdb[1] & 1)) {
++        ipr_std_inquiry(s, p, type, c->volume);
++        ipr_answer(c, p, sizeof(p));
++    } else {
++        ipr_bad(c, IOASC_NOT_ALLOWED, CB_CDB, "a command to %s of volume %d",
++                type == RES_TYPE_DISK ? "the disk" : "the array", c->volume);
++    }
++}
++
++/* ---- the fetch of an IOARCB ---- */
++
++/* Returns why it is refused; what is wrong before the answer's way is known */
++static const char *ipr_parse(IprState *s, IprCmd *c, const uint8_t *cb,
++                             uint32_t len, unsigned *field)
++{
++    static const struct {
++        uint8_t at, n;
++    } zero[] = {
++        { CB_RESERVED1, 12 }, { CB_READ_DATA_LEN, 8 }, { CB_READ_IOADL, 12 },
++        { CB_RESERVED4, 3 }, { CB_PKT_RESERVED2, 1 }, { CB_ADD_LEN, 2 },
++        { CB_RESERVED5, 24 },
++    };
++    uint32_t bytes = ldl_be_p(cb + CB_IOADL_LEN), sum = 0;
++    uint32_t dir;
++
++    for (unsigned i = 0; i < ARRAY_SIZE(zero); i++) {
++        if (!buffer_is_zero(cb + zero[i].at, zero[i].n)) {
++            *field = zero[i].at;
++            return "a field SIS-64 does not use is not zero";
++        }
++    }
++    *field = CB_ADD_OFFSET;
++    if (lduw_be_p(cb + CB_ADD_OFFSET) &&
++        lduw_be_p(cb + CB_ADD_OFFSET) != CB_SIZE) {
++        return "the offset of further parameters is not that of their end";
++    }
++    *field = CB_FLAGS_HI;
++    if ((c->flags_hi & ~FHI_KNOWN) || (c->flags_lo & ~FLO_KNOWN)) {
++        return "a flag that is not described";
++    }
++    *field = CB_IOADL_LEN;
++    if (bytes % IOADL_SIZE || bytes / IOADL_SIZE > IOADL_MAX ||
++        !bytes != !c->data_len) {
++        return "the IOADL's length does not fit the data's";
++    }
++    if (bytes > 128 && len < 512) {
++        return "more than 8 descriptors and not the size bit for 512 bytes";
++    }
++    c->nsg = bytes / IOADL_SIZE;
++    if (!c->nsg) {
++        return NULL;
++    }
++    *field = CB_IOADL;
++    if (ldq_be_p(cb + CB_IOADL) != c->pa + CB_SIZE) {
++        return "the IOADL does not follow the IOARCB";
++    }
++    if (bytes > len - CB_SIZE &&
++        !ipr_dma(s, c->pa + len, (uint8_t *)cb + len, bytes - (len - CB_SIZE),
++                 false, "an IOADL")) {
++        return "the IOADL cannot be reached";
++    }
++    dir = c->flags_hi & FHI_WRITE ? DL_WRITE : DL_READ;
++    for (unsigned i = 0; i < c->nsg; i++) {
++        const uint8_t *d = cb + CB_SIZE + i * IOADL_SIZE;
++        uint32_t flags = ldl_be_p(d);
++
++        *field = CB_SIZE + i * IOADL_SIZE;
++        if (flags != (dir | (i == c->nsg - 1 ? DL_LAST : 0))) {
++            return "a descriptor's flags fit neither the direction nor the "
++                   "place";
++        }
++        c->sg[i].len = ldl_be_p(d + 4);
++        c->sg[i].addr = ldq_be_p(d + 8);
++        if (!c->sg[i].len || c->sg[i].len > c->data_len - sum) {
++            return "the descriptors' lengths are not those of the data";
++        }
++        if ((c->flags_lo & FLO_ALIGNED) && c->sg[i].addr % 4) {
++            return "a buffer said to be aligned is not (4 bytes)";
++        }
++        sum += c->sg[i].len;
++    }
++    return sum == c->data_len ? NULL
++                              : "the descriptors' lengths are not those of "
++                                "the data";
++}
++
++static void ipr_fetch(IprState *s, uint64_t value)
++{
++    uint8_t cb[CB_SIZE + IOADL_MAX * IOADL_SIZE] = { };
++    uint64_t pa = value & ~7ull;
++    uint32_t len = value & 4 ? 512 : 256;
++    unsigned field = 0;
++    const char *why;
++    uint8_t type = 0;
++    IprCmd *c, *o;
++
++    if (s->stage != IPR_OPERATIONAL && s->stage != IPR_SHUT) {
++        ipr_refuse(s, "IOARRIN 0x%" PRIx64 ": the adapter is %s", value,
++                   ipr_stage_name[s->stage]);
++        ipr_raise(s, INT_IOARRIN_LOST);
++        return;
++    }
++    if (s->uproc & UPROC_RESET_ALERT) {
++        ipr_refuse(s, "IOARRIN 0x%" PRIx64 " after the alert of a reset",
++                   value);
++        ipr_raise(s, INT_IOARRIN_LOST);
++        return;
++    }
++    if (!ipr_dma(s, pa, cb, len, false, "an IOARCB")) {
++        ipr_raise(s, INT_IOARCB_XFER_FAILED);
++        return;
++    }
++
++    c = g_new0(IprCmd, 1);
++    c->s = s;
++    c->pa = pa;
++    c->volume = -1;
++    c->res_handle = ldl_be_p(cb + CB_RES_HANDLE);
++    c->rsp_handle = ldl_be_p(cb + CB_RSP_HANDLE);
++    c->queue = cb[CB_HRRQ];
++    c->type = cb[CB_TYPE];
++    c->flags_hi = cb[CB_FLAGS_HI];
++    c->flags_lo = cb[CB_FLAGS_LO];
++    memcpy(c->cdb, cb + CB_CDB, 16);
++    c->ioasa = ldq_be_p(cb + CB_IOASA);
++    c->ioasa_len = lduw_be_p(cb + CB_IOASA_LEN);
++    c->data_len = ldl_be_p(cb + CB_DATA_LEN);
++
++    /* Without these there is no way to answer */
++    why = NULL;
++    if (ldq_be_p(cb + CB_PA) != pa) {
++        why = "it does not name its own address";
++    } else if (c->rsp_handle & 3) {
++        why = "its response handle uses the two low bits";
++    } else if (!c->ioasa || c->ioasa % 4 || c->ioasa_len < SA_HDR) {
++        why = "it has no room for an IOASA";
++    }
++    QTAILQ_FOREACH(o, &s->commands, next) {
++        if (o->pa == pa || o->rsp_handle == c->rsp_handle) {
++            why = "its address or handle belongs to an outstanding command";
++        }
++    }
++    if (why) {
++        ipr_refuse(s, "IOARCB at 0x%" PRIx64 " (op=%02x, handle=0x%x): %s",
++                   pa, c->cdb[0], c->rsp_handle, why);
++        g_free(c);
++        ipr_raise(s, INT_IOARCB_XFER_FAILED);
++        return;
++    }
++    /* The first command tells the queue its own answer comes in */
++    if (c->queue >= IPR_QUEUES ||
++        (!s->queue[c->queue].known &&
++         !(c->res_handle == RES_IOA && c->type == RQ_IOA &&
++           c->cdb[0] == OP_IDENTIFY_HRRQ &&
++           c->queue == (c->cdb[1] & 2 ? c->cdb[9] : 0)))) {
++        ipr_refuse(s, "op=%02x for queue %u, which is not identified",
++                   c->cdb[0], c->queue);
++        g_free(c);
++        ipr_raise(s, INT_NO_HOST_RRQ);
++        return;
++    }
++    if (s->queue[c->queue].known &&
++        s->queue[c->queue].outstanding >= s->queue[c->queue].entries) {
++        ipr_refuse(s, "op=%02x: queue %u has %u entries and as many commands "
++                   "outstanding", c->cdb[0], c->queue,
++                   s->queue[c->queue].entries);
++        g_free(c);
++        ipr_raise(s, INT_IOARRIN_LOST);
++        return;
++    }
++    QTAILQ_INSERT_TAIL(&s->commands, c, next);
++    s->queue[c->queue].outstanding++;
++
++    why = ipr_parse(s, c, cb, len, &field);
++    if (why && !s->queue[c->queue].known) {
++        ipr_refuse(s, "op=%02x: %s (byte %u of the IOARCB)", c->cdb[0], why,
++                   field);
++        ipr_forget(c);
++        ipr_raise(s, INT_NO_HOST_RRQ);
++    } else if (why) {
++        ipr_bad(c, IOASC_BAD_PACKET, field, "%s (byte %u of the IOARCB)", why,
++                field);
++    } else if (c->res_handle == RES_IOA) {
++        ipr_adapter_command(c);
++    } else {
++        c->volume = ipr_find(s, c->res_handle, &type);
++        if (c->volume < 0) {
++            ipr_bad(c, IOASC_BAD_HANDLE, CB_RES_HANDLE, "no such resource "
++                    "since the last reset");
++        } else {
++            ipr_resource_command(c, type);
++        }
++    }
++}
++
++static void ipr_fetch_all(void *opaque)
++{
++    IprState *s = opaque;
++    uint64_t *value;
++
++    while ((value = g_queue_pop_head(&s->ioarrin))) {
++        ipr_fetch(s, *value);
++        g_free(value);
++    }
++}
++
++/* ---- start and reset ---- */
++
++static void ipr_stage_done(void *opaque)
++{
++    IprState *s = opaque;
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++
++    if (s->stage == IPR_BIST) {
++        s->stage = IPR_WAITING;
++        timer_mod(s->mailbox_timer, now + 500);
++        ipr_log(s, "self-test done, waiting for the doorbell");
++    } else if (s->stage == IPR_STARTING && s->stages &&
++               (s->feedback & 0xff000000) == STAGE_FIRST) {
++        s->feedback = STAGE_TRANSOP | 30;
++        ipr_log(s, "stage %08x", s->feedback);
++        timer_mod(s->stage_timer, now + s->stage_ms);
++        ipr_raise(s, INT_STAGE_CHANGE);
++    } else if (s->stage == IPR_STARTING) {
++        s->stage = IPR_OPERATIONAL;
++        ipr_log(s, "operational");
++        ipr_raise(s, INT_TRANS_TO_OPER);
++    }
++}
++
++static void ipr_mailbox_done(void *opaque)
++{
++    IprState *s = opaque;
++
++    s->sense |= INT_MAILBOX_STABLE;
++}
++
++static void ipr_critical_done(void *opaque)
++{
++    IprState *s = opaque;
++
++    s->sense &= ~INT_CRITICAL;
++}
++
++/* All that a reset of any kind ends */
++static void ipr_stop(IprState *s)
++{
++    uint64_t *value;
++    IprEvent *e;
++
++    timer_del(s->stage_timer);
++    timer_del(s->mailbox_timer);
++    timer_del(s->critical_timer);
++    while ((value = g_queue_pop_head(&s->ioarrin))) {
++        g_free(value);
++    }
++    ipr_cancel_volume(s, -1, 0);
++    while ((e = g_queue_pop_head(&s->events))) {
++        g_free(e);
++    }
++    s->events_lost = false;
++    memset(s->queue, 0, sizeof(s->queue));
++    s->sense = 0;
++    s->mask = UINT64_MAX;
++    s->was_pending = 0;
++    s->uproc = 0;
++    s->feedback = 0;
++    s->ioarrin_half = false;
++    s->key_written = false;
++    s->config_read = false;
++}
++
++/* The configuration space goes with it: ipr_reset_restore_cfg_space() */
++static void ipr_bist(void *opaque)
++{
++    IprState *s = opaque;
++
++    ipr_log(s, "self-test, %" PRIu32 " ms", s->bist_ms);
++    if (s->record_valid && s->record_shown) {
++        s->record_valid = false;
++    }
++    s->record_shown = true;
++    ipr_stop(s);
++    s->stage = IPR_BIST;
++    s->resetting = true;
++    pci_device_reset(PCI_DEVICE(s));
++    s->resetting = false;
++    s->generation++;
++    for (int v = 0; v < IPR_VOLUMES; v++) {
++        s->volume[v].wants_start = s->start_unit;
++    }
++    timer_mod(s->stage_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
++              s->bist_ms);
++}
++
++static void ipr_reset(DeviceState *dev)
++{
++    IprState *s = IPR(dev);
++
++    if (s->resetting) {
++        return;
++    }
++    ipr_log(s, "power-on reset, waiting for the doorbell");
++    ipr_stop(s);
++    qemu_bh_cancel(s->fetch_bh);
++    qemu_bh_cancel(s->bist_bh);
++    s->stage = IPR_WAITING;
++    s->generation = 0;
++    s->record_valid = false;
++    for (int v = 0; v < IPR_VOLUMES; v++) {
++        s->volume[v].wants_start = false;
++    }
++}
++
++/* ---- registers ---- */
++
++static void ipr_uproc_write(IprState *s, uint32_t val)
++{
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
++
++    switch (val) {
++    case UPROC_RESET_ALERT:
++        ipr_log(s, "alert of a reset");
++        s->uproc |= val;
++        s->sense |= INT_CRITICAL;
++        timer_mod(s->critical_timer, now + 250);
++        break;
++    case UPROC_START_BIST:
++        if (!(s->uproc & UPROC_RESET_ALERT)) {
++            ipr_refuse(s, "self-test without the alert of a reset before it");
++            ipr_raise(s, INT_MMIO_ERROR);
++            break;
++        }
++        if (s->sense & INT_CRITICAL) {
++            ipr_log(s, "note: the self-test comes in the middle of a critical "
++                    "operation");
++        }
++        s->uproc |= val;
++        qemu_bh_schedule(s->bist_bh);
++        break;
++    case UPROC_DOORBELL:
++    case UPROC_DOORBELL | UPROC_RUNTIME_RESET:
++        if (s->stage != IPR_WAITING || !s->key_written ||
++            (s->uproc & UPROC_RESET_ALERT)) {
++            ipr_refuse(s, "doorbell: %s", s->stage != IPR_WAITING ?
++                       ipr_stage_name[s->stage] : !s->key_written ?
++                       "the byte order was not set since the last reset" :
++                       "a reset was announced and has not come");
++            ipr_raise(s, INT_MMIO_ERROR);
++            break;
++        }
++        s->stage = IPR_STARTING;
++        s->feedback = s->stages ? STAGE_FIRST | 10 : 0;
++        ipr_log(s, "doorbell %08x, stage %08x", val, s->feedback);
++        timer_mod(s->stage_timer, now + s->stage_ms);
++        break;
++    default:
++        ipr_refuse(s, "%08x to the adapter's interrupt register%s", val,
++                   bswap32(val) == UPROC_DOORBELL ||
++                   bswap32(val) == UPROC_RESET_ALERT ||
++                   bswap32(val) == UPROC_START_BIST ?
++                   ": the other byte order" : ": not described");
++        ipr_raise(s, INT_MMIO_ERROR);
++        break;
++    }
++}
++
++static void ipr_ioarrin(IprState *s, uint64_t val)
++{
++    const char *why = NULL;
++
++    if (!s->key_written) {
++        why = "the byte order was not set since the last reset";
++    } else if ((val & 0x1ff) != 1 && (val & 0x1ff) != 5) {
++        why = "not a multiple of 512 with bit 0 (256 bytes) or bits 0 and 2 "
++              "(512 bytes)";
++    }
++    if (why) {
++        ipr_refuse(s, "IOARRIN 0x%" PRIx64 ": %s", val, why);
++        ipr_raise(s, INT_IOARRIN_LOST);
++        return;
++    }
++    g_queue_push_tail(&s->ioarrin, g_memdup2(&val, sizeof(val)));
++    qemu_bh_schedule(s->fetch_bh);
++}
++
++static void ipr_unmask(IprState *s, uint64_t bits)
++{
++    if (bits & ~INT_SOURCES) {
++        ipr_refuse(s, "unmasks %016" PRIx64 ", of which %016" PRIx64 " are no "
++                   "interrupts", bits, bits & ~INT_SOURCES);
++        ipr_raise(s, INT_MMIO_ERROR);
++        bits &= INT_SOURCES;
++    }
++    s->mask &= ~bits;
++    ipr_update_irq(s);
++}
++
++static void ipr_bar_write(void *opaque, hwaddr addr, uint64_t val,
++                          unsigned size)
++{
++    IprState *s = opaque;
++
++    if (s->stage == IPR_BIST) {
++        ipr_refuse(s, "write of register %02x in the self-test", (int)addr);
++        return;
++    }
++    if (size == 8) {
++        /* Which half goes where is known once the byte order is set */
++        if (!s->key_written && (val >> 32) != (uint32_t)val) {
++            ipr_refuse(s, "64-bit write of %016" PRIx64 " to register %02x "
++                       "before the byte order was set", val, (int)addr);
++            ipr_raise(s, INT_MMIO_ERROR);
++            return;
++        }
++        switch (addr) {
++        case R_SET_MASK:
++            s->mask |= val;
++            ipr_update_irq(s);
++            return;
++        case R_CLR_MASK:
++            ipr_unmask(s, val);
++            return;
++        case R_IOARRIN:
++            ipr_ioarrin(s, val);
++            return;
++        }
++    } else if (size == 4) {
++        switch (addr) {
++        case R_SENSE_INT32:             /* ipr_test_msi() */
++            if (val != INT_IO_DEBUG_ACK) {
++                break;
++            }
++            ipr_raise(s, val);
++            return;
++        case R_CLR_INT:
++            s->sense &= ~(HI(val) & INT_CLEARABLE);
++            ipr_update_irq(s);
++            return;
++        case R_CLR_INT32:
++            s->sense &= ~(val & INT_CLEARABLE);
++            ipr_update_irq(s);
++            return;
++        case R_SET_MASK:
++            s->mask |= HI(val);
++            ipr_update_irq(s);
++            return;
++        case R_SET_MASK32:
++            s->mask |= val;
++            ipr_update_irq(s);
++            return;
++        case R_CLR_MASK:
++            ipr_unmask(s, HI(val));
++            return;
++        case R_CLR_MASK32:
++            ipr_unmask(s, val);
++            return;
++        case R_UPROC32:
++            ipr_uproc_write(s, val);
++            return;
++        case R_DUMP_ADDR:
++            s->dump_addr = val;
++            return;
++        case R_IOARRIN:                 /* ipr.h writeq() of two halves */
++            s->ioarrin_hi = val;
++            s->ioarrin_half = true;
++            return;
++        case R_IOARRIN32:
++            if (!s->ioarrin_half) {
++                break;
++            }
++            s->ioarrin_half = false;
++            ipr_ioarrin(s, HI(s->ioarrin_hi) | val);
++            return;
++        case R_ENDIAN:
++            if (val != ENDIAN_KEY) {
++                break;
++            }
++            s->key_written = true;
++            return;
++        }
++    }
++    ipr_refuse(s, "%u-byte write of %" PRIx64 " to register %02x: not "
++               "described", size, val, (int)addr);
++    ipr_raise(s, INT_MMIO_ERROR);
++}
++
++/* The adapter's memory: the dump table, and the record of a unit check */
++static uint32_t ipr_memory(IprState *s, uint32_t addr)
++{
++    uint32_t sdt[8] = {
++        SDT_READY, 1, s->record_valid, s->record_len,
++        MEM_RECORD, s->record_len, 0, s->record_valid ? 0x20000000 : 0,
++    };
++
++    if (!(addr % 4) && addr >= MEM_SDT && addr < MEM_SDT + MEM_SDT_SIZE) {
++        addr = (addr - MEM_SDT) / 4;
++        return addr < ARRAY_SIZE(sdt) ? sdt[addr] : 0;
++    }
++    if (!(addr % 4) && addr >= MEM_RECORD && s->record_valid &&
++        addr < MEM_RECORD + sizeof(s->record)) {
++        return ldl_be_p(s->record + addr - MEM_RECORD);
++    }
++    ipr_refuse(s, "no adapter memory at %08x", addr);
++    return UINT32_MAX;
++}
++
++static uint64_t ipr_bar_read(void *opaque, hwaddr addr, unsigned size)
++{
++    IprState *s = opaque;
++
++    if (s->stage == IPR_BIST) {
++        ipr_refuse(s, "read of register %02x in the self-test", (int)addr);
++        return UINT64_MAX;
++    }
++    if (size == 4) {
++        switch (addr) {
++        case R_SENSE_INT:
++            return s->sense >> 32;
++        case R_SENSE_INT32:
++            return (uint32_t)s->sense;
++        case R_SET_MASK:
++            return s->mask >> 32;
++        case R_SET_MASK32:
++            return (uint32_t)s->mask;
++        case R_UPROC:
++            return 0;
++        case R_UPROC32:
++            return s->uproc;
++        case R_MAILBOX:
++            if (!(s->sense & INT_MAILBOX_STABLE)) {
++                ipr_refuse(s, "read of the mailbox before it is stable");
++                return 0;
++            }
++            return MEM_SDT;
++        case R_FEEDBACK:
++            return s->feedback;
++        case R_DUMP_DATA:
++            return ipr_memory(s, s->dump_addr);
++        case R_ENDIAN:
++            return s->key_written ? ENDIAN_KEY : 0;
++        }
++    }
++    ipr_refuse(s, "%u-byte read of register %02x: not described", size,
++               (int)addr);
++    ipr_raise(s, INT_MMIO_ERROR);
++    return UINT64_MAX;
++}
++
++static const MemoryRegionOps ipr_bar_ops = {
++    .read = ipr_bar_read,
++    .write = ipr_bar_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 8 },
++    .impl = { .min_access_size = 1, .max_access_size = 8 },
++};
++
++static uint32_t ipr_config_read(PCIDevice *d, uint32_t addr, int len)
++{
++    IprState *s = IPR(d);
++
++    if (s->stage == IPR_BIST) {
++        ipr_refuse(s, "read of configuration %02x in the self-test", addr);
++        return UINT32_MAX;
++    }
++    return pci_default_read_config(d, addr, len);
++}
++
++static void ipr_config_write(PCIDevice *d, uint32_t addr, uint32_t val,
++                             int len)
++{
++    IprState *s = IPR(d);
++    uint16_t old = pci_get_word(d->config + PCI_COMMAND), now;
++
++    if (s->stage == IPR_BIST) {
++        ipr_refuse(s, "write of configuration %02x in the self-test", addr);
++        return;
++    }
++    pci_default_write_config(d, addr, val, len);
++    now = pci_get_word(d->config + PCI_COMMAND);
++    if ((old ^ now) & PCI_COMMAND_MASTER) {
++        ipr_log(s, "bus mastering %s", now & PCI_COMMAND_MASTER ? "on" :
++                "off");
++    }
++}
++
++/* ---- the device ---- */
++
++static bool ipr_add_volume(IprState *s, int v, Error **errp)
++{
++    BlockBackend *blk = s->volume[v].blk;
++    g_autofree char *name = g_strdup_printf("volume[%d]", v);
++    g_autofree char *product = NULL, *serial = NULL;
++    DeviceState *dev;
++    bool ok;
++
++    /* The drive goes on to the volume, as in hw/usb/dev-storage-classic.c */
++    blk_ref(blk);
++    blk_detach_dev(blk, DEVICE(s));
++    s->volume[v].blk = NULL;
++
++    product = g_strdup_printf("IPR-0   %08X", ipr_volume_number(v));
++    serial = g_strdup_printf("%08X", ipr_volume_number(v));
++    dev = qdev_new("scsi-hd");
++    object_property_add_child(OBJECT(s), name, OBJECT(dev));
++    qdev_prop_set_uint32(dev, "channel", IPR_VOLUME_CHANNEL);
++    qdev_prop_set_uint32(dev, "scsi-id", v);
++    qdev_prop_set_uint32(dev, "lun", 0);
++    qdev_prop_set_string(dev, "vendor", "IBM");
++    qdev_prop_set_string(dev, "product", product);
++    qdev_prop_set_string(dev, "ver", "");
++    qdev_prop_set_string(dev, "serial", serial);
++    qdev_prop_set_bit(dev, "dpofua", false);
++    ok = object_property_set_int(OBJECT(dev), "scsi_version", 3, errp) &&
++         object_property_set_uint(OBJECT(dev), "discard_granularity", 0,
++                                  errp) &&
++         qdev_prop_set_drive_err(dev, "drive", blk, errp) &&
++         qdev_realize_and_unref(dev, BUS(&s->bus), errp);
++    blk_unref(blk);
++    if (!ok) {
++        object_unparent(OBJECT(dev));
++        return false;
++    }
++    s->volume[v].dev = SCSI_DEVICE(dev);
++    if (s->volume[v].dev->blocksize != 512) {
++        error_setg(errp, "drive%d: a volume has blocks of 512 bytes", v);
++        return false;
++    }
++    return true;
++}
++
++static void ipr_realize(PCIDevice *d, Error **errp)
++{
++    IprState *s = IPR(d);
++
++    if (s->log_name) {
++        s->log = fopen(s->log_name, "w");
++        if (!s->log) {
++            error_setg_errno(errp, errno, "cannot write the log '%s'",
++                             s->log_name);
++            return;
++        }
++        setvbuf(s->log, NULL, _IOLBF, 0);
++    }
++
++    d->config[PCI_INTERRUPT_PIN] = 1;
++    memory_region_init_io(&s->bar, OBJECT(s), &ipr_bar_ops, s, "ibm-ipr",
++                          IPR_BAR_SIZE);
++    pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
++                     PCI_BASE_ADDRESS_MEM_TYPE_64, &s->bar);
++    if (pci_pm_init(d, 0, errp) < 0) {
++        return;
++    }
++    if (pcie_endpoint_cap_init(d, 0) < 0) {
++        error_setg(errp, "no PCI Express capability");
++        return;
++    }
++    if (s->msi && msi_init(d, 0, IPR_VECTORS, true, false, errp)) {
++        return;
++    }
++    if (s->msix) {
++        if (msix_init_exclusive_bar(d, IPR_VECTORS, 2, errp)) {
++            return;
++        }
++        for (int i = 0; i < IPR_VECTORS; i++) {
++            msix_vector_use(d, i);
++        }
++    }
++
++    s->fetch_bh = qemu_bh_new_guarded(ipr_fetch_all, s,
++                                      &DEVICE(d)->mem_reentrancy_guard);
++    s->bist_bh = qemu_bh_new_guarded(ipr_bist, s,
++                                     &DEVICE(d)->mem_reentrancy_guard);
++    s->stage_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ipr_stage_done, s);
++    s->mailbox_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ipr_mailbox_done, s);
++    s->critical_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ipr_critical_done, s);
++
++    scsi_bus_init(&s->bus, sizeof(s->bus), DEVICE(d), &ipr_scsi_info);
++    for (int v = 0; v < IPR_VOLUMES; v++) {
++        if (s->volume[v].blk && !ipr_add_volume(s, v, errp)) {
++            return;
++        }
++    }
++}
++
++static void ipr_exit(PCIDevice *d)
++{
++    IprState *s = IPR(d);
++
++    ipr_stop(s);
++    timer_free(s->stage_timer);
++    timer_free(s->mailbox_timer);
++    timer_free(s->critical_timer);
++    qemu_bh_delete(s->fetch_bh);
++    qemu_bh_delete(s->bist_bh);
++    if (s->msix) {
++        msix_uninit_exclusive_bar(d);
++    }
++    if (s->msi) {
++        msi_uninit(d);
++    }
++    if (s->log) {
++        fclose(s->log);
++    }
++}
++
++static void ipr_set_lost(Object *obj, Visitor *v, const char *name,
++                         void *opaque, Error **errp)
++{
++    IprState *s = IPR(obj);
++    bool lost = opaque != NULL;
++    uint32_t n;
++
++    if (!visit_type_uint32(v, name, &n, errp)) {
++        return;
++    }
++    if (n >= IPR_VOLUMES || (DEVICE(s)->realized && !s->volume[n].dev)) {
++        error_setg(errp, "%s: there is no volume %u", name, n);
++        return;
++    }
++    if (s->volume[n].lost == lost) {
++        return;
++    }
++    if (!DEVICE(s)->realized) {
++        s->volume[n].lost = lost;
++        return;
++    }
++    ipr_log(s, "fault: volume %u %s", n, lost ? "is lost" : "is back");
++    if (lost) {
++        ipr_cancel_volume(s, n, IOASC_NO_SELECTION);
++        ipr_report_missing(s, n);
++        ipr_report_change(s, 0x02, n);
++        s->volume[n].lost = true;
++    } else {
++        s->volume[n].lost = false;
++        ipr_report_change(s, 0x01, n);
++    }
++}
++
++static void ipr_init(Object *obj)
++{
++    IprState *s = IPR(obj);
++    ObjectPropertyFlags rw = OBJ_PROP_FLAG_READWRITE;
++    ObjectPropertyFlags ro = OBJ_PROP_FLAG_READ;
++
++    QTAILQ_INIT(&s->commands);
++    g_queue_init(&s->ioarrin);
++    g_queue_init(&s->events);
++    s->stage = IPR_WAITING;
++    s->fail_volume = ANY;
++    s->fail_opcode = ANY_OPCODE;
++    s->fail_lba = UINT64_MAX;
++    s->fail_ioasc = 0x046e0000;
++    s->unit_check_ioasc = 0x04448600;
++
++    object_property_add_uint32_ptr(obj, "x-fail-count", &s->fail_count, rw);
++    object_property_add_uint32_ptr(obj, "x-fail-volume", &s->fail_volume, rw);
++    object_property_add_uint32_ptr(obj, "x-fail-opcode", &s->fail_opcode, rw);
++    object_property_add_uint64_ptr(obj, "x-fail-lba", &s->fail_lba, rw);
++    object_property_add_uint32_ptr(obj, "x-fail-ioasc", &s->fail_ioasc, rw);
++    object_property_add_uint32_ptr(obj, "x-mute-count", &s->mute_count, rw);
++    object_property_add_uint32_ptr(obj, "x-ask-reset", &s->ask_reset, rw);
++    object_property_add_uint32_ptr(obj, "x-unit-check", &s->unit_check, rw);
++    object_property_add_uint32_ptr(obj, "x-unit-check-ioasc",
++                                   &s->unit_check_ioasc, rw);
++    object_property_add(obj, "x-lose-volume", "uint32", NULL, ipr_set_lost,
++                        NULL, (void *)1);
++    object_property_add(obj, "x-return-volume", "uint32", NULL, ipr_set_lost,
++                        NULL, NULL);
++    object_property_add_uint64_ptr(obj, "commands", &s->n_commands, ro);
++    object_property_add_uint64_ptr(obj, "writes", &s->n_writes, ro);
++    object_property_add_uint64_ptr(obj, "refusals", &s->n_refusals, ro);
++}
++
++static const Property ipr_properties[] = {
++    DEFINE_PROP_DRIVE("drive0", IprState, volume[0].blk),
++    DEFINE_PROP_DRIVE("drive1", IprState, volume[1].blk),
++    DEFINE_PROP_DRIVE("drive2", IprState, volume[2].blk),
++    DEFINE_PROP_DRIVE("drive3", IprState, volume[3].blk),
++    DEFINE_PROP_DRIVE("drive4", IprState, volume[4].blk),
++    DEFINE_PROP_DRIVE("drive5", IprState, volume[5].blk),
++    DEFINE_PROP_DRIVE("drive6", IprState, volume[6].blk),
++    DEFINE_PROP_DRIVE("drive7", IprState, volume[7].blk),
++    DEFINE_PROP_STRING("log", IprState, log_name),
++    DEFINE_PROP_BOOL("members", IprState, members, true),
++    DEFINE_PROP_BOOL("dual-raid", IprState, dual_raid, false),
++    DEFINE_PROP_BOOL("page-28", IprState, page_28, true),
++    DEFINE_PROP_BOOL("start-unit", IprState, start_unit, true),
++    DEFINE_PROP_BOOL("stages", IprState, stages, true),
++    DEFINE_PROP_BOOL("msix", IprState, msix, true),
++    DEFINE_PROP_BOOL("msi", IprState, msi, true),
++    DEFINE_PROP_BOOL("reverse", IprState, reverse, false),
++    DEFINE_PROP_UINT32("bist-ms", IprState, bist_ms, 1900),
++    DEFINE_PROP_UINT32("stage-ms", IprState, stage_ms, 300),
++    DEFINE_PROP_UINT32("firmware", IprState, firmware, 0x12511400),
++};
++
++static const VMStateDescription vmstate_ipr = {
++    .name = TYPE_IPR,
++    .unmigratable = 1,
++};
++
++static void ipr_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
++
++    pc->realize = ipr_realize;
++    pc->exit = ipr_exit;
++    pc->config_read = ipr_config_read;
++    pc->config_write = ipr_config_write;
++    pc->vendor_id = PCI_VENDOR_ID_IBM;
++    pc->device_id = 0x034a;
++    pc->subsystem_vendor_id = PCI_VENDOR_ID_IBM;
++    pc->subsystem_id = 0x03ff;
++    pc->revision = 2;                   /* own choice */
++    pc->class_id = PCI_CLASS_STORAGE_RAID;
++    dc->desc = "IBM SAS RAID adapter 57D7 (SIS-64)";
++    dc->vmsd = &vmstate_ipr;
++    device_class_set_legacy_reset(dc, ipr_reset);
++    device_class_set_props(dc, ipr_properties);
++    set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
++}
++
++static const TypeInfo ipr_types[] = {
++    {
++        .name = TYPE_IPR,
++        .parent = TYPE_PCI_DEVICE,
++        .instance_size = sizeof(IprState),
++        .instance_init = ipr_init,
++        .class_init = ipr_class_init,
++        .interfaces = (const InterfaceInfo[]) {
++            { INTERFACE_PCIE_DEVICE },
++            { },
++        },
++    },
++};
++
++DEFINE_TYPES(ipr_types)
+--- a/hw/scsi/meson.build
++++ b/hw/scsi/meson.build
+@@ -10,6 +10,7 @@
+ ))
+ scsi_ss.add(when: 'CONFIG_ESP', if_true: files('esp.c'))
+ scsi_ss.add(when: 'CONFIG_ESP_PCI', if_true: files('esp-pci.c'))
++scsi_ss.add(when: 'CONFIG_IPR_SCSI_PCI', if_true: files('ipr.c'))
+ scsi_ss.add(when: 'CONFIG_LSI_SCSI_PCI', if_true: files('lsi53c895a.c'))
+ scsi_ss.add(when: 'CONFIG_NCR710_SCSI', if_true: files('ncr53c710.c', 'lasi_ncr710.c'))
+ scsi_ss.add(when: 'CONFIG_MEGASAS_SCSI_PCI', if_true: files('megasas.c'))
