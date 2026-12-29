@@ -20,18 +20,18 @@ denormal	60	(?s)\A(?!.* gives ).*status 0	/usr/local/bin/denormal
 traps dcba	30	is stepped over\nstatus 0	/usr/local/bin/traps dcba
 traps mcrxr	30	traps: mcrxr gives e, XER [0-9a-f]+\nstatus 0	/usr/local/bin/traps mcrxr
 traps illegal	30	status 132	/usr/local/bin/traps illegal
-~dcbz	120	(?s)\A(?!.*BAD).*: good\nstatus 0	r=0; for i in clear fault made file shared; do /usr/local/bin/dcbz $i || r=1; done; [ $r = 0 ]
-~dcbz64	120	(?s)\A(?!.*BAD).*: good\nstatus 0	r=0; for i in clear fault made file shared; do /usr/local/bin/dcbz64 $i || r=1; done; [ $r = 0 ]
-state	300	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\n	/usr/local/bin/state
-state64	300	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\n	/usr/local/bin/state64
-primes	120	17984 primes below 200000, the largest 199999, their sum 1709600813\nstatus 0	/usr/local/bin/primes 200000
-pipes	300	20000 numbers through 4 processes, their sum 24003580000, 0 ended wrongly\nstatus 0	/usr/local/bin/pipes 4 20000
-remap	120	6 processes, 300 rounds each: no old contents\nstatus 0	/usr/local/bin/remap 300 6
-remap again	120	6 processes, 300 rounds each: no old contents\nstatus 0	/usr/local/bin/remap 300 6
-rwwait 8	600	(?s)(\d+) right rounds of \1,.*status 0	r=0; for i in 1 2 3 4 5; do /usr/local/bin/rwwait 8 2000 || r=1; done; [ $r = 0 ]
-rwwait 32	900	(?s)(\d+) right rounds of \1,.*status 0	r=0; for i in 1 2 3 4 5; do /usr/local/bin/rwwait 32 2000 || r=1; done; [ $r = 0 ]
-rwwait 128	1800	(?s)(\d+) right rounds of \1,.*status 0	r=0; for i in 1 2 3 4 5; do /usr/local/bin/rwwait 128 2000 || r=1; done; [ $r = 0 ]
-every processor computes	120	{threads} right sums, {threads} of {threads} processors ran programs(?s:.*)status 0	/usr/local/bin/smtwait busy {threads} 20
-one lock	300	(\d+) counted of \1, 0 met another inside(?s:.*)status 0	/usr/local/bin/smtwait spin 32 20000
+~dcbz	60	(?s)\A(?!.*BAD).*: good\nstatus 0	r=0; for i in clear fault made file shared; do /usr/local/bin/dcbz $i || r=1; done; [ $r = 0 ]
+~dcbz64	60	(?s)\A(?!.*BAD).*: good\nstatus 0	r=0; for i in clear fault made file shared; do /usr/local/bin/dcbz64 $i || r=1; done; [ $r = 0 ]
+state	60	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\n	/usr/local/bin/state
+state64	60	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\n	/usr/local/bin/state64
+primes	60	17984 primes below 200000, the largest 199999, their sum 1709600813\nstatus 0	/usr/local/bin/primes 200000
+pipes	60	20000 numbers through 4 processes, their sum 24003580000, 0 ended wrongly\nstatus 0	/usr/local/bin/pipes 4 20000
+remap	60	6 processes, 300 rounds each: no old contents\nstatus 0	/usr/local/bin/remap 300 6
+remap again	60	6 processes, 300 rounds each: no old contents\nstatus 0	/usr/local/bin/remap 300 6
+rwwait 8	120	(?s)(\d+) right rounds of \1,.*status 0	r=0; for i in 1 2 3 4 5; do /usr/local/bin/rwwait 8 2000 || r=1; done; [ $r = 0 ]
+rwwait 32	120	(?s)(\d+) right rounds of \1,.*status 0	r=0; for i in 1 2 3 4 5; do /usr/local/bin/rwwait 32 2000 || r=1; done; [ $r = 0 ]
+rwwait 128	120	(?s)(\d+) right rounds of \1,.*status 0	r=0; for i in 1 2 3 4 5; do /usr/local/bin/rwwait 128 2000 || r=1; done; [ $r = 0 ]
+every processor computes	60	{threads} right sums, {threads} of {threads} processors ran programs(?s:.*)status 0	/usr/local/bin/smtwait busy {threads} 20
+one lock	60	(\d+) counted of \1, 0 met another inside(?s:.*)status 0	/usr/local/bin/smtwait spin 32 20000
 HID0 at the end	60	look: (\d+) of \1 processors read, 1 sets of values, HID0 changed on 0\n	/usr/sbin/sysctl -n debug.look
 programs	30	launchd	/bin/ps ax

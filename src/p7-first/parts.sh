@@ -77,16 +77,17 @@ if [ ! -s "$disk" ]; then
   mkdir "$tmp/bin" "$tmp/mnt"
   for source in "${programs[@]}"; do
     name=$(basename "$source" .c)
+    # the first line may have words for the linker: "/* gcc: -framework ... */"
     read -ra more <<< "$(sed -n '1s,^/\* gcc: \(.*\) \*/$,\1,p' "$source")"
     case $name in
       *64) arch=ppc64 code=(-m64 -fPIC) libs="$sdk/$lib/ppc64" shared=() ;;
       *) arch=ppc code=(-mdynamic-no-pic) libs="$sdk/$lib" shared=(-lgcc_s.10.5) ;;
     esac
     arch -x86_64 "$gcc/powerpc-apple-darwin10/4.2.1/cc1obj" -quiet -nostdinc -isystem "$sdk/$lib/include" -isystem "$sdk/usr/include" \
-      -D__APPLE__ -D__MACH__ -O2 -Wall -mmacosx-version-min=10.5 "${code[@]}" -std=gnu99 ${more[@]+"${more[@]}"} "$source" -o "$tmp/$name.s" &&
+      -D__APPLE__ -D__MACH__ -O2 -Wall -mmacosx-version-min=10.5 "${code[@]}" -std=gnu99 -iframework "$sdk/System/Library/Frameworks" "$source" -o "$tmp/$name.s" &&
       arch -x86_64 "$gcc/darwin/$arch/as" -arch $arch -force_cpusubtype_ALL -o "$tmp/$name.o" "$tmp/$name.s" &&
       arch -x86_64 "$tools/ld64/ld64" -arch $arch -dynamic -macosx_version_min 10.5 -syslibroot "$sdk" -o "$tmp/bin/$name" \
-        "$sdk/usr/lib/crt1.10.5.o" "$tmp/$name.o" "-L$libs" ${shared[@]+"${shared[@]}"} -lgcc -lSystem || fail "$name does not build"
+        "$sdk/usr/lib/crt1.10.5.o" "$tmp/$name.o" ${more[@]+"${more[@]}"} "-L$libs" ${shared[@]+"${shared[@]}"} -lgcc -lSystem || fail "$name does not build"
   done
   cp "$first" "$tmp/disk.img"
   chmod 644 "$tmp/disk.img"

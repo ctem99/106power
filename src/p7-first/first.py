@@ -394,6 +394,7 @@ class First:
             self.guard.arm(True)
             if not switch_off(self.o.ipmi, self.o.slow):
                 raise Failed("the machine does not go off")
+            time.sleep(10)
         elif "is on" in words:
             return False
         self.where = "on"
@@ -405,6 +406,7 @@ class First:
             time.sleep(15)
         else:
             raise Failed(f"the machine is not switched on: {words}")
+        self.on_at = time.monotonic()
         say("the machine is switched on; its own firmware comes first and is silent for minutes")
         return True
 
@@ -422,6 +424,8 @@ class First:
             if not name:                                    # a menu drawn before the console was there is drawn again
                 if new and not said and "is off" in ask(self.o.ipmi, "status")[1]:
                     gone = gone or time.monotonic()                 # it says so for a minute or two after the switch-on as well
+                    if time.monotonic() - self.on_at < 150:         # it swallows a word that comes within some 25 s of the switch-off
+                        say(f"it says that the machine is off, switched on once more: {ask(self.o.ipmi, 'on')[1]}")
                     if time.monotonic() - gone > 600:
                         raise Failed("the machine is off again: its own firmware did not come to petitboot; the service processor's log has the reason")
                 else:
@@ -451,8 +455,9 @@ class First:
                     continue
             if name in ("the Mac's shell", "a login", "another system"):
                 raise Failed(f"{name} is on the console, not petitboot" + ("" if new else "; it is to be shut down first (first.sh --shut-down)"))
-            # the folder comes with the first disk that is looked at, seconds after the menu
-            code, _ = self.console.run("n=0; until [ -d /var/petitboot ] || [ $n = 60 ]; do n=$((n+1)); sleep 1; done; [ -d /var/petitboot ]", 90 * self.o.slow)
+            # its folder comes some seconds after the menu, with its search for disks and networks
+            code, _ = self.console.run("n=0; while [ ! -d /var/petitboot ] && [ $n -lt 45 ]; do n=$((n+1)); sleep 1; done; "
+                                       "[ -d /var/petitboot ] || which pb-sos", 90 * self.o.slow)
             if code:
                 raise Failed("the shell on the console is not petitboot's")
             self.where = "petitboot"
@@ -573,6 +578,9 @@ class First:
             say(f"{name}: {found[0].strip()[:200]}")
             if name == "the root is there" and ("rd=md0" in self.o.words.split()) != ("md0" in found[0]):
                 raise Failed("the root is not the one asked for")
+            if name == SHELL[0] and self.o.stay:
+                self.where = "stays"
+                self.guard.arm(False)
             if name.startswith("interrupts"):
                 self.machine["hid0"] = re.findall(r"0x[0-9a-f]{16}", found[0])[-1]
 
@@ -673,6 +681,9 @@ class First:
             say("the system runs and stays" + ("" if self.single else ", it is to be shut down by itself")
                 + "; first.sh --only-off switches the machine off at once")
             self.guard.arm(False)
+            return True
+        if self.where == "stays":
+            say("the system runs on at its shell, as asked, however this ends; first.sh --only-off switches the machine off")
             return True
         if self.where == "untouched":
             say("the machine is as it was found")

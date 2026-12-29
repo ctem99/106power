@@ -14,7 +14,7 @@
 #   --shut-down <command> when the machine is on, this command of the Mac's shell is run first, e.g. "ssh root@<machine> poweroff", and the
 #                         system has 10 minutes to end. Without it a machine that is on is left alone unless petitboot shows. (The service
 #                         processor's own soft power-off does not reach a system under OPAL: skiboot 5.4.11 has it in hw/ipmi/ipmi-sel.c only)
-#   --stay                the system stays at its shell at the end, when all went well. One started without -s among its boot-args, a whole
+#   --stay                the system stays at its shell at the end, also when a check is bad or this command is ended by hand. One started without -s among its boot-args, a whole
 #                         system from a disk, always stays: it is to be shut down by itself, so that its disk is written out
 #   --entry <name>        starts this entry of petitboot's menu, e.g. "Mac OS X" of a disk of src/p35-startup, in place of the files of this
 #                         Mac, and follows it; --args then says only what the disk's entry has (without it: "-v")
@@ -24,10 +24,10 @@
 #   --set bare|text|card|sas|whole   the drivers (parts.sh says which): bare touches no card, text has the PCI host bridges, card the
 #                         Radeon R7 430 as well (default), sas also the SAS adapter with its volumes, whole all of drivers.sh
 #   --volumes <file>      the volumes as Linux sees them, to compare with (without it: work/s822/ipr-linux.txt, when it is there)
-#   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-s822-first)
+#   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-s822-start2)
 #   --drivers <mkext>     another driver package than that of parts.sh
 #   --disk <image>        another memory disk than that of parts.sh; none: no memory disk, the root is where --args says
-#   --checks <file>       another list than checks.tsv
+#   --checks <file>       another list than checks.tsv (with --set sas: checks-sas.tsv, which only reads the volumes)
 #   --args "<boot-args>"  other ones than "rd=md0 -v -s serial=2 panic_restart=600". With 600 a kernel that panics calls OPAL for 10 minutes before it
 #                         restarts the machine: its text goes out and the service processor sees a living host, until first.py switches off.
 #                         With 0 nobody calls, and what the console still holds is lost
@@ -50,8 +50,8 @@ usage() { sed -n '/^# Usage/,/^# The record/{/^# The record/d;s/^# \{0,1\}//;p;}
 fail() { echo "first: $*" >&2; exit 2; }
 
 ipmi=$root/tools/s822-access/ipmi
-own=1 kernel=${P20_KERNEL:-$main/work/p20-xnu/kernel-s822-first}
-entry='' set=card volumes=$main/work/s822/ipr-linux.txt files='' drivers='' disk='' checks=$here/checks.tsv bootargs='rd=md0 -v -s serial=2 panic_restart=600' serve='' record='' pass=() off='' given=''
+own=1 kernel=${P20_KERNEL:-$main/work/p20-xnu/kernel-s822-start2}
+entry='' set=card volumes=$main/work/s822/ipr-linux.txt files='' drivers='' disk='' checks='' bootargs='rd=md0 -v -s serial=2 panic_restart=600' serve='' record='' pass=() off='' given=''
 command=$(printf ' %q' "$0" "$@")
 while [ $# -gt 0 ]; do
   case $1 in
@@ -80,6 +80,7 @@ done
 [ -z "$entry" ] || [ -n "$given" ] || bootargs=-v
 case $set in bare | text | card | sas | whole) ;; *) usage ;; esac
 case $bootargs in *[\'\"\\\$\`]*) fail 'the boot-args have quotation marks or signs of the shell' ;; esac
+[ -n "$checks" ] || { checks=$here/checks.tsv; [ "$set" != sas ] || checks=$here/checks-sas.tsv; }
 [ -x "$ipmi" ] || fail "cannot run $ipmi"
 command -v ipmitool > /dev/null || fail 'ipmitool is not there (brew install ipmitool)'
 
