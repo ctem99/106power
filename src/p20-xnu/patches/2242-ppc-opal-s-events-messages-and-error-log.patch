@@ -1,0 +1,814 @@
+A thread of the kernel calls OPAL_POLL_EVENTS every ibm,heartbeat-ms, and at once when one of OPAL's interrupts has come. OPAL does its
+background work in that call (skiboot core/timer.c), and on a machine with an FSP it sends that service processor its heartbeat then
+(hw/fsp/fsp-surveillance.c). Nothing called it regularly before.
+
+The thread reads OPAL_GET_MSG until it is empty. Memory errors, maintenance events, warnings of power and temperature and events of the OCC are
+written to the log; a maintenance event that is not recovered is a panic, once all messages are read. A request for a shutdown becomes the power
+key's event or goes to launchd (2243). The records of the error log (OPAL_ELOG_*) are kept for /dev/opal (2243).
+The messages that end a call are read too, so OPAL_CHECK_ASYNC_COMPLETION of an extension looks here before it asks OPAL.
+
+An extension gives the thread OPAL's interrupts by the platform expert's function "opal_events" (src/p17-kexts/PowerNVEvents).
+opal_events.c and power_host.h have no structure of this kernel's and compile for a little-endian one too; the lists of files name those
+of 2244 as well, without which this does not link.
+
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -909,6 +909,8 @@ void IOPlatformExpert::registerNVRAMController(IONVRAMController * caller)
+ 
+ #ifdef __ppc__
+ extern unsigned long long opal_entry;
++extern "C" long long opal_events_call(unsigned int token, const unsigned long long args[8]);
++extern "C" int opal_events_request(unsigned int what, uintptr_t argument);
+ #endif
+ 
+ IOReturn IOPlatformExpert::callPlatformFunction(const OSSymbol *functionName,
+@@ -919,25 +921,16 @@ IOReturn IOPlatformExpert::callPlatformFunction(const OSSymbol *functionName,
+   IOService *service, *_resources;
+   
+ #ifdef __ppc__
+-  // An extension's way to OPAL, the firmware of a POWER8: osfmk/ppc/opal.h
++  // An extension's way to OPAL, the firmware of a POWER8: osfmk/ppc/opal.h and osfmk/ppc/opal_events.h
+   if (functionName->isEqualTo("ml_opal_call")) {
+     static const unsigned long long none[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+-    SInt64 result = ml_opal_call((unsigned int)(uintptr_t)param1, param2 ? (const unsigned long long *)param2 : none);
+-
+-    if (param3) *(SInt64 *)param3 = result;
+-    return opal_entry ? kIOReturnSuccess : kIOReturnUnsupported;
+-  }
+-#endif
+-  
+-#ifdef __ppc__
+-  // An extension's way to OPAL, the firmware of a POWER8: osfmk/ppc/opal.h
+-  if (functionName->isEqualTo("ml_opal_call")) {
+-    static const unsigned long long none[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+-    SInt64 result = ml_opal_call((unsigned int)(uintptr_t)param1, param2 ? (const unsigned long long *)param2 : none);
++    SInt64 result = opal_events_call((unsigned int)(uintptr_t)param1, param2 ? (const unsigned long long *)param2 : none);
+ 
+     if (param3) *(SInt64 *)param3 = result;
+     return opal_entry ? kIOReturnSuccess : kIOReturnUnsupported;
+   }
++  if (functionName->isEqualTo("opal_events"))
++    return opal_entry && opal_events_request((unsigned int)(uintptr_t)param1, (uintptr_t)param2) ? kIOReturnSuccess : kIOReturnUnsupported;
+ #endif
+ 
+   if (waitForFunction) {
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -55,6 +55,9 @@ osfmk/ppc/atomic_switch.s	standard
+ osfmk/ppc/PseudoKernel.c	standard
+ osfmk/ppc/opal.c			standard
+ osfmk/ppc/opal_asm.s		standard
++osfmk/ppc/opal_events.c		standard
++osfmk/ppc/machine_faults.c	standard
++osfmk/ppc/power_host.c		standard
+ osfmk/ppc/memory_handover.c	standard
+ osfmk/ppc/memory_free.c	standard
+ osfmk/ppc/interrupt.c		standard
+--- a/osfmk/ppc/opal.c
++++ b/osfmk/ppc/opal.c
+@@ -9,6 +9,8 @@
+ #include <kern/cpu_number.h>
+ #include <kern/thread.h>
+ #include <ppc/opal.h>
++#include <ppc/opal_events.h>
++#include <ppc/machine_faults.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ 
+@@ -18,6 +20,11 @@ unsigned long long	opal_entry = 0;					/* Where it enters, 0 without an OPAL */
+ 
+ int					opal_console = 0;
+ 
++unsigned int		opal_heartbeat = 0;
++unsigned int		opal_msg_size = 72;				/* The least there is (skiboot doc/opal-api/opal-get-msg-85.rst) */
++#define OPAL_HEARTBEAT		200					/* Without ibm,heartbeat-ms (skiboot core/timer.c, HEARTBEAT_DEFAULT_MS) */
++#define OPAL_MSG_LONGEST	4096
++
+ static int			opal_can_flush = 0;				/* OPAL_CONSOLE_FLUSH is there */
+ static volatile int	opal_stuck = 0;					/* The console did not take or send text in time */
+ 
+@@ -43,7 +50,7 @@ opal_init(void)
+ {
+ 	DTEntry				node;
+ 	unsigned long long	*base, *entry;
+-	unsigned int		base_size, entry_size;
++	unsigned int		base_size, entry_size, *number, number_size;
+ 
+ 	if (DTLookupEntry(NULL, "/ibm,opal", &node) != kSuccess
+ 	    || DTGetProperty(node, "opal-base-address", (void **)&base, &base_size) != kSuccess || base_size != sizeof (*base)
+@@ -54,10 +61,24 @@ opal_init(void)
+ 	opal_entry = *entry;
+ 	opal_can_flush = opal_call(OPAL_CHECK_TOKEN, OPAL_CONSOLE_FLUSH, 0, 0) == OPAL_TOKEN_PRESENT;
+ 	opal_console = 1;
++
++	opal_events_init();
++	opal_heartbeat = OPAL_HEARTBEAT;
++	if (DTGetProperty(node, "ibm,heartbeat-ms", (void **)&number, &number_size) == kSuccess && number_size == sizeof (*number) && *number)
++		opal_heartbeat = *number;
++	if (DTGetProperty(node, "opal-msg-size", (void **)&number, &number_size) == kSuccess && number_size == sizeof (*number)
++	    && *number > opal_msg_size)
++		opal_msg_size = *number < OPAL_MSG_LONGEST ? *number : OPAL_MSG_LONGEST;
++
++	/* Which of its two calls takes a maintenance interruption */
++	if (opal_call(OPAL_CHECK_TOKEN, OPAL_HANDLE_HMI2, 0, 0) == OPAL_TOKEN_PRESENT)
++		machine_fault_opal_call = OPAL_HANDLE_HMI2;
++	else if (opal_call(OPAL_CHECK_TOKEN, OPAL_HANDLE_HMI, 0, 0) == OPAL_TOKEN_PRESENT)
++		machine_fault_opal_call = OPAL_HANDLE_HMI;
+ }
+ 
+ /*
+- * Nothing of the kernel calls OPAL regularly, so what the console still holds goes out now: a later stop would lose it.  A
++ * What the console still holds goes out now: a later stop would lose it.  A
+  * service processor's console has no flush; its text goes out as OPAL polls.
+  */
+ static void
+@@ -82,7 +103,7 @@ opal_console_drain(struct per_proc_info *t, unsigned long real)
+ 			opal_stuck = 0;
+ 			return;
+ 		}
+-		if (opal_stuck || mftb() - start > OPAL_CONSOLE_WAIT) {
++		if (opal_stuck || machine_fault_no_time || mftb() - start > OPAL_CONSOLE_WAIT) {
+ 			opal_stuck = 1;								/* Nobody reads it: from now on without a wait */
+ 			return;
+ 		}
+@@ -121,7 +142,7 @@ opal_console_write(const char *text, unsigned int length)
+ 			start = mftb();
+ 			continue;
+ 		}
+-		if (opal_stuck || mftb() - start > OPAL_CONSOLE_WAIT) {
++		if (opal_stuck || machine_fault_no_time || mftb() - start > OPAL_CONSOLE_WAIT) {
+ 			opal_stuck = 1;
+ 			break;
+ 		}
+--- a/osfmk/ppc/opal.h
++++ b/osfmk/ppc/opal.h
+@@ -56,6 +56,10 @@ extern void		opal_init(void);
+ /* True when there is an OPAL whose console takes text */
+ extern int		opal_console;
+ 
++/* How often OPAL wants to be polled, in milliseconds, 0 without an OPAL; and how long its messages are (ppc/opal_events.h) */
++extern unsigned int	opal_heartbeat;
++extern unsigned int	opal_msg_size;
++
+ /* Sends text to OPAL's terminal 0 and sees it out.  From any place, a panic included */
+ extern void		opal_console_write(const char *text, unsigned int length);
+ 
+--- /dev/null
++++ b/osfmk/ppc/opal_events.c
+@@ -0,0 +1,394 @@
++/*
++ * OPAL's events, messages and error log (ppc/opal_events.h).
++ *
++ * OPAL has no thread of its own.  What it does beside its calls it does in OPAL_POLL_EVENTS: it asks for that call every ibm,heartbeat-ms
++ * (skiboot core/timer.c, late_init_timers), and on a machine with a service processor of the FSP kind it sends its heartbeat to that one
++ * then (hw/fsp/fsp-surveillance.c).  When an event is pending it raises one of the interruptions of /ibm,opal as well.
++ *
++ * One thread polls and reads.  It writes to the log what happened to processors and memory, keeps the records of the error log for the
++ * program that reads /dev/opal, and passes on a request for a shutdown.
++ */
++
++#include <ppc/opal_events.h>
++#include <ppc/opal.h>
++#include <ppc/machine_faults.h>
++
++/* Messages (skiboot include/opal-api.h, enum opal_msg_type, struct opal_msg) */
++#define OPAL_MSG_ASYNC_COMP		0
++#define OPAL_MSG_MEM_ERR		1
++#define OPAL_MSG_EPOW			2
++#define OPAL_MSG_SHUTDOWN		3
++#define OPAL_MSG_HMI_EVT		4
++#define OPAL_MSG_DPO			5
++#define OPAL_MSG_OCC			7
++
++#define OPAL_MESSAGE_WORDS		8
++
++struct opal_message {
++	uint32_t		type;
++	uint32_t		size;
++	uint64_t		words[OPAL_MESSAGE_WORDS];
++};
++
++#define OPAL_LOG_ROOM			0x4000					/* The longest record (hw/fsp/fsp-elog-read.c, ELOG_READ_BUFFER_SIZE) */
++#define OPAL_LOGS_AT_ONCE		128						/* As many as OPAL has pending (ELOG_READ_MAX_RECORD) */
++#define OPAL_ENDED				64						/* Calls that have ended and nobody has asked for yet */
++#define OPAL_PRIORITY			5						/* 0 the highest, 0xff off; the firmware layer gives it to the interruptions of PCI */
++#define OPAL_EPOW_CLASSES		3						/* Power, temperature, cooling (doc/opal-api/opal-get-epow-status-56.rst) */
++#define OPAL_SYSPOWER_KNOWN		0xE						/* The supply has changed, fails in part or is incomplete: the system stays up */
++
++/* What OPAL writes to, by real address.  Only the thread uses these */
++static union {
++	struct opal_message	message;
++	char				room[4096];
++} opal_in __attribute__((aligned(4096)));
++static char					opal_log_in[OPAL_LOG_ROOM] __attribute__((aligned(4096)));
++static struct {
++	uint64_t		events, id, size, type;
++	uint16_t		epow[4], classes;
++} opal_out __attribute__((aligned(128)));
++
++static volatile unsigned int	opal_events_due;		/* What the thread waits for */
++volatile uint64_t			opal_events_polls;
++volatile uint64_t			opal_events_polled;
++
++static host_lock_t			opal_ended_lock;			/* Also held while a message is read: it is either OPAL's or here */
++static struct opal_message	opal_ended[OPAL_ENDED];
++static char					opal_ended_here[OPAL_ENDED];	/* Not asked for yet */
++static unsigned int			opal_ended_put;
++
++static host_lock_t			opal_logs_lock;
++static struct opal_log		*opal_logs, **opal_logs_end = &opal_logs;
++static uint64_t				opal_logs_number;
++void						(*volatile opal_log_come)(void);
++
++static int					(*volatile opal_power_key)(void);
++
++static long long
++opal_events_ask(unsigned int token, uint64_t a0, uint64_t a1, uint64_t a2)
++{
++	unsigned long long	args[8] = { a0, a1, a2, 0, 0, 0, 0, 0 };
++
++	return ml_opal_call(token, args);
++}
++
++static int
++opal_events_has(unsigned int token)
++{
++	return opal_events_ask(OPAL_CHECK_TOKEN, token, 0, 0) == OPAL_TOKEN_PRESENT;
++}
++
++/* ---- calls that end with a message ------------------------------------------------------------------------------------- */
++
++long long
++opal_events_call(unsigned int token, const unsigned long long args[8])
++{
++	unsigned int	i;
++	long long		result;
++	boolean_t		enabled;
++
++	if (token != OPAL_CHECK_ASYNC_COMPLETION)
++		return ml_opal_call(token, args);
++
++	enabled = host_lock(&opal_ended_lock);
++	for (i = 0; i < OPAL_ENDED; i++)
++		if (opal_ended_here[i] && firmware64(opal_ended[i].words[0]) == args[2])
++			break;
++	if (i == OPAL_ENDED)
++		result = ml_opal_call(token, args);
++	else {
++		if (args[1] >= sizeof (struct opal_message))
++			host_copy_out(&opal_ended[i], args[0], sizeof (struct opal_message));
++		opal_ended_here[i] = 0;
++		result = OPAL_SUCCESS;
++	}
++	host_unlock(&opal_ended_lock, enabled);
++	return result;
++}
++
++/* ---- messages ---------------------------------------------------------------------------------------------------------- */
++
++/* struct OpalMemoryErrorData: version, type and flags; kind; first and last address */
++static void
++opal_memory_error(const struct opal_message *m)
++{
++	static const char *const	kinds[] = { "corrected", "not correctable", "not correctable, found by scrubbing" };
++	uint64_t		word = firmware64(m->words[0]);
++	unsigned int	type = (unsigned int)(word >> 48 & 0xFF), flags = (unsigned int)(word >> 32 & 0xFFFF), kind = (unsigned int)(firmware64(m->words[1]) >> 56);
++
++	host_log("OPAL: memory error, %s, addresses %llx to %llx, flags %x\n",
++		type == 1 ? "memory to be given up" : type == 0 && kind < 3 ? kinds[kind] : "kind unknown",
++		(unsigned long long)firmware64(m->words[2]), (unsigned long long)firmware64(m->words[3]), flags);
++}
++
++/* struct OpalHMIEvent: version, severity, type and disposition; HMER; TFMR; what has stopped and why, and where.  True when the error is not mended */
++static int
++opal_maintenance_event(const struct opal_message *m)
++{
++	static const char *const	types[] = { "malfunction alert", "core recovery done", "core recovery done again", "core recovery masked",
++		"time base error", "TFMR parity error", "overflow warning", "XSCOM failure", "XSCOM done", "SCOM fault isolation",
++		"debug trigger", "hypervisor resource error", "CAPP recovery" };
++	static const char *const	severities[] = { "no error", "warning", "error", "fatal" };
++	static const char *const	stopped[] = { "unknown unit", "core", "NX", "NPU" };
++	uint64_t		word = firmware64(m->words[0]), stop = firmware64(m->words[3]);
++	unsigned int	version = (unsigned int)(word >> 56), severity = (unsigned int)(word >> 48 & 0xFF);
++	unsigned int	type = (unsigned int)(word >> 40 & 0xFF), left = (unsigned int)(word >> 32 & 0xFF);
++
++	host_log("OPAL: maintenance event, %s, %s, %s, HMER %016llx, TFMR %016llx\n", type < 13 ? types[type] : "type unknown",
++		severity < 4 ? severities[severity] : "severity unknown", left ? "not recovered" : "recovered",
++		(unsigned long long)firmware64(m->words[1]), (unsigned long long)firmware64(m->words[2]));
++	if (type == 0 && version >= 2)
++		host_log("OPAL: stopped: %s, reason %08x, thread or chip %x\n", stop >> 56 < 4 ? stopped[stop >> 56] : stopped[0], (uint32_t)stop,
++			(unsigned int)(firmware64(m->words[4]) >> 32));
++	return left != 0;
++}
++
++static void
++opal_down(const char *why, int restart)
++{
++	host_log("OPAL: %s: %s\n", why, opal_shut_down(restart) ? "launchd shuts the system down" : "no launchd to shut the system down");
++}
++
++/* The power key of the machine, or of its service processor's page.  With a window server it is the power key of the keyboard, else
++   nobody can be asked */
++static void
++opal_shutdown_message(const struct opal_message *m)
++{
++	int		(*key)(void) = opal_power_key;
++
++	if (firmware64(m->words[0]) == 1)
++		opal_down("restart requested", 1);
++	else if (key && key())
++		host_log("OPAL: shutdown requested: power key pressed\n");
++	else
++		opal_down("shutdown requested", 0);
++}
++
++/* A warning of power or temperature.  The system goes down for what Linux does (arch/powerpc/platforms/powernv/opal-power.c, detect_epow) */
++static void
++opal_warning(void)
++{
++	unsigned int	i, classes, bits, down = 0;
++
++	for (i = 0; i < OPAL_EPOW_CLASSES; i++)
++		opal_out.epow[i] = 0;
++	opal_out.classes = firmware16(OPAL_EPOW_CLASSES);
++	if (opal_events_ask(OPAL_GET_EPOW_STATUS, host_real(opal_out.epow), host_real(&opal_out.classes), 0) != OPAL_SUCCESS)
++		return;
++	classes = firmware16(opal_out.classes);
++	for (i = 0; i < classes && i < OPAL_EPOW_CLASSES; i++) {
++		bits = firmware16(opal_out.epow[i]);
++		down |= i ? bits : bits & ~OPAL_SYSPOWER_KNOWN;
++	}
++	host_log("OPAL: environment warning, power %x, temperature %x, cooling %x\n", firmware16(opal_out.epow[0]),
++		firmware16(opal_out.epow[1]), firmware16(opal_out.epow[2]));
++	if (down)
++		opal_down("power or temperature out of bounds", 0);
++}
++
++/* Reads until OPAL has none left */
++static void
++opal_messages(void)
++{
++	struct opal_message	*m = &opal_in.message;
++	int					lost = 0;
++	unsigned int		type;
++	long long			result;
++	boolean_t			enabled;
++
++	for (;;) {
++		enabled = host_lock(&opal_ended_lock);
++		result = opal_events_ask(OPAL_GET_MSG, host_real(&opal_in), opal_msg_size, 0);
++		type = firmware32(m->type);
++		if ((result == OPAL_SUCCESS || result == OPAL_PARTIAL) && type == OPAL_MSG_ASYNC_COMP) {
++			opal_ended[opal_ended_put % OPAL_ENDED] = *m;
++			opal_ended_here[opal_ended_put++ % OPAL_ENDED] = 1;
++		}
++		host_unlock(&opal_ended_lock, enabled);
++		if (result != OPAL_SUCCESS && result != OPAL_PARTIAL)
++			break;
++
++		switch (type) {
++		case OPAL_MSG_ASYNC_COMP:
++			break;
++		case OPAL_MSG_MEM_ERR:
++			opal_memory_error(m);
++			break;
++		case OPAL_MSG_HMI_EVT:
++			lost |= opal_maintenance_event(m);
++			break;
++		case OPAL_MSG_SHUTDOWN:
++			opal_shutdown_message(m);
++			break;
++		case OPAL_MSG_EPOW:
++			opal_warning();
++			break;
++		case OPAL_MSG_DPO:
++			opal_down("power goes off soon", 0);
++			break;
++		case OPAL_MSG_OCC:
++			host_log("OPAL: OCC event %llu, chip %llu, status %llu\n", (unsigned long long)firmware64(m->words[0]),
++				(unsigned long long)firmware64(m->words[1]), (unsigned long long)firmware64(m->words[2]));
++			break;
++		default:
++			host_log("OPAL: message of type %u, %u bytes, first word %016llx\n", type, firmware32(m->size),
++				(unsigned long long)firmware64(m->words[0]));
++			break;
++		}
++	}
++	if (lost)										/* A core or the time base is gone, and all is read that tells which */
++		host_panic("OPAL: a fault of the machine is not recovered\n");
++}
++
++/* ---- the error log ------------------------------------------------------------------------------------------------------ */
++
++static void
++opal_error_logs(void)
++{
++	struct opal_log	*record, *old;
++	uint64_t		id;
++	size_t			size;
++	unsigned int	i;
++	boolean_t		enabled;
++	void			(*come)(void) = 0;
++
++	for (i = 0; i < OPAL_LOGS_AT_ONCE; i++) {
++		if (opal_events_ask(OPAL_ELOG_SIZE, host_real(&opal_out.id), host_real(&opal_out.size), host_real(&opal_out.type)) != OPAL_SUCCESS)
++			break;
++		id = firmware64(opal_out.id);
++		size = firmware64(opal_out.size) < OPAL_LOG_ROOM ? (size_t)firmware64(opal_out.size) : OPAL_LOG_ROOM;
++		if (opal_events_ask(OPAL_ELOG_READ, host_real(opal_log_in), size, id) != OPAL_SUCCESS)
++			break;
++		if (!(record = host_alloc(sizeof (*record) + size))) {
++			host_log("OPAL: record %llx of the error log not kept (no memory)\n", (unsigned long long)id);
++			break;										/* OPAL keeps it: it is not acknowledged */
++		}
++		record->next = 0;
++		record->id = id;
++		record->type = firmware64(opal_out.type);
++		record->time = host_calendar();
++		record->size = size;
++		__builtin_memcpy(record->data, opal_log_in, size);
++
++		enabled = host_lock(&opal_logs_lock);
++		for (old = opal_logs; old && old->id != id; old = old->next)	/* OPAL sends again what is not acknowledged */
++			;
++		if (!old) {
++			record->number = ++opal_logs_number;
++			*opal_logs_end = record;
++			opal_logs_end = &record->next;
++			come = opal_log_come;
++		}
++		host_unlock(&opal_logs_lock, enabled);
++		if (old)
++			host_free(record, sizeof (*record) + size);
++		else
++			host_log("OPAL: error log, record %llx, %u bytes\n", (unsigned long long)id, (unsigned int)size);
++	}
++	if (come)
++		come();
++}
++
++int
++opal_log_next(uint64_t after, struct opal_log_info *info, void *buffer, size_t room)
++{
++	struct opal_log	*record;
++	int				result = 0;
++	boolean_t		enabled = host_lock(&opal_logs_lock);
++
++	for (record = opal_logs; record && record->number <= after; record = record->next)
++		;
++	if (record) {
++		info->number = record->number;
++		info->id = record->id;
++		info->type = record->type;
++		info->time = record->time;
++		info->size = record->size;
++		result = record->size <= room ? 1 : -1;
++		if (result > 0)
++			__builtin_memcpy(buffer, record->data, record->size);
++	}
++	host_unlock(&opal_logs_lock, enabled);
++	return result;
++}
++
++int
++opal_log_done(uint64_t id)
++{
++	struct opal_log	**at, *record;
++	boolean_t		enabled = host_lock(&opal_logs_lock);
++
++	for (at = &opal_logs; (record = *at) && record->id != id; at = &record->next)
++		;
++	if (record) {
++		*at = record->next;
++		if (opal_logs_end == &record->next)
++			opal_logs_end = at;
++	}
++	host_unlock(&opal_logs_lock, enabled);
++	if (!record)
++		return 0;
++	if (opal_events_ask(OPAL_ELOG_ACK, id, 0, 0) != OPAL_SUCCESS)
++		host_log("OPAL: record %llx of the error log not acknowledged\n", (unsigned long long)id);
++	host_free(record, sizeof (*record) + record->size);
++	return 1;
++}
++
++/* ---- the thread --------------------------------------------------------------------------------------------------------- */
++
++static void
++opal_events_thread(void)
++{
++	uint64_t	period = host_ms(opal_heartbeat), events;
++
++	if (opal_events_has(OPAL_ELOG_RESEND))					/* OPAL holds the error log back until this */
++		(void)opal_events_ask(OPAL_ELOG_RESEND, 0, 0, 0);
++
++	for (;;) {
++		opal_events_polled = host_now();
++		opal_events_polls++;
++		opal_out.events = 0;
++		(void)opal_events_ask(OPAL_POLL_EVENTS, host_real(&opal_out.events), 0, 0);
++		events = firmware64(opal_out.events);
++		opal_messages();
++		if (events & OPAL_EVENT_ERROR_LOG_AVAIL)
++			opal_error_logs();
++		machine_fault_report_all();
++		host_wait(&opal_events_due, opal_events_polled + period);
++	}
++}
++
++void
++opal_events_init(void)
++{
++	host_lock_init(&opal_ended_lock);
++	host_lock_init(&opal_logs_lock);
++}
++
++void
++opal_events_start(void)
++{
++	if (!opal_heartbeat)									/* No OPAL */
++		return;
++	if (host_thread(opal_events_thread))
++		host_log("OPAL: polled every %u ms\n", opal_heartbeat);
++	else
++		host_log("OPAL: not polled (no thread)\n");
++}
++
++int
++opal_events_request(unsigned int what, uintptr_t argument)
++{
++	switch (what) {
++	case OPAL_EVENTS_OPEN:								/* The server's number is shifted by two bits (doc/opal-api/opal-set-xive-19.rst) */
++		return opal_events_ask(OPAL_SET_XIVE, argument, (uint64_t)host_first_thread() << 2, OPAL_PRIORITY) == OPAL_SUCCESS;
++	case OPAL_EVENTS_INTERRUPT:							/* What it brings is seen by the thread's next poll */
++		(void)opal_events_ask(OPAL_HANDLE_INTERRUPT, argument, 0, 0);
++		host_wake(&opal_events_due);
++		return 1;
++	case OPAL_EVENTS_POWER_KEY:
++		opal_power_key = (int (*)(void))argument;
++		return 1;
++	}
++	return 0;
++}
+--- /dev/null
++++ b/osfmk/ppc/opal_events.h
+@@ -0,0 +1,87 @@
++/*
++ * OPAL's events, messages and error log (skiboot doc/opal-api/).  A thread of the kernel polls OPAL at the period it
++ * asks for, and at once when one of its interrupts comes.
++ */
++
++#ifndef _PPC_OPAL_EVENTS_H_
++#define _PPC_OPAL_EVENTS_H_
++
++/* Tokens and values of skiboot's include/opal-api.h that ppc/opal.h does not have */
++#define OPAL_HANDLE_INTERRUPT			9
++#define OPAL_SET_XIVE					19
++#define OPAL_GET_EPOW_STATUS			56
++#define OPAL_ELOG_READ					71
++#define OPAL_ELOG_ACK					73
++#define OPAL_ELOG_RESEND				74
++#define OPAL_ELOG_SIZE					75
++#define OPAL_GET_MSG					85
++#define OPAL_CHECK_ASYNC_COMPLETION		86
++#define OPAL_HANDLE_HMI					98
++#define OPAL_HANDLE_HMI2				166
++
++#define OPAL_EVENT_ERROR_LOG_AVAIL		0x20ULL
++#define OPAL_EVENT_MSG_PENDING			0x800ULL
++
++/* Of OPAL_HANDLE_HMI2 */
++#define OPAL_HMI_FLAGS_TB_RESYNC		0x1ULL
++#define OPAL_HMI_FLAGS_DEC_LOST			0x2ULL
++#define OPAL_HMI_FLAGS_HDEC_LOST		0x4ULL
++#define OPAL_HMI_FLAGS_TOD_TB_FAIL		0x8ULL
++
++#ifndef ASSEMBLER
++
++#include <ppc/power_host.h>
++
++/* A record of OPAL's error log as the kernel keeps it until a program has said that it is safe elsewhere */
++struct opal_log {
++	struct opal_log	*next;
++	uint64_t		number;								/* Counts up from 1 */
++	uint64_t		id;									/* OPAL's own name for it */
++	uint64_t		type;								/* 0: Platform Error Log (skiboot include/pel.h) */
++	uint64_t		time;								/* When it was read, seconds since 1970 */
++	size_t			size;
++	char			data[];
++};
++
++/* Of opal_init: extensions can call before there are threads */
++extern void		opal_events_init(void);
++
++/* Starts the thread; nothing happens on a machine without OPAL */
++extern void		opal_events_start(void);
++
++/* What an extension asks for through its platform expert's "opal_events" (IOPlatformExpert::callPlatformFunction) */
++#define OPAL_EVENTS_OPEN		0						/* Let the interrupt with this number through, to the thread the kernel started on */
++#define OPAL_EVENTS_INTERRUPT	1						/* It has come.  At interrupt level */
++#define OPAL_EVENTS_POWER_KEY	2						/* A function int (*)(void) that presses the power key and says whether anybody takes keys */
++extern int		opal_events_request(unsigned int what, uintptr_t argument);
++
++/*
++ * An extension's call of OPAL.  It is ml_opal_call but for OPAL_CHECK_ASYNC_COMPLETION: the thread reads every message, so it is asked first for
++ * the message that says how a call ended.
++ */
++extern long long	opal_events_call(unsigned int token, const unsigned long long args[8]);
++
++/*
++ * The first record with a number above after: 1 when it is copied into buffer, -1 when it does not fit, 0 when there is none.  opal_log_done
++ * tells OPAL that the record is kept elsewhere, and drops it.  Both may block.  opal_log_come is called when a record has come.
++ */
++struct opal_log_info {
++	uint64_t		number, id, type, time, size;
++};
++extern int		opal_log_next(uint64_t after, struct opal_log_info *info, void *buffer, size_t room);
++extern int		opal_log_done(uint64_t id);
++extern void		(*volatile opal_log_come)(void);
++
++/*
++ * Of the kernel it stands in: the system is to be shut down as launchd does it, to end with the machine off or started again.  False when there is
++ * no launchd yet.
++ */
++extern int		opal_shut_down(int restart);
++
++/* The thread's own places, for a debugger: how often it has polled, and when last (host_now) */
++extern volatile uint64_t	opal_events_polls;
++extern volatile uint64_t	opal_events_polled;
++
++#endif /* ASSEMBLER */
++
++#endif /* _PPC_OPAL_EVENTS_H_ */
+--- /dev/null
++++ b/osfmk/ppc/power_host.h
+@@ -0,0 +1,169 @@
++/*
++ * What the machine files of IBM's POWER ask of the kernel they stand in, and what they share.  They are written in C with no structure
++ * of the kernel's, so that a later, little-endian kernel takes them as they are: machine_faults.c and opal_events.c.
++ *
++ * Here are the two forms: this kernel's, and, without MACH_KERNEL_PRIVATE, plain declarations with which such a file compiles alone.
++ */
++
++#ifndef _PPC_POWER_HOST_H_
++#define _PPC_POWER_HOST_H_
++
++#ifndef ASSEMBLER
++
++#ifdef MACH_KERNEL_PRIVATE
++
++#include <mach/mach_types.h>
++#include <kern/clock.h>
++#include <kern/debug.h>
++#include <kern/kalloc.h>
++#include <kern/lock.h>
++#include <kern/misc_protos.h>
++#include <kern/sched_prim.h>
++#include <kern/simple_lock.h>
++#include <kern/thread.h>
++#include <ppc/machine_routines.h>
++#include <ppc/misc_protos.h>
++
++/* A lock for code that may be interrupted, and is held with interruptions off */
++typedef struct { decl_simple_lock_data(, lock) } host_lock_t;
++
++#define host_lock_init(l)		simple_lock_init(&(l)->lock, 0)
++
++static inline boolean_t
++host_lock(host_lock_t *l)
++{
++	boolean_t enabled = ml_set_interrupts_enabled(FALSE);
++
++	simple_lock(&l->lock);
++	return enabled;
++}
++
++static inline void
++host_unlock(host_lock_t *l, boolean_t enabled)
++{
++	simple_unlock(&l->lock);
++	(void)ml_set_interrupts_enabled(enabled);
++}
++
++#define host_alloc(size)		kalloc(size)
++#define host_free(p, size)		kfree((p), (size))
++#define host_log				printf
++#define host_panic				panic
++#define host_now()				mach_absolute_time()
++
++static inline uint64_t
++host_ms(uint64_t ms)					/* In the units of host_now */
++{
++	uint64_t	units;
++
++	nanoseconds_to_absolutetime(ms * 1000000ULL, &units);
++	return units;
++}
++
++static inline uint64_t
++host_calendar(void)						/* Seconds since 1970 */
++{
++	clock_sec_t		seconds;
++	clock_usec_t	micro;
++
++	clock_get_calendar_microtime(&seconds, &micro);
++	return seconds;
++}
++
++/* Waits until host_wake(what) or the deadline, not at all when *what is set; clears it */
++static inline void
++host_wait(volatile unsigned int *what, uint64_t deadline)
++{
++	assert_wait_deadline((event_t)(uintptr_t)what, THREAD_UNINT, deadline);
++	if (*what)
++		(void)clear_wait(current_thread(), THREAD_AWAKENED);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++	*what = 0;
++}
++
++/* From any level */
++static inline void
++host_wake(volatile unsigned int *what)
++{
++	*what = 1;
++	thread_wakeup((event_t)(uintptr_t)what);
++}
++
++static inline int
++host_thread(void (*body)(void))
++{
++	thread_t	thread;
++
++	if (kernel_thread_start_priority((thread_continue_t)(uintptr_t)body, NULL, MAXPRI_KERNEL, &thread) != KERN_SUCCESS)
++		return 0;
++	thread_deallocate(thread);
++	return 1;
++}
++
++/* The kernel's static data lies at its own real address */
++#define host_real(p)			((uint64_t)(uintptr_t)(p))
++
++/* From static data to a real address, within one page */
++#define host_copy_out(p, real, size)	bcopy_phys(host_real(p), (real), (size))
++
++#else /* MACH_KERNEL_PRIVATE */
++
++#include <stddef.h>
++#include <stdint.h>
++
++typedef int boolean_t;
++typedef struct { volatile unsigned int word; } host_lock_t;
++
++extern void			host_lock_init(host_lock_t *l);
++extern boolean_t	host_lock(host_lock_t *l);
++extern void			host_unlock(host_lock_t *l, boolean_t enabled);
++extern void			*host_alloc(size_t size);
++extern void			host_free(void *p, size_t size);
++extern int			host_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
++extern void			host_panic(const char *format, ...) __attribute__((format(printf, 1, 2), noreturn));
++extern uint64_t		host_now(void);
++extern uint64_t		host_ms(uint64_t ms);
++extern uint64_t		host_calendar(void);
++extern void			host_wait(volatile unsigned int *what, uint64_t deadline);
++extern void			host_wake(volatile unsigned int *what);
++extern int			host_thread(void (*body)(void));
++extern uint64_t		host_real(const void *p);
++extern void			host_copy_out(const void *p, uint64_t real, size_t size);
++extern long long	ml_opal_call(unsigned int token, const unsigned long long args[8]);
++
++#endif /* MACH_KERNEL_PRIVATE */
++
++/* What firmware and the presenters of interruptions call the thread that the kernel started on (power_host.c) */
++extern unsigned int	host_first_thread(void);
++
++/* Firmware's numbers are big-endian */
++#ifdef __LITTLE_ENDIAN__
++#define firmware16(x)			((uint16_t)__builtin_bswap16(x))
++#define firmware32(x)			((uint32_t)__builtin_bswap32(x))
++#define firmware64(x)			((uint64_t)__builtin_bswap64(x))
++#else
++#define firmware16(x)			((uint16_t)(x))
++#define firmware32(x)			((uint32_t)(x))
++#define firmware64(x)			((uint64_t)(x))
++#endif
++
++/* Bit n of a register of 64 bits, by IBM's count from the left */
++#define POWER_BIT(n)			(0x8000000000000000ULL >> (n))
++
++/* Special purpose registers (Power ISA 2.07B, Book III-S, figure 18) */
++#define POWER_DEC				22
++#define POWER_TB				268
++#define POWER_HDEC				310
++#define POWER_HMER				336
++#define POWER_HMEER				337
++
++#define power_get(register)		\
++	({ uint64_t value_; __asm__ volatile("mfspr %0,%1" : "=r" (value_) : "i" (register)); value_; })
++#define power_put(register, value)		\
++	__asm__ volatile("mtspr %0,%1" : : "i" (register), "r" ((uint64_t)(value)))
++#define power_isync()			__asm__ volatile("isync" : : : "memory")
++#define power_ptesync()			__asm__ volatile("ptesync" : : : "memory")
++
++#endif /* ASSEMBLER */
++
++#endif /* _PPC_POWER_HOST_H_ */

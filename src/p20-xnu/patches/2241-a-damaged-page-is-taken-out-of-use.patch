@@ -1,0 +1,140 @@
+vm_page_retire takes the page behind an address of a map out of use for good, when the machine has called its memory damaged.
+All mappings of the page go, and the page goes to no list that hands pages out. Where its contents were the only copy, a guard page takes its
+place in the object: every later access fails with KERN_MEMORY_ERROR (vm_fault_page's "Guard page: off limits !"), instead of finding
+zeros. A clean page of a file is read again. A wired page, or one on its way to or from a pager, stays where it is.
+vm.retired_pages counts them.
+
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1312,7 +1312,9 @@ VM_STATISTICS64_SYSCTL(speculative_pages, "Speculative pages");
+ extern uint64_t	vm_page_pages;
+ extern uint64_t	vm_page_throttled_count;
+ extern uint64_t	vm_page_purgeable_wired_count;
++extern uint64_t	vm_page_retired_count;
+ SYSCTL_QUAD(_vm, OID_AUTO, pages, CTLFLAG_RD, &vm_page_pages, "Pages the kernel manages");
++SYSCTL_QUAD(_vm, OID_AUTO, retired_pages, CTLFLAG_RD, &vm_page_retired_count, "Pages out of use after an error of the memory");
+ SYSCTL_QUAD(_vm, OID_AUTO, free_target_pages, CTLFLAG_RD, &vm_page_free_target, "Pageout daemon free target");
+ SYSCTL_QUAD(_vm, OID_AUTO, throttled_pages, CTLFLAG_RD, &vm_page_throttled_count, "Throttled pages");
+ SYSCTL_QUAD(_vm, OID_AUTO, purgeable_wired_pages, CTLFLAG_RD, &vm_page_purgeable_wired_count, "Wired purgeable pages");
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -249,6 +249,7 @@ osfmk/vm/vm_object.c			standard
+ osfmk/vm/vm_pageout.c			standard
+ osfmk/vm/vm_purgeable.c			standard
+ osfmk/vm/vm_resident.c			standard
++osfmk/vm/vm_page_retire.c		standard
+ osfmk/vm/vm_shared_region.c		standard
+ osfmk/vm/vm_swapfile_pager.c		standard
+ osfmk/vm/vm_user.c			standard
+--- a/osfmk/vm/vm_page.h
++++ b/osfmk/vm/vm_page.h
+@@ -530,6 +530,10 @@ extern void		vm_page_release_fictitious(
+ 
+ extern void		vm_page_more_fictitious(void);
+ 
++extern ppnum_t		vm_page_retire(				/* vm_page_retire.c */
++					vm_map_t		map,
++					vm_map_offset_t	address);
++
+ extern int		vm_pool_low(void);
+ 
+ extern vm_page_t	vm_page_grab(void);
+--- /dev/null
++++ b/osfmk/vm/vm_page_retire.c
+@@ -0,0 +1,96 @@
++/*
++ * A page of memory that the machine calls damaged is taken out of use.
++ */
++
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <kern/queue.h>
++#include <vm/pmap.h>
++#include <vm/vm_map.h>
++#include <vm/vm_object.h>
++#include <vm/vm_page.h>
++#include <vm/vm_pageout.h>
++#include <vm/vm_protos.h>
++
++/* The pages, by their queue links, under the lock of the page queues.  They count as neither free nor used */
++static queue_head_t	vm_page_retired_queue = { &vm_page_retired_queue, &vm_page_retired_queue };
++uint64_t			vm_page_retired_count = 0;
++
++/*
++ * Retires the page behind an address of a map.  Nobody has it mapped afterwards, and it never comes back to the free list.
++ *
++ * Where its contents were the only copy, a guard page takes its place: each later access fails with KERN_MEMORY_ERROR, also from another
++ * program that shares the memory, instead of finding zeros.  A clean page of a file is read again by whoever wants it.
++ *
++ * Returns the page's number; 0 when there is none, or when it is wired or on its way to or from a pager: then it stays where it is.
++ */
++ppnum_t
++vm_page_retire(
++	vm_map_t			map,
++	vm_map_offset_t		address)
++{
++	vm_map_t				real_map;
++	vm_map_version_t		version;
++	vm_object_t				object, shadow;
++	vm_object_offset_t		offset;
++	vm_prot_t				prot;
++	boolean_t				wired;
++	struct vm_object_fault_info	info;
++	vm_page_t				m, guard;
++	ppnum_t					number = 0;
++	boolean_t				lost;
++
++	while ((guard = vm_page_grab_guard()) == VM_PAGE_NULL)
++		vm_page_more_fictitious();						/* Before a lock is held: it may block */
++
++	vm_map_lock_read(map);
++	if (vm_map_lookup_locked(&map, address & ~(vm_map_offset_t)PAGE_MASK, VM_PROT_READ, OBJECT_LOCK_EXCLUSIVE, &version, &object,
++			&offset, &prot, &wired, &info, &real_map) != KERN_SUCCESS) {
++		vm_map_unlock_read(map);
++		vm_page_release_fictitious(guard);
++		return 0;
++	}
++	if (real_map != map)
++		vm_map_unlock(real_map);
++	vm_map_unlock_read(map);
++
++	/* The page is in the object or in one behind it.  The lock of the one keeps the next */
++	while ((m = vm_page_lookup(object, offset)) == VM_PAGE_NULL && (shadow = object->shadow) != VM_OBJECT_NULL) {
++		vm_object_lock(shadow);
++		offset += object->shadow_offset;
++		vm_object_unlock(object);
++		object = shadow;
++	}
++
++	if (m != VM_PAGE_NULL && !m->fictitious && !m->private && !VM_PAGE_WIRED(m) && !m->gobbled && !m->busy && !m->cleaning && !m->laundry
++	    && !m->pageout && !m->pageout_queue && !m->list_req_pending && !m->overwriting && !m->absent && !m->unusual) {
++		number = m->phys_page;
++		lost = object->internal || m->dirty || m->precious;
++		if (pmap_disconnect(number) & VM_MEM_MODIFIED)
++			lost = TRUE;
++
++		vm_page_lockspin_queues();
++		VM_PAGE_QUEUES_REMOVE(m);
++		if (m->zero_fill) {
++			VM_ZF_COUNT_DECR();
++			m->zero_fill = FALSE;
++		}
++		vm_page_unlock_queues();
++		vm_page_remove(m, TRUE);
++		if (lost) {
++			vm_page_insert(guard, object, offset);
++			guard->busy = FALSE;
++			guard = VM_PAGE_NULL;
++		}
++		m->busy = TRUE;									/* For good */
++		vm_page_lockspin_queues();
++		queue_enter(&vm_page_retired_queue, m, vm_page_t, pageq);
++		vm_page_retired_count++;
++		vm_page_unlock_queues();
++	}
++	vm_object_unlock(object);
++
++	if (guard != VM_PAGE_NULL)
++		vm_page_release_fictitious(guard);
++	return number;
++}

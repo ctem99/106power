@@ -1,0 +1,291 @@
+/dev/opal gives the records of the firmware's error log to one program of root's, one whole record a read, and takes back which of them are safe
+elsewhere; only then does the firmware forget them. dev/ppc/opal_dev.h says how.
+
+A shutdown that OPAL asks for goes to launchd as SIGTERM, its sign to end every job (launchd-258.25, launchd_core_logic.c,
+jobmgr_callback). launchd then calls reboot(0), a restart; boot() makes a halt of it when the machine is to go off.
+
+--- a/bsd/conf/MASTER.ppc
++++ b/bsd/conf/MASTER.ppc
+@@ -97,3 +97,8 @@ pseudo-device	nfsmeas						# <nfsmeas>
+ #
+ pseudo-device	vol						# <vol>
+ 
++#
++#  OPAL, the firmware of IBM's POWER: /dev/opal and the thread that polls it
++#
++pseudo-device	opal	1	init	opal_dev_init
++
+--- a/bsd/conf/files.ppc
++++ b/bsd/conf/files.ppc
+@@ -7,6 +7,7 @@ bsd/netinet/in_cksum.c		optional inet
+ bsd/dev/ppc/conf.c		standard
+ bsd/dev/ppc/cons.c		standard
+ bsd/dev/ppc/mem.c		standard
++bsd/dev/ppc/opal_dev.c		standard
+ bsd/dev/ppc/unix_signal.c	standard
+ bsd/dev/ppc/ffs.s		standard
+ bsd/dev/ppc/memmove.c		standard
+--- /dev/null
++++ b/bsd/dev/ppc/opal_dev.c
+@@ -0,0 +1,199 @@
++/*
++ * /dev/opal (dev/ppc/opal_dev.h), and the part of launchd's in a shutdown that OPAL asks for.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/filio.h>
++#include <sys/ioctl.h>
++#include <sys/kernel.h>
++#include <sys/malloc.h>
++#include <sys/proc_internal.h>
++#include <sys/select.h>
++#include <sys/signalvar.h>
++#include <sys/uio_internal.h>
++#include <sys/vnode.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <dev/ppc/opal_dev.h>
++
++/* osfmk/ppc/opal_events.h */
++struct opal_log_info {
++	uint64_t	number, id, type, time, size;
++};
++extern int		opal_log_next(uint64_t after, struct opal_log_info *info, void *buffer, size_t room);
++extern int		opal_log_done(uint64_t id);
++extern void		(*volatile opal_log_come)(void);
++extern void		opal_events_start(void);
++extern int		opal_shut_down(int restart);
++extern unsigned int	opal_heartbeat;
++
++void			opal_dev_init(int count);
++
++/* boot() asks: launchd ends with a restart, since a signal cannot tell it more */
++int				opal_halt = 0;
++
++static lck_mtx_t		*opal_lock;
++static int				opal_open;
++static uint64_t			opal_read;						/* The number of the last record given out since the device was opened */
++static struct selinfo	opal_select_info;
++
++static void
++opal_dev_come(void)
++{
++	lck_mtx_lock(opal_lock);
++	wakeup(&opal_read);
++	selwakeup(&opal_select_info);
++	lck_mtx_unlock(opal_lock);
++}
++
++static int
++opal_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	int		error = 0;
++
++	lck_mtx_lock(opal_lock);
++	if (opal_open)
++		error = EBUSY;
++	else {
++		opal_open = 1;
++		opal_read = 0;
++	}
++	lck_mtx_unlock(opal_lock);
++	return error;
++}
++
++static int
++opal_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	lck_mtx_lock(opal_lock);
++	opal_open = 0;
++	lck_mtx_unlock(opal_lock);
++	return 0;
++}
++
++static int
++opal_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
++{
++	struct opal_log_info	info;
++	struct opal_record		*record;
++	size_t					size;
++	int						error = 0;
++
++	lck_mtx_lock(opal_lock);
++	while (!error && opal_log_next(opal_read, &info, NULL, 0) == 0)
++		error = ioflag & IO_NDELAY ? EWOULDBLOCK : msleep(&opal_read, opal_lock, PZERO | PCATCH, "opal", NULL);
++	lck_mtx_unlock(opal_lock);
++	if (error)
++		return error;
++
++	size = sizeof (*record) + info.size;
++	if ((user_size_t)uio_resid(uio) < size)
++		return EMSGSIZE;
++	MALLOC(record, struct opal_record *, size, M_TEMP, M_WAITOK | M_ZERO);
++	if (record == NULL)
++		return ENOMEM;
++	if (opal_log_next(info.number - 1, &info, record + 1, info.size) <= 0)
++		error = EIO;									/* Another thread has said that it is done */
++	else {
++		record->version = OPAL_RECORD_VERSION;
++		record->kind = OPAL_RECORD_ERROR_LOG;
++		record->size = (u_int32_t)size;
++		record->number = info.number;
++		record->id = info.id;
++		record->type = info.type;
++		record->time = info.time;
++		error = uiomove((caddr_t)record, (int)size, uio);
++	}
++	FREE(record, M_TEMP);
++	if (!error) {
++		lck_mtx_lock(opal_lock);
++		opal_read = info.number;
++		lck_mtx_unlock(opal_lock);
++	}
++	return error;
++}
++
++static int
++opal_dev_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	struct opal_log_info	info;
++
++	switch (command) {
++	case FIONBIO:
++	case FIOASYNC:
++		return 0;
++	case FIONREAD:
++		*(int *)data = opal_log_next(opal_read, &info, NULL, 0) ? (int)(sizeof (struct opal_record) + info.size) : 0;
++		return 0;
++	case OPALIOCDONE:
++		return opal_log_done(*(u_int64_t *)data) ? 0 : ENOENT;
++	}
++	return ENOTTY;
++}
++
++static int
++opal_dev_select(__unused dev_t dev, int which, void *wql, struct proc *p)
++{
++	struct opal_log_info	info;
++	int						ready;
++
++	if (which != FREAD)
++		return 0;
++	lck_mtx_lock(opal_lock);
++	ready = opal_log_next(opal_read, &info, NULL, 0) != 0;
++	if (!ready)
++		selrecord(p, &opal_select_info, wql);
++	lck_mtx_unlock(opal_lock);
++	return ready;
++}
++
++static struct cdevsw	opal_cdevsw = {
++	opal_dev_open,
++	opal_dev_close,
++	opal_dev_read,
++	eno_rdwrt,
++	opal_dev_ioctl,
++	eno_stop,
++	eno_reset,
++	NULL,
++	opal_dev_select,
++	eno_mmap,
++	eno_strat,
++	eno_getc,
++	eno_putc,
++	0
++};
++
++/* Of pseudo_inits.  A machine without OPAL gets neither the device nor the thread */
++void
++opal_dev_init(__unused int count)
++{
++	int		major;
++
++	if (!opal_heartbeat)
++		return;
++	opal_lock = lck_mtx_alloc_init(lck_grp_alloc_init("opal", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
++	major = cdevsw_add(-1, &opal_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "opal") == NULL)
++		printf("/dev/opal not made\n");
++	opal_log_come = opal_dev_come;
++	opal_events_start();
++}
++
++/*
++ * SIGTERM is launchd's sign to end every job and shut down (launchd-258.25, launchd_core_logic.c, jobmgr_callback).  It calls reboot(0) at the
++ * end, a restart, and boot() makes of it what was asked for.
++ */
++int
++opal_shut_down(int restart)
++{
++	if (initproc == NULL)
++		return 0;
++	opal_halt = !restart;
++	psignal(initproc, SIGTERM);
++	return 1;
++}
+--- /dev/null
++++ b/bsd/dev/ppc/opal_dev.h
+@@ -0,0 +1,34 @@
++/*
++ * /dev/opal: the error log of an IBM POWER machine's firmware, for one program of root's at a time.
++ *
++ * Each read gives one record, whole: struct opal_record and behind it its data.  Without one it waits, or fails with EAGAIN when the file is
++ * open with O_NONBLOCK; into a buffer that is too short it fails with EMSGSIZE, and FIONREAD tells what the next one needs.  select tells when
++ * there is one.
++ *
++ * A record that is read stays in the kernel and with the firmware.  OPALIOCDONE says that it is safe elsewhere: the firmware then forgets it.  A
++ * program that opens the device gets every record that nobody has said this of, also those that were read before.
++ */
++
++#ifndef _DEV_PPC_OPAL_DEV_H_
++#define _DEV_PPC_OPAL_DEV_H_
++
++#include <sys/types.h>
++#include <sys/ioccom.h>
++
++#define OPAL_RECORD_VERSION		1
++#define OPAL_RECORD_ERROR_LOG	1				/* kind: a record of the error log */
++#define OPAL_RECORD_PEL			0				/* type: Platform Error Log (skiboot include/pel.h) */
++
++struct opal_record {
++	u_int16_t	version;						/* OPAL_RECORD_VERSION */
++	u_int16_t	kind;
++	u_int32_t	size;							/* Of all of it, this structure too */
++	u_int64_t	number;							/* Counts up from the kernel's start */
++	u_int64_t	id;								/* The firmware's name for it */
++	u_int64_t	type;							/* What the data are */
++	u_int64_t	time;							/* When the kernel got it, seconds since 1970 */
++};
++
++#define OPALIOCDONE		_IOW('O', 1, u_int64_t)	/* The record with this id */
++
++#endif /* _DEV_PPC_OPAL_DEV_H_ */
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -109,6 +109,10 @@ static int  sd_callback1(proc_t p, void * arg);
+ static int  sd_callback2(proc_t p, void * arg);
+ static int  sd_callback3(proc_t p, void * arg);
+ 
++#ifdef __ppc__
++extern int	opal_halt;
++#endif
++
+ void
+ boot(int paniced, int howto, char *command)
+ {
+@@ -118,6 +122,11 @@ boot(int paniced, int howto, char *command)
+ 
+ 	system_inshutdown = 1;
+ 
++#ifdef __ppc__
++	if (opal_halt)						/* The machine is to go off, which launchd was not told (dev/ppc/opal_dev.c) */
++		howto |= RB_HALT;
++#endif
++
+ 	funnel_state = thread_funnel_set(kernel_flock, TRUE);
+ 
+        /*
