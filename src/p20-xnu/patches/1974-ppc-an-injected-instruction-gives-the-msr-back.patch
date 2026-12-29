@@ -1,0 +1,16 @@
+After an instruction that fasttrap had the kernel run in the program's place, the program goes on with its own SRR1. The exception patches (0701)
+put both halves of the original together in one register and stored it with stw, so that its low half landed in the upper one and
+the low half stayed that of the injected code: privileged, translation off. The first pid probe on an ordinary instruction ended the kernel. It is
+stored with std.
+
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -3090,7 +3090,7 @@ pcBigEndian:
+ 			li		r11,T_INJECT_EXIT				; Set an inject exit exception
+ 			rlwimi	r6,r4,0,MSR_FP_BIT,MSR_FP_BIT	; Make sure we retain the current floating point enable bit
+ 			rlwimi	r6,r4,0,0,15					; Keep what the trap says of itself
+-			stw		r6,savesrr1(r13)				; Save the top half of the original SRR1
++			std		r6,savesrr1(r13)				; Go on with the original SRR1
+ 			stw		r11,saveexception(r13)			; Set the new the exception code
+ 			b		PassUpTrap						; Go pass it on up...
+ 

@@ -1,0 +1,372 @@
+The frames of a little-endian thread hold little-endian addresses. DTrace's ustack() and its arguments beyond the eighth, the stack
+snapshot of the kernel debugger and the profiler's call stack turn them.
+A probe of DTrace's pid provider replaces an instruction, and nothing at an address tells the order of the code there. It is taken for
+little-endian when every thread of the program is little-endian at that moment (task_little_endian), as in a program of its own; in a program with
+threads of both kinds, a translated one, probes are for the big-endian libraries.
+
+--- a/bsd/dev/ppc/dtrace_isa.c
++++ b/bsd/dev/ppc/dtrace_isa.c
+@@ -46,6 +46,8 @@
+ #include <miscfs/devfs/devfs.h>
+ #include <mach/vm_param.h>
+ #include <machine/cpu_capabilities.h>
++#include <libkern/OSByteOrder.h>
++#include <ppc/proc_reg.h>
+ 
+ extern dtrace_id_t      dtrace_probeid_error;   /* special ERROR probe */
+ 
+@@ -184,6 +186,25 @@ dtrace_getreg(struct regs *savearea, uint_t reg)
+ #define REGPC save_srr0
+ #define REGSP save_r1
+ 
++/*
++ * An address in a stack frame of the program, which has it in the byte order of the thread.
++ */
++static user_addr_t
++dtrace_fuframe(user_addr_t uaddr, boolean_t is64Bit)
++{
++	ppc_saved_state_t *regs = (ppc_saved_state_t *)find_user_regs(current_thread());
++	boolean_t little = (regs != NULL) && (regs->save_srr1 & MASK(MSR_LE));
++	uint64_t dword;
++	uint32_t word;
++
++	if (is64Bit) {
++		dword = dtrace_fuword64(uaddr);
++		return (little ? OSSwapInt64(dword) : dword);
++	}
++	word = dtrace_fuword32(uaddr);
++	return (little ? OSSwapInt32(word) : word);
++}
++
+ /*
+  * XXX dtrace_getustack_common() can be called from probe context.
+  */
+@@ -248,13 +269,8 @@ dtrace_getustack_common(uint64_t *pcstack, int pcstack_limit, user_addr_t pc,
+ 		else
+ #endif
+ 		{
+-			if (is64Bit) {
+-				pc = dtrace_fuword64((sp + RETURN_OFFSET64));
+-				sp = dtrace_fuword64(sp);
+-			} else {
+-				pc = dtrace_fuword32((sp + RETURN_OFFSET));
+-				sp = dtrace_fuword32(sp);
+-			}
++			pc = dtrace_fuframe(sp + (is64Bit ? RETURN_OFFSET64 : RETURN_OFFSET), is64Bit);
++			sp = dtrace_fuframe(sp, is64Bit);
+ 		}
+ 	}
+ 
+@@ -311,10 +327,7 @@ dtrace_getupcstack(uint64_t *pcstack, int pcstack_limit)
+ 		 * If the ustack fp flag is set, the stack frame from sp to
+ 		 * fp contains no valid call information. Start with the fp.
+ 		 */
+-		if (is64Bit)
+-			sp = dtrace_fuword64(sp);
+-		else
+-			sp = (user_addr_t)dtrace_fuword32(sp);
++		sp = dtrace_fuframe(sp, is64Bit);
+ 	}
+ 
+ 	n = dtrace_getustack_common(pcstack, pcstack_limit, pc, sp);
+@@ -361,10 +374,7 @@ dtrace_getustackdepth(void)
+ 		 * If the ustack fp flag is set, the stack frame from sp to
+ 		 * fp contains no valid call information. Start with the fp.
+ 		 */
+-		if (is64Bit)
+-			sp = dtrace_fuword64(sp);
+-		else
+-			sp = (user_addr_t)dtrace_fuword32(sp);
++		sp = dtrace_fuframe(sp, is64Bit);
+ 	}
+ 
+ 	n += dtrace_getustack_common(NULL, 0, pc, sp);
+@@ -433,10 +443,7 @@ dtrace_getufpstack(uint64_t *pcstack, uint64_t *fpstack, int pcstack_limit)
+ 		/*
+ 		 * XXX This is wrong, but we do not yet support stack helpers.
+ 		 */
+-		if (is64Bit)
+-			pc = dtrace_fuword64(sp);
+-		else
+-			pc = dtrace_fuword32(sp);
++		pc = dtrace_fuframe(sp, is64Bit);
+ 	}
+ 
+ 	while (pc != 0) {
+@@ -472,13 +479,8 @@ dtrace_getufpstack(uint64_t *pcstack, uint64_t *fpstack, int pcstack_limit)
+ 		else
+ #endif
+ 		{
+-			if (is64Bit) {
+-				pc = dtrace_fuword64((sp + RETURN_OFFSET64));
+-				sp = dtrace_fuword64(sp);
+-			} else {
+-				pc = dtrace_fuword32((sp + RETURN_OFFSET));
+-				sp = dtrace_fuword32(sp);
+-			}
++			pc = dtrace_fuframe(sp + (is64Bit ? RETURN_OFFSET64 : RETURN_OFFSET), is64Bit);
++			sp = dtrace_fuframe(sp, is64Bit);
+ 		}
+ 	}
+ 
+--- a/bsd/dev/ppc/dtrace_subr_ppc.c
++++ b/bsd/dev/ppc/dtrace_subr_ppc.c
+@@ -64,6 +64,8 @@
+ #include <sys/vm.h>
+ #include <sys/user.h>
+ #include <sys/kauth.h>
++#include <libkern/OSByteOrder.h>
++#include <ppc/proc_reg.h>
+ #include <kern/debug.h>
+ 
+ int (*dtrace_pid_probe_ptr)(ppc_saved_state_t *);
+@@ -166,7 +168,8 @@ dtrace_user_probe(ppc_saved_state_t *sv)
+ 		 *
+ 		 * Note that the PC is correct because we do not advance it until after emulation.
+ 		 */
+-		if (fuword32(sv->save_srr0, &instr) == 0 && instr != FASTTRAP_INSTR) {
++		if (fuword32(sv->save_srr0, &instr) == 0 &&
++		    ((sv->save_srr1 & MASK(MSR_LE)) ? OSSwapInt32(instr) : instr) != FASTTRAP_INSTR) {
+ 			return KERN_SUCCESS;
+ 		}
+ 
+--- a/bsd/dev/ppc/fasttrap_isa.c
++++ b/bsd/dev/ppc/fasttrap_isa.c
+@@ -75,8 +75,11 @@
+ #include <mach/mach_vm.h>
+ #include <mach/task.h>
+ #include <vm/pmap.h>
++#include <libkern/OSByteOrder.h>
++#include <ppc/proc_reg.h>
+ #include <vm/vm_map.h> /* All the bits we care about are guarded by MACH_KERNEL_PRIVATE :-( */
+ extern dtrace_id_t dtrace_probeid_error;
++extern boolean_t task_little_endian(task_t);
+ 
+ /* Solaris proc_t is the struct. Darwin's proc_t is a pointer to it. */
+ #define proc_t struct proc /* Steer clear of the Darwin typedef for proc_t */
+@@ -182,11 +185,12 @@ fasttrap_anarg(ppc_saved_state_t *sv, int function_entry, int argno)
+  			/* 64-bit */
+  			/* Grab argument >= 8 from stack */
+  			fasttrap_fuword64_noerr(sv->save_r1 + 48 + ((argno)* sizeof(uint64_t)), &value);
++ 			if (sv->save_srr1 & MASK(MSR_LE)) value = OSSwapInt64(value);
+  		} else {
+  			/* 32-bit */
+ 			/* Grab argument >= 8 from stack */
+  			fasttrap_fuword32_noerr(sv->save_r1 + 24 + ((argno) * sizeof(uint32_t)), &farg);
+-			value = (uint64_t)farg;
++			value = (uint64_t)((sv->save_srr1 & MASK(MSR_LE)) ? OSSwapInt32(farg) : farg);
+  		}
+  	}
+  	
+@@ -201,6 +205,7 @@ fasttrap_tracepoint_init(proc_t *p, fasttrap_tracepoint_t *tp, user_addr_t pc,
+ #pragma unused(type)
+ 
+ 	uint32_t instr, testr1, testr2, testr3;
++	boolean_t little = task_little_endian(p->task);	/* Nothing else tells the order of the code at an address */
+ 	user_addr_t targpc;
+ 	int32_t target, optype;
+ 
+@@ -217,6 +222,7 @@ fasttrap_tracepoint_init(proc_t *p, fasttrap_tracepoint_t *tp, user_addr_t pc,
+ 	 */
+ 
+ 	if (uread(p, &instr, 4, pc) != 0) return (-1);	/* Grab instruction, return suddenly if read fails... */
++	if (little) instr = OSSwapInt32(instr);
+ 		
+ 	optype = dtrace_decode_ppc(instr);		/* See if we have an instruction we can probe */
+ 	
+@@ -224,7 +230,7 @@ fasttrap_tracepoint_init(proc_t *p, fasttrap_tracepoint_t *tp, user_addr_t pc,
+ 	testr1 = tp->ftt_bo = (uint8_t)((instr >> (31 - 10)) & 0x1F);	/* Extract branch options */
+ 	testr2 = tp->ftt_bi = (uint8_t)((instr >> (31 - 15)) & 0x1F);	/* Extract condition register bit */
+ 	testr3 = (instr >> (31 - 20)) & 0x1F;	/* Get that last register */
+-	tp->ftt_flgs = (uint8_t)(instr & 3);	/* Set the absolute address and link flags */
++	tp->ftt_flgs = (uint8_t)(instr & 3) | (little ? ftmtLittle : 0);	/* Set the absolute address and link flags */
+ 
+ 	switch(optype) {						/* Do instruction specific decode */
+ 		
+@@ -298,7 +304,7 @@ fasttrap_tracepoint_init(proc_t *p, fasttrap_tracepoint_t *tp, user_addr_t pc,
+ int
+ fasttrap_tracepoint_install(proc_t *p, fasttrap_tracepoint_t *tp)
+ {
+-	return patchInst(p->task, tp->ftt_pc, FASTTRAP_INSTR);	/* Patch the instruction and flush it */
++	return patchInst(p->task, tp->ftt_pc, (tp->ftt_flgs & ftmtLittle) ? OSSwapInt32(FASTTRAP_INSTR) : FASTTRAP_INSTR);	/* Patch the instruction and flush it */
+ }
+ 
+ extern void dbgTrace(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+@@ -316,9 +322,10 @@ fasttrap_tracepoint_remove(proc_t *p, fasttrap_tracepoint_t *tp)
+ 
+ //	dbgTrace(0x99999999, (uint32_t)tp->ftt_pc, tp->ftt_instr, instr, 0);	/* (TRACE/DEBUG) */
+ 
++	if (tp->ftt_flgs & ftmtLittle) instr = OSSwapInt32(instr);
+ 	if (instr != FASTTRAP_INSTR) return (0);	/* Did someone change it? If so, just leave */
+ 
+-	return patchInst(p->task, tp->ftt_pc, tp->ftt_instr);	/* Patch the old instruction back in and flush it */
++	return patchInst(p->task, tp->ftt_pc, (tp->ftt_flgs & ftmtLittle) ? OSSwapInt32(tp->ftt_instr) : tp->ftt_instr);	/* Patch the old instruction back in and flush it */
+ }
+ 
+ static void
+@@ -390,10 +397,11 @@ fasttrap_usdt_args(fasttrap_probe_t *probe, ppc_saved_state_t *sv, int argc,
+ 		} else {
+ 			if(sv->save_srr1 & 0x8000000000000000ULL) {	/* Are we running in 64-bit? */
+ 				fasttrap_fuword64_noerr(sv->save_r1 + 48 + (x * sizeof(uint64_t)), &argv[i]);	/* Grab argument > 8 from stack */
++				if(sv->save_srr1 & MASK(MSR_LE)) argv[i] = OSSwapInt64(argv[i]);
+ 			}
+ 			else {
+ 				fasttrap_fuword32_noerr(sv->save_r1 + 24 + (x * sizeof(uint32_t)), &farg);	/* Grab argument > 8 from stack */
+-				argv[i] = (uint64_t)farg;		/* Convert to 64-bit */
++				argv[i] = (uint64_t)((sv->save_srr1 & MASK(MSR_LE)) ? OSSwapInt32(farg) : farg);	/* Convert to 64-bit */
+ 			}
+ 		}
+ 	}
+--- a/bsd/ppc/fasttrap_isa.h
++++ b/bsd/ppc/fasttrap_isa.h
+@@ -83,6 +83,7 @@ typedef struct fasttrap_machtp {
+ 	uint8_t				ftmt_flgs;		/* Flags */
+ #define ftmtAbs 2
+ #define ftmtLink 1
++#define ftmtLittle 4					/* In the program's memory the instruction is little-endian */
+ } fasttrap_machtp_t;
+ 
+ #define	ftt_instr	ftt_mtp.ftmt_instr
+--- a/osfmk/chud/ppc/chud_thread_ppc.c
++++ b/osfmk/chud/ppc/chud_thread_ppc.c
+@@ -43,6 +43,7 @@
+ 
+ #include <ppc/misc_protos.h>
+ #include <ppc/proc_reg.h>
++#include <libkern/OSByteOrder.h>
+ #include <ppc/machine_routines.h>
+ #include <ppc/fpu_protos.h>
+ 
+@@ -533,6 +534,9 @@ kern_return_t chudxnu_thread_get_callstack64(	thread_t thread,
+ 				kr = chudxnu_task_read(task, &tmpWord, fp_link, sizeof(uint32_t));
+ 				pc = tmpWord;
+ 	    	}
++			if(sv->save_srr1 & MASK(MSR_LE)) {	// the program's frames have the byte order of its thread
++				pc = is64Bit ? OSSwapInt64(pc) : OSSwapInt32((uint32_t)pc);
++			}
+ 		}
+         if(kr!=KERN_SUCCESS) {
+             pc = 0;
+@@ -554,6 +558,9 @@ kern_return_t chudxnu_thread_get_callstack64(	thread_t thread,
+ 				kr = chudxnu_task_read(task, &tmpWord, framePointer, sizeof(uint32_t));
+ 				nextFramePointer = tmpWord;
+ 			}
++			if(sv->save_srr1 & MASK(MSR_LE)) {
++				nextFramePointer = is64Bit ? OSSwapInt64(nextFramePointer) : OSSwapInt32((uint32_t)nextFramePointer);
++			}
+ 		}
+         if(kr!=KERN_SUCCESS) {
+             nextFramePointer = 0;
+--- a/osfmk/kdp/ml/ppc/kdp_machdep.c
++++ b/osfmk/kdp/ml/ppc/kdp_machdep.c
+@@ -31,6 +31,7 @@
+ #include <ppc/exception.h>
+ #include <ppc/cpu_internal.h>
+ #include <ppc/proc_reg.h>
++#include <libkern/OSByteOrder.h>
+ #include <kdp/kdp_internal.h>
+ #include <ppc/savearea.h>
+ #include <ppc/misc_protos.h>
+@@ -690,6 +691,7 @@ machine_trace_thread(thread_t thread, char *tracepos, char *tracebound, int nfra
+ 	uint32_t init_srr0 = 0;
+ 	uint32_t prevsp = 0;
+ 	uint32_t framesize = 2 * sizeof(uint32_t);	/* Frames of 32-bit code */
++	boolean_t little = FALSE;					/* The program's frames have the byte order of its thread */
+ 	
+ 	if (user_p) {
+ 		/* Examine the user savearea */
+@@ -697,6 +699,7 @@ machine_trace_thread(thread_t thread, char *tracepos, char *tracebound, int nfra
+ 		stackptr = (uint32_t) thread->machine.upcb->save_r1;
+ 		/* This bound isn't useful, but it doesn't hinder us */
+ 		stacklimit = 0xffffffff;
++		little = (thread->machine.upcb->save_srr1 & MASK(MSR_LE)) != 0;
+ 		kdp_pmap = thread->task->map->pmap;
+ 	}
+ 	else {
+@@ -733,6 +736,8 @@ machine_trace_thread(thread_t thread, char *tracepos, char *tracebound, int nfra
+ 		if (kdp_machine_vm_read((mach_vm_address_t) stackptr + LR_OFFSET, (caddr_t) tracebuf, sizeof(uint32_t)) != sizeof(uint32_t)) {
+ 			break;
+ 		}
++		if (little)
++			*tracebuf = OSSwapInt32(*tracebuf);
+ 
+ 		tracebuf++;
+ 		prevsp = stackptr;
+@@ -741,6 +746,8 @@ machine_trace_thread(thread_t thread, char *tracepos, char *tracebound, int nfra
+ 			*tracebuf++ = 0;
+ 			break;
+ 		}
++		if (little)
++			stackptr = OSSwapInt32(stackptr);
+ 	}
+ /* Reset the target pmap */
+ 	kdp_pmap = NULL;
+@@ -768,11 +775,13 @@ machine_trace_thread64(thread_t thread, char *tracepos, char *tracebound, int nf
+ 	addr64_t init_srr0 = 0;
+ 	addr64_t prevsp = 0;
+ 	unsigned framesize = 2 * sizeof(addr64_t);
++	boolean_t little = FALSE;
+ 	
+ 	if (user_p) {
+ 		init_srr0 = thread->machine.upcb->save_srr0;
+ 		stackptr = thread->machine.upcb->save_r1;
+ 		stacklimit = 0xffffffffffffffffULL;
++		little = (thread->machine.upcb->save_srr1 & MASK(MSR_LE)) != 0;
+ 		kdp_pmap = thread->task->map->pmap;
+ 	}
+ 	else {
+@@ -807,6 +816,8 @@ machine_trace_thread64(thread_t thread, char *tracepos, char *tracebound, int nf
+ 		if (machine_read64(stackptr+LR_OFFSET64, (caddr_t) tracebuf, sizeof(addr64_t)) != sizeof(addr64_t)) {
+ 			break;
+ 		}
++		if (little)
++			*tracebuf = OSSwapInt64(*tracebuf);
+ 		tracebuf++;
+ 		
+ 		prevsp = stackptr;
+@@ -814,6 +825,8 @@ machine_trace_thread64(thread_t thread, char *tracepos, char *tracebound, int nf
+ 			*tracebuf++ = 0;
+ 			break;
+ 		}
++		if (little)
++			stackptr = OSSwapInt64(stackptr);
+ 	}
+ 
+ 	kdp_pmap = NULL;
+--- a/osfmk/ppc/status.c
++++ b/osfmk/ppc/status.c
+@@ -75,6 +75,7 @@ unsigned int get_msr_nbits(void);
+ unsigned int get_msr_rbits(void);
+ void ppc_checkthreadstate(void *, int);
+ boolean_t thread_byte_orders(void);
++boolean_t task_little_endian(task_t);
+ void thread_set_child(thread_t child, int pid);
+ void thread_set_parent(thread_t parent, int pid);
+ void thread_set_cthreadself(thread_t thread, uint64_t pself, int isLP64);
+@@ -1503,6 +1504,26 @@ boolean_t thread_byte_orders(void)
+ 	return ((BootProcInfo.pf.Available & pfByteOrders) != 0);
+ }
+ 
++/*
++ * Whether all threads of a program are little-endian now.
++ */
++boolean_t task_little_endian(task_t task)
++{
++	thread_t		thread;
++	unsigned int	n = 0, little = 0;
++
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		if (thread->machine.upcb == NULL)
++			continue;
++		n++;
++		if (thread->machine.upcb->save_srr1 & MASK(MSR_LE))
++			little++;
++	}
++	task_unlock(task);
++	return (n != 0 && little == n);
++}
++
+ unsigned int get_msr_nbits(void)
+ {
+ 	return (MASK(MSR_POW)|MASK(MSR_ILE)|MASK(MSR_IP)|(thread_byte_orders() ? 0 : MASK(MSR_LE)));
