@@ -131,7 +131,7 @@ if [ -n "$find" ]; then command -v "$tool"; else exec "$tool" "$@"; fi
 """, 0o755)
     # probes need the linker to write a table for the guest's DTrace, which only Apple's own linker with the target's libdtrace does:
     # a provider's header gives each probe as nothing, so the libraries made here have no probes of their own
-    write(WORK + "/bin/dtrace", """#!/usr/bin/env python3
+    write(WORK + "/bin/dtrace", "#!" + sys.executable + """
 import re, sys
 out, source = sys.argv[sys.argv.index("-o") + 1], sys.argv[sys.argv.index("-s") + 1]
 text = re.sub(r"/\\*.*?\\*/", "", open(source).read(), flags=re.S)

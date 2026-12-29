@@ -73,6 +73,7 @@ def headers(p):
             (dyld + "mach-o/dyld_priv.h", local + "mach-o/"), (dyld + "mach-o/dyld_gdb.h", local + "mach-o/"),
             (dyld + "dlfcn.h", public)):
         build.install(s + "/" + source, target + os.path.basename(source))
+    build.install(build.HERE + "/quarantine/quarantine.h", local + "quarantine.h")
     for h in glob.glob(s + "/CommonCrypto-36064/CommonCrypto/*.h"):
         build.install(h, public + "CommonCrypto/" + os.path.basename(h))
     p.say("private headers")
@@ -124,7 +125,9 @@ def rune32(p):
 
 def libc(p):
     """Libc with its forms of names for older systems and for cancellation; libc-partial.a lacks only the system calls."""
-    p.make(p.src, ["copyhdrs"])
+    # its rule takes out what is for Libc alone; into a folder of its own, since that rule goes through every header there is
+    p.make(p.src, ["installhdrs"], DSTROOT=p.obj + "/dst")
+    build.run(["/usr/bin/rsync", "-rlc", "--chmod=u+w", p.obj + "/dst/", p.root + "/"], p.log)
     rune32(p)
     p.make(p.src, ["autopatch"])
     changed, system = p.obj + "/Frameworks/System.framework", "/System/Library/Frameworks/System.framework/Versions/B"
@@ -195,7 +198,7 @@ def few(archive, sources, flags=()):
     """A static library of a few files."""
     def recipe(p):
         name = os.path.splitext(archive)[0][3:]
-        p.archive(archive, p.compile(list(sources) + [version(p, name)], ["-Os", "-I" + p.src, "-I" + p.root + SYSTEM] + list(flags)))
+        p.archive(archive, p.compile(list(sources) + [version(p, name)], ["-Os"] + list(flags) + ["-I" + p.src, "-I" + p.root + SYSTEM]))
     return recipe
 
 
@@ -222,6 +225,7 @@ PARTS = {
     "keymgr": ("keymgr-22", keymgr),
     "commoncrypto": ("CommonCrypto-36064", xcode_archive("commonCrypto", "libcommonCrypto.a", leave=["AESedp/Intel", "sha1edpLittle"], headers=False)),
     "libclosure": ("libclosure-38", few("libclosure.a", ["runtime.c", "data.c"])),
+    "quarantine": ("libclosure-38", few("libquarantine.a", [build.HERE + "/quarantine/quarantine.c"], ["-Wall", "-Werror", "-std=gnu99"])),
     "copyfile": ("copyfile-66.1", few("libcopyfile.a", ["copyfile.c"], ["-D__DARWIN_NOW_CANCELABLE=1"])),
     "removefile": ("removefile-17", few("libremovefile.a", ["removefile.c", "removefile_random.c", "removefile_sunlink.c",
                                         "removefile_rename_unlink.c", "removefile_tree_walker.c"], ["-D__DARWIN_NON_CANCELABLE=1"])),
