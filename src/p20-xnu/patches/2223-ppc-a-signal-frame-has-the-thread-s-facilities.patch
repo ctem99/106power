@@ -1,0 +1,165 @@
+The signal frame of a thread that has used VSX, TAR, DSCR, event-based branches or another rounding of decimal numbers has them too, in a
+struct ppc_facilities (mach/ppc/_structs.h), and sigreturn puts them back. The machine contexts keep their size, their places and their
+contents. The structure lies above them, and its address is in words of the vector state that were padding and 0 (UC_FACILITIES_MARK in
+ppc/ucontext.h). A larger uc_mcsize would not do: Leopard's trampoline (Libc, sys/sigtramp.c, __finish_sigtramp) finds the 64-bit context
+of a 32-bit program right behind the 32-bit one, compares the two and sets uc_mcsize to the size it knows. A thread that has used none of
+the facilities, and so every program made for a Power Mac, gets the frame it got before.
+
+No event-based branch is taken in a handler: BESCR[GE] is off in it until sigreturn, or until the handler sets it. The rounding of decimal
+numbers is as before the signal also when the handler alone changed it.
+
+--- a/bsd/dev/ppc/unix_signal.c
++++ b/bsd/dev/ppc/unix_signal.c
+@@ -61,6 +61,7 @@ extern kern_return_t thread_setstatus(thread_t thread, int flavor,
+ extern void ppc_checkthreadstate(void *, int);
+ extern struct savearea_vec *find_user_vec_curr(void);
+ extern int thread_enable_fpe(thread_t act, int onoff);
++extern boolean_t thread_facilities(thread_t thread);
+ 
+ 
+ 
+@@ -114,6 +115,52 @@ extern int thread_enable_fpe(thread_t act, int onoff);
+ 
+ #define UC_FLAVOR64_VEC_SIZE ((PPC_THREAD_STATE64_COUNT + PPC_EXCEPTION_STATE64_COUNT + PPC_FLOAT_STATE_COUNT + PPC_VECTOR_STATE_COUNT) * sizeof(int))
+ 
++#define BESCR_GE	0x8000000000000000ULL	/* Event-based branches are taken */
++
++
++/*
++ * What a thread has used beside the older flavours of its state, for a signal frame and back from it.  A processor without
++ * facilities refuses the flavours, and nothing is changed there.
++ */
++static void
++facilities_get(thread_t thread, struct ppc_facilities *xs)
++{
++	mach_msg_type_number_t count;
++
++	bzero(xs, sizeof(*xs));
++	xs->mark = UC_FACILITIES_MARK;
++	xs->size = sizeof(*xs);
++	count = PPC_VSX_STATE_COUNT;
++	(void)thread_getstatus(thread, PPC_VSX_STATE, (thread_state_t)&xs->vsx, &count);
++	count = PPC_TAR_STATE_COUNT;
++	(void)thread_getstatus(thread, PPC_TAR_STATE, (thread_state_t)&xs->tar, &count);
++	count = PPC_DSCR_STATE_COUNT;
++	(void)thread_getstatus(thread, PPC_DSCR_STATE, (thread_state_t)&xs->dscr, &count);
++	count = PPC_EBB_STATE_COUNT;
++	(void)thread_getstatus(thread, PPC_EBB_STATE, (thread_state_t)&xs->ebb, &count);
++}
++
++static void
++facilities_set(thread_t thread, struct ppc_facilities *xs)
++{
++	(void)thread_setstatus(thread, PPC_VSX_STATE, (thread_state_t)&xs->vsx, PPC_VSX_STATE_COUNT);
++	(void)thread_setstatus(thread, PPC_TAR_STATE, (thread_state_t)&xs->tar, PPC_TAR_STATE_COUNT);
++	(void)thread_setstatus(thread, PPC_DSCR_STATE, (thread_state_t)&xs->dscr, PPC_DSCR_STATE_COUNT);
++	(void)thread_setstatus(thread, PPC_EBB_STATE, (thread_state_t)&xs->ebb, PPC_EBB_STATE_COUNT);
++}
++
++/*
++ * Where they are is said in the vector state of both contexts, in the same words: the trampoline of a 32 bit program compares the two and,
++ * when they are equal, hands sigreturn() the 64 bit one alone, with the size it knows for it.
++ */
++static void
++facilities_mark(struct ppc_vector_state *vs, user_addr_t p_xs)
++{
++	vs->save_pad6[0] = UC_FACILITIES_MARK;
++	vs->save_pad6[1] = (unsigned int)(p_xs >> 32);
++	vs->save_pad6[2] = (unsigned int)p_xs;
++}
++
+ 
+ /*
+  * NOTE: Source and target may *NOT* overlap!
+@@ -205,6 +252,9 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+ 	user_addr_t p_mctx = USER_ADDR_NULL;		/* mcontext dest. */
+ 	struct mcontext64 mctx64;
+ 	user_addr_t p_mctx64 = USER_ADDR_NULL;		/* mcontext dest. */
++	struct ppc_facilities xs;
++	user_addr_t p_xs = USER_ADDR_NULL;		/* facilities dest. */
++	int facilities;
+ 	struct user_ucontext64 uctx;
+ 	user_addr_t p_uctx;		/* user stack addr top copy ucontext */
+ 	user_siginfo_t sinfo;
+@@ -349,7 +399,11 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+         }
+ 
+ 
+-	if (find_user_vec_curr()) {
++	facilities = thread_facilities(th_act);
++	if (facilities)
++		facilities_get(th_act, &xs);
++
++	if (find_user_vec_curr() || facilities) {
+ 		vec_used = 1;
+ 
+                 if ((ctx32 == 1) || dualcontext) {
+@@ -401,14 +455,23 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+ 	else
+ 		sp = TRUNC_DOWN32(sp, C_32_REDZONE_LEN, C_32_STK_ALIGN);
+ 
++	if (facilities) {
++	    sp -= sizeof(xs);
++	    p_xs = sp;
++	}
++
+         /* next are the saved registers */
+         if ((ctx32 == 0) || dualcontext) {
+             sp -= sizeof(struct mcontext64);
+             p_mctx64 = sp;
++	    if (facilities)
++		facilities_mark(&mctx64.vs, p_xs);
+         }
+         if ((ctx32 == 1) || dualcontext) {
+             sp -= sizeof(struct mcontext);
+             p_mctx = sp;
++	    if (facilities)
++		facilities_mark(&mctx.vs, p_xs);
+         }    
+         
+ 	if (IS_64BIT_PROCESS(p)) {
+@@ -708,6 +771,14 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+             if (copyout(&mctx, p_mctx, uctx.uc_mcsize))
+ 		goto bad;
+         }    
++	if (facilities) {
++		if (copyout(&xs, p_xs, sizeof(xs)))
++			goto bad;
++		if (xs.ebb.used) {		/* No event-based branch is taken in the handler; sigreturn puts it back */
++			xs.ebb.bescr &= ~BESCR_GE;
++			(void)thread_setstatus(th_act, PPC_EBB_STATE, (thread_state_t)&xs.ebb, PPC_EBB_STATE_COUNT);
++		}
++	}
+ 
+ 
+ 	/* Place our arguments in arg registers: rtm dependent */
+@@ -778,6 +849,8 @@ sigreturn(struct proc *p, struct sigreturn_args *uap, __unused int *retval)
+ 	struct user_ucontext64 uctx;
+ 
+ 	char mactx[sizeof(struct mcontext64)];
++	struct ppc_facilities xs;
++	struct ppc_vector_state *vs;
+ 	struct mcontext *p_mctx;
+ 	struct mcontext64 *p_64mctx;
+ 	int error;
+@@ -906,12 +979,20 @@ sigreturn(struct proc *p, struct sigreturn_args *uap, __unused int *retval)
+ 		}
+ 	}
+ 
++	bzero(&xs, sizeof(xs));		/* A frame without facilities only puts back the rounding of decimal numbers */
+ 	if (vec_used) {
+ 		state_count = PPC_VECTOR_STATE_COUNT;
+ 		if (thread_setstatus(th_act, PPC_VECTOR_STATE, vptr, state_count)  != KERN_SUCCESS) {
+ 			return(EINVAL);
+ 		}	
++		vs = (struct ppc_vector_state *)vptr;
++		if (vs->save_pad6[0] == UC_FACILITIES_MARK) {
++			error = copyin((user_addr_t)vs->save_pad6[1] << 32 | vs->save_pad6[2], &xs, sizeof(xs));
++			if (error || xs.mark != UC_FACILITIES_MARK || xs.size != sizeof(xs))
++				bzero(&xs, sizeof(xs));		/* A context kept longer than its frame */
++		}
+ 	}
++	facilities_set(th_act, &xs);
+ 	return (EJUSTRETURN);
+ }
+ 

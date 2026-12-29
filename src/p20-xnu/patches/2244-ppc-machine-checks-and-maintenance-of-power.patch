@@ -872,44 +872,45 @@ that OPAL cannot start is a panic.
   	BootProcInfo.pms.pmsPop = EndOfAllTime;				/* Set the pop way into the future */
 --- a/osfmk/ppc/properties.c
 +++ b/osfmk/ppc/properties.c
-@@ -31,7 +31,8 @@ static const struct {
- 	{ prThreadRegs,		"thread-registers" },
- 	{ prByteOrders,		"byte-orders" },
- 	{ prLwsync,			"lwsync" },
--	{ pr32Bit,			"32-bit" }
-+	{ pr32Bit,			"32-bit" },
+@@ -35,7 +35,8 @@ static const struct {
+ 	{ prDecimal,		"decimal" },
+ 	{ prTAR,			"target-address" },
+ 	{ prDSCR,			"stream-control" },
+-	{ prEBB,			"event-branches" }
++	{ prEBB,			"event-branches" },
 +	{ prFaultsPower8,	"power8-machine-checks" }
  };
  
  /*
-@@ -57,7 +58,8 @@ static const struct {
- 	{ prThreadRegs,		"program-priority-register" },
- 	{ prThreadRegs,		"processor-utilization-of-resources-register" },
- 	{ prThreadRegs,		"virtual-page-class-key-protection" },
--	{ prByteOrders,		"little-endian" }
-+	{ prByteOrders,		"little-endian" },
+@@ -65,7 +66,8 @@ static const struct {
+ 	{ prDecimal,		"decimal-floating-point" },
+ 	{ prTAR,			"target-address-register" },
+ 	{ prDSCR,			"data-stream-control-register" },
+-	{ prEBB,			"event-based-branch" }
++	{ prEBB,			"event-based-branch" },
 +	{ prFaultsPower8,	"machine-check-power8" }
  };
  
  #define COUNT(table)	(sizeof (table) / sizeof (table)[0])
 --- a/osfmk/ppc/properties.h
 +++ b/osfmk/ppc/properties.h
-@@ -59,13 +59,15 @@
+@@ -59,6 +59,8 @@
  #define prLwsyncb			19
  #define pr32Bit				0x00000800ULL		/* A processor of 32 bits */
  #define pr32Bitb			20
 +#define prFaultsPower8		0x00000400ULL		/* SRR1 and DSISR tell the cause of a machine check as a POWER8's do (machine_faults.c) */
 +#define prFaultsPower8b		21
- 
- /* The sets known by version */
- 
+ #define prDecimal			0x00000200ULL		/* Decimal numbers: FPSCR has 64 bits, with their rounding mode */
+ #define prDecimalb			22
+ #define prTAR				0x00000100ULL		/* The target address register, given by FSCR */
+@@ -73,7 +75,7 @@
  #define prSet32				(prHashSDR1 | prHID | pr32Bit)
  #define prSet970			(prHashSDR1 | prHID | prIOHole | prLwsync)
  #define prSetPower8			(prHypervisor | prHashSDR1 | prTlbieMany | prDcbz128 | prNap | prXICS | prStrongOrder | prTransactions \
--							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
-+							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prFaultsPower8)
+-							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prDecimal | prTAR | prDSCR | prEBB)
++							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prDecimal | prTAR | prDSCR | prEBB | prFaultsPower8)
  #define prSetPower9			(prHypervisor | prHashPartition | prRadix | prTlbieMany | prDcbz128 | prStop | prXIVE | prStrongOrder \
- 							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
+ 							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prDecimal | prTAR | prDSCR | prEBB)
  
 --- a/osfmk/ppc/trap.c
 +++ b/osfmk/ppc/trap.c

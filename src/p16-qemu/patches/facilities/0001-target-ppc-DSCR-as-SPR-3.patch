@@ -1,0 +1,101 @@
+From: 106power
+Subject: [PATCH] target/ppc: DSCR as SPR 3
+
+Origin: 106power P20
+
+The DSCR of POWER8 has two numbers, 17 for the system and 3 for a program,
+which FSCR[61] allows or refuses (Power ISA 2.07B, Book III-S 6.2.10, PDF
+pp. 970-971). SPR 3 was not known, so that a program that set its DSCR got
+an illegal instruction whatever the system had allowed. A use that FSCR
+refuses is a facility unavailable interrupt with cause 2.
+---
+--- a/target/ppc/cpu.h
++++ b/target/ppc/cpu.h
+@@ -733,6 +733,7 @@
+ /* Facility Status and Control (FSCR) bits */
+ #define FSCR_EBB        (63 - 56) /* Event-Based Branch Facility */
+ #define FSCR_TAR        (63 - 55) /* Target Address Register */
++#define FSCR_DSCR       (63 - 61) /* Data Stream Control Register at SPR 3 */
+ #define FSCR_SCV        (63 - 51) /* System call vectored */
+ /* Interrupt cause mask and position in FSCR. HFSCR has the same format */
+ #define FSCR_IC_MASK    (0xFFULL)
+@@ -1813,6 +1814,7 @@
+ #define SPR_LR                (0x008)
+ #define SPR_CTR               (0x009)
+ #define SPR_UAMR              (0x00D)
++#define SPR_UDSCR             (0x003)
+ #define SPR_DSCR              (0x011)
+ #define SPR_DSISR             (0x012)
+ #define SPR_DAR               (0x013)
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -5644,6 +5644,14 @@
+                      KVM_REG_PPC_TAR, 0x00000000);
+ }
+ 
++static void register_power8_dscr_ureg(CPUPPCState *env)
++{
++    spr_register(env, SPR_UDSCR, "UDSCR",
++                 &spr_read_dscr_ureg, &spr_write_dscr_ureg,
++                 &spr_read_dscr_ureg, &spr_write_dscr_ureg,
++                 0x00000000);
++}
++
+ static void register_power8_tm_sprs(CPUPPCState *env)
+ {
+     spr_register_kvm(env, SPR_TFHAR, "TFHAR",
+@@ -6309,6 +6317,7 @@
+     register_power6_dbg_sprs(env);
+     register_power7_common_sprs(env);
+     register_power8_tce_address_control_sprs(env);
++    register_power8_dscr_ureg(env);
+     register_power8_ids_sprs(env);
+     register_power8_ebb_sprs(env);
+     register_power8_fscr_sprs(env);
+@@ -6478,6 +6487,7 @@
+     register_power6_dbg_sprs(env);
+     register_power7_common_sprs(env);
+     register_power8_tce_address_control_sprs(env);
++    register_power8_dscr_ureg(env);
+     register_power8_ids_sprs(env);
+     register_power8_ebb_sprs(env);
+     register_power8_fscr_sprs(env);
+--- a/target/ppc/spr_common.h
++++ b/target/ppc/spr_common.h
+@@ -192,6 +192,8 @@
+ #ifdef TARGET_PPC64
+ void spr_read_prev_upper32(DisasContext *ctx, int gprn, int sprn);
+ void spr_write_prev_upper32(DisasContext *ctx, int sprn, int gprn);
++void spr_read_dscr_ureg(DisasContext *ctx, int gprn, int sprn);
++void spr_write_dscr_ureg(DisasContext *ctx, int sprn, int gprn);
+ void spr_read_tar(DisasContext *ctx, int gprn, int sprn);
+ void spr_write_tar(DisasContext *ctx, int sprn, int gprn);
+ void spr_read_tm(DisasContext *ctx, int gprn, int sprn);
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -1376,6 +1376,25 @@
+ 
+ #endif /* !defined(CONFIG_USER_ONLY) */
+ 
++/* SPR 3 is SPR 17 for a program, as far as FSCR allows it */
++void spr_read_dscr_ureg(DisasContext *ctx, int gprn, int sprn)
++{
++    if (ctx->pr) {
++        gen_fscr_facility_check(ctx, SPR_FSCR, FSCR_DSCR, sprn,
++                                FSCR_IC_DSCR_SPR3);
++    }
++    spr_read_generic(ctx, gprn, SPR_DSCR);
++}
++
++void spr_write_dscr_ureg(DisasContext *ctx, int sprn, int gprn)
++{
++    if (ctx->pr) {
++        gen_fscr_facility_check(ctx, SPR_FSCR, FSCR_DSCR, sprn,
++                                FSCR_IC_DSCR_SPR3);
++    }
++    spr_write_generic(ctx, SPR_DSCR, gprn);
++}
++
+ void spr_read_tar(DisasContext *ctx, int gprn, int sprn)
+ {
+     gen_fscr_facility_check(ctx, SPR_FSCR, FSCR_TAR, sprn, FSCR_IC_TAR);

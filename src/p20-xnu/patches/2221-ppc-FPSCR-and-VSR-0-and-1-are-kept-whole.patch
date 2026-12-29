@@ -1,0 +1,343 @@
+An interruption keeps all of FPSCR, and all of VSR 0 and 1.
+FPSCR has 64 bits on a processor with decimal numbers, as a POWER8; 29 to 31 are the rounding mode of decimal numbers. An mtfsf with L = 0
+sets bits 32 to 63 only (Power ISA 2.07B, Book I, p. 192), so that a program that set the mode changed the results of the programs after
+it. There both mtfsf of lowmem_vectors.s have L = 1 now; the savearea has had room for all 64 bits. A new thread and a new program begin
+with 0 there.
+
+The entry and the exit borrow FPR 0 and 1 for this. A load of an FPR leaves the second half of the VSR it is a half of undefined, so where
+there is VSX the two are kept with stxvd2x and loaded with lxvd2x, and MSR[VSX] is on from entry to exit. The instructions are put in at
+the start (patch_table), by the properties prDecimal, which is new, and prVSX; their number is the same as before, and a 970 runs what it
+ran.
+
+The scrolling of the text screen borrowed FPR 0 and 1 too, with floating point turned on over a program's registers. General registers are
+as wide.
+
+--- a/osfmk/console/ppc/video_scroll.s
++++ b/osfmk/console/ppc/video_scroll.s
+@@ -38,9 +38,10 @@
+ #include <ppc/asm.h>
+ #include <ppc/proc_reg.h>
+ 
+-/* The 64-bit frame: back chain, CR, LR, two reserved, TOC (8 bytes each), room for 8 arguments */
+-#define VS_FRAME	112
+-#define VS_LR_SAVE	16
++/*
++ * The registers are general ones: they are as wide as floating-point registers, and those may hold a program's values, of which a
++ * load would destroy the second half (VSR 0 to 31).
++ */
+ 
+ /*
+  * void video_scroll_up(unsigned long start,
+@@ -50,45 +51,16 @@
+ 
+ ENTRY(video_scroll_up, TAG_NO_FRAME_USED)
+ 
+-			mfmsr	r0									/* Get the MSR */
+-			mflr	r6									/* Get the LR */
+-			ori		r7,r0,1<<(31-MSR_FP_BIT)			/* Turn on floating point */
+-			stdu	r1,-(VS_FRAME+16)(r1)				/* Get space for a couple of registers on stack */
+-			rlwinm	r7,r7,0,MSR_EE_BIT+1,MSR_EE_BIT-1	/* Turn off interrupts */
+-			std		r6,(VS_FRAME+16+VS_LR_SAVE)(r1)		/* Save the return */
+-			
+-			mtmsr	r7									/* Turn on FPU */
+-			isync										/* Wait for it */
+-			
+-vsufpuon1:	stfd	f0,(VS_FRAME+0)(r1)					/* Save one register */
+-			stfd	f1,(VS_FRAME+8)(r1)					/* and the second */
+-
+-/* ok, now we can use the FPU registers to do some fast copying
+- */
+-
+ .L_vscr_up_loop:
+-			lfd	f0,	0(r3)
+-			lfd	f1,	8(r3)
+-		
+-			addi	r3,	r3,	16
+-			
+-			stfd	f0,	0(r5)
+-		
+-			cmpld	cr0,	r3,	r4
+-		
+-			stfd	f1,	8(r5)
+-		
+-			addi	r5,	r5,	16
+-		
+-			blt+	cr0,	.L_vscr_up_loop
+-
+-			lfd		f0,(VS_FRAME+0)(r1)					/* Load back one register */
+-			lfd		f1,(VS_FRAME+8)(r1)					/* and the second */
+-			ld		r1,0(r1)							/* Pop the stack */
+-		
+-			mtmsr	r0									/* Turn off FPU again */
+-			isync										/* Wait for it */
+-			blr											/* Go away, don't bother me... */
++			ld		r6,0(r3)
++			ld		r7,8(r3)
++			addi	r3,r3,16
++			std		r6,0(r5)
++			cmpld	cr0,r3,r4
++			std		r7,8(r5)
++			addi	r5,r5,16
++			blt+	cr0,.L_vscr_up_loop
++			blr
+ 
+ 
+ /*
+@@ -99,47 +71,13 @@ vsufpuon1:	stfd	f0,(VS_FRAME+0)(r1)					/* Save one register */
+ 
+ ENTRY(video_scroll_down, TAG_NO_FRAME_USED)
+ 
+-	/* Save off the link register, we want to call fpu_save.
+-	 */
+-	
+-
+-			mfmsr	r0									/* Get the MSR */
+-			mflr	r6									/* Get the LR */
+-			ori		r7,r0,1<<(31-MSR_FP_BIT)			/* Turn on floating point */
+-			stdu	r1,-(VS_FRAME+16)(r1)				/* Get space for a couple of registers on stack */
+-			rlwinm	r7,r7,0,MSR_EE_BIT+1,MSR_EE_BIT-1	/* Turn off interrupts */
+-			std		r6,(VS_FRAME+16+VS_LR_SAVE)(r1)		/* Save the return */
+-			
+-			mtmsr	r7									/* Turn on FPU */
+-			isync										/* Wait for it */
+-			
+-vsdfpuon1:	stfd	f0,(VS_FRAME+0)(r1)					/* Save one register */
+-			stfd	f1,(VS_FRAME+8)(r1)					/* and the second */
+-
+-/* ok, now we can use the FPU registers to do some fast copying	 */
+-
+ .L_vscr_down_loop:
+-			lfd	f0,	-16(r3)
+-			lfd	f1,	-8(r3)
+-		
+-			subi	r3,	r3,	16
+-			
+-			stfd	f0,	-16(r5)
+-		
+-			cmpld	cr0,	r3,	r4
+-		
+-			stfd	f1,	-8(r5)
+-		
+-			subi	r5,	r5,	16
+-		
+-			bgt+	cr0,	.L_vscr_down_loop
+-		
+-
+-			lfd		f0,(VS_FRAME+0)(r1)					/* Load back one register */
+-			lfd		f1,(VS_FRAME+8)(r1)					/* and the second */
+-			ld		r1,0(r1)							/* Pop the stack */
+-		
+-			mtmsr	r0									/* Turn off FPU again */
+-			isync										/* Wait for it */
+-			blr											/* Go away, don't bother me... */
+-
++			ld		r6,-16(r3)
++			ld		r7,-8(r3)
++			subi	r3,r3,16
++			std		r6,-16(r5)
++			cmpld	cr0,r3,r4
++			std		r7,-8(r5)
++			subi	r5,r5,16
++			bgt+	cr0,.L_vscr_down_loop
++			blr
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -584,6 +584,8 @@ int main(int argc, char *argv[])
+ 	DECLARE64("prLwsyncb",			prLwsyncb);
+ 	DECLARE64("pr32Bit",			pr32Bit);
+ 	DECLARE64("pr32Bitb",			pr32Bitb);
++	DECLARE64("prDecimal",			prDecimal);
++	DECLARE64("prDecimalb",			prDecimalb);
+ 	DECLARE64("prSet32",			prSet32);
+ 	DECLARE64("prSet970",			prSet970);
+ 	DECLARE64("prSetPower8",		prSetPower8);
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -1863,6 +1863,8 @@ rxNapEnd:	ld		r13,lgProperties(0)				; Get what the processor has: we may have n
+ extEntry64:	mfsprg  r13,0							; Load per_proc
+ 			ld		r13,next_savearea(r13)			; Get the exception save area
+ 			std		r0,saver0(r13)					; Save register 0
++			.globl	EXT(extPatchVsxMsrIn)
++LEXT(extPatchVsxMsrIn)							; This is patched to turn on VSX too where there is VSX
+ 			lis		r0,hi16(MASK(MSR_VEC)|MASK(MSR_FP)|MASK(MSR_ME))	; Set up the MSR we will use throughout. Note that ME come on here if MCK
+ 			std		r1,saver1(r13)					; Save register 1
+ 			ori		r1,r0,lo16(MASK(MSR_VEC)|MASK(MSR_FP)|MASK(MSR_ME))	; Rest of MSR
+@@ -2191,18 +2193,33 @@ xcpCommon:
+ ;			kernel.
+ ;
+ 
++;			With VSX the two FPRs are the first halves of VSR 0 and 1.  A load of an FPR leaves the second half undefined, so
++;			there all of both is kept, by instructions put in at the start.  With decimal numbers FPSCR has 64 bits: 29 to 31 are the
++;			decimal rounding mode, and only the mtfsf with L = 1 sets them.
++;
++
++			addi	r14,r10,16						; Displacement to second register
++			.globl	EXT(extPatchVsxSave0)
++LEXT(extPatchVsxSave0)								; This is patched to stxvd2x vs0,r10,r2 where there is VSX
+ 			stfd	f0,emfp0(r2)					; Save FPR0	
+-			stfd	f1,emfp1(r2)					; Save FPR1	
++			.globl	EXT(extPatchVsxSave1)
++LEXT(extPatchVsxSave1)								; This is patched to stxvd2x vs1,r14,r2 where there is VSX
++			stfd	f1,emfp0+16(r2)					; Save FPR1	
+ 			li		r19,0							; Assume no Altivec
+ 			mffs	f0								; Get the FPSCR
+ 			lfd		f1,Zero(0)						; Make a 0			
+ 			stfd	f0,savefpscrpad(r13)			; Save the FPSCR
+ 			li		r9,0							; Get set to clear VRSAVE
++			.globl	EXT(extPatchFpscrIn)
++LEXT(extPatchFpscrIn)								; This is patched to mtfsf 0xFF,f1,1,0 where FPSCR has 64 bits
+ 			mtfsf	0xFF,f1							; Clear it
+-			addi	r14,r10,16						; Displacement to second vector register
+-			lfd		f0,emfp0(r2)					; Restore FPR0	
+ 			la		r28,savevscr(r13)				; Point to the status area
+-			lfd		f1,emfp1(r2)					; Restore FPR1	
++			.globl	EXT(extPatchVsxLoad0)
++LEXT(extPatchVsxLoad0)								; This is patched to lxvd2x vs0,r10,r2 where there is VSX
++			lfd		f0,emfp0(r2)					; Restore FPR0	
++			.globl	EXT(extPatchVsxLoad1)
++LEXT(extPatchVsxLoad1)								; This is patched to lxvd2x vs1,r14,r2 where there is VSX
++			lfd		f1,emfp0+16(r2)					; Restore FPR1	
+ 
+ 			bf		featAltivec,noavec				; No Altivec on this CPU...
+ 			
+@@ -3751,9 +3768,15 @@ noinject4:	ld		r2,saver2(r31)					; Restore R2
+ noavec2s:	mtspr	vrsave,r27						; Set the vrsave
+ 
+ 			lwz		r28,saveexception(r31)			; Get exception type
++			.globl	EXT(extPatchVsxSaveOut)
++LEXT(extPatchVsxSaveOut)								; This is patched to stxvd2x vs0,r21,r29 where there is VSX
+ 			stfd	f0,emfp0(r29)					; Save FP0
+ 			lfd		f0,savefpscrpad(r31)			; Get the fpscr
++			.globl	EXT(extPatchFpscrOut)
++LEXT(extPatchFpscrOut)								; This is patched to mtfsf 0xFF,f0,1,0 where FPSCR has 64 bits
+ 			mtfsf	0xFF,f0							; Restore fpscr		
++			.globl	EXT(extPatchVsxLoadOut)
++LEXT(extPatchVsxLoadOut)								; This is patched to lxvd2x vs0,r21,r29 where there is VSX
+ 			lfd		f0,emfp0(r29)					; Restore the used register
+ 			ld		r16,saver16(r31)				; Restore R16
+ 			lwz		r30,spcFlags(r29)				; Get the special flags from per_proc
+@@ -3867,6 +3890,8 @@ LEXT(exception_exit)
+ 			mtcrf	0x04,r29						; Set the features			
+ 			li		r0,1							; Get this just in case		
+ 			mtcrf	0x02,r29						; Set the features			
++			.globl	EXT(extPatchVsxMsrOut)
++LEXT(extPatchVsxMsrOut)								; This is patched to turn on VSX too where there is VSX
+ 			lis		r30,hi16(MASK(MSR_VEC)|MASK(MSR_FP)|MASK(MSR_ME))	; Set up the MSR we will use throughout. Note that ME come on here if MCK
+ 			rldicr	r4,r3,0,51					; Round down to savearea block base
+ 			lis		r1,hi16(SAVredrive)				; Get redrive request
+--- a/osfmk/ppc/pcb.c
++++ b/osfmk/ppc/pcb.c
+@@ -228,6 +228,7 @@ machine_thread_create(
+ 	thread->machine.upcb = sv;								/* Set user pcb */
+ 	sv->save_srr1 = (uint64_t)MSR_EXPORT_MASK_SET;			/* Set the default user MSR */
+ 	if(task_has_64BitAddr(task)) sv->save_srr1 |= (uint64_t)MASK32(MSR_SF) << 32;	/* If 64-bit task, force 64-bit mode */
++	sv->save_fpscrpad = 0;							/* Decimal numbers round to the nearest */
+ 	sv->save_fpscr = 0;										/* Clear all floating point exceptions */
+ 	sv->save_vrsave = 0;									/* Set the vector save state */
+ 	sv->save_vscr[0] = 0x00000000;					
+@@ -534,6 +535,7 @@ machine_stack_attach(
+ #ifdef __ppc64__
+   sv->save_srr1 |= (uint64_t)MASK32(MSR_SF) << 32;		/* The kernel runs in 64-bit mode */
+ #endif
++  sv->save_fpscrpad = 0;							/* Decimal numbers round to the nearest */
+   sv->save_fpscr = 0;									/* Clear all floating point exceptions */
+   sv->save_vrsave = 0;								/* Set the vector save state */
+   sv->save_vscr[3] = 0x00010000;						/* Supress java mode */
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -92,6 +92,16 @@ extern unsigned int extPatchP8Entry;
+ extern unsigned int extPatchP8Exit;
+ extern unsigned int extPatchP8Ppr;
+ extern unsigned int extPatchP8Nap;
++extern unsigned int extPatchVsxMsrIn;
++extern unsigned int extPatchVsxSave0;
++extern unsigned int extPatchVsxSave1;
++extern unsigned int extPatchFpscrIn;
++extern unsigned int extPatchVsxLoad0;
++extern unsigned int extPatchVsxLoad1;
++extern unsigned int extPatchVsxSaveOut;
++extern unsigned int extPatchFpscrOut;
++extern unsigned int extPatchVsxLoadOut;
++extern unsigned int extPatchVsxMsrOut;
+ extern unsigned int uft_byte_order;
+ 
+ int forcenap = 0;
+@@ -127,6 +137,16 @@ patch_entry_t patch_table[] = {
+ 	{&extPatchP8Exit,		0x60000000, PATCH_PROPERTY,		prThreadRegs},
+ 	{&extPatchP8Ppr,		0x7f80e3a6, PATCH_PROPERTY,		prThreadRegs},	/* mtspr ppr,r28 */
+ 	{&extPatchP8Nap,		0x38200000, PATCH_NO_PROPERTY,	prHID},	/* li r1,0 */
++	{&extPatchVsxMsrIn,		0x3c000280, PATCH_PROPERTY,		prVSX},	/* lis r0,hi16(MASK(MSR_VEC)|MASK(MSR_VSX)) */
++	{&extPatchVsxSave0,		0x7c0a1798, PATCH_PROPERTY,		prVSX},	/* stxvd2x vs0,r10,r2 */
++	{&extPatchVsxSave1,		0x7c2e1798, PATCH_PROPERTY,		prVSX},	/* stxvd2x vs1,r14,r2 */
++	{&extPatchFpscrIn,		0xfffe0d8e, PATCH_PROPERTY,		prDecimal},	/* mtfsf 0xFF,f1,1,0 */
++	{&extPatchVsxLoad0,		0x7c0a1698, PATCH_PROPERTY,		prVSX},	/* lxvd2x vs0,r10,r2 */
++	{&extPatchVsxLoad1,		0x7c2e1698, PATCH_PROPERTY,		prVSX},	/* lxvd2x vs1,r14,r2 */
++	{&extPatchVsxSaveOut,	0x7c15ef98, PATCH_PROPERTY,		prVSX},	/* stxvd2x vs0,r21,r29 */
++	{&extPatchFpscrOut,		0xfffe058e, PATCH_PROPERTY,		prDecimal},	/* mtfsf 0xFF,f0,1,0 */
++	{&extPatchVsxLoadOut,	0x7c15ee98, PATCH_PROPERTY,		prVSX},	/* lxvd2x vs0,r21,r29 */
++	{&extPatchVsxMsrOut,	0x3fc00280, PATCH_PROPERTY,		prVSX},	/* lis r30,hi16(MASK(MSR_VEC)|MASK(MSR_VSX)) */
+ 	{&uft_byte_order,		0x60000000, PATCH_PROPERTY,		prByteOrders},
+     {NULL,                  0x00000000, PATCH_END_OF_TABLE, 0}
+ 	};
+--- a/osfmk/ppc/properties.c
++++ b/osfmk/ppc/properties.c
+@@ -31,7 +31,8 @@ static const struct {
+ 	{ prThreadRegs,		"thread-registers" },
+ 	{ prByteOrders,		"byte-orders" },
+ 	{ prLwsync,			"lwsync" },
+-	{ pr32Bit,			"32-bit" }
++	{ pr32Bit,			"32-bit" },
++	{ prDecimal,		"decimal" },
+ };
+ 
+ /*
+@@ -57,7 +58,8 @@ static const struct {
+ 	{ prThreadRegs,		"program-priority-register" },
+ 	{ prThreadRegs,		"processor-utilization-of-resources-register" },
+ 	{ prThreadRegs,		"virtual-page-class-key-protection" },
+-	{ prByteOrders,		"little-endian" }
++	{ prByteOrders,		"little-endian" },
++	{ prDecimal,		"decimal-floating-point" },
+ };
+ 
+ #define COUNT(table)	(sizeof (table) / sizeof (table)[0])
+--- a/osfmk/ppc/properties.h
++++ b/osfmk/ppc/properties.h
+@@ -59,15 +59,17 @@
+ #define prLwsyncb			19
+ #define pr32Bit				0x00000800ULL		/* A processor of 32 bits */
+ #define pr32Bitb			20
++#define prDecimal			0x00000200ULL		/* Decimal numbers: FPSCR has 64 bits, with their rounding mode */
++#define prDecimalb			22
+ 
+ /* The sets known by version */
+ 
+ #define prSet32				(prHashSDR1 | prHID | pr32Bit)
+ #define prSet970			(prHashSDR1 | prHID | prIOHole | prLwsync)
+ #define prSetPower8			(prHypervisor | prHashSDR1 | prTlbieMany | prDcbz128 | prNap | prXICS | prStrongOrder | prTransactions \
+-							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
++							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prDecimal)
+ #define prSetPower9			(prHypervisor | prHashPartition | prRadix | prTlbieMany | prDcbz128 | prStop | prXIVE | prStrongOrder \
+-							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
++							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prDecimal)
+ 
+ #include <stdint.h>
+ 
+--- a/osfmk/ppc/status.c
++++ b/osfmk/ppc/status.c
+@@ -1015,6 +1015,7 @@ machine_thread_state_initialize(
+ 	
+ 	sv = get_user_regs(thread);						/* Find or allocate and initialize one */
+ 
++	sv->save_fpscrpad = 0;							/* Decimal numbers round to the nearest */
+ 	sv->save_fpscr = 0;								/* Clear all floating point exceptions */
+ 	sv->save_vrsave = 0;							/* Set the vector save state */
+ 	sv->save_vscr[0] = 0x00000000;					
+@@ -1153,6 +1154,7 @@ get_user_regs(
+ 	if(task_has_64BitAddr(thread->task)) 
+ 		sv->save_srr1 |= (uint64_t)MASK32(MSR_SF) << 32;	/* If 64-bit task, force 64-bit mode */
+ 
++	sv->save_fpscrpad = 0;							/* Decimal numbers round to the nearest */
+ 	sv->save_fpscr = 0;								/* Clear all floating point exceptions */
+ 
+ 	sv->save_vrsave = 0;							/* Set the vector save state */
