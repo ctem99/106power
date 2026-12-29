@@ -42,6 +42,7 @@ STAGES = [
 # What ends the wait at once: the machine says that it does not go on, or it has started again
 DEAD = {"panic": r"panic\(cpu [^\n]*\n|We are hanging here", "the layer gives up": r"p6-firmware: [^\n]*powering down",
         "Linux panics": r"Kernel panic - not syncing[^\n]*\n", "the machine started again": MENU,
+        "OPAL restarts the machine": r"OPAL: Reboot request[^\n]*\n",
         "OPAL gives up": r"\*{5,}[^\n]*(?:Unexpected exception|Fatal)[^\n]*\n"}
 
 
@@ -51,6 +52,10 @@ class Failed(Exception):
 
 class Late(Failed):
     """What was waited for did not come in its time."""
+
+
+class Dead(Failed):
+    """What ran on the machine has stopped, or the machine has started again."""
 
 
 def say(text):
@@ -224,7 +229,7 @@ class Console:
                     pass                                    # read() finds the line ended and opens it again
             self.read(5)
 
-    def run(self, command, seconds, tries=1):
+    def run(self, command, seconds):
         """Exit status and output of one line in a shell. Its marks are filled in by printf, so the echo of the line is not taken for them;
         a line lost on the way is typed again, at most three times, as long as it has not begun."""
         for _ in range(3):
@@ -239,7 +244,10 @@ class Console:
         else:
             raise Late(f"the shell does not take a command; the last words: {self.last()}")
         self.began_at = time.monotonic()
-        _, found = self.wait({"the command's end": rf"\n?@@e{mark}=(\d+)@@\n"}, seconds)
+        name, found = self.wait({"end": rf"\n?@@e{mark}=(\d+)@@\n", **DEAD}, seconds)
+        if name != "end":
+            self.settle(20, 60)
+            raise Dead(f"{name}: {found[0].strip()[:200]}")
         return int(found[1]), self.before.strip("\n")
 
 
@@ -541,12 +549,12 @@ class First:
             command = command.format(**names)
             try:
                 code, out = self.console.run(command, int(seconds) * self.o.slow)
+            except Dead as dead:
+                self.bad.append(name)
+                raise Failed(f"the kernel stopped in the check {name}: {dead}")
             except Late as late:
                 self.bad.append(name)
                 say(f"BAD  {name}: {late}")
-                if re.search("|".join(DEAD.values()), self.console.text):
-                    self.console.settle(20 * self.o.slow, 120 * self.o.slow)
-                    raise Failed(f"the kernel stopped in the check {name}")
                 self.console.type("\x03\x03\r")
                 self.console.run("true", 30 * self.o.slow)  # a shell that does not come back ends the checks
                 continue
@@ -625,6 +633,9 @@ def main():
     try:
         first.go()
         went = True
+    except Dead as dead:
+        first.where = "on"
+        say(f"NOT DONE: {dead}")
     except KeyboardInterrupt:
         say("stopped by a signal")
     except Exception as error:                              # whatever it was, the machine comes to its end state

@@ -7,8 +7,7 @@
 #   sh machine.sh disk <path>    prints the folder <path> of a Linux on the disk at SCSI 0:2:2, where petitboot has it mounted
 # Everything written lies in $here, in the memory petitboot's Linux runs from; "where" refuses any other place. No file system is
 # mounted, no block device is opened, NVRAM, flash and the service processor's settings are not touched: only what /proc, /sys and
-# petitboot's own read-only mounts show is read. One word is written to the kernel, "1" and "0" to a graphics card's rom file, which
-# opens its ROM for reading. Lines for first.py begin with "first: ".
+# petitboot's own read-only mounts show is read. Lines for first.py begin with "first: ".
 here=/tmp/first
 say() { echo "first: $*"; }
 
@@ -87,14 +86,6 @@ read_machine() {
   item pci.txt 'lspci -nn; lspci -vvv -nn'
   item pci-config.txt 'for d in /sys/bus/pci/devices/*; do echo "== $d $(cat $d/class $d/vendor $d/device | tr "\n" " ")"; cat $d/resource; od -An -v -tx1 $d/config; done'
   [ ! -r /proc/config.gz ] || { cat /proc/config.gz > linux-config.gz; send linux-config.gz; }
-  for d in /sys/bus/pci/devices/*; do
-    case $(cat "$d/class") in 0x03*) ;; *) continue ;; esac
-    [ -e "$d/rom" ] || { say "no ROM at $d"; continue; }
-    name=rom-$(basename "$d" | tr ':' '-')
-    echo 1 > "$d/rom" && cat "$d/rom" > "$name"
-    echo 0 > "$d/rom"
-    send "$name"
-  done
   say "processors $(grep -c '^processor' /proc/cpuinfo), $(grep '^timebase' /proc/cpuinfo | tr -d '\t')"
   say "memory $(grep MemTotal /proc/meminfo | tr -s ' ')"
   say "disks: $(ls /sys/block | grep -v '^\(loop\|ram\|dm-\|zram\)' | tr '\n' ' ')"
