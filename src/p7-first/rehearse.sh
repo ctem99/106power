@@ -2,10 +2,12 @@
 # P7: the rehearsal of first.sh on this Mac: the same command against bench.py, a powernv8 of QEMU behind a service processor that the
 # same ipmitool switches and whose console it carries. Its firmware starts petitboot's own Linux (op-build v2.7); it has a network card in
 # QEMU's own network, where this Mac is 10.0.2.2, and no disk.
-# Usage: src/p7-first/rehearse.sh [-s] [-p <processors>] [-m <memory>] [-q "<QEMU arguments>"] [-b "<options of bench.py>"] [-- <option of first.sh> ...]
-#   -s  a machine laid out as an S822: four chips with five cores, a switch with a disk controller and a card of four network ports, a
-#       Radeon R7 430, a switch with an xHCI and two empty ports, a display behind a bridge to PCI. The disk has a menu whose default
-#       entry petitboot starts by itself when nothing stops it, and is compared at the end: nothing may have been written to it
+# Usage: src/p7-first/rehearse.sh [-s [-f <folder>]] [-p <processors>] [-m <memory>] [-q "<QEMU arguments>"] [-b "<options of bench.py>"] [-- <option of first.sh> ...]
+#   -s  a machine laid out as an S822: four chips with five cores, a switch with the SAS adapter and a card of four network ports, a
+#       Radeon R7 430, a switch with an xHCI and two empty ports, a display behind a bridge to PCI. The disk at SCSI 0:2:2 has a menu whose
+#       default entry petitboot starts by itself when nothing stops it. It and three others, 0:2:0, 0:2:1 and 0:2:4, are compared at the
+#       end: nothing may have been written to them. Needs a QEMU with ati-r7-430 and ibm-ipr (src/p16-qemu/patches/r7430, ipr)
+#   -f  with -s: a folder made by first.sh --files, which the Linux on 0:2:2 then has as /root/first
 #   -p  QEMU's -smp (10,sockets=1,cores=10,threads=1)     -m  its -m (8G)
 #   REHEARSE_LID=<file>    another skiboot         REHEARSE_IMAGE=<file>  another petitboot
 #   REHEARSE_QEMU=<file>   another QEMU than the project's fork
@@ -16,9 +18,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
-smp=10,sockets=1,cores=10,threads=1 memory=8G more=() options=() like=''
-while getopts sp:m:q:b: o; do
+smp=10,sockets=1,cores=10,threads=1 memory=8G more=() options=() like='' folder=''
+while getopts sf:p:m:q:b: o; do
   case $o in
+    f) folder=$OPTARG ;;
     s) like=1 smp=20,sockets=4,cores=5,threads=1 ;;
     p) smp=$OPTARG ;;
     m) memory=$OPTARG ;;
@@ -62,13 +65,19 @@ if [ -n "$like" ]; then
   mkdir "$tmp/files"
   ln "$image" "$tmp/files/other-system" 2> /dev/null || cp "$image" "$tmp/files/other-system"
   printf 'set default=0\nset timeout=1\nmenuentry "Another system" {\n  linux /other-system console=hvc0 another=system\n}\n' > "$tmp/files/grub.cfg"
-  "$brew/opt/e2fsprogs/sbin/mke2fs" -q -t ext4 -L OTHER -E root_owner=0:0 -d "$tmp/files" "$tmp/disk.img" 128m
-  before=$(shasum -a 256 < "$tmp/disk.img")
+  if [ -n "$folder" ]; then mkdir "$tmp/files/root"; cp -R "$folder" "$tmp/files/root/first"; fi
+  "$brew/opt/e2fsprogs/sbin/mke2fs" -q -t ext4 -L OTHER -E root_owner=0:0 -d "$tmp/files" "$tmp/disk2.img" 256m
+  drives=() volumes=''
+  for n in 0 1 2 4; do
+    [ $n = 2 ] || python3 -I -c 'import sys; open(sys.argv[1], "wb").write(sys.argv[2].encode() * (4 << 20))' "$tmp/disk$n.img" "AIX disk $n     "
+    drives+=(-drive "file=$tmp/disk$n.img,format=raw,if=none,id=volume$n") volumes+=,drive$n=volume$n
+  done
+  disks() { shasum -a 256 "$tmp"/disk?.img; }
+  before=$(disks)
   rom=/Volumes/osport/resources/dumps/amd/HP-R7-430_275792.rom
   cards=(-device x3130-upstream,id=a,bus=pcie.1,addr=0
     -device xio3130-downstream,id=a1,bus=a,addr=1,chassis=11,slot=11
-    -device xio3130-downstream,id=a8,bus=a,addr=8,chassis=12,slot=12 -device ich9-ahci,id=sas,bus=a8,addr=0
-    -drive "file=$tmp/disk.img,format=raw,if=none,id=other" -device ide-hd,bus=sas.0,drive=other
+    -device xio3130-downstream,id=a8,bus=a,addr=8,chassis=12,slot=12 "${drives[@]}" -device "ibm-ipr,bus=a8,addr=0$volumes"
     -device xio3130-downstream,id=a9,bus=a,addr=9,chassis=13,slot=13
     -device e1000e,bus=a9,addr=0.0,multifunction=on -device e1000e,bus=a9,addr=0.1 -device e1000e,bus=a9,addr=0.2
     -device e1000e,bus=a9,addr=0.3,netdev=lan -netdev user,id=lan
@@ -91,6 +100,6 @@ done
 rc=0
 "$here/first.sh" --ipmi "$tmp/ipmi" --serve 10.0.2.2 --slow 10 --record "$record" "$@" || rc=$?
 if [ -n "$like" ]; then
-  [ "$(shasum -a 256 < "$tmp/disk.img")" = "$before" ] && echo 'rehearse: the disk is as it was' || { echo 'rehearse: THE DISK WAS WRITTEN TO'; rc=1; }
+  if [ "$(disks)" = "$before" ]; then echo 'rehearse: the four disks are as they were'; else echo 'rehearse: A DISK WAS WRITTEN TO'; rc=1; fi
 fi
 exit $rc

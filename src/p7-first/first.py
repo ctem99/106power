@@ -398,10 +398,14 @@ class First:
         if new:
             shows |= {"petitboot's Linux": LOADS, "another system": STARTED}
         self.console.open()
-        said, quiet, keys = False, 0, [REDRAW, REDRAW] if new else [REDRAW, REDRAW, ENTER]
+        gone, said, quiet, keys = 0, False, 0, [REDRAW, REDRAW] if new else [REDRAW, REDRAW, ENTER]
         while True:
             name, _ = self.console.wait(shows, end - time.monotonic(), quiet=2 if said else 15, whole=2 if said else None)
             if not name:                                    # a menu drawn before the console was there is drawn again
+                if new and not said and "is off" in ask(self.o.ipmi, "status")[1]:
+                    gone += 1
+                    if gone == 4:
+                        raise Failed("the machine is off again: its own firmware did not come to petitboot; the service processor's log has the reason")
                 self.console.type(keys[min(quiet, len(keys) - 1)])
                 quiet += 0 if said else 1
                 continue
