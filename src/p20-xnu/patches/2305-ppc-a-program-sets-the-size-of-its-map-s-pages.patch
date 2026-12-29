@@ -2,7 +2,20 @@ Machine-dependent call 0x6010: the calling program's map gets pages of 4096 or 1
 It is made by the loader of a program for processors with pages of 16 KB, before anything else: see ppcMapPageSize(). Children made by fork have the
 same pages, exec makes a map with pages of 4 KB. A program with a second thread, with libraries of the shared region in use or with memory that
 does not fill whole pages of the size gets KERN_FAILURE, and nothing is changed. The number was unassigned (osfmk/ppc/PPCcalls.h).
+hw.pagesizes names both sizes.
 
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -472,7 +472,7 @@
+ SYSCTL_INT(_hw, OID_AUTO, powerisa, CTLFLAG_RD | CTLFLAG_KERN, &powerisa, 0, "");
+ 
+ /* The sizes of page a program's map can have, smallest first; hw.pagesize is the one it has when it asks for none */
+-static char	pagesizes[] = "4096";
++static char	pagesizes[] = "4096 16384";
+ SYSCTL_STRING(_hw, OID_AUTO, pagesizes, CTLFLAG_RD | CTLFLAG_KERN, pagesizes, 0, "");
+ 
+ /*
 diff --git a/osfmk/mach/ppc/syscall_sw.h b/osfmk/mach/ppc/syscall_sw.h
 index acbb588..85fc542 100644
 --- a/osfmk/mach/ppc/syscall_sw.h

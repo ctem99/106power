@@ -4,13 +4,13 @@ kinds of maps apart takes no instruction in a fault of a map with pages of 4 KB:
 - trap() gives vm_fault() the word map->fault_pmap as "caller_pmap", where it gave NULL. It is NULL in a map of 4 KB, the map's pmap in the other kind.
 - vm_fault() tests "caller_pmap" as before. Only when it is set, vm_fault_enter_caller() runs, which has a trap's fault answer KERN_MAP_PAGE.
 - trap() compares the answer with KERN_SUCCESS as before. Only when it is another one, KERN_MAP_PAGE is looked for.
-By function, five kinds of faults in a map of 4 KB execute no more instructions than before (counted on qemu powernv8).
+gcc gives vm_fault() other registers with this change, for one or two instructions more on its common ways. vm_fault() no longer clears stealth and
+mark_zf_absent in fault_info, which vm_map_lookup_locked() has cleared just before; so no fault in a map of 4 KB takes more instructions than before.
 
 diff --git a/osfmk/ppc/trap.c b/osfmk/ppc/trap.c
-index b38571b..ac6a761 100644
 --- a/osfmk/ppc/trap.c
 +++ b/osfmk/ppc/trap.c
-@@ -125,6 +125,34 @@ extern void bsd_uprofil(time_value_t *, user_addr_t);
+@@ -127,6 +127,34 @@ extern void bsd_uprofil(time_value_t *, user_addr_t);
  #endif /* MACH_BSD */
  
  
@@ -45,7 +45,7 @@ index b38571b..ac6a761 100644
  struct savearea *trap(int trapno,
  			     struct savearea *ssp,
  			     unsigned int dsisr,
-@@ -379,12 +407,13 @@ struct savearea *trap(int trapno,
+@@ -389,12 +417,13 @@ struct savearea *trap(int trapno,
  
  			code = vm_fault(map, vm_map_trunc_page(offset, PAGE_MASK),
  					dsisr & MASK(DSISR_WRITE) ? PROT_RW : PROT_RO,
@@ -61,7 +61,7 @@ index b38571b..ac6a761 100644
  				if (thread->recover) {
  					ssp->save_srr0 = thread->recover;
  					thread->recover = (vm_offset_t)NULL;
-@@ -648,9 +677,10 @@ struct savearea *trap(int trapno,
+@@ -689,9 +718,10 @@ struct savearea *trap(int trapno,
  				
  				code = vm_fault(map, vm_map_trunc_page(dar, PAGE_MASK),
  					 dsisr & MASK(DSISR_WRITE) ? PROT_RW : PROT_RO,
@@ -74,7 +74,7 @@ index b38571b..ac6a761 100644
  					UPDATE_PPC_EXCEPTION_STATE;
  					exception = EXC_BAD_ACCESS;
  					subcode = dar;
-@@ -668,9 +698,10 @@ struct savearea *trap(int trapno,
+@@ -709,9 +739,10 @@ struct savearea *trap(int trapno,
  				map = thread->map;
  				
  				code = vm_fault(map, vm_map_trunc_page(ssp->save_srr0, PAGE_MASK),
@@ -88,13 +88,14 @@ index b38571b..ac6a761 100644
  					exception = EXC_BAD_ACCESS;
  					subcode = ssp->save_srr0;
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
-index 65d350d..c867d8d 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
-@@ -2548,6 +2548,44 @@ vm_fault_enter(vm_page_t m,
+@@ -2546,8 +2546,46 @@ vm_fault_enter(vm_page_t m,
+ 	}
+ 	return kr;
  }
- 
- 
++
++
 +/*
 + *	vm_fault_enter() for a fault whose caller names the pmap.  A trap in a
 + *	map whose page is several of the kernel's does: see vm_fault.h.  The
@@ -117,11 +118,11 @@ index 65d350d..c867d8d 100644
 +	vm_map_t	map = current_map();
 +	vm_map_entry_t	entry;
 +	kern_return_t	kr;
-+
+ 
 +	if (change_wiring || pmap != vm_map_fault_pmap(map))
 +		return vm_fault_enter(m, pmap, vaddr, prot, wired,
 +				      change_wiring, no_cache, type_of_fault);
-+
+ 
 +	/* the pmap of a submap, as vm_map_lookup_locked() finds it */
 +	if (!(prot & PMAP_STORE) &&
 +	    vm_map_lookup_entry(map, vaddr, &entry) &&
@@ -136,7 +137,18 @@ index 65d350d..c867d8d 100644
  /*
   *	Routine:	vm_fault
   *	Purpose:
-@@ -3046,7 +3084,7 @@ FastPmapEnter:
+@@ -2677,9 +2715,7 @@ RetryFault:
+ 		goto done;
+ 	}
+ 	pmap = real_map->pmap;
+-	fault_info.interruptible = interruptible;
+-	fault_info.stealth = FALSE;
+-	fault_info.mark_zf_absent = FALSE;
++	fault_info.interruptible = interruptible;	/* the rest stands as vm_map_lookup_locked() set it */
+ 
+ 	/*
+ 	 * If the page is wired, we must fault for the current protection
+@@ -3046,7 +3082,7 @@ FastPmapEnter:
  					prot &= ~VM_PROT_WRITE;
  #endif
  				if (caller_pmap) {
@@ -145,7 +157,7 @@ index 65d350d..c867d8d 100644
  							    caller_pmap,
  							    caller_pmap_addr,
  							    prot | fault_kind,
-@@ -3645,7 +3683,7 @@ handle_copy_delay:
+@@ -3645,7 +3681,7 @@ handle_copy_delay:
  		 * across the page, it will remove it from the queues.
  		 */
  		if (caller_pmap) {
@@ -154,11 +166,10 @@ index 65d350d..c867d8d 100644
  					    caller_pmap,
  					    caller_pmap_addr,
  					    prot | fault_kind,
-@@ -3805,6 +3843,35 @@ done:
- 	return (kr);
+@@ -3806,6 +3842,35 @@ done:
  }
  
-+/*
+ /*
 + *	vm_fault_map_page:
 + *
 + *	A fault in a map whose page is several of the kernel's has entered the
@@ -187,11 +198,11 @@ index 65d350d..c867d8d 100644
 +	return KERN_SUCCESS;
 +}
 +
- /*
++/*
   *	vm_fault_wire:
   *
+  *	Wire down a range of virtual addresses in a map.
 diff --git a/osfmk/vm/vm_fault.h b/osfmk/vm/vm_fault.h
-index 8551003..fa386cd 100644
 --- a/osfmk/vm/vm_fault.h
 +++ b/osfmk/vm/vm_fault.h
 @@ -98,6 +98,24 @@ extern kern_return_t vm_fault(
@@ -220,7 +231,6 @@ index 8551003..fa386cd 100644
  #include <vm/vm_object.h>
  #include <vm/vm_map.h>
 diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
-index b110077..ec23b9c 100644
 --- a/osfmk/vm/vm_map.c
 +++ b/osfmk/vm/vm_map.c
 @@ -658,6 +658,7 @@ vm_map_create(
@@ -249,7 +259,6 @@ index b110077..ec23b9c 100644
  
  	return KERN_SUCCESS;
 diff --git a/osfmk/vm/vm_map.h b/osfmk/vm/vm_map.h
-index f891e39..572b4c0 100644
 --- a/osfmk/vm/vm_map.h
 +++ b/osfmk/vm/vm_map.h
 @@ -311,6 +311,7 @@ struct _vm_map {
@@ -260,15 +269,15 @@ index f891e39..572b4c0 100644
  } ;
  
  #define vm_map_to_entry(map)	((struct vm_map_entry *) &(map)->hdr.links)
-@@ -1032,6 +1033,11 @@ extern kern_return_t vm_map_page_info(
+@@ -1031,6 +1032,11 @@ extern kern_return_t vm_map_page_info(
+ #define VM_MAP_PAGES_TOLD(n) \
  	(((n) + (VM_MAP_PAGE_SIZE(current_map()) >> PAGE_SHIFT) - 1) >> \
  	 (VM_MAP_PAGE_SHIFT(current_map()) - PAGE_SHIFT))
- 
++
 +/*
 + * What a trap in this map gives vm_fault() as "pmap": see vm_fault.h.
 + */
 +#define vm_map_fault_pmap(map) ((map)->fault_pmap)
-+
+ 
  #endif /* MACH_KERNEL_PRIVATE */
  
- #ifdef XNU_KERNEL_PRIVATE
