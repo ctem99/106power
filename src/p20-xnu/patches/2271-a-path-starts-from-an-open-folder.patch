@@ -1,0 +1,1143 @@
+A path can start from an open folder, and a walk can be held to conditions, as the calls by descriptor of later xnu ask it
+(463 to 476, 488, 524, 553, 554; flags and errors of xnu-12377.121.6).
+  namei          takes the folder from a descriptor (NAMEI_ATFD) after it has read the path, holds it for the walk and gives it
+                 back; so every caller that starts a walk again starts it from the same folder. The descriptor is looked at before
+                 an empty path is refused, as macOS 27 does.
+  NAMEI_ flags   ELOOP at the first link followed, ENOTCAPABLE where the path leaves its start, ENOTCAPABLE for a file with more
+                 than one name. They stand beside cn_flags, which callers overwrite between two walks.
+  vfs_syscalls   the work of open, mknod, mkfifo, link, symlink, unlink, access, stat, readlink, chflags, chmod, chown, rename,
+                 mkdir and rmdir is in functions that take the starting folder and flags (bsd/vfs/vfs_from.h); the older calls
+                 call them with the working folder. rename has the flags of renameatx_np.
+  open           O_CLOEXEC, O_CLOFORK, O_NOFOLLOW_ANY, O_RESOLVE_BENEATH, O_UNIQUE, O_EXEC and O_SEARCH; it can prepare the new
+                 descriptor for its caller (open1_withinit).
+The system calls are in bsd/vfs/vfs_from.c.
+--- a/bsd/nfs/nfs_subs.c
++++ b/bsd/nfs/nfs_subs.c
+@@ -1601,6 +1601,7 @@ nfsrv_namei(
+ 	cnp->cn_flags |= NOCROSSMOUNT;
+ 	cnp->cn_nameptr = cnp->cn_pnbuf;
+ 	nip->ni_usedvp = nip->ni_startdir = dp;
++	nip->ni_flag = 0;	/* no NDINIT here */
+ 
+ 	/*
+ 	 * And call lookup() to do the real work
+@@ -2488,6 +2489,7 @@ nfsrv_export(struct user_nfs_export_args *unxa, vfs_context_t ctx)
+ 					xnd.ni_pathlen = (uint32_t)pathlen - 1;
+ 					xnd.ni_cnd.cn_nameptr = xnd.ni_cnd.cn_pnbuf = path;
+ 					xnd.ni_startdir = mvp;
++					xnd.ni_flag = 0;
+ 					xnd.ni_usedvp   = mvp;
+ 					xnd.ni_cnd.cn_context = ctx;
+ 					while ((error = lookup(&xnd)) == ERECYCLE) {
+--- a/bsd/sys/errno.h
++++ b/bsd/sys/errno.h
+@@ -250,7 +250,9 @@ __END_DECLS
+ #define ENOPOLICY	103		/* No such policy registered */
+ 
+ #if !defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE)
+-#define	ELAST		103		/* Must be equal largest errno */
++#define	EQFULL		106		/* Interface output queue is full */
++#define	ENOTCAPABLE	107		/* Capabilities insufficient */
++#define	ELAST		107		/* Must be equal largest errno */
+ #endif /* (_POSIX_C_SOURCE && !_DARWIN_C_SOURCE) */
+ 
+ #ifdef KERNEL
+--- a/bsd/sys/fcntl.h
++++ b/bsd/sys/fcntl.h
+@@ -140,8 +140,8 @@ typedef __darwin_pid_t	pid_t;
+ #define	O_TRUNC		0x0400		/* truncate to zero length */
+ #define	O_EXCL		0x0800		/* error if already exists */
+ #ifdef KERNEL
+-#define	FMARK		0x1000		/* mark during gc() */
+-#define	FDEFER		0x2000		/* defer for next gc pass */
++#define	FMARK		0x1000		/* mark during gc(), same value as O_RESOLVE_BENEATH */
++#define	FDEFER		0x2000		/* defer for next gc pass, same value as O_UNIQUE */
+ #define	FHASLOCK	0x4000		/* descriptor holds advisory lock */
+ #endif
+ #if !defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE)
+@@ -168,13 +168,45 @@ typedef __darwin_pid_t	pid_t;
+ #define		O_DSYNC	0x400000	/* synch I/O data integrity */
+ #endif
+ 
++/* open flags and AT_ flags of later xnu, with its values (xnu-12377.121.6 bsd/sys/fcntl.h, fcntl_private.h) */
++#if !defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE)
++#define	O_RESOLVE_BENEATH 0x1000	/* the path is not to leave the starting directory */
++#define	O_UNIQUE	0x2000		/* the file is to have one name only */
++#define	O_CLOEXEC	0x1000000	/* implicitly set FD_CLOEXEC */
++#define	O_CLOFORK	0x8000000	/* implicitly set FD_CLOFORK */
++#define	O_NOFOLLOW_ANY	0x20000000	/* no symlinks allowed in path */
++#define	O_EXEC		0x40000000	/* open file for execute only */
++#define	O_SEARCH	(O_EXEC | O_DIRECTORY)	/* open directory for search only */
++#ifdef KERNEL
++#define	FEXEC		O_EXEC
++#endif
++
++#define	AT_FDCWD	-2		/* in place of a directory's descriptor: the working directory */
++#define	AT_EACCESS		0x0010	/* Use effective ids in access check */
++#define	AT_SYMLINK_NOFOLLOW	0x0020	/* Act on the symlink itself not the target */
++#define	AT_SYMLINK_FOLLOW	0x0040	/* Act on target of symlink */
++#define	AT_REMOVEDIR		0x0080	/* Path refers to directory */
++#define	AT_REMOVEDIR_DATALESS	0x0100	/* Remove a dataless directory without materializing first */
++#define	AT_REALDEV		0x0200	/* Return real device inodes resides on for fstatat(2) */
++#define	AT_FDONLY		0x0400	/* Use only the fd and Ignore the path for fstatat(2) */
++#define	AT_SYMLINK_NOFOLLOW_ANY	0x0800	/* Path should not contain any symlinks */
++#define	AT_SYSTEM_DISCARDED	0x1000	/* Indicated file/folder was discarded by system */
++#define	AT_RESOLVE_BENEATH	0x2000	/* Path must reside in the hierarchy beneath the starting directory */
++#define	AT_NODELETEBUSY		0x4000	/* Don't delete busy files */
++#define	AT_UNIQUE		0x8000	/* the result is to have one name only */
++
++#define	O_DP_GETRAWENCRYPTED	0x0001
++#define	O_DP_GETRAWUNENCRYPTED	0x0002
++#endif
++
+ #ifdef KERNEL
+ /* convert from open() flags to/from fflags; convert O_RD/WR to FREAD/FWRITE */
+-#define	FFLAGS(oflags)	((oflags) + 1)
+-#define	OFLAGS(fflags)	((fflags) - 1)
++/* O_EXEC stands instead of reading and writing: such a file has neither FREAD nor FWRITE */
++#define	FFLAGS(oflags)	(((oflags) & O_EXEC) ? ((oflags) & ~O_ACCMODE) : ((oflags) + 1))
++#define	OFLAGS(fflags)	(((fflags) & FEXEC) ? ((fflags) & ~O_ACCMODE) : ((fflags) - 1))
+ 
+ /* bits to save after open */
+-#define	FMASK		(FREAD|FWRITE|FAPPEND|FASYNC|FFSYNC|FFDSYNC|FNONBLOCK)
++#define	FMASK		(FREAD|FWRITE|FAPPEND|FASYNC|FFSYNC|FFDSYNC|FNONBLOCK|FEXEC)
+ /* bits settable by fcntl(F_SETFL, ...) */
+ #define	FCNTLFLAGS	(FAPPEND|FASYNC|FFSYNC|FFDSYNC|FNONBLOCK)
+ #endif
+@@ -250,6 +282,10 @@ typedef __darwin_pid_t	pid_t;
+ 
+ #define F_GETPROTECTIONCLASS	62		/* Get the protection class of a file from the EA, returns int */
+ #define F_SETPROTECTIONCLASS	63		/* Set the protection class of a file for the EA, requires int */
++/* commands of later xnu, with its values; the last two are of macOS 27 */
++#define F_DUPFD_CLOEXEC		67		/* mark the dup with FD_CLOEXEC */
++#define F_DUPFD_CLOFORK		115		/* mark the dup with FD_CLOFORK */
++#define F_RDADVISEV		116		/* several advisory reads, a struct radvisoryv */
+ 
+ // FS-specific fcntl()'s numbers begin at 0x00010000 and go up
+ #define FCNTL_FS_SPECIFIC_BASE  0x00010000
+@@ -258,6 +294,7 @@ typedef __darwin_pid_t	pid_t;
+ 
+ /* file descriptor flags (F_GETFD, F_SETFD) */
+ #define	FD_CLOEXEC	1		/* close-on-exec flag */
++#define	FD_CLOFORK	2		/* close-on-fork flag */
+ 
+ /* record locking flags (F_GETLK, F_SETLK, F_SETLKW) */
+ #define	F_RDLCK		1		/* shared or read lock */
+@@ -369,6 +406,14 @@ struct radvisory {
+        int     ra_count;
+ };
+ 
++/* several of them, for F_RDADVISEV (macOS 27) */
++#define F_RDADVISEV_NOAGE	0x1		/* keep read pages in the active queue; with an entitlement only */
++struct radvisoryv {
++	unsigned int rav_flags;
++	unsigned int rav_count;			/* at most 64 */
++	struct radvisory *rav_ranges;
++};
++
+ #ifdef KERNEL
+ #pragma pack()
+ #endif /* KERNEL */
+--- a/bsd/sys/namei.h
++++ b/bsd/sys/namei.h
+@@ -116,9 +116,22 @@ struct nameidata {
+ 	u_long	ni_loopcnt;		/* count of symlinks encountered */
+ 
+ 	struct componentname ni_cnd;
++
++	int	ni_flag;		/* NAMEI_ flags */
++	int	ni_atfd;		/* NAMEI_ATFD: the directory a relative path starts from */
++	struct	vnode *ni_belowvp;	/* NAMEI_RESOLVE_BENEATH: the directory that is not to be left */
+ };
+ 
+ #ifdef KERNEL
++/*
++ * What a call by descriptor asks of the walk, stored in ni_flag (values of this kernel; xnu-12377 has others).
++ * They hold for every symbolic link the walk follows, and for a walk that is started again.
++ */
++#define	NAMEI_ATFD		0x01	/* a relative path starts from the directory open as ni_atfd */
++#define	NAMEI_NOFOLLOW_ANY	0x02	/* ELOOP at the first symbolic link that would be followed */
++#define	NAMEI_RESOLVE_BENEATH	0x04	/* ENOTCAPABLE where the path leaves the starting directory */
++#define	NAMEI_UNIQUE		0x08	/* ENOTCAPABLE for a result that has more than one name */
++
+ /*
+  * namei operational modifier flags, stored in ni_cnd.flags
+  * Also includes LOCKLEAF, LOCKPARENT, and WANTPARENT flags, defined above.
+@@ -180,6 +193,8 @@ struct nameidata {
+ 	} \
+ 	(ndp)->ni_dirp = namep; \
+ 	(ndp)->ni_cnd.cn_context = ctx; \
++	(ndp)->ni_flag = 0; \
++	(ndp)->ni_belowvp = NULLVP; \
+ }
+ #endif /* KERNEL */
+ 
+@@ -209,6 +224,7 @@ struct	namecache {
+ #ifdef KERNEL
+ 
+ int	namei(struct nameidata *ndp);
++void	namei_from(struct nameidata *ndp, int fd, int atflags);
+ void	nameidone(struct nameidata *);
+ int	lookup(struct nameidata *ndp);
+ int	relookup(struct vnode *dvp, struct vnode **vpp,
+--- a/bsd/sys/vnode_internal.h
++++ b/bsd/sys/vnode_internal.h
+@@ -364,6 +364,7 @@ int	vn_setlabel (struct vnode *vp, struct label *intlabel,
+ #endif
+ void	fifo_printinfo(struct vnode *vp);
+ int 	vn_open(struct nameidata *ndp, int fmode, int cmode);
++int	vnode_getfromfd(vfs_context_t ctx, int fd, vnode_t *vpp);
+ int	vn_open_modflags(struct nameidata *ndp, int *fmode, int cmode);
+ int	vn_open_auth(struct nameidata *ndp, int *fmode, struct vnode_attr *);
+ int 	vn_close(vnode_t, int flags, vfs_context_t ctx);
+--- a/bsd/vfs/vfs_cache.c
++++ b/bsd/vfs/vfs_cache.c
+@@ -1014,6 +1014,11 @@ cache_lookup_path(struct nameidata *ndp, struct componentname *cnp, vnode_t dp,
+ 		        cnp->cn_flags |= ISDOTDOT;
+ 
+ 		*dp_authorized = 0;
++
++		/* lookup() answers for a ".." that would leave the start of a walk */
++		if ((cnp->cn_flags & ISDOTDOT) && (ndp->ni_flag & NAMEI_RESOLVE_BENEATH) &&
++		    dp == ndp->ni_belowvp)
++			break;
+ #if NAMEDRSRCFORK
+ 		/*
+ 		 * Process a request for a file's resource fork.
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -83,6 +83,7 @@
+ #include <sys/errno.h>
+ #include <sys/malloc.h>
+ #include <sys/filedesc.h>
++#include <sys/fcntl.h>
+ #include <sys/proc_internal.h>
+ #include <sys/kdebug.h>
+ #include <sys/unistd.h>		/* For _PC_NAME_MAX */
+@@ -111,6 +112,26 @@ static	void kdebug_lookup(struct vnode *dp, struct componentname *cnp);
+ static int vfs_getrealpath(const char * path, char * realpath, size_t bufsize, vfs_context_t ctx);
+ #endif
+ 
++/*
++ * Whether a file has more than one name, for NAMEI_UNIQUE. HFS marks the vnodes of hard links; other file systems
++ * are asked for the count. A directory has one, unless the file system links directories.
++ */
++static int
++vnode_hasmultipath(vnode_t vp, vfs_context_t ctx)
++{
++	struct vnode_attr va;
++
++	if (vp->v_flag & VISHARDLINK)
++		return (1);
++	if (vp->v_type == VDIR)
++		return (0);
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_nlink);
++	if (vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_nlink))
++		return (0);
++	return (va.va_nlink > 1);
++}
++
+ /*
+  * Convert a pathname into a pointer to a locked inode.
+  *
+@@ -145,6 +166,8 @@ static int vfs_getrealpath(const char * path, char * realpath, size_t bufsize, v
+  *						 This means we should re-drive lookup from this point.
+  *		lookup: ???
+  *		VNOP_READLINK:???
++ *		EBADF, ENOTDIR		ni_atfd is not an open directory (NAMEI_ATFD)
++ *		ENOTCAPABLE		NAMEI_RESOLVE_BENEATH, NAMEI_UNIQUE
+  */
+ int
+ namei(struct nameidata *ndp)
+@@ -167,6 +190,7 @@ namei(struct nameidata *ndp)
+ 	char *tmppn;
+ 	size_t pathlen;
+ 	char uio_buf[ UIO_SIZEOF(1) ];
++	struct vnode *atvp = NULLVP;	/* ni_atfd's directory, held until the walk has ended */
+ 
+ #if DIAGNOSTIC
+ 	if (!vfs_context_ucred(ctx) || !p)
+@@ -273,6 +297,17 @@ retry_copy:
+ 		AUDIT_ARG(upath, ut->uu_cdir, cnp->cn_pnbuf, ARG_UPATH2); 
+ #endif /* CONFIG_AUDIT */
+ 
++	/* the descriptor is looked at before the path is found to be empty, as macOS 27 does */
++	if (*cnp->cn_pnbuf != '/' && (ndp->ni_flag & NAMEI_ATFD) && !(cnp->cn_flags & USEDVP)) {
++		error = vnode_getfromfd(ctx, ndp->ni_atfd, &atvp);
++		if (error)
++			goto error_out;
++		if (atvp->v_type != VDIR) {
++			error = ENOTDIR;
++			goto error_out;
++		}
++	}
++
+ 	/*
+ 	 * Do not allow empty pathnames
+ 	 */
+@@ -280,7 +315,13 @@ retry_copy:
+ 		error = ENOENT;
+ 		goto error_out;
+ 	}
+-	ndp->ni_loopcnt = 0;
++	/* a walk that may follow no link stands at the limit from the start */
++	ndp->ni_loopcnt = (ndp->ni_flag & NAMEI_NOFOLLOW_ANY) ? MAXSYMLINKS : 0;
++	ndp->ni_belowvp = NULLVP;
++	if (*cnp->cn_pnbuf == '/' && (ndp->ni_flag & NAMEI_RESOLVE_BENEATH)) {
++		error = ENOTCAPABLE;
++		goto error_out;
++	}
+ 
+ 	/*
+ 	 * determine the starting point for the translation.
+@@ -302,8 +343,13 @@ retry_copy:
+ 	} else if (cnp->cn_flags & USEDVP) {
+ 	        dp = ndp->ni_dvp;
+ 		ndp->ni_usedvp = dp;
++	} else if (atvp != NULLVP) {
++		dp = atvp;
++		ndp->ni_usedvp = dp;
+ 	} else
+ 	        dp = vfs_context_cwd(ctx);
++	if (ndp->ni_flag & NAMEI_RESOLVE_BENEATH)
++		ndp->ni_belowvp = dp;
+ 
+ 	if (dp == NULLVP || (dp->v_lflag & VL_DEAD)) {
+ 	        error = ENOENT;
+@@ -325,6 +371,24 @@ retry_copy:
+ 		 * Check for symbolic link
+ 		 */
+ 		if ((cnp->cn_flags & ISSYMLINK) == 0) {
++			if ((ndp->ni_flag & NAMEI_UNIQUE) && ndp->ni_vp != NULLVP &&
++			    vnode_hasmultipath(ndp->ni_vp, ctx)) {
++				/* nothing of the result is kept: what nameidone() would do is done here */
++#ifndef __LP64__
++				if ((cnp->cn_flags & FSNODELOCKHELD)) {
++					cnp->cn_flags &= ~FSNODELOCKHELD;
++					unlock_fsnode(ndp->ni_dvp, NULL);
++				}
++#endif /* __LP64__ */
++				vnode_put(ndp->ni_vp);
++				if (cnp->cn_flags & (LOCKPARENT | WANTPARENT))
++					vnode_put(ndp->ni_dvp);
++				ndp->ni_vp = ndp->ni_dvp = NULLVP;
++				error = ENOTCAPABLE;
++				goto error_out;
++			}
++			if (atvp != NULLVP)
++				vnode_put(atvp);
+ 			return (0);
+ 		}
+ #ifndef __LP64__
+@@ -416,6 +480,10 @@ retry_copy:
+ 		 * Check if symbolic link restarts us at the root
+ 		 */
+ 		if (*(cnp->cn_nameptr) == '/') {
++			if (ndp->ni_flag & NAMEI_RESOLVE_BENEATH) {
++				error = ENOTCAPABLE;
++				goto error_out;
++			}
+ 			while (*(cnp->cn_nameptr) == '/') {
+ 				cnp->cn_nameptr++;
+ 				ndp->ni_pathlen--;
+@@ -443,6 +511,10 @@ retry_copy:
+ 	}
+ 	cnp->cn_pnbuf = NULL;
+ 	ndp->ni_vp = NULLVP;
++	if (atvp != NULLVP) {
++		vnode_put(atvp);
++		atvp = NULLVP;
++	}
+ 	if (error == ERECYCLE){
+ 		/* vnode was recycled underneath us. re-drive lookup to start at 
+ 		   the beginning again, since recycling invalidated last lookup*/
+@@ -455,6 +527,26 @@ retry_copy:
+ 	return (error);
+ }
+ 
++/*
++ * What the AT_ flags of a call by descriptor say of the walk; `fd' is the directory a relative path starts from, or
++ * AT_FDCWD: the process's own. Called after NDINIT. The other AT_ flags are the caller's.
++ */
++void
++namei_from(struct nameidata *ndp, int fd, int atflags)
++{
++	ndp->ni_atfd = fd;
++	if (fd != AT_FDCWD)
++		ndp->ni_flag |= NAMEI_ATFD;
++	else
++		ndp->ni_flag &= ~NAMEI_ATFD;
++	if (atflags & AT_SYMLINK_NOFOLLOW_ANY)
++		ndp->ni_flag |= NAMEI_NOFOLLOW_ANY;
++	if (atflags & AT_RESOLVE_BENEATH)
++		ndp->ni_flag |= NAMEI_RESOLVE_BENEATH;
++	if (atflags & AT_UNIQUE)
++		ndp->ni_flag |= NAMEI_UNIQUE;
++}
++
+ 
+ /*
+  * Search a pathname.
+@@ -605,6 +697,11 @@ dirloop:
+ 	 *    .. in the other file system.
+ 	 */
+ 	if ( (cnp->cn_flags & ISDOTDOT) ) {
++		/* a walk that is to stay beneath its start does not go above it */
++		if ((ndp->ni_flag & NAMEI_RESOLVE_BENEATH) && dp == ndp->ni_belowvp) {
++			error = ENOTCAPABLE;
++			goto bad;
++		}
+ 		for (;;) {
+ 		        if (dp == ndp->ni_rootdir || dp == rootvnode) {
+ 			        ndp->ni_dvp = dp;
+@@ -630,6 +727,11 @@ dirloop:
+ 			        error = EBADF;
+ 				goto bad;
+ 			}
++			if ((ndp->ni_flag & NAMEI_RESOLVE_BENEATH) &&
++			    dp->v_mount->mnt_vnodecovered == ndp->ni_belowvp) {
++				error = ENOTCAPABLE;
++				goto bad;
++			}
+ 			tdp = dp;
+ 			dp = tdp->v_mount->mnt_vnodecovered;
+ 
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -102,6 +102,7 @@
+ #include <machine/limits.h>
+ #include <miscfs/specfs/specdev.h>
+ #include <miscfs/union/union.h>
++#include <vfs/vfs_from.h>
+ 
+ #include <security/audit/audit.h>
+ #include <bsm/audit_kevents.h>
+@@ -169,11 +170,7 @@ int (*union_dircheckp)(struct vnode **, struct fileproc *, vfs_context_t);
+ __private_extern__
+ int sync_internal(void);
+ 
+-__private_extern__
+-int open1(vfs_context_t, struct nameidata *, int, struct vnode_attr *, int32_t *);
+ 
+-__private_extern__
+-int unlink1(vfs_context_t, struct nameidata *, int);
+ 
+ 
+ #ifdef __APPLE_API_OBSOLETE
+@@ -2665,6 +2662,17 @@ change_dir(struct nameidata *ndp, vfs_context_t ctx)
+  */
+ int
+ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags, struct vnode_attr *vap, int32_t *retval)
++{
++	return (open1_withinit(ctx, ndp, uflags, vap, NULL, NULL, retval));
++}
++
++/*
++ * open1() for a descriptor that carries more than others from the start: fp_init(fp, initarg) is called before
++ * anything can find it (kern_guarded.c).
++ */
++int
++open1_withinit(vfs_context_t ctx, struct nameidata *ndp, int uflags, struct vnode_attr *vap,
++    fp_initfn_t fp_init, void *initarg, int32_t *retval)
+ {
+ 	proc_t p = vfs_context_proc(ctx);
+ 	uthread_t uu = get_bsdthread_info(vfs_context_thread(ctx));
+@@ -2682,7 +2690,7 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags, struct vnode_attr *v
+ 
+ 	oflags = uflags;
+ 
+-	if ((oflags & O_ACCMODE) == O_ACCMODE)
++	if ((oflags & O_ACCMODE) == O_ACCMODE || ((oflags & O_EXEC) && (oflags & O_ACCMODE)))
+ 		return(EINVAL);
+ 	flags = FFLAGS(uflags);
+ 
+@@ -2693,6 +2701,8 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags, struct vnode_attr *v
+ 		return (error);
+ 	}
+ 	fp = nfp;
++	if (fp_init != NULL)
++		(*fp_init)(fp, initarg);
+ 	uu->uu_dupfd = -indx - 1;
+ 
+ 	if (!(p->p_flag & P_CONTROLT)) {
+@@ -2717,7 +2727,10 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags, struct vnode_attr *v
+ 	if ((error = vn_open_auth(ndp, &flags, vap))) {
+ 		if ((error == ENODEV || error == ENXIO) && (uu->uu_dupfd >= 0)){	/* XXX from fdopen */
+ 			if ((error = dupfdopen(fdp, indx, uu->uu_dupfd, flags, error)) == 0) {
+-				fp_drop(p, indx, NULL, 0);
++				proc_fdlock(p);
++				fdflags_open(p, indx, uflags);
++				fp_drop(p, indx, NULL, 1);
++				proc_fdunlock(p);
+ 			        *retval = indx;
+ 				if (deny_controlling_tty) {
+ 					session_lock(sessp);
+@@ -2808,6 +2821,7 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags, struct vnode_attr *v
+ 	vnode_put(vp);
+ 
+ 	proc_fdlock(p);
++	fdflags_open(p, indx, uflags);
+ 	procfdtbl_releasefd(p, indx, NULL);
+ 	fp_drop(p, indx, fp, 1);
+ 	proc_fdunlock(p);
+@@ -2925,10 +2939,16 @@ open_nocancel(proc_t p, struct open_nocancel_args *uap, int32_t *retval)
+ /*
+  * Create a special file.
+  */
+-static int mkfifo1(vfs_context_t ctx, user_addr_t upath, struct vnode_attr *vap);
++static int mkfifo1(vfs_context_t ctx, int fd, user_addr_t upath, struct vnode_attr *vap);
+ 
+ int
+ mknod(proc_t p, struct mknod_args *uap, __unused int32_t *retval)
++{
++	return (mknod_from(p, AT_FDCWD, uap->path, uap->mode, uap->dev));
++}
++
++int
++mknod_from(proc_t p, int fd, user_addr_t path, int mode, int dev)
+ {
+ 	struct vnode_attr va;
+ 	vfs_context_t ctx = vfs_context_current();
+@@ -2938,20 +2958,21 @@ mknod(proc_t p, struct mknod_args *uap, __unused int32_t *retval)
+ 	vnode_t	vp, dvp;
+ 
+  	VATTR_INIT(&va);
+- 	VATTR_SET(&va, va_mode, (uap->mode & ALLPERMS) & ~p->p_fd->fd_cmask);
+- 	VATTR_SET(&va, va_rdev, uap->dev);
++ 	VATTR_SET(&va, va_mode, (mode & ALLPERMS) & ~p->p_fd->fd_cmask);
++ 	VATTR_SET(&va, va_rdev, dev);
+ 
+ 	/* If it's a mknod() of a FIFO, call mkfifo1() instead */
+-	if ((uap->mode & S_IFMT) == S_IFIFO)
+- 		return(mkfifo1(ctx, uap->path, &va));
++	if ((mode & S_IFMT) == S_IFIFO)
++ 		return(mkfifo1(ctx, fd, path, &va));
+ 
+-	AUDIT_ARG(mode, uap->mode);
+-	AUDIT_ARG(value32, uap->dev);
++	AUDIT_ARG(mode, mode);
++	AUDIT_ARG(value32, dev);
+ 
+ 	if ((error = suser(vfs_context_ucred(ctx), &p->p_acflag)))
+ 		return (error);
+ 	NDINIT(&nd, CREATE, LOCKPARENT | AUDITVNPATH1, 
+-		UIO_USERSPACE, uap->path, ctx);
++		UIO_USERSPACE, path, ctx);
++	namei_from(&nd, fd, 0);
+ 	error = namei(&nd);
+ 	if (error)
+ 		return (error);
+@@ -2963,7 +2984,7 @@ mknod(proc_t p, struct mknod_args *uap, __unused int32_t *retval)
+ 		goto out;
+ 	}
+ 
+-	switch (uap->mode & S_IFMT) {
++	switch (mode & S_IFMT) {
+ 	case S_IFMT:	/* used by badsect to flag bad sectors */
+ 		VATTR_SET(&va, va_type, VBAD);
+ 		break;
+@@ -3044,7 +3065,7 @@ out:
+  *	vn_create:???
+  */
+ static int
+-mkfifo1(vfs_context_t ctx, user_addr_t upath, struct vnode_attr *vap)
++mkfifo1(vfs_context_t ctx, int fd, user_addr_t upath, struct vnode_attr *vap)
+ {
+ 	vnode_t	vp, dvp;
+ 	int error;
+@@ -3052,6 +3073,7 @@ mkfifo1(vfs_context_t ctx, user_addr_t upath, struct vnode_attr *vap)
+ 
+ 	NDINIT(&nd, CREATE, LOCKPARENT | AUDITVNPATH1, 
+ 		UIO_USERSPACE, upath, ctx);
++	namei_from(&nd, fd, 0);
+ 	error = namei(&nd);
+ 	if (error)
+ 		return (error);
+@@ -3138,7 +3160,7 @@ mkfifo_extended(proc_t p, struct mkfifo_extended_args *uap, __unused int32_t *re
+ 	if (xsecdst != KAUTH_FILESEC_NONE)
+ 		VATTR_SET(&va, va_acl, &xsecdst->fsec_acl);
+ 
+-	ciferror = mkfifo1(vfs_context_current(), uap->path, &va);
++	ciferror = mkfifo1(vfs_context_current(), AT_FDCWD, uap->path, &va);
+ 
+ 	if (xsecdst != KAUTH_FILESEC_NONE)
+ 		kauth_filesec_free(xsecdst);
+@@ -3148,13 +3170,19 @@ mkfifo_extended(proc_t p, struct mkfifo_extended_args *uap, __unused int32_t *re
+ /* ARGSUSED */
+ int
+ mkfifo(proc_t p, struct mkfifo_args *uap, __unused int32_t *retval)
++{
++	return (mkfifo_from(p, AT_FDCWD, uap->path, uap->mode));
++}
++
++int
++mkfifo_from(proc_t p, int fd, user_addr_t path, int mode)
+ {
+ 	struct vnode_attr va;
+ 
+    	VATTR_INIT(&va);
+-   	VATTR_SET(&va, va_mode, (uap->mode & ALLPERMS) & ~p->p_fd->fd_cmask);
++   	VATTR_SET(&va, va_mode, (mode & ALLPERMS) & ~p->p_fd->fd_cmask);
+ 
+-	return(mkfifo1(vfs_context_current(), uap->path, &va));
++	return(mkfifo1(vfs_context_current(), fd, path, &va));
+ }
+ 
+ 
+@@ -3248,10 +3276,18 @@ safe_getpath(struct vnode *dvp, char *leafname, char *path, int _len, int *trunc
+ /* ARGSUSED */
+ int
+ link(__unused proc_t p, struct link_args *uap, __unused int32_t *retval)
++{
++	return (link_from(vfs_context_current(), AT_FDCWD, uap->path, AT_FDCWD, uap->link, AT_SYMLINK_FOLLOW));
++}
++
++/*
++ * link(2) with a starting directory for each path; of the flags AT_SYMLINK_FOLLOW and what namei_from() takes
++ */
++int
++link_from(vfs_context_t ctx, int fd1, user_addr_t path, int fd2, user_addr_t newname, int flag)
+ {
+ 	vnode_t	vp, dvp, lvp;
+ 	struct nameidata nd;
+-	vfs_context_t ctx = vfs_context_current();
+ 	int error;
+ #if CONFIG_FSE
+ 	fse_info finfo;
+@@ -3263,8 +3299,9 @@ link(__unused proc_t p, struct link_args *uap, __unused int32_t *retval)
+ 	vp = dvp = lvp = NULLVP;
+ 
+ 	/* look up the object we are linking to */
+-	NDINIT(&nd, LOOKUP, FOLLOW | AUDITVNPATH1, 
+-		UIO_USERSPACE, uap->path, ctx);
++	NDINIT(&nd, LOOKUP, ((flag & AT_SYMLINK_FOLLOW) ? FOLLOW : NOFOLLOW) | AUDITVNPATH1, 
++		UIO_USERSPACE, path, ctx);
++	namei_from(&nd, fd1, flag);
+ 	error = namei(&nd);
+ 	if (error)
+ 		return (error);
+@@ -3299,7 +3336,9 @@ link(__unused proc_t p, struct link_args *uap, __unused int32_t *retval)
+ 	/* lookup the target node */
+ 	nd.ni_cnd.cn_nameiop = CREATE;
+ 	nd.ni_cnd.cn_flags = LOCKPARENT | AUDITVNPATH2 | CN_NBMOUNTLOOK;
+-	nd.ni_dirp = uap->link;
++	nd.ni_dirp = newname;
++	nd.ni_flag &= ~NAMEI_UNIQUE;	/* asked of the file, not of its new name */
++	namei_from(&nd, fd2, flag & ~AT_UNIQUE);
+ 	error = namei(&nd);
+ 	if (error != 0)
+ 		goto out;
+@@ -3424,6 +3463,12 @@ out:
+ /* ARGSUSED */
+ int
+ symlink(proc_t p, struct symlink_args *uap, __unused int32_t *retval)
++{
++	return (symlink_from(p, uap->path, AT_FDCWD, uap->link));
++}
++
++int
++symlink_from(proc_t p, user_addr_t target, int fd, user_addr_t newname)
+ {
+ 	struct vnode_attr va;
+ 	char *path;
+@@ -3434,13 +3479,14 @@ symlink(proc_t p, struct symlink_args *uap, __unused int32_t *retval)
+ 	size_t dummy=0;
+ 	
+ 	MALLOC_ZONE(path, char *, MAXPATHLEN, M_NAMEI, M_WAITOK);
+-	error = copyinstr(uap->path, path, MAXPATHLEN, &dummy);
++	error = copyinstr(target, path, MAXPATHLEN, &dummy);
+ 	if (error)
+ 		goto out;
+ 	AUDIT_ARG(text, path);	/* This is the link string */
+ 
+ 	NDINIT(&nd, CREATE, LOCKPARENT | AUDITVNPATH1, 
+-		UIO_USERSPACE, uap->link, ctx);
++		UIO_USERSPACE, newname, ctx);
++	namei_from(&nd, fd, 0);
+ 	error = namei(&nd);
+ 	if (error)
+ 		goto out;
+@@ -4196,6 +4242,15 @@ out:
+  */
+ int
+ access(__unused proc_t p, struct access_args *uap, __unused int32_t *retval)
++{
++	return (access_from(AT_FDCWD, uap->path, uap->flags, 0));
++}
++
++/*
++ * access(2) with a starting directory; of the flags AT_EACCESS, AT_SYMLINK_NOFOLLOW and what namei_from() takes
++ */
++int
++access_from(int fd, user_addr_t path, int amode, int flag)
+ {
+ 	int error;
+ 	struct nameidata nd;
+@@ -4209,20 +4264,21 @@ access(__unused proc_t p, struct access_args *uap, __unused int32_t *retval)
+  	 * Access is defined as checking against the process'
+  	 * real identity, even if operations are checking the
+  	 * effective identity.  So we need to tweak the credential
+- 	 * in the context.
++ 	 * in the context, unless AT_EACCESS asks for the effective identity.
+  	 */
+-	context.vc_ucred = kauth_cred_copy_real(kauth_cred_get());
++	context.vc_ucred = (flag & AT_EACCESS) ? kauth_cred_get_with_ref() : kauth_cred_copy_real(kauth_cred_get());
+ 	context.vc_thread = current_thread();
+ 
+-	niopts = FOLLOW | AUDITVNPATH1;
++	niopts = ((flag & (AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) ? NOFOLLOW : FOLLOW) | AUDITVNPATH1;
+  	/* need parent for vnode_authorize for deletion test */
+- 	if (uap->flags & _DELETE_OK)
++ 	if (amode & _DELETE_OK)
+  		niopts |= WANTPARENT;
+- 	NDINIT(&nd, LOOKUP, niopts, UIO_USERSPACE, uap->path, &context);
++ 	NDINIT(&nd, LOOKUP, niopts, UIO_USERSPACE, path, &context);
++	namei_from(&nd, fd, flag);
+ 
+ #if NAMEDRSRCFORK
+ 	/* access(F_OK) calls are allowed for resource forks. */
+-	if (uap->flags == F_OK)
++	if (amode == F_OK)
+ 		nd.ni_cnd.cn_flags |= CN_ALLOWRSRCFORK;
+ #endif
+  	error = namei(&nd);
+@@ -4242,7 +4298,7 @@ access(__unused proc_t p, struct access_args *uap, __unused int32_t *retval)
+ 	}
+ #endif
+ 
+-	error = access1(nd.ni_vp, nd.ni_dvp, uap->flags, &context);
++	error = access1(nd.ni_vp, nd.ni_dvp, amode, &context);
+ 
+ #if NAMEDRSRCFORK
+ 	if (is_namedstream) {
+@@ -4251,7 +4307,7 @@ access(__unused proc_t p, struct access_args *uap, __unused int32_t *retval)
+ #endif
+ 
+  	vnode_put(nd.ni_vp);
+- 	if (uap->flags & _DELETE_OK)
++ 	if (amode & _DELETE_OK)
+  		vnode_put(nd.ni_dvp);
+   	nameidone(&nd);
+   
+@@ -4268,7 +4324,7 @@ out:
+  *	namei:???
+  *	vn_stat:???
+  */
+-static int
++int
+ stat2(vfs_context_t ctx, struct nameidata *ndp, user_addr_t ub, user_addr_t xsecurity, user_addr_t xsecurity_size, int isstat64)
+ {
+ 	union {
+@@ -4588,6 +4644,12 @@ pathconf(__unused proc_t p, struct pathconf_args *uap, int32_t *retval)
+ /* ARGSUSED */
+ int
+ readlink(proc_t p, struct readlink_args *uap, int32_t *retval)
++{
++	return (readlink_from(p, AT_FDCWD, uap->path, uap->buf, uap->count, retval));
++}
++
++int
++readlink_from(proc_t p, int fd, user_addr_t path, user_addr_t buf, int count, int32_t *retval)
+ {
+ 	vnode_t vp;
+ 	uio_t auio;
+@@ -4598,7 +4660,8 @@ readlink(proc_t p, struct readlink_args *uap, int32_t *retval)
+ 	char uio_buf[ UIO_SIZEOF(1) ];
+ 
+ 	NDINIT(&nd, LOOKUP, NOFOLLOW | AUDITVNPATH1, 
+-		UIO_USERSPACE, uap->path, ctx);
++		UIO_USERSPACE, path, ctx);
++	namei_from(&nd, fd, 0);
+ 	error = namei(&nd);
+ 	if (error)
+ 		return (error);
+@@ -4608,7 +4671,7 @@ readlink(proc_t p, struct readlink_args *uap, int32_t *retval)
+ 
+ 	auio = uio_createwithbuffer(1, 0, spacetype, UIO_READ, 
+ 								  &uio_buf[0], sizeof(uio_buf));
+-	uio_addiov(auio, uap->buf, uap->count);
++	uio_addiov(auio, buf, count);
+ 	if (vp->v_type != VLNK)
+ 		error = EINVAL;
+ 	else {
+@@ -4624,7 +4687,7 @@ readlink(proc_t p, struct readlink_args *uap, int32_t *retval)
+ 	vnode_put(vp);
+ 
+ 	/* Safe: uio_resid() is bounded above by "count", and "count" is an int  */
+-	*retval = uap->count - (int)uio_resid(auio);
++	*retval = count - (int)uio_resid(auio);
+ 	return (error);
+ }
+ 
+@@ -4673,22 +4736,32 @@ out:
+ /* ARGSUSED */
+ int
+ chflags(__unused proc_t p, struct chflags_args *uap, __unused int32_t *retval)
++{
++	return (chflags_from(AT_FDCWD, uap->path, uap->flags, 0));
++}
++
++/*
++ * chflags(2) with a starting directory; of the flags AT_SYMLINK_NOFOLLOW and what namei_from() takes
++ */
++int
++chflags_from(int fd, user_addr_t path, int flags, int flag)
+ {
+ 	vnode_t vp;
+ 	vfs_context_t ctx = vfs_context_current();
+ 	int error;
+ 	struct nameidata nd;
+ 
+-	AUDIT_ARG(fflags, uap->flags);
+-	NDINIT(&nd, LOOKUP, FOLLOW | AUDITVNPATH1, 
+-		UIO_USERSPACE, uap->path, ctx);
++	AUDIT_ARG(fflags, flags);
++	NDINIT(&nd, LOOKUP, ((flag & (AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) ? NOFOLLOW : FOLLOW) | AUDITVNPATH1, 
++		UIO_USERSPACE, path, ctx);
++	namei_from(&nd, fd, flag);
+ 	error = namei(&nd);
+ 	if (error)
+ 		return (error);
+ 	vp = nd.ni_vp;
+ 	nameidone(&nd);
+ 
+-	error = chflags1(vp, uap->flags, ctx);
++	error = chflags1(vp, flags, ctx);
+ 
+ 	return(error);
+ }
+@@ -4776,14 +4849,16 @@ chmod2(vfs_context_t ctx, vnode_t vp, struct vnode_attr *vap)
+  *		namei:???		[anything namei can return]
+  *		chmod2:???		[anything chmod2 can return]
+  */
+-static int
+-chmod1(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap)
++/* of the flags AT_SYMLINK_NOFOLLOW and what namei_from() takes */
++int
++chmod1(vfs_context_t ctx, int fd, user_addr_t path, struct vnode_attr *vap, int flag)
+ {
+ 	struct nameidata nd;
+ 	int error;
+ 
+-	NDINIT(&nd, LOOKUP, FOLLOW | AUDITVNPATH1, 
++	NDINIT(&nd, LOOKUP, ((flag & (AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) ? NOFOLLOW : FOLLOW) | AUDITVNPATH1, 
+ 		UIO_USERSPACE, path, ctx);
++	namei_from(&nd, fd, flag);
+ 	if ((error = namei(&nd)))
+ 		return (error);
+ 	error = chmod2(ctx, nd.ni_vp, vap);
+@@ -4847,7 +4922,7 @@ chmod_extended(__unused proc_t p, struct chmod_extended_args *uap, __unused int3
+ 		KAUTH_DEBUG("CHMOD - setting ACL with %d entries", va.va_acl->acl_entrycount);
+ 	}
+ 
+-	error = chmod1(vfs_context_current(), uap->path, &va);
++	error = chmod1(vfs_context_current(), AT_FDCWD, uap->path, &va, 0);
+ 
+ 	if (xsecdst != NULL)
+ 		kauth_filesec_free(xsecdst);
+@@ -4866,7 +4941,7 @@ chmod(__unused proc_t p, struct chmod_args *uap, __unused int32_t *retval)
+ 	VATTR_INIT(&va);
+ 	VATTR_SET(&va, va_mode, uap->mode & ALLPERMS);
+ 
+-	return(chmod1(vfs_context_current(), uap->path, &va));
++	return(chmod1(vfs_context_current(), AT_FDCWD, uap->path, &va, 0));
+ }
+ 
+ /*
+@@ -4973,8 +5048,9 @@ fchmod(proc_t p, struct fchmod_args *uap, __unused int32_t *retval)
+  * Set ownership given a path name.
+  */
+ /* ARGSUSED */
+-static int
+-chown1(vfs_context_t ctx, struct chown_args *uap, __unused int32_t *retval, int follow)
++/* of the flags AT_SYMLINK_NOFOLLOW and what namei_from() takes */
++int
++chown1(vfs_context_t ctx, int fd, user_addr_t path, int uid, int gid, int flag)
+ {
+ 	vnode_t vp;
+ 	struct vnode_attr va;
+@@ -4982,10 +5058,11 @@ chown1(vfs_context_t ctx, struct chown_args *uap, __unused int32_t *retval, int
+ 	struct nameidata nd;
+ 	kauth_action_t action;
+ 
+-	AUDIT_ARG(owner, uap->uid, uap->gid);
++	AUDIT_ARG(owner, uid, gid);
+ 
+-	NDINIT(&nd, LOOKUP, (follow ? FOLLOW : 0) | NOTRIGGER | AUDITVNPATH1, 
+-		UIO_USERSPACE, uap->path, ctx);
++	NDINIT(&nd, LOOKUP, ((flag & (AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) ? 0 : FOLLOW) | NOTRIGGER | AUDITVNPATH1, 
++		UIO_USERSPACE, path, ctx);
++	namei_from(&nd, fd, flag);
+ 	error = namei(&nd);
+ 	if (error)
+ 		return (error);
+@@ -4994,13 +5071,13 @@ chown1(vfs_context_t ctx, struct chown_args *uap, __unused int32_t *retval, int
+ 	nameidone(&nd);
+ 
+ 	VATTR_INIT(&va);
+-	if (uap->uid != VNOVAL)
+-		VATTR_SET(&va, va_uid, uap->uid);
+-	if (uap->gid != VNOVAL)
+-		VATTR_SET(&va, va_gid, uap->gid);
++	if (uid != VNOVAL)
++		VATTR_SET(&va, va_uid, uid);
++	if (gid != VNOVAL)
++		VATTR_SET(&va, va_gid, gid);
+ 
+ #if CONFIG_MACF
+-	error = mac_vnode_check_setowner(ctx, vp, uap->uid, uap->gid);
++	error = mac_vnode_check_setowner(ctx, vp, uid, gid);
+ 	if (error)
+ 		goto out;
+ #endif
+@@ -5025,16 +5102,15 @@ out:
+ }
+ 
+ int
+-chown(__unused proc_t p, struct chown_args *uap, int32_t *retval)
++chown(__unused proc_t p, struct chown_args *uap, __unused int32_t *retval)
+ {
+-	return chown1(vfs_context_current(), uap, retval, 1);
++	return chown1(vfs_context_current(), AT_FDCWD, uap->path, uap->uid, uap->gid, 0);
+ }
+ 
+ int
+-lchown(__unused proc_t p, struct lchown_args *uap, int32_t *retval)
++lchown(__unused proc_t p, struct lchown_args *uap, __unused int32_t *retval)
+ {
+-	/* Argument list identical, but machine generated; cast for chown1() */
+-	return chown1(vfs_context_current(), (struct chown_args *)uap, retval, 0);
++	return chown1(vfs_context_current(), AT_FDCWD, uap->path, uap->owner, uap->group, AT_SYMLINK_NOFOLLOW);
+ }
+ 
+ /*
+@@ -5543,11 +5619,21 @@ out1:
+ /* ARGSUSED */
+ int
+ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
++{
++	return (rename_from(vfs_context_current(), AT_FDCWD, uap->from, AT_FDCWD, uap->to, 0));
++}
++
++/*
++ * rename(2) with a starting directory for each path and the flags of renameatx_np(2). RENAME_SWAP is for file systems
++ * that offer it, and none here does (ENOTSUP); RENAME_SECLUDE is taken and adds nothing, as macOS does on HFS Plus.
++ */
++int
++rename_from(vfs_context_t ctx, int fromfd, user_addr_t from, int tofd, user_addr_t to, u_int flags)
+ {
+ 	vnode_t tvp, tdvp;
+ 	vnode_t fvp, fdvp;
+ 	struct nameidata fromnd, tond;
+-	vfs_context_t ctx = vfs_context_current();
++	int atflags = 0;
+ 	int error;
+ 	int do_retry;
+ 	int mntrename;
+@@ -5563,6 +5649,10 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
+ #endif
+ 	int from_truncated=0, to_truncated;
+ 	
++	if (flags & RENAME_NOFOLLOW_ANY)
++		atflags |= AT_SYMLINK_NOFOLLOW_ANY;
++	if (flags & RENAME_RESOLVE_BENEATH)
++		atflags |= AT_RESOLVE_BENEATH;
+ 	holding_mntlock = 0;
+     do_retry = 0;
+ retry:
+@@ -5570,7 +5660,8 @@ retry:
+ 	fdvp = tdvp = NULL;
+ 	mntrename = FALSE;
+ 
+-	NDINIT(&fromnd, DELETE, WANTPARENT | AUDITVNPATH1, UIO_USERSPACE, uap->from, ctx);
++	NDINIT(&fromnd, DELETE, WANTPARENT | AUDITVNPATH1, UIO_USERSPACE, from, ctx);
++	namei_from(&fromnd, fromfd, atflags);
+ 	
+ 	if ( (error = namei(&fromnd)) )
+ 	        goto out1;
+@@ -5583,7 +5674,8 @@ retry:
+ 		goto out1;
+ #endif
+ 
+-	NDINIT(&tond, RENAME, WANTPARENT | AUDITVNPATH2 | CN_NBMOUNTLOOK , UIO_USERSPACE, uap->to, ctx);
++	NDINIT(&tond, RENAME, WANTPARENT | AUDITVNPATH2 | CN_NBMOUNTLOOK , UIO_USERSPACE, to, ctx);
++	namei_from(&tond, tofd, atflags);
+ 	if (fvp->v_type == VDIR)
+ 		tond.ni_cnd.cn_flags |= WILLBEDIR;
+ 
+@@ -5598,6 +5690,24 @@ retry:
+ 	tdvp = tond.ni_dvp;
+ 	tvp  = tond.ni_vp;
+ 
++	if (tvp == NULL && (flags & RENAME_SWAP)) {
++		error = ENOENT;
++		goto out1;
++	}
++	if (tvp != NULL && (flags & RENAME_EXCL)) {
++		int sensitive;
++
++		/*
++		 * The new name exists. Only a name that is to differ in case, in the same directory of a file
++		 * system that does not tell case apart, is no other file.
++		 */
++		if (fvp != tvp || fdvp != tdvp ||
++		    VNOP_PATHCONF(tvp, _PC_CASE_SENSITIVE, &sensitive, ctx) != 0 || sensitive != 0) {
++			error = EEXIST;
++			goto out1;
++		}
++	}
++
+ #if CONFIG_MACF
+ 	error = mac_vnode_check_rename_to(ctx,
+ 	    tdvp, tvp, fdvp == tdvp, &tond.ni_cnd);
+@@ -5917,9 +6027,12 @@ auth_exit:
+ 		to_len = safe_getpath(tdvp, tond.ni_cnd.cn_nameptr, to_name, MAXPATHLEN, &to_truncated);
+ 	} 
+ 	
+-	error = VNOP_RENAME(fdvp, fvp, &fromnd.ni_cnd,
+-			    tdvp, tvp, &tond.ni_cnd,
+-			    ctx);
++	if (flags & RENAME_SWAP)
++		error = ENOTSUP;
++	else
++		error = VNOP_RENAME(fdvp, fvp, &fromnd.ni_cnd,
++				    tdvp, tvp, &tond.ni_cnd,
++				    ctx);
+ 
+ 	if (holding_mntlock) {
+ 		/*
+@@ -5993,7 +6106,7 @@ auth_exit:
+ 		}
+ 		MALLOC_ZONE(tobuf, char *, MAXPATHLEN, M_NAMEI, M_WAITOK);
+ 
+-		error = copyinstr(uap->to, tobuf, MAXPATHLEN, &len);
++		error = copyinstr(to, tobuf, MAXPATHLEN, &len);
+ 		if (!error) {
+ 		        /* find current mount point prefix */
+ 		        pathend = &mp->mnt_vfsstat.f_mntonname[0];
+@@ -6091,7 +6204,7 @@ out1:
+  */
+ /* ARGSUSED */
+ static int
+-mkdir1(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap)
++mkdir1(vfs_context_t ctx, int fd, user_addr_t path, struct vnode_attr *vap)
+ {
+ 	vnode_t	vp, dvp;
+ 	int error;
+@@ -6101,6 +6214,7 @@ mkdir1(vfs_context_t ctx, user_addr_t path, struct vnode_attr *vap)
+ 	AUDIT_ARG(mode, vap->va_mode);
+ 	NDINIT(&nd, CREATE, LOCKPARENT | AUDITVNPATH1, 
+ 		UIO_USERSPACE, path, ctx);
++	namei_from(&nd, fd, 0);
+ 	nd.ni_cnd.cn_flags |= WILLBEDIR;
+ 	error = namei(&nd);
+ 	if (error)
+@@ -6192,7 +6306,7 @@ mkdir_extended(proc_t p, struct mkdir_extended_args *uap, __unused int32_t *retv
+ 	if (xsecdst != NULL)
+ 		VATTR_SET(&va, va_acl, &xsecdst->fsec_acl);
+ 
+-	ciferror = mkdir1(vfs_context_current(), uap->path, &va);
++	ciferror = mkdir1(vfs_context_current(), AT_FDCWD, uap->path, &va);
+ 	if (xsecdst != NULL)
+ 		kauth_filesec_free(xsecdst);
+ 	return ciferror;
+@@ -6200,13 +6314,19 @@ mkdir_extended(proc_t p, struct mkdir_extended_args *uap, __unused int32_t *retv
+ 
+ int
+ mkdir(proc_t p, struct mkdir_args *uap, __unused int32_t *retval)
++{
++	return (mkdir_from(p, AT_FDCWD, uap->path, uap->mode));
++}
++
++int
++mkdir_from(proc_t p, int fd, user_addr_t path, int mode)
+ {
+ 	struct vnode_attr va;
+ 
+ 	VATTR_INIT(&va);
+-  	VATTR_SET(&va, va_mode, (uap->mode & ACCESSPERMS) & ~p->p_fd->fd_cmask);
++  	VATTR_SET(&va, va_mode, (mode & ACCESSPERMS) & ~p->p_fd->fd_cmask);
+ 
+-	return(mkdir1(vfs_context_current(), uap->path, &va));
++	return(mkdir1(vfs_context_current(), fd, path, &va));
+ }
+ 
+ /*
+@@ -6215,11 +6335,17 @@ mkdir(proc_t p, struct mkdir_args *uap, __unused int32_t *retval)
+ /* ARGSUSED */
+ int
+ rmdir(__unused proc_t p, struct rmdir_args *uap, __unused int32_t *retval)
++{
++	return (rmdir_from(vfs_context_current(), AT_FDCWD, uap->path, 0));
++}
++
++/* `flag' is that of unlinkat; 0: rmdir */
++int
++rmdir_from(vfs_context_t ctx, int fd, user_addr_t dirpath, int flag)
+ {
+ 	vnode_t vp, dvp;
+ 	int error;
+ 	struct nameidata nd;
+-	vfs_context_t ctx = vfs_context_current();
+ 
+ 	int restart_flag;
+ 	uint32_t oldvp_id = UINT32_MAX;
+@@ -6233,7 +6359,8 @@ rmdir(__unused proc_t p, struct rmdir_args *uap, __unused int32_t *retval)
+ 		restart_flag = 0;
+ 
+ 		NDINIT(&nd, DELETE, LOCKPARENT | AUDITVNPATH1, 
+-				UIO_USERSPACE, uap->path, ctx);
++				UIO_USERSPACE, dirpath, ctx);
++		namei_from(&nd, fd, flag);
+ 		error = namei(&nd);
+ 		if (error)
+ 			return (error);
+@@ -6261,6 +6388,9 @@ rmdir(__unused proc_t p, struct rmdir_args *uap, __unused int32_t *retval)
+ 			 * No rmdir "." please.
+ 			 */
+ 			error = EINVAL;
++		} else if (flag != 0 && (nd.ni_cnd.cn_flags & ISDOTDOT)) {
++			/* unlinkat says so of ".."; rmdir goes on to say that it is not empty */
++			error = EINVAL;
+ 		} else if (vp->v_flag & VROOT) {
+ 			/*
+ 			 * The root of a mounted filesystem cannot be deleted.
+@@ -6384,7 +6514,7 @@ out:
+ #define DIRENT64_LEN(namlen) \
+ 	((sizeof(struct direntry) + (namlen) - (MAXPATHLEN-1) + 7) & ~7)
+ 
+-static errno_t 
++errno_t
+ vnode_readdir64(struct vnode *vp, struct uio *uio, int flags, int *eofflag,
+                 int *numdirent, vfs_context_t ctxp)
+ {
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -219,6 +219,16 @@ vn_open_auth(struct nameidata *ndp, int *fmodep, struct vnode_attr *vap)
+ 	uint32_t origcnflags;
+ 	kauth_action_t action;
+ 
++	if ((*fmodep & O_NOFOLLOW_ANY) && (*fmodep & O_NOFOLLOW)) {
++		error = EINVAL;
++		goto out;
++	}
++	if (*fmodep & O_NOFOLLOW_ANY)
++		ndp->ni_flag |= NAMEI_NOFOLLOW_ANY;
++	if (*fmodep & O_RESOLVE_BENEATH)
++		ndp->ni_flag |= NAMEI_RESOLVE_BENEATH;
++	if (*fmodep & O_UNIQUE)
++		ndp->ni_flag |= NAMEI_UNIQUE;
+ again:
+ 	vp = NULL;
+ 	dvp = NULL;
+@@ -391,6 +401,9 @@ badcreate:
+ 		if (fmode & FREAD) {
+ 			action |= KAUTH_VNODE_READ_DATA;
+ 		}
++		if (fmode & FEXEC) {
++			action |= vnode_isdir(vp) ? KAUTH_VNODE_SEARCH : KAUTH_VNODE_EXECUTE;
++		}
+ 		if (fmode & (FWRITE | O_TRUNC)) {
+ 			/*
+ 			 * If we are writing, appending, and not truncating,

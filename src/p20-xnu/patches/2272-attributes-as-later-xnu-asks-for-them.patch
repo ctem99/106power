@@ -1,0 +1,416 @@
+getattrlist's work can be done for the entry of a folder that getattrlistbulk reads: request and answer lie in the kernel, and the
+name is the entry's. With it the attributes of later xnu that this kernel can answer: ATTR_CMN_ERROR, allocation, block size and
+length of a folder, and with FSOPT_ATTR_CMN_EXTENDED link id, device and file system. The others (generation count, document id, added
+time, protection flags, clone and private sizes) are of newer file systems: a request without ATTR_CMN_RETURNED_ATTRS is refused as
+before, one with it is answered without them. The calls 461, 476 and 524 are in bsd/vfs/vfs_attrfrom.c.
+--- a/bsd/sys/attr.h
++++ b/bsd/sys/attr.h
+@@ -48,6 +48,12 @@
+ #define FSOPT_REPORT_FULLSIZE	0x00000004
+ /* The following option only valid when requesting ATTR_CMN_RETURNED_ATTRS */
+ #define FSOPT_PACK_INVAL_ATTRS	0x00000008
++/* options of later xnu, with its values (xnu-12377.121.6 bsd/sys/attr.h) */
++#define FSOPT_ATTR_CMN_EXTENDED	0x00000020	/* forkattr holds ATTR_CMNEXT_ attributes */
++#define FSOPT_RETURN_REALDEV	0x00000200
++#define FSOPT_NOFOLLOW_ANY	0x00000800
++#define FSOPT_RESOLVE_BENEATH	0x00001000
++#define FSOPT_UNIQUE		0x00002000
+ 
+ /* we currently aren't anywhere near this amount for a valid
+  * fssearchblock.sizeofsearchparams1 or fssearchblock.sizeofsearchparams2
+@@ -407,6 +413,32 @@ typedef struct vol_attributes_attr {
+ #define ATTR_FORK_SETMASK			0x00000000
+ 
+ /* Obsolete, implemented, not supported */
++/*
++ * Attributes of later xnu, with its values. ATTR_CMN_ERROR and those of folders are answered; the others are of
++ * file systems newer than HFS here, and count as not supported.
++ */
++#define ATTR_CMN_GEN_COUNT			0x00080000	/* with FSOPT_ATTR_CMN_EXTENDED */
++#define ATTR_CMN_DOCUMENT_ID			0x00100000	/* with FSOPT_ATTR_CMN_EXTENDED */
++#define ATTR_CMN_ADDEDTIME			0x10000000
++#define ATTR_CMN_ERROR				0x20000000
++#define ATTR_CMN_DATA_PROTECT_FLAGS		0x40000000
++#define ATTR_BULK_REQUIRED	(ATTR_CMN_NAME | ATTR_CMN_RETURNED_ATTRS)
++#define ATTR_DIR_ALLOCSIZE			0x00000008
++#define ATTR_DIR_IOBLOCKSIZE			0x00000010
++#define ATTR_DIR_DATALENGTH			0x00000020
++/* in forkattr, with FSOPT_ATTR_CMN_EXTENDED; the last three are answered */
++#define ATTR_CMNEXT_RELPATH			0x00000004
++#define ATTR_CMNEXT_PRIVATESIZE			0x00000008
++#define ATTR_CMNEXT_NOFIRMLINKPATH		0x00000020
++#define ATTR_CMNEXT_CLONEID			0x00000100
++#define ATTR_CMNEXT_EXT_FLAGS			0x00000200
++#define ATTR_CMNEXT_RECURSIVE_GENCOUNT		0x00000400
++#define ATTR_CMNEXT_ATTRIBUTION_TAG		0x00000800
++#define ATTR_CMNEXT_CLONE_REFCNT		0x00001000
++#define ATTR_CMNEXT_LINKID			0x00000010
++#define ATTR_CMNEXT_REALDEVID			0x00000040
++#define ATTR_CMNEXT_REALFSID			0x00000080
++
+ #define ATTR_CMN_NAMEDATTRCOUNT			0x00080000	/* not implemented */
+ #define ATTR_CMN_NAMEDATTRLIST			0x00100000	/* not implemented */
+ #define ATTR_FILE_CLUMPSIZE			0x00000010	/* obsolete */
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -49,6 +49,7 @@
+ #include <sys/fsevents.h>
+ #include <kern/kalloc.h>
+ #include <miscfs/specfs/specdev.h>
++#include <vfs/vfs_from.h>
+ #include <hfs/hfs.h>
+ 
+ #if CONFIG_MACF
+@@ -396,6 +397,12 @@ static struct getattrlist_attrtab getattrlist_common_tab[] = {
+ 	{ATTR_CMN_PARENTID,	VATTR_BIT(va_parentid),		sizeof(uint64_t),		KAUTH_VNODE_READ_ATTRIBUTES},
+ 	{ATTR_CMN_FULLPATH, 0, 	sizeof(struct attrreference),	KAUTH_VNODE_READ_ATTRIBUTES	},
+ 	{ATTR_CMN_RETURNED_ATTRS, 0,				sizeof(attribute_set_t),	0},
++	/* of later xnu; ATTR_LATER_UNSUPPORTED below */
++	{ATTR_CMN_GEN_COUNT,	0,				sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMN_DOCUMENT_ID,	0,				sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMN_ADDEDTIME,	0,				ATTR_TIME_SIZE,			KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMN_ERROR,	0,				sizeof(uint32_t),		0},
++	{ATTR_CMN_DATA_PROTECT_FLAGS, 0,			sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
+ 	{0, 0, 0, 0}
+ };
+ 
+@@ -403,8 +410,34 @@ static struct getattrlist_attrtab getattrlist_dir_tab[] = {
+ 	{ATTR_DIR_LINKCOUNT,	VATTR_BIT(va_dirlinkcount),	sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
+ 	{ATTR_DIR_ENTRYCOUNT,	VATTR_BIT(va_nchildren),	sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
+ 	{ATTR_DIR_MOUNTSTATUS,	0,				sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_DIR_ALLOCSIZE,	VATTR_BIT(va_total_alloc),	sizeof(off_t),			KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_DIR_IOBLOCKSIZE,	VATTR_BIT(va_iosize),		sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_DIR_DATALENGTH,	VATTR_BIT(va_total_size),	sizeof(off_t),			KAUTH_VNODE_READ_ATTRIBUTES},
+ 	{0, 0, 0, 0}
+ };
++
++/* forkattr as FSOPT_ATTR_CMN_EXTENDED reads it, in the order the answers lie in */
++static struct getattrlist_attrtab getattrlist_cmnext_tab[] = {
++	{ATTR_CMNEXT_RELPATH,	0,			sizeof(struct attrreference),	KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_PRIVATESIZE, 0,			sizeof(off_t),			KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_LINKID,	VATTR_BIT(va_fileid) | VATTR_BIT(va_linkid), sizeof(uint64_t), KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_NOFIRMLINKPATH, 0,			sizeof(struct attrreference),	KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_REALDEVID,	0,			sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_REALFSID,	0,			sizeof(fsid_t),			KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_CLONEID,	0,			sizeof(uint64_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_EXT_FLAGS,	0,			sizeof(uint64_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_RECURSIVE_GENCOUNT, 0,		sizeof(uint64_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_ATTRIBUTION_TAG, 0,		sizeof(uint64_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{ATTR_CMNEXT_CLONE_REFCNT, 0,			sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
++	{0, 0, 0, 0}
++};
++#define ATTR_CMNEXT_SUPPORTED	(ATTR_CMNEXT_LINKID | ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID)
++
++/*
++ * Attributes no file system here has. A request without ATTR_CMN_RETURNED_ATTRS is refused for them, one with it is
++ * answered without them, and FSOPT_PACK_INVAL_ATTRS gives zeroes in their place.
++ */
++#define ATTR_LATER_UNSUPPORTED	(ATTR_CMN_GEN_COUNT | ATTR_CMN_DOCUMENT_ID | ATTR_CMN_ADDEDTIME | ATTR_CMN_DATA_PROTECT_FLAGS)
+ static struct getattrlist_attrtab getattrlist_file_tab[] = {
+ 	{ATTR_FILE_LINKCOUNT,	VATTR_BIT(va_nlink),		sizeof(uint32_t),		KAUTH_VNODE_READ_ATTRIBUTES},
+ 	{ATTR_FILE_TOTALSIZE,	VATTR_BIT(va_total_size),	sizeof(off_t),			KAUTH_VNODE_READ_ATTRIBUTES},
+@@ -488,7 +521,7 @@ getattrlist_parsetab(struct getattrlist_attrtab *tab, attrgroup_t attrs, struct
+  * the data from a filesystem.
+  */
+ static int
+-getattrlist_setupvattr(struct attrlist *alp, struct vnode_attr *vap, ssize_t *sizep, kauth_action_t *actionp, int is_64bit, int isdir)
++getattrlist_setupvattr(struct attrlist *alp, struct vnode_attr *vap, ssize_t *sizep, kauth_action_t *actionp, int is_64bit, int isdir, int extended)
+ {
+ 	int	error;
+ 
+@@ -506,6 +539,9 @@ getattrlist_setupvattr(struct attrlist *alp, struct vnode_attr *vap, ssize_t *si
+ 	if (!isdir && alp->fileattr &&
+ 	    (error = getattrlist_parsetab(getattrlist_file_tab, alp->fileattr, vap, sizep, actionp, is_64bit)) != 0)
+ 		return(error);
++	if (extended && alp->forkattr &&
++	    (error = getattrlist_parsetab(getattrlist_cmnext_tab, alp->forkattr, vap, sizep, actionp, is_64bit)) != 0)
++		return(error);
+ 
+ 	return(0);
+ }
+@@ -1170,8 +1206,18 @@ out:
+  * Obtain attribute information about a filesystem object.
+  */
+ 
+-static int
++int
+ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_context_t ctx)
++{
++	return (getattrlist_vp(vp, uap, NULL, NULL, p, ctx));
++}
++
++/*
++ * The attributes of a vnode. With `kalp' the request is that one and uap->attributeBuffer an address of the kernel's:
++ * an entry of a folder for getattrlistbulk(2), which is called `name' there.
++ */
++int
++getattrlist_vp(vnode_t vp, struct getattrlist_args *uap, struct attrlist *kalp, const char *name, proc_t p, vfs_context_t ctx)
+ {
+ 	struct attrlist	al;
+ 	struct vnode_attr va;
+@@ -1188,6 +1234,8 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 	int		return_valid;
+ 	int		pack_invalid;
+ 	int		vtype = 0;
++	int		extended = (uap->options & FSOPT_ATTR_CMN_EXTENDED) != 0;
++	attribute_set_t	later;
+ 
+ 	proc_is64 = proc_is64bit(p);
+ 	VATTR_INIT(&va);
+@@ -1201,7 +1249,9 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 	/*
+ 	 * Fetch the attribute request.
+ 	 */
+-	if ((error = copyin(uap->alist, &al, sizeof(al))) != 0)
++	if (kalp != NULL)
++		al = *kalp;
++	else if ((error = copyin(uap->alist, &al, sizeof(al))) != 0)
+ 		goto out;
+ 	if (al.bitmapcount != ATTR_BIT_MAP_COUNT) {
+ 		error = EINVAL;
+@@ -1233,12 +1283,18 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 		goto out;
+ 	}
+ 
++	if ((!extended && (al.commonattr & (ATTR_CMN_GEN_COUNT | ATTR_CMN_DOCUMENT_ID))) ||
++	    (extended && (al.forkattr & ATTR_FORK_VALIDMASK))) {
++		error = EINVAL;
++		goto out;
++	}
++
+ 	/* Check for special packing semantics */
+ 	return_valid = (al.commonattr & ATTR_CMN_RETURNED_ATTRS);
+ 	pack_invalid = (uap->options & FSOPT_PACK_INVAL_ATTRS);
+ 	if (pack_invalid) {
+ 		/* FSOPT_PACK_INVAL_ATTRS requires ATTR_CMN_RETURNED_ATTRS */
+-		if (!return_valid || al.forkattr) {
++		if (!return_valid || (al.forkattr && !extended)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -1247,6 +1303,20 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 		/* Generate a valid mask for post processing */
+ 		bcopy(&al.commonattr, &ab.valid, sizeof (attribute_set_t));
+ 	}
++	bzero(&later, sizeof (later));
++	later.commonattr = al.commonattr & ATTR_LATER_UNSUPPORTED;
++	later.forkattr = extended ? (al.forkattr & ~ATTR_CMNEXT_SUPPORTED) : 0;
++	if ((later.commonattr | later.forkattr) != 0 && !return_valid) {
++		error = EINVAL;
++		goto out;
++	}
++	if (pack_invalid) {
++		ab.valid.commonattr &= ~later.commonattr;
++		ab.valid.forkattr &= ~later.forkattr;
++	} else if (return_valid) {
++		al.commonattr &= ~later.commonattr;
++		al.forkattr &= ~later.forkattr;
++	}
+ 
+ 	/* Pick up the vnode type.  If the FS is bad and changes vnode types on us, we
+ 	 * will have a valid snapshot that we can work from here.
+@@ -1257,7 +1327,7 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 	/*
+ 	 * Set up the vnode_attr structure and authorise.
+ 	 */
+-	if ((error = getattrlist_setupvattr(&al, &va, &fixedsize, &action, proc_is64, (vtype == VDIR))) != 0) {
++	if ((error = getattrlist_setupvattr(&al, &va, &fixedsize, &action, proc_is64, (vtype == VDIR), extended)) != 0) {
+ 		VFS_DEBUG(ctx, vp, "ATTRLIST - ERROR: setup for request failed");
+ 		goto out;
+ 	}
+@@ -1266,6 +1336,9 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 		goto out;
+ 	}
+ 
++	if (name != NULL)
++		VATTR_CLEAR_ACTIVE(&va, va_name);	/* the caller knows it */
++
+ 	/*
+ 	 * If we're asking for the full path, allocate a buffer for that.
+ 	 */
+@@ -1307,7 +1380,8 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 			 * There are a couple of special cases.  If we are after object IDs,
+ 			 * we can make do with va_fileid.
+ 			 */
+-			if ((al.commonattr & (ATTR_CMN_OBJID | ATTR_CMN_OBJPERMANENTID | ATTR_CMN_FILEID)) && !VATTR_IS_SUPPORTED(&va, va_linkid))
++			if (((al.commonattr & (ATTR_CMN_OBJID | ATTR_CMN_OBJPERMANENTID | ATTR_CMN_FILEID)) ||
++			    (extended && (al.forkattr & ATTR_CMNEXT_LINKID))) && !VATTR_IS_SUPPORTED(&va, va_linkid))
+ 				VATTR_CLEAR_ACTIVE(&va, va_linkid);	/* forget we wanted this */
+ 			
+ 			/*
+@@ -1386,7 +1460,10 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 
+ 	/* We may need to fix up the name attribute if requested */
+ 	if (al.commonattr & ATTR_CMN_NAME) {
+-		if (VATTR_IS_SUPPORTED(&va, va_name)) {
++		if (name != NULL) {
++			cnp = name;
++			cnl = strlen(cnp);
++		} else if (VATTR_IS_SUPPORTED(&va, va_name)) {
+ 			va.va_name[MAXPATHLEN-1] = '\0';	/* Ensure nul-termination */
+ 			cnp = va.va_name;
+ 			cnl = strlen(cnp);
+@@ -1514,6 +1591,11 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 	ab.needed = ab.allocated;
+ 
+ 	/* common attributes **************************************************/
++	/* no error to tell of (getattrlist_error does); its room is taken all the same, as in later xnu */
++	if ((al.commonattr & ATTR_CMN_ERROR) && (!return_valid || pack_invalid)) {
++		ATTR_PACK4(ab, 0);
++		ab.actual.commonattr |= ATTR_CMN_ERROR;
++	}
+ 	if (al.commonattr & ATTR_CMN_NAME) {
+ 		attrlist_pack_string(&ab, cnp, cnl);
+ 		ab.actual.commonattr |= ATTR_CMN_NAME;
+@@ -1654,6 +1736,10 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 		ATTR_PACK4(ab, va.va_flags);
+ 		ab.actual.commonattr |= ATTR_CMN_FLAGS;
+ 	}
++	if (al.commonattr & ATTR_CMN_GEN_COUNT)
++		ATTR_PACK4(ab, 0);
++	if (al.commonattr & ATTR_CMN_DOCUMENT_ID)
++		ATTR_PACK4(ab, 0);
+ 	if (al.commonattr & ATTR_CMN_USERACCESS) {	/* this is expensive */
+ 		uint32_t	perms = 0;
+ 		if (vtype == VDIR) {
+@@ -1738,6 +1824,14 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 		ab.actual.commonattr |= ATTR_CMN_FULLPATH;
+ 	}
+ 
++	if (al.commonattr & ATTR_CMN_ADDEDTIME) {
++		struct timespec never = { 0, 0 };
++
++		ATTR_PACK_TIME(ab, never, proc_is64);
++	}
++	if (al.commonattr & ATTR_CMN_DATA_PROTECT_FLAGS)
++		ATTR_PACK4(ab, 0);
++
+ 	/* directory attributes *********************************************/
+ 	if (al.dirattr && (vtype == VDIR)) {
+ 		if (al.dirattr & ATTR_DIR_LINKCOUNT) {  /* full count of entries */
+@@ -1749,10 +1843,23 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 			ab.actual.dirattr |= ATTR_DIR_ENTRYCOUNT;
+ 		}
+ 		if (al.dirattr & ATTR_DIR_MOUNTSTATUS) {
+-			ATTR_PACK_CAST(&ab, uint32_t, (vp->v_flag & VROOT) ?
++			/* an entry of a folder is the vnode that is mounted on, not what is mounted there */
++			ATTR_PACK_CAST(&ab, uint32_t, ((vp->v_flag & VROOT) || (kalp != NULL && vp->v_mountedhere)) ?
+ 			               DIR_MNTSTATUS_MNTPOINT : 0);
+ 			ab.actual.dirattr |= ATTR_DIR_MOUNTSTATUS;
+ 		}
++		if (al.dirattr & ATTR_DIR_ALLOCSIZE) {
++			ATTR_PACK8(ab, va.va_total_alloc);
++			ab.actual.dirattr |= ATTR_DIR_ALLOCSIZE;
++		}
++		if (al.dirattr & ATTR_DIR_IOBLOCKSIZE) {
++			ATTR_PACK4(ab, va.va_iosize);
++			ab.actual.dirattr |= ATTR_DIR_IOBLOCKSIZE;
++		}
++		if (al.dirattr & ATTR_DIR_DATALENGTH) {
++			ATTR_PACK8(ab, va.va_total_size);
++			ab.actual.dirattr |= ATTR_DIR_DATALENGTH;
++		}
+ 	}
+ 
+ 	/* file attributes **************************************************/
+@@ -1840,6 +1947,28 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 		}
+ 	}
+ 	
++	/* what FSOPT_ATTR_CMN_EXTENDED adds to the common attributes ********/
++	if (extended && al.forkattr) {
++		struct getattrlist_attrtab *tab;
++
++		for (tab = getattrlist_cmnext_tab; tab->attr != 0; tab++) {
++			if ((al.forkattr & tab->attr) == 0)
++				continue;
++			if (tab->attr == ATTR_CMNEXT_LINKID) {
++				ATTR_PACK8(ab, *(VATTR_IS_SUPPORTED(&va, va_linkid) ? &va.va_linkid : &va.va_fileid));
++			} else if (tab->attr == ATTR_CMNEXT_REALDEVID) {
++				ATTR_PACK4(ab, vp->v_mount->mnt_vfsstat.f_fsid.val[0]);
++			} else if (tab->attr == ATTR_CMNEXT_REALFSID) {
++				ATTR_PACK8(ab, vp->v_mount->mnt_vfsstat.f_fsid);
++			} else {
++				bzero(ab.fixedcursor, tab->size);
++				ab.fixedcursor += tab->size;
++				continue;
++			}
++			ab.actual.forkattr |= tab->attr;
++		}
++	}
++
+ 	/* diagnostic */
+ 	if (!return_valid && (ab.fixedcursor - ab.base) != fixedsize)
+ 		panic("packed field size mismatch; allocated %ld but packed %ld for common %08x vol %08x",
+@@ -1863,12 +1992,16 @@ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_con
+ 			ab.actual.commonattr &= ab.valid.commonattr;
+ 			ab.actual.dirattr &= ab.valid.dirattr;
+ 			ab.actual.fileattr &= ab.valid.fileattr;
++			ab.actual.forkattr &= ab.valid.forkattr;
+ 		}
+ 		bcopy(&ab.actual, ab.base + sizeof(uint32_t), sizeof (ab.actual));
+ 	}
+ 	
+ 	/* Only actually copyout as much out as the user buffer can hold */
+-	error = copyout(ab.base, uap->attributeBuffer, MIN(uap->bufferSize, (size_t)ab.allocated));
++	if (kalp != NULL)
++		bcopy(ab.base, CAST_DOWN(caddr_t, uap->attributeBuffer), MIN(uap->bufferSize, (size_t)ab.allocated));
++	else
++		error = copyout(ab.base, uap->attributeBuffer, MIN(uap->bufferSize, (size_t)ab.allocated));
+ 	
+ out:
+ 	if (va.va_name)
+@@ -1886,6 +2019,44 @@ out:
+ 	return(error);
+ }
+ 
++/*
++ * What getattrlistbulk(2) gives for an entry whose attributes could not be read: its name and the error, where that is
++ * asked for. The answer is written to the kernel's buffer `buf' if it fits; its first word is the size it takes.
++ */
++void
++getattrlist_error(vnode_t vp, struct attrlist *alp, u_long options, caddr_t buf, size_t bufsize, int error,
++    const char *name, proc_t p)
++{
++	struct _attrlist_buf ab;
++	struct vnode_attr va;
++	struct attrlist al = *alp;
++	kauth_action_t action;
++	ssize_t fixedsize, cnl = strlen(name);
++
++	if (!(options & FSOPT_PACK_INVAL_ATTRS)) {
++		al.commonattr = ATTR_BULK_REQUIRED | (alp->commonattr & ATTR_CMN_ERROR);
++		al.fileattr = al.dirattr = al.forkattr = 0;
++	}
++	VATTR_INIT(&va);
++	(void)getattrlist_setupvattr(&al, &va, &fixedsize, &action, proc_is64bit(p), vp->v_type == VDIR, 1);
++	bzero(&ab, sizeof (ab));
++	ab.base = buf;
++	ab.needed = ab.allocated = fixedsize + roundup(cnl + 1, 4);
++	*(uint32_t *)buf = ab.needed;
++	if ((size_t)ab.needed > bufsize)
++		return;
++	bzero(buf + sizeof (uint32_t), ab.needed - sizeof (uint32_t));
++	ab.fixedcursor = buf + sizeof (uint32_t) + sizeof (attribute_set_t);
++	ab.varcursor = buf + fixedsize;
++	if (alp->commonattr & ATTR_CMN_ERROR) {
++		ATTR_PACK4(ab, error);
++		ab.actual.commonattr |= ATTR_CMN_ERROR;
++	}
++	attrlist_pack_string(&ab, name, cnl);
++	ab.actual.commonattr |= ATTR_BULK_REQUIRED;
++	bcopy(&ab.actual, buf + sizeof (uint32_t), sizeof (ab.actual));
++}
++
+ int
+ fgetattrlist(proc_t p, struct fgetattrlist_args *uap, __unused int32_t *retval)
+ {
+@@ -1985,7 +2156,7 @@ attrlist_unpack_fixed(char **cursor, char *end, void *buf, ssize_t size)
+ /*
+  * Write attributes.
+  */
+-static int
++int
+ setattrlist_internal(vnode_t vp, struct setattrlist_args *uap, proc_t p, vfs_context_t ctx)
+ {
+ 	struct attrlist al;

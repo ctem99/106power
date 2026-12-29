@@ -1,0 +1,240 @@
+A process keeps why it ends (bsd/kern/kern_reason.c): terminate_with_payload, abort_with_payload and a broken guard set the reason, the end
+writes one line of the log, and the reason is freed when the parent has taken the process. bsd/sys/reason.h is that of a later xnu
+(src/p20-xnu/later.tsv) without its kernel part, which rests on corpses and on data containers this kernel has not.
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -97,6 +97,7 @@
+ #include <sys/user.h>
+ #include <sys/aio_kern.h>
+ #include <sys/sysproto.h>
++#include <sys/reason.h>
+ #include <sys/signalvar.h>
+ #include <sys/kdebug.h>
+ #include <sys/filedesc.h>	/* fdfree */
+@@ -285,6 +286,8 @@ exit1(proc_t p, int rv, int *retval)
+ 
+ 	proc_unlock(p);
+ 
++	if (p->p_exit_reason != NULL)
++		exit_reason_log(p, rv);
+ 	proc_prepareexit(p, rv);
+ 
+ 	/* task terminate will call proc_terminate and that cleans it up */
+@@ -965,6 +968,7 @@ reap_child_locked(proc_t parent, proc_t child, int deadparent, int locked, int d
+ 	lck_spin_destroy(&child->p_slock, proc_slock_grp);
+ #endif
+ 	workqueue_destroy_lock(child);
++	exit_reason_free(child);
+ 
+ 	FREE_ZONE(child, sizeof *child, M_PROC);
+ 	if ((locked == 1) && (droplock == 0))
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -93,6 +93,7 @@
+ #include <sys/sysproto.h>
+ 
+ #include <security/audit/audit.h>
++#include <sys/reason.h>
+ 
+ #include <machine/spl.h>
+ 
+@@ -135,7 +136,7 @@ static void stop(proc_t, proc_t);
+ int cansignal(proc_t, kauth_cred_t, proc_t, int, int);
+ int killpg1(proc_t, int, int, int, int);
+ int setsigvec(proc_t, thread_t, int, struct __kern_sigaction *, boolean_t in_sigstart);
+-static void psignal_uthread(thread_t, int);
++void psignal_uthread(thread_t, int);
+ kern_return_t do_bsdexception(int, int, int);
+ void __posix_sem_syscall_return(kern_return_t);
+ 
+@@ -2263,7 +2264,7 @@ psignal_vfork(proc_t p, task_t new_task, thread_t thread, int signum)
+ 	psignal_internal(p, new_task, thread, PSIG_VFORK, signum);
+ }
+ 
+-static void
++void
+ psignal_uthread(thread_t thread, int signum)
+ {
+ 	psignal_internal(PROC_NULL, TASK_NULL, thread, PSIG_THREAD, signum);
+@@ -2808,6 +2809,8 @@ postsig(int signum)
+ 		/*
+ 		 * If we get here, the signal must be caught.
+ 		 */
++		if (p->p_exit_reason != NULL)
++			exit_reason_caught(p, signum);
+ #if DIAGNOSTIC
+ 		if (catcher == SIG_IGN || (ut->uu_sigmask & mask))
+ 			log(LOG_WARNING,
+@@ -2960,6 +2963,9 @@ bsd_ast(thread_t thread)
+ 	if (p == NULL)
+ 		return;
+ 
++	if (ut->uu_guard_code != 0)
++		guard_ast(p, thread);
++
+ 	if ((p->p_flag & P_OWEUPC) && (p->p_flag & P_PROFIL)) {
+ 		pc = get_useraddr();
+ 		addupc_task(p, pc, 1);
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -360,6 +360,8 @@ struct	proc {
+ #endif /* SIGNAL_DEBUG */
+ #endif /* DIAGNOSTIC */
+ 	uint64_t	p_dispatchqueue_offset;
++	struct os_reason *p_exit_reason;	/* why it ends, once that is known (kern_reason.c) */
++	int		p_user_faults;		/* calls of os_fault_with_payload */
+ };
+ 
+ #define PGRPID_DEAD 0xdeaddead
+--- a/bsd/sys/reason.h
++++ b/bsd/sys/reason.h
+@@ -29,114 +29,37 @@
+ #ifndef _REASON_H_
+ #define _REASON_H_
+ 
++#ifdef KERNEL
++#include <sys/types.h>
++#include <mach/exception_types.h>
++#else
+ #include <stdint.h>
++#endif
+ 
+ __BEGIN_DECLS
+ 
+-#ifdef KERNEL_PRIVATE
+-
+-#include <kern/kern_cdata.h>
+-
+-#ifdef XNU_KERNEL_PRIVATE
+-#include <os/refcnt.h>
+-#include <kern/locks.h>
+-
+-typedef struct os_reason {
+-	decl_lck_mtx_data(, osr_lock);
+-	os_refcnt_t                     osr_refcount;
+-	uint32_t                        osr_namespace;
+-	uint64_t                        osr_code;
+-	uint64_t                        osr_flags;
+-	uint32_t                        osr_bufsize;
+-	struct kcdata_descriptor        osr_kcd_descriptor;
+-	char                            *osr_kcd_buf;
+-} *os_reason_t;
+-
+-#define OS_REASON_NULL ((os_reason_t) NULL)
+-
+-/* We only include 800 bytes of the exit reason description to not blow through the panic buffer */
+-#define LAUNCHD_PANIC_REASON_STRING_MAXLEN "800"
+-
+-void os_reason_init(void);
+-
+-os_reason_t build_userspace_exit_reason(uint32_t reason_namespace, uint64_t reason_code, user_addr_t payload, uint32_t payload_size,
+-    user_addr_t reason_string, uint64_t reason_flags);
+-char *exit_reason_get_string_desc(os_reason_t exit_reason);
+-
+-/* The blocking allocation is currently not exported to KEXTs */
+-int os_reason_alloc_buffer(os_reason_t cur_reason, uint32_t osr_bufsize);
+-
+-typedef struct _exception_info {
+-	int os_reason;
+-	exception_type_t exception_type;
+-	mach_exception_data_type_t mx_code;
+-	mach_exception_data_type_t mx_subcode;
+-	struct kt_info {
+-		int kt_subsys;
+-		uint32_t kt_error;
+-	} kt_info;
+-} exception_info_t;
+-
+-/* flags for exit_with_mach_exception */
+-
+-/*
+- * None, force exit the task with SIGKILL using exit_with_reason,
+- * while generating a crash report for the killed task.
+- */
+-#define PX_FLAGS_NONE               0
+-/*
+- * Leave a ktriage record.
+- */
+-#define PX_KTRIAGE                  (1 << 0)
+-/*
+- * Send SIGKILL using psignal, instead of exit_with_reason.
+- * This is used when userspace handled the exception, and we
+- * do not need to generate a crash report.
+- */
+-#define PX_NO_CRASH_REPORT          (1 << 1)
+-
+-/*
+- * Terminates execution of a task, unconditionally and fatally.
+- *
+- * For call-sites that intend to raise fatal exceptions, it's highly
+- * recommended to use the unified generic exit_with_fatal_exception_and_notify
+- * since it implements the longstanding policy about dev-mode and debuggers.
+- */
+-int exit_with_mach_exception(struct proc *p, exception_info_t exception, uint32_t flags);
++#ifdef BSD_KERNEL_PRIVATE
+ 
+ /*
+- * Enforce the policy for fatal exceptions; first, use task_exception_notify
+- * to respect dev-mode and debuggers. Then, unconditionally and fatally
+- * kill the task, with an uncatchable SIGKILL, regardless of how userspace
+- * responded.
++ * Why a process ends (bsd/kern/kern_reason.c). It is set before the signal that ends the process, kept with the
++ * process until its parent has taken it, and written to the log at the end.
+  */
+-int exit_with_fatal_exception_and_notify(
+-	struct proc *p,
+-	int os_reason,
+-	exception_type_t exception_type,
+-	mach_exception_data_type_t mx_code,
+-	mach_exception_data_type_t mx_subcode,
+-	uint32_t flags);
+-
+-#if CONFIG_EXCLAVES
+-int exit_with_exclave_exception(struct proc *p, exception_info_t exception);
+-#endif
+-void exit_with_mach_exception_using_ast(exception_info_t exception, uint32_t flags, bool fatal);
+-
+-#else /* XNU_KERNEL_PRIVATE */
+-
+-typedef void * os_reason_t;
+-
+-#endif /* XNU_KERNEL_PRIVATE */
+-
+-os_reason_t os_reason_create(uint32_t osr_namespace, uint64_t osr_code);
+-int os_reason_alloc_buffer_noblock(os_reason_t cur_reason, uint32_t osr_bufsize);
+-struct kcdata_descriptor * os_reason_get_kcdata_descriptor(os_reason_t cur_reason);
+-void os_reason_ref(os_reason_t cur_reason);
+-void os_reason_free(os_reason_t cur_reason);
+-void os_reason_set_flags(os_reason_t cur_reason, uint64_t flags);
+-void os_reason_set_description_data(os_reason_t cur_reason, uint32_t type, void *reason_data, uint32_t reason_data_len);
+-#endif /* KERNEL_PRIVATE */
++struct os_reason;
++
++/* the reason a program gives for itself or for another; NULL when there is no memory for it */
++struct os_reason *build_userspace_exit_reason(uint32_t reason_namespace, uint64_t reason_code, user_addr_t payload,
++    uint32_t payload_size, user_addr_t reason_string, uint64_t reason_flags);
++/* `signum' is the signal it comes with: another end is not explained by it */
++void exit_reason_set(struct proc *p, struct os_reason *reason, int signum);
++void exit_reason_caught(struct proc *p, int signum);	/* the program has caught the signal and goes on */
++void exit_reason_log(struct proc *p, int status);
++void exit_reason_free(struct proc *p);
++
++/* a guard was broken: the program ends on its way out of the kernel, in guard_ast() */
++void thread_guard_violation(thread_t thread, mach_exception_code_t code, mach_exception_subcode_t subcode);
++void guard_ast(struct proc *p, thread_t thread);
++
++#endif /* BSD_KERNEL_PRIVATE */
+ 
+ /*
+  * Reason namespaces.
+--- a/bsd/sys/user.h
++++ b/bsd/sys/user.h
+@@ -237,6 +237,8 @@ struct uthread {
+ 	uint32_t	uu_psynchretval;	/* pmtx retval */
+ 	void *		uu_kwqqueue;		/* queue blocked on */
+ 	sigset_t	uu_procsigs;		/* of uu_siglist: sent to the process, not to this thread */
++	uint64_t	uu_guard_code;		/* a guard this thread has broken, 0: none (kern_reason.c) */
++	uint64_t	uu_guard_id;
+ };
+ 
+ typedef struct uthread * uthread_t;
