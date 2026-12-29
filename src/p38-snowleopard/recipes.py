@@ -6,6 +6,7 @@ import glob
 import os
 import re
 import shutil
+import struct
 
 import build
 import xcode
@@ -215,6 +216,120 @@ def dyldapis(p):
     p.archive("libdyldapis.a", objects + p.compile([version(p, "dyld")]))
 
 
+def members(path):
+    """(name, content) of each file in an archive."""
+    data, at, found = open(path, "rb").read(), 8, []
+    while at + 60 <= len(data):
+        name, size = data[at:at + 16].decode().strip(), int(data[at + 48:at + 58])
+        body = data[at + 60:at + 60 + size]
+        if name.startswith("#1/"):
+            n = int(name[3:])
+            name, body = body[:n].rstrip(b"\0").decode(), body[n:]
+        if not name.startswith("__.SYMDEF"):
+            found.append((name.rstrip("/"), body))
+        at += 60 + size + (size & 1)
+    return found
+
+
+def symbols(p, path):
+    """The names an archive or a library defines for others."""
+    r = build.subprocess.run([build.WORK + "/bin/nm", "-arch", p.arch, "-g", path], capture_output=True, text=True, env=build.environment())
+    return {w[2] for w in (line.split() for line in r.stdout.split("\n")) if len(w) == 3 and w[1] in "TDSCA"}
+
+
+def runtime(p):
+    """The compiler's own runtime with unwinding, which libSystem gives to programs from 10.6 on. The compiler has it as a library that
+    keeps its names to itself; here the names of libgcc_s stand open (runtime.exp)."""
+    wanted = set(open(build.HERE + "/libgcc/runtime.exp").read().split())
+    files = {}      # name of the file: content, names it defines, names it takes
+    for archive in ("libgcc.a", "libgcc_eh.a"):
+        for name, body in members(p.libgcc() + "/" + archive):
+            body, given, taken = bytearray(body), set(), set()
+            word = lambda at: struct.unpack(">I", body[at:at + 4])[0]
+            wide = word(0) == 0xFEEDFACF
+            at, size = 32 if wide else 28, 16 if wide else 12
+            for _ in range(word(16)):
+                if word(at) == 2:
+                    table, count, strings = word(at + 8), word(at + 12), word(at + 16)
+                    for i in range(count):
+                        n = table + i * size
+                        text = strings + word(n)
+                        symbol = body[text:body.index(b"\0", text)].decode()
+                        if body[n + 4] & 0xE0 or not body[n + 4] & 1:
+                            continue
+                        (given if body[n + 4] & 0x0E else taken).add(symbol)
+                        if body[n + 4] & 0x0E and symbol in wanted:
+                            body[n + 4] &= ~0x10      # no longer private
+                at += word(at + 4)
+            files[name] = (body, given, taken)
+    given = set().union(*(g for _, g, _ in files.values()))
+    if wanted - given:
+        raise build.Failed("not in the compiler's runtime: " + " ".join(sorted(wanted - given)))
+    needed, chosen = set(wanted) | {"saveFP", "restFP", "saveVEC", "restVEC"}, []
+    while True:
+        more = [n for n, (_, g, _) in files.items() if n not in chosen and g & needed]
+        if not more:
+            break
+        chosen += more
+        for n in more:
+            needed |= files[n][2]
+    for n in chosen:
+        with open(p.obj + "/" + n, "wb") as f:
+            f.write(files[n][0])
+    p.archive("libcompiler_rt.a", [p.obj + "/" + n for n in chosen])
+
+
+def csu(p):
+    """What the linker puts first into a program, a library and a bundle."""
+    whole = ["-arch", p.arch, "-r", "-keep_private_externs"]
+    for name, sources, flags in (
+            ("crt1.10.6.o", ("start.s", "crt.c"), ["-DADD_PROGRAM_VARS"]),
+            ("crt1.10.5.o", ("start.s", "crt.c", "dyld_glue.s"), ["-DCRT", "-mmacosx-version-min=10.5"]),
+            ("crt1.o", ("start.s", "crt.c", "dyld_glue.s"), ["-DCRT", "-DOLD_LIBSYSTEM_SUPPORT", "-mmacosx-version-min=10.4", "-mdynamic-no-pic"]),
+            ("dylib1.10.5.o", ("dyld_glue.s",), ["-DCFM_GLUE", "-mmacosx-version-min=10.5"]),
+            ("dylib1.o", ("dyld_glue.s", "icplusplus.c"), ["-DCFM_GLUE", "-mmacosx-version-min=10.4"]),
+            ("bundle1.o", ("dyld_glue.s",), ["-mmacosx-version-min=10.4"])):
+        objects = p.compile(sources, ["-Os"] + flags, name)
+        build.run([build.WORK + "/bin/ld"] + whole + ["-o", p.obj + "/" + name + ".new"] + objects, p.log)
+        target = p.root + "/usr/lib/" + name
+        if os.path.exists(target):
+            build.join([target, p.obj + "/" + name + ".new"], p.obj + "/fat")
+            os.replace(p.obj + "/fat", target)
+        else:
+            build.install(p.obj + "/" + name + ".new", target)
+        os.makedirs(p.out + "/usr/lib", exist_ok=True)
+        os.replace(p.obj + "/" + name + ".new", p.out + "/usr/lib/" + name)
+    p.say("crt1.o, dylib1.o, bundle1.o")
+
+
+def libsystem(p):
+    """All parts in one library. A call that Libc does not wrap gets its plain name beside the one with two underscores."""
+    stubs = {}
+    for line in open(p.archives + "/libsyscall.list"):
+        name = line.split()[0]
+        if not name.startswith("#"):
+            stubs[name[2:]] = name
+    libc = build.SOURCE + "/Libc-594.9.5"
+    for path in (libc + "/sys/libc.syscall", "%s/Platforms/MacOSX/%s/libc.syscall.%s" % (libc, p.arch, p.arch)):
+        for line in open(path) if os.path.exists(path) else ():
+            words = line.split()
+            if words and not words[0].startswith("#"):
+                if len(words) > 1:
+                    stubs[words[0]] = words[1]
+                else:
+                    stubs.pop(words[0], None)
+    wrapped = symbols(p, p.archives + "/libc-partial.a")
+    build.write(p.obj + "/aliases", "".join("%s %s\n" % (v, k) for k, v in sorted(stubs.items()) if k not in wrapped))
+    build.write(p.obj + "/made/System_vers.c", 'const unsigned char __SystemVersionString[] = "@(#)PROGRAM:System  PROJECT:Libsystem-125.2.11\\n";\n'
+                "const double __SystemVersionNumber = 125.0;\n")
+    parts = ["libc-partial", "libsyscall"] + ("libcommonCrypto libdyldapis libinfo libdns_sd libm libmacho libnotify libkeymgr liblaunch libcopyfile "
+                                              "libremovefile libunc libsandbox libquarantine libclosure libcache libdispatch libdnsinfo libcompiler_rt").split()
+    p.link("/usr/lib/libSystem.B.dylib", ["-dylib", "-all_load", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libSystem.B.dylib",
+           "-compatibility_version", "1", "-current_version", "125.2.11", "-alias_list", p.obj + "/aliases", p.out + "/usr/lib/dylib1.10.5.o"] + p.compile([p.obj + "/made/System_vers.c"])
+           + ["%s/%s.a" % (p.archives, n) for n in parts] + ["-reexport_library", p.out + "/usr/lib/system/libmathCommon.A.dylib"])
+    p.into_root("/usr/lib/libSystem.B.dylib")
+
+
 PARTS = {
     "xnu": ("xnu-1504.15.3", headers_xnu),
     "headers": ("libclosure-38", headers),
@@ -225,7 +340,7 @@ PARTS = {
     "liblaunch": ("launchd-329.3.3", xcode_archive("liblaunch", "liblaunch.a", extra=["-I%s/src/launchd-329.3.3/launchd/src" % build.WORK], headers=False)),
     "keymgr": ("keymgr-22", keymgr),
     "commoncrypto": ("CommonCrypto-36064", xcode_archive("commonCrypto", "libcommonCrypto.a", leave=["AESedp/Intel", "sha1edpLittle"], headers=False)),
-    "libclosure": ("libclosure-38", few("libclosure.a", ["runtime.c", "data.c"])),
+    "libclosure": ("libclosure-38", few("libclosure.a", ["runtime.c", "data.c", build.HERE + "/libclosure/older_names.c"])),
     "quarantine": ("libclosure-38", few("libquarantine.a", [build.HERE + "/quarantine/quarantine.c"], ["-Wall", "-Werror", "-std=gnu99"])),
     "copyfile": ("copyfile-66.1", few("libcopyfile.a", ["copyfile.c"], ["-D__DARWIN_NOW_CANCELABLE=1"])),
     "removefile": ("removefile-17", few("libremovefile.a", ["removefile.c", "removefile_random.c", "removefile_sunlink.c",
@@ -239,4 +354,9 @@ PARTS = {
     "libinfo": ("Libinfo-330.10", libinfo),
     "dyldapis": ("dyld-132.13", dyldapis),
     "libm": ("Libm-315", libm),
+    "libcache": ("libclosure-38", few("libcache.a", [build.HERE + "/libcache/cache.c"], ["-Wall", "-Werror", "-std=gnu99"])),
+    "sandbox": ("libclosure-38", few("libsandbox.a", [build.HERE + "/sandbox/sandbox.c"], ["-Wall", "-Werror", "-std=gnu99"])),
+    "runtime": ("libgcc-13", runtime),
+    "csu": ("Csu-79", csu),
+    "libsystem": ("Libsystem-125.2.11", libsystem),
 }

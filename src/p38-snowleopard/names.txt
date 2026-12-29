@@ -1,0 +1,2 @@
+# Names a library for 64-bit PowerPC lacks beside Apple's, and why: a pattern, a tab, the reason. The first that fits counts.
+$ld$*	for the linker of Intel's systems before 10.6: 64-bit PowerPC programs of 10.5 take these names from libgcc_s
