@@ -36,6 +36,8 @@ public:
     // The address of an access; `written`: the base register as it is afterwards, null when it stays. set_x(i.rn) comes last.
     value address(const insn &i, value *written);
 
+    value without_signature(value v);        // xpaci, xpacd: the pointer as it was before it was signed
+
     // Flags. condition: by arm64's number, 14 and 15 always true.
     value read_flag(flag which) { return ir.CreateLoad(ir.getInt1Ty(), one_flag[u32(which)]); }
     value condition(u32 n);
@@ -89,6 +91,8 @@ private:
     void set_record(u64 kind, u32 bits, value result, value operand, value word);
     value flag_word();
 };
+
+inline bool calls_register(const insn &i) { return i.op == op_blr || i.op == op_blraa || i.op == op_blraaz || i.op == op_blrab || i.op == op_blrabz; }
 
 outcome lift_integer(frame &f, const insn &i);
 outcome lift_branches(frame &f, const insn &i);

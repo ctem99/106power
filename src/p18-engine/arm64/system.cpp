@@ -26,7 +26,8 @@ static int field_of(u32 reg) {
     }
 }
 
-static u64 kept_bits(u32 reg) { return reg == dit ? 1u << 24 : reg == ssbs ? 1u << 12 : reg == fpcr ? 0x07FF9F00 & ~0xF800u : reg == fpsr ? 0xF800009F : ~u64{0}; }
+// The bits that can be written; those of FPCR and FPSR as the presented processor has them.
+static u64 kept_bits(u32 reg) { return reg == dit ? 1u << 24 : reg == ssbs ? 1u << 12 : reg == fpcr ? 0x07FF9F00 : reg == fpsr ? 0x0800009F : ~u64{0}; }
 
 // What of the register a program may see, the counter and the processor's description too, is the runtime's to know.
 static outcome move(frame &f, const insn &i) {
@@ -109,11 +110,8 @@ outcome lift_system(frame &f, const insn &i) {
             f.trap(i.op == op_brk ? trap::breakpoint : trap::undefined, u64(i.value));
         return outcome::translated;
     case layout_hints:                                   // the signing ones with registers of their own too: integer.cpp
-        if (i.op == op_xpaclri) {
-            Value *link = f.x(30), *bit = f.ir.CreateICmpNE(f.ir.CreateAnd(link, f.number(64, u64{1} << 55)), f.number(64, 0));
-            const u64 field = 0x7Full << 48;
-            f.set_x(30, f.ir.CreateSelect(bit, f.ir.CreateOr(link, f.number(64, field)), f.ir.CreateAnd(link, f.number(64, ~field))));
-        }
+        if (i.op == op_xpaclri)
+            f.set_x(30, f.without_signature(f.x(30)));
         return outcome::translated;
     case layout_barriers:
         switch (i.op) {

@@ -123,20 +123,12 @@ static Value *swapped(frame &f, Value *v, u32 within) {  // the bytes of each pa
     return f.ir.CreateOr(f.ir.CreateShl(f.ir.CreateAnd(v, f.number(bits, low)), 8), f.ir.CreateAnd(f.ir.CreateLShr(v, 8), f.number(bits, low)));
 }
 
-// The signature lies in bits 54 to 48, and what is to be there is bit 55 (ARM D8.10, with 48 bits of address and an ignored top
-// byte: arm64 Linux). Darwin's, with 47 bits and for code the top byte too, belongs to the reader of its programs.
-static Value *without_signature(frame &f, Value *v) {
-    const u64 field = 0x7Full << 48;
-    Value *high = f.ir.CreateICmpNE(f.ir.CreateAnd(v, f.number(64, u64{1} << 55)), f.number(64, 0));
-    return f.ir.CreateSelect(high, f.ir.CreateOr(v, f.number(64, field)), f.ir.CreateAnd(v, f.number(64, ~field)));
-}
-
 static void one_source(frame &f, const insn &i) {
     Value *a = f.x(i.rn, i.size), *v;
     switch (i.op) {
     case op_sign: return;
     case op_xpaci:
-    case op_xpacd: v = without_signature(f, f.x(i.rd)); break;
+    case op_xpacd: v = f.without_signature(f.x(i.rd)); break;
     case op_rbit: v = f.ir.CreateUnaryIntrinsic(llvm::Intrinsic::bitreverse, a); break;
     case op_rev16: v = swapped(f, a, 16); break;
     case op_rev32: v = swapped(f, a, 32); break;

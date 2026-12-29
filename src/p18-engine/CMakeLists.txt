@@ -87,6 +87,9 @@ constexpr unsigned char engine_version[32] = {@version@};
   file(GLOB runtimes CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/jit/*.cpp)
   list(APPEND runtimes ${CMAKE_CURRENT_SOURCE_DIR}/decode/decode.cpp)
   p18_bitcode(runtime "" ${runtimes} ${CMAKE_CURRENT_SOURCE_DIR}/cache/open.cpp ${CMAKE_CURRENT_SOURCE_DIR}/cache/sha256.cpp)
+  # The one for arm64 programs: arm64-runtime-big.o, arm64-runtime-little.o
+  p18_bitcode(arm64-runtime "" ${CMAKE_CURRENT_SOURCE_DIR}/arm64/program.cpp ${CMAKE_CURRENT_SOURCE_DIR}/runtime/image.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/linux.cpp ${CMAKE_CURRENT_SOURCE_DIR}/runtime/message.cpp)
   find_program(P18_LINKER NAMES powerpc64-linux-gnu-ld powerpc64le-linux-gnu-ld DOC "GNU ld with elf64ppc and elf64lppc")
   file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/program.h base REGEX "engine_base = 0x")
   string(REGEX REPLACE ".*engine_base = (0x[0-9A-Fa-f]+).*" "\\1" base "${base}")
@@ -97,12 +100,15 @@ constexpr unsigned char engine_version[32] = {@version@};
       set(triple powerpc64le-linux-gnu)
       set(emulation elf64lppc)
     endif()
-    set(part ${CMAKE_CURRENT_BINARY_DIR}/runtime-${order})
-    add_custom_command(OUTPUT ${part}.o VERBATIM DEPENDS ${part}.bc ${CMAKE_CURRENT_BINARY_DIR}/routines-${order}.bc
-      COMMAND ${LLVM_TOOLS_BINARY_DIR}/llvm-link -only-needed ${part}.bc ${CMAKE_CURRENT_BINARY_DIR}/routines-${order}.bc -o ${part}.whole.bc
-      COMMAND ${LLVM_TOOLS_BINARY_DIR}/clang++ --target=${triple} -mcpu=pwr8 -O2 -Wall -Wextra -c ${part}.whole.bc -o ${part}.o)
-    add_custom_target(runtime-object-${order} ALL DEPENDS ${part}.o)
-    add_dependencies(runtime-object-${order} runtime-${order} routines-${order})
+    foreach(prefix arm64- "")                         # the last one, x86-64's, stays in `part` for p18-run
+      set(part ${CMAKE_CURRENT_BINARY_DIR}/${prefix}runtime-${order})
+      set(own ${CMAKE_CURRENT_BINARY_DIR}/${prefix}routines-${order}.bc)
+      add_custom_command(OUTPUT ${part}.o VERBATIM DEPENDS ${part}.bc ${own}
+        COMMAND ${LLVM_TOOLS_BINARY_DIR}/llvm-link -only-needed ${part}.bc ${own} -o ${part}.whole.bc
+        COMMAND ${LLVM_TOOLS_BINARY_DIR}/clang++ --target=${triple} -mcpu=pwr8 -O2 -Wall -Wextra -c ${part}.whole.bc -o ${part}.o)
+      add_custom_target(${prefix}runtime-object-${order} ALL DEPENDS ${part}.o)
+      add_dependencies(${prefix}runtime-object-${order} ${prefix}runtime-${order} ${prefix}routines-${order})
+    endforeach()
     if(P18_LINKER)
       set(run ${CMAKE_CURRENT_BINARY_DIR}/p18-run-${order})
       add_custom_command(OUTPUT ${run} VERBATIM DEPENDS ${part}.o
@@ -118,8 +124,9 @@ constexpr unsigned char engine_version[32] = {@version@};
   target_compile_options(p18-program PRIVATE -Wall -Wextra)
   target_link_libraries(p18-program PRIVATE p18_translate)
   target_compile_definitions(p18-program PRIVATE P18_LINKER="${P18_LINKER}" P18_ROUTINES_BIG="${CMAKE_CURRENT_BINARY_DIR}/routines-big.bc"
-    P18_ROUTINES_LITTLE="${CMAKE_CURRENT_BINARY_DIR}/routines-little.bc")
-  add_dependencies(p18-program routines-big routines-little)
+    P18_ROUTINES_LITTLE="${CMAKE_CURRENT_BINARY_DIR}/routines-little.bc" P18_ARM64_ROUTINES_BIG="${CMAKE_CURRENT_BINARY_DIR}/arm64-routines-big.bc"
+    P18_ARM64_ROUTINES_LITTLE="${CMAKE_CURRENT_BINARY_DIR}/arm64-routines-little.bc")
+  add_dependencies(p18-program routines-big routines-little arm64-routines-big arm64-routines-little)
 
   set(P18_BENCH "" CACHE PATH "where the state.h of tools/p18-engine/bench is; its adapter p18-bench is built when given")
   if(P18_BENCH)
@@ -134,6 +141,21 @@ constexpr unsigned char engine_version[32] = {@version@};
     target_link_libraries(p18_jit PUBLIC p18_translate)
     add_executable(p18-bench bench/adapter.cpp)
     set(adapters p18-bench)
+
+    # The bench of arm64 code: tools/p18-engine/arm64 beside the other
+    set(header ${P18_BENCH}/../arm64/bench.h)
+    p18_bitcode(arm64-bench "-DP18_ARM64_BENCH_H=\"${header}\"" ${CMAKE_CURRENT_SOURCE_DIR}/bench/arm64_runtime.cpp)
+    add_executable(p18-arm64-bench bench/arm64.cpp)
+    target_compile_options(p18-arm64-bench PRIVATE -Wall -Wextra)
+    target_link_libraries(p18-arm64-bench PRIVATE p18_translate)
+    add_dependencies(p18-arm64-bench arm64-routines-big arm64-routines-little arm64-bench-big arm64-bench-little)
+    target_compile_definitions(p18-arm64-bench PRIVATE P18_ARM64_BENCH_H="${header}"
+      P18_ARM64_ROUTINES_BIG="${CMAKE_CURRENT_BINARY_DIR}/arm64-routines-big.bc" P18_ARM64_ROUTINES_LITTLE="${CMAKE_CURRENT_BINARY_DIR}/arm64-routines-little.bc"
+      P18_ARM64_BENCH_BIG="${CMAKE_CURRENT_BINARY_DIR}/arm64-bench-big.bc" P18_ARM64_BENCH_LITTLE="${CMAKE_CURRENT_BINARY_DIR}/arm64-bench-little.bc")
+    add_executable(p18-arm64-cases ${P18_BENCH}/../arm64/cases.cpp)
+    target_compile_options(p18-arm64-cases PRIVATE -Wall -Wextra)
+    target_include_directories(p18-arm64-cases PRIVATE ${P18_BENCH}/../arm64 arm64)
+    target_link_libraries(p18-arm64-cases PRIVATE p18_decode)
     if(P18_PROBE)
       add_executable(p18-probe bench/adapter.cpp ${P18_PROBE})
       target_compile_definitions(p18-probe PRIVATE P18_PROBE)

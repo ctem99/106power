@@ -129,6 +129,15 @@ Value *frame::address(const insn &i, Value **written) {
     return i.index == index_post ? base : moved;
 }
 
+// The signature lies in bits 54 to 48 and is replaced by bit 55, which tells the lower half of the addresses from the upper; the top
+// byte is the program's own in the lower half and part of the signature in the upper (ARM D8.10, with 48 bits of address and the top
+// byte ignored for programs only: arm64 Linux). Darwin's, with 47 bits and for code the top byte too, belongs to the reader of its
+// programs.
+Value *frame::without_signature(Value *v) {
+    Value *upper = ir.CreateICmpNE(ir.CreateAnd(v, number(64, u64{1} << 55)), number(64, 0));
+    return ir.CreateSelect(upper, ir.CreateOr(v, number(64, 0xFFFFull << 48)), ir.CreateAnd(v, number(64, ~(0x7Full << 48))));
+}
+
 // flags
 
 Value *frame::condition(u32 n) {

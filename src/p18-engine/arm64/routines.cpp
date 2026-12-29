@@ -37,4 +37,30 @@ static u64 checksum(u64 sum, u64 number, u64 bytes, u32 polynomial) {
 extern "C" u64 p18_arm64_crc32(u64 sum, u64 number, u64 bytes) { return checksum(sum, number, bytes, 0xEDB88320); }
 extern "C" u64 p18_arm64_crc32c(u64 sum, u64 number, u64 bytes) { return checksum(sum, number, bytes, 0x82F63B78); }
 
+// A system register that a program may read and the state block has not: op0:op1:CRn:CRm:op2 of its name. The description is that of
+// the presented processor as arm64 Linux gives it to a program; the counter
+// goes at 24 MHz, as its frequency says, and is made of POWER8's time base of 512 MHz (POWER8 user manual, "Time base").
+extern "C" u64 p18_arm64_read_system(state *s, u64 reg) {
+    switch (reg) {
+    case 0xD801: return 0x9444C004;                      // CTR_EL0: lines of 64 bytes
+    case 0xD807: return 4;                               // DCZID_EL0: dc zva clears 64 bytes
+    case 0xDF00: return 24000000;                        // CNTFRQ_EL0
+    case 0xDF02:                                         // CNTVCT_EL0, CNTVCTSS_EL0
+    case 0xDF06: return __builtin_ppc_get_timebase() * 3 / 64;
+    case 0xC000: return 0x610F0000;                      // MIDR_EL1
+    case 0xC005: return 0x80000000;                      // MPIDR_EL1
+    case 0xC006: return 0;                               // REVIDR_EL1
+    case 0xC020: return 0x0001000000110011;              // ID_AA64PFR0_EL1
+    case 0xC028: return 6;                               // ID_AA64DFR0_EL1
+    case 0xC030: return 0x0021100110212120;              // ID_AA64ISAR0_EL1
+    case 0xC031: return 0x0001100211002;                 // ID_AA64ISAR1_EL1
+    case 0xC038: return 0x111FF000000;                   // ID_AA64MMFR0_EL1
+    case 0xC03A: return 0x100000000;                     // ID_AA64MMFR2_EL1
+    default:
+        if ((reg & ~0x7Full) == 0xC000)                  // the others of the description read as 0
+            return 0;
+        p18_drop_stack(reinterpret_cast<p18::state *>(s), p18_arm64_trap(s, u64(trap::undefined), 0));
+    }
+}
+
 }  // namespace p18::arm64
