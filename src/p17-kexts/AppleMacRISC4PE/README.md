@@ -25,6 +25,7 @@ The kext keeps the identifier of Apple's kext and replaces it in the driver pack
 | `patches/0004` | The power parent of a device is its nearest provider in the power plane. Without this a USB controller stays suspended when its hub needs power |
 | `patches/0005` | Built for ppc64, `MacRISC4CPU` starts the thread of every processor node and signals it through its interrupt presenter |
 | `patches/0006` | A processor that the kernel stops goes back to the firmware and can be started again |
+| `patches/0007` | `MacRISC4CPU` counts only the nodes below `/cpus` that have a PIR; the node of the processors' features is none |
 | `Info.plist` | Property list of the kext, version 2.0.4d106. The project file of the tag holds only parts of it |
 
 The head of each patch names the removed parts and the lines of xnu or skiboot on which the change rests.

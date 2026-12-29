@@ -1,0 +1,523 @@
+Every place that asked for a POWER8 asks for the property it is about; pfPower8 and pfByteOrders are gone.
+prHypervisor: PIR, chips and cores, the start and end of a thread, the time bases, the lists of memory.  prTlbieMany: tlbie without a
+lock.  prDcbz128: the pages with a dcbz of 32 bytes.  prHID: HID0 to HID5 and the SCOM registers, with them the machine checks of a
+970 and the emptying of its caches by hand.  prIOHole: devices at 2 to 4 GiB, reached by HID4.  prNap: the nap instruction.
+prByteOrders: MSR[LE] of a program.  A processor with neither nap nor HIDs is not told that it can nap (2201).
+
+A POWER8 and a 970 do what they did.  ml_probe_read_64 loses a branch that nothing reached.
+
+--- a/osfmk/chud/ppc/chud_cpu_ppc.c
++++ b/osfmk/chud/ppc/chud_cpu_ppc.c
+@@ -296,7 +296,7 @@ kern_return_t chudxnu_set_shadowed_spr64(int cpu, int spr, uint64_t val)
+     per_proc = PerProcTable[cpu].ppe_vaddr;
+     target_cpu_subtype = per_proc->cpu_subtype;
+ 
+-    if(per_proc->pf.Available & pfPower8) { // the HIDs of a POWER8 are firmware's, it goes by the subtype of a 970
++    if(!(per_proc->pf.pfProperties & prHID)) { // these HIDs are firmware's, it goes by the subtype of a 970
+         retval = KERN_FAILURE;
+     }
+     else if(spr==chud_970_hid0) {
+@@ -1031,7 +1031,7 @@ kern_return_t chudxnu_write_spr64(int cpu, int spr, uint64_t val)
+         if(spr==chud_ppc64_ctrl) { retval = mtspr64(chud_ppc64_ctrl, val_p); break; }
+         
+         /* Implementation Specific SPRs */
+-        if((PerProcTable[0].ppe_vaddr->pf.Available & pfPower8) && // the HIDs of a POWER8 are firmware's, it goes by the subtype of a 970
++        if(!(PerProcTable[0].ppe_vaddr->pf.pfProperties & prHID) && // these HIDs are firmware's, it goes by the subtype of a 970
+            (spr==chud_970_hid0 || spr==chud_970_hid1 || spr==chud_970_hid4 || spr==chud_970_hid5)) {
+             retval = KERN_FAILURE;
+             break;
+--- a/osfmk/ppc/Diagnostics.c
++++ b/osfmk/ppc/Diagnostics.c
+@@ -311,7 +311,7 @@ int diagCall(struct savearea *save) {
+  */
+ 		case dgmck:
+ 			if(!(PerProcTable[0].ppe_vaddr->pf.Available & pf64Bit)) return 0;	/* Leave if not correct machine */
+-			if(PerProcTable[0].ppe_vaddr->pf.Available & pfPower8) return 0;	/* HID1 and HID4 inject nothing on a POWER8 */
++			if(!(PerProcTable[0].ppe_vaddr->pf.pfProperties & prHID)) return 0;	/* HID1 and HID4 inject nothing */
+ 
+ 			fwEmMck(save->save_r4, save->save_r5, save->save_r6, save->save_r7, save->save_r8, save->save_r9);	/* Start injecting */ 
+ 
+--- a/osfmk/ppc/bcopy.s
++++ b/osfmk/ppc/bcopy.s
+@@ -209,7 +209,9 @@ bcopy_phys64:									; r9 = MSR with DP, VEC, and FP off
+ 			cmpldi	cr7,r10,1					; Is sink in I/O memory?
+             mtmsrd	r9							; turn data translation off
+             isync								; wait for it to happen
+-			bt++	pfPower8b,bcopy_phys_bank	; A POWER8 has no I/O hole (and no HID4), ask the banks of memory...
++			ld		r8,lgProperties(0)			; Get what the processor has
++			mtcrf	0x40,r8						; Move prIOHole to cr1
++			bf++	prIOHoleb,bcopy_phys_bank	; There is no I/O hole (and no HID4), ask the banks of memory...
+ 			cror	cr7_eq,cr0_eq,cr7_eq		; See if either source or sink is in I/O area
+             beq--   cr7,io_space_real_mode_copy ; an operand is in I/O space
+             
+--- a/osfmk/ppc/cache.s
++++ b/osfmk/ppc/cache.s
+@@ -201,7 +201,9 @@ cache_op_join:								// here with r3=addr, r4=count, r5=phys flag, r0=bits
+        
+         srdi	r12,r3,31					// Slide bit 32 to bit 63
+         cmpldi	r12,1						// Are we in the I/O mapped area?
+-        crandc	cr0_eq,cr0_eq,pfPower8b		// Not on a POWER8, that has memory there
++        ld		r12,lgProperties(0)			// Get what the processor has
++        mtcrf	0x40,r12					// Move prIOHole to CR1
++        crand	cr0_eq,cr0_eq,prIOHoleb		// Without an I/O hole there is memory
+         beqlr--								// No cache ops allowed here...
+         
+ cache_op_not64:
+@@ -278,7 +280,9 @@ _dcache_incoherent_io_store64:
+        
+         srdi	r12,r3,31					// Slide bit 32 to bit 63
+         cmpldi	r12,1						// Are we in the I/O mapped area?
+-        crandc	cr0_eq,cr0_eq,pfPower8b		// Not on a POWER8, that has memory there
++        ld		r12,lgProperties(0)			// Get what the processor has
++        mtcrf	0x40,r12					// Move prIOHole to CR1
++        crand	cr0_eq,cr0_eq,prIOHoleb		// Without an I/O hole there is memory
+         beqlr--								// No cache ops allowed here...
+         
+ cache_ios_not64:
+@@ -334,7 +338,9 @@ _dcache_incoherent_io_flush64:
+        
+         srdi	r12,r3,31					// Slide bit 32 to bit 63
+         cmpldi	r12,1						// Are we in the I/O mapped area?
+-        crandc	cr0_eq,cr0_eq,pfPower8b		// Not on a POWER8, that has memory there
++        ld		r12,lgProperties(0)			// Get what the processor has
++        mtcrf	0x40,r12					// Move prIOHole to CR1
++        crand	cr0_eq,cr0_eq,prIOHoleb		// Without an I/O hole there is memory
+         beqlr--								// No cache ops allowed here...
+         
+ cache_iof_not64:
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -161,10 +161,10 @@ cpu_init(
+ 	proc_info = getPerProc();
+ 
+ 	/*
+-	 * Restore the TBR.  A POWER8's threads share the one of their core, which has gone on while this thread was stopped:
++	 * Restore the TBR.  With OPAL below, the threads of a core share one, which has gone on while this thread was stopped:
+ 	 * a write would set the others back too, and breaks the step the firmware has brought all cores into.
+ 	 */
+-	if (!(proc_info->pf.Available & pfPower8)
++	if (!(proc_info->pf.pfProperties & prHypervisor)
+ 	    && (proc_info->save_tbu != 0 || proc_info->save_tbl != 0)) {
+ 		mttb(0);
+ 		mttbu(proc_info->save_tbu);
+@@ -219,9 +219,9 @@ cpu_machine_init(
+ 
+ 		// hibernate_machine_init() could take minutes and we don't want timeouts
+ 		// to fire as soon as scheduling starts. Reset timebase so it appears
+-		// no time has elapsed, as it would for regular sleep. Not a POWER8's,
+-		// which belongs to all threads of the core.
+-		if (!(proc_info->pf.Available & pfPower8)) {
++		// no time has elapsed, as it would for regular sleep. Not one that
++		// belongs to all threads of the core.
++		if (!(proc_info->pf.pfProperties & prHypervisor)) {
+ 			mttb(0);
+ 			mttbu(tbu);
+ 			mttb(tbl);
+@@ -233,7 +233,7 @@ cpu_machine_init(
+ 		while (!((mproc_info->cpu_flags) & SignalReady)) 
+ 			continue;
+ 		cpu_wait_end();
+-		if (!(proc_info->pf.Available & pfPower8))		/* Firmware has a POWER8's in step */
++		if (!(proc_info->pf.pfProperties & prHypervisor))	/* OPAL has them in step */
+ 			cpu_sync_timebase();
+ 		else
+ 			etimer_resync_deadlines();
+@@ -414,7 +414,7 @@ cpu_table_make(
+ 	if (cpu_tree.pirs) {
+ 		cpu_pir_map = map;
+ 		cpu_pir_count = cpu_tree.pirs;
+-		if (BootProcInfo.pf.Available & pfPower8)
++		if (BootProcInfo.pf.pfProperties & prHypervisor)
+ 			__asm__ volatile("mfspr %0,1023" : "=r" (BootProcInfo.ppPIR));
+ 		else
+ 			BootProcInfo.ppPIR = cpu_tree_running();
+@@ -501,7 +501,7 @@ cpu_enter_sets(
+ 	struct per_proc_info	*pp;
+ 	unsigned int			pir, chip = PIR_CHIP(proc_info->ppPIR);
+ 
+-	if (!(proc_info->pf.Available & pfPower8)) {
++	if (!(proc_info->pf.pfProperties & prHypervisor)) {
+ 		processor_init(processor, proc_info->cpu_number, processor_pset(master_processor));
+ 		return;
+ 	}
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -72,8 +72,6 @@ struct procFeatures {
+ #define pfCanNapb	5
+ #define pfCanDoze	0x02000000
+ #define pfCanDozeb	6
+-#define pfByteOrders	0x00800000	/* MSR[LE] is there: a program runs big-endian or little-endian */
+-#define pfByteOrdersb	8
+ #define pfSlowNap	0x00400000
+ #define pfSlowNapb	9
+ #define pfNoMuMMCK	0x00200000
+@@ -102,8 +100,6 @@ struct procFeatures {
+ #define pfL3pdetb	22
+ #define	pf128Byte	0x00000080
+ #define	pf128Byteb	24
+-#define	pfPower8	0x00000040	/* POWER8: no HID register is written */
+-#define	pfPower8b	25
+ #define	pf32Byte	0x00000020
+ #define	pf32Byteb	26
+ #define	pf64Bit		0x00000010
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -283,10 +283,6 @@ int main(int argc, char *argv[])
+ 	DECLARE("pfL3pdetb",			pfL3pdetb);
+     DECLARE("pf128Byte",			pf128Byte);
+     DECLARE("pf128Byteb",			pf128Byteb);
+-    DECLARE("pfPower8",				pfPower8);
+-    DECLARE("pfPower8b",			pfPower8b);
+-    DECLARE("pfByteOrders",			pfByteOrders);
+-    DECLARE("pfByteOrdersb",		pfByteOrdersb);
+     DECLARE("OPAL_RETURN_CPU",		OPAL_RETURN_CPU);
+     DECLARE("pf32Byte",				pf32Byte);
+     DECLARE("pf32Byteb",			pf32Byteb);
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -1153,7 +1153,9 @@ hrmSplit64:	srdi	r9,r21,5					; Convert PTEG to PCA entry
+ 			
+ 			std		r5,0(r26)					; Invalidate the PTE
+ 
+-			bf--	pfPower8b,hrmPtlb970		; Older machines let one processor at a time do this...
++			ld		r2,lgProperties(0)			; Get what the processor has
++			rlwinm.	r2,r2,0,prTlbieManyb,prTlbieManyb	; May many do this at a time?
++			beq--	hrmPtlb970					; No, one after another...
+ 			mfspr	r2,lpidr					; Name the partition we are in
+ 			rldicr	r23,r23,0,51				; RB is VA 14:65 and zeros for a 4 KB page in a 256 MB segment
+ 			ptesync								; The PTE must be seen invalid before the tlbie
+@@ -1401,8 +1403,10 @@ hrmBNone64:	eieio								; Make sure all updates come first
+ 			ld		r27,mpVAddr(r31)			; Get the base vaddr
+ 			li		r7,tlbieLock				; Get the TLBIE lock
+ 			or		r5,r5,r6					; Get number of TLBIEs needed
+-			bf--	pfPower8b,hrmBTLBlcl		; Older machines need no more than that...
+-			mr		r5,r25						; A POWER8 has more TLB entries and a tlbie names one page: do all pages
++			ld		r2,lgProperties(0)			; Get what the processor has
++			rlwinm.	r2,r2,0,prTlbieManyb,prTlbieManyb	; May many do this at a time?
++			beq--	hrmBTLBlcl					; No, and such a machine needs no more than that...
++			mr		r5,r25						; The others have more TLB entries and a tlbie names one page: do all pages
+ 			b		hrmBTLBp8					; Its processors need no lock for it
+ 			
+ hrmBTLBlcl:	lwarx	r2,0,r7						; Get the TLBIE lock
+@@ -4816,7 +4820,9 @@ hpfNipBMx:	std		r6,0(r19)					; Set the invalid PTE
+ 			
+ 			sldi	r12,r6,16					; Move AVPN to EA position
+ 			sldi	r11,r11,5					; Move this to the page position
+-			bt++	pfPower8b,hpfTLBp8			; A POWER8 needs no lock for this...
++			ld		r0,lgProperties(0)			; Get what the processor has
++			rlwinm.	r0,r0,0,prTlbieManyb,prTlbieManyb	; May many do this at a time?
++			bne++	hpfTLBp8					; Yes, that needs no lock...
+ 			sync								; Make sure the invalid is stored
+ 			
+ hpfTLBIE64:	lwarx	r0,0,r9						; Get the TLBIE lock 
+@@ -4857,7 +4863,9 @@ hpfTLBdn:
+ 			
+ 			ptesync								; Make sure of it all
+ 			xor		r7,r7,r2					; Compute original segment
+-			bt++	pfPower8b,hpfTLBnl			; There was no lock...
++			ld		r2,lgProperties(0)			; Get what the processor has
++			rlwinm.	r2,r2,0,prTlbieManyb,prTlbieManyb	; May many do this at a time?
++			bne++	hpfTLBnl					; Yes, there was no lock...
+ 			stw		r0,tlbieLock(0)				; Clear the tlbie lock
+ 
+ hpfTLBnl:
+@@ -8591,7 +8599,9 @@ mapInvPte64:
+ 			rldicr	r2,r4,16,35					; Shift the AVPN over to match VPN
+ 			rldimi	r2,r5,0,36					; Cram in the page portion of the EA
+ 
+-			bf--	pfPower8b,mITLB970			; Older machines let one processor at a time do this...
++			ld		r10,lgProperties(0)			; Get what the processor has
++			rlwinm.	r10,r10,0,prTlbieManyb,prTlbieManyb	; May many do this at a time?
++			beq--	mITLB970					; No, one after another...
+ 			mfspr	r10,lpidr					; The partition is named by a register
+ 			rldicr	r2,r2,0,51					; The page, and what says that it is one of 4 KB in 256 MB
+ 			ptesync								; The invalid PTE has to be seen first
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -157,15 +157,14 @@ LEXT(extPatchMCK)									; This is patched to a nop for 64-bit
+ 			b		h200aaa							; Skip 64-bit code... 
+ 
+ ;
+-;			Fall through here for 970 MCKs.  A POWER8 only passes it on: it flushes and reloads its caches and ERATs itself after an
++;			Fall through here for 970 MCKs.  A processor whose HIDs are not ours only passes it on: a POWER8 flushes and reloads its caches and ERATs itself after an
+ ;			error in them, and its HID4 has no flash invalidate.
+ ;
+ 
+ 			mfcr	r13								; Save the CR
+-			mfsprg	r11,0							; Get the per_proc
+-			lwz		r11,pfAvailable(r11)			; Get the feature flags
+-			mtcrf	0x02,r11						; Put the one we need in the CR
+-			bt		pfPower8b,notDCache				; POWER8, restore the CR and join common...
++			ld		r11,lgProperties(0)				; Get what the processor has
++			mtcrf	0x40,r11						; Put the one we need in the CR
++			bf		prHIDb,notDCache				; HID4 is not ours, restore the CR and join common...
+ 			mtcrf	255,r13							; Restore CRs
+ 
+ 			li		r11,1							; ?
+@@ -1823,16 +1822,14 @@ xcp32xit:	mr		r14,r11							; Save the interrupt code across the call
+ 
+ ;
+ ;
+-;			A POWER8 comes here from its reset vector when something ends the nap of machine_idle.  Nothing was interrupted.
++;			We come here from the reset vector when something ends the nap of machine_idle.  Nothing was interrupted.
+ ;			R11 has the CR for the way back.  The stack pointer and the MSR to go on with are in hsprg1 and hsprg0, which nap keeps.
+ ;
+ 
+ 			.align	5
+ 
+-rxNapEnd:	lis		r13,hi16(EXT(BootProcInfo))		; We may have no per_proc yet, so ask the first processor's
+-			ori		r13,r13,lo16(EXT(BootProcInfo))	; Low part of it
+-			lwz		r13,pfAvailable(r13)			; Get the features, the same on all processors
+-			rlwinm.	r13,r13,0,pfPower8b,pfPower8b	; Is it a POWER8?
++rxNapEnd:	ld		r13,lgProperties(0)				; Get what the processor has: we may have no per_proc yet
++			rlwinm.	r13,r13,0,prNapb,prNapb			; Has it the nap instruction?
+ 			beq--	rxNoNap							; No, a 970 only sleeps this way, treat it as any reset...
+ 
+ 			mfsprg	r12,0							; Get the per_proc
+@@ -1895,7 +1892,7 @@ extEntry64:	mfsprg  r13,0							; Load per_proc
+ 			dcbz128	r1,r13							; Blow away the line
+ 			sldi	r3,r3,32						; Position it
+ 			.globl	EXT(extPatchP8Nap)
+-LEXT(extPatchP8Nap)									; This is patched to li r1,0 for POWER8, whose HID0 has no nap or doze
++LEXT(extPatchP8Nap)									; This is patched to li r1,0 where HID0 has no nap or doze
+ 			mfspr	r1,hid0							; Get HID0
+ 			andc	r3,r1,r3						; Clear nap and doze
+ 			xor		r11,r11,r4						; Transform 970 rupt code to standard keeping FAM bit
+@@ -1934,7 +1931,7 @@ eEnoFAM:	lwz		r1,pfAvailable(r2)				; Get the CPU features flags
+ ;			CR5 is free until the trace.
+ ;
+ 			.globl	EXT(extPatchP8Entry)
+-LEXT(extPatchP8Entry)								; This is patched to a no-op for POWER8
++LEXT(extPatchP8Entry)								; This is patched to a no-op for prThreadRegs
+ 			b		eEnoP8							; There is no such register...
+ 
+ 			mfspr	r8,ppr							; Get the priority we came with
+@@ -2677,7 +2674,9 @@ mck64:
+ 			lwz		r21,savedsisr(r13)				; We might need this in a bit
+ 			ld		r22,savedar(r13)				; We might need this in a bit
+ 
+-			bt		pfPower8b,mckDUE				; The FIRs and codes below are a 970's, on POWER8 only see if a probe failed...
++			ld		r8,lgProperties(0)				; Get what the processor has
++			rlwinm.	r8,r8,0,prHIDb,prHIDb			; Are its SCOM registers ours?
++			beq		mckDUE							; No, the FIRs and codes below are a 970's, only see if a probe failed...
+ 
+ 			lis		r8,AsyMCKSrc					; Get the Async MCK Source register address
+ 			mfsprg	r19,2							; Get the feature flags
+@@ -3810,7 +3809,7 @@ noPerfMonRestore64:
+ 			mfsprg	r30,0							; Get per_proc
+ 
+ 			.globl	EXT(extPatchP8Exit)
+-LEXT(extPatchP8Exit)								; This is patched to a no-op for POWER8
++LEXT(extPatchP8Exit)								; This is patched to a no-op for prThreadRegs
+ 			b		eExnoP8							; There is no such register...
+ 
+ 			ld		r28,saveamr(r31)				; Get the keys to close
+@@ -3833,7 +3832,7 @@ eExnoP8:
+ 			mtspr	hsprg0,r28						; Save R30 for later
+ 			ld		r28,saveppr(r31)				; Get the priority to go back to
+ 			.globl	EXT(extPatchP8Ppr)
+-LEXT(extPatchP8Ppr)									; This is patched to mtspr ppr,r28 for POWER8
++LEXT(extPatchP8Ppr)									; This is patched to mtspr ppr,r28 for prThreadRegs
+ 			nop										; There is no such register
+ 			ld		r28,saver28(r31)				; Restore R28			
+ 			mtsprg	3,r29							; Save R31 for later
+--- a/osfmk/ppc/machine_routines.c
++++ b/osfmk/ppc/machine_routines.c
+@@ -426,7 +426,7 @@ processor_register(
+ 
+ 	proc_info->cpu_id = in_processor_info->cpu_id;
+ 	proc_info->start_paddr = in_processor_info->start_paddr;
+-	if (proc_info->pf.Available & pfPower8)				/* Firmware starts each thread where we say, there is no shared reset vector */
++	if (proc_info->pf.pfProperties & prHypervisor)		/* Firmware starts each thread where we say, there is no shared reset vector */
+ 		proc_info->start_paddr = (vm_offset_t)_start_thread;
+ 	if(in_processor_info->time_base_enable !=  (void(*)(cpu_id_t, boolean_t ))NULL)
+ 		proc_info->time_base_enable = in_processor_info->time_base_enable;
+@@ -718,12 +718,9 @@ ml_cpu_get_info(ml_cpu_info_t *ml_cpu_info)
+     ml_cpu_info->l2_settings = 0;
+     ml_cpu_info->l2_cache_size = 0xFFFFFFFF;
+   }
+-  if (proc_info->pf.Available & pfL3) {
++  if (proc_info->pf.l3Size) {	/* The start fills it in where there is one */
+     ml_cpu_info->l3_settings = proc_info->pf.l3cr;
+     ml_cpu_info->l3_cache_size = proc_info->pf.l3Size;
+-  } else if (proc_info->pf.Available & pfPower8) {
+-    ml_cpu_info->l3_settings = 0x80000000;	/* On; like the L2 it has no register that says so */
+-    ml_cpu_info->l3_cache_size = 8 * 1024 * 1024;	/* The core's own part */
+   } else {
+     ml_cpu_info->l3_settings = 0;
+     ml_cpu_info->l3_cache_size = 0xFFFFFFFF;
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -309,8 +309,9 @@ mpr64bit:	andi.	r0,r3,3							; Check if we are on a word boundary
+ 			mtmsrd	r10								; Translation and EE off, 64-bit on
+ 			isync			
+ 			
+-			mtcrf	0x02,r9							; Get the feature flags
+-			bf--	pfPower8b,mprHID4				; Not a POWER8, inhibit caching by HID4...
++			ld		r9,lgProperties(0)				; Get what the processor has
++			mtcrf	0x40,r9							; Move prIOHole to cr1
++			bt--	prIOHoleb,mprHID4				; There is an I/O hole, inhibit caching by HID4...
+ 
+ 			mflr	r11								; Save the return
+ 			srdi	r7,r3,12						; Get the page number
+@@ -340,8 +341,6 @@ mprGot:		eieio									; Make sure of ordering again
+ 
+ mprHID4:	sldi	r0,r0,32+8						; Get the right bit to inhibit caching
+ 
+-			rlwinm.	r9,r9,0,pfPower8b,pfPower8b	; A POWER8 has no HID4 to set for this
+-			bne--	mprP8							; Take the plain load...
+ 			mfspr	r8,hid4							; Get HID4
+ 			or		r2,r8,r0						; Set bit to make real accesses cache-inhibited
+ 			sync									; Sync up
+@@ -378,17 +377,6 @@ mprHID4:	sldi	r0,r0,32+8						; Get the right bit to inhibit caching
+ 			li		r3,1							; Indicate success
+ 			blr										; Leave...
+ 
+-mprP8:		eieio							; Make sure of all previous accesses
+-			sync
+-			lwz		r11,0(r3)						; Get it
+-			sync
+-			isync
+-			mtmsrd	r12								; Restore entry MSR
+-			isync
+-			stw		r11,0(r4)						; Pass back the result
+-			li		r3,1							; Indicate success
+-			blr										; Leave...
+-
+ mprFail:	li		r3,0							; Set failure
+ 			blr										; Leave...
+ 
+@@ -665,6 +653,8 @@ rdwrpre:	mfsprg	r12,2							; Get feature flags
+ 			mfmsr	r10								; Save the MSR 
+ 			ori		r8,r8,lo16(MASK(MSR_FP))		; Add the FP flag
+ 			mtcrf	0x02,r12						; move pf64Bit
++			ld		r12,lgProperties(0)				; Get what the processor has
++			mtcrf	0x40,r12						; Move prIOHole to cr1, rdwrpost asks for it too
+ 			crclr	cr5_eq							; Assume ordinary loads and stores will do
+ 			andc	r10,r10,r8						; Clear VEC and FP
+ 			ori		r9,r8,lo16(MASK(MSR_EE)|MASK(MSR_IR)|MASK(MSR_DR))		; Drop EE, DR, and IR
+@@ -680,7 +670,7 @@ rdwrpre:	mfsprg	r12,2							; Get feature flags
+ 
+ 			sldi	r0,r2,32+8						; Get the right bit to turn off caching
+ 			
+-			bt++	pfPower8b,rdwrbank				; A POWER8 has no I/O hole, ask the banks of memory...
++			bf++	prIOHoleb,rdwrbank				; There is no I/O hole, ask the banks of memory...
+ 			
+ 			bnelr++	cr7								; We are not in the I/O area, all ready...
+ 			b		rdwrhid4						; Inhibit caching by HID4...
+@@ -727,7 +717,7 @@ rdwrpost:	mtlr	r11								; Restore the return
+ rdwrpost64:	bne++	cr7,rdwrpcok					; Skip enabling real mode caching if we did not change it...
+ 
+ 			sync									; Sync up
+-			bt++	pfPower8b,rdwrpcok				; HID4 was not touched on a POWER8...
++			bf++	prIOHoleb,rdwrpcok				; HID4 was not touched without an I/O hole...
+ 			mtspr	hid4,r8							; Make real accesses not cache-inhibited
+ 			isync									; Toss prefetches
+ 
+@@ -897,7 +887,9 @@ clearpipe:
+ 			bne-	clearpipe
+ 			isync
+ 
+-minovec:	bt--	pfPower8b,miPower8				; POWER8 has an instruction for it...
++minovec:	ld		r7,lgProperties(0)				; Get what the processor has
++			rlwinm.	r7,r7,0,prNapb,prNapb			; Has it an instruction for it?
++			bne--	miPower8						; Yes...
+ 			rlwinm.	r7,r11,0,pfNoL2PFNapb,pfNoL2PFNapb	; Turn off L2 Prefetch before nap?
+ 			beq++	miL2PFok
+ 
+@@ -1193,7 +1185,9 @@ deadsleep:	addi	r3,r3,1							; Make analyzer happy
+ 			isync
+ 
+ mpsL2PFok:
+-			bt		pfPower8b,mpsToFirmware			; A thread of a POWER8 goes back to where it came from
++			ld		r9,lgProperties(0)				; Get what the processor has
++			mtcrf	0xC0,r9							; Move prHypervisor to cr0, prHID to cr1
++			bt		prHypervisorb,mpsToFirmware		; A thread that OPAL started goes back to where it came from
+ mpsNoFirmware:
+ 			bt++	pf64Bitb,mpsPF64bit				; PM bits are shifted on 64bit systems.
+ 
+@@ -1243,7 +1237,7 @@ mpsNoMSRx:
+ 
+ 			ori		r3,r5,lo16(MASK(MSR_EE))		; Flip on EE
+ 			sync
+-			bt		pfPower8b,mpsNoHID				; POWER8 has no sleep in HID0, it waits below for its reset
++			bf		prHIDb,mpsNoHID					; There is no sleep in HID0, it waits below for its reset
+ 			mtspr	hid0,r4							; Set up the HID to sleep
+ 			mfspr	r4,hid0							; Yes, this is silly, keep it here
+ 			mfspr	r4,hid0							; Yes, this is a duplicate, keep it here
+@@ -1367,12 +1361,14 @@ LEXT(cacheInit)
+ 			rlwinm	r5,r7,0,MSR_DR_BIT+1,MSR_IR_BIT-1	; Turn off translation		
+ 			rlwinm	r5,r5,0,MSR_EE_BIT+1,MSR_EE_BIT-1	; Turn off interruptions
+ 			mtcrf	0x87,r11						; Get the feature flags
++			ld		r8,lgProperties(0)				; Get what the processor has
++			mtcrf	0x40,r8							; Move prHID to cr1, where it stays
+ 			lis		r10,hi16(dozem|napm|sleepm|dpmm)	; Mask of power management bits
+ 			bf--	pf64Bitb,cIniNSF1				; Skip if 32-bit...
+ 			
+ 			sldi	r10,r10,32						; Position the masks
+ 
+-cIniNSF1:	bt--	pfPower8b,ciNoHID				; No power bits in the HID0 of a POWER8...
++cIniNSF1:	bf--	prHIDb,ciNoHID					; HID0 and its power bits are not ours...
+ 			andc	r4,r9,r10						; Clean up the old power bits		
+ 			mtspr	hid0,r4							; Set up the HID
+ 			mfspr	r4,hid0							; Yes, this is silly, keep it here
+@@ -1399,7 +1395,7 @@ ciNoMSRx:
+ 			dssall									; Stop streams
+ 			sync
+ 
+-cinoDSS:	bt++	pfPower8b,cin64					; A POWER8 empties its TLB below, by itself and without the lock...
++cinoDSS:	bf++	prHIDb,cin64					; One whose HIDs are not ours empties its TLB below, by itself and without the lock...
+ 
+ 			li		r5,tlbieLock					; Get the TLBIE lock
+ 			li		r0,128							; Get number of TLB entries
+@@ -1810,7 +1806,7 @@ cinoexit:	mtspr	hid0,r9							; Turn off the invalidate (needed for some older m
+ 			.align	5
+ 			
+ cin64:		
+-			bf++	pfPower8b,cin970				; Not a POWER8, go do it by hand...
++			bt++	prHIDb,cin970					; The HIDs are ours, go do it by hand...
+ 
+ ;
+ ;			POWER8: the L1 D-cache is store-through, the L2 holds all of both L1s and keeps them coherent, itself being coherent
+--- a/osfmk/ppc/memory_handover.c
++++ b/osfmk/ppc/memory_handover.c
+@@ -93,7 +93,7 @@ memory_handover(struct memory_list *banks, struct memory_list *in_use)
+ {
+ 	DTEntry	node;
+ 
+-	if (!(BootProcInfo.pf.Available & pfPower8))
++	if (!(BootProcInfo.pf.pfProperties & prHypervisor))
+ 		return memory_of_boot_args(banks, in_use);
+ 	return DTLookupEntry(NULL, "/chosen/powernv,memory", &node) == kSuccess
+ 		&& memory_list_find(node, "banks", banks) && memory_list_find(node, "ranges-in-use", in_use);
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -612,7 +612,7 @@ void pmap_fetch_init(void) {								/* When the kernel can allocate, before the
+ 	unsigned int	i;
+ 	vm_size_t		size;
+ 	
+-	if(!(BootProcInfo.pf.Available & pfPower8)) return;	/* dcbz clears 32 bytes when it is told to */
++	if(!(BootProcInfo.pf.pfProperties & prDcbz128)) return;	/* dcbz clears 32 bytes when it is told to */
+ 	
+ 	simple_lock_init(&pmap_twin_lock, 0);
+ 	size = round_page(pmap_mem_regions_count * sizeof(uint32_t *));
+@@ -1305,7 +1305,7 @@ pmap_remove_ptes(
+ 	addr64_t		va;
+ 
+ 	if (pmap == PMAP_NULL) return;					/* Leave if software pmap */
+-	if (!(PerProcTable[0].ppe_vaddr->pf.Available & pfPower8)) return;	/* Not on this one */
++	if (!(PerProcTable[0].ppe_vaddr->pf.pfProperties & prTlbieMany)) return;	/* Not on this one */
+ 	if (pmap->pmapFlags & pmapVMgsaa) return;		/* The mappings of a shadow assist guest are elsewhere */
+ 
+ 	va = sva & -4096LL;								/* Round start down to a page */
+--- a/osfmk/ppc/status.c
++++ b/osfmk/ppc/status.c
+@@ -1501,7 +1501,7 @@ unsigned int get_msr_exportmask(void)
+  */
+ boolean_t thread_byte_orders(void)
+ {
+-	return ((BootProcInfo.pf.Available & pfByteOrders) != 0);
++	return ((BootProcInfo.pf.pfProperties & prByteOrders) != 0);
+ }
+ 
+ /*

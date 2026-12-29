@@ -19,6 +19,8 @@
 
 /* OPAL_REINIT_CPUS: interrupts to the hypervisor are taken big-endian (the same, line 950) */
 #define OPAL_REINIT_CPUS_HILE_BE 1
+/* and hash tables in place of radix trees, POWER9 and later (the same, line 959) */
+#define OPAL_REINIT_CPUS_MMU_HASH 4
 
 /* OPAL_QUERY_CPU_STATUS's answer for a thread that is not in OPAL (the same, line 420) */
 #define OPAL_THREAD_STARTED	1
