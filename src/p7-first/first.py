@@ -14,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ASKED = {"status": ("chassis", "power", "status"), "on": ("chassis", "power", "on"), "off": ("chassis", "power", "off"),
          "free": ("sol", "deactivate"), "console": ("sol", "activate", "usesolkeepalive")}
 CODES = re.compile(rb"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|[()][0-9A-Z]|[^\[()])|[\x00-\x08\x0b-\x1f\x7f]")
+PLACED = re.compile(rb"\x1b\[[0-9;]*[Hfd]")                  # the cursor goes to another line: petitboot's menu
 CUT = re.compile(rb"\x1b(?:\[[0-9;?]*[ -/]*|[()])?\Z")
 
 MENU = r"Petitboot \(|Welcome to Petitboot"
@@ -134,7 +135,7 @@ class Console:
         self.raw = open(os.path.join(folder, "console.raw"), "ab", buffering=0)
         self.lines = open(os.path.join(folder, "console.txt"), "a", buffering=1)
         self.began, self.part = time.monotonic(), ""
-        self.opened = 0
+        self.opened = self.cuts = 0
 
     def open(self):
         self.close()
@@ -178,13 +179,14 @@ class Console:
             data = b""
         if not data:
             self.note("\n[the console's line ended]\n")
+            self.cuts += 1
             self.close()
             return False
         self.raw.write(data)
         data = self.rest + data
         cut = CUT.search(data)
         self.rest = data[cut.start():] if cut else b""
-        text = CODES.sub(b"", data[:cut.start()] if cut else data).decode(errors="replace")
+        text = CODES.sub(b"", PLACED.sub(b"\n", data[:cut.start()] if cut else data)).decode(errors="replace")
         self.note(text)
         self.text = (self.text + text)[-1 << 20:]
         return True
@@ -231,11 +233,12 @@ class Console:
 
     def run(self, command, seconds):
         """Exit status and output of one line in a shell. Its marks are filled in by printf, so the echo of the line is not taken for them;
-        a line lost on the way is typed again, at most three times, as long as it has not begun."""
+        a line lost on the way is typed again, at most three times, as long as it has not begun. When the console's session is cut meanwhile
+        the end may lie in the gap: it is asked for again, and the shell answers when the command is over."""
         for _ in range(3):
             self.count += 1
             mark = f"{self.token}{self.count}"
-            self.type(f"\x15printf '\\n@@%s@@\\n' b{mark}; {command}; printf '\\n@@%s=%s@@\\n' e{mark} $?\r")
+            self.type(f"\x15printf '\\n@@%s@@\\n' b{mark}; {command}; s=$?; printf '\\n@@%s=%s@@\\n' e{mark} $s\r")
             try:
                 self.wait({"the command's begin": f"@@b{mark}@@\n"}, 60)
                 break
@@ -244,7 +247,12 @@ class Console:
         else:
             raise Late(f"the shell does not take a command; the last words: {self.last()}")
         self.began_at = time.monotonic()
-        name, found = self.wait({"end": rf"\n?@@e{mark}=(\d+)@@\n", **DEAD}, seconds)
+        name, cuts, end = None, self.cuts, time.monotonic() + seconds
+        while not name:
+            name, found = self.wait({"end": rf"\n?@@e{mark}=(\d+)@@\n", **DEAD}, max(1, end - time.monotonic()), quiet=15 if self.cuts > cuts else None)
+            if not name:
+                cuts = self.cuts
+                self.type(f"\rprintf '\\n@@%s=%s@@\\n' e{mark} $s\r")
         if name != "end":
             self.settle(20, 60)
             raise Dead(f"{name}: {found[0].strip()[:200]}")
@@ -413,9 +421,11 @@ class First:
             name, _ = self.console.wait(shows, end - time.monotonic(), quiet=2 if said else 15, whole=2 if said else None)
             if not name:                                    # a menu drawn before the console was there is drawn again
                 if new and not said and "is off" in ask(self.o.ipmi, "status")[1]:
-                    gone += 1
-                    if gone == 4:
+                    gone = gone or time.monotonic()                 # it says so for a minute or two after the switch-on as well
+                    if time.monotonic() - gone > 600:
                         raise Failed("the machine is off again: its own firmware did not come to petitboot; the service processor's log has the reason")
+                else:
+                    gone = 0
                 self.console.type(keys[min(quiet, len(keys) - 1)])
                 quiet += 0 if said else 1
                 continue
@@ -441,7 +451,8 @@ class First:
                     continue
             if name in ("the Mac's shell", "a login", "another system"):
                 raise Failed(f"{name} is on the console, not petitboot" + ("" if new else "; it is to be shut down first (first.sh --shut-down)"))
-            code, _ = self.console.run("[ -d /var/petitboot ]", 30 * self.o.slow)
+            # the folder comes with the first disk that is looked at, seconds after the menu
+            code, _ = self.console.run("n=0; until [ -d /var/petitboot ] || [ $n = 60 ]; do n=$((n+1)); sleep 1; done; [ -d /var/petitboot ]", 90 * self.o.slow)
             if code:
                 raise Failed("the shell on the console is not petitboot's")
             self.where = "petitboot"
@@ -454,7 +465,7 @@ class First:
         for _ in range(40):
             self.console.type(REDRAW)
             self.console.settle(1, 5)
-            if re.search(rf"\*{re.escape(entry)}\b", self.console.text[self.console.text.rfind("Petitboot ("):]):
+            if re.search(rf"\*{re.escape(entry)} *(?:\n|\Z)", self.console.text[self.console.text.rfind("Petitboot ("):]):
                 self.console.type(ENTER)
                 return True
             self.console.type(UP)
@@ -609,7 +620,11 @@ class First:
         for name, seconds, right, command in rows:
             command = command.format(**names)
             try:
+                cuts = self.console.cuts
                 code, out = self.console.run(command, int(seconds) * self.o.slow)
+                if self.console.cuts > cuts and not re.search(right.format(**names), f"{out}\nstatus {code}"):
+                    say(f"  {name}: the console was cut, once more")
+                    code, out = self.console.run(command, int(seconds) * self.o.slow)
             except Dead as dead:
                 self.bad.append(name)
                 raise Failed(f"the kernel stopped in the check {name}: {dead}")
@@ -663,7 +678,7 @@ class First:
             say("the machine is as it was found")
             return True
         if self.where == "petitboot" and not went:
-            say("the machine stands in petitboot, nothing was started; first.sh started again goes on there, first.sh --off switches it off")
+            say("the machine stands in petitboot, nothing was started; first.sh started again goes on there, first.sh --only-off switches it off")
             self.guard.arm(False)
             return True
         if switch_off(self.o.ipmi, self.o.slow):
