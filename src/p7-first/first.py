@@ -527,7 +527,11 @@ class First:
         self.console.type("\x15kexec -e -f\r")
         for name, pattern, seconds in STAGES:
             dead = {k: v for k, v in DEAD.items() if not (name == "the layer runs" and k == "the machine started again")}
-            came, found = self.console.wait({name: pattern, **dead}, seconds * self.o.slow)
+            end, came = time.monotonic() + seconds * self.o.slow, None
+            while not came:                                 # a driver may speak into the prompt: ENTER, when it is quiet, gives another
+                came, found = self.console.wait({name: pattern, **dead}, max(1, end - time.monotonic()), quiet=10 if name == "the shell" else None)
+                if not came:
+                    self.console.type(ENTER)
             if came != name:
                 self.console.settle(20 * self.o.slow, 120 * self.o.slow)
                 raise Failed(f"{came} before \"{name}\": {found[0].strip()[:200]}")
