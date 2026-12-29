@@ -52,6 +52,7 @@ enum layout : u8 {
 };
 
 enum : u8 { sp = 31, zero = 0xFF };                   // registers: 0 to 30, the stack pointer, the zero register
+enum : u8 { no_element = 0xFF };
 enum shift : u8 { shift_lsl, shift_lsr, shift_asr, shift_ror };
 enum extension : u8 { ext_uxtb, ext_uxth, ext_uxtw, ext_uxtx, ext_sxtb, ext_sxth, ext_sxtw, ext_sxtx, no_extension = 0xFF };
 enum indexing : u8 { index_offset, index_pre, index_post };        // pre and post write the base register
@@ -75,7 +76,16 @@ struct insn {
     u8 shift, amount;     // of rm; amount also that of a wide immediate, immr of bfm, the bit of tbz
     u8 extend;            // of rm: extension, then `amount` to the left; no_extension: shift
     u8 condition, nzcv;   // nzcv: ccmp's flags, rmif's mask
-    s64 value;            // the immediate, extended and shifted as the instruction does; the distance of a branch, adr or literal;
+    // of vector and floating-point instructions, whose rd, rn, rm and ra are SIMD&FP registers where the assembly says so
+    u8 lane;              // bits of a lane; where wide and narrow lanes meet, of the narrow ones; of fmov with the upper half 64
+    u8 whole;             // all 128 bits of the registers, else the low 64; of an instruction with narrow lanes: their upper half
+    u8 scalar;            // the lowest lane alone
+    u8 element;           // the lane that is meant: of rm, rn (dup, smov, umov), rd (ins) or a structure's; no_element
+    u8 element_2;         // ins from a vector: the lane of rn
+    u8 count;             // registers of a list
+    u8 rotation;          // fcadd, fcmla: in quarters of a turn
+    s64 value;            // the immediate, extended and shifted as the instruction does; the distance of a branch, adr or literal; of
+                          // a vector's immediate 64 bits as they come to lie in each half, before mvni and bic turn them;
                           // system: op0:op1:CRn:CRm:op2, or CRm, or the number of an exception
 };
 
