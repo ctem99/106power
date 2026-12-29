@@ -7,7 +7,8 @@
 //     whose second number may be a signaling NaN looks whether its result is a NaN; what an operation gave is none. With three numbers
 //     the order is another one altogether, so a fused operation always looks;
 //   - the products of 0 and infinity that are 2 or 1.5 for Arm;
-//   - rounding to a whole number: POWER8 has no rounding to even that raises nothing, and none to the four directions that raises inexact.
+//   - rounding to a whole number: POWER8 rounds to the even one only by the current mode, and then raises inexact, and in its four fixed
+//     ways it does not raise it.
 //
 // How numbers are held: a double by itself, a single one in all four lanes, so that vector instructions, which keep the 32 bits as they
 // are, do scalar operations too and the other lanes raise nothing of their own. Of a 64-bit vector the lower half stands in both halves.
