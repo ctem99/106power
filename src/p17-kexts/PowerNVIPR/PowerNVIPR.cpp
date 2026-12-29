@@ -7,9 +7,10 @@
  *     ipr_write=0:2:<n>[@<device id>][,...]
  * names it, by the name Linux gives it: host 0, bus 2, target n, in the order of the adapter's table (C 7036-7062, 1151-1155). <device id>
  * is the adapter's own number for the volume, in hexadecimal, as the log and Linux's attribute device_id show it; with it the volume is
- * only written to when it is that one. A list with an error in it names nothing. Never written to, even when named, are the volumes in
- * never[] and any that begins as a disk of AIX does. The numbers move when a volume is missing: a disk of AIX that is not in never[]
- * shows that they have, and then only volumes named with their device id are written to.
+ * only written to when it is that one. A list with an error in it names nothing, nor does one where only some have a device id: the
+ * firmware's prompt cuts a long line off (80 characters), and the last name must not pass without its id. Never written to, even when
+ * named, are the volumes in never[] and any that begins as a disk of AIX does. The numbers move when a volume is missing: a disk of AIX
+ * that is not in never[] shows that they have, and then only volumes named with their device id are written to.
  * This is decided three times: the volume says that it is write-protected, so that nothing opens it for writing; add() refuses a write;
  * and send(), the only function that gives a command to the adapter, reads the finished request block once more. It lets nothing pass that
  * is not in the table orders[], and the commands there that write only for a volume that may be written to, within its blocks. No
@@ -26,9 +27,10 @@
  *
  * How a request goes. Any thread hands one in (doAsyncReadWrite). It joins the volume's queue and, while one of the volume's 64 slots is
  * free, goes on to the adapter from that same thread; so many processors start requests at once, on 15 volumes 960 of them, within the
- * 1000 the adapter takes (C 143); for one volume IBM's tools allow 128 and more (iprutils 2d546786d0c1, iprlib.c 9644-9655). The adapter writes the number of a request that is done into one answer queue in memory and interrupts,
- * by message where that works, else by the line. The driver's work loop takes the answers. One queue is enough here: the
- * volumes are disks, and all of them together make some thousand answers a second.
+ * 1000 the adapter takes (C 143); for one volume IBM's tools allow 128 and more (iprutils 2d546786d0c1, iprlib.c 9644-9655). The adapter
+ * writes the number of a request that is done into one answer queue in memory and interrupts, by message where that works, else by the
+ * line. The driver's work loop takes the answers. One queue is enough here: the volumes are disks, and all of them together make some
+ * thousand answers a second.
  *
  * Errors. A request that ends with a passing cause is sent again, up to TRIES times. When the adapter stops, says so, or does not answer
  * a request within VOLUME_TIME, it is reset and started anew, up to four times; what it had is then sent once more, and a request that
@@ -1102,7 +1104,7 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
 {
     char named[256];
     const char *at;
-    UInt32 low, masked, alerts, target, n;
+    UInt32 low, masked, alerts, target, names, ids, n;
     UInt64 device;
     bool hard, moved = false;
 
@@ -1157,10 +1159,12 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
     if (!PE_parse_boot_argn("ipr_write", named, sizeof(named)))
         named[0] = 0;
     else {
-        for (at = named; at && *at; )
+        for (at = named, names = ids = 0; at && *at; names++) {
             at = readName(at, &target, &device);
-        if (!at || !named[0] || strlen(named) >= sizeof(named) - 2) {
-            IOLog(NAME "ipr_write is not a list of volumes such as 0:2:3,0:2:5: nothing is written to\n");
+            ids += at && device;
+        }
+        if (!at || !named[0] || (ids && ids != names) || strlen(named) >= sizeof(named) - 2) {
+            IOLog(NAME "ipr_write is not a list of volumes such as 0:2:3,0:2:5, all with @<device id> or none: nothing is written to\n");
             named[0] = 0;
         }
     }
@@ -1189,7 +1193,7 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
     for (n = 0; n < count; n++)
         if (!disks[n]->isGone()) {
             disks[n]->registerService();
-            disks[n]->waitQuiet(PATIENCE_SECONDS * 1000000000ULL);                      /* so that disk0, disk1, ... are in the order of the volumes */
+            disks[n]->waitQuiet(PATIENCE_SECONDS * 1000000000ULL);      /* so that disk0, disk1, ... are in the volumes' order */
         }
     PMinit();
     provider->joinPMtree(this);
@@ -1445,7 +1449,8 @@ void org_106power_PowerNVIPRDisk::decide(const char *named, bool moved)
         at = readName(at, &target, &wanted);
         if (at && target == number) {
             may = wanted ? wanted == device : !moved;
-            why = may ? 0 : wanted ? "ipr_write names another volume by this number" : "the numbers have moved, and it is named without device id";
+            why = may ? 0 : wanted ? "ipr_write names another volume by this number" :
+                "the numbers have moved, and it is named without device id";
         }
     }
     if (forbidden(number))
