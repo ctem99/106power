@@ -113,8 +113,8 @@ layer() {
     ssh -F "$main/work/p2-guests/ssh/config" -o ConnectTimeout=60 -o ServerAliveInterval=30 -o ControlMaster=auto -o ControlPersist=yes \
       -o ControlPath="$tmp/ssh.$port" -p "$port" leopard "$@"
   }
-  # sudo requires the group admin; on a loaded host a login can succeed before DirectoryService returns the groups of the user
-  until guest 'id -Gn | grep -qw admin' 2> /dev/null; do
+  # a login can succeed before sudo accepts the user: in 2 of 7 first starts of 10A96 it refused the member of admin for a time
+  until guest "sudo -k; sudo -S -p '' true" < "$tmp/secret" 2> /dev/null; do
     kill -0 "$runner" 2>/dev/null || { cat "$tmp/run.txt" >&2; fail "the guest ended before it answered"; }
     sleep 5
   done
