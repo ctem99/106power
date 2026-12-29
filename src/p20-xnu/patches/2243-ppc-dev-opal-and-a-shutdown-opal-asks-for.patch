@@ -27,7 +27,7 @@ jobmgr_callback). launchd then calls reboot(0), a restart; boot() makes a halt o
  bsd/dev/ppc/memmove.c		standard
 --- /dev/null
 +++ b/bsd/dev/ppc/opal_dev.c
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,202 @@
 +/*
 + * /dev/opal (dev/ppc/opal_dev.h), and the part of launchd's in a shutdown that OPAL asks for.
 + */
@@ -60,6 +60,7 @@ jobmgr_callback). launchd then calls reboot(0), a restart; boot() makes a halt o
 +extern void		opal_events_start(void);
 +extern int		opal_shut_down(int restart);
 +extern unsigned int	opal_heartbeat;
++extern int		system_inshutdown;							/* bsd/kern/kern_shutdown.c */
 +
 +void			opal_dev_init(int count);
 +
@@ -221,6 +222,8 @@ jobmgr_callback). launchd then calls reboot(0), a restart; boot() makes a halt o
 +int
 +opal_shut_down(int restart)
 +{
++	if (system_inshutdown)								/* It has begun */
++		return 1;
 +	if (initproc == NULL)
 +		return 0;
 +	opal_halt = !restart;

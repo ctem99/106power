@@ -72,6 +72,7 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0265` | `/cpus` has the node `ibm,powerpc-cpu-features` of skiboot with all nodes and properties below it, unchanged. The kernel takes from it what the processors can do |
 | `patches/powernv/0270` | Address translation on a POWER9: the hash table is found by a partition table (PTCR), since a POWER9 has no SDR1 |
 | `patches/powernv/0275` | A property whose name has more than 31 characters, for which the kernel's tree has no room, is left out alone; it ended the list of its node's properties before, so that `/ibm,opal` came without its interrupts and `ibm,heartbeat-ms` |
+| `patches/powernv/0276` | `/ibm,opal` has `interrupts` and `interrupt-parent` with a skiboot before 6.0 too, made of its `opal-interrupts` |
 
 Not taken from the branches for the G5:
 

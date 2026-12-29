@@ -4,7 +4,8 @@ background work in that call (skiboot core/timer.c), and on a machine with an FS
 
 The thread reads OPAL_GET_MSG until it is empty. Memory errors, maintenance events, warnings of power and temperature and events of the OCC are
 written to the log; a maintenance event that is not recovered is a panic, once all messages are read. A request for a shutdown becomes the power
-key's event or goes to launchd (2243). The records of the error log (OPAL_ELOG_*) are kept for /dev/opal (2243).
+key's event or goes to launchd (2243); a warning of power or temperature that ends the system, and a delayed power-off, go to launchd at once, also
+when they stood before the kernel's start. The records of the error log (OPAL_ELOG_*) are kept for /dev/opal (2243).
 The messages that end a call are read too, so OPAL_CHECK_ASYNC_COMPLETION of an extension looks here before it asks OPAL.
 
 An extension gives the thread OPAL's interrupts by the platform expert's function "opal_events" (src/p17-kexts/PowerNVEvents).
@@ -155,7 +156,7 @@ of 2244 as well, without which this does not link.
  
 --- /dev/null
 +++ b/osfmk/ppc/opal_events.c
-@@ -0,0 +1,394 @@
+@@ -0,0 +1,433 @@
 +/*
 + * OPAL's events, messages and error log (ppc/opal_events.h).
 + *
@@ -194,6 +195,7 @@ of 2244 as well, without which this does not link.
 +#define OPAL_PRIORITY			5						/* 0 the highest, 0xff off; the firmware layer gives it to the interruptions of PCI */
 +#define OPAL_EPOW_CLASSES		3						/* Power, temperature, cooling (doc/opal-api/opal-get-epow-status-56.rst) */
 +#define OPAL_SYSPOWER_KNOWN		0xE						/* The supply has changed, fails in part or is incomplete: the system stays up */
++#define OPAL_DOWN_AGAIN			10000					/* ms between two requests for the same shutdown */
 +
 +/* What OPAL writes to, by real address.  Only the thread uses these */
 +static union {
@@ -221,6 +223,9 @@ of 2244 as well, without which this does not link.
 +void						(*volatile opal_log_come)(void);
 +
 +static int					(*volatile opal_power_key)(void);
++
++static int					opal_down_wanted;			/* 1: off, 2: start again */
++static uint64_t				opal_down_next;				/* When launchd is asked again */
 +
 +static long long
 +opal_events_ask(unsigned int token, uint64_t a0, uint64_t a1, uint64_t a2)
@@ -301,10 +306,34 @@ of 2244 as well, without which this does not link.
 +	return left != 0;
 +}
 +
++/* Asks launchd, and once more every 10 s until the machine is off: a request of the first seconds finds none, or one that does not listen yet */
++static void
++opal_down_ask(void)
++{
++	if (!opal_down_wanted || host_now() < opal_down_next)
++		return;
++	opal_down_next = host_now() + host_ms(OPAL_DOWN_AGAIN);
++	(void)opal_shut_down(opal_down_wanted == 2);
++}
++
 +static void
 +opal_down(const char *why, int restart)
 +{
-+	host_log("OPAL: %s: %s\n", why, opal_shut_down(restart) ? "launchd shuts the system down" : "no launchd to shut the system down");
++	host_log("OPAL: %s: launchd is to %s\n", why, restart ? "restart the system" : "shut the system down");
++	opal_down_wanted = restart ? 2 : 1;
++	opal_down_next = 0;
++	opal_down_ask();
++}
++
++/* A forced power-off is coming, for which the service processor leaves 45 minutes (hw/fsp/fsp-dpo.c, DPO_TIMEOUT).  True when it is */
++static int
++opal_power_off_comes(void)
++{
++	opal_out.id = 0;
++	if (opal_events_ask(OPAL_GET_DPO_STATUS, host_real(&opal_out.id), 0, 0) != OPAL_SUCCESS)
++		return 0;
++	host_log("OPAL: power goes off in %llu s\n", (unsigned long long)FW64(opal_out.id));
++	return 1;
 +}
 +
 +/* The power key of the machine, or of its service processor's page.  With a window server it is the power key of the keyboard, else
@@ -322,11 +351,12 @@ of 2244 as well, without which this does not link.
 +		opal_down("shutdown requested", 0);
 +}
 +
-+/* A warning of power or temperature.  The system goes down for what Linux does (arch/powerpc/platforms/powernv/opal-power.c, detect_epow) */
++/* A warning of power or temperature, or its end.  The system goes down for what Linux does (arch/powerpc/platforms/powernv/opal-power.c,
++   detect_epow).  At the start only a warning that stands is a line */
 +static void
-+opal_warning(void)
++opal_warning(int start)
 +{
-+	unsigned int	i, classes, bits, down = 0;
++	unsigned int	i, classes, bits, any = 0, down = 0;
 +
 +	for (i = 0; i < OPAL_EPOW_CLASSES; i++)
 +		opal_out.epow[i] = 0;
@@ -336,8 +366,11 @@ of 2244 as well, without which this does not link.
 +	classes = FW16(opal_out.classes);
 +	for (i = 0; i < classes && i < OPAL_EPOW_CLASSES; i++) {
 +		bits = FW16(opal_out.epow[i]);
++		any |= bits;
 +		down |= i ? bits : bits & ~OPAL_SYSPOWER_KNOWN;
 +	}
++	if (start && !any)
++		return;
 +	host_log("OPAL: environment warning, power %x, temperature %x, cooling %x\n", FW16(opal_out.epow[0]),
 +		FW16(opal_out.epow[1]), FW16(opal_out.epow[2]));
 +	if (down)
@@ -379,10 +412,11 @@ of 2244 as well, without which this does not link.
 +			opal_shutdown_message(m);
 +			break;
 +		case OPAL_MSG_EPOW:
-+			opal_warning();
++			opal_warning(0);
 +			break;
 +		case OPAL_MSG_DPO:
-+			opal_down("power goes off soon", 0);
++			(void)opal_power_off_comes();
++			opal_down("delayed power-off", 0);
 +			break;
 +		case OPAL_MSG_OCC:
 +			host_log("OPAL: OCC event %llu, chip %llu, status %llu\n", (unsigned long long)FW64(m->words[0]),
@@ -501,6 +535,11 @@ of 2244 as well, without which this does not link.
 +
 +	if (opal_events_has(OPAL_ELOG_RESEND))					/* OPAL holds the error log back until this */
 +		(void)opal_events_ask(OPAL_ELOG_RESEND, 0, 0, 0);
++	/* What stood before this kernel ran was told to petitboot's */
++	if (opal_events_has(OPAL_GET_EPOW_STATUS))
++		opal_warning(1);
++	if (opal_events_has(OPAL_GET_DPO_STATUS) && opal_power_off_comes())
++		opal_down("delayed power-off", 0);
 +
 +	for (;;) {
 +		opal_events_polled = host_now();
@@ -511,6 +550,7 @@ of 2244 as well, without which this does not link.
 +		opal_messages();
 +		if (events & OPAL_EVENT_ERROR_LOG_AVAIL)
 +			opal_error_logs();
++		opal_down_ask();
 +		machine_fault_report_all();
 +		host_wait(&opal_events_due, opal_events_polled + period);
 +	}
@@ -552,7 +592,7 @@ of 2244 as well, without which this does not link.
 +}
 --- /dev/null
 +++ b/osfmk/ppc/opal_events.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,88 @@
 +/*
 + * OPAL's events, messages and error log (skiboot doc/opal-api/).  A thread of the kernel polls OPAL at the period it
 + * asks for, and at once when one of its interrupts comes.
@@ -571,6 +611,7 @@ of 2244 as well, without which this does not link.
 +#define OPAL_ELOG_SIZE					75
 +#define OPAL_GET_MSG					85
 +#define OPAL_CHECK_ASYNC_COMPLETION		86
++#define OPAL_GET_DPO_STATUS				105
 +#define OPAL_HANDLE_HMI					98
 +#define OPAL_HANDLE_HMI2				166
 +
@@ -629,7 +670,7 @@ of 2244 as well, without which this does not link.
 +
 +/*
 + * Of the kernel it stands in: the system is to be shut down as launchd does it, to end with the machine off or started again.  False when there is
-+ * no launchd yet.
++ * no launchd yet.  A launchd that has only begun does not hear it, so it is asked again until the shutdown has begun.
 + */
 +extern int		opal_shut_down(int restart);
 +
