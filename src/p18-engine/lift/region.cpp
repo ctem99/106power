@@ -392,6 +392,20 @@ void region_frame::jump(Value *target, llvm::ArrayRef<u64> known) {
     leave(target);
 }
 
+std::vector<u64> region_frame::known_targets(std::vector<u64> known) const {
+    if (!shared.tables)
+        return known;
+    auto [found, first] = shared.tables->try_emplace(pc);
+    std::vector<u64> &most = found->second;
+    if (known.size() > most.size()) {
+        for (u64 to : known)                              // a region made before has no case for them all
+            if (!first)
+                shared.region(to);
+        most = known;
+    }
+    return most;
+}
+
 // The host address of the region at a guest address: the thread's table (state.h `lookup`), else what p18_find says.
 Value *region_frame::region_at(Value *at) {
     llvm::Type *pointer = ir.getPtrTy(), *byte = ir.getInt8Ty();

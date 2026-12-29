@@ -14,7 +14,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_library(p18_decode STATIC decode/decode.cpp decode/names.cpp)
+add_library(p18_decode STATIC decode/decode.cpp decode/names.cpp arm64/decode.cpp arm64/names.cpp)
 target_include_directories(p18_decode PUBLIC decode)
 target_compile_options(p18_decode PRIVATE -Wall -Wextra -ffreestanding -fno-exceptions -fno-rtti)
 
@@ -22,6 +22,9 @@ option(P18_TRANSLATOR "the translator from x86 code to POWER8 objects" OFF)
 if(P18_TRANSLATOR)
   find_package(LLVM CONFIG REQUIRED)
   file(GLOB lifts CONFIGURE_DEPENDS lift/*.cpp)
+  foreach(source frame integer branches loads atomics system)
+    list(APPEND lifts arm64/${source}.cpp)
+  endforeach()
   add_library(p18_translate STATIC ${lifts} object.cpp)
   target_include_directories(p18_translate PUBLIC . lift)
   target_include_directories(p18_translate SYSTEM PUBLIC ${LLVM_INCLUDE_DIRS})
@@ -77,6 +80,7 @@ constexpr unsigned char engine_version[32] = {@version@};
   endfunction()
   file(GLOB routines CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/routines/*.cpp)
   p18_bitcode(routines "" ${routines})
+  p18_bitcode(arm64-routines "" ${CMAKE_CURRENT_SOURCE_DIR}/arm64/routines.cpp ${CMAKE_CURRENT_SOURCE_DIR}/routines/locked.cpp)
 
   # The runtime, with the JIT, as an object for each byte order, with what it uses of the routines: runtime-big.o,
   # runtime-little.o. Linked without a program it is p18-run-big and p18-run-little (cache/open.cpp).

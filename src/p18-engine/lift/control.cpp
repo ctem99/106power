@@ -166,18 +166,7 @@ static outcome jump(frame &f, const insn &i) {
         f.jump(target(f, i));
         return outcome::translated;
     }
-    std::vector<u64> known = jump_table(f, i);
-    if (f.opt.tables) {
-        auto [found, first] = f.opt.tables->try_emplace(f.pc);
-        std::vector<u64> &most = found->second;
-        if (known.size() > most.size()) {
-            for (u64 to : known)                          // a region made before has no case for them all
-                if (!first)
-                    f.opt.region(to);
-            most = known;
-        }
-        known = most;
-    }
+    std::vector<u64> known = f.known_targets(jump_table(f, i));
     f.jump(f.ir.CreateZExt(f.read(i.operands[0]), f.ir.getInt64Ty()), known);
     return outcome::translated;
 }

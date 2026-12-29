@@ -32,8 +32,6 @@
 
 namespace p18 {
 
-enum class outcome { translated, not_translated };
-
 struct options : region_options {
     mode guest = mode_64;
     u32 lifted = ~0u;                        // a bit for each family; those not set are "not translated"

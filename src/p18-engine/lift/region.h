@@ -26,6 +26,8 @@
 
 namespace p18 {
 
+enum class outcome { translated, not_translated };       // of a family
+
 // What the options of every guest begin with.
 struct region_options {
     bool little = false;                     // the host's byte order: big (ELFv1) or little (ELFv2)
@@ -62,9 +64,11 @@ public:
     value guest_exchange(value at, value v); // locked, with full barriers, at any alignment; gives what was there
     // The same for every locked instruction (order.h): 8 to 64 bits, gives the old number. compare: `v` goes in when
     // `expected` is there; memory is written in either case, as x86 does.
-    value guest_update(value at, update how, value v, value expected = nullptr);
-    value guest_compare_128(value at, value v, value expected);      // locked, <2 x i64>; `at` is a multiple of 16
+    // `before` and `after`: the barriers, x86's when left out.
+    value guest_update(value at, update how, value v, value expected = nullptr, const char *before = "sync\n", const char *after = "\n\tsync");
+    value guest_compare_128(value at, value v, value expected, const char *before = "sync\n", const char *after = "\n\tsync");      // locked, <2 x i64>; `at` is a multiple of 16
     void guest_fence();                      // mfence
+    void barrier(const char *instruction);   // sync, lwsync or isync by itself; accesses stay on their sides of it
     // Assembly with one or more guest accesses: the faulting instructions carry the labels 1:, 2: ... `labels`.
     // `clobbers` such as "~{cr0}"; memory is always one. Constraints as LLVM writes them: "=&r,r,^wa", VSRs being ^wa.
     // The order between several accesses of one text is the family's to keep; `what` orders the whole against others.
@@ -95,6 +99,8 @@ public:
     void branch(value taken, u64 target);    // else to the next instruction
     void leave(value target);                // an address known only when it runs, or outside
     void jump(value target, llvm::ArrayRef<u64> known);            // the same; `known`: addresses, each once, that stay in the region
+    // The targets of the indirect jump at pc: those found now, or the more that a frame has found before (region_options::tables).
+    std::vector<u64> known_targets(std::vector<u64> found) const;
     llvm::BasicBlock *new_block() { return llvm::BasicBlock::Create(ir.getContext(), "", function); }
 
     const u8 *guest_bytes(u64 at, u64 count) const;      // of the program's file as far as the frame has it, else null
@@ -174,7 +180,7 @@ protected:
     // Runs the region at `target` by a host call and goes on at `next` when the guest comes back there. When it comes back
     // elsewhere, at `at`, `still` says whether the called code has only jumped and will yet return.
     void call_region(value target, llvm::function_ref<value(value at)> still);
-    value update_aligned(value at, update how, value v, value expected);
+    value update_aligned(value at, update how, value v, value expected, const char *before = "sync\n", const char *after = "\n\tsync");
     value found(value same, value expected, llvm::function_ref<value()> other);
     void finish();
     using asked = std::bitset<most_slots + most_of_flags>;    // the slots, and of_flags
