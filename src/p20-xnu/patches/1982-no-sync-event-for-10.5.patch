@@ -1,0 +1,15 @@
+sync() tells the watchers of file systems of it with an event that 10.6 has added (VQ_SYNCEVENT). KernelEventAgent of 10.5 writes
+"received unknown event (1024)" to the log for each. On a system of 10.5 it is not sent.
+
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -1759,7 +1759,8 @@
+ 		static fsid_t fsid = { { 0, 0 } };
+ 		
+ 		clock_get_calendar_microtime(&sync_wait_time, &nsecs);
+-		vfs_event_signal(&fsid, VQ_SYNCEVENT, (intptr_t)NULL);	
++		if (!system_of_10_5)			/* KernelEventAgent of 10.5 does not know it and writes a line at each */
++			vfs_event_signal(&fsid, VQ_SYNCEVENT, (intptr_t)NULL);	
+ 		wakeup((caddr_t)&sync_wait_time);
+ 	}
+ 

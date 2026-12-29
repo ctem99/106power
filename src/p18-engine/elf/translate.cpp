@@ -11,18 +11,112 @@ namespace p18 {
 
 namespace {
 
+// What the search for code asks of a guest: whether an address can be that of an instruction, what looks like an address of the
+// program in its code, and what an instruction says about other code, before it is translated. `search` is the finder below.
+struct x86_guest {
+    using options = p18::options;
+    using frame = p18::frame;
+    using insn = p18::insn;
+    static constexpr u64 grain = 1;
+
+    template <class F> static void hook(options &opt, F look) {
+        opt.first = [look](frame &f, const insn &i) { look(f, i); return outcome::not_translated; };
+    }
+
+    // What looks like a lea of an address relative to the instruction, 8D and a ModRM byte of mod 0 and rm 5.
+    template <class F> static void places(const elf_segment &s, F add) {
+        for (u64 at = 0; at + 6 <= s.bytes.size(); at++)
+            if (u8(s.bytes[at]) == 0x8D && (u8(s.bytes[at + 1]) & 0xC7) == 5)
+                add(s.address + at + 6 + u64(s64(int(u32(number_in(s.bytes, at + 2, 4))))));
+    }
+
+    template <class T> static void look(T &search, const frame &f, const insn &i) {
+        if (i.op == op_syscall)
+            search.want(f.next);
+        for (u32 k = 0; k < i.count; k++) {
+            const operand &o = i.operands[k];
+            if (o.kind == relative) {
+                const u64 to = f.next + u64(o.value);
+                if (i.op != op_call && !f.holds_code(to))
+                    search.want(to);                  // a jump into another segment
+                if (i.op == op_call && to != f.next)
+                    search.after_calls.insert(f.next);
+            } else if (o.kind == immediate) {
+                search.guess(u64(o.value));
+                if (o.value < 0)
+                    search.guess(u32(o.value));       // a register of 32 bits clears the upper half
+            } else if (i.op == op_lea && o.kind == memory && o.index == no_register && (o.reg == base_rip || o.reg == no_register)) {
+                search.guess(u64(o.value) + (o.reg == base_rip ? f.next : 0));
+            }
+        }
+        if (i.op == op_call && i.operands[0].kind != relative)
+            search.after_calls.insert(f.next);
+    }
+
+    static u64 number_in(const std::string &bytes, u64 at, u32 size) {
+        u64 v = 0;
+        for (u32 k = 0; k < size; k++)
+            v |= u64{u8(bytes[at + k])} << 8 * k;
+        return v;
+    }
+};
+
+struct arm64_guest {
+    using options = arm64::options;
+    using frame = arm64::frame;
+    using insn = arm64::insn;
+    static constexpr u64 grain = 4;
+
+    template <class F> static void hook(options &opt, F look) { opt.first = look; }
+
+    // Addresses made by adr, and by adrp with one of the next instructions, which adds to its register.
+    template <class F> static void places(const elf_segment &s, F add) {
+        const u64 count = s.bytes.size() / 4;
+        auto read = [&](u64 n) {
+            insn i;
+            arm64::decode(u32(x86_guest::number_in(s.bytes, 4 * n, 4)), &i);
+            return i;
+        };
+        for (u64 n = 0; n < count; n++) {
+            const insn i = read(n);
+            if (i.exception != none || i.layout != arm64::layout_pcreladdr)
+                continue;
+            const u64 at = s.address + 4 * n;
+            if (i.op == arm64::op_adr) {
+                add(at + u64(i.value));
+                continue;
+            }
+            for (u64 k = n + 1; k < count && k < n + 16; k++)
+                if (const insn j = read(k); j.exception == none && j.layout == arm64::layout_addsub_imm && j.op == arm64::op_add && j.rn == i.rd)
+                    add((at & -4096ull) + u64(i.value) + u64(j.value));
+        }
+    }
+
+    template <class T> static void look(T &search, const frame &f, const insn &i) {
+        const u64 to = f.pc + u64(i.value);
+        if (i.op == arm64::op_svc)
+            search.want(f.next);
+        else if (i.op == arm64::op_bl ? to != f.next : arm64::calls_register(i))
+            search.after_calls.insert(f.next);
+        else if (i.family == arm64::family_branches && i.layout != arm64::layout_branch_reg && i.op != arm64::op_bl && !f.holds_code(to))
+            search.want(to);
+        else if (i.op == arm64::op_adr)
+            search.guess(to);
+    }
+};
+
 constexpr u64 most_at_once = 1 << 30;                 // of the program that a frame sees in one piece
 
-class finder {
+template <class guest> class finder {
 public:
-    finder(llvm::Module &m, const options &o, const elf_program &p, const program_part &which) : module(m), opt(o), program(p), part(which) {
+    finder(llvm::Module &m, const typename guest::options &o, const elf_program &p, const program_part &which) : module(m), opt(o), program(p), part(which) {
         opt.region = [this](u64 at) { return want(at) ? name(at) : std::string(); };
-        opt.first = [this](frame &f, const insn &i) { look(f, i); return outcome::not_translated; };
+        guest::hook(opt, [this](typename guest::frame &f, const typename guest::insn &i) { guest::look(*this, f, i); });
         opt.tables = &tables;
         opt.places = &places;
         for (const elf_segment &s : program.segments)
             if (program.code_at(s.address))
-                find_places(s);
+                guest::places(s, [this](u64 at) { places.insert(at); });
         const elf_segment &last = program.segments.back();
         low = program.segments.front().address;
         const u64 size = last.address + last.bytes.size() - low;
@@ -40,9 +134,12 @@ public:
         for (certain = true; !found.empty();)
             make(next(found));
         certain = false;
+        if (guest::grain > 1)                         // arm64 makes an address in two instructions, which `look` does not join
+            for (u64 at : places)
+                guess(at);
         for (const elf_segment &s : program.segments) // addresses in the data, and in the code for tables that lie there
             for (u64 at = -s.address & 7; at + 8 <= s.bytes.size(); at += 8)
-                guess(number(s.bytes, at));
+                guess(x86_guest::number_in(s.bytes, at, 8));
         while (!found.empty() || !guesses.empty()) {
             u64 at = next(found.empty() ? guesses : found);
             if (program.code_at(at) && (regions.count(at) || want(at)))
@@ -67,16 +164,9 @@ public:
 
     std::map<u64, llvm::Function *> regions;          // null until it is made
     std::map<u64, std::set<u64>> on_page;             // by the address of a page, the regions with instructions on it
+    std::set<u64> after_calls;
 
-private:
     static std::string name(u64 at) { return "x" + llvm::utohexstr(at, true); }
-
-    static u64 number(const std::string &bytes, u64 at, u32 size = 8) {
-        u64 v = 0;
-        for (u32 k = 0; k < size; k++)
-            v |= u64{u8(bytes[at + k])} << 8 * k;
-        return v;
-    }
 
     static u64 next(std::deque<u64> &list) {
         u64 at = list.front();
@@ -86,7 +176,7 @@ private:
 
     // A region that has to be there. False when the program has no code at the address: whoever goes there faults.
     bool want(u64 at) {
-        if (!program.code_at(at))
+        if (at % guest::grain || !program.code_at(at))
             return false;
         if (regions.emplace(at, nullptr).second) {
             found.push_back(at);
@@ -95,29 +185,24 @@ private:
         return true;
     }
 
-    // What looks like a lea of an address relative to the instruction, 8D and a ModRM byte of mod 0 and rm 5.
-    void find_places(const elf_segment &s) {
-        for (u64 at = 0; at + 6 <= s.bytes.size(); at++)
-            if (u8(s.bytes[at]) == 0x8D && (u8(s.bytes[at + 1]) & 0xC7) == 5)
-                places.insert(s.address + at + 6 + u64(s64(int(u32(number(s.bytes, at + 2, 4))))));
-    }
-
     void guess(u64 at) {
-        if (program.code_at(at) && !regions.count(at))
+        if (at % guest::grain == 0 && program.code_at(at) && !regions.count(at))
             guesses.push_back(at);
     }
+
+private:
 
     void make(u64 at) {
         if (regions[at])
             return;
         const elf_segment &s = *program.code_at(at);
-        frame::code code;
+        region_frame::code code;
         if (image.empty())
             code = {reinterpret_cast<const u8 *>(s.bytes.data()), u32(std::min<u64>(s.bytes.size(), most_at_once)), s.address};
         else
             code = {reinterpret_cast<const u8 *>(image.data()), u32(image.size()), low, s.address, s.address + s.bytes.size()};
         opt.only_search = made++ % part.count != part.number;      // another object has it
-        frame f(module, opt, name(at), code, at);
+        typename guest::frame f(module, opt, name(at), code, at);
         regions[at] = f.function;
         for (u64 page : f.code_pages)
             on_page[page].insert(at);
@@ -131,32 +216,8 @@ private:
             result.untranslated.emplace(where, translation::lack{family, certain});
     }
 
-    // Each instruction of a region, before it is translated: what it says about other code.
-    void look(const frame &f, const insn &i) {
-        if (i.op == op_syscall)
-            want(f.next);
-        for (u32 k = 0; k < i.count; k++) {
-            const operand &o = i.operands[k];
-            if (o.kind == relative) {
-                const u64 to = f.next + u64(o.value);
-                if (i.op != op_call && !f.holds_code(to))
-                    want(to);                         // a jump into another segment
-                if (i.op == op_call && to != f.next)
-                    after_calls.insert(f.next);
-            } else if (o.kind == immediate) {
-                guess(u64(o.value));
-                if (o.value < 0)
-                    guess(u32(o.value));              // a register of 32 bits clears the upper half
-            } else if (i.op == op_lea && o.kind == memory && o.index == no_register && (o.reg == base_rip || o.reg == no_register)) {
-                guess(u64(o.value) + (o.reg == base_rip ? f.next : 0));
-            }
-        }
-        if (i.op == op_call && i.operands[0].kind != relative)
-            after_calls.insert(f.next);
-    }
-
     llvm::Module &module;
-    options opt;
+    typename guest::options opt;
     const elf_program &program;
     const program_part part;
     u64 made = 0;
@@ -164,7 +225,6 @@ private:
     std::string image;                                // the program from its first address on, as the file has it
     u64 low;
     std::deque<u64> found, guesses;
-    std::set<u64> after_calls;
     std::map<u64, std::vector<u64>> tables;
     std::set<u64> places;
     bool certain = true;
@@ -172,8 +232,8 @@ private:
 
 }  // namespace
 
-translation translate(llvm::Module &module, options opt, const elf_program &program, const program_part &part) {
-    finder f(module, opt, program, part);
+template <class guest> static translation translate_all(llvm::Module &module, typename guest::options opt, const elf_program &program, const program_part &part) {
+    finder<guest> f(module, opt, program, part);
     translation result = f.run();
     if (part.number)
         return result;
@@ -228,6 +288,14 @@ translation translate(llvm::Module &module, options opt, const elf_program &prog
         number(u64(opt.order)), number(segments.size()), list(segment, segments, "p18_segments"),
         number(regions.size()), tables[0], number(pages.size()), tables[1], tables[2]}), "p18_program", llvm::GlobalValue::ExternalLinkage);
     return result;
+}
+
+translation translate(llvm::Module &module, options opt, const elf_program &program, const program_part &part) {
+    return translate_all<x86_guest>(module, opt, program, part);
+}
+
+translation translate(llvm::Module &module, arm64::options opt, const elf_program &program, const program_part &part) {
+    return translate_all<arm64_guest>(module, opt, program, part);
 }
 
 }  // namespace p18

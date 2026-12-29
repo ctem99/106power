@@ -1,0 +1,411 @@
+A processor that takes no timer interruption any more is named.
+A processor that loops or waits with interruptions off was noticed only when another one waited for it. Each timer interruption now notes its
+time and place, and each processor looks at all the others every 2 s. One without a timer interruption for 10 s is named in a message, with its
+PIR, the process that runs there and the place of its last timer interruption; a second message says when it takes them again. The boot
+argument watchdog sets another number of seconds, 0 for no watch; watchdog_panic=<seconds> ends such a state with a panic.
+The hypervisor decrementer says when to look, independently of the kernel's timers. It cannot interrupt the processor that loops: in hypervisor
+state its interruption waits for MSR[EE] too (Power ISA 2.07B, Book III-S, 6.5.12). Therefore it can go the way of every other interruption
+(T_HDEC), and does not return from its vector.
+The message is written without waiting for a lock, since its holder may be the processor that is named: to OPAL's console, and to the message buffer when
+its lock is free. A Power Mac has no watch.
+
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -55,2 +55,3 @@
+ osfmk/ppc/panic_restart.c	standard
++osfmk/ppc/watch.c			standard
+ osfmk/ppc/atomic_switch.s	standard
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -691,7 +691,16 @@
+ {
+ 	simple_lock(&bsd_log_spinlock);
+ }
++
++boolean_t	bsd_log_lock_try(void);
+ 
++/* For a message from any place: whoever holds the lock may be what the message is about */
++boolean_t
++bsd_log_lock_try(void)
++{
++	return simple_lock_try(&bsd_log_spinlock);
++}
++
+ void
+ bsd_log_unlock(void)
+ {
+--- a/osfmk/ppc/interrupt.c
++++ b/osfmk/ppc/interrupt.c
+@@ -47,2 +47,3 @@
+ #include <ppc/machine_cpu.h>
++#include <ppc/watch.h>
+ #include <pexpert/pexpert.h>
+@@ -132,3 +133,8 @@
+ 			etimer_intr(USER_MODE(ssp->save_srr1), ssp->save_srr0);	/* Handle event timer */
++			watch_timer(ssp->save_srr0);			/* This processor takes its timer: do the others? */
+ 			break;
++
++		case T_HDEC:
++			watch_interruption();
++			break;
+ 	
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -337,3 +337,3 @@
+ /*
+- *			Hypervisor decrementer - nothing here uses it
++ *			Hypervisor decrementer - says when to look at the other processors
+  */
+@@ -687,11 +687,15 @@
+ 
+-;			Hypervisor decrementer: a positive value ends the exception
++;			Hypervisor decrementer. In hypervisor state it comes only while MSR[EE] is on, as the decrementer does, and in problem
++;			state: SRR0, SRR1, SPRG2 and SPRG3 are free then, and it goes the way of an interruption, to watch_interruption.
+ 
+-hvDecr:		lwz		r11,hwhdec(r13)					; Get the count of these
+-			addi	r11,r11,1						; Count this one
+-			stw		r11,hwhdec(r13)					; Save it
+-			lis		r11,0x7FFF						; Get the farthest time
+-			ori		r11,r11,0xFFFF					; And its low half
+-			mtspr	hdec,r11						; Not again before that
+-			b		hvReturn11						; Go back...
++hvDecr:		mfspr	r11,hsrr0						; Get the address
++			mtsrr0	r11								; Hand it on
++			mfspr	r11,hsrr1						; Get the MSR
++			mtsrr1	r11								; Hand it on
++			ld		r11,hvR11(r13)					; Get the interrupted R11
++			mtsprg	3,r11							; Save it where the common code has it
++			mfspr	r13,hsprg1						; Get the interrupted R13
++			mtsprg	2,r13							; The same
++			li		r11,T_HDEC						; Set the code
++			b		.L_exception_entry				; Join common...
+ 
+@@ -2315,3 +2319,3 @@
+ 			.quad	WhoaBaby						; T_ARCHDEP0
+-			.quad	EatRupt							; T_HDEC
++			.quad	PassUpRupt						; T_HDEC
+ 			.quad	WhoaBaby						; T_INJECT_EXIT, only passed up
+--- a/osfmk/ppc/machine_host.h
++++ b/osfmk/ppc/machine_host.h
+@@ -1,7 +1,7 @@
+ /*
+  * What a machine file in C that more than one kernel can use takes from the kernel it stands in; this is the header of
+- * xnu-1504.  Such a file names no structure of the kernel, and reads and writes numbers it shares with firmware through FW32 and
+- * FW64.
++ * xnu-1504.  Such a file names no structure of the kernel, reads and writes numbers it shares with firmware through FW32 and
++ * FW64, and reaches registers through the functions here.
+  */
+ 
+ #ifndef _PPC_MACHINE_HOST_H_
+@@ -18,6 +18,11 @@
+ #define FW32(number)	((uint32_t)(number))
+ #define FW64(number)	((uint64_t)(number))
+ 
++#define HOST_SPR_GET(number) \
++	({ uint64_t value_; __asm__ volatile("mfspr %0," #number : "=r" (value_)); value_; })
++#define HOST_SPR_PUT(number, value) \
++	__asm__ volatile("mtspr " #number ",%0" : : "r" ((uint64_t)(value)))
++
+ static __inline__ uint64_t
+ host_time(void)											/* The time base */
+ {
+@@ -49,4 +54,15 @@
+ 	host_order();
+ }
+ 
++/* What the kernel says of its processors, by their numbers; in ppc/model_dep.c */
++extern unsigned int	host_cpus(void);					/* The largest number, and one */
++extern unsigned int	host_cpu(void);						/* This one */
++extern int			host_cpu_runs(unsigned int cpu);
++extern void			host_cpu_text(unsigned int cpu, char *text, size_t room);	/* Its name in the machine, and what runs there */
++extern int			host_stands(void);					/* The debugger or a panic has stopped the machine */
++extern void			*host_memory(size_t size);
++extern int			host_take(volatile uint32_t *lock);	/* Without a wait: 1 when it was 0 and is ours now */
++/* A message from any place, on the firmware's console and in the message buffer when nobody holds that; waits for no lock */
++extern void			host_say(const char *text);
++
+ #endif /* _PPC_MACHINE_HOST_H_ */
+--- a/osfmk/ppc/model_dep.c
++++ b/osfmk/ppc/model_dep.c
+@@ -101,6 +101,10 @@
+ #include <ppc/db_machdep.h>
+ #include <ppc/kept.h>
+ #include <ppc/panic_restart.h>
++#include <ppc/machine_host.h>
++#include <ppc/opal.h>
++#include <ppc/watch.h>
++#include <kern/kalloc.h>
+ 
+ #include <kern/clock.h>
+ #include <kern/debug.h>
+@@ -338,9 +342,93 @@
+ {
+ 	/* a field of 32 bits, which programs know to say 2 GB for 2 GB and more; max_mem has it all */
+ 	machine_info.memory_size = (mem_size > 0x80000000ULL) ? 0x80000000U : (uint32_t)mem_size;
++}
++
++/*
++ * What the machine files in C ask of this kernel (ppc/machine_host.h)
++ */
++extern void			*proc_name_address(void *p);
++extern int			proc_pid(void *p);
++extern boolean_t	bsd_log_lock_try(void);
++extern void			bsd_log_unlock(void);
++extern void			log_putc_locked(char c);
++
++unsigned int
++host_cpus(void)
++{
++	return max_ncpus;
++}
++
++unsigned int
++host_cpu(void)
++{
++	return cpu_number();
+ }
+ 
++int
++host_cpu_runs(unsigned int cpu)
++{
++	return PerProcTable[cpu].ppe_vaddr->running;
++}
++
++/* The processor has not answered for long: the thread it runs stays, and can be read without a lock */
++void
++host_cpu_text(unsigned int cpu, char *text, size_t room)
++{
++	thread_t	thread = cpu_to_processor(cpu)->active_thread;
++	void		*process = thread != THREAD_NULL && thread->task != TASK_NULL ? thread->task->bsd_info : NULL;
++
++	snprintf(text, room, "PIR 0x%03x, process %d, %.32s", PerProcTable[cpu].ppe_vaddr->ppPIR,
++		process ? proc_pid(process) : 0, process ? (const char *)proc_name_address(process) : "kernel_task");
++}
++
++int
++host_stands(void)
++{
++	return debug_mode != 0 || panicstr != NULL;
++}
++
++void *
++host_memory(size_t size)
++{
++	return kalloc(size);
++}
++
++int
++host_take(volatile uint32_t *lock)
++{
++	return hw_compare_and_store(0, 1, lock);
++}
++
++void
++host_say(const char *text)
++{
++	unsigned int length = (unsigned int)strlen(text);
++
++	opal_console_write(text, length);
++	if (length && text[length - 1] == '\n')
++		opal_console_write("\r", 1);
++	if (bsd_log_lock_try()) {
++		while (*text)
++			log_putc_locked(*text++);
++		bsd_log_unlock();
++	}
++}
++
++/* The boot arguments watchdog and watchdog_panic: seconds, 0 for none */
+ static void
++watch_prepare(void)
++{
++	uint32_t	limit = WATCH_SECONDS, after = 0;
++
++	if (!opal_console)
++		return;												/* A Power Mac: its hypervisor decrementer is not ours */
++	(void)PE_parse_boot_argn("watchdog", &limit, sizeof (limit));
++	(void)PE_parse_boot_argn("watchdog_panic", &after, sizeof (after));
++	watch_start(limit, after);
++}
++
++static void
+ panic_restart_stack(vm_offset_t stack, vm_size_t size)
+ {
+ 	ppnum_t	page;
+@@ -378,6 +466,7 @@
+ /*	Note that we must initialize the stepper tables AFTER the clock is configured!!!!! */
+ 	if(pmsExperimental & 1) pmsCPUConf();	/* (EXPERIMENTAL) Initialize the stepper tables */
+ 	perfmon_init();
++	watch_prepare();
+ 	return;
+ 
+ }
+--- a/osfmk/ppc/watch.c
++++ b/osfmk/ppc/watch.c
+@@ -0,0 +1,141 @@
++/*
++ * The watch over the processors (ppc/watch.h).
++ *
++ * The hypervisor decrementer is no way into a processor that has its interruptions off: in hypervisor state, where this kernel runs,
++ * its interruption waits for MSR[EE] as the decrementer's does (Power ISA 2.07B, Book III-S, 6.5.12).  So each processor looks at all
++ * the others.  The hypervisor decrementer says when, whatever the kernel's own timers do.  It makes no exception when it runs out
++ * in a power-saving mode (7.5), and does not end one: the timer interruption that ends it looks then, and sets it again.
++ * It may be one for each thread or one for the core (POWER8 User's Manual 1.3, 3.5.9 and table 3-8 differ): one look for a core
++ * is enough.
++ */
++
++#include <ppc/machine_host.h>
++#include <ppc/kept.h>
++#include <ppc/watch.h>
++
++/* SPR 310 is the hypervisor decrementer, SPR 318 LPCR */
++#define LPCR_HDICE		1ULL					/* The hypervisor decrementer interrupts */
++#define HDEC_FAR		0x7FFFFFFFULL
++
++struct watched {
++	volatile uint64_t	timer;					/* The time base at the last timer interruption; 0: not watched */
++	volatile uint64_t	place;					/* Where it came */
++	volatile uint32_t	named;					/* The message is out */
++	uint32_t			unused[27];				/* A cache line for each processor */
++};
++
++static struct watched		*watch;				/* By the processor's number */
++static unsigned int			watch_cpus;
++static uint64_t				watch_limit, watch_panic, watch_period;
++static volatile uint32_t	watch_busy;			/* A processor looks */
++static volatile uint64_t	watch_last;			/* When one looked last */
++static uint64_t				watch_since;		/* What was before does not count: nobody looked for a long time */
++
++void
++watch_start(uint32_t limit, uint32_t panic_after)
++{
++	struct watched	*all;
++	unsigned int	cpus = host_cpus();
++	uintptr_t		room;
++
++	if (limit == 0 || host_second() == 0)
++		return;
++	room = (uintptr_t)host_memory((cpus + 1) * sizeof(struct watched));
++	if (room == 0)
++		return;
++	all = (struct watched *)((room + sizeof(struct watched) - 1) & ~(uintptr_t)(sizeof(struct watched) - 1));
++	bzero(all, cpus * sizeof(struct watched));
++	watch_cpus = cpus;
++	watch_limit = limit * host_second();
++	watch_panic = panic_after * host_second();
++	watch_period = watch_limit / 5;
++	if (watch_period > HDEC_FAR)
++		watch_period = HDEC_FAR;
++	watch_last = watch_since = host_time();
++	host_order();
++	watch = all;
++}
++
++static void
++watch_set(int now)
++{
++	if (now || (int32_t)HOST_SPR_GET(310) < 0)
++		HOST_SPR_PUT(310, watch ? watch_period : HDEC_FAR);
++	if (watch && !(HOST_SPR_GET(318) & LPCR_HDICE))
++		HOST_SPR_PUT(318, HOST_SPR_GET(318) | LPCR_HDICE);
++	__asm__ volatile("isync");
++}
++
++static void
++watch_look(uint64_t now)
++{
++	char			line[256], what[96];
++	struct watched	*w;
++	unsigned int	cpu, stopped = 0;
++	uint64_t		from, gone = 0;
++
++	if (now - watch_last < watch_period || !host_take(&watch_busy))
++		return;
++	if (now - watch_last > watch_limit / 2 || host_stands())
++		watch_since = now;
++	watch_last = now;
++	kept_time();
++	for (cpu = 0; cpu < watch_cpus && !host_stands(); cpu++) {
++		w = &watch[cpu];
++		if (w->timer == 0)
++			continue;
++		if (!host_cpu_runs(cpu)) {
++			w->timer = 0;							/* Until its next timer interruption */
++			continue;
++		}
++		from = w->timer > watch_since ? w->timer : watch_since;
++		if (now < from || now - from < watch_limit)
++			continue;
++		if (!w->named) {
++			w->named = 1;
++			host_cpu_text(cpu, what, sizeof(what));
++			snprintf(line, sizeof(line), "Processor %u (%s) has taken no timer interruption for %llu s; the last one came at 0x%016llx\n",
++				cpu, what, (now - w->timer) / host_second(), w->place);
++			host_say(line);
++		}
++		if (watch_panic != 0 && now - from >= watch_panic) {
++			stopped = cpu + 1;
++			gone = (now - w->timer) / host_second();
++		}
++	}
++	host_order();
++	watch_busy = 0;
++	if (stopped)
++		panic("Processor %u has taken no timer interruption for %llu s", stopped - 1, gone);
++}
++
++void
++watch_timer(uint64_t place)
++{
++	char			line[128];
++	struct watched	*w;
++	uint64_t		now, gone;
++
++	if (watch == NULL)
++		return;
++	w = &watch[host_cpu()];
++	now = host_time();
++	gone = now - w->timer;
++	w->place = place;
++	w->timer = now;
++	if (w->named) {
++		w->named = 0;
++		snprintf(line, sizeof(line), "Processor %u takes timer interruptions again, after %llu s\n", host_cpu(), gone / host_second());
++		host_say(line);
++	}
++	watch_set(0);
++	watch_look(now);
++}
++
++void
++watch_interruption(void)
++{
++	watch_set(1);
++	if (watch != NULL)
++		watch_look(host_time());
++}
+--- a/osfmk/ppc/watch.h
++++ b/osfmk/ppc/watch.h
+@@ -0,0 +1,22 @@
++/*
++ * The watch over the processors: one that takes no timer interruption any more, because it loops or waits with interruptions off,
++ * is named in a message.
++ */
++
++#ifndef _PPC_WATCH_H_
++#define _PPC_WATCH_H_
++
++#include <stdint.h>
++
++#define WATCH_SECONDS	10				/* Without a timer interruption, when the boot argument watchdog says nothing */
++
++/* Called once, when memory can be had.  limit in seconds, 0: no watch.  After panic_after seconds the machine panics; 0: never */
++extern void		watch_start(uint32_t limit, uint32_t panic_after);
++
++/* A timer interruption of this processor, which came at this address; interruptions are off */
++extern void		watch_timer(uint64_t place);
++
++/* One of its hypervisor decrementer */
++extern void		watch_interruption(void);
++
++#endif /* _PPC_WATCH_H_ */

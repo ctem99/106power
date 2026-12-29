@@ -38,7 +38,7 @@ PORT = (
     ('System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow', CORES),
     ('System/Library/CoreServices/loginwindow.app/Contents/Resources/*.lproj/AboutThisMac.strings', CORES),
     ('System/Library/Frameworks/Accelerate.framework/*/vImage', CORES),
-    ('usr/bin/hostinfo', CORES), ('usr/sbin/dtrace', CORES), ('usr/lib/libdtrace.dylib', CORES), ('usr/lib/dtrace/*.d', CORES),
+    ('usr/sbin/dtrace', CORES), ('usr/lib/libdtrace.dylib', CORES), ('usr/lib/dtrace/*.d', CORES),
     ('private/var/root/.profile', 'src/p36-leopard/profile.sh'),
     ('Users/user/.ssh/authorized_keys', 'the login over ssh, src/p2-guests/leopard-setup.sh'),
     ('private/etc/ssh_host_*', "this system's ssh keys, src/p2-guests/leopard-setup.sh"),

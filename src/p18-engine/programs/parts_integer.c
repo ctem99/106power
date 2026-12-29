@@ -109,8 +109,14 @@ static u64 carries(u64 length)
     while (length--)
         for (int round = 0; round < 4; round++) {
             u64 *x = a, *y = b, n = 64, t;
+#ifdef __aarch64__
+            u64 u;
+            __asm__ volatile("adds xzr, xzr, xzr\n1:\tldr %3, [%0]\n\tldr %4, [%1], #8\n\tadcs %3, %3, %4\n\tstr %3, [%0], #8\n\tsub %2, %2, #1\n\tcbnz %2, 1b"
+                             : "+r"(x), "+r"(y), "+r"(n), "=&r"(t), "=&r"(u) : : "cc", "memory");
+#else
             __asm__ volatile("clc\n1:\tmovq (%0), %3\n\tadcq (%1), %3\n\tmovq %3, (%0)\n\tleaq 8(%0), %0\n\tleaq 8(%1), %1\n\tdecq %2\n\tjnz 1b"
                              : "+r"(x), "+r"(y), "+r"(n), "=&r"(t) : : "cc", "memory");
+#endif
         }
     return mixed(a[63], a[0]);
 }
@@ -227,7 +233,7 @@ static u64 records(u64 length)
     return sum;
 }
 
-/* choices without jumps: cmp, setcc, cmovcc */
+/* choices without jumps: cmp, setcc, cmovcc; ccmp, csel, csinc and their kin */
 
 static u64 choose(u64 length)
 {
@@ -235,8 +241,13 @@ static u64 choose(u64 length)
     while (length--)
         for (int k = 0; k < 40; k++) {
             u64 r = random_number(), n = r >> 32, m = (u32)r, t;
+#ifdef __aarch64__
+            __asm__("cmp %1, %2\n\tcsel %1, %1, %2, hi\n\tcset %0, hs\n\tccmp %w1, %w2, #3, ne\n\tcsneg %2, %2, %0, gt\n\tccmn %2, #5, #8, vs\n\tcinc %0, %0, mi"
+                    : "=&r"(t), "+r"(n), "+r"(m) : : "cc");
+#else
             __asm__("cmpq %2, %1\n\tcmovbq %2, %1\n\tsetaeb %b0\n\tmovzbl %b0, %k0\n\tcmpl %k2, %k1\n\tcmovgl %k0, %k2\n\ttestq %2, %2\n\tsetsb %b0"
                     : "=&q"(t), "+r"(n), "+r"(m) : : "cc");
+#endif
             sum += n ^ m ^ (t & 1);
         }
     return sum;
@@ -250,7 +261,12 @@ static u64 shifts(u64 length)
     while (length--)
         for (int k = 0; k < 40; k++) {
             u64 r = random_number(), by = r >> 58, a = r, b = ~r;
+#ifdef __aarch64__
+            __asm__("lsl %0, %0, %2\n\tlsr %w1, %w1, %w2\n\tror %0, %0, %2\n\tasr %1, %1, %2\n\textr %0, %1, %0, #23\n\tror %w0, %w0, %w2\n\tbfi %1, %0, #7, #30"
+                    : "+r"(a), "+r"(b) : "r"(by));
+#else
             __asm__("shlq %%cl, %0\n\tshrl %%cl, %k1\n\trolq %%cl, %0\n\tsarq %%cl, %1\n\tshldq %%cl, %0, %1\n\trorl %%cl, %k0" : "+r"(a), "+r"(b), "+c"(by) : : "cc");
+#endif
             sum += a ^ b;
         }
     return sum;
@@ -258,20 +274,36 @@ static u64 shifts(u64 length)
 
 /* bits looked for, tested and counted, bytes turned round */
 
-__attribute__((target("popcnt"))) static u64 bits(u64 length)
+#ifdef __aarch64__
+static u64 ones(u64 v)                                /* cnt is an instruction of vector registers */
+{
+    u64 n = 0;
+    for (; v; v &= v - 1)
+        n++;
+    return n;
+}
+#else
+#define ones(v) ((u64)__builtin_popcountl(v))
+__attribute__((target("popcnt")))
+#endif
+static u64 bits(u64 length)
 {
     u64 sum = 0;
     while (length--)
         for (int k = 0; k < 40; k++) {
             u64 r = random_number() | 1ul << 40, low, high;
+#ifdef __aarch64__
+            __asm__("rbit %0, %2\n\tclz %0, %0\n\tcls %1, %2\n\tadd %1, %1, %2, uxtb #3" : "=&r"(low), "=&r"(high) : "r"(r));
+#else
             __asm__("bsfq %2, %0\n\tbsrq %2, %1" : "=r"(low), "=r"(high) : "r"(r) : "cc");
-            sum += (u64)__builtin_popcountl(r) + low + high + (r >> (sum & 63) & 1);
+#endif
+            sum += ones(r) + low + high + (r >> (sum & 63) & 1);
             sum ^= __builtin_bswap64(r);
         }
     return sum;
 }
 
-/* rep movsb, rep stosq and repne scasb over 64 to 256 bytes */
+/* rep movsb, rep stosq and repne scasb over 64 to 256 bytes; ldp and stp, and a load of a byte that moves its address */
 
 static u64 strings(u64 length)
 {
@@ -282,11 +314,20 @@ static u64 strings(u64 length)
         void *d = to, *s = from;
         u64 n = 256;
         from[length & 255] = (u8)sum | 1;
+#ifdef __aarch64__
+        __asm__ volatile("1:\tldp x8, x9, [%1], #32\n\tldp x10, x11, [%1, #-16]\n\tstp x8, x9, [%0], #32\n\tstp x10, x11, [%0, #-16]\n\tsubs %2, %2, #32\n\tb.ne 1b"
+                         : "+r"(d), "+r"(s), "+r"(n) : : "x8", "x9", "x10", "x11", "cc", "memory");
+        d = from, n = 8;
+        __asm__ volatile("1:\tstp %2, %2, [%0], #16\n\tsubs %1, %1, #2\n\tb.gt 1b" : "+r"(d), "+r"(n) : "r"(sum | 0x0101010101010101) : "cc", "memory");
+        to[200] = 0, d = to, n = 256;
+        __asm__ volatile("1:\tldrb w8, [%0], #1\n\tsub %1, %1, #1\n\tcbz w8, 2f\n\tcbnz %1, 1b\n2:" : "+r"(d), "+r"(n) : : "x8", "memory");
+#else
         __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
         d = from, n = 8;
         __asm__ volatile("rep stosq" : "+D"(d), "+c"(n) : "a"(sum | 0x0101010101010101) : "memory");
         to[200] = 0, d = to, n = 256;                 /* the only 0: scasb goes as far each time */
         __asm__ volatile("repne scasb" : "+D"(d), "+c"(n) : "a"(0) : "cc", "memory");
+#endif
         sum = mixed(sum, n + to[100]);
     }
     return sum;

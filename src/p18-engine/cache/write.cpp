@@ -306,6 +306,8 @@ std::string in_folder(const options &opt, const std::string &path, const std::st
     elf_program program;
     if (const std::string wrong = read_elf(input, &program); !wrong.empty())
         return path + ": " + wrong;
+    if (program.arm64)
+        return path + ": is for arm64, of which no file is kept yet";
 
     // every part reads this copy, so all are of one input whatever happens to the program's file meanwhile
     const std::string copy = folder + "/input", layout = folder + "/script", joined = folder + "/linked";

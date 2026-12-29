@@ -1,0 +1,59 @@
+A call that Mac OS X 10.5 has and xnu-1504 has not ended the program with SIGSYS ("Bad system call"): the seven of AppleTalk, which any program can reach
+through libSystem's ATsocket and its like, sbrk, the two between kqueue and port sets, and those for a mutex shared between processes. On a system of
+10.5 they are refused with the error 1228 gives; a number that neither has still ends the program.
+
+--- a/bsd/dev/ppc/systemcalls.c
++++ b/bsd/dev/ppc/systemcalls.c
+@@ -53,6 +53,7 @@
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
+ #include <sys/sysent.h>
++#include <sys/sysctl.h>
+ #include <sys/sysproto.h>
+ #include <sys/kauth.h>
+ 
+@@ -71,6 +72,34 @@
+ 	thread_t act);
+ 
+ extern lck_spin_t * tz_slock;
++
++/*
++ * Calls that Mac OS X 10.5 has and this kernel has not: a program that makes one is told no as it was there, and not ended by SIGSYS.  The answers
++ * are those xnu-1228.15.4 gives to a call it cannot fulfil: of the seven of AppleTalk, that of a machine on which AppleTalk is off.
++ */
++static boolean_t
++refused_in_10_5(unsigned int code, int *error)
++{
++	switch (code) {
++		case 17:					/* obreak */
++			*error = ENOMEM;
++			return(TRUE);
++		case 69: case 70:				/* sbrk, sstk */
++		case 214: case 215:				/* kqueue_from_portset_np, kqueue_portset_np */
++			*error = ENOTSUP;
++			return(TRUE);
++		case 72:					/* ovadvise */
++			*error = 0;
++			return(TRUE);
++		case 206: case 207: case 208: case 209: case 210: case 211: case 212:		/* ATsocket to ATPgetrsp */
++			*error = ESHUTDOWN;
++			return(TRUE);
++		case 301: case 302: case 303: case 304: case 305: case 306: case 307: case 308: case 309: case 312: case 321:	/* __pthread_mutex_*, __pthread_cond_* */
++			*error = EINVAL;
++			return(TRUE);
++	}
++	return(FALSE);
++}
+ 
+ /*
+  * Function:	unix_syscall
+@@ -186,7 +215,8 @@
+ 	uthread->uu_vpindex = 0;
+ #endif
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+-	error = (*(callp->sy_call))(proc, (void *)uthread->uu_arg, &(uthread->uu_rval[0]));
++	if (!system_of_10_5 || callp->sy_call != (sy_call_t *)nosys || !refused_in_10_5(code, &error))
++		error = (*(callp->sy_call))(proc, (void *)uthread->uu_arg, &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ #if CONFIG_MACF
+ 	mac_thread_userret(code, error, thread_act);

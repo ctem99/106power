@@ -1,0 +1,94 @@
+POWER9 (PVR 0x004E) has an entry with its own set of properties.
+POWER9 User's Manual 2.1: version p. 81, caches of 32 KB pp. 39 and 42, L2 of 512 KB and L3 of 10 MB for a pair of cores p. 155, 68 bits
+virtual and 51 real p. 107.  LPCR has PECE, MER and LPES where a POWER8 has them (p. 98), so that the start is the same.
+It has no nap instruction, and stop is not used yet: it neither naps nor sleeps.
+
+It finds its hash table by a partition table, which this kernel does not make.  It says so after the first lines and stops there,
+before it would translate.
+
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -587,6 +587,7 @@ int main(int argc, char *argv[])
+ 	DECLARE64("prSet32",			prSet32);
+ 	DECLARE64("prSet970",			prSet970);
+ 	DECLARE64("prSetPower8",		prSetPower8);
++	DECLARE64("prSetPower9",		prSetPower9);
+ 	DECLARE("KERN_NOT_SUPPORTED",	KERN_NOT_SUPPORTED);
+ 
+ 	DECLARE("RESET_HANDLER_REAL",	RESET_HANDLER_REAL);
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -510,6 +510,8 @@ pmap_bootstrap(uint64_t msize, vm_size_t kmapsize)
+ 	addr += cpusize;
+ 	cpu_table_report();
+ 
++	if (!(BootProcInfo.pf.pfProperties & prHashSDR1))		/* Translation needs a hash table of this kind */
++		panic("pmap_bootstrap: the processor finds no hash table by SDR1, and this kernel makes no other\n");
+ 	hw_hash_init();											/* Initiaize the hash table and PCA */
+ 	hw_setup_trans();										/* Set up hardware registers needed for translation */
+ 		
+--- a/osfmk/ppc/properties.h
++++ b/osfmk/ppc/properties.h
+@@ -66,6 +66,8 @@
+ #define prSet970			(prHashSDR1 | prHID | prIOHole | prLwsync)
+ #define prSetPower8			(prHypervisor | prHashSDR1 | prTlbieMany | prDcbz128 | prNap | prXICS | prStrongOrder | prTransactions \
+ 							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
++#define prSetPower9			(prHypervisor | prHashPartition | prRadix | prTlbieMany | prDcbz128 | prStop | prXIVE | prStrongOrder \
++							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
+ 
+ #include <stdint.h>
+ 
+--- a/osfmk/ppc/spec_reg.h
++++ b/osfmk/ppc/spec_reg.h
+@@ -47,5 +47,6 @@
+ #define PROCESSOR_VERSION_POWER8E	0x004B	/* Murano */
+ #define PROCESSOR_VERSION_POWER8NVL	0x004C	/* Naples */
+ #define PROCESSOR_VERSION_POWER8	0x004D	/* Venice */
++#define PROCESSOR_VERSION_POWER9	0x004E	/* Nimbus and Cumulus */
+ 
+ #endif /* _PPC_SPEC_REG_H_ */
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -923,9 +923,16 @@ inin970ki:	icbi	0,r11								; Kill I$
+ ;			So are HFSCR and FSCR, and firmware leaves in them what it finds.  HFSCR has every facility on, so that one place says
+ ;			what a program may use: FSCR, MSR and MMCR0.  FSCR has none on, and facility.s gets the first use.
+ ;
++;			POWER9 has these registers and fields too, and nothing here to nap with.
++;
++
++initPower9:
++			lis		r20,hi16(10*1024*1024)				; The L3 of a pair of cores
++			b		initPowerx							; The rest is as on a POWER8
+ 
+ initPower8:
+ 			lis		r20,hi16(8*1024*1024)				; The core's own part of the L3
++initPowerx:
+ 			li		r0,HFSCR_ALL						; Every facility...
+ 			li		r11,0								; None...
+ 			mtspr	hfscr,r0							; ...as far as the hypervisor is asked
+@@ -1424,6 +1431,25 @@ processor_types:
+ 			.long	68
+ 			.long	50
+ 
++;	POWER9 (Nimbus and Cumulus).  Its stop instruction is not used yet: it neither naps nor sleeps
++
++			.align	2
++			.long	0xFFFF0000		; All revisions
++			.short	PROCESSOR_VERSION_POWER9
++			.short	0
++			.long	pfFloat | pfAltivec | pfSMPcap | pf128Byte | pf64Bit | pfL2
++			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
++			.long	0
++			.quad	prSetPower9
++			.quad	initPower9
++			.long	CPU_SUBTYPE_POWERPC_970
++			.long	128
++			.long	32*1024
++			.long	32*1024
++			.long	128
++			.long	68
++			.long	51
++
+ ;	All other processors are not supported
+ 
+ 			.align	2

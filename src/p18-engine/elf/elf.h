@@ -1,4 +1,4 @@
-// The reader of ELF files: static x86-64 programs for Linux.
+// The reader of ELF files: static x86-64 and arm64 programs for Linux.
 #pragma once
 #include <string>
 #include <vector>
@@ -15,6 +15,7 @@ struct elf_segment {
 };
 
 struct elf_program {
+    bool arm64 = false;                               // else x86-64
     u64 entry = 0;
     u64 headers = 0, header_size = 0, header_count = 0;     // the program headers in memory; `headers` 0 when no segment has them
     std::vector<elf_segment> segments;                // by address, none of size 0, no two overlapping
