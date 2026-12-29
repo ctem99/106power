@@ -1,0 +1,540 @@
+The last messages of the kernel and the text of a panic outlive a restart.
+Both are kept in a range of memory at a fixed real address, 640 KB below 0x20000000, which the firmware layer never hands over as free: a range
+in use of the new kind kMemoryKept. Its two slots are taken in turn by the starts of the kernel, so that the text of the start before stays readable.
+A slot holds a header, up to 60 KB of the text of the panic and a ring with the last 256 KB of the message buffer, written character by character;
+a mark and two sums tell text from what a restart has left of something else. The sum of the ring is kept up with every character, so that the
+messages hold after a reset without a panic too.
+- commit_paniclog writes the text of the panic there first, before the NVRAM: it takes no lock and no memory, and works from the first
+  message on, before the VM system.
+- The NVRAM log needs no change: IODTNVRAM::savePanicInfo, PowerNVNVRAM's write and the OPAL call below them take no lock.
+- A start says in its messages how the last one ended: panic, stop without a panic, or restart as asked. `sysctl -b kern.kept_panic` and
+  `sysctl -b kern.kept_messages` print the text, for the superuser.
+- Without the range (an older firmware layer, a Power Mac's BootX) the kernel says so and starts as before.
+kept.c is written for a little-endian kernel too: what it takes from its kernel is in machine_host.h.
+
+--- a/bsd/conf/files.ppc
++++ b/bsd/conf/files.ppc
+@@ -15,2 +15,3 @@
+ bsd/dev/ppc/stubs.c		standard
++bsd/dev/ppc/kept_sysctl.c	standard
+ bsd/dev/ppc/systemcalls.c	standard
+--- a/bsd/dev/ppc/kept_sysctl.c
++++ b/bsd/dev/ppc/kept_sysctl.c
+@@ -0,0 +1,38 @@
++/*
++ * The text that the last start left (osfmk/ppc/kept.h), for the superuser as dmesg: kern.kept_panic is the text of its panic,
++ * kern.kept_messages its last 256 KB of messages.  Both are empty when it ended as asked, and when no text was kept.  They are opaque
++ * values, which a list of all variables leaves out: sysctl -b prints them.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/kauth.h>
++#include <sys/proc_internal.h>
++#include <sys/sysctl.h>
++#include <kern/kalloc.h>
++
++extern uint64_t		kept_text(int what, char *to, uint64_t room);
++
++static int
++sysctl_kept_text(__unused struct sysctl_oid *oidp, __unused void *arg1, int arg2, struct sysctl_req *req)
++{
++	uint64_t	length;
++	char		*text;
++	int			error = suser(kauth_cred_get(), &current_proc()->p_acflag);
++
++	if (error)
++		return error;
++	length = kept_text(arg2, NULL, 0);
++	if (length == 0 || req->oldptr == USER_ADDR_NULL)
++		return SYSCTL_OUT(req, NULL, length);			/* How long it is */
++	if ((text = kalloc(length)) == NULL)
++		return ENOMEM;
++	(void)kept_text(arg2, text, length);
++	error = SYSCTL_OUT(req, text, length);
++	kfree(text, length);
++	return error;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, kept_panic, CTLTYPE_OPAQUE | CTLFLAG_RD, NULL, 0, sysctl_kept_text, "S,text", "The text of the last start's panic");
++SYSCTL_PROC(_kern, OID_AUTO, kept_messages, CTLTYPE_OPAQUE | CTLFLAG_RD, NULL, 1, sysctl_kept_text, "S,text", "The last start's messages");
+--- a/bsd/kern/subr_log.c
++++ b/bsd/kern/subr_log.c
+@@ -108,6 +108,9 @@
+ extern void bsd_log_lock(void);
+ extern void bsd_log_unlock(void);
+ extern void bsd_log_init(void);
++#ifdef __ppc__
++extern void kept_putc(char c);		/* osfmk/ppc/kept.c */
++#endif
+ 
+ /* XXX wants a linker set so these can be static */
+ extern d_open_t         logopen;
+@@ -369,6 +372,9 @@
+ 			mbp->msg_bufc[i] = 0;
+ 	}
+ 	mbp->msg_bufc[mbp->msg_bufx++] = c;
++#ifdef __ppc__
++	kept_putc(c);			/* and where it outlives a restart */
++#endif
+ 	_logentrypend = 1;
+ 	if (mbp->msg_bufx < 0 || mbp->msg_bufx >= msgbufp->msg_size)
+ 		mbp->msg_bufx = 0;
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -53,2 +53,3 @@
+ osfmk/ppc/bcopy.s			standard
++osfmk/ppc/kept.c			standard
+ osfmk/ppc/atomic_switch.s	standard
+--- a/osfmk/ppc/kept.c
++++ b/osfmk/ppc/kept.c
+@@ -0,0 +1,207 @@
++/*
++ * The text that outlives a restart (ppc/kept.h).
++ *
++ * The range is used at its real address, with translation off and, once kept_range() is mapped there, with it on.
++ */
++
++#include <ppc/machine_host.h>
++#include <ppc/kept.h>
++
++static struct kept_header	*kept;					/* The slot of this start */
++static struct kept_header	*kept_last;				/* and that of the last one, when it holds */
++static uint64_t				kept_real;
++static uint64_t				kept_from;				/* The time base when this start took its slot */
++
++static char *
++kept_ring(struct kept_header *slot)
++{
++	return (char *)slot + KEPT_RING_AT;
++}
++
++static uint64_t
++kept_sum(const char *text, uint64_t length, uint64_t first)
++{
++	uint64_t place, sum = first;
++
++	for (place = 0; place < length; place++)
++		sum += (uint8_t)text[place] * (2 * place + 1);
++	return sum;
++}
++
++static int
++kept_holds(struct kept_header *slot)
++{
++	uint32_t state = FW32(slot->state) & KEPT_STATE;
++
++	return FW64(slot->mark) == KEPT_MARK && FW32(slot->version) == KEPT_VERSION && state >= KEPT_RUNS && state <= KEPT_ENDED
++		&& FW64(slot->room) == KEPT_RING_ROOM && FW64(slot->panic_length) <= KEPT_PANIC_ROOM
++		&& FW64(slot->sum) == kept_sum(kept_ring(slot), KEPT_RING_ROOM, FW64(slot->count))
++		&& FW64(slot->panic_sum) == kept_sum((char *)slot + KEPT_PANIC_AT, FW64(slot->panic_length), FW64(slot->panic_length));
++}
++
++void
++kept_open(uint64_t real)
++{
++	struct kept_header	*slot, *older = NULL;
++	unsigned int		n;
++
++	if (real == 0)
++		return;
++	kept_real = real;
++	kept_from = host_time();
++	for (n = 0; n < KEPT_SLOTS; n++) {
++		slot = (struct kept_header *)(uintptr_t)(real + n * KEPT_SLOT_SIZE);
++		if (kept_holds(slot) && (kept_last == NULL || FW64(slot->start) > FW64(kept_last->start)))
++			kept_last = slot;
++	}
++	for (n = 0; n < KEPT_SLOTS; n++) {
++		slot = (struct kept_header *)(uintptr_t)(real + n * KEPT_SLOT_SIZE);
++		if (slot != kept_last)
++			older = slot;
++	}
++
++	slot = older;
++	slot->mark = 0;										/* Until all of it is there it holds nothing */
++	host_order();
++	bzero((char *)slot + sizeof(slot->mark), KEPT_SLOT_SIZE - sizeof(slot->mark));
++	slot->version = FW32(KEPT_VERSION);
++	slot->state = FW32(KEPT_RUNS);
++	slot->start = FW64(kept_last ? FW64(kept_last->start) + 1 : 1);
++	slot->room = FW64(KEPT_RING_ROOM);
++	host_order();
++	slot->mark = FW64(KEPT_MARK);
++	kept = slot;
++}
++
++uint64_t
++kept_range(void)
++{
++	return kept_real;
++}
++
++void
++kept_report(void)
++{
++	char			line[200];
++	const char		*text;
++	unsigned int	n;
++
++	if (kept == NULL) {
++		printf("Kept text: none, the loader keeps no range of memory for it\n");
++		return;
++	}
++	if (kept_last == NULL) {
++		printf("Kept text: none of an earlier start\n");
++		return;
++	}
++	switch (FW32(kept_last->state) & KEPT_STATE) {
++	case KEPT_PANICKED:
++		text = (const char *)kept_last + KEPT_PANIC_AT;
++		for (n = 0; n < sizeof(line) - 1 && n < FW64(kept_last->panic_length) && (text[n] != '\n' || n == 0); n++)
++			line[n] = text[n] < ' ' ? ' ' : text[n];
++		line[n] = 0;
++		printf("Kept text: the last start panicked after %llu s: %s\n", FW64(kept_last->seconds), line);
++		printf("Kept text: sysctl -b kern.kept_panic and sysctl -b kern.kept_messages print it\n");
++		break;
++	case KEPT_RUNS:
++		printf("Kept text: the last start stopped without a panic after %llu s or more; sysctl -b kern.kept_messages prints its messages\n",
++			FW64(kept_last->seconds));
++		break;
++	default:
++		printf("Kept text: the last start ended as asked after %llu s\n", FW64(kept_last->seconds));
++		break;
++	}
++}
++
++void
++kept_putc(char c)
++{
++	uint64_t	count, place;
++	char		*at;
++
++	if (kept == NULL)
++		return;
++	count = FW64(kept->count);
++	place = count & (KEPT_RING_ROOM - 1);
++	at = kept_ring(kept) + place;
++	kept->sum = FW64(FW64(kept->sum) + 1 + ((uint64_t)(uint8_t)c - (uint8_t)*at) * (2 * place + 1));
++	*at = c;
++	kept->count = FW64(count + 1);
++}
++
++void
++kept_time(void)
++{
++	if (kept != NULL && host_second() != 0)
++		kept->seconds = FW64((host_time() - kept_from) / host_second());
++}
++
++void
++kept_panic(const char *text, uint64_t length)
++{
++	char		*to;
++	uint64_t	n;
++
++	if (kept == NULL)
++		return;
++	if (length > KEPT_PANIC_ROOM)
++		length = KEPT_PANIC_ROOM;
++	to = (char *)kept + KEPT_PANIC_AT;
++	kept->state = FW32(KEPT_PANICKED);
++	for (n = 0; n < length; n++)
++		to[n] = text[n];
++	kept->panic_length = FW64(length);
++	kept->panic_sum = FW64(kept_sum(to, length, length));
++	kept_time();
++	host_flush(kept, KEPT_SLOT_SIZE);
++}
++
++void
++kept_end(void)
++{
++	if (kept == NULL || (FW32(kept->state) & KEPT_STATE) != KEPT_RUNS)
++		return;
++	kept->state = FW32(KEPT_ENDED);
++	kept_time();
++	host_flush(kept, KEPT_SLOT_SIZE);
++}
++
++void
++kept_move(uint64_t from, uint64_t to, uint64_t size)
++{
++	uint64_t n;
++
++	if (kept == NULL || (n = FW64(kept->moves)) == KEPT_MOVES)
++		return;
++	kept->move[n].from = FW64(from);
++	kept->move[n].to = FW64(to);
++	kept->move[n].size = FW64(size);
++	kept->moves = FW64(n + 1);
++	host_flush(kept, sizeof(*kept));
++}
++
++uint64_t
++kept_text(int what, char *to, uint64_t room)
++{
++	const char	*from;
++	uint64_t	first = 0, length, wrap, n;
++
++	if (kept_last == NULL || (FW32(kept_last->state) & KEPT_STATE) == KEPT_ENDED)
++		return 0;
++	if (what == KEPT_TEXT_PANIC) {
++		from = (const char *)kept_last + KEPT_PANIC_AT;
++		length = FW64(kept_last->panic_length);
++		wrap = KEPT_PANIC_ROOM;
++	} else {
++		from = kept_ring(kept_last);
++		length = FW64(kept_last->count);
++		wrap = KEPT_RING_ROOM;
++		if (length > wrap) {
++			first = length & (wrap - 1);
++			length = wrap;
++		}
++	}
++	for (n = 0; to != NULL && n < length && n < room; n++)
++		to[n] = from[(first + n) % wrap];
++	return length;
++}
+--- a/osfmk/ppc/kept.h
++++ b/osfmk/ppc/kept.h
+@@ -0,0 +1,78 @@
++/*
++ * The text that outlives a restart: the last 256 KB of the kernel's messages and the text of a panic, in memory at a fixed real
++ * address.
++ *
++ * The firmware layer keeps the range out of the free memory, hands it to a 64-bit kernel as a range in use of the kind kMemoryKept
++ * (ppc/memory_handover.h) and shows at the next start what it finds there (src/p6-firmware/kept.h has the same layout).  Whether
++ * memory is left alone by a restart is the firmware's matter, so text counts only with its mark and its sums.
++ *
++ * The range is a row of slots of one form, which the starts take in turn: a start writes into the slot of the older text, and the
++ * text of the start before it can be read as long as this one runs.  All numbers are big-endian.
++ */
++
++#ifndef _PPC_KEPT_H_
++#define _PPC_KEPT_H_
++
++#include <stdint.h>
++
++#define KEPT_MARK			0x4B65707454657874ULL	/* "KeptText" */
++#define KEPT_VERSION		1
++
++#define KEPT_PANIC_AT		0x1000UL				/* In a slot, after the header: the text of the panic */
++#define KEPT_PANIC_ROOM		0xF000UL
++#define KEPT_RING_AT		0x10000UL				/* and the messages, a ring */
++#define KEPT_RING_ROOM		0x40000UL				/* A power of 2 */
++#define KEPT_SLOT_SIZE		(KEPT_RING_AT + KEPT_RING_ROOM)
++#define KEPT_SLOTS			2
++#define KEPT_SIZE			(KEPT_SLOTS * KEPT_SLOT_SIZE)
++
++/* How the start that wrote the slot ended */
++#define KEPT_RUNS			1						/* It has not said that it ended */
++#define KEPT_PANICKED		2
++#define KEPT_ENDED			3						/* By a restart or a power-off it was asked for */
++#define KEPT_STATE			0xFF
++#define KEPT_SHOWN			0x100					/* The firmware layer has shown the text */
++
++#define KEPT_MOVES			32
++
++struct kept_header {
++	uint64_t	mark;
++	uint32_t	version;
++	uint32_t	state;
++	uint64_t	start;								/* One more than that of the start before it */
++	uint64_t	seconds;							/* How long the start ran, as far as it was noted */
++	uint64_t	room;								/* KEPT_RING_ROOM */
++	uint64_t	count;								/* Characters written to the ring: the next goes to count % room */
++	uint64_t	sum;								/* count + each byte of the ring times (2 * its place + 1) */
++	uint64_t	panic_length;
++	uint64_t	panic_sum;							/* The same of the text of the panic, with its length */
++	uint64_t	moves;								/* Ranges firmware copies in a restart that preserves memory, */
++	struct {
++		uint64_t	from, to, size;					/* by their real addresses */
++	} move[KEPT_MOVES];
++};
++
++/* Takes the range at this address, 0 for none.  Called once, with translation off, before the first message */
++extern void			kept_open(uint64_t real);
++/* The address of the range, 0 for none: it is mapped there */
++extern uint64_t		kept_range(void);
++/* Says in a message what the range had of the last start */
++extern void			kept_report(void);
++
++/* The next character of the message buffer; the caller holds the buffer's lock */
++extern void			kept_putc(char c);
++/* The text of a panic.  From any place, more than once; takes no lock and allocates nothing */
++extern void			kept_panic(const char *text, uint64_t length);
++/* The machine restarts or goes off because it was asked to */
++extern void			kept_end(void);
++/* Notes how long this start has run */
++extern void			kept_time(void);
++/* Notes a range that firmware copies in a restart that preserves memory */
++extern void			kept_move(uint64_t from, uint64_t to, uint64_t size);
++
++/* The text of the last start, when it did not end as asked: copies up to room bytes, returns how long the whole is */
++#define KEPT_TEXT_PANIC		0
++#define KEPT_TEXT_MESSAGES	1
++extern uint64_t		kept_text(int what, char *to, uint64_t room);
++
++#endif /* _PPC_KEPT_H_ */
+--- a/osfmk/ppc/machine_host.h
++++ b/osfmk/ppc/machine_host.h
+@@ -0,0 +1,52 @@
++/*
++ * What a machine file in C that more than one kernel can use takes from the kernel it stands in; this is the header of
++ * xnu-1504.  Such a file names no structure of the kernel, and reads and writes numbers it shares with firmware through FW32 and
++ * FW64.
++ */
++
++#ifndef _PPC_MACHINE_HOST_H_
++#define _PPC_MACHINE_HOST_H_
++
++#include <stdint.h>
++#include <string.h>
++#include <mach/mach_types.h>
++#include <kern/misc_protos.h>
++#include <pexpert/pexpert.h>
++#include <ppc/machine_routines.h>
++
++/* A big-endian number in memory, read or to be written: as it is on a big-endian kernel */
++#define FW32(number)	((uint32_t)(number))
++#define FW64(number)	((uint64_t)(number))
++
++static __inline__ uint64_t
++host_time(void)											/* The time base */
++{
++	uint64_t now;
++
++	__asm__ volatile("mftb %0" : "=r" (now));
++	return now;
++}
++
++static __inline__ uint64_t
++host_second(void)										/* Its ticks in a second; 0 before the platform expert has read the tree */
++{
++	return gPEClockFrequencyInfo.timebase_frequency_hz;
++}
++
++static __inline__ void
++host_order(void)										/* What is stored before is seen before what is stored after */
++{
++	__asm__ volatile("sync" : : : "memory");
++}
++
++static __inline__ void
++host_flush(const void *from, uint64_t length)			/* Out of the caches into memory */
++{
++	const char *line = (const char *)((uintptr_t)from & ~(uintptr_t)31), *end = (const char *)from + length;
++
++	for (; line < end; line += 32)
++		__asm__ volatile("dcbf 0,%0" : : "r" (line) : "memory");
++	host_order();
++}
++
++#endif /* _PPC_MACHINE_HOST_H_ */
+--- a/osfmk/ppc/memory_handover.c
++++ b/osfmk/ppc/memory_handover.c
+@@ -133,3 +133,17 @@
+ 	}
+ 	return sum;
+ }
++
++uint64_t
++memory_handover_kept(const struct memory_list *in_use, uint64_t size)
++{
++	struct memory_piece	piece;
++	unsigned int		n;
++
++	for (n = 0; n < in_use->count; n++) {
++		piece = memory_handover_piece(in_use, n);
++		if (piece.what == kMemoryKept && piece.size == size)
++			return piece.base;
++	}
++	return 0;
++}
+--- a/osfmk/ppc/memory_handover.h
++++ b/osfmk/ppc/memory_handover.h
+@@ -22,6 +22,7 @@
+ #define kMemoryUntilUsed	3			/* The driver package, a frame buffer in memory: the kernel's when it is done with them */
+ #define kMemoryWhileUsed	4			/* A memory disk, the table of the devices' DMA */
+ #define kMemoryKernel		5			/* The kernel, with boot_args and the device tree */
++#define kMemoryKept			6			/* The text that outlives a restart (ppc/kept.h) */
+ 
+ struct memory_piece {
+ 	uint64_t			base;
+@@ -47,4 +48,7 @@
+ extern uint64_t		memory_handover_size(const struct memory_list *banks);
+ extern uint64_t		memory_handover_free(const struct memory_list *banks, const struct memory_list *in_use);
+ 
++/* The address of the range of kMemoryKept, when it has this size, else 0 */
++extern uint64_t		memory_handover_kept(const struct memory_list *in_use, uint64_t size);
++
+ #endif /* _PPC_MEMORY_HANDOVER_H_ */
+--- a/osfmk/ppc/model_dep.c
++++ b/osfmk/ppc/model_dep.c
+@@ -99,6 +99,7 @@
+ #include <ppc/lowglobals.h>
+ #include <ppc/machine_cpu.h>
+ #include <ppc/db_machdep.h>
++#include <ppc/kept.h>
+ 
+ #include <kern/clock.h>
+ #include <kern/debug.h>
+@@ -339,11 +340,13 @@
+ 	if(reboot)
+ 	{
+ 		printf("MACH Reboot\n");
++		kept_end();
+ 		PEHaltRestart(kPERestartCPU);
+ 	}
+ 	else
+ 	{
+ 		printf("CPU halted\n");
++		kept_end();
+ 		PEHaltRestart(kPEHaltCPU);
+ 	} 
+ 	while(1);
+@@ -537,6 +540,7 @@
+ void commit_paniclog(void) {
+ 	unsigned long pi_size = 0;
+ 
++	kept_panic(debug_buf, debug_buf_ptr - debug_buf);	/* Before it is packed, and first: it needs nothing but memory */
+ 	if (debug_buf_size > 0)	{
+ 		if (commit_paniclog_to_nvram) {
+ 			unsigned int bufpos;
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -59,2 +59,3 @@
+ #include <ppc/memory_handover.h>
++#include <ppc/kept.h>
+ #include <ppc/cpu_table.h>
+@@ -159,2 +160,4 @@
+ 	printf_init();										/* printf writes to bsd's message buffer too */
++	if(memory_handover(&banks, &in_use))
++		kept_open(memory_handover_kept(&in_use, KEPT_SIZE));	/* Before the first line, which it is to have */
+ 	printf("Processor version %08X, thread 0x%llX, MSR %016llX, stack at %p\n",
+@@ -167,2 +170,3 @@
+ 		memory_handover_size(&banks), banks.count, memory_handover_free(&banks, &in_use), in_use.count);
++	kept_report();
+ #endif
+--- a/osfmk/ppc/ppc_vm_init.c
++++ b/osfmk/ppc/ppc_vm_init.c
+@@ -59,6 +59,7 @@
+ #include <ppc/lowglobals.h>
+ #include <ppc/memory_handover.h>
+ #include <ppc/memory_free.h>
++#include <ppc/kept.h>
+ #include <ppc/serial_io.h>
+ 
+ #include <libkern/kernel_mach_header.h>
+@@ -264,6 +265,9 @@
+ 
+ 	pmap_map(trunc_page(sectDATAB), trunc_page(sectDATAB), 
+ 		round_page(sectDATAB+sectSizeDATA), VM_PROT_READ|VM_PROT_WRITE, VM_WIMG_USE_DEFAULT);
++
++	if (kept_range() != 0)														/* The text that outlives a restart */
++		pmap_map(kept_range(), kept_range(), kept_range() + KEPT_SIZE, VM_PROT_READ|VM_PROT_WRITE, VM_WIMG_USE_DEFAULT);
+ 
+ /* The KLD and LINKEDIT segments are unloaded in toto after boot completes,
+ * but via ml_static_mfree(), through IODTFreeLoaderInfo(). Hence, we have

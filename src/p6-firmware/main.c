@@ -2,9 +2,9 @@
  * P6 firmware layer: the C side of the 64-bit part. Made from src/p13-payload/main.c (console,
  * exceptions, OPAL calls). Writes its line to the OPAL console, gives waiting threads back to OPAL, moves
  * the kernel file, the device tree and itself where they have to be ("the places" below), after which it
- * starts again; then installs the exception vectors for its
- * own run, reads skiboot's flattened device tree, fills OpenBIOS's entry table (payload.h) with the
- * memory size, the initrd range, the FDT, the timebase rate and the reserved ranges, then drops to
+ * starts again; then installs the exception vectors for its own run, reads skiboot's flattened device tree,
+ * shows the text that a kernel kept over a restart (kept.h), fills OpenBIOS's entry table (payload.h) with
+ * the memory size, the initrd range, the FDT, the timebase rate and the reserved ranges, then drops to
  * 32-bit big-endian mode with MSR[HV] set through hrfid (p6_enter32 in entry.S) into the 32-bit part
  * (hooks32.c), which puts its console hooks into the table and enters OpenBIOS.
  *
@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include "payload.h"
 #include "skitree.h"
+#include "kept.h"
 
 /* Read by opal.S through the TOC */
 uint64_t p6_opal_base;
@@ -42,6 +43,7 @@ void p6_enter32(uint64_t entry32, void *fdt, uint64_t opal_base, uint64_t opal_e
 		uint64_t ofw_entry, uint64_t table);
 long opal_console_write(long term, int64_t *length, const char *buffer);
 long opal_cec_power_down(long request);
+long opal_poll_events(uint64_t *events);
 long opal_query_cpu_status(uint64_t server, uint8_t *status);
 long opal_reinit_cpus(uint64_t flags);
 long opal_start_cpu(uint64_t server, uint64_t address);
@@ -465,6 +467,7 @@ static void thread_settings(const void *fdt)
 
 /*
  * What must lie somewhere: this image at P6_LINK_BASE, with OpenBIOS's memory behind it up to OFW_MEM_END;
+ * before it the range of kept.h, which nothing else may hold;
  * the kernel file and the tree where OpenBIOS reaches them and no kernel is loaded over them, from
  * PLACE_LOW up to 2 GiB (build/openbios-mini/patches/powernv/0013, powernv_boot_macosx; 0001, powernv.h).
  * skiboot leaves everything so. kexec does not: the image and the file at the lowest free RAM, the tree at
@@ -524,7 +527,7 @@ static uint64_t find_place(uint64_t size, uint64_t ram, const char *what)
 static int well_placed(uint64_t base, uint64_t size, uint64_t ram)
 {
 	return base >= PLACE_LOW && base < PLACE_HIGH && size <= PLACE_HIGH - base && base + size <= ram &&
-	       !overlap(base, size, LAYER_BASE, OFW_MEM_END - LAYER_BASE);
+	       !overlap(base, size, KEPT_BASE, KEPT_SIZE) && !overlap(base, size, LAYER_BASE, OFW_MEM_END - LAYER_BASE);
 }
 
 /* from to, by doublewords where both and the size allow it, in the order that lets the two overlap */
@@ -660,6 +663,150 @@ static void put_in_place(void *fdt, struct fdt_info *in, uint64_t here, uint64_t
 	p6_move_self((void *)code, to, here, len, (void *)tree, opal_base, opal_entry);
 }
 
+/* --- the text kept over a restart (kept.h) --- */
+
+#define KEPT_TAIL	8192UL		/* what is shown of the messages before a panic */
+
+/* Text of any length to the console, which is given 5 s to take the next part of it */
+static void kept_write(const char *text, uint64_t len)
+{
+	uint64_t began = mftb(), done = 0, events;
+	char part[128];
+
+	while (done < len) {
+		int64_t n = 0;
+		long rc;
+
+		for (; n < (int64_t)sizeof(part) && done + n < len; n++) {
+			char c = text[done + n];
+
+			part[n] = c == '\n' || c == '\t' || (c >= ' ' && c < 127) ? c : '.';
+		}
+		rc = opal_console_write(0, &n, part);
+		if (rc == OPAL_SUCCESS && n > 0) {
+			done += n;
+			began = mftb();
+		} else if ((rc != OPAL_SUCCESS && rc != OPAL_BUSY && rc != OPAL_BUSY_EVENT) ||
+			   mftb() - began > 5 * 512000000UL) {	/* POWER8's timebase */
+			return;
+		}
+		opal_poll_events(&events);
+	}
+}
+
+static uint64_t kept_sum(const char *text, uint64_t len, uint64_t sum)
+{
+	uint64_t i;
+
+	for (i = 0; i < len; i++)
+		sum += (uint8_t)text[i] * (2 * i + 1);
+	return sum;
+}
+
+static int kept_holds(const struct kept_header *k)
+{
+	uint32_t state = k->state & KEPT_STATE;
+
+	return k->version == KEPT_VERSION && state >= KEPT_RUNS && state <= KEPT_ENDED &&
+	       k->room == KEPT_RING_ROOM && k->panic_length <= KEPT_PANIC_ROOM &&
+	       k->sum == kept_sum((const char *)k + KEPT_RING_AT, KEPT_RING_ROOM, k->count) &&
+	       k->panic_sum == kept_sum((const char *)k + KEPT_PANIC_AT, k->panic_length, k->panic_length);
+}
+
+/* the end of the messages, from the start of a line */
+static void kept_messages(const struct kept_header *k)
+{
+	const char *ring = (const char *)k + KEPT_RING_AT;
+	uint64_t at = k->count > KEPT_TAIL ? k->count - KEPT_TAIL : 0, first;
+
+	if (at)
+		while (at < k->count && ring[at++ % KEPT_RING_ROOM] != '\n')
+			;
+	while (at < k->count) {
+		first = at % KEPT_RING_ROOM;
+		uint64_t n = k->count - at < KEPT_RING_ROOM - first ? k->count - at : KEPT_RING_ROOM - first;
+
+		kept_write(ring + first, n);
+		at += n;
+	}
+}
+
+static void kept_line(const char *a, uint64_t seconds, const char *b)
+{
+	struct line l = { .len = 0 };
+
+	line_str(&l, "p6-firmware: ");
+	line_str(&l, a);
+	line_dec(&l, seconds);
+	line_str(&l, b);
+	line_end(&l);
+}
+
+/*
+ * Whether the range can be had, and what the last start left in it: a panic with the messages before it, or
+ * the messages of a start that did not end as asked, each shown once.
+ */
+static void kept_show(void *fdt, struct fdt_info *in)
+{
+	struct kept_header *k, *last = NULL;
+	struct line l = { .len = 0 };
+	const uint64_t *e;
+	uint32_t i;
+	int marked = 0, held = ram_from_zero(in) < KEPT_BASE + KEPT_SIZE;
+
+	for (i = 0; in->rsv && i + 16 <= in->rsv_len; i += 16)
+		held |= overlap(be64(in->rsv + i), be64(in->rsv + i + 8), KEPT_BASE, KEPT_SIZE);
+	for (e = rsvmap(fdt); e[1]; e += 2)
+		held |= overlap(e[0], e[1], KEPT_BASE, KEPT_SIZE);
+	if (held) {
+		line_str(&l, "p6-firmware: no text is kept over a restart: its range is not free memory");
+		line_end(&l);
+		return;
+	}
+	in->kept.base = KEPT_BASE;
+	in->kept.size = KEPT_SIZE;
+
+	for (i = 0; i < KEPT_SLOTS; i++) {
+		k = (struct kept_header *)(KEPT_BASE + i * KEPT_SLOT_SIZE);
+		if (k->mark != KEPT_MARK)
+			continue;
+		marked = 1;
+		if (kept_holds(k) && (!last || k->start > last->start))
+			last = k;
+	}
+	if (!last) {
+		line_str(&l, marked ? "p6-firmware: the text of an earlier start is not shown: its sum is wrong" :
+				      "p6-firmware: no text of an earlier start");
+		line_end(&l);
+		return;
+	}
+	if (last->state & KEPT_SHOWN) {
+		line_str(&l, "p6-firmware: no new text of an earlier start");
+		line_end(&l);
+		return;
+	}
+	switch (last->state) {
+	case KEPT_ENDED:
+		kept_line("the last start ended as asked after ", last->seconds, " s");
+		break;
+	case KEPT_PANICKED:
+		kept_line("the last start panicked after ", last->seconds, " s; its last messages:");
+		kept_messages(last);
+		kept_line("text of the panic, ", last->panic_length, " bytes:");
+		kept_write((const char *)last + KEPT_PANIC_AT, last->panic_length);
+		break;
+	default:
+		kept_line("the last start stopped without a panic after ", last->seconds, " s or more; its last messages:");
+		kept_messages(last);
+		break;
+	}
+	if (last->state != KEPT_ENDED) {
+		line_str(&l, "\np6-firmware: end of the kept text");
+		line_end(&l);
+	}
+	last->state |= KEPT_SHOWN;
+}
+
 /* --- the handoff --- */
 
 static void range_line(const char *what, uint64_t base, uint64_t size)
@@ -725,12 +872,13 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry, uint64_t here)
 	line_end(&l);
 	if (ofw_len < OFW_TABLE_OFFSET + sizeof(*t) || t->magic != OFW_TABLE_MAGIC ||
 	    t->version != OFW_TABLE_VERSION)
-		fail("no entry table PNOF version 4 at OpenBIOS's base + 0x10");
+		fail("no entry table PNOF version 5 at OpenBIOS's base + 0x10");
 
 	/* memory */
 	for (i = 0; i < in.nmem; i++)
 		range_line("memory", in.mem[i].base, in.mem[i].size);
-	list = table_room((rsv_count(fdt, &in) + 2) * sizeof(*list));
+	kept_show(fdt, &in);
+	list = table_room((rsv_count(fdt, &in) + 3) * sizeof(*list));
 	t->reserved = (uint32_t)(uint64_t)list;
 	table_fill(t, list, fdt, (uint64_t)fdt, &in, ((uint64_t)table_next + 4095) & ~4095UL);
 	for (i = 0; i < t->nr_reserved; i++)
