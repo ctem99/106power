@@ -1,0 +1,274 @@
+A fault in a map with pages of 16 KB brings the four pages of the kernel that make the map's page.
+vm_fault() enters the page of the address as in any map, and vm_fault_map_page() then has it called for the other three. What tells the two
+kinds of maps apart takes no instruction in a fault of a map with pages of 4 KB:
+- trap() gives vm_fault() the word map->fault_pmap as "caller_pmap", where it gave NULL. It is NULL in a map of 4 KB, the map's pmap in the other kind.
+- vm_fault() tests "caller_pmap" as before. Only when it is set, vm_fault_enter_caller() runs, which has a trap's fault answer KERN_MAP_PAGE.
+- trap() compares the answer with KERN_SUCCESS as before. Only when it is another one, KERN_MAP_PAGE is looked for.
+Counted on qemu powernv8 by function, for five kinds of faults: runs/P43/pages16k.
+
+diff --git a/osfmk/ppc/trap.c b/osfmk/ppc/trap.c
+index b38571b..ac6a761 100644
+--- a/osfmk/ppc/trap.c
++++ b/osfmk/ppc/trap.c
+@@ -125,6 +125,34 @@ extern void bsd_uprofil(time_value_t *, user_addr_t);
+ #endif /* MACH_BSD */
+ 
+ 
++/*
++ *	The rest of a fault in a map whose pages are several of the kernel's:
++ *	see vm_fault.h.  All it needs is taken from the savearea, so that
++ *	trap() keeps nothing for it over the call of vm_fault().
++ */
++static kern_return_t trap_map_page(struct savearea *ssp, int trapno) __attribute__((noinline));
++static kern_return_t
++trap_map_page(
++	struct savearea	*ssp,
++	int		trapno)
++{
++	thread_t	thread = current_thread();
++	vm_map_offset_t	addr;
++	vm_prot_t	type;
++
++	if (trapno == T_INSTRUCTION_ACCESS) {
++		addr = ssp->save_srr0;
++		type = PROT_EXEC | PROT_RO;
++	} else {
++		addr = ssp->save_dar;
++		type = (ssp->save_dsisr & MASK(DSISR_WRITE)) ? PROT_RW : PROT_RO;
++	}
++	if (!USER_MODE(ssp->save_srr1))
++		addr += thread->machine.umwRelo;	/* the kernel, in the user memory window */
++	return vm_fault_map_page(thread->map, vm_map_trunc_page(addr, PAGE_MASK), type,
++				 USER_MODE(ssp->save_srr1) ? THREAD_ABORTSAFE : THREAD_UNINT);
++}
++
+ struct savearea *trap(int trapno,
+ 			     struct savearea *ssp,
+ 			     unsigned int dsisr,
+@@ -379,12 +407,13 @@ struct savearea *trap(int trapno,
+ 
+ 			code = vm_fault(map, vm_map_trunc_page(offset, PAGE_MASK),
+ 					dsisr & MASK(DSISR_WRITE) ? PROT_RW : PROT_RO,
+-					FALSE, THREAD_UNINT, NULL, vm_map_trunc_page(0, PAGE_MASK));
++					FALSE, THREAD_UNINT, vm_map_fault_pmap(map), vm_map_trunc_page(offset, PAGE_MASK));
+ 
+ 			/* If we failed, there should be a recovery
+ 			 * spot to rfi to.
+ 			 */
+-			if (code != KERN_SUCCESS) {
++			if ((code != KERN_SUCCESS) &&
++			    ((code != KERN_MAP_PAGE) || trap_map_page(ssp, trapno))) {
+ 				if (thread->recover) {
+ 					ssp->save_srr0 = thread->recover;
+ 					thread->recover = (vm_offset_t)NULL;
+@@ -648,9 +677,10 @@ struct savearea *trap(int trapno,
+ 				
+ 				code = vm_fault(map, vm_map_trunc_page(dar, PAGE_MASK),
+ 					 dsisr & MASK(DSISR_WRITE) ? PROT_RW : PROT_RO,
+-					 FALSE, THREAD_ABORTSAFE, NULL, vm_map_trunc_page(0, PAGE_MASK));
++					 FALSE, THREAD_ABORTSAFE, vm_map_fault_pmap(map), vm_map_trunc_page(dar, PAGE_MASK));
+ 	
+-				if ((code != KERN_SUCCESS) && (code != KERN_ABORTED)) {
++				if ((code != KERN_SUCCESS) && (code != KERN_ABORTED) &&
++				    ((code != KERN_MAP_PAGE) || trap_map_page(ssp, trapno))) {
+ 					UPDATE_PPC_EXCEPTION_STATE;
+ 					exception = EXC_BAD_ACCESS;
+ 					subcode = dar;
+@@ -668,9 +698,10 @@ struct savearea *trap(int trapno,
+ 				map = thread->map;
+ 				
+ 				code = vm_fault(map, vm_map_trunc_page(ssp->save_srr0, PAGE_MASK),
+-						(PROT_EXEC | PROT_RO), FALSE, THREAD_ABORTSAFE, NULL, vm_map_trunc_page(0, PAGE_MASK));
++						(PROT_EXEC | PROT_RO), FALSE, THREAD_ABORTSAFE, vm_map_fault_pmap(map), vm_map_trunc_page(ssp->save_srr0, PAGE_MASK));
+ 	
+-				if ((code != KERN_SUCCESS) && (code != KERN_ABORTED)) {
++				if ((code != KERN_SUCCESS) && (code != KERN_ABORTED) &&
++				    ((code != KERN_MAP_PAGE) || trap_map_page(ssp, trapno))) {
+ 					UPDATE_PPC_EXCEPTION_STATE;
+ 					exception = EXC_BAD_ACCESS;
+ 					subcode = ssp->save_srr0;
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 65d350d..c867d8d 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2548,6 +2548,44 @@ vm_fault_enter(vm_page_t m,
+ }
+ 
+ 
++/*
++ *	vm_fault_enter() for a fault whose caller names the pmap.  A trap in a
++ *	map whose page is several of the kernel's does: see vm_fault.h.  The
++ *	map is locked.
++ */
++static kern_return_t vm_fault_enter_caller(vm_page_t m, pmap_t pmap,
++	vm_map_offset_t vaddr, vm_prot_t prot, boolean_t wired,
++	boolean_t change_wiring, boolean_t no_cache,
++	int *type_of_fault) __attribute__((noinline));
++static kern_return_t
++vm_fault_enter_caller(vm_page_t m,
++	       pmap_t pmap,
++	       vm_map_offset_t vaddr,
++	       vm_prot_t prot,
++	       boolean_t wired,
++	       boolean_t change_wiring,
++	       boolean_t no_cache,
++	       int *type_of_fault)
++{
++	vm_map_t	map = current_map();
++	vm_map_entry_t	entry;
++	kern_return_t	kr;
++
++	if (change_wiring || pmap != vm_map_fault_pmap(map))
++		return vm_fault_enter(m, pmap, vaddr, prot, wired,
++				      change_wiring, no_cache, type_of_fault);
++
++	/* the pmap of a submap, as vm_map_lookup_locked() finds it */
++	if (!(prot & PMAP_STORE) &&
++	    vm_map_lookup_entry(map, vaddr, &entry) &&
++	    entry->is_sub_map && entry->use_pmap)
++		pmap = entry->object.sub_map->pmap;
++
++	kr = vm_fault_enter(m, pmap, vaddr, prot, wired,
++			    change_wiring, no_cache, type_of_fault);
++	return (kr == KERN_SUCCESS) ? KERN_MAP_PAGE : kr;
++}
++
+ /*
+  *	Routine:	vm_fault
+  *	Purpose:
+@@ -3046,7 +3084,7 @@ FastPmapEnter:
+ 					prot &= ~VM_PROT_WRITE;
+ #endif
+ 				if (caller_pmap) {
+-				        kr = vm_fault_enter(m,
++				        kr = vm_fault_enter_caller(m,
+ 							    caller_pmap,
+ 							    caller_pmap_addr,
+ 							    prot | fault_kind,
+@@ -3645,7 +3683,7 @@ handle_copy_delay:
+ 		 * across the page, it will remove it from the queues.
+ 		 */
+ 		if (caller_pmap) {
+-			kr = vm_fault_enter(m,
++			kr = vm_fault_enter_caller(m,
+ 					    caller_pmap,
+ 					    caller_pmap_addr,
+ 					    prot | fault_kind,
+@@ -3805,6 +3843,35 @@ done:
+ 	return (kr);
+ }
+ 
++/*
++ *	vm_fault_map_page:
++ *
++ *	A fault in a map whose page is several of the kernel's has entered the
++ *	one at "vaddr"; bring the others.  What one of them cannot have, the
++ *	program is told when it touches it.
++ */
++kern_return_t
++vm_fault_map_page(
++	vm_map_t	map,
++	vm_map_offset_t	vaddr,
++	vm_prot_t	fault_type,
++	int		interruptible)
++{
++	vm_map_offset_t	va, end;
++
++	va = vm_map_trunc_page(vaddr, VM_MAP_PAGE_MASK(map));
++	end = va + VM_MAP_PAGE_SIZE(map);
++	for (; va < end; va += PAGE_SIZE) {
++		if (va == vaddr ||
++		    (!(fault_type & VM_PROT_WRITE) &&
++		     pmap_find_phys(map->pmap, va) != 0))
++			continue;
++		(void) vm_fault(map, va, fault_type, FALSE, interruptible,
++				PMAP_NULL, 0);
++	}
++	return KERN_SUCCESS;
++}
++
+ /*
+  *	vm_fault_wire:
+  *
+diff --git a/osfmk/vm/vm_fault.h b/osfmk/vm/vm_fault.h
+index 8551003..fa386cd 100644
+--- a/osfmk/vm/vm_fault.h
++++ b/osfmk/vm/vm_fault.h
+@@ -98,6 +98,24 @@ extern kern_return_t vm_fault(
+ 
+ #ifdef	MACH_KERNEL_PRIVATE
+ 
++/*
++ * A map whose page is several of the kernel's has its pmap in "fault_pmap",
++ * any other map PMAP_NULL.  A trap hands that word to vm_fault() as "pmap"
++ * and the address of the fault as "pmap_addr".  With PMAP_NULL the page goes
++ * into the map's pmap; with "pmap" it goes there too, by
++ * vm_fault_enter_caller(), and the fault answers KERN_MAP_PAGE.  The trap
++ * looks closer at any answer but KERN_SUCCESS, and has vm_fault_map_page()
++ * bring the other pages of the map's page.  So a fault in a map with the
++ * kernel's page executes nothing for it.
++ */
++#define KERN_MAP_PAGE		((kern_return_t) 0x10001)
++
++extern kern_return_t vm_fault_map_page(
++		vm_map_t	map,
++		vm_map_offset_t	vaddr,		/* the page that is there */
++		vm_prot_t	fault_type,
++		int             interruptible);
++
+ #include <vm/vm_page.h>
+ #include <vm/vm_object.h>
+ #include <vm/vm_map.h>
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index b110077..ec23b9c 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -658,6 +658,7 @@ vm_map_create(
+ 	result->hdr.nentries = 0;
+ 	result->hdr.entries_pageable = pageable;
+ 	result->hdr.page_shift = PAGE_SHIFT;
++	result->fault_pmap = PMAP_NULL;
+ 
+ 	result->size = 0;
+ 	result->user_wire_limit = MACH_VM_MAX_ADDRESS;	/* default limit is unlimited */
+@@ -8281,6 +8282,8 @@ vm_map_fork(
+ 				old_map->max_offset,
+ 				old_map->hdr.entries_pageable);
+ 	new_map->hdr.page_shift = old_map->hdr.page_shift;
++	if (old_map->fault_pmap != PMAP_NULL)
++		new_map->fault_pmap = new_pmap;
+ 
+ 	for (
+ 		old_entry = vm_map_first_entry(old_map);
+@@ -12981,6 +12984,7 @@ vm_map_set_page_shift(
+ 		}
+ 	}
+ 	map->hdr.page_shift = pageshift;
++	map->fault_pmap = (pageshift == PAGE_SHIFT) ? PMAP_NULL : map->pmap;
+ 	vm_map_unlock(map);
+ 
+ 	return KERN_SUCCESS;
+diff --git a/osfmk/vm/vm_map.h b/osfmk/vm/vm_map.h
+index f891e39..572b4c0 100644
+--- a/osfmk/vm/vm_map.h
++++ b/osfmk/vm/vm_map.h
+@@ -311,6 +311,7 @@ struct _vm_map {
+ 	boolean_t		switch_protect;	/* Protect map from write faults while switched */
+ 	unsigned int		timestamp;	/* Version number */
+ 	unsigned int		color_rr;	/* next color (not protected by a lock) */
++	pmap_t			fault_pmap;	/* see vm_map_fault_pmap */
+ } ;
+ 
+ #define vm_map_to_entry(map)	((struct vm_map_entry *) &(map)->hdr.links)
+@@ -1032,6 +1033,11 @@ extern kern_return_t vm_map_page_info(
+ 	(((n) + (VM_MAP_PAGE_SIZE(current_map()) >> PAGE_SHIFT) - 1) >> \
+ 	 (VM_MAP_PAGE_SHIFT(current_map()) - PAGE_SHIFT))
+ 
++/*
++ * What a trap in this map gives vm_fault() as "pmap": see vm_fault.h.
++ */
++#define vm_map_fault_pmap(map) ((map)->fault_pmap)
++
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
+ #ifdef XNU_KERNEL_PRIVATE

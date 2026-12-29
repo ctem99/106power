@@ -1,0 +1,196 @@
+In a map with pages of 16 KB the page with the end of a file is filled up with zeros, to 16 KB.
+The vnode pager fills the last 4 KB of a file with zeros and has nothing behind them; a program for pages of 16 KB finds zeros there up to the end
+of its page, may write there, and gets SIGBUS in the next page only (macOS 27, arm64: runs/P43/pages16k, mac27.txt).
+vm_fault_page() makes such a page out of the one the pager refused, and leaves it in the file's object marked absent, unusual and past_end:
+- The fast path passes it by, as any absent page. In a map of 4 KB the slow path frees it and asks the pager, which refuses: SIGBUS, as without it.
+- It is never written to the file. A write by a call and a read from disk take it for a page without data and fill it.
+- When the file has grown over it, it becomes a page like the others; when the file shrinks, ubc_setsize() throws it out, and so does the pageout
+  daemon. Each takes it out of the maps first: absent pages had none before.
+
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 473ae0a..1aa502f 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -637,7 +637,8 @@ ubc_setsize(struct vnode *vp, off_t nsize)
+ 	 * subsequent page-in will zero-fill the tail properly
+ 	 */
+ 	lastpg = trunc_page_64(nsize);
+-	olastpgend = round_page_64(osize);
++	/* with the zeros that maps with pages of 16 KB may have behind the end */
++	olastpgend = (osize + SIXTEENK_PAGE_MASK) & ~((off_t)SIXTEENK_PAGE_MASK);
+ 	control = uip->ui_control;
+ 	assert(control);
+ 	lastoff = (nsize & PAGE_MASK_64);
+diff --git a/osfmk/vm/memory_object.c b/osfmk/vm/memory_object.c
+index 0fece7f..ab57238 100644
+--- a/osfmk/vm/memory_object.c
++++ b/osfmk/vm/memory_object.c
+@@ -220,11 +220,13 @@ memory_object_lock_page(
+ 	 */
+ 
+ 	if (m->absent || m->error || m->restart) {
+-		if(m->error && should_flush) {
++		if((m->error || (m->absent && m->past_end)) && should_flush) {
+ 			/* dump the page, pager wants us to */
+ 			/* clean it up and there is no      */
+ 			/* relevant data to return */
+ 			if ( !VM_PAGE_WIRED(m)) {
++				if (m->past_end && m->pmapped)
++					pmap_disconnect(m->phys_page);
+ 				VM_PAGE_FREE(m);
+ 				return(MEMORY_OBJECT_LOCK_RESULT_DONE);
+ 			}
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index c867d8d..3f2dd64 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -645,6 +645,64 @@ vm_fault_check(vm_object_t object, vm_page_t m, vm_page_t first_m, boolean_t int
+ }
+ 
+ 
++/*
++ * A page of a file lies behind the file's last page.  In a map whose page is
++ * several of the kernel's it may still belong to the map's page that has the
++ * end of the file; the program finds zeros there.  Such a page is put in the
++ * file's object marked absent, unusual and past_end: it is found by the slow
++ * path alone, is never written to the file, and a map with the kernel's
++ * page gets the same error as when it is not there.
++ *
++ * "m" is in error, or it is such a page.  Its object is locked, and it is
++ * not busy.
++ */
++#define VM_FAULT_PAST_END_NO	0	/* another kind of page: nothing is done */
++#define VM_FAULT_PAST_END_FOUND	1	/* the page is there for this map */
++#define VM_FAULT_PAST_END_GONE	2	/* it was freed: ask the pager */
++#define VM_FAULT_PAST_END_ERROR	3	/* it is there, wired, and not for this map */
++static int vm_fault_past_end(vm_page_t m, vm_prot_t fault_type) __attribute__((noinline));
++static int
++vm_fault_past_end(
++	vm_page_t	m,
++	vm_prot_t	fault_type)
++{
++	vm_object_t		object = m->object;
++	memory_object_offset_t	size, offset;
++
++	if (object->internal || object->pager == MEMORY_OBJECT_NULL ||
++	    vnode_pager_get_object_size(object->pager, &size) != KERN_SUCCESS)
++		return VM_FAULT_PAST_END_NO;
++	offset = m->offset + object->paging_offset;
++
++	if (m->error) {
++		if (offset < vm_object_round_page(size) ||
++		    offset >= vm_map_round_page(size, VM_MAP_PAGE_MASK(current_map())))
++			return VM_FAULT_PAST_END_NO;
++		m->error = FALSE;
++		m->absent = TRUE;
++		m->unusual = TRUE;
++		m->past_end = TRUE;
++		vm_page_zero_fill(m);
++		return VM_FAULT_PAST_END_FOUND;
++	}
++	if (offset < vm_object_round_page(size)) {
++		/* the file has grown over it */
++		m->absent = FALSE;
++		m->unusual = FALSE;
++		m->past_end = FALSE;
++		return VM_FAULT_PAST_END_FOUND;
++	}
++	if (offset < vm_map_round_page(size, VM_MAP_PAGE_MASK(current_map())) ||
++	    fault_type == VM_PROT_NONE)			/* to unwire it */
++		return VM_FAULT_PAST_END_FOUND;
++	if (VM_PAGE_WIRED(m))
++		return VM_FAULT_PAST_END_ERROR;
++	if (m->pmapped)
++		pmap_disconnect(m->phys_page);
++	VM_PAGE_FREE(m);
++	return VM_FAULT_PAST_END_GONE;
++}
++
+ /*
+  * do the work to zero fill a page and
+  * inject it into the correct paging queue
+@@ -929,6 +987,7 @@ vm_fault_page(
+ 		dbgTrace(0xBEEF0003, (unsigned int) 0, (unsigned int) 0);	/* (TEST/DEBUG) */
+ #endif
+ 		if (!object->alive) {
++memory_error:
+ 		        /*
+ 			 * object is no longer valid
+ 			 * clean up and return error
+@@ -1039,6 +1098,8 @@ vm_fault_page(
+ 			}
+ 
+ 			if (m->error) {
++				if (vm_fault_past_end(m, fault_type) == VM_FAULT_PAST_END_FOUND)
++					goto found_page;
+ 			        /*
+ 				 * The page is in error, give up now.
+ 				 */
+@@ -1072,6 +1133,16 @@ vm_fault_page(
+ 				return (VM_FAULT_RETRY);
+ 			}
+ 			if (m->absent) {
++				if (m->past_end) {
++					switch (vm_fault_past_end(m, fault_type)) {
++					case VM_FAULT_PAST_END_FOUND:
++						goto found_page;
++					case VM_FAULT_PAST_END_GONE:
++						continue;
++					case VM_FAULT_PAST_END_ERROR:
++						goto memory_error;
++					}
++				}
+ 			        /*
+ 				 * The page isn't busy, but is absent,
+ 				 * therefore it's deemed "unavailable".
+@@ -1192,6 +1263,7 @@ vm_fault_page(
+ 					continue;
+ 				}
+ 			}
++found_page:
+ 			if ((m->cleaning)
+ 			    && ((object != first_object) || (object->copy != VM_OBJECT_NULL))
+ 			    && (fault_type & VM_PROT_WRITE)) {
+diff --git a/osfmk/vm/vm_page.h b/osfmk/vm/vm_page.h
+index 1d8f8a8..11cc941 100644
+--- a/osfmk/vm/vm_page.h
++++ b/osfmk/vm/vm_page.h
+@@ -260,7 +260,10 @@ struct vm_page {
+ 			zero_fill:1,
+ 			reusable:1,
+ 		        lopage:1,
+-			__unused_object_bits:6;  /* 6 bits available here */
++			past_end:1,	   /* with absent and unusual: zeros  */
++					   /* behind the last page of a file, */
++					   /* for maps with larger pages      */
++			__unused_object_bits:5;  /* 5 bits available here */
+ 
+ #if __LP64__
+ 	unsigned int __unused_padding;	/* Pad structure explicitly
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 9a9dd58..fb5d25b 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -1923,6 +1923,8 @@ consider_inactive:
+ 		 */
+ 
+ 		if (m->absent || m->error) {
++			if (m->past_end && m->pmapped)
++				pmap_disconnect(m->phys_page);
+ 			vm_pageout_inactive_absent++;
+ reclaim_page:
+ 			if (vm_pageout_deadlock_target) {
+@@ -5247,9 +5249,11 @@ process_upl_to_abort:
+ 
+ 				dwp->dw_mask |= (DW_clear_busy | DW_PAGE_WAKEUP);
+ 
+-				if (must_free == TRUE)
++				if (must_free == TRUE) {
++					if (m->past_end && m->pmapped)
++						pmap_disconnect(m->phys_page);
+ 					dwp->dw_mask |= DW_vm_page_free;
+-				else
++				} else
+ 					dwp->dw_mask |= DW_vm_page_activate;
+ 			} else {
+ 			        /*                          

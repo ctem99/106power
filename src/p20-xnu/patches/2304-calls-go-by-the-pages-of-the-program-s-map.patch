@@ -1,0 +1,489 @@
+The calls of BSD, host_page_size() and IOKit go by the pages of the program's map.
+- mmap, munmap, mprotect and msync ask for an address at a page of the map (EINVAL else), and round lengths up to it; mincore gives a byte for each
+  page of the map; mlock, shm_open's memory, shmat, the stack's limit and the guard page of a thread's stack follow.
+- hw.pagesize, by number and by name, and host_page_size() tell the size of the program's map. host_page_size() is where the C library of 10.5
+  and 10.6 has vm_page_size from (libsyscall/mach/mach_init.c).
+- shmget() and ftruncate() on shared memory make whole pages of the maker's map; memory made with smaller pages can be mapped all the same.
+- A buffer of several ranges that IOKit maps has to have each at a page of the map.
+
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index c43f9dc..932189b 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -327,14 +327,23 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, __unused void *arg1,
+ }
+ 
+ /* hw.pagesize and hw.tbfrequency are expected as 64 bit values */
++/* the size is that of the pages of the program's map */
+ static int
+ sysctl_pagesize
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+-	long long l = page_size;
++	long long l = vm_map_page_size(get_task_map(current_task()));
+ 	return sysctl_io_number(req, l, sizeof(l), NULL, NULL);
+ }
+ 
++static int
++sysctl_pagesize_compat
++(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int i = vm_map_page_size(get_task_map(current_task()));
++	return SYSCTL_OUT(req, &i, sizeof(i));
++}
++
+ static int
+ sysctl_tbfrequency
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -411,7 +420,7 @@ SYSCTL_INT(_hw_optional, OID_AUTO, floatingpoint, CTLFLAG_RD | CTLFLAG_KERN, (in
+  *
+  * The *_compat nodes are *NOT* visible within the kernel.
+  */
+-SYSCTL_COMPAT_LONG(_hw, HW_PAGESIZE,     pagesize_compat, CTLFLAG_RD | CTLFLAG_MASKED, &page_size, 0, "");
++SYSCTL_PROC	   (_hw, HW_PAGESIZE,     pagesize_compat, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, 0, sysctl_pagesize_compat, "I", "");
+ SYSCTL_COMPAT_LONG(_hw, HW_BUS_FREQ,     busfrequency_compat, CTLFLAG_RD | CTLFLAG_MASKED, &gPEClockFrequencyInfo.bus_clock_rate_hz, 0, "");
+ SYSCTL_COMPAT_LONG(_hw, HW_CPU_FREQ,     cpufrequency_compat, CTLFLAG_RD | CTLFLAG_MASKED, &gPEClockFrequencyInfo.cpu_clock_rate_hz, 0, "");
+ SYSCTL_PROC(_hw, HW_CACHELINE,    cachelinesize_compat, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MASKED, 0, HW_CACHELINE, sysctl_hw_generic, "I", "");
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index 2b67eff..94ed776 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -195,13 +195,14 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 	 * Align the file position to a page boundary,
+ 	 * and save its page offset component.
+ 	 */
+-	pageoff = (file_pos & PAGE_MASK);
++	user_map = current_map();
++	pageoff = (file_pos & vm_map_page_mask(user_map));
+ 	file_pos -= (vm_object_offset_t)pageoff;
+ 
+ 
+ 	/* Adjust size for rounding (on both ends). */
+ 	user_size += pageoff;			/* low end... */
+-	user_size = mach_vm_round_page(user_size);	/* hi end */
++	user_size = vm_map_round_page(user_size, vm_map_page_mask(user_map));	/* hi end */
+ 
+ 
+ 	/*
+@@ -211,11 +212,11 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 	if (flags & MAP_FIXED) {
+ 		/*
+ 		 * The specified address must have the same remainder
+-		 * as the file offset taken modulo PAGE_SIZE, so it
++		 * as the file offset taken modulo the map's page, so it
+ 		 * should be aligned after adjustment by pageoff.
+ 		 */
+ 		user_addr -= pageoff;
+-		if (user_addr & PAGE_MASK)
++		if (user_addr & vm_map_page_mask(user_map))
+ 		return (EINVAL);
+ 	}
+ #ifdef notyet
+@@ -396,22 +397,20 @@ mmap(proc_t p, struct mmap_args *uap, user_addr_t *retval)
+ 	 *	We bend a little - round the start and end addresses
+ 	 *	to the nearest page boundary.
+ 	 */
+-	user_size = mach_vm_round_page(user_size);
++	user_size = vm_map_round_page(user_size, vm_map_page_mask(user_map));
+ 
+-	if (file_pos & PAGE_MASK_64) {
++	if (file_pos & vm_map_page_mask(user_map)) {
+ 		if (!mapanon)
+ 			(void)vnode_put(vp);
+ 		error = EINVAL;
+ 		goto bad;
+ 	}
+ 
+-	user_map = current_map();
+-
+ 	if ((flags & MAP_FIXED) == 0) {
+ 		alloc_flags |= VM_FLAGS_ANYWHERE;
+-		user_addr = mach_vm_round_page(user_addr);
++		user_addr = vm_map_round_page(user_addr, vm_map_page_mask(user_map));
+ 	} else {
+-		if (user_addr != mach_vm_trunc_page(user_addr)) {
++		if (user_addr != vm_map_trunc_page(user_addr, vm_map_page_mask(user_map))) {
+ 		        if (!mapanon)
+ 			        (void)vnode_put(vp);
+ 			error = EINVAL;
+@@ -586,7 +585,7 @@ msync_nocancel(__unused proc_t p, struct msync_nocancel_args *uap, __unused int3
+ 
+ 	KERNEL_DEBUG_CONSTANT((BSDDBG_CODE(DBG_BSD_SC_EXTENDED_INFO, SYS_msync) | DBG_FUNC_NONE), (uint32_t)(addr >> 32), (uint32_t)(size >> 32), 0, 0, 0);
+ 
+-	if (addr & PAGE_MASK_64) {
++	if (addr & vm_map_page_mask(current_map())) {
+ 		/* UNIX SPEC: user address is not page-aligned, return EINVAL */
+ 		return EINVAL;
+ 	}
+@@ -652,7 +651,7 @@ munmap(__unused proc_t p, struct munmap_args *uap, __unused int32_t *retval)
+ 	AUDIT_ARG(addr, user_addr);
+ 	AUDIT_ARG(len, user_size);
+ 
+-	if (user_addr & PAGE_MASK_64) {
++	if (user_addr & vm_map_page_mask(current_map())) {
+ 		/* UNIX SPEC: user address is not page-aligned, return EINVAL */
+ 		return EINVAL;
+ 	}
+@@ -692,7 +691,7 @@ mprotect(__unused proc_t p, struct mprotect_args *uap, __unused int32_t *retval)
+ 	user_size = (mach_vm_size_t) uap->len;
+ 	prot = (vm_prot_t)(uap->prot & (VM_PROT_ALL | VM_PROT_TRUSTED));
+ 
+-	if (user_addr & PAGE_MASK_64) {
++	if (user_addr & vm_map_page_mask(current_map())) {
+ 		/* UNIX SPEC: user address is not page-aligned, return EINVAL */
+ 		return EINVAL;
+ 	}
+@@ -885,8 +884,8 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 	 * Make sure that the addresses presented are valid for user
+ 	 * mode.
+ 	 */
+-	first_addr = addr = mach_vm_trunc_page(uap->addr);
+-	end = addr + mach_vm_round_page(uap->len);
++	first_addr = addr = vm_map_trunc_page(uap->addr, vm_map_page_mask(map));
++	end = addr + vm_map_round_page(uap->len, vm_map_page_mask(map));
+ 
+ 	if (end < addr)
+ 		return (EINVAL);
+@@ -904,7 +903,7 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 	 * up the pages elsewhere.
+ 	 */
+ 	lastvecindex = -1;
+-	for( ; addr < end; addr += PAGE_SIZE ) {
++	for( ; addr < end; addr += vm_map_page_size(map) ) {
+ 		pqueryinfo = 0;
+ 		ret = mach_vm_page_query(map, addr, &pqueryinfo, &numref);
+ 		if (ret != KERN_SUCCESS) 
+@@ -921,7 +920,7 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 		/*
+ 		 * calculate index into user supplied byte vector
+ 		 */
+-		vecindex = (addr - first_addr)>> PAGE_SHIFT;
++		vecindex = (addr - first_addr)>> vm_map_page_shift(map);
+ 
+ 		/*
+ 		 * If we have skipped map entries, we need to make sure that
+@@ -951,7 +950,7 @@ mincore(__unused proc_t p, struct mincore_args *uap, __unused int32_t *retval)
+ 	/*
+ 	 * Zero the last entries in the byte vector.
+ 	 */
+-	vecindex = (end - first_addr) >> PAGE_SHIFT;
++	vecindex = (end - first_addr) >> vm_map_page_shift(map);
+ 	while((lastvecindex + 1) < vecindex) {
+ 		c = 0;
+ 		error = copyout(&c, vec + lastvecindex, 1);
+@@ -985,10 +984,10 @@ mlock(__unused proc_t p, struct mlock_args *uap, __unused int32_t *retvalval)
+ 	if (size == 0)
+ 		return (0);
+ 
+-	pageoff = (addr & PAGE_MASK);
+-	addr -= pageoff;
+-	size = vm_map_round_page(size+pageoff, vm_map_page_mask(current_map()));
+ 	user_map = current_map();
++	pageoff = (addr & vm_map_page_mask(user_map));
++	addr -= pageoff;
++	size = vm_map_round_page(size+pageoff, vm_map_page_mask(user_map));
+ 
+ 	/* have to call vm_map_wire directly to pass "I don't know" protections */
+ 	result = vm_map_wire(user_map, addr, addr+size, VM_PROT_NONE, TRUE);
+diff --git a/bsd/kern/kern_resource.c b/bsd/kern/kern_resource.c
+index 13b1248..e32e472 100644
+--- a/bsd/kern/kern_resource.c
++++ b/bsd/kern/kern_resource.c
+@@ -793,14 +793,14 @@ dosetrlimit(struct proc *p, u_int which, struct rlimit *limp)
+ 			user_size_t size;
+ 			
+ 				/* grow stack */
+-				size = round_page_64(limp->rlim_cur);
+-				size -= round_page_64(alimp->rlim_cur);
++				size = vm_map_round_page(limp->rlim_cur, vm_map_page_mask(current_map()));
++				size -= vm_map_round_page(alimp->rlim_cur, vm_map_page_mask(current_map()));
+ 
+ #if STACK_GROWTH_UP
+ 				/* go to top of current stack */
+-			addr = p->user_stack + round_page_64(alimp->rlim_cur);
++			addr = p->user_stack + vm_map_round_page(alimp->rlim_cur, vm_map_page_mask(current_map()));
+ #else	/* STACK_GROWTH_UP */
+-			addr = p->user_stack - round_page_64(limp->rlim_cur);
++			addr = p->user_stack - vm_map_round_page(limp->rlim_cur, vm_map_page_mask(current_map()));
+ #endif /* STACK_GROWTH_UP */
+ 			kr = mach_vm_protect(current_map(), 
+ 					     addr, size,
+@@ -826,10 +826,10 @@ dosetrlimit(struct proc *p, u_int which, struct rlimit *limp)
+ #if STACK_GROWTH_UP
+ 			if (cur_sp >= p->user_stack &&
+ 			    cur_sp < (p->user_stack +
+-				      round_page_64(alimp->rlim_cur))) {
++				      vm_map_round_page(alimp->rlim_cur, vm_map_page_mask(current_map())))) {
+ 				/* current stack pointer is in main stack */
+ 				if (cur_sp >= (p->user_stack +
+-					       round_page_64(limp->rlim_cur))) {
++					       vm_map_round_page(limp->rlim_cur, vm_map_page_mask(current_map())))) {
+ 					/*
+ 					 * New limit would cause
+ 					 * current usage to be invalid:
+@@ -847,10 +847,10 @@ dosetrlimit(struct proc *p, u_int which, struct rlimit *limp)
+ #else	/* STACK_GROWTH_UP */
+ 			if (cur_sp <= p->user_stack &&
+ 			    cur_sp > (p->user_stack -
+-				      round_page_64(alimp->rlim_cur))) {
++				      vm_map_round_page(alimp->rlim_cur, vm_map_page_mask(current_map())))) {
+ 				/* stack pointer is in main stack */
+ 				if (cur_sp <= (p->user_stack -
+-					       round_page_64(limp->rlim_cur))) {
++					       vm_map_round_page(limp->rlim_cur, vm_map_page_mask(current_map())))) {
+ 					/*
+ 					 * New limit would cause
+ 					 * current usage to be invalid:
+@@ -866,13 +866,13 @@ dosetrlimit(struct proc *p, u_int which, struct rlimit *limp)
+ 			}
+ #endif	/* STACK_GROWTH_UP */
+ 				
+-			size = round_page_64(alimp->rlim_cur);
+-			size -= round_page_64(limp->rlim_cur);
++			size = vm_map_round_page(alimp->rlim_cur, vm_map_page_mask(current_map()));
++			size -= vm_map_round_page(limp->rlim_cur, vm_map_page_mask(current_map()));
+ 
+ #if STACK_GROWTH_UP
+-			addr = p->user_stack + round_page_64(limp->rlim_cur);
++			addr = p->user_stack + vm_map_round_page(limp->rlim_cur, vm_map_page_mask(current_map()));
+ #else	/* STACK_GROWTH_UP */
+-			addr = p->user_stack - round_page_64(alimp->rlim_cur);
++			addr = p->user_stack - vm_map_round_page(alimp->rlim_cur, vm_map_page_mask(current_map()));
+ #endif /* STACK_GROWTH_UP */
+ 
+ 			kr = mach_vm_protect(current_map(),
+diff --git a/bsd/kern/posix_shm.c b/bsd/kern/posix_shm.c
+index 985538e..3507313 100644
+--- a/bsd/kern/posix_shm.c
++++ b/bsd/kern/posix_shm.c
+@@ -666,7 +666,7 @@ pshm_truncate(__unused proc_t p, struct fileproc *fp, __unused int fd,
+ #endif
+ 
+ 	pinfo->pshm_flags |= PSHM_ALLOCATING;
+-	total_size = round_page_64(length);
++	total_size = vm_map_round_page(length, vm_map_page_mask(current_map()));
+ 	pshmobj_next_p = &pinfo->pshm_memobjects;
+ 
+ 	for (alloc_size = 0;
+@@ -868,6 +868,13 @@ pshm_mmap(__unused proc_t p, struct mmap_args *uap, user_addr_t *retval, struct
+ 		PSHM_SUBSYS_UNLOCK();
+ 		return(EINVAL);
+ 	}
++	if (vm_map_page_size(current_map()) != PAGE_SIZE &&
++	    file_pos < (vm_object_offset_t)pinfo->pshm_length &&
++	    file_pos + user_size > (vm_object_offset_t)pinfo->pshm_length &&
++	    file_pos + user_size <= vm_map_round_page(pinfo->pshm_length, vm_map_page_mask(current_map()))) {
++		/* made with smaller pages: it fills the map's last one in part */
++		user_size = pinfo->pshm_length - file_pos;
++	}
+ 	if ((off_t)user_size > pinfo->pshm_length) {
+ 		PSHM_SUBSYS_UNLOCK();
+ 		return(EINVAL);
+@@ -894,9 +901,9 @@ pshm_mmap(__unused proc_t p, struct mmap_args *uap, user_addr_t *retval, struct
+ 
+ 	if ((flags & MAP_FIXED) == 0) {
+ 		alloc_flags = VM_FLAGS_ANYWHERE;
+-		user_addr = mach_vm_round_page(user_addr); 
++		user_addr = vm_map_round_page(user_addr, vm_map_page_mask(user_map)); 
+ 	} else {
+-		if (user_addr != mach_vm_trunc_page(user_addr))
++		if (user_addr != vm_map_trunc_page(user_addr, vm_map_page_mask(user_map)))
+ 			return (EINVAL);
+ 		/*
+ 		 * We do not get rid of the existing mappings here because
+diff --git a/bsd/kern/pthread_synch.c b/bsd/kern/pthread_synch.c
+index a75fe13..9366518 100644
+--- a/bsd/kern/pthread_synch.c
++++ b/bsd/kern/pthread_synch.c
+@@ -177,6 +177,9 @@ void _pthread_start(pthread_t self, mach_port_t kport, void *(*fun)(void *), voi
+ #define SCHED_FIFO       POLICY_FIFO
+ #define SCHED_RR         POLICY_RR
+ 
++/* the guard page below a stack is a page of the map */
++#define WQ_GUARDSIZE(wq)	vm_map_page_size((wq)->wq_map)
++
+ 
+ 
+ int
+@@ -233,7 +236,7 @@ bsdthread_create(__unused struct proc *p, struct bsdthread_create_args  *uap, us
+ 
+ 	if ((flags & PTHREAD_START_CUSTOM) == 0) {
+ 		th_stacksize = (mach_vm_size_t)user_stack;		/* if it is custom them it is stacksize */
+-		th_allocsize = th_stacksize + PTH_DEFAULT_GUARDSIZE + p->p_pthsize;
++		th_allocsize = th_stacksize + vm_map_page_size(vmap) + p->p_pthsize;
+ 
+ 		kret = mach_vm_map(vmap, &stackaddr,
+     				th_allocsize,
+@@ -258,14 +261,14 @@ bsdthread_create(__unused struct proc *p, struct bsdthread_create_args  *uap, us
+ 		 * The guard page is at the lowest address
+      		 * The stack base is the highest address
+ 		 */
+-		kret = mach_vm_protect(vmap,  stackaddr, PTH_DEFAULT_GUARDSIZE, FALSE, VM_PROT_NONE);
++		kret = mach_vm_protect(vmap,  stackaddr, vm_map_page_size(vmap), FALSE, VM_PROT_NONE);
+ 
+     		if (kret != KERN_SUCCESS) { 
+ 			error = ENOMEM;
+ 			goto out1;
+     		}
+-		th_stack = (stackaddr + th_stacksize + PTH_DEFAULT_GUARDSIZE);
+-		th_pthread = (stackaddr + th_stacksize + PTH_DEFAULT_GUARDSIZE);
++		th_stack = (stackaddr + th_stacksize + vm_map_page_size(vmap));
++		th_pthread = (stackaddr + th_stacksize + vm_map_page_size(vmap));
+ 		user_stacksize = th_stacksize;
+ 	} else {
+ 		th_stack = user_stack;
+@@ -1008,7 +1011,7 @@ workqueue_addnewthread(struct workqueue *wq)
+ #else
+ #error Need to define a stack address hint for this architecture
+ #endif
+-	tl->th_allocsize = PTH_DEFAULT_STACKSIZE + PTH_DEFAULT_GUARDSIZE + p->p_pthsize;
++	tl->th_allocsize = PTH_DEFAULT_STACKSIZE + WQ_GUARDSIZE(wq) + p->p_pthsize;
+ 
+ 	kret = mach_vm_map(wq->wq_map, &stackaddr,
+     			tl->th_allocsize,
+@@ -1027,7 +1030,7 @@ workqueue_addnewthread(struct workqueue *wq)
+ 		 * The guard page is at the lowest address
+ 		 * The stack base is the highest address
+ 		 */
+-	        kret = mach_vm_protect(wq->wq_map, stackaddr, PTH_DEFAULT_GUARDSIZE, FALSE, VM_PROT_NONE);
++	        kret = mach_vm_protect(wq->wq_map, stackaddr, WQ_GUARDSIZE(wq), FALSE, VM_PROT_NONE);
+ 
+ 		if (kret != KERN_SUCCESS)
+ 		        (void) mach_vm_deallocate(wq->wq_map, stackaddr, tl->th_allocsize);
+@@ -1056,7 +1059,7 @@ workqueue_addnewthread(struct workqueue *wq)
+ 
+ #if defined(__ppc__)
+ 	//ml_fp_setvalid(FALSE);
+-	thread_set_cthreadself(th, (uint64_t)(tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + PTH_DEFAULT_GUARDSIZE), IS_64BIT_PROCESS(p));
++	thread_set_cthreadself(th, (uint64_t)(tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + WQ_GUARDSIZE(wq)), IS_64BIT_PROCESS(p));
+ #endif /* __ppc__ */
+ 
+ 	uth = get_bsdthread_info(tl->th_thread);
+@@ -2121,10 +2124,10 @@ setup_wqthread(proc_t p, thread_t th, user_addr_t item, int reuse_thread, struct
+ 		ppc_thread_state64_t *ts64 = &state64;
+ 
+ 		ts64->srr0 = (uint64_t)p->p_wqthread;
+-		ts64->r1 = (uint64_t)((tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + PTH_DEFAULT_GUARDSIZE) - C_ARGSAVE_LEN - C_RED_ZONE);
+-		ts64->r3 = (uint64_t)(tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + PTH_DEFAULT_GUARDSIZE);
++		ts64->r1 = (uint64_t)((tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + WQ_GUARDSIZE(tl->th_workq)) - C_ARGSAVE_LEN - C_RED_ZONE);
++		ts64->r3 = (uint64_t)(tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + WQ_GUARDSIZE(tl->th_workq));
+ 		ts64->r4 = (uint64_t)(tl->th_thport);
+-		ts64->r5 = (uint64_t)(tl->th_stackaddr + PTH_DEFAULT_GUARDSIZE);
++		ts64->r5 = (uint64_t)(tl->th_stackaddr + WQ_GUARDSIZE(tl->th_workq));
+ 		ts64->r6 = (uint64_t)item;
+ 		ts64->r7 = (uint64_t)reuse_thread;
+ 		ts64->r8 = (uint64_t)0;
+@@ -2145,16 +2148,16 @@ setup_wqthread(proc_t p, thread_t th, user_addr_t item, int reuse_thread, struct
+ 		x86_thread_state32_t *ts = &state;
+ 
+         	ts->eip = (int)p->p_wqthread;
+-		ts->eax = (unsigned int)(tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + PTH_DEFAULT_GUARDSIZE);
++		ts->eax = (unsigned int)(tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + WQ_GUARDSIZE(tl->th_workq));
+ 		ts->ebx = (unsigned int)tl->th_thport;
+-		ts->ecx = (unsigned int)(tl->th_stackaddr + PTH_DEFAULT_GUARDSIZE);
++		ts->ecx = (unsigned int)(tl->th_stackaddr + WQ_GUARDSIZE(tl->th_workq));
+ 		ts->edx = (unsigned int)item;
+ 		ts->edi = (unsigned int)reuse_thread;
+ 		ts->esi = (unsigned int)0;
+ 		/*
+ 		 * set stack pointer
+ 		 */
+-        	ts->esp = (int)((vm_offset_t)((tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + PTH_DEFAULT_GUARDSIZE) - C_32_STK_ALIGN));
++        	ts->esp = (int)((vm_offset_t)((tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + WQ_GUARDSIZE(tl->th_workq)) - C_32_STK_ALIGN));
+ 
+ 		if ((reuse_thread != 0) && (ts->eax == (unsigned int)0))
+ 			panic("setup_wqthread: setting reuse thread with null pthread\n");
+@@ -2165,9 +2168,9 @@ setup_wqthread(proc_t p, thread_t th, user_addr_t item, int reuse_thread, struct
+ 		x86_thread_state64_t *ts64 = &state64;
+ 
+         	ts64->rip = (uint64_t)p->p_wqthread;
+-		ts64->rdi = (uint64_t)(tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + PTH_DEFAULT_GUARDSIZE);
++		ts64->rdi = (uint64_t)(tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + WQ_GUARDSIZE(tl->th_workq));
+ 		ts64->rsi = (uint64_t)(tl->th_thport);
+-		ts64->rdx = (uint64_t)(tl->th_stackaddr + PTH_DEFAULT_GUARDSIZE);
++		ts64->rdx = (uint64_t)(tl->th_stackaddr + WQ_GUARDSIZE(tl->th_workq));
+ 		ts64->rcx = (uint64_t)item;
+ 		ts64->r8 = (uint64_t)reuse_thread;
+ 		ts64->r9 = (uint64_t)0;
+@@ -2175,7 +2178,7 @@ setup_wqthread(proc_t p, thread_t th, user_addr_t item, int reuse_thread, struct
+ 		/*
+ 		 * set stack pointer aligned to 16 byte boundary
+ 		 */
+-		ts64->rsp = (uint64_t)((tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + PTH_DEFAULT_GUARDSIZE) - C_64_REDZONE_LEN);
++		ts64->rsp = (uint64_t)((tl->th_stackaddr + PTH_DEFAULT_STACKSIZE + WQ_GUARDSIZE(tl->th_workq)) - C_64_REDZONE_LEN);
+ 
+ 		if ((reuse_thread != 0) && (ts64->rdi == (uint64_t)0))
+ 			panic("setup_wqthread: setting reuse thread with null pthread\n");
+diff --git a/bsd/kern/sysv_shm.c b/bsd/kern/sysv_shm.c
+index 4a93dc5..059b8eb 100644
+--- a/bsd/kern/sysv_shm.c
++++ b/bsd/kern/sysv_shm.c
+@@ -429,7 +429,7 @@ shmat(struct proc *p, struct shmat_args *uap, user_addr_t *retval)
+ 		goto shmat_out;
+ 	}
+ 
+-	map_size = mach_vm_round_page(shmseg->u.shm_segsz);
++	map_size = vm_map_round_page(shmseg->u.shm_segsz, vm_map_page_mask(current_map()));
+ 	prot = VM_PROT_READ;
+ 	if ((uap->shmflg & SHM_RDONLY) == 0)
+ 		prot |= VM_PROT_WRITE;
+@@ -439,8 +439,8 @@ shmat(struct proc *p, struct shmat_args *uap, user_addr_t *retval)
+ 
+ 	attach_va = (mach_vm_address_t)uap->shmaddr;
+ 	if (uap->shmflg & SHM_RND)
+-		attach_va &= ~(SHMLBA-1);
+-	else if ((attach_va & (SHMLBA-1)) != 0) {
++		attach_va &= ~((mach_vm_address_t)((SHMLBA-1) | vm_map_page_mask(current_map())));
++	if ((attach_va & ((SHMLBA-1) | vm_map_page_mask(current_map()))) != 0) {
+ 		shmat_ret = EINVAL;
+ 		goto shmat_out;
+ 	}
+@@ -744,6 +744,8 @@ shmget_allocate_segment(struct proc *p, struct shmget_args *uap, int mode,
+ 	     alloc_size < total_size;
+ 	     alloc_size += size) {
+ 		size = MIN(total_size - alloc_size, ANON_MAX_SIZE);
++		/* whole pages for the maps that ask for it */
++		size = vm_map_round_page(size, vm_map_page_mask(current_map()));
+ 		kret = mach_make_memory_entry_64(
+ 			VM_MAP_NULL,
+ 			(memory_object_size_t *) &size,
+@@ -785,7 +787,7 @@ shmget_allocate_segment(struct proc *p, struct shmget_args *uap, int mode,
+ 	mac_sysvshm_label_associate(cred, shmseg);
+ #endif
+ 	shmseg->u.shm_ctime = sysv_shmtime();
+-	shm_committed += btoc(size);
++	shm_committed += btoc(mach_vm_round_page(uap->size));
+ 	shm_nused++;
+ 	AUDIT_ARG(svipc_perm, &shmseg->u.shm_perm);
+ 	if (shmseg->u.shm_perm.mode & SHMSEG_WANTED) {
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+index bcee0b6..86d5cb1 100644
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -2424,6 +2424,12 @@ IOReturn IOGeneralMemoryDescriptor::doMap(
+                         while (true)
+                         {
+                             vm_prot_t cur_prot, max_prot;
++                            // in a map with larger pages each range has to begin with one
++                            if (segDestAddr & vm_map_page_mask(map) & ~((mach_vm_address_t) PAGE_MASK))
++                            {
++                                kr = kIOReturnBadArgument;
++                                break;
++                            }
+                             kr = mach_vm_remap(map, &segDestAddr, round_page_64(segLen), PAGE_MASK, 
+                                                     VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                                                     get_task_map(_task), trunc_page_64(srcAddr),
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index 9eadfb8..8dac563 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -565,7 +565,8 @@ host_page_size(
+ 	if (host == HOST_NULL)
+ 		return(KERN_INVALID_ARGUMENT);
+ 
+-        *out_page_size = PAGE_SIZE;
++	/* what the C library of 10.5 and 10.6 makes vm_page_size of */
++        *out_page_size = VM_MAP_PAGE_SIZE(current_map());
+ 
+ 	return(KERN_SUCCESS);
+ }
