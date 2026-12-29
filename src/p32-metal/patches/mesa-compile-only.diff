@@ -1,0 +1,46 @@
+diff --git a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
+index ac01b66..56e4539 100644
+--- a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
++++ b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline_llvm.c
+@@ -339,6 +339,11 @@ llvm_pipeline_generic(struct draw_pt_middle_end *middle,
+ 
+    assert(fetch_info->count > 0);
+ 
++   if (debug_get_bool_option("LP_COMPILE_ONLY", false)) {
++      fprintf(stderr, "lp-compiled vs\n");
++      return;
++   }
++
+    llvm_vert_info.count = fetch_info->count;
+    llvm_vert_info.vertex_size = fpme->vertex_size;
+    llvm_vert_info.stride = fpme->vertex_size;
+diff --git a/src/gallium/drivers/llvmpipe/lp_draw_arrays.c b/src/gallium/drivers/llvmpipe/lp_draw_arrays.c
+index c361c5e..d859376 100644
+--- a/src/gallium/drivers/llvmpipe/lp_draw_arrays.c
++++ b/src/gallium/drivers/llvmpipe/lp_draw_arrays.c
+@@ -76,6 +76,9 @@ llvmpipe_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+    if (lp->dirty)
+       llvmpipe_update_derived(lp);
+ 
++   if (debug_get_bool_option("LP_COMPILE_ONLY", false))
++      fprintf(stderr, "lp-compiled fs %d\n", lp->fs ? (int)lp->fs->no : -1);
++
+    /*
+     * Map vertex buffers
+     */
+diff --git a/src/gallium/drivers/llvmpipe/lp_state_cs.c b/src/gallium/drivers/llvmpipe/lp_state_cs.c
+index 6577ba5..952d5d8 100644
+--- a/src/gallium/drivers/llvmpipe/lp_state_cs.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_cs.c
+@@ -1772,6 +1772,11 @@ llvmpipe_launch_grid(struct pipe_context *pipe,
+ 
+    llvmpipe_cs_update_derived(llvmpipe);
+ 
++   if (debug_get_bool_option("LP_COMPILE_ONLY", false)) {
++      fprintf(stderr, "lp-compiled cs %u\n", llvmpipe->cs->no);
++      return;
++   }
++
+    fill_grid_size(pipe, 0, info, job_info.grid_size);
+ 
+    job_info.grid_base[0] = info->grid_base[0];
