@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 106power <106power@local>
+Date: Tue, 29 Dec 2026 05:37:28 +0300
+Subject: [PATCH] MacRISC4CPU: only the threads below /cpus are counted
+
+The firmware layer hands over /cpus/ibm,powerpc-cpu-features, a child of /cpus
+that is no processor.  What counts is a node with a PIR, ibm,pir, which start()
+asks of each thread anyway.
+---
+diff --git a/MacRISC4CPU.cpp b/MacRISC4CPU.cpp
+index 15494dd..7d168c9 100644
+--- a/MacRISC4CPU.cpp
++++ b/MacRISC4CPU.cpp
+@@ -67,6 +67,7 @@ bool MacRISC4CPU::start(IOService *provider)
+ #endif
+     IORegistryEntry      *cpusRegEntry;
+     OSIterator           *cpusIterator;
++    IORegistryEntry      *child;
+     OSData               *tmpData;
+     UInt32               physCPU, numCPUs, treeCPUs;
+ #if !__LP64__
+@@ -82,14 +83,15 @@ bool MacRISC4CPU::start(IOService *provider)
+     if (tmpData == 0) return false;
+     bootCPU = (strncmp((char *)tmpData->getBytesNoCopy(), "running", strlen( "running" )) == 0);
+ 
+-    // Count the CPUs.
++    // Count the CPUs. The node of the processors' features is a child of /cpus too, without a PIR.
+     treeCPUs = 0;
+     cpusRegEntry = fromPath("/cpus", gIODTPlane);
+     if (cpusRegEntry == 0) return false;
+     cpusIterator = cpusRegEntry->getChildIterator(gIODTPlane);
+     cpusRegEntry->release();
+     if (cpusIterator == 0) return false;
+-    while (cpusIterator->getNextObject()) treeCPUs++;
++    while ((child = OSDynamicCast(IORegistryEntry, cpusIterator->getNextObject())))
++        if (child->getProperty("ibm,pir")) treeCPUs++;
+     cpusIterator->release();
+   
+ 	// [3775206] - The bootCPU driver inits globals for all instances (like gCPUIC) so if we're not the

@@ -365,7 +365,9 @@ static void hold_release(const void *fdt, uint64_t opal_base, uint64_t opal_entr
 
 /* --- big-endian interrupts --- */
 
-#define HID0_HILE	(1UL << (63 - 19))	/* skiboot include/processor.h, SPR_HID0_POWER8_HILE */
+#define HID0_HILE_POWER8	(1UL << (63 - 19))	/* skiboot include/processor.h, SPR_HID0_POWER8_HILE */
+#define HID0_HILE_POWER9	(1UL << (63 - 4))	/* the same, SPR_HID0_POWER9_HILE and POWER10_HILE */
+#define PVR_POWER9		0x4e			/* the first version after those of POWER8, 0x4b to 0x4d */
 
 static uint64_t mfhid0(void)
 {
@@ -382,13 +384,23 @@ static uint64_t mfhid0(void)
  * in OPAL (doc/opal-api/opal-reinit-cpus-70.rst): so skiboot leaves them, and a Linux that ends, or
  * hold_release() above. OPAL itself waits a second for one still on its way. A refusal matters only when
  * the bit is set.
+ *
+ * A POWER9 has the bit elsewhere, and is asked in the same call for hash tables in place of radix trees:
+ * OpenBIOS translates by one.
  */
 static void big_endian_interrupts(void)
 {
 	struct line l = { .len = 0 };
-	uint64_t before = mfhid0(), after;
-	long rc = opal_reinit_cpus(OPAL_REINIT_CPUS_HILE_BE);
+	uint64_t before = mfhid0(), after, hile = HID0_HILE_POWER8, flags = OPAL_REINIT_CPUS_HILE_BE;
+	uint32_t pvr;
+	long rc;
 
+	__asm__ volatile("mfpvr %0" : "=r"(pvr));
+	if (pvr >> 16 >= PVR_POWER9) {
+		hile = HID0_HILE_POWER9;
+		flags |= OPAL_REINIT_CPUS_MMU_HASH;
+	}
+	rc = opal_reinit_cpus(flags);
 	after = mfhid0();
 	line_str(&l, "p6-firmware: big-endian interrupts asked of OPAL, answer ");
 	line_hex(&l, (uint64_t)rc);
@@ -397,7 +409,7 @@ static void big_endian_interrupts(void)
 	line_str(&l, " to ");
 	line_hex(&l, after);
 	line_end(&l);
-	if (after & HID0_HILE)
+	if (after & hile)
 		fail("interrupts are still taken little-endian");
 }
 
