@@ -3,7 +3,6 @@
 # writes to a disk, and the memory disk with the programs of checks.tsv. Both are kept in the main checkout's work/p7/ and made anew when
 # something they are made of has changed.
 # Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh>
-#   P7_DRIVERS=<folder>  what src/p20-xnu/drivers.sh made for that kernel, in place of a run of it
 # Prints two lines, the path of the driver package and that of the disk. Exits 0; 1 when a step fails, 2 on usage.
 set -euo pipefail
 
@@ -33,21 +32,21 @@ trap 'exit 1' INT TERM
 # from memory, and what is not there cannot write.
 kept=(AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM PowerNVSensors IOPCIFamily PowerNVPCI)
 key=$({ shasum -a 256 < "$kernel"; cd "$root" && git ls-files -z -co --exclude-standard -- src/p17-kexts src/p4-r7430 src/p20-xnu/drivers.sh \
-  src/p20-xnu/system_kext.py src/p2-kextbuild src/p6-firmware/mkext.py src/p7-first/PowerNVLook src/p7-first/parts.sh | sort -z | xargs -0 shasum -a 256; } | sum)
-drivers=$work/drivers-$key.mkext
+  src/p20-xnu/system_kext.py src/p2-kextbuild src/p6-firmware/mkext.py | sort -z | xargs -0 shasum -a 256; } | sum)
+all=$work/drivers-$key
+drivers=$all-$(cat "$here"/PowerNVLook/* "$here/parts.sh" | sum).mkext
 if [ ! -s "$drivers" ]; then
-  from=${P7_DRIVERS:-$work/drivers-$key}
-  if [ ! -s "$from/drivers.mkext" ]; then
-    echo "parts: building the kernel's drivers into $from" >&2
-    "$root/src/p20-xnu/drivers.sh" "$build" "$kernel" "$from" > "$tmp/drivers.txt" 2>&1 || { tail -20 "$tmp/drivers.txt" >&2; fail 'the drivers do not build'; }
+  if [ ! -s "$all/drivers.mkext" ]; then
+    echo "parts: building the kernel's drivers into $all, some minutes" >&2
+    "$root/src/p20-xnu/drivers.sh" "$build" "$kernel" "$all" > "$tmp/drivers.txt" 2>&1 || { tail -20 "$tmp/drivers.txt" >&2; fail 'the drivers do not build'; }
   fi
   offset=$(awk '$2 == "pfHID0" { print $3 }' "$assym")
   "$root/src/p2-kextbuild/kext.sh" -a ppc64 -K "$headers" -C -Wall -C -Werror -D "PF_HID0=${offset:?}" -o "$tmp" -s "$here/PowerNVLook" \
     -p "$here/PowerNVLook/Info.plist" PowerNVLook.cpp > "$tmp/look.txt" 2>&1 || { tail -20 "$tmp/look.txt" >&2; fail 'PowerNVLook does not build'; }
-  packed=("$from/System.kext")
-  for name in "${kept[@]}"; do packed+=("$from/$name.kext"); done
+  packed=("$all/System.kext")
+  for name in "${kept[@]}"; do packed+=("$all/$name.kext"); done
   python3 -I "$root/src/p6-firmware/mkext.py" -o "$tmp/drivers.mkext" --arch ppc64 "${packed[@]}" "$tmp/PowerNVLook.kext" \
-    "$from"/System.kext/PlugIns/*.kext > "$tmp/package.txt" || fail 'no driver package'
+    "$all"/System.kext/PlugIns/*.kext > "$tmp/package.txt" || fail 'no driver package'
   mv "$tmp/drivers.mkext" "$drivers"
 fi
 

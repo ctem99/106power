@@ -472,7 +472,7 @@ class First:
                 print(f"$ {command}\n{out}\nstatus {code}, {took:.1f} s", file=f)
             good = re.search(right.format(**names), f"{out}\nstatus {code}")
             if name == "clock":
-                good = good and 29.5 <= took <= 33
+                good = good if 29.5 <= took <= 33 else None
             if good:
                 say(f"good {name}, {took:.1f} s: {good[0].splitlines()[0][:150]}")
             else:
