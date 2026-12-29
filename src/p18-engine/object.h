@@ -6,12 +6,12 @@
 #include <string>
 #include <vector>
 
-#include "lift/lift.h"
+#include "lift/region.h"
 
 namespace p18 {
 
 // An empty module for the host: powerpc64-linux-gnu (big-endian, ELFv1) or powerpc64le-linux-gnu (ELFv2), POWER8.
-std::unique_ptr<llvm::Module> new_module(llvm::LLVMContext &context, const options &opt);
+std::unique_ptr<llvm::Module> new_module(llvm::LLVMContext &context, const region_options &opt);
 
 // Links in what the module asks for of the bitcode files `paths` (the routines), one after the other, as functions of its own.
 void link_routines(llvm::Module &module, const std::vector<std::string> &paths);

@@ -1,0 +1,85 @@
+From: 106power <106power@local>
+Date: Tue, 29 Dec 2026 05:31:02 +0300
+Subject: [PATCH 260] ppc/powernv: the processors' features
+
+skiboot names what the processors can do under /cpus/ibm,powerpc-cpu-features, a node
+for each feature. The tree for the kernel now has that node with all below it, unchanged:
+names longer than 31 characters and phandles too, which "dependencies" names. The kernel
+takes from what it knows of a processor's version what is not named there.
+---
+diff --git a/arch/ppc/powernv/tree970.c b/arch/ppc/powernv/tree970.c
+index af180ee..abaadfb 100644
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -302,12 +302,61 @@ cpu_node(const void *fdt, int core, uint32_t core_n, int package,
+     fword("finish-device");
+ }
+ 
++/*
++ * A node of skiboot's tree with all below it as a child of the active
++ * package, unchanged: whole names, which are longer than the 31 characters
++ * of copy_child, and every property, phandle too, since "dependencies"
++ * names the numbers of skiboot's tree.
++ */
++static void
++copy_unchanged(const void *fdt, int node)
++{
++    const char *prop;
++    const void *val;
++    phandle_t ph;
++    int i, len, c;
++
++    fword("new-device");
++    push_str(pnv_fdt_name(fdt, node));
++    fword("device-name");
++    fword("active-package");
++    ph = POP();
++    for (i = 0; (prop = pnv_fdt_prop_n(fdt, node, i, &val, &len)); i++)
++        if (strcmp(prop, "name"))
++            set_property(ph, prop, val, len);
++    for (c = pnv_fdt_first_child(fdt, node); c >= 0;
++         c = pnv_fdt_next_sibling(fdt, c))
++        copy_unchanged(fdt, c);
++    fword("finish-device");
++}
++
++/*
++ * /cpus/ibm,powerpc-cpu-features: a node for each thing the processors can
++ * do (skiboot core/cpufeatures.c), by which a kernel narrows what it knows
++ * of a processor's version. It is optional (skiboot doc/device-tree/
++ * ibm,powerpc-cpu-features/binding.rst), and a G5 has none.
++ */
++static void
++cpu_features(const void *fdt, int cpus)
++{
++    int node = pnv_fdt_child(fdt, cpus, "ibm,powerpc-cpu-features");
++
++    if (node < 0) {
++        printk("tree970: no processor features in skiboot's tree\n");
++        return;
++    }
++    push_str("/cpus");
++    fword("find-device");
++    copy_unchanged(fdt, node);
++    device_end();
++}
++
+ /*
+  * /cpus (Part2.of 34531-34544: #address-cells 1, #size-cells 0, as
+  * tree.fs makes it) with a node per thread skiboot reports: the boot
+  * thread first as CPU 0, then every thread of every core node in the
+- * tree's order. Without a tree, one node for the boot thread from the PVR
+- * and the entry table's timebase.
++ * tree's order, and behind them the processors' features. Without a tree,
++ * one node for the boot thread from the PVR and the entry table's timebase.
+  */
+ void
+ powernv_tree970_cpus(void)
+@@ -369,6 +418,7 @@ powernv_tree970_cpus(void)
+             core_n++;
+         }
+     }
++    cpu_features(fdt, cpus);
+     printk("tree970: %d thread(s), boot thread PIR 0x%x\n", n, boot_pir);
+ }
+ 

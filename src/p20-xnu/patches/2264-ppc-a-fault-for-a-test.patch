@@ -1,0 +1,52 @@
+A fault for a test: the variable kern.fault_test.
+Written by the superuser, 1 is a panic, and a larger number the seconds for which a processor loops with interruptions off.
+
+--- a/bsd/conf/files.ppc
++++ b/bsd/conf/files.ppc
+@@ -16,2 +16,3 @@
+ bsd/dev/ppc/kept_sysctl.c	standard
++bsd/dev/ppc/fault_test.c	standard
+ bsd/dev/ppc/systemcalls.c	standard
+--- a/bsd/dev/ppc/fault_test.c
++++ b/bsd/dev/ppc/fault_test.c
+@@ -0,0 +1,40 @@
++/*
++ * kern.fault_test: a fault asked for by the superuser, to see what comes of it.  1 is a panic, a larger number the seconds for which a
++ * processor loops with interruptions off.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/kauth.h>
++#include <sys/proc_internal.h>
++#include <sys/sysctl.h>
++#include <kern/clock.h>
++
++extern boolean_t	ml_set_interrupts_enabled(boolean_t enable);
++
++static int
++sysctl_fault_test(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int			fault = 0, error;
++	uint64_t	end;
++	boolean_t	state;
++
++	error = sysctl_handle_int(oidp, &fault, 0, req);
++	if (error || req->newptr == USER_ADDR_NULL)
++		return error;
++	if ((error = suser(kauth_cred_get(), &current_proc()->p_acflag)))
++		return error;
++	if (fault < 1)
++		return EINVAL;
++	if (fault == 1)
++		panic("asked for by kern.fault_test");
++	clock_interval_to_deadline(fault, NSEC_PER_SEC, &end);
++	state = ml_set_interrupts_enabled(FALSE);
++	while (mach_absolute_time() < end)
++		;
++	(void)ml_set_interrupts_enabled(state);
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, fault_test, CTLTYPE_INT | CTLFLAG_RW, NULL, 0, sysctl_fault_test, "I", "Makes a fault: 1 a panic, else seconds of a loop with interruptions off");

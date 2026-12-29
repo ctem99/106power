@@ -1,0 +1,267 @@
+The machine restarts after a panic.
+After a panic the kernel stood still until somebody switched the machine off. A Power System mostly runs without a person at its console, and the
+firmware layer shows the text of the panic at the next start. The kernel now waits 60 s, or the seconds of the boot argument panic_restart (0:
+it stands still), and calls OPAL_CEC_REBOOT itself, without IOKit; a panic within a panic ends the same way. A machine without OPAL, a
+Power Mac, stands still as before; so does a kernel started with the debugger (debug=0x4).
+Where the device tree has /ibm,opal/dump, firmware can preserve memory over the restart (MPIPL, skiboot doc/mpipl.rst). There the kernel
+registers its data segment at its start with OPAL_MPIPL_UPDATE, in a panic also the stacks of the processor that panics, page by page, and asks
+for OPAL_REBOOT_MPIPL. The copies lie in a piece of memory taken for them at the start; the header of the kept text names the ranges. On a
+POWER8 that request is an ordinary restart (skiboot hw/ipmi/ipmi-attn.c, ipmi_terminate).
+
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -54,2 +54,3 @@
+ osfmk/ppc/kept.c			standard
++osfmk/ppc/panic_restart.c	standard
+ osfmk/ppc/atomic_switch.s	standard
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -203,7 +203,12 @@
+ #define panic_safe()	pmSafeMode(x86_lcpu(), PM_SAFE_FL_SAFE)
+ #define panic_normal()	pmSafeMode(x86_lcpu(), PM_SAFE_FL_NORMAL)
+ #else
++#ifdef __ppc__
++#include <ppc/panic_restart.h>
++#define panic_stop()	{ machine_panic_restart(); while (1) ; }
++#else
+ #define panic_stop()	{ while (1) ; }
++#endif
+ #define panic_safe()
+ #define panic_normal()
+ #endif
+--- a/osfmk/ppc/model_dep.c
++++ b/osfmk/ppc/model_dep.c
+@@ -100,6 +100,7 @@
+ #include <ppc/machine_cpu.h>
+ #include <ppc/db_machdep.h>
+ #include <ppc/kept.h>
++#include <ppc/panic_restart.h>
+ 
+ #include <kern/clock.h>
+ #include <kern/debug.h>
+@@ -225,7 +226,28 @@
+ extern int default_preemption_rate;
+ extern int max_unsafe_quanta;
+ extern int max_poll_quanta;
++
++/*
++ * Memory for the copies that firmware makes of the kernel's data and of the stacks of a processor that panics, when it can restart
++ * the machine with memory preserved: taken before the VM system has its pages.
++ */
++#define STACK_ROOM	(2 * KERNEL_STACK_SIZE + INTSTACK_SIZE)
++
++extern vm_offset_t		sectDATAB;							/* ppc/ppc_vm_init.c */
++extern unsigned long	sectSizeDATA;
++
++static void
++panic_restart_prepare(void)
++{
++	void		*room;
++	vm_size_t	data = round_page(sectSizeDATA);
+ 
++	if (!panic_restart_preserves() || (room = pmap_steal_window(data + STACK_ROOM)) == NULL)
++		return;
++	panic_restart_room((uintptr_t)room - PHYS_MEM_WINDOW_VADDR, data + STACK_ROOM);
++	panic_restart_copy(trunc_page(sectDATAB), data);		/* It lies at its real address */
++}
++
+ void
+ machine_startup(void)
+ {
+@@ -251,6 +273,10 @@
+ 	if (!PE_parse_boot_argn("nvram_paniclog", &commit_paniclog_to_nvram, sizeof (commit_paniclog_to_nvram)))
+ 		commit_paniclog_to_nvram = 1;
+ 
++	if (PE_parse_boot_argn("panic_restart", &boot_arg, sizeof (boot_arg)))
++		panic_restart_wait(boot_arg < 0 ? 0 : boot_arg);
++	panic_restart_prepare();
++
+ 	PE_parse_boot_argn("vmmforce", &lowGlo.lgVMMforcedFeats, sizeof (lowGlo.lgVMMforcedFeats));
+ 
+ 	hw_lock_init(&debugger_lock);				/* initialize debugger lock */
+@@ -314,6 +340,36 @@
+ 	machine_info.memory_size = (mem_size > 0x80000000ULL) ? 0x80000000U : (uint32_t)mem_size;
+ }
+ 
++static void
++panic_restart_stack(vm_offset_t stack, vm_size_t size)
++{
++	ppnum_t	page;
++
++	if (stack == 0 || (stack >= sectDATAB && stack < sectDATAB + sectSizeDATA))
++		return;												/* None, or copied with the data */
++	for (size += stack; stack < size; stack += PAGE_SIZE)
++		if ((page = pmap_find_phys(kernel_pmap, stack)) != 0)
++			panic_restart_copy(ptoa_64(page), PAGE_SIZE);
++}
++
++/* The end of a panic: comes back when the machine is to stand still */
++void
++machine_panic_restart(void)
++{
++	static volatile int		once;
++	struct per_proc_info	*pp = getPerProc();
++
++	kept_panic(debug_buf, debug_buf_ptr - debug_buf);
++	if (panicDebugging)
++		return;
++	if (once++ == 0) {
++		panic_restart_stack(current_thread()->kernel_stack, KERNEL_STACK_SIZE);
++		panic_restart_stack(trunc_page(pp->intstack_top_ss - INTSTACK_SIZE + FM_SIZE), INTSTACK_SIZE);
++		panic_restart_stack(trunc_page(pp->debstack_top_ss - KERNEL_STACK_SIZE + FM_SIZE), KERNEL_STACK_SIZE);
++	}
++	panic_restart();
++}
++
+ void
+ machine_init(void)
+ {
+@@ -647,6 +703,7 @@
+ #if CONFIG_EMBEDDED
+ 					PEHaltRestart(kPEPanicRestartCPU);
+ #else
++					machine_panic_restart();
+ 					PEHaltRestart( kPEHangCPU );
+ #endif
+ 		}
+--- a/osfmk/ppc/panic_restart.c
++++ b/osfmk/ppc/panic_restart.c
+@@ -0,0 +1,103 @@
++/*
++ * The restart of the machine after a panic (ppc/panic_restart.h).
++ */
++
++#include <ppc/machine_host.h>
++#include <ppc/kept.h>
++#include <ppc/panic_restart.h>
++#include <pexpert/device_tree.h>
++
++/* skiboot include/opal-api.h */
++#define OPAL_CEC_REBOOT				6
++#define OPAL_POLL_EVENTS			10
++#define OPAL_CHECK_TOKEN			80
++#define OPAL_CEC_REBOOT2			116
++#define OPAL_REBOOT_MPIPL			3			/* Its argument: memory is preserved */
++#define OPAL_MPIPL_UPDATE			173
++#define OPAL_MPIPL_ADD_RANGE		0
++#define OPAL_SUCCESS				0
++#define OPAL_BUSY					-2
++#define OPAL_BUSY_EVENT				-12
++#define OPAL_TOKEN_PRESENT			1
++
++#define RESTART_SECONDS		20					/* An OPAL that has not restarted the machine after this time does not */
++
++static uint32_t		restart_wait = PANIC_RESTART_SECONDS;
++static uint64_t		restart_to, restart_room;	/* What is left of the memory for the copies */
++static int			restart_ranges;				/* Firmware has taken some */
++
++static long long
++restart_call(unsigned int token, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
++{
++	unsigned long long args[8] = { a0, a1, a2, a3, 0, 0, 0, 0 };
++
++	return ml_opal_call(token, args);
++}
++
++void
++panic_restart_wait(uint32_t seconds)
++{
++	restart_wait = seconds;
++}
++
++int
++panic_restart_preserves(void)
++{
++	DTEntry node;
++
++	return DTLookupEntry(NULL, "/ibm,opal/dump", &node) == kSuccess
++		&& restart_call(OPAL_CHECK_TOKEN, OPAL_MPIPL_UPDATE, 0, 0, 0) == OPAL_TOKEN_PRESENT;
++}
++
++void
++panic_restart_room(uint64_t to, uint64_t size)
++{
++	restart_to = to;
++	restart_room = size;
++}
++
++void
++panic_restart_copy(uint64_t from, uint64_t size)
++{
++	if (size == 0 || size > restart_room
++	    || restart_call(OPAL_MPIPL_UPDATE, OPAL_MPIPL_ADD_RANGE, from, restart_to, size) != OPAL_SUCCESS)
++		return;
++	kept_move(from, restart_to, size);
++	restart_to += size;
++	restart_room -= size;
++	restart_ranges = 1;
++}
++
++static void
++restart_poll(uint64_t seconds)
++{
++	uint64_t start = host_time();
++
++	while (host_time() - start < seconds * host_second())
++		(void)restart_call(OPAL_POLL_EVENTS, 0, 0, 0, 0);
++}
++
++void
++panic_restart(void)
++{
++	static volatile int	begun;
++	uint64_t			start;
++	long long			result;
++
++	if (restart_wait == 0 || restart_call(OPAL_POLL_EVENTS, 0, 0, 0, 0) != OPAL_SUCCESS)
++		return;
++	if (begun++ == 0) {								/* Not again when this ends in a panic too */
++		kdb_printf("The machine restarts in %u s (boot argument panic_restart)\n", restart_wait);
++		restart_poll(restart_wait);
++		if (restart_ranges)							/* Where firmware cannot preserve memory, a POWER8's, this is a restart as below */
++			(void)restart_call(OPAL_CEC_REBOOT2, OPAL_REBOOT_MPIPL, 0, 0, 0);
++	}
++	start = host_time();
++	result = OPAL_BUSY;
++	do {											/* OPAL sends the request while it is called */
++		if (result == OPAL_BUSY || result == OPAL_BUSY_EVENT)
++			result = restart_call(OPAL_CEC_REBOOT, 0, 0, 0, 0);
++		restart_poll(1);
++	} while (host_time() - start < RESTART_SECONDS * host_second());
++	kdb_printf("Not restarted: OPAL answered %lld and the machine still runs\n", result);
++}
+--- a/osfmk/ppc/panic_restart.h
++++ b/osfmk/ppc/panic_restart.h
+@@ -0,0 +1,32 @@
++/*
++ * The restart of the machine after a panic, by OPAL.  The next start shows the text the panic left (ppc/kept.h).
++ */
++
++#ifndef _PPC_PANIC_RESTART_H_
++#define _PPC_PANIC_RESTART_H_
++
++#include <stdint.h>
++
++#define PANIC_RESTART_SECONDS	60			/* Between the text and the restart, when the boot argument panic_restart says nothing */
++
++/* The time to wait; 0: the machine stands still after a panic */
++extern void		panic_restart_wait(uint32_t seconds);
++
++/*
++ * Where the device tree has /ibm,opal/dump, firmware can restart the machine with memory preserved and copy ranges out of the way
++ * of the next kernel (skiboot doc/mpipl.rst).  True there; the kernel then gives a piece of memory for the copies, by its real
++ * address, once.
++ */
++extern int		panic_restart_preserves(void);
++extern void		panic_restart_room(uint64_t to, uint64_t size);
++
++/* A range to be copied, by its real address: as long as there is room.  From a panic too */
++extern void		panic_restart_copy(uint64_t from, uint64_t size);
++
++/* The end of a panic, in ppc/model_dep.c: keeps the text, gives the stacks of this processor to be copied, and does the next */
++extern void		machine_panic_restart(void);
++
++/* From a panic, with interruptions off.  Comes back when the machine is to stand still, or has no OPAL, or does not restart */
++extern void		panic_restart(void);
++
++#endif /* _PPC_PANIC_RESTART_H_ */
