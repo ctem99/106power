@@ -1,0 +1,466 @@
+bsd/kern/kern_guarded.c and bsd/sys/guarded.h of a later xnu (src/p20-xnu/later.tsv) on this kernel's descriptors: the guard stands in struct
+fileproc and not in memory of its own, the flags of a descriptor are in the process's table, and a broken guard ends the program by
+bsd/kern/kern_reason.c. No file system here protects files by class, so that guarded_open_dprotected_np takes the class without effect. The
+part on guarded files (CONFIG_VNGUARD) is not compiled.
+--- a/bsd/kern/kern_guarded.c
++++ b/bsd/kern/kern_guarded.c
+@@ -30,24 +30,21 @@
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
+ #include <sys/kernel.h>
++#include <sys/proc_internal.h>
+ #include <sys/file_internal.h>
+ #include <sys/guarded.h>
+ #include <sys/sysproto.h>
+-#include <sys/vnode.h>
+ #include <sys/vnode_internal.h>
+-#include <sys/uio_internal.h>
+-#include <sys/ubc_internal.h>
+-#include <vfs/vfs_support.h>
++#include <sys/namei.h>
++#include <sys/fcntl.h>
++#include <sys/stat.h>
+ #include <security/audit/audit.h>
+ #include <sys/syscall.h>
+ #include <sys/kauth.h>
+ #include <sys/kdebug.h>
+ #include <sys/reason.h>
+-#include <stdbool.h>
+-#include <vm/vm_protos.h>
+-#include <libkern/section_keywords.h>
+-
+-#include <kern/kalloc.h>
++#include <vfs/vfs_from.h>
++#include <kern/assert.h>
+ #include <kern/task.h>
+ #include <kern/exc_guard.h>
+ 
+@@ -60,83 +57,40 @@
+ #include <sys/reason.h>
+ #endif
+ 
+-#define f_flag fp_glob->fg_flag
+ extern int writev_uio(struct proc *p, int fd, user_addr_t user_iovp,
+     int iovcnt, off_t offset, int flags, guardid_t *puguard,
+     user_ssize_t *retval);
+ extern int write_internal(struct proc *p, int fd, user_addr_t buf,
+     user_size_t nbyte, off_t offset, int flags, guardid_t *puguard,
+     user_ssize_t *retval);
++extern int kqueue_internal(struct proc *p, fp_initfn_t fp_init, void *initarg, int32_t *retval);
++extern int close_internal_locked(struct proc *p, int fd, struct fileproc *fp, int flags);
+ 
+ /*
+  * Experimental guarded file descriptor support.
+  */
+ 
+-kern_return_t task_exception_notify(exception_type_t exception,
+-    mach_exception_data_type_t code, mach_exception_data_type_t subcode, const bool fatal);
+-
+ #define GUARD_REQUIRED (GUARD_DUP)
+ #define GUARD_ALL      (GUARD_REQUIRED |        \
+ 	                (GUARD_CLOSE | GUARD_SOCKET_IPC | GUARD_FILEPORT | GUARD_WRITE))
+ 
+-static KALLOC_TYPE_DEFINE(fp_guard_zone, struct fileproc_guard, KT_DEFAULT);
+-
+ struct gfp_crarg {
+ 	guardid_t gca_guard;
+ 	uint16_t  gca_attrs;
+ };
+ 
+-static struct fileproc_guard *
+-guarded_fileproc_alloc(guardid_t guard)
+-{
+-	struct fileproc_guard *fpg;
+-
+-	fpg = zalloc_flags(fp_guard_zone, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+-	fpg->fpg_guard = guard;
+-	return fpg;
+-}
+-
++/*
++ * The guard stands in the descriptor's struct (sys/file_internal.h).
++ */
+ static void
+ guarded_fileproc_init(struct fileproc *fp, void *initarg)
+ {
+ 	struct gfp_crarg *arg = initarg;
+ 
+-	assert(arg->gca_attrs);
+-	fp->fp_guard = guarded_fileproc_alloc(arg->gca_guard);
++	fp->fp_guard = arg->gca_guard;
+ 	fp->fp_guard_attrs = arg->gca_attrs;
+ }
+ 
+-/*
+- * This is called from fdt_fork(),
+- * where it needs to copy a guarded
+- * fd to the new shadow proc.
+- */
+-void
+-guarded_fileproc_copy_guard(struct fileproc *ofp, struct fileproc *nfp)
+-{
+-	struct gfp_crarg arg = {
+-		.gca_guard = ofp->fp_guard->fpg_guard,
+-		.gca_attrs = ofp->fp_guard_attrs
+-	};
+-	guarded_fileproc_init(nfp, &arg);
+-}
+-
+-/*
+- * This is called from fileproc_free(),
+- * which is why it is safe to call
+- * without holding the proc_fdlock.
+- */
+-void
+-guarded_fileproc_unguard(struct fileproc *fp)
+-{
+-	struct fileproc_guard *fpg = fp->fp_guard;
+-
+-	fp->fp_guard_attrs = 0;
+-	fp->fp_wset = fpg->fpg_wset;
+-
+-	zfree(fp_guard_zone, fpg);
+-}
+-
+ static int
+ fp_lookup_guarded_locked(proc_t p, int fd, guardid_t guard,
+     struct fileproc **fpp)
+@@ -153,7 +107,7 @@ fp_lookup_guarded_locked(proc_t p, int fd, guardid_t guard,
+ 		return EINVAL;
+ 	}
+ 
+-	if (guard != fp->fp_guard->fpg_guard) {
++	if (guard != fp->fp_guard) {
+ 		(void) fp_drop(p, fd, fp, 1);
+ 		return EPERM; /* *not* a mismatch exception */
+ 	}
+@@ -196,8 +150,6 @@ fp_isguarded(struct fileproc *fp, u_int attrs)
+ 	return fp->fp_guard_attrs && (fp->fp_guard_attrs & attrs) == attrs;
+ }
+ 
+-extern char *proc_name_address(void *p);
+-
+ int
+ fp_guard_exception(proc_t p, int fd, struct fileproc *fp, u_int flavor)
+ {
+@@ -208,33 +160,15 @@ fp_guard_exception(proc_t p, int fd, struct fileproc *fp, u_int flavor)
+ 	EXC_GUARD_ENCODE_TYPE(code, GUARD_TYPE_FD);
+ 	EXC_GUARD_ENCODE_FLAVOR(code, flavor);
+ 	EXC_GUARD_ENCODE_TARGET(code, fd);
+-	mach_exception_subcode_t subcode = fp->fp_guard->fpg_guard;
++	mach_exception_subcode_t subcode = fp->fp_guard;
+ 
+ 	assert(fp->fp_guard_attrs);
+ 
+ 	thread_t t = current_thread();
+-	thread_guard_violation(t, code, subcode, TRUE);
++	thread_guard_violation(t, code, subcode);
+ 	return EPERM;
+ }
+ 
+-/*
+- * (Invoked before returning to userland from the syscall handler.)
+- */
+-void
+-fd_guard_ast(
+-	thread_t __unused t,
+-	mach_exception_code_t code,
+-	mach_exception_subcode_t subcode)
+-{
+-	/*
+-	 * Check if anyone has registered for Synchronous EXC_GUARD, if yes then,
+-	 * deliver it synchronously and then kill the process, else kill the process
+-	 * and deliver the exception via EXC_CORPSE_NOTIFY. Always kill the process if we are not in dev mode.
+-	 */
+-	exit_with_fatal_exception_and_notify(current_proc(), OS_REASON_GUARD,
+-	    EXC_GUARD, code, subcode, PX_FLAGS_NONE);
+-}
+-
+ /*
+  * Experimental guarded file descriptor SPIs
+  */
+@@ -296,14 +230,14 @@ guarded_open_np(proc_t p, struct guarded_open_np_args *uap, int32_t *retval)
+ 	int cmode;
+ 
+ 	VATTR_INIT(&va);
+-	cmode = ((uap->mode & ~p->p_fd.fd_cmask) & ALLPERMS) & ~S_ISTXT;
++	cmode = ((uap->mode & ~p->p_fd->fd_cmask) & ALLPERMS) & ~S_ISTXT;
+ 	VATTR_SET(&va, va_mode, cmode & ACCESSPERMS);
+ 
+-	NDINIT(&nd, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_USERSPACE,
++	NDINIT(&nd, LOOKUP, FOLLOW | AUDITVNPATH1, UIO_USERSPACE,
+ 	    uap->path, ctx);
+ 
+-	return open1(ctx, &nd, uap->flags | O_CLOFORK, &va,
+-	           guarded_fileproc_init, &crarg, retval, AUTH_OPEN_NOAUTHFD);
++	return open1_withinit(ctx, &nd, uap->flags | O_CLOFORK, &va,
++	           guarded_fileproc_init, &crarg, retval);
+ }
+ 
+ /*
+@@ -349,37 +283,28 @@ guarded_open_dprotected_np(proc_t p, struct guarded_open_dprotected_np_args *uap
+ 	int cmode;
+ 
+ 	VATTR_INIT(&va);
+-	cmode = ((uap->mode & ~p->p_fd.fd_cmask) & ALLPERMS) & ~S_ISTXT;
++	cmode = ((uap->mode & ~p->p_fd->fd_cmask) & ALLPERMS) & ~S_ISTXT;
+ 	VATTR_SET(&va, va_mode, cmode & ACCESSPERMS);
+ 
+-	NDINIT(&nd, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_USERSPACE,
++	NDINIT(&nd, LOOKUP, FOLLOW | AUDITVNPATH1, UIO_USERSPACE,
+ 	    uap->path, ctx);
+ 
+ 	/*
+-	 * Initialize the extra fields in vnode_attr to pass down dataprotection
+-	 * extra fields.
+-	 * 1. target cprotect class.
+-	 * 2. set a flag to mark it as requiring open-raw-encrypted semantics.
++	 * No file system here protects files by class: the class is taken without effect, and the content is never
++	 * encrypted, so that what asks for it as stored gets it as it is. The other way is for an entitlement.
+ 	 */
+-	if (uap->flags & O_CREAT) {
+-		VATTR_SET(&va, va_dataprotect_class, uap->dpclass);
+-	}
+-
+ 	if (uap->dpflags & (O_DP_GETRAWENCRYPTED | O_DP_GETRAWUNENCRYPTED)) {
+ 		if (uap->flags & (O_RDWR | O_WRONLY)) {
+ 			/* Not allowed to write raw encrypted bytes */
+ 			return EINVAL;
+ 		}
+-		if (uap->dpflags & O_DP_GETRAWENCRYPTED) {
+-			VATTR_SET(&va, va_dataprotect_flags, VA_DP_RAWENCRYPTED);
+-		}
+ 		if (uap->dpflags & O_DP_GETRAWUNENCRYPTED) {
+-			VATTR_SET(&va, va_dataprotect_flags, VA_DP_RAWUNENCRYPTED);
++			return EPERM;
+ 		}
+ 	}
+ 
+-	return open1(ctx, &nd, uap->flags | O_CLOFORK, &va,
+-	           guarded_fileproc_init, &crarg, retval, AUTH_OPEN_NOAUTHFD);
++	return open1_withinit(ctx, &nd, uap->flags | O_CLOFORK, &va,
++	           guarded_fileproc_init, &crarg, retval);
+ }
+ 
+ /*
+@@ -424,7 +349,6 @@ guarded_close_np(proc_t p, struct guarded_close_np_args *uap,
+     __unused int32_t *retval)
+ {
+ 	struct fileproc *fp;
+-	kauth_cred_t p_cred;
+ 	int fd = uap->fd;
+ 	int error;
+ 	guardid_t uguard;
+@@ -440,10 +364,9 @@ guarded_close_np(proc_t p, struct guarded_close_np_args *uap,
+ 		proc_fdunlock(p);
+ 		return error;
+ 	}
+-	fp_drop(p, fd, fp, 1);
+-
+-	p_cred = current_cached_proc_cred(p);
+-	return fp_close_and_unlock(p, p_cred, fd, fp, 0);
++	error = close_internal_locked(p, fd, fp, 0);
++	proc_fdunlock(p);
++	return error;
+ }
+ 
+ /*
+@@ -507,7 +430,6 @@ int
+ change_fdguard_np(proc_t p, struct change_fdguard_np_args *uap,
+     __unused int32_t *retval)
+ {
+-	struct fileproc_guard *fpg = NULL;
+ 	struct fileproc *fp;
+ 	int fd = uap->fd;
+ 	int error;
+@@ -527,10 +449,6 @@ change_fdguard_np(proc_t p, struct change_fdguard_np_args *uap,
+ 		return error; /* can't copyin new fdflags */
+ 	}
+ 
+-	if (oldg == 0 && newg) {
+-		fpg = guarded_fileproc_alloc(newg);
+-	}
+-
+ 	proc_fdlock(p);
+ 
+ 	if ((error = fp_lookup(p, fd, &fp, 1)) != 0) {
+@@ -540,10 +458,10 @@ change_fdguard_np(proc_t p, struct change_fdguard_np_args *uap,
+ 
+ 	if (0 != uap->fdflagsp) {
+ 		int ofl = 0;
+-		if (fp->fp_flags & FP_CLOEXEC) {
++		if (*fdflags(p, fd) & UF_EXCLOSE) {
+ 			ofl |= FD_CLOEXEC;
+ 		}
+-		if (fp->fp_flags & FP_CLOFORK) {
++		if (*fdflags(p, fd) & UF_FORKCLOSE) {
+ 			ofl |= FD_CLOFORK;
+ 		}
+ 		proc_fdunlock(p);
+@@ -588,7 +506,7 @@ change_fdguard_np(proc_t p, struct change_fdguard_np_args *uap,
+ 			/*
+ 			 * Replace old guard with new guard
+ 			 */
+-			if (oldg == fp->fp_guard->fpg_guard &&
++			if (oldg == fp->fp_guard &&
+ 			    uap->guardflags == fp->fp_guard_attrs) {
+ 				/*
+ 				 * Must match existing guard + attributes
+@@ -597,13 +515,13 @@ change_fdguard_np(proc_t p, struct change_fdguard_np_args *uap,
+ 				 * userland can request FD_CLOFORK semantics.
+ 				 */
+ 				if (fp->fp_guard_attrs & GUARD_CLOSE) {
+-					fp->fp_flags &= ~FP_CLOFORK;
++					*fdflags(p, fd) &= ~UF_FORKCLOSE;
+ 				}
+-				fp->fp_guard->fpg_guard = newg;
++				fp->fp_guard = newg;
+ 				fp->fp_guard_attrs = (uint16_t)uap->nguardflags;
+ 				if ((fp->fp_guard_attrs & GUARD_CLOSE) ||
+ 				    (nfdflags & FD_CLOFORK)) {
+-					fp->fp_flags |= FP_CLOFORK;
++					*fdflags(p, fd) |= UF_FORKCLOSE;
+ 				}
+ 				/* FG_CONFINED enforced regardless */
+ 			} else {
+@@ -613,12 +531,11 @@ change_fdguard_np(proc_t p, struct change_fdguard_np_args *uap,
+ 			/*
+ 			 * Add a guard to a previously unguarded descriptor
+ 			 */
+-			switch (FILEGLOB_DTYPE(fp->fp_glob)) {
++			switch (fp->f_fglob->fg_type) {
+ 			case DTYPE_VNODE:
+ 			case DTYPE_PIPE:
+ 			case DTYPE_SOCKET:
+ 			case DTYPE_KQUEUE:
+-			case DTYPE_NETPOLICY:
+ 				break;
+ 			default:
+ 				error = ENOTSUP;
+@@ -626,13 +543,11 @@ change_fdguard_np(proc_t p, struct change_fdguard_np_args *uap,
+ 			}
+ 
+ 			fp->fp_guard_attrs = (uint16_t)uap->nguardflags;
+-			fpg->fpg_wset = fp->fp_wset;
+-			fp->fp_guard = fpg;
+-			fpg = NULL;
++			fp->fp_guard = newg;
+ 			if (fp->fp_guard_attrs & GUARD_CLOSE) {
+-				fp->fp_flags |= FP_CLOFORK;
++				*fdflags(p, fd) |= UF_FORKCLOSE;
+ 			}
+-			fp->fp_flags |= FP_CLOEXEC;
++			*fdflags(p, fd) |= UF_EXCLOSE;
+ 		}
+ 	} else {
+ 		if (fp->fp_guard_attrs) {
+@@ -644,23 +559,21 @@ change_fdguard_np(proc_t p, struct change_fdguard_np_args *uap,
+ 				goto dropout;
+ 			}
+ 
+-			if (oldg != fp->fp_guard->fpg_guard ||
++			if (oldg != fp->fp_guard ||
+ 			    uap->guardflags != fp->fp_guard_attrs) {
+ 				error = EPERM;
+ 				goto dropout;
+ 			}
+ 
+-			assert(fpg == NULL);
+ 			fp->fp_guard_attrs = 0;
+-			fpg = fp->fp_guard;
+-			fp->fp_wset = fpg->fpg_wset;
++			fp->fp_guard = 0;
+ 
+-			fp->fp_flags &= ~(FP_CLOEXEC | FP_CLOFORK);
++			*fdflags(p, fd) &= ~(UF_EXCLOSE | UF_FORKCLOSE);
+ 			if (nfdflags & FD_CLOFORK) {
+-				fp->fp_flags |= FP_CLOFORK;
++				*fdflags(p, fd) |= UF_FORKCLOSE;
+ 			}
+ 			if (nfdflags & FD_CLOEXEC) {
+-				fp->fp_flags |= FP_CLOEXEC;
++				*fdflags(p, fd) |= UF_EXCLOSE;
+ 			}
+ 		} else {
+ 			/*
+@@ -673,10 +586,6 @@ change_fdguard_np(proc_t p, struct change_fdguard_np_args *uap,
+ dropout:
+ 	(void) fp_drop(p, fd, fp, 1);
+ 	proc_fdunlock(p);
+-
+-	if (fpg) {
+-		zfree(fp_guard_zone, fpg);
+-	}
+ 	return error;
+ }
+ 
+@@ -748,32 +657,6 @@ guarded_writev_np(struct proc *p, struct guarded_writev_np_args *uap, user_ssize
+ 	return writev_uio(p, uap->fd, uap->iovp, uap->iovcnt, 0, 0, &uguard, retval);
+ }
+ 
+-/*
+- * int falloc_guarded(struct proc *p, struct fileproc **fp, int *fd,
+- *     vfs_context_t ctx, const guardid_t *guard, u_int attrs);
+- *
+- * This SPI is the guarded variant of falloc().  It borrows the same
+- * restrictions as those used by the rest of the guarded_* routines.
+- */
+-int
+-falloc_guarded(struct proc *p, struct fileproc **fp, int *fd,
+-    vfs_context_t ctx, const guardid_t *guard, u_int attrs)
+-{
+-	kauth_cred_t p_cred = current_cached_proc_cred(p);
+-	struct gfp_crarg crarg;
+-
+-	if (((attrs & GUARD_REQUIRED) != GUARD_REQUIRED) ||
+-	    ((attrs & ~GUARD_ALL) != 0) || (*guard == 0)) {
+-		return EINVAL;
+-	}
+-
+-	bzero(&crarg, sizeof(crarg));
+-	crarg.gca_guard = *guard;
+-	crarg.gca_attrs = (uint16_t)attrs;
+-
+-	return falloc_withinit(p, p_cred, ctx, fp, fd, guarded_fileproc_init, &crarg);
+-}
+-
+ #if CONFIG_MACF && CONFIG_VNGUARD
+ 
+ /*
+@@ -1307,7 +1190,6 @@ vng_guard_violation(const struct vng_info *vgi,
+ 	return retval;
+ }
+ 
+-#endif /* CONFIG_MACF && CONFIG_VNGUARD */
+ 
+ /* KPI used by APFS Kext to generate fault when someone tries to change permissions on some files */
+ void
+@@ -1382,7 +1264,6 @@ vn_guard_ast(thread_t __unused t,
+ 	}
+ }
+ 
+-#if CONFIG_MACF && CONFIG_VNGUARD
+ 
+ /*
+  * vnode callbacks
+--- a/bsd/sys/guarded.h
++++ b/bsd/sys/guarded.h
+@@ -32,7 +32,7 @@
+ #include <sys/types.h>
+ #include <sys/cdefs.h>
+ 
+-#include <sys/_types/_iovec_t.h>
++struct iovec;
+ #ifdef PRIVATE
+ 
+ __BEGIN_DECLS
+--- a/osfmk/kern/Makefile
++++ b/osfmk/kern/Makefile
+@@ -19,6 +19,7 @@ EXPORT_ONLY_FILES = \
+ 	debug.h \
+ 	etimer.h \
+ 	ipc_mig.h \
++	exc_guard.h \
+ 	ipc_misc.h \
+ 	kalloc.h \
+ 	kext_alloc.h \
