@@ -25,7 +25,7 @@ Origin: 106power P8
      default y if PCI_DEVICES
 --- /dev/null
 +++ b/hw/scsi/ipr.c
-@@ -0,0 +1,2296 @@
+@@ -0,0 +1,2318 @@
 +/*
 + * IBM SAS RAID adapter 1014:034a, subsystem 1014:03ff (57D7), interface SIS-64
 + *
@@ -43,7 +43,7 @@ Origin: 106power P8
 + * Use:
 + *   -drive if=none,id=d0,file=a.img,format=raw
 + *   -device ibm-ipr,id=raid,bus=pcie.0,drive0=d0[,drive1=...drive7=...]
-+ * A drive is a volume of its own at SCSI bus 2, target 0 to 7, "IBM IPR-0".
++ * Each drive is a volume at SCSI bus 2, targets 0 to 7, "IBM IPR-0".
 + *
 + * Options at the start:
 + *   log=<file>          every command (opcode, volume, block, length), every
@@ -53,9 +53,14 @@ Origin: 106power P8
 + *   members=on|off      each volume's disk and array are resources too (on)
 + *   dual-raid=on|off    inquiry page D0 names two-adapter RAID (off)
 + *   page-28=on|off      mode page 28 exists (on)
-+ *   start-unit=on|off   after a reset a volume wants START UNIT first (on)
++ *   start-unit=on|off   after a reset a volume answers 02040200 until START
++ *                       UNIT (on): ipr_init_res_table() sets allow_restart
++ *                       for the volumes it finds again. Linux's read-ahead
++ *                       commands, which are not repeated, end as I/O errors
++ *                       in its log then
 + *   stages=on|off       the start reports its stages (on)
-+ *   msix=on|off, msi=on|off   which messages the adapter offers (both on)
++ *   msix=on|off, msi=on|off   which messages the adapter offers (both on, 16
++ *                       each); without them it has INTA alone
 + *   bist-ms, stage-ms   length of the self-test (1900) and of one stage (300)
 + *   reverse=on|off      the configuration table's order turns with each reset
 + *                       (off)
@@ -70,7 +75,9 @@ Origin: 106power P8
 + *   x-unit-check=<n>    at the n-th volume command from now it stops with a
 + *                       unit check; its record is x-unit-check-ioasc (04448600)
 + *   x-lose-volume=<v>, x-return-volume=<v>
-+ * To be read: commands, writes, refusals (qom-get), counted from the start.
++ * To be read (qom-get): commands that came for a volume, writes handed to one,
++ * refusals; counted from the start. A write that did not come leaves no line
++ * "cmd ... dir=write" in the log.
 + */
 +
 +#include "qemu/osdep.h"
@@ -263,7 +270,7 @@ Origin: 106power P8
 +typedef enum {
 +    IPR_BIST,           /* the self-test runs; nothing answers */
 +    IPR_WAITING,        /* waits for the doorbell */
-+    IPR_STARTING,       /* rings through its stages */
++    IPR_STARTING,       /* goes through its stages */
 +    IPR_OPERATIONAL,
 +    IPR_SHUT,           /* after the shutdown command */
 +    IPR_CHECKED,        /* stopped by a unit check */
@@ -1074,7 +1081,7 @@ Origin: 106power P8
 +        }
 +    }
 +
-+    /* The adapter tells its host of resets by itself */
++    /* The adapter reports resets by itself */
 +    v->dev->unit_attention = SENSE_CODE(NO_SENSE);
 +    if (o->writes) {
 +        s->n_writes++;
@@ -1892,7 +1899,8 @@ Origin: 106power P8
 +    }
 +    if (size == 8) {
 +        /* Which half goes where is known once the byte order is set */
-+        if (!s->key_written && (val >> 32) != (uint32_t)val) {
++        if (addr != R_IOARRIN && !s->key_written &&
++            (val >> 32) != (uint32_t)val) {
 +            ipr_refuse(s, "64-bit write of %016" PRIx64 " to register %02x "
 +                       "before the byte order was set", val, (int)addr);
 +            ipr_raise(s, INT_MMIO_ERROR);
@@ -2117,6 +2125,8 @@ Origin: 106power P8
 +static void ipr_realize(PCIDevice *d, Error **errp)
 +{
 +    IprState *s = IPR(d);
++    Error *err = NULL;
++    int r;
 +
 +    if (s->log_name) {
 +        s->log = fopen(s->log_name, "w");
@@ -2140,14 +2150,26 @@ Origin: 106power P8
 +        error_setg(errp, "no PCI Express capability");
 +        return;
 +    }
-+    if (s->msi && msi_init(d, 0, IPR_VECTORS, true, false, errp)) {
-+        return;
-+    }
-+    if (s->msix) {
-+        if (msix_init_exclusive_bar(d, IPR_VECTORS, 2, errp)) {
++    /* A machine without messages gets the adapter without them */
++    if (s->msi) {
++        r = msi_init(d, 0, IPR_VECTORS, true, false, &err);
++        if (r && r != -ENOTSUP) {
++            error_propagate(errp, err);
 +            return;
 +        }
-+        for (int i = 0; i < IPR_VECTORS; i++) {
++        error_free(err);
++        err = NULL;
++        s->msi = !r;
++    }
++    if (s->msix) {
++        r = msix_init_exclusive_bar(d, IPR_VECTORS, 2, &err);
++        if (r && r != -ENOTSUP) {
++            error_propagate(errp, err);
++            return;
++        }
++        error_free(err);
++        s->msix = !r;
++        for (int i = 0; s->msix && i < IPR_VECTORS; i++) {
 +            msix_vector_use(d, i);
 +        }
 +    }
