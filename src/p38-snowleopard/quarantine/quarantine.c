@@ -50,6 +50,19 @@ call(int number, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 }
 #define ADDRESS(p) ((uint64_t)(uintptr_t)(p))
 
+/* the calls by themselves, which 10.6.8 gives too: 0, or -1 with errno */
+#define RAW(name, number, types, ...) \
+	int __qtn_syscall_quarantine_##name types; \
+	int __qtn_syscall_quarantine_##name types { uint64_t arguments[4] = {__VA_ARGS__}; return __mac_syscall(POLICY, number, arguments); }
+RAW(getinfo_path, GET_PATH, (const char *path, size_t *size, char *label), ADDRESS(path), ADDRESS(size), ADDRESS(label))
+RAW(setinfo_path, SET_PATH, (const char *path, size_t size, const char *label), ADDRESS(path), size, ADDRESS(label))
+RAW(getinfo_fd, GET_FD, (int fd, size_t *size, char *label), fd, ADDRESS(size), ADDRESS(label))
+RAW(setinfo_fd, SET_FD, (int fd, size_t size, const char *label), fd, size, ADDRESS(label))
+RAW(getinfo_mount_point, GET_MOUNT_POINT, (const char *path, size_t *size, char *label), ADDRESS(path), ADDRESS(size), ADDRESS(label))
+RAW(setinfo_mount_point, SET_MOUNT_POINT, (const char *path, size_t size, const char *label), ADDRESS(path), size, ADDRESS(label))
+RAW(getprocinfo, GET_PROCESS, (size_t *length, char *identifier, size_t *size, char *metadata), ADDRESS(length), ADDRESS(identifier), ADDRESS(size), ADDRESS(metadata))
+RAW(setprocinfo, SET_PROCESS, (const char *identifier, size_t size, const void *metadata, const char *pattern), ADDRESS(identifier), size, ADDRESS(metadata), ADDRESS(pattern))
+
 const char *
 _qtn_error(int error)
 {

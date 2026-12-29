@@ -15,7 +15,8 @@ In work/p38/build64/ of the main checkout (P38_BUILD=<folder> for another one):
               usr/local/lib/system the parts libSystem is put together from
   src/<project>/, obj/<part>/     the source with patches/<project>/*.patch, and what is made of it; obj/<part>/log.txt
   out/<arch>/ the finished files at their places in the system, one processor's slice each
-Source: R/os/src/macosx/apple.powerpc.darwin10/src/releases/10.6.8, unchanged releases of Apple's, with patches/ of this folder.
+Source: R/os/src/macosx/apple.powerpc.darwin10/src/releases/10.6.8, unchanged releases of Apple's, with patches/ of this folder; 10.6
+beside it for libauto, which Apple published for 10.6 only.
 Exits 0 when all is built, 1 when a part fails, 2 on a usage error.
 """
 import argparse
@@ -220,7 +221,8 @@ class Part:
             return
         new = self.src + ".new"
         shutil.rmtree(new, ignore_errors=True)
-        run(["/bin/cp", "-c", "-R", SOURCE + "/" + self.project, new])
+        release = next(d for d in (SOURCE, os.path.dirname(SOURCE) + "/10.6") if os.path.isdir(d + "/" + self.project))
+        run(["/bin/cp", "-c", "-R", release + "/" + self.project, new])
         run(["/bin/chmod", "-R", "u+w", new])
         for f in listed:
             run(["/usr/bin/patch", "-s", "-N", "-E", "-p1", "-F0", "-d", new, "-i", patches + "/" + f])

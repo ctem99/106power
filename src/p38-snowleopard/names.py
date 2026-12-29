@@ -71,12 +71,14 @@ def main():
     newer, older, bad = system("10A432", "10.6.8-combo"), system("10.5.4", "10.5.8-combo"), 0
     for path in paths:
         mine = set(scan.describe(path, open(out + path, "rb").read())["m"][0].get("x", []))
-        x, q = exported(newer, path, "x86_64"), exported(older, path, "ppc64")
+        x, q, ppc = exported(newer, path, "x86_64"), exported(older, path, "ppc64"), exported(newer, path, "ppc")
         lacks = (x or set()) | (q or set())
         lacks -= mine
         why, open_ = {}, []
         for n in sorted(lacks):
             r = next((r for pattern, r in reasons if fnmatch.fnmatchcase(n, pattern)), None)
+            if not r and ppc is not None and n not in ppc:
+                r = "10.6.8's ppc slice does not give it either" + ("; 10.5.8 does" if n in (q or ()) else "")
             if r:
                 why.setdefault(r, []).append(n)
             else:

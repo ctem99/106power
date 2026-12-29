@@ -20,6 +20,12 @@
 extern int __sandbox_ms(const char *policy, int call, void *argument);        /* libsyscall's */
 int sandbox_check(pid_t, const char *, int, ...);
 
+const char kSBXProfileNoInternet[] = "no-internet";
+const char kSBXProfileNoNetwork[] = "no-network";
+const char kSBXProfileNoWrite[] = "no-write";
+const char kSBXProfileNoWriteExceptTemporary[] = "no-write-except-temporary";
+const char kSBXProfilePureComputation[] = "pure-computation";
+
 static char unknown[] = "(unknown failure)";
 
 static int

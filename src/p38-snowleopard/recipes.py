@@ -74,6 +74,8 @@ def headers(p):
             (dyld + "mach-o/dyld_priv.h", local + "mach-o/"), (dyld + "mach-o/dyld_gdb.h", local + "mach-o/"),
             (dyld + "dlfcn.h", public)):
         build.install(s + "/" + source, target + os.path.basename(source))
+    for h in ("Availability", "AvailabilityInternal", "AvailabilityMacros", "TargetConditionals"):
+        build.install("%s/CarbonHeaders-18.1/%s.h" % (s, h), public + h + ".h")
     build.install(build.HERE + "/quarantine/quarantine.h", local + "quarantine.h")
     for h in glob.glob(s + "/CommonCrypto-36064/CommonCrypto/*.h"):
         build.install(h, public + "CommonCrypto/" + os.path.basename(h))
@@ -210,6 +212,77 @@ def dnsinfo(p):
     p.archive("libdnsinfo.a", p.compile(sources, p.flags(t) + ["-I" + p.src + "/dnsinfo", "-I" + p.root + SYSTEM]))
 
 
+def libstdcxx(p):
+    """The C++ library by its own configure and makefiles, for another machine than the one that builds."""
+    source, made = p.src + "/libstdcxx/libstdc++-v3", p.obj + "/make"
+    host = {"ppc64": "powerpc64", "ppc": "powerpc"}[p.arch] + "-apple-darwin10"
+    tool = build.WORK + "/bin/"
+    e = build.environment(CC="%scc -arch %s" % (tool, p.arch), CXX="%sc++ -arch %s -nostdinc++ -shared-libgcc" % (tool, p.arch), LD=tool + "ld",
+                          AR=tool + "ar", RANLIB=tool + "ranlib", NM=tool + "nm", AS="%scc -arch %s -c" % (tool, p.arch), STRIP=tool + "strip",
+                          CFLAGS="-g -Os", CXXFLAGS="-g -Os", CONFIG_SHELL="/bin/bash", SHELL="/bin/bash", MACHTYPE="i686-apple-darwin10")
+    if not os.path.exists(made + "/Makefile"):
+        os.makedirs(made, exist_ok=True)
+        build.run(["/bin/bash", source + "/configure", "--prefix=/usr", "--build=i686-apple-darwin10", "--host=" + host, "--target=" + host,
+                   "--disable-multilib", "--with-gxx-include-dir=/usr/include/c++/4.2.1", "--enable-shared", "--enable-static"], p.log, cwd=made, env=e)
+    # not the examples of testsuite/: they need a program of the target to run
+    build.run(["/usr/bin/make", "-j%d" % p.jobs, "SHELL=/bin/bash", "SUBDIRS=include libmath libsupc++ src po"], p.log, cwd=made, env=e)
+    # the header folder the compiler looks into for this processor
+    where = p.root + "/usr/include/c++/4.2.1/powerpc-apple-darwin10" + ("/ppc64" if p.arch == "ppc64" else "") + "/bits"
+    os.makedirs(where, exist_ok=True)
+    for h in glob.glob(made + "/include/%s/bits/*.h" % host):
+        build.install(os.path.realpath(h), where + "/" + os.path.basename(h))
+    build.install(made + "/src/.libs/libstdc++.a", p.archives + "/libstdc++-static.a")
+    libraries = [os.path.join(made, "libsupc++/.libs/libsupc++convenience.a"), os.path.join(made, "src/.libs/libstdc++.a")]
+    p.link("/usr/lib/libstdc++.6.0.9.dylib", ["-dylib", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libstdc++.6.dylib",
+           "-compatibility_version", "7", "-current_version", "7.9", "-all_load", libraries[1], "-lSystem.B"])
+    p.into_root("/usr/lib/libstdc++.6.0.9.dylib")
+
+
+def cxx_flags(p):
+    return ["-I" + p.root + SYSTEM, "-I" + p.root + "/usr/local/include"]
+
+
+def libauto(p):
+    """The garbage collector's memory, which the Objective-C runtime links."""
+    t = p.target("autodylib")
+    objects = p.built(t, cxx_flags(p) + ["-I" + p.src])
+    p.link("/usr/lib/libauto.dylib", ["-dylib", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libauto.dylib", "-compatibility_version", "1",
+           "-current_version", "1", "-exported_symbols_list", p.src + "/auto_exports"] + objects + ["-lstdc++.6", p.libgcc() + "/libgcc.a", "-lSystem.B"])
+    p.into_root("/usr/lib/libauto.dylib")
+    for h in ("auto_zone.h", "auto_weak.h", "auto_gdb_interface.h"):
+        build.install(p.src + "/" + h, p.root + "/usr/local/include/" + h)
+
+
+def objc4(p):
+    t = p.target("objc")
+    p.headers(t, "/usr/include/objc", "/usr/local/include/objc")
+    flags = [f for f in p.flags(t) if "**" not in f] + cxx_flags(p) + ["-I" + p.src + "/runtime", "-I" + p.obj + "/made"]
+    build.run([build.WORK + "/bin/dtrace", "-o", p.obj + "/made/objc-probes.h", "-h", "-s", p.src + "/runtime/objc-probes.d"], p.log)
+    sources = [(s, own) for s, own, _ in t.sources if not s.endswith(".d")]
+    if not any(s.endswith("objc-msg-ppc64.s") for s, _ in sources):
+        sources.append((p.src + "/runtime/Messengers.subproj/objc-msg-ppc64.s", []))
+    p.link("/usr/lib/libobjc.A.dylib", ["-dylib", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libobjc.A.dylib", "-compatibility_version", "1",
+           "-current_version", "227", "-unexported_symbols_list", p.src + "/unexported_symbols"] + p.compile(sources, flags)
+           + ["-lauto", "-lstdc++.6", p.libgcc() + "/libgcc.a", "-lSystem.B"])
+    p.into_root("/usr/lib/libobjc.A.dylib")
+
+
+def dyld(p):
+    """The dynamic linker. It has its own copy of what it needs of Libc, at an address of its own above every program."""
+    # the release's project has no ppc64 any more; dyld-97.1's had these for it
+    t = p.target("dyld", {"BASE_ADDRESS_ppc64": "0x7fff5fc00000", "PER_ARCH_CFLAGS_ppc64": "-msoft-float"})
+    base = str(t.settings["BASE_ADDRESS_" + p.arch])
+    flags = [f for f in p.flags(t) if f != "-DDYLD_VERSION="] + ["-DDYLD_VERSION=132.13", "-I" + p.root + SYSTEM, "-I" + p.root + "/usr/local/include"]
+    objects = p.compile([(s, own) for s, own, _ in t.sources], flags + ["-I" + p.src + "/src", "-I" + build.HERE + "/dyld"])
+    build.write(p.obj + "/version.c", 'const char dyldVersionString[] = "@(#)PROGRAM:dyld  PROJECT:dyld-132.13\\n";\n'
+                "const double dyldVersionNumber = 132.13;\n")
+    objects += p.compile([p.obj + "/version.c"])
+    libraries = ["%s/%s.a" % (p.archives, n) for n in ("libc-dyld", "libc-partial", "libsyscall")]
+    p.link("/usr/lib/dyld", ["-dylinker", "-dylinker_install_name", "/usr/lib/dyld", "-e", "__dyld_start", "-seg1addr", base, "-macosx_version_min", "10.6",
+           "-exported_symbols_list", p.src + "/src/dyld.exp"] + objects + [p.archives + "/libstdc++-static.a"] + libraries
+           + [p.libgcc() + "/libgcc_eh.a", p.libgcc() + "/libgcc.a"])
+
+
 def dyldapis(p):
     t = p.target("libdyld")
     objects = p.built(t, ["-I" + p.root + SYSTEM, "-I" + p.root + "/usr/local/include"], ["version.c$"])
@@ -320,8 +393,16 @@ def libsystem(p):
                     stubs.pop(words[0], None)
     wrapped = symbols(p, p.archives + "/libc-partial.a")
     build.write(p.obj + "/aliases", "".join("%s %s\n" % (v, k) for k, v in sorted(stubs.items()) if k not in wrapped))
-    build.write(p.obj + "/made/System_vers.c", 'const unsigned char __SystemVersionString[] = "@(#)PROGRAM:System  PROJECT:Libsystem-125.2.11\\n";\n'
-                "const double __SystemVersionNumber = 125.0;\n")
+    text = ""      # the versions that Apple's builds write into each part
+    for name, project in (("__System", "Libsystem-125.2.11"), ("commonCrypto", "CommonCrypto-36064"), ("dnsinfo", "configd-293.8"),
+                          ("libnotify", "Libnotify-54.3"), ("__quarantine", "quarantine"), ("__sandbox", "sandbox")):
+        n = re.search(r"-(\d+(?:\.\d+)?)", project)
+        text += 'const unsigned char %sVersionString[] = "@(#)PROGRAM:%s  PROJECT:%s\\n";\nconst double %sVersionNumber = %s;\n' \
+            % (name, name.strip("_"), project, name, n.group(1) if n else "1")
+    for name, project in (("__Libsystem_version", "Libsystem-125.2.11"), ("__Libunc_version", "UserNotification-22"), ("__libdyld_version", "dyld-132.13"),
+                          ("libmacho_version", "cctools-750"), ("__libclosure_version", "libclosure-38"), ("__Libcompiler_rt_version", "gcc-5621")):
+        text += 'const char %s[] = "@(#) %s";\n' % (name, project)
+    build.write(p.obj + "/made/System_vers.c", text)
     parts = ["libc-partial", "libsyscall"] + ("libcommonCrypto libdyldapis libinfo libdns_sd libm libmacho libnotify libkeymgr liblaunch libcopyfile "
                                               "libremovefile libunc libsandbox libquarantine libclosure libcache libdispatch libdnsinfo libcompiler_rt").split()
     p.link("/usr/lib/libSystem.B.dylib", ["-dylib", "-all_load", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libSystem.B.dylib",
@@ -359,4 +440,8 @@ PARTS = {
     "runtime": ("libgcc-13", runtime),
     "csu": ("Csu-79", csu),
     "libsystem": ("Libsystem-125.2.11", libsystem),
+    "libstdcxx": ("libstdcxx-39", libstdcxx),
+    "libauto": ("libauto-141", libauto),
+    "objc4": ("objc4-437.3", objc4),
+    "dyld": ("dyld-132.13", dyld),
 }
