@@ -22,8 +22,8 @@ traps mcrxr	30	traps: mcrxr gives e, XER [0-9a-f]+\nstatus 0	/usr/local/bin/trap
 traps illegal	30	status 132	/usr/local/bin/traps illegal
 ~dcbz	60	(?s)\A(?!.*BAD).*: good\nstatus 0	r=0; for i in clear fault made file shared; do /usr/local/bin/dcbz $i || r=1; done; [ $r = 0 ]
 ~dcbz64	60	(?s)\A(?!.*BAD).*: good\nstatus 0	r=0; for i in clear fault made file shared; do /usr/local/bin/dcbz64 $i || r=1; done; [ $r = 0 ]
-state	60	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\n	/usr/local/bin/state
-state64	60	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\n	/usr/local/bin/state64
+state	60	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\nstate: 32 over\n	/usr/local/bin/state
+state64	60	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\nstate: 64 over\n	/usr/local/bin/state64
 primes	60	17984 primes below 200000, the largest 199999, their sum 1709600813\nstatus 0	/usr/local/bin/primes 200000
 pipes	60	20000 numbers through 4 processes, their sum 24003580000, 0 ended wrongly\nstatus 0	/usr/local/bin/pipes 4 20000
 remap	60	6 processes, 300 rounds each: no old contents\nstatus 0	/usr/local/bin/remap 300 6
