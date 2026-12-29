@@ -1,13 +1,13 @@
 hw.cpugeneration (970, POWER8, POWER9, Power10, Power11), hw.cpuversion (the PVR), hw.powerisa (2070 is Power ISA 2.07), hw.pagesizes (the
 sizes of page a program's map can have, as text), and below hw.optional the names vsx, vectorcrypto, decimalfloat, quadatomics,
 targetregister, streamcontrol, eventbranch, branchhistory, transactions, storagekeys, strongorder, scv, copypaste, darn, prefixed, mma,
-isa207, isa300 and isa310.
-As for the older names of hw.optional, one that is there can be used without a crash: a name is registered when the processor has the
-feature and the kernel lets programs use it. On a POWER8 branchhistory, transactions, storagekeys and strongorder are so left out until the
-kernel serves them (cpu_features_given in osfmk/ppc/facilities.c); on a 970 all of them are. hw.cputype and hw.cpusubtype stay.
+isa207, isa300 and isa310. As for the older names of hw.optional, one that is there can be used without a crash: a name is registered when
+the processor has the feature and the kernel lets programs use it. On a POWER8 branchhistory, transactions, storagekeys and strongorder
+are so left out until the kernel serves them (cpu_features in osfmk/ppc/facilities.c); on a 970 all of them are. hw.cputype and
+hw.cpusubtype stay.
 
-machdep.dscr_default is the DSCR of all threads that have set none of their own; root can set it. It is there where hw.optional.streamcontrol
-is.
+machdep.dscr_default is the DSCR of all threads that have set none of their own; root can set it. It is there where
+hw.optional.streamcontrol is.
 
 --- a/bsd/kern/kern_mib.c
 +++ b/bsd/kern/kern_mib.c
@@ -138,33 +138,26 @@ is.
  #include <ppc/misc_protos.h>
  #include <ppc/fpu_protos.h>
  #include <ppc/savearea.h>
-@@ -544,3 +545,53 @@ facility_set_dscr(uint64_t value)
+@@ -543,3 +544,78 @@ facility_set_dscr(uint64_t value)
  	facility_dscr_busy = 0;
  	return TRUE;
  }
 +
 +/*
-+ * The generations.  Which of them has what: the feature nodes of skiboot (core/cpufeatures.c) and Power ISA 2.07B, 3.0B and 3.1B; no
-+ * transactions from POWER9 on, no strong ordering pages in 3.1.  A PowerPC 970 is an implementation of version 2.01 (PowerPC 970FX
-+ * User's Manual 1.7).
++ * The generations of processors.  A PowerPC 970 is an implementation of version 2.01 (PowerPC 970FX User's Manual 1.7, p. 18 of the
++ * file).
 + */
-+#define HAS_207	(CPU_HAS_VSX | CPU_HAS_VECTORCRYPTO | CPU_HAS_DECIMALFLOAT | CPU_HAS_QUADATOMICS | CPU_HAS_TARGETREGISTER | \
-+				CPU_HAS_STREAMCONTROL | CPU_HAS_EVENTBRANCH | CPU_HAS_BRANCHHISTORY | CPU_HAS_STORAGEKEYS | CPU_HAS_ISA207)
-+#define HAS_300	(HAS_207 | CPU_HAS_SCV | CPU_HAS_COPYPASTE | CPU_HAS_DARN | CPU_HAS_ISA300)
-+#define HAS_310	(HAS_300 | CPU_HAS_PREFIXED | CPU_HAS_MMA | CPU_HAS_ISA310)
-+#define HAS_POWER8	(HAS_207 | CPU_HAS_STRONGORDER | CPU_HAS_TRANSACTIONS)
-+
 +static const struct cpu_generation	cpu_generations[] = {
-+	{PROCESSOR_VERSION_970,			2010, "970",		0},
-+	{PROCESSOR_VERSION_970FX,		2010, "970",		0},
-+	{PROCESSOR_VERSION_970MP,		2010, "970",		0},
-+	{PROCESSOR_VERSION_POWER8E,		2070, "POWER8",		HAS_POWER8},
-+	{PROCESSOR_VERSION_POWER8NVL,	2070, "POWER8",		HAS_POWER8},
-+	{PROCESSOR_VERSION_POWER8,		2070, "POWER8",		HAS_POWER8},
-+	{PROCESSOR_VERSION_POWER9,		3000, "POWER9",		HAS_300 | CPU_HAS_STRONGORDER},
-+	{PROCESSOR_VERSION_POWER10,		3100, "Power10",	HAS_310},
-+	{PROCESSOR_VERSION_POWER11,		3100, "Power11",	HAS_310},
-+	{0,								0, "unknown",		0}
++	{PROCESSOR_VERSION_970,			2010, "970"},
++	{PROCESSOR_VERSION_970FX,		2010, "970"},
++	{PROCESSOR_VERSION_970MP,		2010, "970"},
++	{PROCESSOR_VERSION_POWER8E,		2070, "POWER8"},
++	{PROCESSOR_VERSION_POWER8NVL,	2070, "POWER8"},
++	{PROCESSOR_VERSION_POWER8,		2070, "POWER8"},
++	{PROCESSOR_VERSION_POWER9,		3000, "POWER9"},
++	{PROCESSOR_VERSION_POWER10,		3100, "Power10"},
++	{PROCESSOR_VERSION_POWER11,		3100, "Power11"},
++	{0,								0, "unknown"}
 +};
 +
 +const struct cpu_generation *
@@ -179,22 +172,54 @@ is.
 +}
 +
 +/*
-+ * Those a program can use: the processor has them, and the kernel keeps their registers or they have none.  Transactions, branch
-+ * history, storage keys and strong ordering pages need more of the kernel than it does today, as do scv, copy and paste.
++ * The names of hw.optional for what a processor can have beside a 970: the property that says it has the feature, or the version of the
++ * instruction set from which on every processor has it, and whether programs can use it on this kernel.  They can when the kernel keeps
++ * its registers or it has none.  Transactions, branch history, storage keys, strong ordering pages, scv, copy and paste, instructions of
++ * 8 bytes and MMA need more of the kernel than it does today.
 + */
++static const struct {
++	uint32_t		feature;
++	uint64_t		property;
++	unsigned short	isa;
++	boolean_t		given;
++} cpu_features[] = {
++	{CPU_HAS_VSX,				prVSX,			0,		TRUE},
++	{CPU_HAS_VECTORCRYPTO,		0,				2070,	TRUE},
++	{CPU_HAS_DECIMALFLOAT,		prDecimal,		0,		TRUE},
++	{CPU_HAS_QUADATOMICS,		0,				2070,	TRUE},
++	{CPU_HAS_TARGETREGISTER,	prTAR,			0,		TRUE},
++	{CPU_HAS_STREAMCONTROL,		prDSCR,			0,		TRUE},
++	{CPU_HAS_EVENTBRANCH,		prEBB,			0,		TRUE},
++	{CPU_HAS_BRANCHHISTORY,		0,				2070,	FALSE},
++	{CPU_HAS_TRANSACTIONS,		prTransactions,	0,		FALSE},
++	{CPU_HAS_STORAGEKEYS,		prThreadRegs,	0,		FALSE},
++	{CPU_HAS_STRONGORDER,		prStrongOrder,	0,		FALSE},
++	{CPU_HAS_SCV,				0,				3000,	FALSE},
++	{CPU_HAS_COPYPASTE,			0,				3000,	FALSE},
++	{CPU_HAS_DARN,				0,				3000,	TRUE},
++	{CPU_HAS_PREFIXED,			prPrefixed,		0,		FALSE},
++	{CPU_HAS_MMA,				prMMA,			0,		FALSE},
++	{CPU_HAS_ISA207,			0,				2070,	TRUE},
++	{CPU_HAS_ISA300,			0,				3000,	TRUE},
++	{CPU_HAS_ISA310,			0,				3100,	TRUE}
++};
++
 +uint32_t
 +cpu_features_given(void)
 +{
-+	uint32_t	given = CPU_HAS_VECTORCRYPTO | CPU_HAS_DECIMALFLOAT | CPU_HAS_QUADATOMICS | CPU_HAS_DARN | CPU_HAS_ISA207 |
-+						CPU_HAS_ISA300 | CPU_HAS_ISA310;
++	uint64_t		has = BootProcInfo.pf.pfProperties;
++	unsigned short	isa = cpu_generation()->isa;
++	uint32_t		given = 0;
++	unsigned int	i;
 +
-+	if (facility_known())
-+		given |= CPU_HAS_VSX | CPU_HAS_TARGETREGISTER | CPU_HAS_STREAMCONTROL | CPU_HAS_EVENTBRANCH;
-+	return given & cpu_generation()->has;
++	for (i = 0; i < sizeof(cpu_features) / sizeof(cpu_features[0]); i++)
++		if (cpu_features[i].given && (cpu_features[i].property ? (has & cpu_features[i].property) != 0 : isa >= cpu_features[i].isa))
++			given |= cpu_features[i].feature;
++	return given;
 +}
 --- a/osfmk/ppc/facility.h
 +++ b/osfmk/ppc/facility.h
-@@ -75,4 +75,37 @@ extern boolean_t			task_facilities(task_t task);
+@@ -75,4 +75,36 @@ extern boolean_t			task_facilities(task_t task);
  extern boolean_t			thread_facilities(thread_t thread);
  extern boolean_t			facility_set_dscr(uint64_t value);
  
@@ -205,7 +230,6 @@ is.
 +	unsigned short		version;					/* Upper half of the PVR */
 +	unsigned short		isa;						/* 2070 is Power ISA 2.07 */
 +	const char			*name;
-+	uint32_t			has;						/* CPU_HAS_ */
 +};
 +
 +#define CPU_HAS_VSX				0x00000001
@@ -234,11 +258,10 @@ is.
  #endif	/* _PPC_FACILITY_H_ */
 --- a/osfmk/ppc/spec_reg.h
 +++ b/osfmk/ppc/spec_reg.h
-@@ -47,5 +47,8 @@
- #define PROCESSOR_VERSION_POWER8E	0x004B	/* Murano */
+@@ -48,5 +48,7 @@
  #define PROCESSOR_VERSION_POWER8NVL	0x004C	/* Naples */
  #define PROCESSOR_VERSION_POWER8	0x004D	/* Venice */
-+#define PROCESSOR_VERSION_POWER9	0x004E
+ #define PROCESSOR_VERSION_POWER9	0x004E	/* Nimbus and Cumulus */
 +#define PROCESSOR_VERSION_POWER10	0x0080
 +#define PROCESSOR_VERSION_POWER11	0x0082
  

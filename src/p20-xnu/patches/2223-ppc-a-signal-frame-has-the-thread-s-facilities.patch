@@ -1,13 +1,12 @@
 The signal frame of a thread that has used VSX, TAR, DSCR, event-based branches or another rounding of decimal numbers has them too, in a
-struct ppc_facilities (mach/ppc/_structs.h), and sigreturn puts them back.
-The machine contexts keep their size, their places and their contents. The structure lies above them, and its address is in words of the
-vector state that were padding and 0 (UC_FACILITIES_MARK in ppc/ucontext.h). A larger uc_mcsize would not do: Leopard's trampoline
-(Libc, sys/sigtramp.c, __finish_sigtramp) finds the 64-bit context of a 32-bit program right behind the 32-bit one, compares the two and
-sets uc_mcsize to the size it knows. A thread that has used none of the facilities, and so every program made for a Power Mac, gets the
-frame it got before.
+struct ppc_facilities (mach/ppc/_structs.h), and sigreturn puts them back. The machine contexts keep their size, their places and their
+contents. The structure lies above them, and its address is in words of the vector state that were padding and 0 (UC_FACILITIES_MARK in
+ppc/ucontext.h). A larger uc_mcsize would not do: Leopard's trampoline (Libc, sys/sigtramp.c, __finish_sigtramp) finds the 64-bit context
+of a 32-bit program right behind the 32-bit one, compares the two and sets uc_mcsize to the size it knows. A thread that has used none of
+the facilities, and so every program made for a Power Mac, gets the frame it got before.
 
-No event-based branch is taken in a handler: BESCR[GE] is off in it until sigreturn, or until the handler sets it.
-The rounding of decimal numbers is as before the signal also when the handler alone changed it.
+No event-based branch is taken in a handler: BESCR[GE] is off in it until sigreturn, or until the handler sets it. The rounding of decimal
+numbers is as before the signal also when the handler alone changed it.
 
 --- a/bsd/dev/ppc/unix_signal.c
 +++ b/bsd/dev/ppc/unix_signal.c

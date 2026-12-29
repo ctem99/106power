@@ -3,12 +3,14 @@
 registers of a POWER8: $r0 to $r31, $f0 to $f31, $vr0 to $vr31, $vs0 to $vs63, $tar, $dscr, $ebbhr, $ebbrr, $bescr.
 
   core.py <core file of Mac OS X> <new file>
-  powerpc64-linux-gnu-gdb -nx -iex 'set osabi none' -core <new file>
+  powerpc64-linux-gnu-gdb -nx -iex 'set osabi GNU/Linux' -core <new file>
 
 Such a core has the flavours of thread state 1 to 6 for each thread and, when the program has used one of these facilities on the
 64-bit kernel of src/p20-xnu, 16 to 19 (osfmk/mach/ppc/thread_status.h). The new file has the same as ELF notes, laid out as in QEMU
 11.1.4's target/ppc/arch_dump.c, and the memory. A 32-bit program's registers are in it with 64 bits. Without the flavours 16 to 19
-gdb is given no VSX. Exits 0, 1 when the file is no such core, 2 on a usage error.
+gdb is given no VSX. gdb 18.1 shows TAR only beside PPR and the counters (gdb/ppc-linux-tdep.c, ppc_linux_core_read_description):
+their notes are there without a value, and gdb says that they are too small and unavailable. The core has no more of them.
+Exits 0, 1 when the file is no such core, 2 on a usage error.
 """
 import struct
 import sys
@@ -90,12 +92,16 @@ def notes(number, states):
         out += note(0x105, b'LINUX', states[DSCR][:8])
     if EBB in states:                                        # EBBRR, EBBHR, BESCR
         out += note(0x106, b'LINUX', states[EBB][8:16] + states[EBB][:8] + states[EBB][16:24])
+    if TAR in states:                                        # PPR and the counters, unknown
+        out += note(0x104, b'LINUX', b'') + note(0x107, b'LINUX', b'')
     return out
 
 
 def convert(data):
     segments, threads = commands(data)
     all_notes = b''.join(notes(n + 1, states) for n, states in enumerate(threads))
+    if any(VSX in states for states in threads):             # AT_HWCAP with decimal numbers: FPSCR has 64 bits
+        all_notes += note(6, b'CORE', struct.pack('>4Q', 16, 0x400, 0, 0))
     place = 64 + 56 * (1 + len(segments))
     headers = struct.pack('>2I6Q', 4, 0, place, 0, 0, len(all_notes), 0, 4)
     out, end = [all_notes], place + len(all_notes)

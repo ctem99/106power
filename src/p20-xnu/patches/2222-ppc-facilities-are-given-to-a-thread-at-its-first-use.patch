@@ -2,21 +2,25 @@ VSX, TAR, DSCR and the registers of event-based branches are given to a thread a
 Power ISA 2.07B, Book III-S, 6.2.10: FSCR says which facilities a program may use, and a use of one that is off is an interruption at
 0xF60 with the cause in FSCR; MSR[VSX] and 0xF40 do the same for VSX. Both were off for all, and ended the program.
 
-osfmk/ppc/facility.h describes the parts. The first use comes to trap() and there to facility_given, which gives the registers their first
-values and turns the facility on for this thread; the instruction runs again. A facility the kernel does not keep (transactions, counters,
-branch history) is an illegal instruction as before.
+osfmk/ppc/facility.h describes the parts; which facilities a processor has, its properties say, three of which are new: prTAR, prDSCR and
+prEBB. The first use comes to trap() and there to facility_given, which gives the registers their first values and turns the facility on
+for this thread; the instruction runs again. A facility the kernel does not keep (transactions, counters, branch history) is an illegal
+instruction as before.
 - TAR, DSCR, EBBHR, EBBRR and BESCR are in a block beside the saveareas, made at the first use. facility_switch saves and loads them and
   sets FSCR, and is called for threads with facilityUsed in specFlags only. The block has places for transactions, storage keys and
   counters. A thread without its own DSCR runs with facility_dscr, which each processor loads at its start.
-- VSX: VSR 0 to 31 take the place of the FPRs in the floating-point savearea, 16 bytes each, which fills it (save_vsrvalid says so);
-  its size and the offset of FPR 0 stay. VSR 32 to 63 are the vector registers. A compiler sets no bit in VRSAVE for a register that a
-  VSX instruction uses, so all 32 are kept for such a thread. fpu_switch, vec_switch and the new vsx_switch give it floating point,
-  vectors and VSX in one interruption, and MSR[VSX] is on only with the other two (p. 1067).
+- VSX: VSR 0 to 31 take the place of the FPRs in the floating-point savearea, 16 bytes each, which fills it (save_vsrvalid says so); its
+  size and the offset of FPR 0 stay. VSR 32 to 63 are the vector registers. A compiler sets no bit in VRSAVE for a register that a VSX
+  instruction uses, so all 32 are kept for such a thread. fpu_switch, vec_switch and the new vsx_switch give it floating point, vectors
+  and VSX in one interruption, and MSR[VSX] is on only with the other two (p. 1067).
+- A processor that naps loses TAR, FSCR and the registers of event-based branches, and it can idle in the context of a program's thread:
+  facility_leave and facility_return keep them. A thread that stops a processor takes all it has live there with it.
 - fork copies all, exec and spawn begin without, and the child of a vfork leaves the parent's as they were.
 - thread_get_state and thread_set_state have the flavours PPC_VSX_STATE (16), PPC_TAR_STATE, PPC_DSCR_STATE and PPC_EBB_STATE. A processor
-  without the facilities refuses them, as it did before. The first halves of VSR 0 to 31 are read and set with PPC_FLOAT_STATE, VSR 32 to 63 with PPC_VECTOR_STATE, as before.
+  without the facilities refuses them, as it did before. The first halves of VSR 0 to 31 are read and set with PPC_FLOAT_STATE, VSR 32 to
+  63 with PPC_VECTOR_STATE, as before.
 
-A switch between threads without any of this runs as many instructions as before: Switch_context loads what only a trace or live floating
+A switch between threads without any of this runs no more instructions than before: Switch_context loads what only a trace or live floating
 point needs after it has asked for them, which pays for the question. fp_store and the loading of FPRs no longer ask for lines of 32
 bytes, which no 64-bit processor has.
 
@@ -35,7 +39,7 @@ program, which would otherwise run it again without end.
  
 --- a/osfmk/conf/files.ppc
 +++ b/osfmk/conf/files.ppc
-@@ -65,6 +65,7 @@ osfmk/ppc/Emulate.s			standard
+@@ -69,6 +69,7 @@ osfmk/ppc/Emulate.s			standard
  osfmk/ppc/Emulate64.s		standard
  osfmk/ppc/AltiAssist.s		standard
  osfmk/ppc/facility.s		standard
@@ -639,7 +643,7 @@ program, which would otherwise run it again without end.
  
 --- a/osfmk/ppc/exception.h
 +++ b/osfmk/ppc/exception.h
-@@ -185,7 +185,7 @@ struct hwCtrs {
+@@ -183,7 +183,7 @@ struct hwCtrs {
  	unsigned int	hwSystemManagements; 	/* System management */
  	unsigned int	hwAltivecAssists; 		/* Altivec Assist */
  	unsigned int	hwThermal;				/* Thermals */
@@ -648,7 +652,7 @@ program, which would otherwise run it again without end.
  	unsigned int	hwrsvd6; 				/* Reserved */
  	unsigned int	hwrsvd7; 				/* Reserved */
  	unsigned int	hwrsvd8;				/* Reserved */
-@@ -667,7 +667,7 @@ extern const char *trap_type[];
+@@ -658,7 +658,7 @@ extern const char *trap_type[];
  #define T_SYSTEM_MANAGEMENT		(0x15 * T_VECTOR_SIZE)
  #define T_ALTIVEC_ASSIST		(0x16 * T_VECTOR_SIZE)
  #define T_THERMAL				(0x17 * T_VECTOR_SIZE)
@@ -659,7 +663,7 @@ program, which would otherwise run it again without end.
  #define T_INVALID_EXCP8			(0x1B * T_VECTOR_SIZE)
 --- /dev/null
 +++ b/osfmk/ppc/facilities.c
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,545 @@
 +/*
 + * Facilities of the processor that are given to a thread at its first use of them: facility.h.
 + * Power ISA 2.07B: FSCR, Book III-S 6.2.10; TAR, Book I 2.3.4; DSCR, Book II 4.2; event-based branches, Book II chapter 7; VSX,
@@ -699,12 +703,14 @@ program, which would otherwise run it again without end.
 +static zone_t			facility_zone;
 +
 +/*
-+ * The facilities of FSCR that this processor has.  One without FSCR has none of them, and no VSX.
++ * The facilities of FSCR that this processor has, and FACILITY_VSX.  One without FSCR has none.
 + */
-+static inline uint32_t
++static uint32_t
 +facility_known(void)
 +{
-+	return (BootProcInfo.pf.Available & pfPower8) ? FSCR_TAR | FSCR_DSCR | FSCR_EBB : 0;
++	uint64_t	has = BootProcInfo.pf.pfProperties;
++
++	return (has & prTAR ? FSCR_TAR : 0) | (has & prDSCR ? FSCR_DSCR : 0) | (has & prEBB ? FSCR_EBB : 0) | (has & prVSX ? FACILITY_VSX : 0);
 +}
 +
 +void
@@ -889,7 +895,7 @@ program, which would otherwise run it again without end.
 +		case 0x07:	which = FSCR_EBB;	break;
 +		case 0x08:	which = FSCR_TAR;	break;
 +		case FACILITY_VSX:
-+			if (!facility_known())
++			if (!(facility_known() & FACILITY_VSX))
 +				return FALSE;
 +			facility_vsx(thread);
 +			return TRUE;
@@ -991,10 +997,9 @@ program, which would otherwise run it again without end.
 +{
 +	const struct facility_block	*b = thread->machine.facility;
 +	uint32_t					has = thread->machine.facilities;
++	uint32_t					known = facility_known();
 +	int							i;
 +
-+	if (!facility_known())
-+		return KERN_INVALID_ARGUMENT;
 +	facility_sync(thread);
 +
 +	switch (flavor) {
@@ -1004,7 +1009,7 @@ program, which would otherwise run it again without end.
 +			struct savearea			*sv = find_user_regs(thread);
 +			savearea_fpu			*fsv = NULL;
 +
-+			if (*count < PPC_VSX_STATE_COUNT)
++			if (!(known & FACILITY_VSX) || *count < PPC_VSX_STATE_COUNT)
 +				return KERN_INVALID_ARGUMENT;
 +			vs->used = thread->machine.curctx->VSXon != 0;
 +			if (vs->used) {
@@ -1021,7 +1026,7 @@ program, which would otherwise run it again without end.
 +		{
 +			struct ppc_tar_state	*ts = (struct ppc_tar_state *)tstate;
 +
-+			if (*count < PPC_TAR_STATE_COUNT)
++			if (!(known & FSCR_TAR) || *count < PPC_TAR_STATE_COUNT)
 +				return KERN_INVALID_ARGUMENT;
 +			ts->used = (has & FSCR_TAR) != 0;
 +			ts->pad = 0;
@@ -1033,7 +1038,7 @@ program, which would otherwise run it again without end.
 +		{
 +			struct ppc_dscr_state	*ds = (struct ppc_dscr_state *)tstate;
 +
-+			if (*count < PPC_DSCR_STATE_COUNT)
++			if (!(known & FSCR_DSCR) || *count < PPC_DSCR_STATE_COUNT)
 +				return KERN_INVALID_ARGUMENT;
 +			ds->used = (has & FSCR_DSCR) != 0;
 +			ds->pad = 0;
@@ -1045,7 +1050,7 @@ program, which would otherwise run it again without end.
 +		{
 +			struct ppc_ebb_state	*es = (struct ppc_ebb_state *)tstate;
 +
-+			if (*count < PPC_EBB_STATE_COUNT)
++			if (!(known & FSCR_EBB) || *count < PPC_EBB_STATE_COUNT)
 +				return KERN_INVALID_ARGUMENT;
 +			es->used = (has & FSCR_EBB) != 0;
 +			es->pad = 0;
@@ -1066,10 +1071,8 @@ program, which would otherwise run it again without end.
 +	struct facility_block	*b;
 +	uint32_t				which;
 +	boolean_t				intr;
++	uint32_t				known = facility_known();
 +	int						i;
-+
-+	if (!facility_known())
-+		return KERN_INVALID_ARGUMENT;
 +
 +	switch (flavor) {
 +		case PPC_VSX_STATE:
@@ -1077,7 +1080,7 @@ program, which would otherwise run it again without end.
 +			struct ppc_vsx_state	*vs = (struct ppc_vsx_state *)tstate;
 +			savearea_fpu			*fsv;
 +
-+			if (count < PPC_VSX_STATE_COUNT)
++			if (!(known & FACILITY_VSX) || count < PPC_VSX_STATE_COUNT)
 +				return KERN_INVALID_ARGUMENT;
 +			get_user_regs(thread)->save_fpscrpad = vs->fpscr_high & FPSCR_HIGH_DRN;
 +			if (!vs->used)
@@ -1094,7 +1097,7 @@ program, which would otherwise run it again without end.
 +		{
 +			struct ppc_tar_state	*ts = (struct ppc_tar_state *)tstate;
 +
-+			if (count < PPC_TAR_STATE_COUNT)
++			if (!(known & FSCR_TAR) || count < PPC_TAR_STATE_COUNT)
 +				return KERN_INVALID_ARGUMENT;
 +			if (!ts->used)
 +				return KERN_SUCCESS;
@@ -1109,7 +1112,7 @@ program, which would otherwise run it again without end.
 +		{
 +			struct ppc_dscr_state	*ds = (struct ppc_dscr_state *)tstate;
 +
-+			if (count < PPC_DSCR_STATE_COUNT)
++			if (!(known & FSCR_DSCR) || count < PPC_DSCR_STATE_COUNT)
 +				return KERN_INVALID_ARGUMENT;
 +			if (!ds->used)
 +				return KERN_SUCCESS;
@@ -1124,7 +1127,7 @@ program, which would otherwise run it again without end.
 +		{
 +			struct ppc_ebb_state	*es = (struct ppc_ebb_state *)tstate;
 +
-+			if (count < PPC_EBB_STATE_COUNT)
++			if (!(known & FSCR_EBB) || count < PPC_EBB_STATE_COUNT)
 +				return KERN_INVALID_ARGUMENT;
 +			if (!es->used)
 +				return KERN_SUCCESS;
@@ -1195,7 +1198,7 @@ program, which would otherwise run it again without end.
 +{
 +	boolean_t	intr;
 +
-+	if (!facility_known() || !hw_compare_and_store(0, 1, &facility_dscr_busy))
++	if (!(facility_known() & FSCR_DSCR) || !hw_compare_and_store(0, 1, &facility_dscr_busy))
 +		return FALSE;
 +	facility_dscr = value;
 +	intr = ml_set_interrupts_enabled(FALSE);
@@ -1262,8 +1265,8 @@ program, which would otherwise run it again without end.
 +	uint32_t			vsx;
 +};
 +
-+/* A cause that FSCR has no number for */
-+#define FACILITY_VSX		0x100
++/* VSX has no number and no bit in FSCR, MSR has it: a cause and a facility of the kernel's own */
++#define FACILITY_VSX		0x10000
 +
 +extern uint64_t				facility_dscr;			/* DSCR of the threads that have none of their own */
 +
@@ -1321,7 +1324,7 @@ program, which would otherwise run it again without end.
  			b		EXT(EmulExit)					; Pass it up
 --- a/osfmk/ppc/genassym.c
 +++ b/osfmk/ppc/genassym.c
-@@ -109,8 +109,9 @@ HOLDS(savearea_flags,	offsetof(struct savearea *, save_hdr.save_flags) == 0x38);
+@@ -112,8 +112,9 @@ HOLDS(savearea_flags,	offsetof(struct savearea *, save_hdr.save_flags) == 0x38);
  HOLDS(savearea_level,	offsetof(struct savearea_comm *, save_level) == 0x18 && offsetof(struct savearea_comm *, save_time) == 0x20);
  HOLDS(savearea_regs,	offsetof(struct savearea *, save_r0) == 0x80);
  HOLDS(savearea_power8,	offsetof(struct savearea *, save_ppr) == 0x1E0 && offsetof(struct savearea *, save_amr) == 0x1E8 &&
@@ -1330,10 +1333,10 @@ program, which would otherwise run it again without end.
 +	offsetof(struct savearea *, save_purr) == 0x1F0 && offsetof(struct savearea *, save_facility) == 0x1F8 &&
 +	offsetof(struct savearea *, save_pmc) == 0x200);
 +HOLDS(savearea_vsr,		offsetof(struct savearea_fpu *, save_vsrvalid) == 0x7C && offsetof(struct savearea_fpu *, save_vsrrest) == 0x180);
+ HOLDS(properties,		(offsetof(struct per_proc_info *, pf.pfProperties) & 7) == 0 && offsetof(struct lowglo *, lgProperties) == 0x5050);
  HOLDS(lowglo_trace,		offsetof(struct lowglo *, lgTrcWork) == 0x5080);
  HOLDS(lowglo_anchor,	offsetof(struct lowglo *, lgSaveanchor) == 0x5100);
- HOLDS(lowglo_tlbie,		offsetof(struct lowglo *, lgTlbieLck) == 0x5180);
-@@ -483,7 +484,7 @@ int main(int argc, char *argv[])
+@@ -484,7 +485,7 @@ int main(int argc, char *argv[])
  	DECLARE("hwSystemManagements",	offsetof(struct per_proc_info *, hwCtr.hwSystemManagements));
  	DECLARE("hwAltivecAssists",		offsetof(struct per_proc_info *, hwCtr.hwAltivecAssists));
  	DECLARE("hwThermal",			offsetof(struct per_proc_info *, hwCtr.hwThermal));
@@ -1342,7 +1345,20 @@ program, which would otherwise run it again without end.
  	DECLARE("hwrsvd6",				offsetof(struct per_proc_info *, hwCtr.hwrsvd6));
  	DECLARE("hwrsvd7",				offsetof(struct per_proc_info *, hwCtr.hwrsvd7));
  	DECLARE("hwrsvd8",				offsetof(struct per_proc_info *, hwCtr.hwrsvd8));
-@@ -604,6 +605,7 @@ int main(int argc, char *argv[])
+@@ -586,6 +587,12 @@ int main(int argc, char *argv[])
+ 	DECLARE64("pr32Bitb",			pr32Bitb);
+ 	DECLARE64("prDecimal",			prDecimal);
+ 	DECLARE64("prDecimalb",			prDecimalb);
++	DECLARE64("prTAR",				prTAR);
++	DECLARE64("prTARb",				prTARb);
++	DECLARE64("prDSCR",				prDSCR);
++	DECLARE64("prDSCRb",				prDSCRb);
++	DECLARE64("prEBB",				prEBB);
++	DECLARE64("prEBBb",				prEBBb);
+ 	DECLARE64("prSet32",			prSet32);
+ 	DECLARE64("prSet970",			prSet970);
+ 	DECLARE64("prSetPower8",		prSetPower8);
+@@ -637,6 +644,7 @@ int main(int argc, char *argv[])
  	DECLARE("VMXcpu",				offsetof(struct facility_context *,VMXcpu));
  	DECLARE("VMXsync",				offsetof(struct facility_context *,VMXsync));
  	DECLARE("facAct",				offsetof(struct facility_context *,facAct));
@@ -1350,7 +1366,7 @@ program, which would otherwise run it again without end.
  
  	/* Values from vmachmon.h */
  	
-@@ -1369,7 +1371,6 @@ int main(int argc, char *argv[])
+@@ -1402,7 +1410,6 @@ int main(int argc, char *argv[])
  	DECLARE("saver31",		offsetof(struct savearea *, save_r31));
  
  	DECLARE("savevsrvalid",	offsetof(struct savearea_fpu *, save_vsrvalid));
@@ -1385,7 +1401,7 @@ program, which would otherwise run it again without end.
  			rlwinm.	r0,r29,0,MSR_PR_BIT,MSR_PR_BIT	; Are we about to launch user state?
 --- a/osfmk/ppc/lowmem_vectors.s
 +++ b/osfmk/ppc/lowmem_vectors.s
-@@ -508,17 +508,14 @@ VMXhandler:
+@@ -507,17 +507,14 @@ VMXhandler:
  			b		.L_exception_entry				/* Join common... */
  
  /*
@@ -1405,7 +1421,7 @@ program, which would otherwise run it again without end.
  			b		.L_exception_entry				; Join common...
  
  /*
-@@ -2305,7 +2302,7 @@ xcpTable:
+@@ -2306,7 +2303,7 @@ xcpTable:
  			.quad	PassUpRupt						; T_SYSTEM_MANAGEMENT		
  			.quad	EXT(AltivecAssist)				; T_ALTIVEC_ASSIST		
  			.quad	PassUpRupt						; T_THERMAL				
@@ -1414,7 +1430,7 @@ program, which would otherwise run it again without end.
  			.quad	PassUpTrap						; T_INVALID_EXCP6			
  			.quad	PassUpTrap						; T_INVALID_EXCP7			
  			.quad	PassUpTrap						; T_INVALID_EXCP8			
-@@ -3224,6 +3221,12 @@ PassUpVMX:	lis		r20,hi16(EXT(vec_switch))		; Get VMX switcher address
+@@ -3227,6 +3224,12 @@ PassUpVMX:	lis		r20,hi16(EXT(vec_switch))		; Get VMX switcher address
  	
  			.align	5
  	
@@ -1437,7 +1453,7 @@ program, which would otherwise run it again without end.
  #include <kern/kern_types.h>
  #include <kern/processor.h>
  #include <kern/machine.h>
-@@ -918,10 +919,18 @@ cause_ast_check(
+@@ -915,10 +916,18 @@ cause_ast_check(
   */
  thread_t        
  machine_processor_shutdown(
@@ -1459,7 +1475,7 @@ program, which would otherwise run it again without end.
  }
 --- a/osfmk/ppc/machine_routines_asm.s
 +++ b/osfmk/ppc/machine_routines_asm.s
-@@ -1078,7 +1078,8 @@ miP8NoFP:	ld		r3,VMXowner(r31)				; Has anyone live vectors?
+@@ -1070,7 +1070,8 @@ miP8NoFP:	ld		r3,VMXowner(r31)				; Has anyone live vectors?
  			bl		EXT(vec_save)					; Save them
  			std		r30,VMXowner(r31)				; Nobody has them now
  
@@ -1469,7 +1485,7 @@ program, which would otherwise run it again without end.
  			mtspr	hsprg0,r4						; Remember it
  			mtspr	hsprg1,r1						; Remember the stack
  			mfsprg	r3,0							; Get the real address of the per_proc
-@@ -1109,11 +1110,10 @@ miP8Hang:	b		miP8Hang						; Never here, the reset vector is next
+@@ -1101,11 +1102,10 @@ miP8Hang:	b		miP8Hang						; Never here, the reset vector is next
  			.align	5
  			.globl	EXT(machine_idle_p8ret)
  LEXT(machine_idle_p8ret)
@@ -1586,6 +1602,54 @@ program, which would otherwise run it again without end.
  #define SRR1_PRG_FE_BIT		11
  #define SRR1_PRG_ILL_INS_BIT	12
  #define SRR1_PRG_PRV_INS_BIT	13
+--- a/osfmk/ppc/properties.c
++++ b/osfmk/ppc/properties.c
+@@ -33,6 +33,9 @@ static const struct {
+ 	{ prLwsync,			"lwsync" },
+ 	{ pr32Bit,			"32-bit" },
+ 	{ prDecimal,		"decimal" },
++	{ prTAR,			"target-address" },
++	{ prDSCR,			"stream-control" },
++	{ prEBB,			"event-branches" }
+ };
+ 
+ /*
+@@ -60,6 +63,9 @@ static const struct {
+ 	{ prThreadRegs,		"virtual-page-class-key-protection" },
+ 	{ prByteOrders,		"little-endian" },
+ 	{ prDecimal,		"decimal-floating-point" },
++	{ prTAR,			"target-address-register" },
++	{ prDSCR,			"data-stream-control-register" },
++	{ prEBB,			"event-based-branch" }
+ };
+ 
+ #define COUNT(table)	(sizeof (table) / sizeof (table)[0])
+--- a/osfmk/ppc/properties.h
++++ b/osfmk/ppc/properties.h
+@@ -61,15 +61,21 @@
+ #define pr32Bitb			20
+ #define prDecimal			0x00000400ULL		/* Decimal numbers: FPSCR has 64 bits, with their rounding mode */
+ #define prDecimalb			21
++#define prTAR				0x00000200ULL		/* The target address register, given by FSCR */
++#define prTARb				22
++#define prDSCR				0x00000100ULL		/* DSCR, for programs by SPR 3, given by FSCR */
++#define prDSCRb				23
++#define prEBB				0x00000080ULL		/* Event-based branches, given by FSCR */
++#define prEBBb				24
+ 
+ /* The sets known by version */
+ 
+ #define prSet32				(prHashSDR1 | prHID | pr32Bit)
+ #define prSet970			(prHashSDR1 | prHID | prIOHole | prLwsync)
+ #define prSetPower8			(prHypervisor | prHashSDR1 | prTlbieMany | prDcbz128 | prNap | prXICS | prStrongOrder | prTransactions \
+-							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prDecimal)
++							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prDecimal | prTAR | prDSCR | prEBB)
+ #define prSetPower9			(prHypervisor | prHashPartition | prRadix | prTlbieMany | prDcbz128 | prStop | prXIVE | prStrongOrder \
+-							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prDecimal)
++							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prDecimal | prTAR | prDSCR | prEBB)
+ 
+ #include <stdint.h>
+ 
 --- a/osfmk/ppc/savearea.h
 +++ b/osfmk/ppc/savearea.h
 @@ -155,7 +155,7 @@ typedef struct savearea {
@@ -1625,7 +1689,7 @@ program, which would otherwise run it again without end.
  /*
 --- a/osfmk/ppc/start.s
 +++ b/osfmk/ppc/start.s
-@@ -954,6 +954,9 @@ initPower8:
+@@ -937,6 +937,9 @@ initPowerx:
  			li		r11,0								; None...
  			mtspr	hfscr,r0							; ...as far as the hypervisor is asked
  			mtspr	fscr,r11							; ...for a program
