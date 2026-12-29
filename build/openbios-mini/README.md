@@ -67,7 +67,8 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0180` | The kernel starts without a typed word (`autostart.c`), and a startup file that is missing or damaged is named; see [Start of a kernel](#start-of-a-kernel) |
 | `patches/powernv/0190` | A card's own ROM has an address: the BAR at 0x30 lies in the window like the others, closed, and is the last entry of the node's `reg` and `assigned-addresses` |
 | `patches/powernv/0200` | Interrupts of a PCI device as after a reset: in each function the interrupt line is on, and MSI and MSI-X are off. The Linux of petitboot leaves an AHCI controller with its line off and MSI on |
-| `patches/powernv/0260` | `/cpus` has the node `ibm,powerpc-cpu-features` of skiboot with all nodes and properties below it, unchanged. The kernel takes from it what the processors can do |
+| `patches/powernv/0260` | A range for the text that a 64-bit kernel keeps over a restart. The entry table, version 5, names it; it is a range in use of the kind 6. The node `dump` of OPAL (restart with memory preserved) is copied |
+| `patches/powernv/0265` | `/cpus` has the node `ibm,powerpc-cpu-features` of skiboot with all nodes and properties below it, unchanged. The kernel takes from it what the processors can do |
 | `patches/powernv/0270` | Address translation on a POWER9: the hash table is found by a partition table (PTCR), since a POWER9 has no SDR1 |
 
 Not taken from the branches for the G5:
@@ -152,6 +153,7 @@ The memory layout of a ppc64 kernel differs in these points:
 | 3 | Driver package, frame buffer in RAM | After their last use |
 | 4 | Disk image, table for the DMA of the devices | While not in use |
 | 5 | Kernel, `boot_args`, device tree | – |
+| 6 | Messages and text of a panic, kept over a restart; the payload shows them at the next start | For this use |
 
 The banks in `boot_args` also leave out these ranges, but they are at most 11. A 64-bit kernel takes its memory from
 `/chosen/powernv,memory`.

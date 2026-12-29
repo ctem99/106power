@@ -44,7 +44,7 @@ void treetest_layer(void *fdt, uint64_t fdt_at, uint64_t image_end)
 	fdt_read(fdt, &in);
 	for (i = 0; i < in.nmem; i++)
 		line("memory", in.mem[i].base, in.mem[i].size);
-	treetest_reserved = table_room((rsv_count(fdt, &in) + 2) * sizeof(*treetest_reserved));
+	treetest_reserved = table_room((rsv_count(fdt, &in) + 3) * sizeof(*treetest_reserved));
 	table_fill(t, treetest_reserved, fdt, fdt_at, &in, image_end);
 	for (i = 0; i < t->nr_reserved; i++)
 		line("reserved", treetest_reserved[i].base, treetest_reserved[i].size);
