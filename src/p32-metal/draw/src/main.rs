@@ -181,11 +181,43 @@ fn scene(gpu: &Gpu, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// A draw with nothing bound, for a driver told to make its code and not run it (patches/mesa-compile-only.diff).
+fn draw_nothing(gpu: &Gpu, state: &rt::RenderPipelineState, colors: usize, depth: bool) -> Result<()> {
+    let target = |format| -> Result<rt::Texture> {
+        let mut d = rt::TextureDescriptor::new(rt::TextureType::Type2D, format, 4, 4);
+        d.usage = rt::TextureUsage::RENDER_TARGET;
+        d.storage_mode = rt::StorageMode::Private;
+        let index = (format != rt::PixelFormat::Depth32Float).then(|| gpu.texture());
+        Ok(gpu.device.new_texture(&d, index)?)
+    };
+    let mut rp = rt::RenderPassDescriptor::default();
+    (rp.render_target_width, rp.render_target_height, rp.default_raster_sample_count) = (4, 4, 1);
+    for c in &mut rp.color_attachments[..colors] {
+        c.texture = Some(target(rt::PixelFormat::RGBA16Float)?);
+    }
+    if depth {
+        rp.depth_attachment.texture = Some(target(rt::PixelFormat::Depth32Float)?);
+    }
+    let cb = gpu.device.new_command_queue(1)?.command_buffer()?;
+    let mut en = cb.render_command_encoder(&rp)?;
+    en.set_render_pipeline_state(state)?;
+    en.draw_primitives(rt::PrimitiveType::Triangle, 0, 3, 1, 0)?;
+    en.end_encoding();
+    cb.commit()?;
+    cb.wait_until_completed()?;
+    Ok(())
+}
+
 fn linked(gpu: &Gpu, path: &str) -> Result<()> {
     let lib = rt::Library::parse(&std::fs::read(path)?)?;
     let names = |stage| lib.functions().filter(|f| f.stage == stage).map(|f| f.name.to_owned()).collect::<Vec<_>>();
     let visible: Vec<String> = names(FunctionStage::Visible).into_iter().filter(|n| n.ends_with("_v1")).collect();
-    let mut vertices = names(FunctionStage::Vertex);
+    let mut ways: Vec<(String, usize, bool)> = Vec::new();
+    for colors in [1, 2, 3, 4, 0] {
+        for depth in [false, true] {
+            ways.extend(names(FunctionStage::Vertex).into_iter().map(|v| (v, colors, depth)));
+        }
+    }
     // The constant 0 of RenderBox's functions is a uint4 of bits: none, each one, all.
     let states: Vec<u128> = [0, u128::MAX].into_iter().chain((0..128).map(|b| 1 << b)).collect();
     let set = |d: &mut rt::FunctionDescriptor, bits: u128| {
@@ -193,7 +225,7 @@ fn linked(gpu: &Gpu, path: &str) -> Result<()> {
             .with_index(0, FunctionConstantValue::new(DataType::UInt4, bits.to_le_bytes()));
         d.specialized = true;
     };
-    let (mut whole, mut answers) = (0, BTreeMap::<String, Vec<String>>::new());
+    let (mut whole, mut total, mut drawn, mut answers) = (0, 0, 0, BTreeMap::<String, Vec<String>>::new());
     let all = names(FunctionStage::Fragment);
     for fragment in &all {
         let mut made = 0;
@@ -206,22 +238,35 @@ fn linked(gpu: &Gpu, path: &str) -> Result<()> {
                     l = l.with_private_function(LinkedFunction::new(lib.function(v)?).with_specialized_name(symbol));
                 }
                 f = f.with_linked(l);
+                // Neither the vertex function nor the attachments it is drawn with are named in the library: the first
+                // combination it takes, the last good one first.
                 let mut why = String::new();
-                // The vertex function it is drawn with is not named in the library: the first whose outputs it takes.
-                let found = vertices.iter().position(|x| {
-                    let Ok(x) = lib.function(x) else { return false };
+                let found = ways.iter().position(|(vertex, colors, depth)| {
+                    let Ok(x) = lib.function(vertex) else { return false };
                     let mut x = rt::FunctionDescriptor::new(x);
                     set(&mut x, bits);
                     let mut pd = rt::RenderPipelineDescriptor::new(rt::StageSource::Function(x));
                     pd.fragment = Some(rt::StageSource::Function(f.clone()));
-                    for c in &mut pd.color_attachments[..2] {
+                    for c in &mut pd.color_attachments[..*colors] {
                         *c = Some(rt::ColorAttachmentDescriptor::new(rt::PixelFormat::RGBA16Float));
                     }
+                    if *depth {
+                        pd.depth_format = Some(rt::PixelFormat::Depth32Float);
+                    }
                     match gpu.state(&pd) {
-                        Ok(_) => true,
+                        Ok(state) => {
+                            if bits == 0 && std::env::var_os("LP_COMPILE_ONLY").is_some() {
+                                match draw_nothing(gpu, &state, *colors, *depth) {
+                                    Ok(()) => drawn += 1,
+                                    Err(e) => answers.entry(format!("not drawn: {e}")).or_default().push(fragment.clone()),
+                                }
+                            }
+                            true
+                        }
                         Err(e) => {
                             let e = e.to_string();
-                            if why.is_empty() || !e.contains("varying") {
+                            let e = e.split_once(": ").map_or(e.clone(), |(_, e)| e.to_owned());
+                            if why.is_empty() || !(e.contains("arying") || e.contains("ColorAttachment")) {
                                 why = e;
                             }
                             false
@@ -229,7 +274,8 @@ fn linked(gpu: &Gpu, path: &str) -> Result<()> {
                     }
                 });
                 if let Some(at) = found {
-                    vertices.swap(0, at);
+                    let way = ways.remove(at);
+                    ways.insert(0, way);
                     made += 1;
                 } else {
                     answers.entry(why).or_default().push(format!("{fragment}({bits:#x},{v})"));
@@ -237,10 +283,11 @@ fn linked(gpu: &Gpu, path: &str) -> Result<()> {
             }
         }
         whole += usize::from(made == states.len() + 2 * (visible.len() - 1));
+        total += made;
     }
-    println!("{} fragment functions, {whole} made with every linked function and state word tried", all.len());
+    println!("{} fragment functions, {whole} made with every linked function and state tried; {total} pipelines, {drawn} drawn with nothing bound", all.len());
     for (k, v) in answers {
-        println!("  {} {k}: {}", v.len(), v[..v.len().min(3)].join(" "));
+        println!("  {} {k}: {}", v.len(), v.join(" "));
     }
     Ok(())
 }

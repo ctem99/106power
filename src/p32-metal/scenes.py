@@ -103,11 +103,11 @@ def scenes():
                fragment_buffers={'1': f(*(v for i in range(8) for v in ((2 * i + .5) / 128, 0)), *g, 1.0, 0, 0, 0), '6': f(1.0)},
                textures={'3': 'picture'}, samplers={'0': 'Linear'})
     yield dict(name='qc_displace', library=qc, vertex='variable_blur_vert_lpf', fragment='displacement_map_lpf',
-               layout=vq, vertices=std(), vertex_buffers={'2': ORTHO, '3': f(1, 1, 0, 0)},
+               layout=vq, vertices=std(), vertex_buffers={'2': ORTHO, '3': f(1, 1, 0, 0, 1, 1, 0, 0)},
                fragment_buffers={'1': f(.12, 0, 0, .12, 1, 1, -.06, -.06), '6': f(1.0)}, textures={'3': 'picture', '4': 'map'})
     yield dict(name='qc_glass', library=qc, vertex='variable_blur_vert_lpf', fragment='glass_foreground_lpf',
-               layout=vq, vertices=std(), vertex_buffers={'2': ORTHO, '3': f(1, 1, 0, 0)},
-               fragment_buffers={'1': f(1, 0, 0, 1, -.08, 6, 0, .03, 6, 0, 1, 0, 0, .12, 1, .3, 1, 0, 0, 0), '6': f(1.0)},
+               layout=vq, vertices=std(), vertex_buffers={'2': ORTHO, '3': f(1, 1, 0, 0, 1, 1, 0, 0)},
+               fragment_buffers={'1': f(1, 0, 0, 1, -.08, 6, 0, .03, 6, 0, 1, 0, -.3, 0, 0, 1, 1, 0, 0, 0), '6': f(1.0)},
                textures={'3': 'picture', '4': 'distance'})
 
 
