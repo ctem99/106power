@@ -153,14 +153,15 @@ def static(p):
     code that only runs where it is linked, below 2 GB; dyld's 64-bit address wants -fPIC beside it."""
     if not os.path.lexists(p.obj + "/Frameworks"):
         os.symlink(os.path.dirname(p.obj) + "/libc/Frameworks", p.obj + "/Frameworks")
-    p.make(p.src, ["libc_static.a"], OBJROOT=p.obj, OBJSUFFIX="o", RC_NONARCH_CFLAGS="-fPIC", MAKEOBJDIR=p.obj)
+    p.make(p.src, ["libc_static.a"], OBJROOT=p.obj, OBJSUFFIX="o", RC_NONARCH_CFLAGS="-fPIC", MAKEOBJDIR=p.obj,
+           **{"CFLAGS-atexit-fbsd.c": "-include dlfcn.h"})      # the file declares a dl_info that it uses in the shared form alone
     build.install(p.obj + "/libc_static.a", p.archives + "/libc_static.a")
     p.say("libc_static.a")
 
 
 def static_syscalls(p):
     shared = p.obj.replace("syscall_static", "libsyscall")
-    p.make(p.src + "/libsyscall", ["libsyscall_static.a"], CFLAGS="-arch %s -fPIC" % p.arch, OBJROOT=shared, MAKEOBJDIR=shared, SYMROOT=shared + "/sym")
+    p.make(p.src + "/libsyscall", ["libsyscall_static.a"], CFLAGS="-arch %s -fPIC -D_FORTIFY_SOURCE=0" % p.arch, OBJROOT=shared, MAKEOBJDIR=shared, SYMROOT=shared + "/sym")
     build.install(shared + "/libsyscall_static.a", p.archives + "/libsyscall_static.a")
     p.say("libsyscall_static.a")
 
@@ -310,7 +311,7 @@ def dyld(p):
     objects = p.compile([(s, own) for s, own, _ in t.sources], flags + ["-I" + p.src + "/src", "-I" + build.HERE + "/dyld"])
     build.write(p.obj + "/version.c", 'const char dyldVersionString[] = "@(#)PROGRAM:dyld  PROJECT:dyld-132.13\\n";\n'
                 "const double dyldVersionNumber = 132.13;\n")
-    objects += p.compile([p.obj + "/version.c"])
+    objects += p.compile([p.obj + "/version.c", build.HERE + "/dyld/single.c"], ["-Os", "-fno-builtin"])
     libraries = ["%s/%s.a" % (p.archives, n) for n in ("libc-dyld", "libc_static", "libsyscall_static")]
     p.link("/usr/lib/dyld", ["-dylinker", "-dylinker_install_name", "/usr/lib/dyld", "-e", "__dyld_start", "-seg1addr", base, "-macosx_version_min", "10.6",
            "-exported_symbols_list", p.src + "/src/dyld.exp"] + objects + [p.archives + "/libstdc++-static.a"] + libraries
@@ -387,10 +388,11 @@ def runtime(p):
 
 
 def csu(p):
-    """What the linker puts first into a program, a library and a bundle."""
+    """What the linker puts first into a program, a library and a bundle. PowerPC binds its calls through the helper in dyld_glue.s in every
+    version; Csu's makefile leaves it out for 10.6, where Intel's programs have another way."""
     whole = ["-arch", p.arch, "-r", "-keep_private_externs"]
     for name, sources, flags in (
-            ("crt1.10.6.o", ("start.s", "crt.c"), ["-DADD_PROGRAM_VARS"]),
+            ("crt1.10.6.o", ("start.s", "crt.c", "dyld_glue.s"), ["-DCRT", "-DADD_PROGRAM_VARS"]),
             ("crt1.10.5.o", ("start.s", "crt.c", "dyld_glue.s"), ["-DCRT", "-mmacosx-version-min=10.5"]),
             ("crt1.o", ("start.s", "crt.c", "dyld_glue.s"), ["-DCRT", "-DOLD_LIBSYSTEM_SUPPORT", "-mmacosx-version-min=10.4", "-mdynamic-no-pic"]),
             ("dylib1.10.5.o", ("dyld_glue.s",), ["-DCFM_GLUE", "-mmacosx-version-min=10.5"]),
