@@ -1,0 +1,75 @@
+Each processor sets HFSCR and FSCR at each start.
+Both belong to the thread (POWER8 User's Manual for the SCM, version 1.3, table 3-8, p. 88: "Replicated"), and the kernel wrote neither.
+After a kexec they are what the firmware layer sets, after a direct start what the machine had: with HFSCR 0 the first floating-point
+instruction of a program is refused (Power ISA 2.07B, Book III-S, 6.2.11), and a core that firmware has put to sleep while its threads
+were stopped may have lost the value.
+
+HFSCR gets all eight facilities of 6.2.11, so that what a program may use is said by FSCR, MSR and MMCR0 alone, and a refused use comes to
+0xF60. FSCR gets none. initPower8 is passed by the first processor, by each further one and by one that is started again.
+A nap keeps "All Hypervisor Special Registers" and a list of others in which FSCR is not (User's Manual, 9.7.2.2, p. 185: "Software must
+restore the architected state of the dormant thread upon exiting nap mode except for" these). machine_idle_p8ret sets it again.
+
+--- a/osfmk/ppc/asm.h
++++ b/osfmk/ppc/asm.h
+@@ -181,6 +181,8 @@
+ 
+ #define hsprg0		304
+ #define hsprg1		305
++#define fscr		153
++#define hfscr		190
+ #define hdec		310
+ #define hior		311
+ #define rmor		312
+--- a/osfmk/ppc/machine_routines_asm.s
++++ b/osfmk/ppc/machine_routines_asm.s
+@@ -1112,6 +1112,8 @@ LEXT(machine_idle_p8ret)
+ 			lwz		r8,miP8VRS(r1)					; Get the VRSave
+ 			ld		r7,miP8MSR(r1)					; Get the MSR to leave with, EE is on in it
+ 			mtspr	vrsave,r8						; Restore it
++			li		r0,0							; FSCR is not among those kept...
++			mtspr	fscr,r0							; ...and has no facility on, as initPower8 sets it
+ 			ld		r13,miP8Regs+0x00(r1)
+ 			ld		r14,miP8Regs+0x08(r1)
+ 			ld		r15,miP8Regs+0x10(r1)
+--- a/osfmk/ppc/proc_reg.h
++++ b/osfmk/ppc/proc_reg.h
+@@ -187,6 +187,21 @@
+ #define SRR1_PRG_PRV_INS_BIT	13
+ #define SRR1_PRG_TRAP_BIT	14
+ 
++/*
++ * Facilities a program may use, in FSCR and HFSCR (Power ISA 2.07B, Book III-S, 6.2.10 and 6.2.11).  Those named HFSCR_ are in HFSCR
++ * alone: MSR says it of the first three, MMCR0 of the other two.
++ */
++
++#define HFSCR_FP			0x001	/* Floating point */
++#define HFSCR_VECVSX		0x002	/* Vectors, VSX */
++#define HFSCR_TM			0x020	/* Transactional memory */
++#define HFSCR_PM			0x008	/* Performance monitor */
++#define HFSCR_BHRB			0x010	/* Branch history */
++#define FSCR_DSCR			0x004	/* DSCR by SPR 3 */
++#define FSCR_EBB			0x080	/* Event-based branches */
++#define FSCR_TAR			0x100	/* TAR and bctar */
++#define HFSCR_ALL			(HFSCR_FP|HFSCR_VECVSX|HFSCR_TM|HFSCR_PM|HFSCR_BHRB|FSCR_DSCR|FSCR_EBB|FSCR_TAR)
++
+ /*
+  * Virtual to physical mapping macros/structures.
+  * IMPORTANT NOTE: there is one mapping per HW page, not per MACH page.
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -943,8 +943,15 @@ inin970ki:	icbi	0,r11								; Kill I$
+ ;
+ ;			LPCR[PECE] says what ends the nap of machine_idle.  It is each thread's own.
+ ;
++;			So are HFSCR and FSCR, and firmware leaves in them what it finds.  HFSCR has every facility on, so that one place says
++;			what a program may use: FSCR, MSR and MMCR0.  FSCR has none on, and facility.s gets the first use.
++;
+ 
+ initPower8:
++			li		r0,HFSCR_ALL						; Every facility...
++			li		r11,0								; None...
++			mtspr	hfscr,r0							; ...as far as the hypervisor is asked
++			mtspr	fscr,r11							; ...for a program
+ 			mfspr	r11,lpcr							; Get the LPCR
+ 			li		r0,0x0E								; PECE, bits 47 to 51: external, decrementer, machine check and HMI, no doorbell; MER, 52: 0
+ 			rldimi	r11,r0,11,47						; Set these six bits

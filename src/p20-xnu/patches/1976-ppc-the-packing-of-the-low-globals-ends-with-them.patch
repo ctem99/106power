@@ -1,0 +1,14 @@
+lowglobals.h set the packing of structures to 4 bytes and did not set it back. In model_dep.c it stands before vm/vm_map.h, so that patchInst(),
+which writes the trap of a pid probe into a program, had the lock of a map 4 bytes below its place: the first probe put on a program ended the
+kernel with an alignment interruption in lck_mtx_lock. In 32 bits the lock is aligned to 4 bytes either way.
+
+--- a/osfmk/ppc/lowglobals.h
++++ b/osfmk/ppc/lowglobals.h
+@@ -97,6 +97,7 @@ typedef struct lowglo {
+ 	uint64_t		lgManualPktAddr;	/* 0x54B0 Pointer to manual packet structure */
+ 	uint32_t		lgRsv4B8[722];		/* 0x54B8 Reserved - push to 1 page */
+ } lowglo;
++#pragma pack()
+ 
+ extern lowglo lowGlo;
+ 

@@ -5,8 +5,8 @@
 # overlays of it. One that is there already is taken as it is; an older profile's is left.
 # With --kernel64 it is the disk for the 64-bit kernel, in two layers, each made in a start of the guest of its own.
 #   The lower one holds what takes the guest long: the programs that show or count processors are made to tell CPUs, chips, cores
-# and threads apart by src/p36-leopard/levels.sh, run in the guest, with src/p20-kextd's program of System Profiler's Hardware list.
-# work/p36/leopard-10.5.8-64-<sum of profile.sh, levels.sh and that program's source>.qcow2.
+# and threads apart by src/p36-leopard/levels.sh, run in the guest, with src/p20-kextd's programs of System Profiler's parts.
+# work/p36/leopard-10.5.8-64-<sum of profile.sh, levels.sh and those programs' sources>.qcow2.
 #   The upper one, an overlay of it, holds the kexts, the programs that load them and the kernel's types; the same name with -<sum of
 # the kexts and those programs' sources> behind it. A changed kext costs this layer only. The kexts are those Leopard's programs load
 # by their path in /System/Library/Extensions (extensions below), where Apple's have no code for that kernel; the programs Apple keeps
@@ -51,11 +51,15 @@ entry=:MachServices:com.apple.KernelExtensionServer
 service="for c in \"Delete $entry\" \"Add $entry dict\" \"Add $entry:HostSpecialPort integer 15\"; do
     /usr/libexec/PlistBuddy -c \"\$c\" $daemon || exit 1; done && chown root:wheel $daemon && chmod 644 $daemon &&
     ls -l $daemon && /usr/libexec/PlistBuddy -c Print $daemon"
+pages=(SPHardwareReporter SPClusterReporter SPFirmwareReporter SPVitalProductDataReporter SPSensorsReporter SPAcceleratorsReporter)
 reporter=/System/Library/SystemProfiler/SPExtensionsReporter.spreporter/Contents/MacOS/SPExtensionsReporter
-[ -z "$bits" ] || disk=$main/work/p36/leopard-10.5.8-64-$(cat "$profile" "$here/levels.sh" "$kextd/SPHardwareReporter.m" "$kextd/SPClusterReporter.m" | shasum -a 256 | cut -c1-12).qcow2
+[ -z "$bits" ] || disk=$main/work/p36/leopard-10.5.8-64-$({ cat "$profile" "$here/levels.sh"; cd "$kextd" && cat opaltree.h "${pages[@]/%/.m}"; } | shasum -a 256 | cut -c1-12).qcow2
 fail() { echo "disk: $*" >&2; exit 1; }
+# src/p39-cluster: the service powerclusterd, which does nothing without settings of a cluster, and its command, in the lower layer
+cluster=$here/../p39-cluster
+[ -z "$bits" ] || disk=${disk%-*}-$({ basename "$disk"; cat "$cluster"/*.[chm] "$cluster/build.sh" "$cluster"/*.plist; } | shasum -a 256 | cut -c1-12).qcow2
 # the files, beside the kexts, whose sum is in the name of the upper layer
-sources() { cat "$kextd/build.sh" "$kextd"/*.[cm] "$kextd"/patches/*.patch; echo "$service"; }
+sources() { cat "$kextd/build.sh" "$kextd"/*.[chm] "$kextd"/patches/*.patch; echo "$service"; }
 upper='' made=$disk
 if [ -n "$build" ]; then
   disk=$main/work/p2-guests/snowleopard-$build.qcow2 made=$main/work/p37/snowleopard-$build-64.qcow2
@@ -155,14 +159,22 @@ if [ ! -s "$disk" ]; then
   put='install -o root -g wheel -m 644 profile /private/var/root/.profile && cksum /private/var/root/.profile'
   if [ -n "$bits" ]; then
     programs
-    cp "$tmp"/programs/bin/{SPHardwareReporter,SPClusterReporter} "$here/levels.sh" "$tmp/new/"
-    put="$put && /bin/bash levels.sh SPHardwareReporter SPClusterReporter"
+    for p in "${pages[@]}"; do cp "$tmp/programs/bin/$p" "$tmp/new/"; done
+    cp "$here/levels.sh" "$tmp/new/"
+    put="$put && /bin/bash levels.sh ."
+  fi
+  if [ -n "$bits" ]; then       # the cluster's service and command
+    "$cluster/build.sh" "$tmp/cluster" >&2 || fail "the service of the cluster is not built"
+    cp "$tmp"/cluster/bin/* "$cluster/org.106power.cluster.plist" "$tmp/new/"
+    put="$put && install -o root -g wheel -m 555 powerclusterd /usr/libexec/ && install -o root -g wheel -m 555 powercluster /usr/bin/ &&
+      install -o root -g wheel -m 644 org.106power.cluster.plist /Library/LaunchDaemons/ && cksum /usr/libexec/powerclusterd /usr/bin/powercluster"
   fi
   is_lower() {
     local f
+    [ -z "$bits" ] || { arrived "$tmp/new/powerclusterd" /usr/libexec/powerclusterd; arrived "$tmp/new/powercluster" /usr/bin/powercluster; }
     arrived "$profile" /private/var/root/.profile
     [ -n "$bits" ] || return 0
-    for f in SPHardwareReporter SPClusterReporter; do arrived "$tmp/new/$f" /Library/SystemProfiler/$f.spreporter/Contents/MacOS/$f; done
+    for f in "${pages[@]}"; do arrived "$tmp/new/$f" /Library/SystemProfiler/$f.spreporter/Contents/MacOS/$f; done
   }
   layer leopard-10.5.8.qcow2 "$disk" leopard-10.5.8-profile is_lower "$put"
   rm -rf "$tmp/new"

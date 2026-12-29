@@ -1,0 +1,43 @@
+DTrace's pid provider with Leopard's dtrace. fasttrap_probe_spec has numbers of 64 bits after 204 bytes of names. 10.6 has an "explicit pad to keep
+ILP32 and LP64 lined up" there; 10.5 has none, and its compiler for 32-bit PowerPC aligns such a number inside a structure to 4 bytes, so
+ftps_pc is at 204. This kernel read it at 208 and refused every probe: "failed to create entry probe ... Cannot allocate memory". ftps_noffs, read 4
+bytes too far, is 4G or more; then the older form is taken.
+
+--- a/bsd/dev/dtrace/fasttrap.c
++++ b/bsd/dev/dtrace/fasttrap.c
+@@ -2271,11 +2271,25 @@ fasttrap_ioctl(dev_t dev, u_long cmd, user_addr_t arg, int md, cred_t *cr, int *
+ 		size_t size, i;
+ 		int ret;
+ 		char *c;
++		size_t names = __offsetof(fasttrap_probe_spec_t, ftps_pc);	/* What comes before the numbers */
++		user_addr_t numbers = arg + names;
+ 
+ 		if (copyin(arg + __offsetof(fasttrap_probe_spec_t, ftps_noffs), &noffs,
+ 		    sizeof (probe->ftps_noffs)))
+ 			return (EFAULT);
+ 
++		/*
++		 * The 32-bit dtrace of 10.5 has no pad there, and its compiler aligns a number of 64 bits inside a
++		 * structure to 4 bytes: ftps_pc is at 204, not at 208. Read 4 bytes too far, ftps_noffs has the
++		 * number in its upper half.
++		 */
++		if ((noffs >> 32) != 0 && !proc_is64bit(current_proc())) {
++			numbers -= sizeof (uint32_t);
++			if (copyin(numbers + __offsetof(fasttrap_probe_spec_t, ftps_noffs) - names, &noffs,
++			    sizeof (probe->ftps_noffs)))
++				return (EFAULT);
++		}
++
+ 		/*
+ 		 * Probes must have at least one tracepoint.
+ 		 */
+@@ -2294,7 +2308,8 @@ fasttrap_ioctl(dev_t dev, u_long cmd, user_addr_t arg, int md, cred_t *cr, int *
+ 
+ 		probe = kmem_alloc(size, KM_SLEEP);
+ 
+-		if (copyin(arg, probe, size) != 0) {
++		if (copyin(arg, probe, numbers - arg) != 0 ||
++		    copyin(numbers, &probe->ftps_pc, size - names) != 0) {
+ 			kmem_free(probe, size);
+ 			return (EFAULT);
+ 		}
