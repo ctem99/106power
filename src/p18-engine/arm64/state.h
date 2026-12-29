@@ -29,7 +29,7 @@ struct state {
     u64 tpidr, tpidrro;   // the thread's own registers, the second for reading only
     u64 fpcr, fpsr;       // exact.h says what of FPSR lies elsewhere
     u64 dit, ssbs;        // PSTATE's bits, at their places; nothing here depends on them
-    u64 pad;
+    u64 unusual;          // the bits of fpcr that make its mode another than the ordinary one: 0 in that
     alignas(16) u64 v[32][2];                 // the low half first
 };
 static_assert(__builtin_offsetof(state, lookup) == __builtin_offsetof(p18::state, lookup) &&

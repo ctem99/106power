@@ -324,12 +324,14 @@ struct simd {
         return set(make(f.shuffle(a, b, even), f.shuffle(a, b, odd)));
     }
     template <typename F> outcome across(F make) const {
-        Value *v = n();
-        for (u32 left = (i.whole ? 128 : 64) / bits; left > 1; left /= 2) {
-            std::vector<int> mask(count);                // each half by itself where that is enough: a turn of the register's halves
-            for (u32 k = 0; k < count; k++)
-                mask[k] = int(k ^ (left / 2));
-            v = make(v, f.shuffle(v, v, mask));
+        // the register turned by half of what is left, which POWER8 does without a constant; bytes counted from the left, b ^ 7
+        Value *v = i.whole ? n() : f.as(f.repeated(f.v(i.rn), 0), ir.getIntNTy(bits));
+        for (u32 by = i.whole ? 8 : 4; by >= bits / 8; by /= 2) {
+            std::vector<int> mask(16);
+            for (u32 k = 0; k < 16; k++)
+                mask[k] = int(((k ^ 7) + by) % 16 ^ 7);
+            Value *b = f.as(v, ir.getInt8Ty());
+            v = make(v, f.as(f.shuffle(b, b, mask), ir.getIntNTy(bits)));
         }
         return set_all(f.lowest(v));
     }

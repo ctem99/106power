@@ -51,7 +51,7 @@ void frame::fill() {
 }
 
 void frame::look_at_mode() {
-    ir.CreateStore(ir.CreateICmpEQ(ir.CreateAnd(field(offsetof(state, fpcr), ir.getInt64Ty()), number(64, fpcr_unusual)), number(64, 0)), ordinary);
+    ir.CreateStore(ir.CreateICmpEQ(field(offsetof(state, unusual), ir.getInt64Ty()), number(64, 0)), ordinary);
 }
 
 frame::frame(llvm::Module &m, const options &o, const std::string &name, const code &c, u64 entry)

@@ -1,6 +1,6 @@
 // Floating point by Arm's own rules, in integers: every instruction of the families `floats` and `vectors` that looks at FPCR, one
 // at a time (exact.h). It is what the modes other than the ordinary one use, and what POWER8's operation gives way to where the two
-// differ. The names in quotation marks are functions of Arm's shared pseudocode (DDI 0487 N.a.a, J1.3), as is the order in which
+// differ. The names in quotation marks are functions of Arm's shared pseudocode (DDI 0487 N.a.a), as is the order in which
 // flags are raised. Also the few integer instructions that have no short sequence on POWER8.
 #include "exact.h"
 #include "../routines/routine.h"
@@ -45,7 +45,8 @@ u32 top(u128 m) {                        // the place of the highest bit
 }
 
 struct unit {
-    u64 fpcr, raised = 0;
+    u64 fpcr, raised = 0;                // the flags of FPSR
+    u64 flushed = 0;                     // UFC of a result made zero, which never traps
     rounding mode;
 
     explicit unit(u64 fpcr) : fpcr(fpcr), mode(rounding(fpcr >> 22 & 3)) {}
@@ -80,7 +81,7 @@ struct unit {
         const u64 s = sign ? f.sign() : 0;
         const s32 least = least_exponent(f), exponent = s32(top(m)) + e;
         if (exponent < least && (f.bits == 16 ? !converts && fpcr & fpcr_fz16 : (fpcr & fpcr_fz) != 0)) {
-            raised |= fpsr_ufc;
+            flushed = fpsr_ufc;
             return s;
         }
         const s32 last = (exponent < least ? least : exponent) - s32(f.fraction), down = last - e;       // the exponent of the last bit
@@ -490,7 +491,7 @@ struct unit {
             return s | (to_infinity ? f.infinity() : f.infinity() - 1);
         }
         if (exponent >= -least && fpcr & (f.bits == 16 ? fpcr_fz16 : fpcr_fz)) {
-            raised |= fpsr_ufc;
+            flushed = fpsr_ufc;
             return s;
         }
         const u32 scaled = u32(n.m << (125 - top(n.m)) >> 117);           // 256 to 511
@@ -612,7 +613,10 @@ u64 float_flags(u64 fpscr, u64 vscr) {
            (fpscr & 0x02000000 ? fpsr_ixc : 0) | (vscr & 1 ? fpsr_qc : 0);
 }
 
-void set_host_flags_clear(u64 fpcr) {                    // FPSCR: RN alone; VSCR: 0, so that vector instructions keep denormal numbers
+void enter(state *s) {
+    s->unusual = s->fpcr & fpcr_unusual;
+    const u64 fpcr = s->fpcr;
+    // FPSCR: RN alone; VSCR: 0, so that vector instructions keep denormal numbers
     static constexpr u8 turned_mode[] = {0, 2, 3, 1};    // RMode: nearest, up, down, zero; RN: nearest, zero, up, down
     asm volatile("mtfsf 255,%0" : : "d"(__builtin_bit_cast(double, u64{turned_mode[fpcr >> 22 & 3]})));
     const __vector unsigned int none = {0, 0, 0, 0};
@@ -637,17 +641,17 @@ u64 p18_arm64_read_fpsr(state *s) {
     return s->fpsr | float_flags(__builtin_bit_cast(u64, fpscr), host_vscr());
 }
 
-void p18_arm64_enter_floats(state *s) { set_host_flags_clear(s->fpcr); }
+void p18_arm64_enter_floats(state *s) { enter(s); }
 
 void p18_arm64_write_fpsr(state *s, u64 v) {
     s->fpsr = v & fpsr_kept;
-    set_host_flags_clear(s->fpcr);
+    enter(s);
 }
 
 void p18_arm64_write_fpcr(state *s, u64 v) {
     s->fpsr = p18_arm64_read_fpsr(s);
     s->fpcr = v & fpcr_kept;
-    set_host_flags_clear(s->fpcr);
+    enter(s);
 }
 
 u64 p18_arm64_exact(state *s, u64 what) {
@@ -806,7 +810,7 @@ u64 p18_arm64_exact(state *s, u64 what) {
     }
     if (const u64 traps = u.raised & s->fpcr >> 8 & 0x9F)
         p18_drop_stack(reinterpret_cast<p18::state *>(s), p18_arm64_trap(s, u64(trap::floating), traps));
-    s->fpsr |= u.raised | (saturated ? fpsr_qc : 0);
+    s->fpsr |= u.raised | u.flushed | (saturated ? fpsr_qc : 0);
     if (vector)
         s->v[r.rd][0] = out[0], s->v[r.rd][1] = out[1];
     return given;

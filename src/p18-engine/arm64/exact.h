@@ -1,14 +1,14 @@
 // What the translator (floats.cpp, vectors.cpp) and the routine that does an instruction by Arm's own rules (exact.cpp) agree on, and
 // where FPCR and FPSR lie.
 //
-// FPCR is in state::fpcr, and FPSCR[RN] holds the same rounding. FPSR's flags lie in two places: a flag is up when state::fpsr has
+// FPCR is in state::fpcr, its bits outside the ordinary mode also in state::unusual, and FPSCR[RN] holds the same rounding. FPSR's flags lie in two places: a flag is up when state::fpsr has
 // it OR the host's register has the one that means it: VX, ZX, OX, UX and XX of FPSCR for IOC, DZC, OFC, UFC and IXC, and SAT of
 // VSCR for QC. IDC is only ever set in state::fpsr. So whoever enters guest code calls p18_arm64_enter_floats, and whoever wants the
 // whole of FPSR p18_arm64_read_fpsr (a signal frame has its own host registers: p18_arm64_fpsr_of).
 //
 // The ordinary mode: no flush to zero, NaNs as they come, no exception that traps, half precision as IEEE has it; any rounding. In it
 // POWER8's operation raises the flags Arm's raises: both look for a tiny result before rounding (ARM, shared pseudocode function
-// FPRoundBase; Power ISA 2.07B, book I, 7.4.4), and gives its result but for which of two NaNs it is. In every other mode
+// FPRoundBase; Power ISA 2.07B, p. 157 of the PDF), and gives its result but for which of two NaNs it is. In every other mode
 // each instruction that looks at FPCR is done by p18_arm64_exact, which does not touch the host's floating point.
 #pragma once
 #include "../decode/insn.h"

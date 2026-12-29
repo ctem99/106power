@@ -1,9 +1,9 @@
-// The family `floats` of forms.tsv, and the floating point among `vectors`. "ISA" is the Power ISA 2.07B, "ARM" the manual DDI 0487 N.a.a.
+// The family `floats` of forms.tsv, and the floating point among `vectors`. "ISA" is the Power ISA 2.07B, by the pages of its PDF.
 //
 // Each instruction is translated in two ways (run.cpp). The careful one is a call of p18_arm64_exact. The quick one holds in the
 // ordinary mode (exact.h), where POWER8's operation gives Arm's result and raises Arm's flags but in few cases, which are found by a
 // compare, before the operation where it would raise a flag that Arm does not, and go to the same routine:
-//   - of two NaNs POWER8 returns the first (ISA, book I, 7.2.2.1), Arm the first signaling one, else the first quiet one. So an operation
+//   - of two NaNs POWER8 returns the first (ISA p. 149), Arm the first signaling one, else the first quiet one. So an operation
 //     whose second number may be a signaling NaN looks whether its result is a NaN; what an operation gave is none. With three numbers
 //     the order is another one altogether, so a fused operation always looks;
 //   - the products of 0 and infinity that are 2 or 1.5 for Arm;
@@ -358,6 +358,12 @@ struct floating {
         return outcome::translated;
     }
 
+    void refuse_middle(const values &all) {              // fused sums that lie between two halves, where it matters what they lost
+        for (Value *x : all) {
+            Value *last = ir.CreateAnd(integers(x), f.every(32, 0x1FFF));
+            refuse_if(any(ir.CreateSExt(ir.CreateICmpEQ(last, f.every(32, 0x1000)), last->getType())));
+        }
+    }
     // a + b * c, the product or the addend with its sign turned. Turned before, not after: a sum of 0 has the sign of the rounding.
     outcome fused_sum(u32 addend, bool negate_product, bool negate_addend) {
         q.op = exact::fused, q.ra = addend, q.negate_product = negate_product, q.negate_addend = negate_addend;
@@ -367,10 +373,7 @@ struct floating {
         for (size_t k = 0; k < a.size(); k++)
             r.push_back(fused(negate_product ? ir.CreateFNeg(b[k]) : b[k], c[k], negate_addend ? ir.CreateFNeg(a[k]) : a[k]));
         if (bits == 16)
-            for (Value *x : r) {
-                Value *last = ir.CreateAnd(integers(x), f.every(32, 0x1FFF));
-                refuse_if(any(ir.CreateSExt(ir.CreateICmpEQ(last, f.every(32, 0x1000)), last->getType())));
-            }
+            refuse_middle(r);
         else
             refuse_if(is_nan(r[0]));
         return done(joined(r));
@@ -404,24 +407,32 @@ struct floating {
     }
     outcome complex(bool adds) {                         // fcadd, fcmla
         q.op = adds ? exact::complex_add : exact::complex_fused, q.ra = i.rd, q.rotation = i.rotation;
-        if (f.careful || bits == 16)
+        if (f.careful)
             return by_routine();
         const u32 turn = i.rotation;
-        Value *n = f.taken(i, f.lanes(i.rn, bits), bits), *m = f.lanes(i.rm, bits), *r;
+        Value *n = f.taken(i, f.lanes(i.rn, bits), bits), *m = f.lanes(i.rm, bits);
         if (q.by_element)
             m = f.as(f.repeated(f.lanes(i.rm, 2 * bits), i.element), ir.getIntNTy(bits));
         m = f.taken(i, m, bits);
+        values r;
         if (adds) {
-            r = add(floats(n), floats(turned(m, true, turn == 1, turn == 3)));
+            values x = split(n), y = split(turned(m, true, turn == 1, turn == 3));
+            for (size_t k = 0; k < x.size(); k++)
+                r.push_back(add(x[k], y[k]));
         } else {
             std::vector<int> at(128 / bits);
             for (size_t k = 0; k < at.size(); k++)
                 at[k] = int((k & ~1u) + (turn & 1));
             Value *d = f.taken(i, f.lanes(i.rd, bits), bits);
-            r = fused(floats(f.shuffle(n, n, at)), floats(turned(m, turn & 1, turn == 1 || turn == 2, turn >= 2)), floats(d));
+            values x = split(f.shuffle(n, n, at)), y = split(turned(m, turn & 1, turn == 1 || turn == 2, turn >= 2)), z = split(d);
+            for (size_t k = 0; k < x.size(); k++)
+                r.push_back(fused(x[k], y[k], z[k]));
         }
-        refuse_if(is_nan(r));
-        return done(r);
+        if (bits != 16)
+            refuse_if(is_nan(r[0]));
+        else if (!adds)
+            refuse_middle(r);
+        return done(joined(r));
     }
 
     // comparisons
@@ -733,9 +744,39 @@ struct floating {
         f.facts[i.rd].quiet = known.quiet & 1u << log_of(bits);
         return outcome::translated;
     }
+    // frecpe, frsqrte. Arm's tables hold the exact value for the middle of each interval of the operand's fraction, of 8 bits or of 7
+    // with the exponent's last one, rounded to 8 bits. The older vector unit's estimate is within 2^-12 of it (ISA p. 334), and one
+    // step of Newton's brings it within 2^-22; no entry lies nearer than 2^-18 to where rounding would give another one. That unit
+    // raises no flags. Normal operands with normal results only, single precision.
     outcome estimate(exact::operation op) {
         q.op = op;
-        return by_routine();
+        if (f.careful || bits != 32 || op == exact::reciprocal_exponent)
+            return by_routine();
+        const bool of_root = op == exact::reciprocal_root;
+        Value *v = taken(i.rn)[0], *x = integers(v);
+        auto each = [&](u64 n) { return f.every(32, n); };
+        // root: from 2^-126 on without a sign; reciprocal: from there to below 2^126
+        Value *size = ir.CreateSub(of_root ? x : ir.CreateShl(x, 1), each(of_root ? 0x00800000 : 0x01000000));
+        refuse_if(any_above(size, each(of_root ? 0x7EFFFFFF : 0xFBFFFFFF)));
+        const u64 part = of_root ? 0x00FF0000 : 0x007F8000;
+        Value *a = floats(ir.CreateOr(ir.CreateAnd(x, each(part)), each(of_root ? 0x3F008000 : 0x3F804000)));
+        auto host = [&](on::ID id, llvm::ArrayRef<Value *> n) { return ir.CreateIntrinsic(id, n); };
+        Value *y = host(of_root ? on::ppc_altivec_vrsqrtefp : on::ppc_altivec_vrefp, {a}), *less;
+        if (of_root) {
+            Value *half = floats(ir.CreateSub(integers(a), each(0x00800000)));
+            Value *square = host(on::ppc_altivec_vmaddfp, {y, y, constant(y->getType(), -0.0)});
+            less = host(on::ppc_altivec_vnmsubfp, {square, half, constant(y->getType(), 0.5)});
+        } else {
+            less = host(on::ppc_altivec_vnmsubfp, {a, y, constant(y->getType(), 1)});
+        }
+        y = integers(host(on::ppc_altivec_vmaddfp, {less, y, y}));
+        // to 8 bits; then the exponent, that of 1 being in the constant
+        Value *exponent = ir.CreateAnd(x, each(of_root ? 0x7F000000 : 0x7F800000));
+        y = ir.CreateSub(ir.CreateAdd(y, each(0x4000 + (of_root ? u64{63} << 23 : u64{127} << 23))), of_root ? ir.CreateLShr(exponent, 1) : exponent);
+        y = ir.CreateAnd(y, each(0xFFFF8000));
+        if (!of_root)
+            y = ir.CreateOr(y, ir.CreateAnd(x, each(0x80000000)));
+        return done(floats(y));
     }
 
     // moves
