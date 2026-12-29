@@ -4,17 +4,22 @@
  * ca20d5a011d35fc25e328fe31ac47f7aae557c5a; no code is taken over. iprreg.h has the numbers, each with its line there.
  *
  * What may be written to. A volume is read-only, for programs and for the kernel, unless the boot-arg
- *     ipr_write=0:2:<n>[@<name>][,...]
- * names it, by the name Linux gives it: host 0, bus 2, target n, in the order of the adapter's table (C 7036-7062, 1151-1155). <name> is
- * the last half of the volume's world-wide name, 16 digits, as the log gives it; with it the volume is only written to when it is that one: the
- * numbers move when a volume is missing. A list with an error in it names nothing. The volumes 0:2:0, 0:2:1 and 0:2:4 (never[]) and
- * any that begins as a disk of AIX does are not written to even when named.
+ *     ipr_write=0:2:<n>[@<device id>][,...]
+ * names it, by the name Linux gives it: host 0, bus 2, target n, in the order of the adapter's table (C 7036-7062, 1151-1155). <device id>
+ * is the adapter's own number for the volume, in hexadecimal, as the log and Linux's attribute device_id show it; with it the volume is
+ * only written to when it is that one. A list with an error in it names nothing. Never written to, even when named, are the volumes in
+ * never[] and any that begins as a disk of AIX does. The numbers move when a volume is missing: a disk of AIX that is not in never[]
+ * shows that they have, and then only volumes named with their device id are written to.
  * This is decided three times: the volume says that it is write-protected, so that nothing opens it for writing; add() refuses a write;
  * and send(), the only function that gives a command to the adapter, reads the finished request block once more. It lets nothing pass that
  * is not in the table orders[], and the commands there that write only for a volume that may be written to, within its blocks. No
  * command that makes, deletes, formats, starts, changes or repairs an array, sets the block size of a disk, or loads firmware is in the
  * table; nor is MODE SELECT, which Linux's driver sends the adapter at each start (C 6782-6946) for a parallel SCSI bus and for a second
  * adapter, nor the switch of the volumes' write cache (C 7163-7186): the adapter's settings stay as they are.
+ *
+ * What a volume gets that is only read: TEST UNIT READY, READ CAPACITY, MODE SENSE and READ. After a reset of the adapter a volume can
+ * answer that it wants START UNIT before it is read (H 113); it gets that then, but for those in never[], which stay unread until the
+ * next system starts them. No volume that is only read gets SYNCHRONIZE CACHE.
  *
  * The volumes are IOBlockStorageDevices, not targets of the SCSI family: that family lets programs send commands of their own
  * (SCSITaskUserClient), and the volumes know no command that IOStorageFamily does not ask for.
@@ -68,37 +73,38 @@ enum {
     PERIOD = 1000, DEAF_PERIOD = 2      /* of the timer, in milliseconds */
 };
 
-/* the volumes that are never written to, whatever ipr_write says */
-static const UInt32 never[] = { 0, 1, 4 };
+/* the volumes that are never written to, whatever ipr_write says: other systems are on them. 0, 1 and 4 have AIX's label */
+static const UInt32 never[] = { 0, 1, 2, 4 };
 
 /* Every command the driver can send. What a row says is compared with the request block itself in send(); a command that fits no row is
  * not sent. `at`, `mask`, `value`: a further byte of the command that is to have this value */
-enum { NONE, IN, OUT };
+enum { NONE, IN, OUT };                 /* the data */
+enum { ALL, NOT_NEVER, WRITABLE };      /* which volumes: all, those not in never[], those that may be written to */
 static const struct Order {
     const char *name;
     UInt8 opcode, at, mask, value;
     UInt8 kind;
     bool toVolume;                      /* else to the adapter itself */
     UInt8 data;
-    bool writes;                        /* only for a volume that may be written to */
+    UInt8 who;
 } orders[] = {
-    { "SET ANSWER QUEUE",       SET_ANSWER_QUEUE,    1, 0xff, 0x01,             KIND_ADAPTER, false, NONE, false },
-    { "INQUIRY",                INQUIRY,             0, 0,    0,                KIND_SCSI,    false, IN,   false },
-    { "QUERY CONFIGURATION",    QUERY_CONFIGURATION, 0, 0,    0,                KIND_ADAPTER, false, IN,   false },
-    { "SET SUPPORTED DEVICES",  SET_SUPPORTED,       1, 0xff, SUPPORT_ALL,      KIND_ADAPTER, false, OUT,  false },
-    { "TAKE MESSAGE (change)",  TAKE_MESSAGE,        1, 0xff, MESSAGE_CHANGE,   KIND_MESSAGE, false, IN,   false },
-    { "TAKE MESSAGE (log)",     TAKE_MESSAGE,        1, 0xff, MESSAGE_LOG,      KIND_MESSAGE, false, IN,   false },
-    { "SHUTDOWN",               SHUT_DOWN,           1, 0xff, SHUT_DOWN_WHOLLY, KIND_ADAPTER, false, NONE, false },
-    { "SHUTDOWN (short)",       SHUT_DOWN,           1, 0xff, SHUT_DOWN_SHORT,  KIND_ADAPTER, false, NONE, false },
-    { "TEST UNIT READY",        TEST_UNIT_READY,     0, 0,    0,                KIND_SCSI,    true,  NONE, false },
-    { "START UNIT",             START_STOP_UNIT,     4, 0xff, 0x01,             KIND_SCSI,    true,  NONE, false },
-    { "READ CAPACITY(16)",      SERVICE_ACTION_IN,   1, 0x1f, READ_CAPACITY_16, KIND_SCSI,    true,  IN,   false },
-    { "MODE SENSE(6)",          MODE_SENSE,          2, 0xff, CACHING_PAGE,     KIND_SCSI,    true,  IN,   false },
-    { "READ(10)",               READ_10,             0, 0,    0,                KIND_SCSI,    true,  IN,   false },
-    { "READ(16)",               READ_16,             0, 0,    0,                KIND_SCSI,    true,  IN,   false },
-    { "WRITE(10)",              WRITE_10,            0, 0,    0,                KIND_SCSI,    true,  OUT,  true },
-    { "WRITE(16)",              WRITE_16,            0, 0,    0,                KIND_SCSI,    true,  OUT,  true },
-    { "SYNCHRONIZE CACHE(10)",  SYNCHRONIZE_CACHE,   0, 0,    0,                KIND_SCSI,    true,  NONE, true },
+    { "SET ANSWER QUEUE",       SET_ANSWER_QUEUE,    1, 0xff, 0x01,             KIND_ADAPTER, false, NONE, ALL },
+    { "INQUIRY",                INQUIRY,             0, 0,    0,                KIND_SCSI,    false, IN,   ALL },
+    { "QUERY CONFIGURATION",    QUERY_CONFIGURATION, 0, 0,    0,                KIND_ADAPTER, false, IN,   ALL },
+    { "SET SUPPORTED DEVICES",  SET_SUPPORTED,       1, 0xff, SUPPORT_ALL,      KIND_ADAPTER, false, OUT,  ALL },
+    { "TAKE MESSAGE (change)",  TAKE_MESSAGE,        1, 0xff, MESSAGE_CHANGE,   KIND_MESSAGE, false, IN,   ALL },
+    { "TAKE MESSAGE (log)",     TAKE_MESSAGE,        1, 0xff, MESSAGE_LOG,      KIND_MESSAGE, false, IN,   ALL },
+    { "SHUTDOWN",               SHUT_DOWN,           1, 0xff, SHUT_DOWN_WHOLLY, KIND_ADAPTER, false, NONE, ALL },
+    { "SHUTDOWN (short)",       SHUT_DOWN,           1, 0xff, SHUT_DOWN_SHORT,  KIND_ADAPTER, false, NONE, ALL },
+    { "TEST UNIT READY",        TEST_UNIT_READY,     0, 0,    0,                KIND_SCSI,    true,  NONE, ALL },
+    { "START UNIT",             START_STOP_UNIT,     4, 0xff, 0x01,             KIND_SCSI,    true,  NONE, NOT_NEVER },
+    { "READ CAPACITY(16)",      SERVICE_ACTION_IN,   1, 0x1f, READ_CAPACITY_16, KIND_SCSI,    true,  IN,   ALL },
+    { "MODE SENSE(6)",          MODE_SENSE,          2, 0xff, CACHING_PAGE,     KIND_SCSI,    true,  IN,   ALL },
+    { "READ(10)",               READ_10,             0, 0,    0,                KIND_SCSI,    true,  IN,   ALL },
+    { "READ(16)",               READ_16,             0, 0,    0,                KIND_SCSI,    true,  IN,   ALL },
+    { "WRITE(10)",              WRITE_10,            0, 0,    0,                KIND_SCSI,    true,  OUT,  WRITABLE },
+    { "WRITE(16)",              WRITE_16,            0, 0,    0,                KIND_SCSI,    true,  OUT,  WRITABLE },
+    { "SYNCHRONIZE CACHE(10)",  SYNCHRONIZE_CACHE,   0, 0,    0,                KIND_SCSI,    true,  NONE, WRITABLE },
 };
 
 /* ---- numbers, times, memory ------------------------------------------------------------------------------------------------ */
@@ -273,8 +279,8 @@ IOReturn org_106power_PowerNVIPR::send(const UInt8 *block, UInt64 bus, const org
         }
         if (!why && left)
             why = "its list of memory is too short";
-        if (!why && is->writes)
-            why = disk->mayNot(command, bytes);
+        if (!why && is->who != ALL)
+            why = is->who == NOT_NEVER ? (disk->forbidden(disk->number) ? "this volume is only read" : 0) : disk->mayNot(command, bytes);
     }
     if (why) {
         IOLog(NAME "%s: command 0x%02x (%s) is not sent: %s\n", disk ? disk->called() : "adapter", command[0], is ? is->name : "?", why);
@@ -329,11 +335,12 @@ void org_106power_PowerNVIPR::restoreConfiguration(void)
         if (i != 2 && card->configRead32(4 * i) != configuration[i])
             card->configWrite32(4 * i, configuration[i]);
     if (capability) {
-        UInt32 control = configuration[capability / 4], words = (control >> 16) & 0x80 ? 3 : 2;
+        /* the address of 32 or 64 bits, the data, and the mask where there is one */
+        UInt32 control = configuration[capability / 4] >> 16, words = (control & 0x80 ? 3 : 2) + (control & 0x100 ? 1 : 0);
 
         for (i = 1; i <= words; i++)
             card->configWrite32(capability + 4 * i, configuration[capability / 4 + i]);
-        card->configWrite16(capability + 2, (UInt16)(control >> 16));
+        card->configWrite16(capability + 2, (UInt16)control);
     }
     card->configWrite16(kIOPCIConfigCommand, (UInt16)configuration[1]);
 }
@@ -400,7 +407,17 @@ bool org_106power_PowerNVIPR::hears(void)
 bool org_106power_PowerNVIPR::listenTo(void)
 {
     int index, type;
+    UInt8 at = 0;
 
+    /* Linux leaves the sixteen messages of MSI-X on, and with them the card sends no other interrupt. IOPCIFamily uses MSI */
+    if (card->findPCICapability(kIOPCIMSIXCapability, &at)) {
+        UInt16 control = card->configRead16(at + 2);
+
+        if (control & 0x8000) {
+            card->configWrite16(at + 2, control & ~0x8000);
+            IOLog(NAME "%s: MSI-X was on and is off now\n", card->getName());
+        }
+    }
     for (index = 0; card->getInterruptType(index, &type) == kIOReturnSuccess && !(type & kIOInterruptTypePCIMessaged); index++)
         ;
     if (card->getInterruptType(index, &type) == kIOReturnSuccess) {
@@ -411,7 +428,9 @@ bool org_106power_PowerNVIPR::listenTo(void)
         IOLog(NAME "%s: no interrupt by message arrives, the line is tried\n", card->getName());
     }
     line = true;
-    if (interruptAt(0) && hears()) {
+    index = interruptAt(0);
+    card->configWrite16(kIOPCIConfigCommand, card->configRead16(kIOPCIConfigCommand) & ~0x0400);     /* INTx may be disabled */
+    if (index && hears()) {
         IOLog(NAME "%s: interrupts by the line\n", card->getName());
         return true;
     }
@@ -441,7 +460,7 @@ bool org_106power_PowerNVIPR::reset(void)
         IOLog(NAME "%s: reset: its registers do not answer\n", card->getName());
         return false;
     }
-    IOLog(NAME "%s: reset done, interrupt register 0x%08x%08x, stage 0x%08x\n", card->getName(), (unsigned)get(SENSE_HIGH),
+    IOLog(NAME "%s: reset done, sense 0x%08x%08x, feedback 0x%08x\n", card->getName(), (unsigned)get(SENSE_HIGH),
           (unsigned)get(SENSE_LOW), (unsigned)get(STAGE));
     return true;
 }
@@ -477,7 +496,7 @@ bool org_106power_PowerNVIPR::startAdapter(void)
         }
         if (low & LOW_ERRORS) {
             unitCheck = (low & LOW_UNIT_CHECK) != 0;
-            IOLog(NAME "%s: start: it stops with 0x%08x in stage 0x%08x\n", card->getName(), (unsigned)low, (unsigned)get(STAGE));
+            IOLog(NAME "%s: start: it stops with sense 0x%08x, feedback 0x%08x\n", card->getName(), (unsigned)low, (unsigned)get(STAGE));
             return false;
         }
         if (low & LOW_OPERATIONAL)
@@ -492,10 +511,10 @@ bool org_106power_PowerNVIPR::startAdapter(void)
                 time = STAGE_UNNAMED;
             end = milliseconds() + time * 1000ULL;
             first = false;
-            IOLog(NAME "%s: start: stage 0x%02x, up to %u s\n", card->getName(), (unsigned)(stage >> 24), (unsigned)time);
+            IOLog(NAME "%s: start: feedback 0x%08x, up to %u s\n", card->getName(), (unsigned)stage, (unsigned)time);
         }
         if (milliseconds() > end) {
-            IOLog(NAME "%s: start: it does not get out of stage 0x%08x\n", card->getName(), (unsigned)stage);
+            IOLog(NAME "%s: start: feedback 0x%08x stays\n", card->getName(), (unsigned)stage);
             return false;
         }
     }
@@ -621,7 +640,7 @@ bool org_106power_PowerNVIPR::readTable(void)
     const UInt32 room = TABLE_HEAD + TABLE_ENTRIES_MOST * ENTRY_ALL;
     UInt8 command[16];
     const UInt8 *table = data(), *entry;
-    UInt32 entries, i, n;
+    UInt32 entries, i, n, kinds[7] = { 0, 0, 0, 0, 0, 0, 0 };
 
     bzero(command, sizeof(command));
     command[0] = QUERY_CONFIGURATION;
@@ -636,6 +655,7 @@ bool org_106power_PowerNVIPR::readTable(void)
     for (n = 0; n < count; n++)
         disks[n]->seen = false;
     for (i = 0, entry = table + TABLE_HEAD; i < entries; i++, entry += ENTRY_ALL) {
+        kinds[entry[ENTRY_TYPE] < 6 ? entry[ENTRY_TYPE] : 6]++;
         if (entry[ENTRY_TYPE] != TYPE_VOLUME)
             continue;
         for (n = 0; n < count; n++)
@@ -657,7 +677,9 @@ bool org_106power_PowerNVIPR::readTable(void)
     for (n = 0; n < count; n++)
         if (!disks[n]->seen)
             disks[n]->lose("the adapter has it no more");
-    IOLog(NAME "%s: %u entries in its table, %u volumes\n", card->getName(), (unsigned)entries, (unsigned)count);
+    IOLog(NAME "%s: %u resources: volumes %u; not used: disks %u, SCSI devices %u, disks of another adapter %u, SATA %u, arrays %u, others %u\n",
+          card->getName(), (unsigned)entries, (unsigned)kinds[2], (unsigned)kinds[0], (unsigned)kinds[1], (unsigned)kinds[3],
+          (unsigned)kinds[4], (unsigned)kinds[5], (unsigned)kinds[6]);
     return true;
 }
 
@@ -1040,8 +1062,8 @@ void org_106power_PowerNVIPR::systemWillShutdown(IOOptionBits specifier)
 
 /* ---- the start ------------------------------------------------------------------------------------------------------------- */
 
-/* one name of ipr_write: what is behind it, or 0 when it is none */
-static const char *readName(const char *at, UInt32 *target, UInt64 *identity)
+/* one name of ipr_write: what is behind it, or 0 when it is none. Without a device id *device is 0 */
+static const char *readName(const char *at, UInt32 *target, UInt64 *device)
 {
     int digits;
 
@@ -1052,7 +1074,7 @@ static const char *readName(const char *at, UInt32 *target, UInt64 *identity)
         *target = 10 * *target + (*at - '0');
     if (!digits)
         return 0;
-    *identity = 0;
+    *device = 0;
     if (*at == '@') {
         for (at++, digits = 0; digits < 17; at++, digits++) {
             int digit = *at >= '0' && *at <= '9' ? *at - '0' : *at >= 'a' && *at <= 'f' ? *at - 'a' + 10 :
@@ -1060,9 +1082,9 @@ static const char *readName(const char *at, UInt32 *target, UInt64 *identity)
 
             if (digit < 0)
                 break;
-            *identity = *identity << 4 | digit;
+            *device = *device << 4 | digit;
         }
-        if (digits != 16)
+        if (!digits || digits > 16 || !*device)
             return 0;
     }
     return *at == ',' && at[1] ? at + 1 : !*at ? at : 0;
@@ -1073,8 +1095,8 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
     char named[256];
     const char *at;
     UInt32 low, masked, alerts, target, n;
-    UInt64 identity;
-    bool hard;
+    UInt64 device;
+    bool hard, moved = false;
 
     if (!super::start(provider) || !(card = OSDynamicCast(IOPCIDevice, provider)))
         return false;
@@ -1096,9 +1118,9 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
     low = get(SENSE_LOW);
     masked = get(MASK_LOW);
     alerts = get(ALERT_LOW);
-    IOLog(NAME "%s: subsystem %04x:%04x, found with interrupts 0x%08x%08x, masked 0x%08x, alerts 0x%08x, stage 0x%08x\n", card->getName(),
+    IOLog(NAME "%s: subsystem %04x:%04x, found with sense 0x%08x%08x, mask 0x%08x%08x, alerts 0x%08x, feedback 0x%08x\n", card->getName(),
           card->configRead16(kIOPCIConfigSubSystemVendorID), card->configRead16(kIOPCIConfigSubSystemID), (unsigned)get(SENSE_HIGH),
-          (unsigned)low, (unsigned)masked, (unsigned)alerts, (unsigned)get(STAGE));
+          (unsigned)low, (unsigned)get(MASK_HIGH), (unsigned)masked, (unsigned)alerts, (unsigned)get(STAGE));
     if (low == 0xffffffff) {
         IOLog(NAME "%s: its registers do not answer\n", card->getName());
         return false;
@@ -1128,7 +1150,7 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
         named[0] = 0;
     else {
         for (at = named; at && *at; )
-            at = readName(at, &target, &identity);
+            at = readName(at, &target, &device);
         if (!at || !named[0] || strlen(named) >= sizeof(named) - 2) {
             IOLog(NAME "ipr_write is not a list of volumes such as 0:2:3,0:2:5: nothing is written to\n");
             named[0] = 0;
@@ -1138,16 +1160,21 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
     if (!bringUpAgain(hard))
         return false;
     for (n = 0; n < count; n++) {
-        bool there = disks[n]->bringUp(named);
+        bool there = disks[n]->identify();
 
         if (!there && wanted && bringUpAgain(true))
-            there = disks[n]->bringUp(named);
+            there = disks[n]->identify();
         if (!there) {
             if (wanted)
                 return false;
             disks[n]->lose("it is not usable");
         }
+        moved |= disks[n]->ofAIX && !org_106power_PowerNVIPRDisk::forbidden(n);
     }
+    if (moved)
+        IOLog(NAME "%s: a disk of AIX has another number than those known: the numbers have moved\n", card->getName());
+    for (n = 0; n < count; n++)
+        disks[n]->decide(named, moved);
     operating = true;
     running = true;
     listen((1 << MESSAGES) - 1);
@@ -1257,8 +1284,6 @@ bool org_106power_PowerNVIPRDisk::prepare(org_106power_PowerNVIPR *itsAdapter, U
     snprintf(name, sizeof(name), "0:2:%u", (unsigned)number);
     device = ::number(entry + ENTRY_DEVICE, 8);
     lun = ::number(entry + ENTRY_LUN, 8);
-    if (!(identity = ::number(entry + ENTRY_NAME + 8, 8)) && !(identity = ::number(entry + ENTRY_NAME, 8)))
-        identity = device;
     text(vendor, inquiry + 8, 8);
     text(product, inquiry + 16, 16);
     text(revision, inquiry + 32, 4);
@@ -1325,9 +1350,10 @@ static void transfer(UInt8 *command, bool out, bool through, UInt64 block, UInt3
     write(command + (wide ? 10 : 7), wide ? 4 : 2, count);
 }
 
-/* what the volume says of itself; no command here changes anything */
+/* What the volume says of itself, after the adapter's start and before anything else knows of the volume. No command here writes */
 bool org_106power_PowerNVIPRDisk::identify(void)
 {
+    static const UInt8 label[4] = { 0xc9, 0xc2, 0xd4, 0xc1 };
     UInt8 command[16];
     const UInt8 *is = adapter->data();
     UInt32 code = 0, at;
@@ -1345,6 +1371,10 @@ bool org_106power_PowerNVIPRDisk::identify(void)
             return false;
         }
         if (judge(code) == START) {
+            if (forbidden(number)) {
+                IOLog(NAME "%s: it wants START UNIT, which this volume does not get\n", name);
+                return false;
+            }
             command[0] = START_STOP_UNIT;
             command[4] = 1;
             if (adapter->ask(this, KIND_SCSI, command, 0, false, VOLUME_TIME) != kIOReturnIOError)
@@ -1381,24 +1411,18 @@ bool org_106power_PowerNVIPRDisk::identify(void)
         protect = (is[2] & 0x80) != 0;
     } else if (status != kIOReturnSuccess && status != kIOReturnIOError)
         return false;
+
+    /* A disk of AIX begins with "IBMA" in EBCDIC, or has "_LVM" at sector 7 (Linux 6.18.71 block/partitions/msdos.c 67-71, aix.c
+     * 10-11, 172). A volume whose begin cannot be read is not used */
+    transfer(command, false, false, 0, 8);
+    if (adapter->ask(this, KIND_SCSI, command, 8 * blockSize, false, VOLUME_TIME) != kIOReturnSuccess)
+        return false;
+    ofAIX = !memcmp(is, label, 4) || !memcmp(is + 7 * 512, "_LVM", 4) || !memcmp(is + 7 * blockSize, "_LVM", 4);
     return true;
 }
 
-/* A disk of AIX begins with "IBMA" in EBCDIC, or has "_LVM" at sector 7 (Linux 6.18.71 block/partitions/msdos.c 67-71, aix.c 10-11, 172).
- * One that cannot be read counts as one */
-bool org_106power_PowerNVIPRDisk::holdsAIX(void)
-{
-    static const UInt8 label[4] = { 0xc9, 0xc2, 0xd4, 0xc1 };
-    const UInt8 *is = adapter->data();
-    UInt8 command[16];
-
-    transfer(command, false, false, 0, 8);
-    return adapter->ask(this, KIND_SCSI, command, 8 * blockSize, false, VOLUME_TIME) != kIOReturnSuccess || !memcmp(is, label, 4) ||
-        !memcmp(is + 7 * 512, "_LVM", 4) || !memcmp(is + 7 * blockSize, "_LVM", 4);
-}
-
-/* after the adapter's start, before anything else knows of the volume: here it is decided, once, whether it may be written to */
-bool org_106power_PowerNVIPRDisk::bringUp(const char *named)
+/* here it is decided, once, whether the volume may be written to. `moved`: its number may be another volume's */
+void org_106power_PowerNVIPRDisk::decide(const char *named, bool moved)
 {
     const char *why = "not named in ipr_write", *at;
     UInt32 target;
@@ -1406,26 +1430,26 @@ bool org_106power_PowerNVIPRDisk::bringUp(const char *named)
     bool may = false;
 
     writable = false;
-    if (!identify())
-        return false;
+    if (gone)
+        return;
     for (at = named; at && *at; ) {
         at = readName(at, &target, &wanted);
         if (at && target == number) {
-            may = !wanted || wanted == identity;
-            why = may ? 0 : "ipr_write names another volume by this number";
+            may = wanted ? wanted == device : !moved;
+            why = may ? 0 : wanted ? "ipr_write names another volume by this number" : "the numbers have moved, and it is named without device id";
         }
     }
-    if (may && forbidden(number))
-        why = "named in ipr_write, but never written to";
+    if (forbidden(number))
+        why = "never written to";
+    else if (ofAIX)
+        why = "a disk of AIX, never written to";
     else if (may && protect)
         why = "write-protected by the adapter";
-    else if (may && holdsAIX())
-        why = "it is, or may be, a disk of AIX";
-    writable = may && !why && !forbidden(number);
+    writable = may && !why && !forbidden(number) && !ofAIX;
     describe();
-    IOLog(NAME "%s: %s %s %s, %lld blocks of %u bytes, write cache %s, @%016llx, %s%s%s\n", name, vendor, product, revision, blocks,
-          (unsigned)blockSize, cached ? "on" : "off", identity, writable ? "WRITABLE" : "read-only (", writable ? "" : why, writable ? "" : ")");
-    return true;
+    IOLog(NAME "%s: handle 0x%08x, device id %llx, %s %s, %lld blocks of %u bytes, write cache %s, AIX's label %s, %s%s%s\n", name,
+          (unsigned)handle, device, vendor, product, blocks, (unsigned)blockSize, cached ? "on" : "off", ofAIX ? "yes" : "no",
+          writable ? "WRITABLE" : "read-only (", writable ? "" : why, writable ? "" : ")");
 }
 
 /* for the registry, where the family looks for the limits of a request */
@@ -1689,8 +1713,9 @@ void org_106power_PowerNVIPRDisk::ended(UInt64 done)
         const UInt8 *status = memory.bytes + slot * BLOCK + STATUS;
         const IPRRequest *request = requests[slot];
         UInt32 code = get32(status + STATUS_CODE), residual = get32(status + STATUS_RESIDUAL);
-        Verdict verdict = judge(code);
-        IOReturn result = verdict == GOOD ? kIOReturnSuccess : kIOReturnIOError;
+        Verdict verdict = judge(code) == START && forbidden(number) ? FAIL : judge(code);
+        /* the end of a START UNIT is not that of the request */
+        IOReturn result = verdict == GOOD && !(starting & bit) ? kIOReturnSuccess : kIOReturnIOError;
         const char *what = !request->memory ? "flush" : request->memory->getDirection() == kIODirectionOut ? "write" : "read";
 
         if (verdict == GOOD && !(starting & bit) && request->memory && residual) {

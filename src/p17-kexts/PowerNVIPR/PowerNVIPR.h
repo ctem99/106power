@@ -159,8 +159,6 @@ class org_106power_PowerNVIPRDisk : public IOBlockStorageDevice
     UInt64 next;                        /* when those in `later` are sent */
     char vendor[9], product[17], revision[5], name[12];
 
-    bool identify(void);
-    bool holdsAIX(void);
     void describe(void);
     void order(int slot);
     IOReturn build(int slot);
@@ -175,14 +173,16 @@ class org_106power_PowerNVIPRDisk : public IOBlockStorageDevice
 public:
     UInt32 number;                      /* the volume is 0:2:number, as Linux names it */
     UInt32 handle;                      /* the adapter's for it, another one after each reset */
-    UInt64 device, lun, identity;       /* that by which it is the same volume after a reset; the name after '@' in ipr_write */
+    UInt64 device, lun;                 /* by these it is the same volume after a reset */
     bool seen;
+    bool ofAIX;                         /* it begins as a disk of AIX does */
 
     static org_106power_PowerNVIPRDisk *withEntry(org_106power_PowerNVIPR *adapter, UInt32 number, const UInt8 *entry);
     static bool forbidden(UInt32 number);
     bool prepare(org_106power_PowerNVIPR *adapter, UInt32 number, const UInt8 *entry);
     void take(const UInt8 *entry);
-    bool bringUp(const char *named);
+    bool identify(void);
+    void decide(const char *named, bool moved);
     const char *mayNot(const UInt8 *command, UInt32 bytes) const;
     const char *called(void) const { return name; }
     bool isGone(void) const { return gone; }
