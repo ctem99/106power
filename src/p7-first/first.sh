@@ -21,11 +21,13 @@
 #                         their sums are those of this start, else from this Mac
 #   --set bare|text|card|whole   the drivers (parts.sh says which): bare touches no card, text has the PCI host bridges, card the Radeon
 #                         R7 430 as well (default), whole all of drivers.sh
-#   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-outside-programs)
+#   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-s822-first)
 #   --drivers <mkext>     another driver package than that of parts.sh
 #   --disk <image>        another memory disk than that of parts.sh; none: no memory disk, the root is where --args says
 #   --checks <file>       another list than checks.tsv
-#   --args "<boot-args>"  other ones than "rd=md0 -v -s serial=2 panic_restart=0"
+#   --args "<boot-args>"  other ones than "rd=md0 -v -s serial=2 panic_restart=600". With 600 a kernel that panics calls OPAL for 10 minutes before it
+#                         restarts the machine: its text goes out and the service processor sees a living host, until first.py switches off.
+#                         With 0 nobody calls, and what the console still holds is lost
 #   --serve <address[:port]>  this Mac's address as the machine sees it (without it: that of the default route's port, a free port)
 #   --ipmi <command>      in place of tools/s822-access/ipmi, whose words it takes: the rehearsal's (rehearse.sh)
 #   --record <folder>     in place of runs/P7/first/<UTC time>
@@ -45,8 +47,8 @@ usage() { sed -n '/^# Usage/,/^# The record/{/^# The record/d;s/^# \{0,1\}//;p;}
 fail() { echo "first: $*" >&2; exit 2; }
 
 ipmi=$root/tools/s822-access/ipmi
-own=1 kernel=${P20_KERNEL:-$main/work/p20-xnu/kernel-outside-programs}
-set=card files='' drivers='' disk='' checks=$here/checks.tsv bootargs='rd=md0 -v -s serial=2 panic_restart=0' serve='' record='' pass=() off=''
+own=1 kernel=${P20_KERNEL:-$main/work/p20-xnu/kernel-s822-first}
+set=card files='' drivers='' disk='' checks=$here/checks.tsv bootargs='rd=md0 -v -s serial=2 panic_restart=600' serve='' record='' pass=() off=''
 command=$(printf ' %q' "$0" "$@")
 while [ $# -gt 0 ]; do
   case $1 in

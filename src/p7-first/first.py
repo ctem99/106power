@@ -576,8 +576,10 @@ class First:
             if good:
                 say(f"good {name}, {took:.1f} s: {good[0].splitlines()[0][:150]}")
             else:
-                self.bad.append(name)
-                say(f"BAD  {name}: " + " / ".join([*out.split("\n")[-3:], f"status {code}, {took:.1f} s"])[:400])
+                known = name.startswith("~")
+                if not known:
+                    self.bad.append(name)
+                say(f"{'known' if known else 'BAD '} {name}: " + " / ".join([*out.split("\n")[-3:], f"status {code}, {took:.1f} s"])[:400])
 
     # --- all of it
 
