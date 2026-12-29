@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 docker build -q --platform linux/arm64 -t 106power/p32-radv "$here" > /dev/null
 rm -f "$out".sets.*
 "$W/venv/bin/python" -I "$here/../sweep.py" sets "$corpus" "$out.sets"
-docker run --rm --platform linux/arm64 --cpus 6 -v "$W:$W" -e W="$W" -e corpus="$corpus" -e out="$out" -e device="$device" \
+docker run --rm --platform linux/arm64 --cpus 6 -v "$W:$W" -v "$here:$here:ro" -e here="$here" -e W="$W" -e corpus="$corpus" -e out="$out" -e device="$device" \
   106power/p32-radv bash -euc '
   L=$W/linux
   if [ ! -e $L/mesa/lib/libvulkan_radeon.so ]; then
@@ -19,7 +19,7 @@ docker run --rm --platform linux/arm64 --cpus 6 -v "$W:$W" -e W="$W" -e corpus="
     ninja -C $L/build-mesa -j6 install
   fi > $L/mesa.txt 2>&1
   export RUSTUP_HOME=$L/rustup CARGO_HOME=$L/cargo CARGO_TARGET_DIR=$L/target RUSTC_WRAPPER=
-  if [ ! -x $L/cargo/bin/cargo ]; then
+  if [ ! -x $L/rustup/toolchains/nightly-2026-11-03-aarch64-unknown-linux-gnu/bin/cargo ]; then
     curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain nightly-2026-11-03
   fi > $L/rust.txt 2>&1
   export PATH=$L/cargo/bin:$PATH
@@ -27,6 +27,12 @@ docker run --rm --platform linux/arm64 --cpus 6 -v "$W:$W" -e W="$W" -e corpus="
   cargo build --release -j6 -p metal2vulkan-validation --bin corpus-pipeline --bin corpus-triage > $L/m2v.txt 2>&1
   export VK_DRIVER_FILES=$(ls $L/mesa/share/vulkan/icd.d/radeon_icd.*.json) AMDGPU_GPU_ID=$device
   export LD_PRELOAD=$L/mesa/lib/libamdgpu_noop_drm_shim.so
-  vulkaninfo --summary 2>&1 | grep -i "deviceName\|driverInfo\|apiVersion" | tee $L/device.txt
-  vulkaninfo --json=0 -o $L/device.json > /dev/null 2>&1 || true
+  # The device as metal2vulkan takes it: its own profile, made of what RADV answers.
+  mkdir -p $L/dev && cd $L/dev && rm -f VP_*.json && vulkaninfo --json > info.log 2>&1
+  python3 -I $here/profile.py "$(ls VP_*.json)" $W/src/m2v radv-gfx6
+  cd $W/src/m2v
+  : > $out
+  for f in $out.sets.*; do
+    $L/target/release/corpus-pipeline --corpus $corpus --profile radv-gfx6 --device-type gpu --specializations $f >> $out 2>&1 || true
+  done
 '
