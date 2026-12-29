@@ -13,7 +13,9 @@
 #include <map>
 #include <set>
 
+#include "arm64/frame.h"
 #include "elf.h"
+#include "lift/lift.h"
 #include "object.h"
 
 namespace p18 {
@@ -35,5 +37,6 @@ struct program_part {
 // Writes the regions of the program, or a part of them, into the module, and with part 0 p18_program, which is all of it that
 // the runtime needs, or the tables alone. The report is of the whole program.
 translation translate(llvm::Module &module, options opt, const elf_program &program, const program_part &part = {});
+translation translate(llvm::Module &module, arm64::options opt, const elf_program &program, const program_part &part = {});
 
 }  // namespace p18

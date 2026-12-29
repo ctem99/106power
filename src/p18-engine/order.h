@@ -12,7 +12,7 @@ enum class order : u32 {
 };
 
 // What a locked instruction makes of the number in memory and its operand. sub, sbb and dec add the negative one, not
-// and btc are xor, bts is or, btr is and.
-enum class update : u64 { put, add, bit_and, bit_or, bit_xor, negate, compare };
+// and btc are xor, bts is or, btr is and. The last four, the greater or less of the two, are arm64's.
+enum class update : u64 { put, add, bit_and, bit_or, bit_xor, negate, compare, signed_max, signed_min, unsigned_max, unsigned_min };
 
 }  // namespace p18
