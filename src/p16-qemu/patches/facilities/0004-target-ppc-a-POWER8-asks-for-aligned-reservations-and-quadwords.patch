@@ -1,0 +1,144 @@
+From: 106power
+Subject: [PATCH] target/ppc: a POWER8 asks for aligned reservations and
+ quadwords
+
+Origin: 106power P20
+
+"The LSU reports an alignment interrupt for" sthcx., stwcx., stdcx., stqcx.,
+lq, stq, lmw and stmw "not on a natural alignment boundary", on cached
+storage too (POWER8 Processor User's Manual for the Single-Chip Module 1.3,
+3.1.4.2, p. 45). The conditional stores failed without one where the
+reservation was for another address, and the others were done. lfdp, stfdp
+and their indexed forms are as they were.
+---
+--- a/target/ppc/helper.h
++++ b/target/ppc/helper.h
+@@ -43,6 +43,7 @@
+ DEF_HELPER_1(check_tlb_flush_global, void, env)
+ #endif
+ 
++DEF_HELPER_FLAGS_3(check_align, TCG_CALL_NO_WG, void, env, tl, i32)
+ DEF_HELPER_3(lmw, void, env, tl, i32)
+ DEF_HELPER_FLAGS_3(stmw, TCG_CALL_NO_WG, void, env, tl, i32)
+ DEF_HELPER_4(lsw, void, env, tl, i32, i32)
+--- a/target/ppc/mem_helper.c
++++ b/target/ppc/mem_helper.c
+@@ -71,14 +71,39 @@
+         return host1;
+     }
+     return NULL;
++}
++
++/* What the load and store unit of a POWER8 gives back on cached storage too */
++static void check_align_ra(CPUPPCState *env, target_ulong addr, uint32_t mask,
++                           uintptr_t raddr)
++{
++    if (unlikely(addr & mask)) {
++        env->spr[SPR_DAR] = addr;
++        raise_exception_err_ra(env, POWERPC_EXCP_ALIGN, 0, raddr);
++    }
++}
++
++void helper_check_align(CPUPPCState *env, target_ulong addr, uint32_t mask)
++{
++    check_align_ra(env, addr, mask, GETPC());
++}
++
++static bool is_power8(CPUPPCState *env)
++{
++    return (env->insns_flags2 & (PPC2_ISA207S | PPC2_ISA300)) == PPC2_ISA207S;
+ }
+ 
+ void helper_lmw(CPUPPCState *env, target_ulong addr, uint32_t reg)
+ {
+     uintptr_t raddr = GETPC();
+     int mmu_idx = ppc_env_mmu_index(env, false);
+-    void *host = probe_contiguous(env, addr, (32 - reg) * 4,
+-                                  MMU_DATA_LOAD, mmu_idx, raddr);
++    void *host;
++
++    if (is_power8(env)) {
++        check_align_ra(env, addr, 3, raddr);
++    }
++    host = probe_contiguous(env, addr, (32 - reg) * 4,
++                            MMU_DATA_LOAD, mmu_idx, raddr);
+ 
+     if (likely(host)) {
+         /* Fast path -- the entire operation is in RAM at host.  */
+@@ -102,9 +127,14 @@
+ {
+     uintptr_t raddr = GETPC();
+     int mmu_idx = ppc_env_mmu_index(env, false);
+-    void *host = probe_contiguous(env, addr, (32 - reg) * 4,
+-                                  MMU_DATA_STORE, mmu_idx, raddr);
++    void *host;
+ 
++    if (is_power8(env)) {
++        check_align_ra(env, addr, 3, raddr);
++    }
++    host = probe_contiguous(env, addr, (32 - reg) * 4,
++                            MMU_DATA_STORE, mmu_idx, raddr);
++
+     if (likely(host)) {
+         /* Fast path -- the entire operation is in RAM at host.  */
+         for (; reg < 32; reg++) {
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -3285,6 +3285,12 @@
+     gen_st_atomic(ctx, DEF_MEMOP(MO_UQ));
+ }
+ #endif
++
++/* A POWER8 checks the address first, whatever the reservation is */
++static bool is_power8(DisasContext *ctx)
++{
++    return (ctx->insns_flags2 & (PPC2_ISA207S | PPC2_ISA300)) == PPC2_ISA207S;
++}
+ 
+ static void gen_conditional_store(DisasContext *ctx, MemOp memop)
+ {
+@@ -3302,6 +3308,10 @@
+     tcg_gen_mov_tl(cr0, cpu_so);
+     gen_set_access_type(ctx, ACCESS_RES);
+     gen_addr_reg_index(ctx, EA);
++    if (memop_size(memop) > 1 && is_power8(ctx)) {
++        gen_helper_check_align(tcg_env, EA,
++                               tcg_constant_i32(memop_size(memop) - 1));
++    }
+     tcg_gen_brcond_tl(TCG_COND_NE, EA, cpu_reserve, lfail);
+     tcg_gen_brcondi_tl(TCG_COND_NE, cpu_reserve_length, memop_size(memop), lfail);
+ 
+@@ -3385,6 +3395,9 @@
+     tcg_gen_mov_tl(cr0, cpu_so);
+     gen_set_access_type(ctx, ACCESS_RES);
+     gen_addr_reg_index(ctx, EA);
++    if (is_power8(ctx)) {
++        gen_helper_check_align(tcg_env, EA, tcg_constant_i32(15));
++    }
+     tcg_gen_brcond_tl(TCG_COND_NE, EA, cpu_reserve, lfail);
+     tcg_gen_brcondi_tl(TCG_COND_NE, cpu_reserve_length, 16, lfail);
+ 
+--- a/target/ppc/translate/fixedpoint-impl.c.inc
++++ b/target/ppc/translate/fixedpoint-impl.c.inc
+@@ -73,6 +73,7 @@
+     TCGv ea;
+     TCGv_i64 lo, hi;
+     TCGv_i128 t16;
++    MemOp align = !prefixed && is_power8(ctx) ? MO_ALIGN : 0;
+ 
+     REQUIRE_INSNS_FLAGS(ctx, 64BX);
+ 
+@@ -105,9 +106,11 @@
+ 
+     if (store) {
+         tcg_gen_concat_i64_i128(t16, lo, hi);
+-        tcg_gen_qemu_st_i128(t16, ea, ctx->mem_idx, DEF_MEMOP(MO_128));
++        tcg_gen_qemu_st_i128(t16, ea, ctx->mem_idx,
++                             DEF_MEMOP(MO_128) | align);
+     } else {
+-        tcg_gen_qemu_ld_i128(t16, ea, ctx->mem_idx, DEF_MEMOP(MO_128));
++        tcg_gen_qemu_ld_i128(t16, ea, ctx->mem_idx,
++                             DEF_MEMOP(MO_128) | align);
+         tcg_gen_extr_i128_i64(lo, hi, t16);
+     }
+ #else

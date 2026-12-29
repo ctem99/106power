@@ -1,0 +1,40 @@
+From: 106power
+Subject: [PATCH] target/ppc: bctar and rfebb ask FSCR
+
+Origin: 106power P20
+
+"The TAR and bctar instruction are not available in problem state" and "The
+Event-Based Branch facility SPRs and instructions (...) are not available
+in problem state" while FSCR[55] and FSCR[56] are 0 (Power ISA 2.07B, Book
+III-S 6.2.10, PDF p. 970). The registers asked, the two instructions did
+not and went to address 0.
+---
+--- a/target/ppc/translate/branch-impl.c.inc
++++ b/target/ppc/translate/branch-impl.c.inc
+@@ -16,6 +16,11 @@
+ {
+     REQUIRE_INSNS_FLAGS2(ctx, ISA207S);
+ 
++    if (ctx->pr) {
++        gen_fscr_facility_check(ctx, SPR_FSCR, FSCR_EBB, SPR_BESCR,
++                                FSCR_IC_EBB);
++    }
++
+     translator_io_start(&ctx->base);
+     gen_update_branch_history(ctx, ctx->cia, NULL, BHRB_TYPE_NORECORD);
+     gen_helper_rfebb(tcg_env, cpu_gpr[arg->s]);
+--- a/target/ppc/translate.c
++++ b/target/ppc/translate.c
+@@ -3819,6 +3819,12 @@
+         if (type == BCOND_CTR) {
+             tcg_gen_mov_tl(target, cpu_ctr);
+         } else if (type == BCOND_TAR) {
++#ifdef TARGET_PPC64
++            if (ctx->pr) {
++                gen_fscr_facility_check(ctx, SPR_FSCR, FSCR_TAR, SPR_TAR,
++                                        FSCR_IC_TAR);
++            }
++#endif
+             gen_load_spr(target, SPR_TAR);
+         } else {
+             tcg_gen_mov_tl(target, cpu_lr);
