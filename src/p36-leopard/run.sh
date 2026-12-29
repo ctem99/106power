@@ -2,7 +2,7 @@
 # Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
 # with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window; with --system a build of Mac OS X 10.6.
 #
-#   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--link <cable>:<end>] [--folder <folder>]
+#   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--network <card>] [--link <cable>:<end>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
 #   src/p36-leopard/run.sh types [--folder <folder>]
@@ -17,6 +17,9 @@
 #         --second-card: another graphics device beside it, e.g. ati-r7-430,romfile=<file>; the screen stays on the first.
 #         Beside ati-radeon-9700 there is no room for the memory of ati-r7-430: take it beside bochs-display
 #         --card none, with --kernel 64: a machine without a graphics card, and so without a window; it is reached by ssh and over --link
+#         --network: with --kernel 64, another network card than e1000e. bcm5719: Broadcom's chip of four ports as in IBM's S822
+#         (src/p16-qemu/patches/bcm5719), en0 to en3 in the guest. The ssh connection leads to en0; each of the others has a network of
+#         its own with nothing in it but what gives the address. Options of the device follow it, e.g. bcm5719,ape=off
 #         --link: a second Ethernet card, en1 in the guest, whose cable leads to another guest started with it: <cable> is a path both
 #         are given, <end> 1 for the one and 2 for the other. Neither needs to be there first; en1 has no address until it is given one
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
@@ -65,7 +68,7 @@ login=$main/work/p2-guests/ssh
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
 folder='' system=''
 
-action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() link=() now=''
+action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() link=() network=e1000e now=''
 case ${1:-} in start | stop | ssh | types | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
@@ -77,6 +80,7 @@ while [ $# -gt 0 ]; do
     start:--card) [ $# -ge 2 ] && [ -n "$2" ] || usage; card=$2; shift ;;
     start:--second-card) [ $# -ge 2 ] && [ -n "$2" ] || usage
       second=(-device xio3130-downstream,id=d5,bus=up,addr=4,chassis=105,slot=5 -device "$2,bus=d5,addr=0"); shift ;;
+    start:--network) case ${2:-} in e1000e* | bcm5719*) network=$2 ;; *) usage ;; esac; shift ;;
     start:--link) [ $# -ge 2 ] || usage
       cable=${2%:*} end=${2##*:}
       case $2 in ?*:1) other=2 ;; ?*:2) other=1 ;; *) usage ;; esac
@@ -105,6 +109,7 @@ folder=${folder:-$main/work/p36/leopard$bits${petitboot:+-startup}}
 [ -n "$bits" ] && card=${card:-bochs-display} || card=${card:-ati-radeon-9700}
 [ -n "$bits" ] || { [ "$card" != none ] && [ ${#link[@]} -eq 0 ]; } || usage
 [ "$card" != none ] || window=''
+[ -n "$bits" ] || [ "$network" = e1000e ] || usage
 
 value() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$folder/machine.json" "$1"; }
 runs() { [ -e "$folder/lock" ] && ! /usr/bin/lockf -s -k -t 0 "$folder/lock" /usr/bin/true 2> /dev/null; }
@@ -152,7 +157,9 @@ qemu=$install/bin/qemu-system-ppc64
 flash=$install/share/qemu/pnv-pnor.bin
 linux=/Volumes/osport/resources/tools/ibmpower/op-build-releases/v2.7/zImage.epapr
 for f in "$qemu" "$install/bin/qemu-img" "$flash" "$lid" ${petitboot:+"$linux"} ${kernel:+"$kernel"}; do [ -r "$f" ] || fail "cannot read $f"; done
-for p in card-dma bmc card-aperture; do
+needed=(card-dma bmc card-aperture)
+[[ $network != bcm5719* ]] || needed+=(bcm5719)
+for p in "${needed[@]}"; do
   grep -q "^$p/" "$install/BUILD.txt" 2> /dev/null || fail "$install is built without src/p16-qemu/patches/$p: src/p16-qemu/build.sh makes one with it"
 done
 
@@ -173,7 +180,14 @@ trap 'exit 1' INT TERM
 
 rm -f "$folder/machine.json" "$folder/qmp"
 net=(-device xio3130-downstream,id=d4,bus=up,addr=3,chassis=4,slot=4 -device e1000-82545em,netdev=n0,bus=d4,addr=0)
-[ -z "$bits" ] || net=(-device e1000e,netdev=n0,bus=pcie.1,addr=0)
+[ -z "$bits" ] || net=(-device "$network,netdev=n0,bus=pcie.1,addr=0")
+if [[ $network = bcm5719* ]]; then
+  net=(-device "$network,netdev=n0,bus=pcie.1,addr=0.0,multifunction=on,mac=52:54:00:57:19:00")
+  for port in 1 2 3; do
+    net+=(-netdev "user,id=port$port,restrict=on,net=10.0.$((port + 2)).0/24"
+      -device "$network,netdev=port$port,bus=pcie.1,addr=0.$port,mac=52:54:00:57:19:0$port")
+  done
+fi
 words="-v${bits:+ slto_us=2000000}"      # the limit in microseconds: src/p20-xnu/patches/1315-*
 if [ -n "${P36_BUNDLE:-}" ]; then
   cp "$P36_BUNDLE" "$folder/bundle"

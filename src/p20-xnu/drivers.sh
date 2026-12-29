@@ -9,7 +9,7 @@
 # disks of disk images (src/p17-kexts/DiskImages), the read-ahead of a start (src/p17-kexts/BootCache), PPP with its tunnels PPPoE,
 # L2TP and PPTP (src/p17-kexts/PPP), IOGraphicsFamily and IONDRVSupport (src/p17-kexts/IOGraphicsFamily) for the display the firmware
 # set up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for keyboards and mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI
-# controller they are on, IONetworkingFamily (src/p17-kexts/IONetworkingFamily) with the driver of a network card, and the driver of
+# controller they are on, IONetworkingFamily (src/p17-kexts/IONetworkingFamily) with the drivers of two network cards, and the driver of
 # the Radeon R7 430 (src/p4-r7430). They are built against the headers of the kernel they are for.
 #
 # Usage: src/p20-xnu/drivers.sh <build folder> <mach_kernel> <out folder>
@@ -103,12 +103,13 @@ for name in IOCDStorageFamily IODVDStorageFamily IOSCSIArchitectureModelFamily I
     cddafs BootCache PPP L2TP.ppp/Contents/PlugIns/L2TP PPPoE.ppp/Contents/PlugIns/PPPoE PPTP.ppp/Contents/PlugIns/PPTP; do
   packed+=("$out/$name.kext")
 done
-# the network: its family and the driver of a card
+# the network: its family and the drivers of two cards
 rm -rf "$out/IONetworkingFamily.source"
 "$kexts/IONetworkingFamily/build.sh" -K "$headers" -o "$out" -s "$out/IONetworkingFamily.source" > "$out/IONetworkingFamily.txt" 2>&1 ||
   { tail -20 "$out/IONetworkingFamily.txt" >&2; echo 'drivers: IONetworkingFamily does not build' >&2; exit 1; }
 kext PowerNVE1000e -I "$out/IONetworkingFamily.source" PowerNVE1000e.cpp
-packed+=("$out/IONetworkingFamily.kext" "$out/PowerNVE1000e.kext")
+kext PowerNVBCM5719 -I "$out/IONetworkingFamily.source" PowerNVBCM5719.cpp
+packed+=("$out/IONetworkingFamily.kext" "$out/PowerNVE1000e.kext" "$out/PowerNVBCM5719.kext")
 # the driver of the Radeon R7 430, with its screen
 KERNEL_HEADERS=$headers "$root/src/p4-r7430/build.sh" -K "$out" "$out" > "$out/RadeonOland.txt" 2>&1 ||
   { tail -20 "$out/RadeonOland.txt" >&2; echo 'drivers: RadeonOland does not build' >&2; exit 1; }
