@@ -313,7 +313,12 @@ def dyld(p):
                 "const double dyldVersionNumber = 132.13;\n")
     objects += p.compile([p.obj + "/version.c", build.HERE + "/dyld/single.c"], ["-Os", "-fno-builtin"])
     libraries = ["%s/%s.a" % (p.archives, n) for n in ("libc-dyld", "libc_static", "libsyscall_static")]
-    p.link("/usr/lib/dyld", ["-dylinker", "-dylinker_install_name", "/usr/lib/dyld", "-e", "__dyld_start", "-seg1addr", base, "-macosx_version_min", "10.6",
+    calls, aliases = plain_calls(p, "libc_static.a"), []
+    for name in ("_lseek _getpid _fstatfs$INODE64 _open$NOCANCEL _read$NOCANCEL _close$NOCANCEL _open _close _stat$INODE64 _syscall _pread _fstat$INODE64 "
+                 "_issetugid _geteuid _read __exit _munmap _madvise _write _socket _connect$NOCANCEL _write$NOCANCEL _getuid _getgid _getattrlist "
+                 "_lstat$INODE64 _statfs$INODE64 _readlink").split():
+        aliases += ["-u", calls[name], "-alias", calls[name], name]
+    p.link("/usr/lib/dyld", aliases + ["-dylinker", "-dylinker_install_name", "/usr/lib/dyld", "-e", "__dyld_start", "-seg1addr", base, "-macosx_version_min", "10.6",
            "-exported_symbols_list", p.src + "/src/dyld.exp"] + objects + [p.archives + "/libstdc++-static.a"] + libraries
            + [p.libgcc() + "/libgcc_eh.a", p.libgcc() + "/libgcc.a"])
 
@@ -411,8 +416,8 @@ def csu(p):
     p.say("crt1.o, dylib1.o, bundle1.o")
 
 
-def libsystem(p):
-    """All parts in one library. A call that Libc does not wrap gets its plain name beside the one with two underscores."""
+def plain_calls(p, libc_archive):
+    """A call that Libc does not wrap has its plain name beside the one with two underscores: {plain name: the other}."""
     stubs = {}
     for line in open(p.archives + "/libsyscall.list"):
         name = line.split()[0]
@@ -427,8 +432,13 @@ def libsystem(p):
                     stubs[words[0]] = words[1]
                 else:
                     stubs.pop(words[0], None)
-    wrapped = symbols(p, p.archives + "/libc-partial.a")
-    build.write(p.obj + "/aliases", "".join("%s %s\n" % (v, k) for k, v in sorted(stubs.items()) if k not in wrapped))
+    wrapped = symbols(p, p.archives + "/" + libc_archive)
+    return {k: v for k, v in stubs.items() if k not in wrapped}
+
+
+def libsystem(p):
+    """All parts in one library."""
+    build.write(p.obj + "/aliases", "".join("%s %s\n" % (v, k) for k, v in sorted(plain_calls(p, "libc-partial.a").items())))
     text = ""      # the versions that Apple's builds write into each part
     for name, project in (("__System", "Libsystem-125.2.11"), ("commonCrypto", "CommonCrypto-36064"), ("dnsinfo", "configd-293.8"),
                           ("libnotify", "Libnotify-54.3"), ("__quarantine", "quarantine"), ("__sandbox", "sandbox")):

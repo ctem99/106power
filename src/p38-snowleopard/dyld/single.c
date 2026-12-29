@@ -21,6 +21,19 @@ __abort(void)
 	abort();
 }
 
+/* What a program's start file gives to Libc. Nothing in dyld asks for them; Libc's file that names the program has all in one */
+char **environ;
+char *__progname;
+int NXArgc;
+char **NXArgv;
+const int _mh_execute_header = 0;
+void *_Block_copy(const void *);
+void *
+_Block_copy(const void *block)
+{
+	return (void *)block;
+}
+
 static void *only[1024];        /* stands for a struct _pthread, which is smaller */
 #define KEYS 16
 static const void *values[KEYS];

@@ -116,11 +116,11 @@ for a; do
   esac
 done
 # the assembler refuses position-independent calls in a file for static programs: such a file is compiled as a shared one that takes
-# itself for static
+# itself for static; one in assembly stays a shared one, since its static form has addresses below 2 GB
 case " ${args[*]} " in
-  *" -static "*" -fPIC "* | *" -fPIC "*" -static "*)
+  *" -static "*" assembler-with-cpp "* | *" -static "*" -fPIC "* | *" -fPIC "*" -static "*)
     for i in "${!args[@]}"; do [ "${args[i]}" != -static ] || unset "args[i]"; done
-    args+=(-U__DYNAMIC__ -D__STATIC__) ;;
+    [[ " ${args[*]} " == *" assembler-with-cpp "* ]] || args+=(-U__DYNAMIC__ -D__STATIC__) ;;
 esac
 exec %(tools)s/usr/bin/%(name)s -B%(work)s/bin/ $sdk "${args[@]}"
 """
