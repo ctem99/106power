@@ -2,7 +2,7 @@
 # Builds the platform's kernel extensions for the 64-bit kernel and packs them, with the kernel's own System.kext, as the driver
 # package the kernel gets at its start: the platform expert (src/p17-kexts/AppleMacRISC4PE) and the drivers of a PowerNV machine, its
 # interrupts, clock, power, firmware's events, NVRAM and sensors, IOPCIFamily (src/p17-kexts/IOPCIFamily) and the PCI host bridge,
-# IOStorageFamily (src/p17-kexts/IOStorageFamily) and the AHCI controller with its disks, the SCSI family
+# IOStorageFamily (src/p17-kexts/IOStorageFamily), the AHCI controller with its disks and IBM's SAS RAID adapter with its volumes, the SCSI family
 # (src/p17-kexts/IOSCSIArchitectureModelFamily) with the CD and DVD drives on that controller, the file systems of their discs
 # (src/p17-kexts/cd9660, and src/p17-kexts/cddafs for audio CDs), FAT (src/p17-kexts/msdosfs), NTFS (src/p17-kexts/ntfs), Windows
 # shares (src/p17-kexts/smbfs), WebDAV folders (src/p17-kexts/webdav) and the automounter's file system (src/p17-kexts/autofs), the
@@ -65,6 +65,7 @@ for name in "${families[@]}"; do
 done
 kext PowerNVPCI PowerNVPCI.cpp PowerNVDMA.cpp ci.s
 kext PowerNVAHCI PowerNVAHCI.cpp
+kext PowerNVIPR PowerNVIPR.cpp
 # its calls that the later headers name as deprecated are the ones the earlier kernel, which it is also built for, has
 kext PowerNVXICS -C -Wno-deprecated-declarations PowerNVXICS.cpp pir.s ../PowerNVPCI/ci.s
 kext PowerNVClock PowerNVClock.cpp opalclock.cpp
@@ -94,7 +95,7 @@ kext PowerNVATAPI -I "$out/IOSCSIArchitectureModelFamily.source/include" PowerNV
   { tail -20 "$out/cddafs.txt" >&2; echo 'drivers: cddafs does not build' >&2; exit 1; }
 python3 -I "$root/src/p20-xnu/system_kext.py" -o "$out" "$source" "$kernel" > "$out/System.txt"
 packed=("$out"/System.kext)
-for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVEvents PowerNVNVRAM PowerNVSensors IOPCIFamily PowerNVPCI IOStorageFamily PowerNVAHCI \
+for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVEvents PowerNVNVRAM PowerNVSensors IOPCIFamily PowerNVPCI IOStorageFamily PowerNVAHCI PowerNVIPR \
   IOGraphicsFamily IONDRVSupport IOHIDFamily IOHIDSystem IOHIDUserClient IOHIDEventDriver IOHIDEventDriverSafeBoot IOUSBFamily \
   IOUSBUserClient AppleUSBOHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver IOUSBHIDDriverSafeBoot; do
   packed+=("$out/$name.kext")
