@@ -4,7 +4,7 @@
  * ca20d5a011d35fc25e328fe31ac47f7aae557c5a; no code is taken over. iprreg.h has the numbers, each with its line there.
  *
  * What may be written to. A volume is read-only, for programs and for the kernel, unless the boot-arg
- *     ipr_write=0:2:<n>[@<device id>][,...]
+ *     ipr_write=0:2:<n>@<device id>[,...]      a volume named without its device id is not written to
  * names it, by the name Linux gives it: host 0, bus 2, target n, in the order of the adapter's table (C 7036-7062, 1151-1155). <device id>
  * is the adapter's own number for the volume, in hexadecimal, as the log and Linux's attribute device_id show it; with it the volume is
  * only written to when it is that one. A list with an error in it names nothing, nor does one where only some have a device id: the
@@ -75,8 +75,9 @@ enum {
     PERIOD = 1000, DEAF_PERIOD = 2      /* of the timer, in milliseconds */
 };
 
-/* the volumes that are never written to, whatever ipr_write says: other systems are on them. 0, 1 and 4 have AIX's label */
-static const UInt32 never[] = { 0, 1, 2, 4 };
+/* the volumes that are never written to, whatever ipr_write says: other systems are on them. 0, 1 and 4 have AIX's label, 7 a
+ * program of AIX at its start */
+static const UInt32 never[] = { 0, 1, 2, 4, 7 };
 
 /* Every command the driver can send. What a row says is compared with the request block itself in send(); a command that fits no row is
  * not sent. `at`, `mask`, `value`: a further byte of the command that is to have this value */
@@ -1164,7 +1165,7 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
             ids += at && device;
         }
         if (!at || !named[0] || (ids && ids != names) || strlen(named) >= sizeof(named) - 2) {
-            IOLog(NAME "ipr_write is not a list of volumes such as 0:2:3,0:2:5, all with @<device id> or none: nothing is written to\n");
+            IOLog(NAME "ipr_write is not a list of volumes such as 0:2:3@<device id>: nothing is written to\n");
             named[0] = 0;
         }
     }
@@ -1448,9 +1449,9 @@ void org_106power_PowerNVIPRDisk::decide(const char *named, bool moved)
     for (at = named; at && *at; ) {
         at = readName(at, &target, &wanted);
         if (at && target == number) {
-            may = wanted ? wanted == device : !moved;
+            may = wanted && wanted == device;           /* a number alone is not enough: it moves when a volume is missing */
             why = may ? 0 : wanted ? "ipr_write names another volume by this number" :
-                "the numbers have moved, and it is named without device id";
+                moved ? "the numbers have moved, and it is named without device id" : "it is named without its device id";
         }
     }
     if (forbidden(number))
