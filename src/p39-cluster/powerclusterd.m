@@ -86,7 +86,7 @@ static NSDictionary *whatRuns(NSString *processor)
     return whole;
 }
 
-/* The first entry of a list of System Profiler, without what is not text. */
+/* The first entry of a list of System Profiler: its texts, and its numbers as texts. */
 static NSDictionary *listOf(NSArray *report, NSString *type)
 {
     NSMutableDictionary *texts = [NSMutableDictionary dictionary];
@@ -98,8 +98,35 @@ static NSDictionary *listOf(NSArray *report, NSString *type)
         if ([[part objectForKey:@"_dataType"] isEqual:type] && [[part objectForKey:@"_items"] count]) found = [[part objectForKey:@"_items"] objectAtIndex:0];
     keys = [found keyEnumerator];
     while ((k = [keys nextObject]))
-        if (![k hasPrefix:@"_"] && [[found objectForKey:k] isKindOfClass:[NSString class]]) [texts setObject:[found objectForKey:k] forKey:k];
+        if (![k hasPrefix:@"_"] && ([[found objectForKey:k] isKindOfClass:[NSString class]] || [[found objectForKey:k] isKindOfClass:[NSNumber class]]))
+            [texts setObject:[[found objectForKey:k] description] forKey:k];
     return texts;
+}
+
+/* The Hardware list as its page has it, under the names a node's list has. In the report Mac OS X's own entries stand beside those of the page
+ * (src/p20-kextd/SPHardwareReporter.m): number_cpus is the cores there, machine_name and machine_model are the Power Mac the machine is taken for. */
+static NSDictionary *asShown(NSDictionary *list)
+{
+    static NSString *const names[][2] = {
+        { @"system_name", @"machine_name" }, { @"system_model", @"machine_model" }, { @"packages", @"number_cpus" }, { @"number_processors", @"number_cores" },
+    };
+    static NSString *const hidden[] = { @"bus_speed", @"l2_cache_size", @"l3_cache_size" };
+    NSMutableDictionary *shown = [NSMutableDictionary dictionaryWithDictionary:list];
+    unsigned i;
+
+    if (![list objectForKey:@"packages"]) {             /* a Mac without the project's list */
+        if ([list objectForKey:@"number_cpus"]) [shown setObject:[list objectForKey:@"number_cpus"] forKey:@"number_cores"];
+        if (kernelNumber("hw.packages")) [shown setObject:[kernelNumber("hw.packages") description] forKey:@"number_cpus"];
+        return shown;
+    }
+    for (i = 0; i < sizeof names / sizeof *names; i++)
+        if ([list objectForKey:names[i][0]]) {
+            [shown setObject:[list objectForKey:names[i][0]] forKey:names[i][1]];
+            [shown removeObjectForKey:names[i][0]];
+        }
+    for (i = 0; i < sizeof hidden / sizeof *hidden; i++) [shown removeObjectForKey:hidden[i]];
+    if ([[list objectForKey:@"cpu_type"] hasPrefix:@"PowerPC POWER"]) [shown setObject:[[list objectForKey:@"cpu_type"] substringFromIndex:8] forKey:@"cpu_type"];
+    return shown;
 }
 
 /* The Hardware list and the versions as System Profiler has them on this machine: its own program is run once, at the start. So a node looks the same on
@@ -113,7 +140,7 @@ static void lookAtThis(void)
     FILE *profiler = popen("/usr/sbin/system_profiler -xml SPHardwareDataType SPSoftwareDataType 2> /dev/null", "r");
     NSData *text = profiler ? [[[[NSFileHandle alloc] initWithFileDescriptor:fileno(profiler)] autorelease] readDataToEndOfFile] : nil;
     NSArray *report = text ? [NSPropertyListSerialization propertyListFromData:text mutabilityOption:NSPropertyListImmutable format:NULL errorDescription:NULL] : nil;
-    NSDictionary *list = listOf(report, @"SPHardwareDataType"), *software = listOf(report, @"SPSoftwareDataType");
+    NSDictionary *list = asShown(listOf(report, @"SPHardwareDataType")), *software = listOf(report, @"SPSoftwareDataType");
     NSBundle *names = [NSBundle bundleWithPath:@"/Library/SystemProfiler/SPHardwareReporter.spreporter"];
     NSMutableDictionary *hardware = [NSMutableDictionary dictionary], *whole = [NSMutableDictionary dictionary];
     NSString *model = [list objectForKey:@"machine_name"];

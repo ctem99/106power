@@ -31,8 +31,10 @@ static std::string hex(u64 v) { return "0x" + llvm::utohexstr(v, true); }
 std::string read_elf(const std::string &file, elf_program *out) {
     if (file.size() < sizeof(Elf64_Ehdr) || file.compare(0, 4, ElfMagic, 4) != 0)
         return "not an ELF file";
-    if (file[EI_CLASS] != ELFCLASS64 || file[EI_DATA] != ELFDATA2LSB || number(file, offsetof(Elf64_Ehdr, e_machine), 2) != EM_X86_64)
-        return "not for x86-64";
+    const u64 machine = number(file, offsetof(Elf64_Ehdr, e_machine), 2);
+    if (file[EI_CLASS] != ELFCLASS64 || file[EI_DATA] != ELFDATA2LSB || (machine != EM_X86_64 && machine != EM_AARCH64))
+        return "neither for x86-64 nor for arm64";
+    out->arm64 = machine == EM_AARCH64;
     if (u64 type = number(file, offsetof(Elf64_Ehdr, e_type), 2); type != ET_EXEC)
         return type == ET_DYN ? "a program or library to be moved to an address, not a static program with its own" : "not a program";
     const u64 table = number(file, offsetof(Elf64_Ehdr, e_phoff), 8);

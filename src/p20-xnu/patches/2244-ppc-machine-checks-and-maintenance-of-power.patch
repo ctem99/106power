@@ -6,7 +6,8 @@ in real mode, machine_faults.c, without a structure of this kernel's.
 Machine checks: the cause is looked up in a table. A multiple hit or a parity error in SLB, ERAT or TLB is gone when the array is empty, and the
 instruction runs again; more than 64 in a second are a panic. A memory error in a program's page takes the page out of use (2241) and gives
 the program SIGBUS with BUS_OBJERR; in copyin and copyout it ends the copy with EFAULT. Everything else, and what comes to code that runs
-with translation off, is a panic, with the cause in words.
+with translation off, is a panic, with the cause in words. The table holds for a processor with the property prFaultsPower8 (properties.h; in
+the device tree machine-check-power8); a POWER9 has another one, and until that is here each of its machine checks is a panic.
 
 Maintenance: the handler at 0xE60 calls OPAL_HANDLE_HMI2, or OPAL_HANDLE_HMI, before it clears a cause, and sets the decrementer so that it
 interrupts at once and is set for the next deadline. It cleared the causes itself before, so that a wrong time base stayed wrong. A time base
@@ -70,7 +71,7 @@ that OPAL cannot start is a panic.
  
 --- a/osfmk/ppc/exception.h
 +++ b/osfmk/ppc/exception.h
-@@ -546,8 +546,8 @@ struct per_proc_info {
+@@ -536,8 +536,8 @@ struct per_proc_info {
  	addr64_t		hvR12;					/* Its R12 */
  	uint32_t		hvCR;					/* Its CR */
  	uint32_t		hvrsvd;					/* Reserved */
@@ -83,7 +84,7 @@ that OPAL cannot start is a panic.
  	uint32_t		pprsvd0B38[2];			/* Reserved */
 --- a/osfmk/ppc/genassym.c
 +++ b/osfmk/ppc/genassym.c
-@@ -454,8 +454,7 @@ int main(int argc, char *argv[])
+@@ -455,8 +455,7 @@ int main(int argc, char *argv[])
  	DECLARE("exitPurr",	offsetof(struct per_proc_info *, exitPurr));
  	DECLARE("hvR12",				offsetof(struct per_proc_info *, hvR12));
  	DECLARE("hvCR",				offsetof(struct per_proc_info *, hvCR));
@@ -103,7 +104,7 @@ that OPAL cannot start is a panic.
  
  #define ESPDEBUG 0
  #define INSTRUMENT 0
-@@ -709,9 +710,13 @@ hvVirt:		lwz		r11,hwhvirt(r13)				; Get the count of these
+@@ -708,9 +709,13 @@ hvVirt:		lwz		r11,hwhvirt(r13)				; Get the count of these
  			stw		r11,hwhvirt(r13)				; Save it
  			b		hvReturn11						; Go back...
  
@@ -120,7 +121,7 @@ that OPAL cannot start is a panic.
  
  hvMaint:	mfcr	r11								; Get the CR
  			std		r12,hvR12(r13)					; Save R12
-@@ -719,27 +724,83 @@ hvMaint:	mfcr	r11								; Get the CR
+@@ -718,27 +723,83 @@ hvMaint:	mfcr	r11								; Get the CR
  			lwz		r11,hwMaintenances(r13)			; Get the count of these
  			addi	r11,r11,1						; Count this one
  			stw		r11,hwMaintenances(r13)			; Save it
@@ -224,7 +225,7 @@ that OPAL cannot start is a panic.
  
  ;			The way back
  
-@@ -2310,7 +2371,7 @@ xcpTable:
+@@ -2307,7 +2368,7 @@ xcpTable:
  			.quad	EXT(handleISeg)					; T_INSTRUCTION_SEGMENT	
  
  			.quad	PassUpTrap						; T_SOFT_PATCH			
@@ -233,7 +234,7 @@ that OPAL cannot start is a panic.
  			.quad	WhoaBaby						; T_INSTRUMENTATION		
  			.quad	WhoaBaby						; T_ARCHDEP0
  			.quad	EatRupt							; T_HDEC
-@@ -3062,13 +3123,49 @@ mckDUE:		lwz		r21,hwMckDUE(r2)				; Get deferred uncorrectable error count
+@@ -3061,13 +3122,50 @@ mckDUE:		lwz		r21,hwMckDUE(r2)				; Get deferred uncorrectable error count
  			ld		r3,saver12(r13)					; Get the original MSR
  			ld		r5,savelr(r13)					; Get the return address
  			li		r4,0							; Get fail code
@@ -251,8 +252,9 @@ that OPAL cannot start is a panic.
 +;			block (ppc/machine_faults.h), and never on top of itself.
 +;
 +
-+mckNoProbe:	bf--	pfPower8b,ueMck					; A 970's is just passed up...
-+			ld		r14,ppFaultReal(r2)				; Point to our fault block
++mckNoProbe:	ld		r14,ppFaultReal(r2)				; Point to our fault block
++			mr.		r14,r14							; Is there one?
++			beq--	ueMck							; No, a 970's is just passed up...
 +			li		r3,FAULT_STOP					; Assume the worst
 +			lwz		r0,FAULT_CHECKING(r14)			; Did it come to the handler of another one?
 +			cmplwi	r0,0							; Do we go there again?
@@ -286,7 +288,7 @@ that OPAL cannot start is a panic.
  			stw		r21,hwMckDTW(r2)				; Stuff it
 --- /dev/null
 +++ b/osfmk/ppc/machine_faults.c
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,285 @@
 +/*
 + * Faults of the processor and its memory on IBM's POWER (ppc/machine_faults.h).
 + *
@@ -336,6 +338,7 @@ that OPAL cannot start is a panic.
 +#define FAULT_CAUSES		19
 +};
 +
++unsigned int			machine_fault_power8 = 0;
 +unsigned int			machine_fault_opal_call = 0;
 +volatile unsigned int	machine_fault_no_time = 0;
 +
@@ -354,7 +357,7 @@ that OPAL cannot start is a panic.
 +		return;
 +	}
 +	record = &block->records[block->put % FAULT_RECORDS];
-+	record->time = power_get(POWER_TB);
++	record->time = host_time();
 +	record->srr0 = srr0;
 +	record->srr1 = srr1;
 +	record->data = data;
@@ -411,6 +414,8 @@ that OPAL cannot start is a panic.
 +		last = FAULT_CAUSES;
 +		bits = (uint32_t)srr1;
 +	}
++	if (!machine_fault_power8)
++		last = i;
 +	for (; i < last; i++) {
 +		if ((bits & machine_fault_causes[i].mask) != machine_fault_causes[i].value)
 +			continue;
@@ -434,7 +439,7 @@ that OPAL cannot start is a panic.
 +		result = FAULT_STOP;
 +
 +	if (result == FAULT_MENDED) {
-+		now = power_get(POWER_TB);
++		now = host_time();
 +		if (now - block->second > FAULT_SECOND) {
 +			block->second = now;
 +			block->repeated = 0;
@@ -452,11 +457,11 @@ that OPAL cannot start is a panic.
 +static inline int
 +machine_fault_time_runs(void)
 +{
-+	uint64_t		start = power_get(POWER_TB);
++	uint64_t		start = host_time();
 +	unsigned int	i;
 +
 +	for (i = 0; i < 10000; i++)
-+		if (power_get(POWER_TB) != start)
++		if (host_time() != start)
 +			return 1;
 +	return 0;
 +}
@@ -483,7 +488,7 @@ that OPAL cannot start is a panic.
 +		if (machine_fault_opal_call == OPAL_HANDLE_HMI2)
 +			args[0] = (uint64_t)(uintptr_t)&block->flags;
 +		(void)ml_opal_call(machine_fault_opal_call, args);
-+		flags = firmware64(block->flags);
++		flags = FW64(block->flags);
 +	}
 +
 +	/* OPAL clears what it knows.  A bit stays until it is cleared, by a 0 in its place, and one that does not go would bring us here without end */
@@ -500,7 +505,7 @@ that OPAL cannot start is a panic.
 +
 +	/*
 +	 * The decrementers may be lost with the time base.  The older call does not say so.  The next interruption of the decrementer comes at once and
-+	 * sets it for the next deadline; nothing waits for the hypervisor's
++	 * sets it for the next deadline; the hypervisor's, which only watches the processors (watch.c), comes once more within 4.2 s
 +	 */
 +	if (machine_fault_opal_call != OPAL_HANDLE_HMI2 || (flags & OPAL_HMI_FLAGS_HDEC_LOST))
 +		power_put(POWER_HDEC, 0x7FFFFFFF);
@@ -571,7 +576,7 @@ that OPAL cannot start is a panic.
 +}
 --- /dev/null
 +++ b/osfmk/ppc/machine_faults.h
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,116 @@
 +/*
 + * Machine checks and hypervisor maintenance interruptions of IBM's POWER: what the processor and its memory report of faults of their
 + * own.  machine_faults.c decides in real mode what a fault is and mends what can be mended; power_host.c does the rest in the
@@ -651,6 +656,9 @@ that OPAL cannot start is a panic.
 +#define FAULT_CAUSE_MAINTENANCE	1
 +extern const struct machine_fault_cause	machine_fault_causes[];
 +
++/* The table is this processor's; without one for it every machine check has the first entry, which ends the kernel */
++extern unsigned int	machine_fault_power8;
++
 +/* The call by which OPAL handles a maintenance interruption, 0 without one */
 +extern unsigned int	machine_fault_opal_call;
 +
@@ -687,7 +695,7 @@ that OPAL cannot start is a panic.
 +#endif /* _PPC_MACHINE_FAULTS_H_ */
 --- /dev/null
 +++ b/osfmk/ppc/power_host.c
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,155 @@
 +/*
 + * What machine_faults.c and opal_events.c ask of this kernel (ppc/power_host.h, ppc/machine_faults.h).
 + */
@@ -731,6 +739,7 @@ that OPAL cannot start is a panic.
 +void
 +machine_fault_boot(struct per_proc_info *proc_info)
 +{
++	machine_fault_power8 = (proc_info->pf.pfProperties & prFaultsPower8) != 0;
 +	proc_info->ppFaults = (struct fault_block *)&fault_boot;
 +	proc_info->ppFaultReal = (addr64_t)(uintptr_t)&fault_boot;
 +}
@@ -852,15 +861,56 @@ that OPAL cannot start is a panic.
  #include <ppc/boot.h>
  #include <ppc/proc_reg.h>
  #include <ppc/misc_protos.h>
-@@ -204,6 +205,8 @@ ppc_init(
+@@ -265,6 +266,8 @@ ppc_init(
  	queue_init(&BootProcInfo.rtclock_timer.queue);
  	BootProcInfo.rtclock_timer.deadline = EndOfAllTime;
  	BootProcInfo.pp2ndPage = (addr64_t)(uintptr_t)&BootProcInfo;	/* Initial physical address of the second page */
-+	if (BootProcInfo.pf.Available & pfPower8)
++	if (BootProcInfo.pf.pfProperties & prHypervisor)
 +		machine_fault_boot(&BootProcInfo);				/* The others get a fault block when this one has it (cpu_per_proc_alloc) */
  
   	BootProcInfo.pms.pmsStamp = 0;						/* Dummy transition time */
   	BootProcInfo.pms.pmsPop = EndOfAllTime;				/* Set the pop way into the future */
+--- a/osfmk/ppc/properties.c
++++ b/osfmk/ppc/properties.c
+@@ -31,7 +31,8 @@ static const struct {
+ 	{ prThreadRegs,		"thread-registers" },
+ 	{ prByteOrders,		"byte-orders" },
+ 	{ prLwsync,			"lwsync" },
+-	{ pr32Bit,			"32-bit" }
++	{ pr32Bit,			"32-bit" },
++	{ prFaultsPower8,	"power8-machine-checks" }
+ };
+ 
+ /*
+@@ -57,7 +58,8 @@ static const struct {
+ 	{ prThreadRegs,		"program-priority-register" },
+ 	{ prThreadRegs,		"processor-utilization-of-resources-register" },
+ 	{ prThreadRegs,		"virtual-page-class-key-protection" },
+-	{ prByteOrders,		"little-endian" }
++	{ prByteOrders,		"little-endian" },
++	{ prFaultsPower8,	"machine-check-power8" }
+ };
+ 
+ #define COUNT(table)	(sizeof (table) / sizeof (table)[0])
+--- a/osfmk/ppc/properties.h
++++ b/osfmk/ppc/properties.h
+@@ -59,13 +59,15 @@
+ #define prLwsyncb			19
+ #define pr32Bit				0x00000800ULL		/* A processor of 32 bits */
+ #define pr32Bitb			20
++#define prFaultsPower8		0x00000400ULL		/* SRR1 and DSISR tell the cause of a machine check as a POWER8's do (machine_faults.c) */
++#define prFaultsPower8b		21
+ 
+ /* The sets known by version */
+ 
+ #define prSet32				(prHashSDR1 | prHID | pr32Bit)
+ #define prSet970			(prHashSDR1 | prHID | prIOHole | prLwsync)
+ #define prSetPower8			(prHypervisor | prHashSDR1 | prTlbieMany | prDcbz128 | prNap | prXICS | prStrongOrder | prTransactions \
+-							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
++							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prFaultsPower8)
+ #define prSetPower9			(prHypervisor | prHashPartition | prRadix | prTlbieMany | prDcbz128 | prStop | prXIVE | prStrongOrder \
+ 							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
+ 
 --- a/osfmk/ppc/trap.c
 +++ b/osfmk/ppc/trap.c
 @@ -47,6 +47,7 @@

@@ -39,6 +39,13 @@ static u64 changed(update how, u64 old, u64 value, u64 expected, u64 mask) {
     case update::bit_xor: return old ^ value;
     case update::negate: return 0 - old;
     case update::compare: return (old ^ expected) & mask ? old : value;
+    case update::signed_max:
+    case update::signed_min: {
+        const u64 top = mask - (mask >> 1);
+        return ((old ^ top) & mask) < ((value ^ top) & mask) == (how == update::signed_max) ? value : old;
+    }
+    case update::unsigned_max:
+    case update::unsigned_min: return (old & mask) < (value & mask) == (how == update::unsigned_max) ? value : old;
     default: return value;
     }
 }

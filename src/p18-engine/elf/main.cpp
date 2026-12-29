@@ -1,9 +1,10 @@
-// p18-program: translates a static x86-64 Linux program, all of it, into an object for ppc64 Linux.
+// p18-program: translates a static x86-64 or arm64 Linux program, all of it, into an object for ppc64 Linux.
 //
 //   p18-program [--little] [--order barrier|barrier-strict|sao] [--part K/N | --no-regions] PROGRAM OBJECT
 //   p18-program --kept [--little] [--order barrier|barrier-strict|sao] [--jobs N] PROGRAM FILE
 //
-// Linked at engine_base (runtime/program.h) with runtime-big.o or runtime-little.o, which the build makes beside this tool,
+// Linked at engine_base (runtime/program.h) with runtime-big.o or runtime-little.o, which the build makes beside this tool (for an
+// arm64 program with arm64-runtime-big.o or arm64-runtime-little.o, which have no JIT: --no-regions and --kept are x86-64's),
 // the object is a program that does what PROGRAM does; tools/p18-engine/static.sh does both. --little: for a little-endian
 // host (ELFv2). --order: how plain accesses keep x86's order (order.h), barrier when not given. --part: the object gets the
 // K-th of N parts of the program, 1 to N, and all N are linked together, so that they can be made at the same time.
@@ -89,8 +90,19 @@ int main(int argc, char **argv) {
 
     llvm::LLVMContext context;
     std::unique_ptr<llvm::Module> module = new_module(context, opt);
-    const translation t = translate(*module, opt, program, part);
-    link_routines(*module, {opt.little ? P18_ROUTINES_LITTLE : P18_ROUTINES_BIG});
+    translation t;
+    if (program.arm64) {
+        if (opt.order == order::sao || part.none)
+            stop(files[0] + " is for arm64: not with --order sao or --no-regions");
+        arm64::options arm;
+        static_cast<region_options &>(arm) = opt;
+        t = translate(*module, arm, program, part);
+        link_routines(*module, {opt.little ? P18_ARM64_ROUTINES_LITTLE : P18_ARM64_ROUTINES_BIG});
+    } else {
+        t = translate(*module, opt, program, part);
+        link_routines(*module, {opt.little ? P18_ROUTINES_LITTLE : P18_ROUTINES_BIG});
+    }
+    const u32 all_families = program.arm64 ? u32{arm64::families} : u32{families};
     write_object(*module, files[1]);
     if (part.number)
         return 0;
@@ -103,7 +115,7 @@ int main(int argc, char **argv) {
                  << "instructions not translated: " << certain << ", and " << t.untranslated.size() - certain << " in guessed regions only\n"
                  << "indirect jumps with no target known: " << t.open_jumps.size() << "\n";
     for (const auto &[at, lack] : t.untranslated)
-        llvm::outs() << "not translated: 0x" << llvm::utohexstr(at, true) << " " << (lack.family < families ? family_name(lack.family) : "not whole")
+        llvm::outs() << "not translated: 0x" << llvm::utohexstr(at, true) << " " << (lack.family >= all_families ? "not whole" : program.arm64 ? arm64::family_name(lack.family) : family_name(lack.family))
                      << (lack.certain ? "" : " (guessed)") << "\n";
     for (u64 at : t.open_jumps)
         llvm::outs() << "no target known: 0x" << llvm::utohexstr(at, true) << "\n";

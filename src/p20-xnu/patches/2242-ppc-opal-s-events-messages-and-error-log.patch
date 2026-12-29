@@ -54,7 +54,7 @@ of 2244 as well, without which this does not link.
    if (waitForFunction) {
 --- a/osfmk/conf/files.ppc
 +++ b/osfmk/conf/files.ppc
-@@ -55,6 +55,9 @@ osfmk/ppc/atomic_switch.s	standard
+@@ -56,6 +56,9 @@ osfmk/ppc/atomic_switch.s	standard
  osfmk/ppc/PseudoKernel.c	standard
  osfmk/ppc/opal.c			standard
  osfmk/ppc/opal_asm.s		standard
@@ -250,7 +250,7 @@ of 2244 as well, without which this does not link.
 +
 +	enabled = host_lock(&opal_ended_lock);
 +	for (i = 0; i < OPAL_ENDED; i++)
-+		if (opal_ended_here[i] && firmware64(opal_ended[i].words[0]) == args[2])
++		if (opal_ended_here[i] && FW64(opal_ended[i].words[0]) == args[2])
 +			break;
 +	if (i == OPAL_ENDED)
 +		result = ml_opal_call(token, args);
@@ -271,12 +271,12 @@ of 2244 as well, without which this does not link.
 +opal_memory_error(const struct opal_message *m)
 +{
 +	static const char *const	kinds[] = { "corrected", "not correctable", "not correctable, found by scrubbing" };
-+	uint64_t		word = firmware64(m->words[0]);
-+	unsigned int	type = (unsigned int)(word >> 48 & 0xFF), flags = (unsigned int)(word >> 32 & 0xFFFF), kind = (unsigned int)(firmware64(m->words[1]) >> 56);
++	uint64_t		word = FW64(m->words[0]);
++	unsigned int	type = (unsigned int)(word >> 48 & 0xFF), flags = (unsigned int)(word >> 32 & 0xFFFF), kind = (unsigned int)(FW64(m->words[1]) >> 56);
 +
 +	host_log("OPAL: memory error, %s, addresses %llx to %llx, flags %x\n",
 +		type == 1 ? "memory to be given up" : type == 0 && kind < 3 ? kinds[kind] : "kind unknown",
-+		(unsigned long long)firmware64(m->words[2]), (unsigned long long)firmware64(m->words[3]), flags);
++		(unsigned long long)FW64(m->words[2]), (unsigned long long)FW64(m->words[3]), flags);
 +}
 +
 +/* struct OpalHMIEvent: version, severity, type and disposition; HMER; TFMR; what has stopped and why, and where.  True when the error is not mended */
@@ -288,16 +288,16 @@ of 2244 as well, without which this does not link.
 +		"debug trigger", "hypervisor resource error", "CAPP recovery" };
 +	static const char *const	severities[] = { "no error", "warning", "error", "fatal" };
 +	static const char *const	stopped[] = { "unknown unit", "core", "NX", "NPU" };
-+	uint64_t		word = firmware64(m->words[0]), stop = firmware64(m->words[3]);
++	uint64_t		word = FW64(m->words[0]), stop = FW64(m->words[3]);
 +	unsigned int	version = (unsigned int)(word >> 56), severity = (unsigned int)(word >> 48 & 0xFF);
 +	unsigned int	type = (unsigned int)(word >> 40 & 0xFF), left = (unsigned int)(word >> 32 & 0xFF);
 +
 +	host_log("OPAL: maintenance event, %s, %s, %s, HMER %016llx, TFMR %016llx\n", type < 13 ? types[type] : "type unknown",
 +		severity < 4 ? severities[severity] : "severity unknown", left ? "not recovered" : "recovered",
-+		(unsigned long long)firmware64(m->words[1]), (unsigned long long)firmware64(m->words[2]));
++		(unsigned long long)FW64(m->words[1]), (unsigned long long)FW64(m->words[2]));
 +	if (type == 0 && version >= 2)
 +		host_log("OPAL: stopped: %s, reason %08x, thread or chip %x\n", stop >> 56 < 4 ? stopped[stop >> 56] : stopped[0], (uint32_t)stop,
-+			(unsigned int)(firmware64(m->words[4]) >> 32));
++			(unsigned int)(FW64(m->words[4]) >> 32));
 +	return left != 0;
 +}
 +
@@ -314,7 +314,7 @@ of 2244 as well, without which this does not link.
 +{
 +	int		(*key)(void) = opal_power_key;
 +
-+	if (firmware64(m->words[0]) == 1)
++	if (FW64(m->words[0]) == 1)
 +		opal_down("restart requested", 1);
 +	else if (key && key())
 +		host_log("OPAL: shutdown requested: power key pressed\n");
@@ -330,16 +330,16 @@ of 2244 as well, without which this does not link.
 +
 +	for (i = 0; i < OPAL_EPOW_CLASSES; i++)
 +		opal_out.epow[i] = 0;
-+	opal_out.classes = firmware16(OPAL_EPOW_CLASSES);
++	opal_out.classes = FW16(OPAL_EPOW_CLASSES);
 +	if (opal_events_ask(OPAL_GET_EPOW_STATUS, host_real(opal_out.epow), host_real(&opal_out.classes), 0) != OPAL_SUCCESS)
 +		return;
-+	classes = firmware16(opal_out.classes);
++	classes = FW16(opal_out.classes);
 +	for (i = 0; i < classes && i < OPAL_EPOW_CLASSES; i++) {
-+		bits = firmware16(opal_out.epow[i]);
++		bits = FW16(opal_out.epow[i]);
 +		down |= i ? bits : bits & ~OPAL_SYSPOWER_KNOWN;
 +	}
-+	host_log("OPAL: environment warning, power %x, temperature %x, cooling %x\n", firmware16(opal_out.epow[0]),
-+		firmware16(opal_out.epow[1]), firmware16(opal_out.epow[2]));
++	host_log("OPAL: environment warning, power %x, temperature %x, cooling %x\n", FW16(opal_out.epow[0]),
++		FW16(opal_out.epow[1]), FW16(opal_out.epow[2]));
 +	if (down)
 +		opal_down("power or temperature out of bounds", 0);
 +}
@@ -357,7 +357,7 @@ of 2244 as well, without which this does not link.
 +	for (;;) {
 +		enabled = host_lock(&opal_ended_lock);
 +		result = opal_events_ask(OPAL_GET_MSG, host_real(&opal_in), opal_msg_size, 0);
-+		type = firmware32(m->type);
++		type = FW32(m->type);
 +		if ((result == OPAL_SUCCESS || result == OPAL_PARTIAL) && type == OPAL_MSG_ASYNC_COMP) {
 +			opal_ended[opal_ended_put % OPAL_ENDED] = *m;
 +			opal_ended_here[opal_ended_put++ % OPAL_ENDED] = 1;
@@ -385,12 +385,12 @@ of 2244 as well, without which this does not link.
 +			opal_down("power goes off soon", 0);
 +			break;
 +		case OPAL_MSG_OCC:
-+			host_log("OPAL: OCC event %llu, chip %llu, status %llu\n", (unsigned long long)firmware64(m->words[0]),
-+				(unsigned long long)firmware64(m->words[1]), (unsigned long long)firmware64(m->words[2]));
++			host_log("OPAL: OCC event %llu, chip %llu, status %llu\n", (unsigned long long)FW64(m->words[0]),
++				(unsigned long long)FW64(m->words[1]), (unsigned long long)FW64(m->words[2]));
 +			break;
 +		default:
-+			host_log("OPAL: message of type %u, %u bytes, first word %016llx\n", type, firmware32(m->size),
-+				(unsigned long long)firmware64(m->words[0]));
++			host_log("OPAL: message of type %u, %u bytes, first word %016llx\n", type, FW32(m->size),
++				(unsigned long long)FW64(m->words[0]));
 +			break;
 +		}
 +	}
@@ -413,8 +413,8 @@ of 2244 as well, without which this does not link.
 +	for (i = 0; i < OPAL_LOGS_AT_ONCE; i++) {
 +		if (opal_events_ask(OPAL_ELOG_SIZE, host_real(&opal_out.id), host_real(&opal_out.size), host_real(&opal_out.type)) != OPAL_SUCCESS)
 +			break;
-+		id = firmware64(opal_out.id);
-+		size = firmware64(opal_out.size) < OPAL_LOG_ROOM ? (size_t)firmware64(opal_out.size) : OPAL_LOG_ROOM;
++		id = FW64(opal_out.id);
++		size = FW64(opal_out.size) < OPAL_LOG_ROOM ? (size_t)FW64(opal_out.size) : OPAL_LOG_ROOM;
 +		if (opal_events_ask(OPAL_ELOG_READ, host_real(opal_log_in), size, id) != OPAL_SUCCESS)
 +			break;
 +		if (!(record = host_alloc(sizeof (*record) + size))) {
@@ -423,7 +423,7 @@ of 2244 as well, without which this does not link.
 +		}
 +		record->next = 0;
 +		record->id = id;
-+		record->type = firmware64(opal_out.type);
++		record->type = FW64(opal_out.type);
 +		record->time = host_calendar();
 +		record->size = size;
 +		__builtin_memcpy(record->data, opal_log_in, size);
@@ -507,7 +507,7 @@ of 2244 as well, without which this does not link.
 +		opal_events_polls++;
 +		opal_out.events = 0;
 +		(void)opal_events_ask(OPAL_POLL_EVENTS, host_real(&opal_out.events), 0, 0);
-+		events = firmware64(opal_out.events);
++		events = FW64(opal_out.events);
 +		opal_messages();
 +		if (events & OPAL_EVENT_ERROR_LOG_AVAIL)
 +			opal_error_logs();
@@ -642,10 +642,10 @@ of 2244 as well, without which this does not link.
 +#endif /* _PPC_OPAL_EVENTS_H_ */
 --- /dev/null
 +++ b/osfmk/ppc/power_host.h
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,174 @@
 +/*
-+ * What the machine files of IBM's POWER ask of the kernel they stand in, and what they share.  They are written in C with no structure
-+ * of the kernel's, so that a later, little-endian kernel takes them as they are: machine_faults.c and opal_events.c.
++ * What machine_faults.c and opal_events.c ask of the kernel they stand in beside ppc/machine_host.h: locks, memory, a thread.  They are
++ * written in C with no structure of the kernel's, so that a later, little-endian kernel takes them as they are.
 + *
 + * Here are the two forms: this kernel's, and, without MACH_KERNEL_PRIVATE, plain declarations with which such a file compiles alone.
 + */
@@ -666,6 +666,7 @@ of 2244 as well, without which this does not link.
 +#include <kern/sched_prim.h>
 +#include <kern/simple_lock.h>
 +#include <kern/thread.h>
++#include <ppc/machine_host.h>
 +#include <ppc/machine_routines.h>
 +#include <ppc/misc_protos.h>
 +
@@ -759,6 +760,15 @@ of 2244 as well, without which this does not link.
 +typedef int boolean_t;
 +typedef struct { volatile unsigned int word; } host_lock_t;
 +
++#ifdef __LITTLE_ENDIAN__
++#define FW32(number)			((uint32_t)__builtin_bswap32(number))
++#define FW64(number)			((uint64_t)__builtin_bswap64(number))
++#else
++#define FW32(number)			((uint32_t)(number))
++#define FW64(number)			((uint64_t)(number))
++#endif
++
++extern uint64_t		host_time(void);
 +extern void			host_lock_init(host_lock_t *l);
 +extern boolean_t	host_lock(host_lock_t *l);
 +extern void			host_unlock(host_lock_t *l, boolean_t enabled);
@@ -781,15 +791,11 @@ of 2244 as well, without which this does not link.
 +/* What firmware and the presenters of interruptions call the thread that the kernel started on (power_host.c) */
 +extern unsigned int	host_first_thread(void);
 +
-+/* Firmware's numbers are big-endian */
++/* Firmware's numbers are big-endian; those of 32 and 64 bits are in ppc/machine_host.h */
 +#ifdef __LITTLE_ENDIAN__
-+#define firmware16(x)			((uint16_t)__builtin_bswap16(x))
-+#define firmware32(x)			((uint32_t)__builtin_bswap32(x))
-+#define firmware64(x)			((uint64_t)__builtin_bswap64(x))
++#define FW16(number)			((uint16_t)__builtin_bswap16(number))
 +#else
-+#define firmware16(x)			((uint16_t)(x))
-+#define firmware32(x)			((uint32_t)(x))
-+#define firmware64(x)			((uint64_t)(x))
++#define FW16(number)			((uint16_t)(number))
 +#endif
 +
 +/* Bit n of a register of 64 bits, by IBM's count from the left */
@@ -797,7 +803,6 @@ of 2244 as well, without which this does not link.
 +
 +/* Special purpose registers (Power ISA 2.07B, Book III-S, figure 18) */
 +#define POWER_DEC				22
-+#define POWER_TB				268
 +#define POWER_HDEC				310
 +#define POWER_HMER				336
 +#define POWER_HMEER				337

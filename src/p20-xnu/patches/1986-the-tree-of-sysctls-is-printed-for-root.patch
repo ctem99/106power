@@ -1,0 +1,23 @@
+Any program could stop the kernel by reading sysctl.debug, the first name a walk through the sysctls comes to: it prints the whole tree on the
+console, and with OPAL's console that takes seconds with the interrupts off (panic: fpu_save: timeout on sync lock, seen with eight processors on a
+busy host). The tree is printed for root only; the answer, ENOENT, is the same as before for everybody.
+
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -441,9 +441,14 @@
+ 
+ static int
+ sysctl_sysctl_debug(__unused struct sysctl_oid *oidp, __unused void *arg1,
+-	__unused int arg2, __unused struct sysctl_req *req)
++	__unused int arg2, struct sysctl_req *req)
+ {
+-	sysctl_sysctl_debug_dump_node(&sysctl__children, 0);
++	/*
++	 * Over a thousand lines go to the console, which a slow one takes with the interrupts off: other processors gave up waiting, and the
++	 * kernel stopped.  A walk through all sysctls, which any program may make, comes here first.
++	 */
++	if (proc_suser(req->p) == 0)
++		sysctl_sysctl_debug_dump_node(&sysctl__children, 0);
+ 	return ENOENT;
+ }
+ 

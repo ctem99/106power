@@ -41,7 +41,7 @@ vm.retired_pages counts them.
  extern vm_page_t	vm_page_grab(void);
 --- /dev/null
 +++ b/osfmk/vm/vm_page_retire.c
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,97 @@
 +/*
 + * A page of memory that the machine calls damaged is taken out of use.
 + */
@@ -55,6 +55,7 @@ vm.retired_pages counts them.
 +#include <vm/vm_page.h>
 +#include <vm/vm_pageout.h>
 +#include <vm/vm_protos.h>
++#include <vm/vm_purgeable_internal.h>
 +
 +/* The pages, by their queue links, under the lock of the page queues.  They count as neither free nor used */
 +static queue_head_t	vm_page_retired_queue = { &vm_page_retired_queue, &vm_page_retired_queue };
