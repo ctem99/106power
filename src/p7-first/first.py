@@ -12,6 +12,7 @@ import sys, threading, time, tty
 HERE = os.path.dirname(os.path.abspath(__file__))
 # All that the service processor is ever asked. No word of it changes a setting; "sol activate" is the console
 ASKED = {"status": ("chassis", "power", "status"), "on": ("chassis", "power", "on"), "off": ("chassis", "power", "off"),
+         "soft": ("chassis", "power", "soft"),              # a running system is asked to shut down by itself
          "free": ("sol", "deactivate"), "console": ("sol", "activate", "usesolkeepalive")}
 CODES = re.compile(rb"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|[()][0-9A-Z]|[^\[()])|[\x00-\x08\x0b-\x1f\x7f]")
 CUT = re.compile(rb"\x1b(?:\[[0-9;?]*[ -/]*|[()])?\Z")
@@ -21,7 +22,11 @@ LINUX = r"(?:^|\n)[^\n]{0,60}[#$] \Z"
 MAC = r":/ root# \Z"
 LOGIN = r"login: \Z"
 STARTED = r"Starting new kernel|kexec_core: Starting|Sent SIGKILL to all processes"
-REDRAW, ENTER = "\x0c", "\r"        # in petitboot's menu ENTER starts the selected entry, REDRAW nothing
+LOADS = r"OPAL V3 detected|Linux version [^\n]*openpower"      # petitboot's Linux begins
+# In petitboot's menu ENTER and a space start the selected entry (v1.4.2 ui/ncurses/nc-menu.c pmenu_process_key). REDRAW only draws the
+# screen anew, and in v1.4.2 it ends the countdown as every key does (nc-cui.c cui_process_key); a later version wants another key for
+# that, which the x of the way out is
+REDRAW, ENTER, UP = "\x0c", "\r", "\x1b[A"
 
 # From the kexec to the shell: what the console says at each stage, and the seconds it may take. analysis/s822-first-start.md
 # says for each what can be otherwise on the machine than under QEMU
@@ -179,11 +184,11 @@ class Console:
         self.text = (self.text + text)[-1 << 20:]
         return True
 
-    def wait(self, patterns, seconds, quiet=None):
+    def wait(self, patterns, seconds, quiet=None, whole=None):
         """Name and match of the first of the named patterns in the text, which is dropped up to the match's end. (None, None) when
-        nothing came for `quiet` seconds; Late when none of them came in `seconds`."""
-        end = time.monotonic() + seconds
-        heard = time.monotonic()
+        nothing came for `quiet` seconds, or none of them in `whole` seconds; Late when none of them came in `seconds`."""
+        began = heard = time.monotonic()
+        end = began + seconds
         while True:
             hits = [(found.start(), name, found) for name, pattern in patterns.items() if (found := re.search(pattern, self.text))]
             if hits:
@@ -193,7 +198,7 @@ class Console:
             now = time.monotonic()
             if now >= end:
                 raise Late(f"nothing of {', '.join(patterns)} in {seconds:.0f} s; the last words: {self.last()}")
-            if quiet and now - heard >= quiet:
+            if quiet and now - heard >= quiet or whole and now - began >= whole:
                 return None, None
             if self.read(min(end - now, 1)):
                 heard = time.monotonic()
@@ -359,6 +364,14 @@ class First:
             raise Failed(f"the service processor does not answer: {words}")
         say(f"the service processor answers: {words}")
         if "is on" in words and self.o.restart:
+            code, words = ask(self.o.ipmi, "soft")
+            say(f"the running system is asked to shut down: {words}")
+            end = time.monotonic() + 600 * self.o.slow
+            while time.monotonic() < end and "is off" not in words:
+                time.sleep(10)
+                code, words = ask(self.o.ipmi, "status")
+            if "is off" not in words:
+                raise Failed("the running system did not shut down in 10 minutes and is left as it is; first.sh --only-off switches off at once")
             self.where = "on"
             self.guard.arm(True)
             if not switch_off(self.o.ipmi, self.o.slow):
@@ -378,30 +391,32 @@ class First:
         return True
 
     def petitboot(self, new):
-        """To the shell of petitboot. The first text of its menu is answered at once: any key ends its countdown."""
+        """To the shell of petitboot. Its countdown is short: from the first line of its Linux on a key goes out every 2 s until the
+        menu is there, and the menu is answered at once."""
         end = time.monotonic() + (self.o.power_on if new else 180) * self.o.slow
         shows = {"menu": MENU, "Linux's shell": LINUX, "the Mac's shell": MAC, "a login": LOGIN}
         if new:
-            shows["another system"] = STARTED
+            shows |= {"petitboot's Linux": LOADS, "another system": STARTED}
         self.console.open()
-        quiet, keys = 0, [REDRAW, REDRAW] if new else [REDRAW, REDRAW, ENTER]
+        said, quiet, keys = False, 0, [REDRAW, REDRAW] if new else [REDRAW, REDRAW, ENTER]
         while True:
-            name, _ = self.console.wait(shows, end - time.monotonic(), quiet=15)
+            name, _ = self.console.wait(shows, end - time.monotonic(), quiet=2 if said else 15, whole=2 if said else None)
             if not name:                                    # a menu drawn before the console was there is drawn again
                 self.console.type(keys[min(quiet, len(keys) - 1)])
-                quiet += 1
+                quiet += 0 if said else 1
+                continue
+            if name == "petitboot's Linux":
+                if not said:
+                    say("petitboot's Linux begins")
+                said = True
+                self.console.type(REDRAW)
                 continue
             if name == "menu":
                 say("petitboot's menu")
-                self.console.type("x")
-                try:
-                    name, _ = self.console.wait({"Linux's shell": LINUX}, 60 * self.o.slow, quiet=20)
-                except Late:
+                if not self.leave_menu():
                     continue
-                if not name:
-                    continue
-            if name == "the Mac's shell" or name == "a login" or name == "another system":
-                raise Failed(f"{name} is on the console, not petitboot" + ("" if new else "; first.sh --restart switches the machine off first"))
+            if name in ("the Mac's shell", "a login", "another system"):
+                raise Failed(f"{name} is on the console, not petitboot" + ("" if new else "; first.sh --restart has it shut down first"))
             code, _ = self.console.run("[ -d /var/petitboot ]", 30 * self.o.slow)
             if code:
                 raise Failed("the shell on the console is not petitboot's")
@@ -409,25 +424,72 @@ class First:
             say("petitboot's shell")
             return
 
+    def leave_menu(self):
+        """x is the way out of the menu; where it is not taken, "Exit to shell" is selected with the cursor and started, and only when the
+        screen, drawn anew, shows the mark at it."""
+        self.console.type("x")
+        try:
+            if self.console.wait({"shell": LINUX}, 60 * self.o.slow, quiet=8)[0]:
+                return True
+            for _ in range(20):
+                self.console.type(REDRAW)
+                self.console.settle(1, 5)
+                if re.search(r"\*Exit to shell", self.console.text[self.console.text.rfind("Petitboot ("):]):
+                    self.console.type(ENTER)
+                    return bool(self.console.wait({"shell": LINUX}, 60 * self.o.slow)[0])
+                self.console.type(UP)
+        except Late:
+            pass
+        return False
+
     # --- in petitboot's shell
 
     def part(self, word, seconds):
-        """Runs one part of machine.sh; its own lines are said."""
+        """Runs one part of machine.sh; its own lines are said, and files it gives as numbers are kept."""
         code, out = self.console.run(f"sh /tmp/first/machine.sh {word}", seconds * self.o.slow)
         lines = re.findall(r"^first: (.*)$", out, re.M)
         for line in lines:
             say(f"  {line}")
+        for name, body, right in re.findall(r"^first= (\S+) begin\n(.*?)^first= \1 end (\w+)$", out, re.M | re.S):
+            try:
+                data = gzip.decompress(bytes.fromhex("".join(re.findall(rf"^first= {re.escape(name)} ([0-9a-f]+)$", body, re.M))))
+            except (ValueError, OSError, EOFError):
+                data = b""
+            if right not in (hashlib.sha256(data).hexdigest(), hashlib.md5(data).hexdigest()):
+                say(f"  {name} did not come whole over the console")
+                continue
+            with open(os.path.join(self.o.machine, os.path.basename(name)), "wb") as f:
+                f.write(data)
+            say(f"  {name}: {len(data)} bytes over the console")
         if code:
             raise Failed(lines[-1] if lines else f"machine.sh {word} ends with {code}: {out[-300:]}")
-        return lines
+        return out
+
+    def reach(self):
+        """machine.sh into the machine's memory: from this Mac, which then gets what the machine shows; or, with --from, from the folder on
+        the disk at SCSI 0:2:2."""
+        url, tries = self.server.url, 15 if self.o.source else 40
+        code, _ = self.console.run(f"mkdir -p /tmp/first; n=0; until wget -q -O /tmp/first/machine.sh {url}/machine.sh; do n=$((n+1)); "
+                                   f"[ $n != {tries} ] || break; sleep 3; done; [ $n != {tries} ]", 400 * self.o.slow)
+        if not code:
+            return
+        _, out = self.console.run("ip addr; ip route; dmesg | grep -i 'link is\\|tg3\\|bnx2x' | tail -n 20", 60 * self.o.slow)
+        why = f"petitboot's Linux does not reach this Mac on {url.split('/')[2]}: no cable, no address or a closed port"
+        if not self.o.source:
+            raise Failed(f"{why}\n{out}")
+        say(f"{why}; only the files on the disk are used")
+        code, out = self.console.run("n=0; F=; until [ -n \"$F\" ] || [ $n = 40 ]; do n=$((n+1)); for d in /sys/class/scsi_device/*:2:2:0/device/block/*; do "
+                                     f"for m in /var/petitboot/mnt/dev/${{d##*/}}*{self.o.source}; do [ ! -f $m/machine.sh ] || F=$m; done; done; "
+                                     "[ -n \"$F\" ] || sleep 3; done; [ -n \"$F\" ] && cp $F/machine.sh /tmp/first/", 200 * self.o.slow)
+        if code:
+            raise Failed(f"no {self.o.source}/machine.sh on a file system petitboot has mounted from SCSI 0:2:2")
+        _, out = self.console.run("grep _sum= /tmp/first/machine.sh", 30 * self.o.slow)
+        with open(os.path.join(self.o.www, "machine.sh")) as f:
+            if any(line not in out for line in re.findall(r"^\w+_sum=.*$", f.read(), re.M)):
+                raise Failed(f"the files in {self.o.source} are not those of this start: first.sh --files makes them anew")
 
     def read(self):
-        url = self.server.url
-        code, out = self.console.run(f"mkdir -p /tmp/first; n=0; until wget -q -O /tmp/first/machine.sh {url}/machine.sh; do n=$((n+1)); "
-                                     "[ $n != 40 ] || break; sleep 3; done; [ $n != 40 ]", 400 * self.o.slow)
-        if code:
-            _, out = self.console.run("ip addr; ip route; dmesg | grep -i 'link is\\|tg3\\|bnx2x\\|eth' | tail -n 30", 60 * self.o.slow)
-            raise Failed(f"petitboot's Linux does not reach this Mac on {url.split('/')[2]}: no cable, no address or a closed port\n{out}")
+        self.reach()
         self.part("read", 900)
         path = os.path.join(self.o.machine, "s822.fdt")
         if os.path.exists(path):
@@ -439,7 +501,15 @@ class First:
                 raise Failed(f"this machine does not run OPAL: {m['compatible']!r}")
 
     def start(self):
-        self.part("load", 900)
+        folder = ""
+        if self.o.source:
+            found = None
+            try:
+                found = re.search(r"^first= disk (\S+)$", self.part(f"disk {self.o.source}", 60), re.M)
+            except Failed:
+                pass                                        # it is said; the network is the other way
+            folder = found[1] if found else ""
+        self.part(f"load {folder}", 900)
         self.where = "on"
         say("kexec: the layer and the kernel take over")
         self.console.type("\x15kexec -e -f\r")
@@ -501,7 +571,12 @@ class First:
         self.checks()
 
     def finish(self, went):
-        """Brings the machine to its end state and says it. After the kexec, and when it is not known what runs, that is off."""
+        """Brings the machine to its end state and says it. After the kexec, and when it is not known what runs, that is off, unless
+        the system came to its shell and is to stay."""
+        if went and self.o.stay and not self.o.only_read:
+            say("the system is at its shell and stays, as asked; first.sh --only-off switches the machine off")
+            self.guard.arm(False)
+            return True
         if self.where == "untouched":
             say("the machine is as it was found")
             return True
@@ -522,7 +597,8 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("ipmi", "serve", "www", "record", "machine", "checks"):
         parser.add_argument(f"--{name}", required=True)
-    for name in ("restart", "only-read", "only-off"):
+    parser.add_argument("--from", dest="source", default="")
+    for name in ("restart", "only-read", "only-off", "stay"):
         parser.add_argument(f"--{name}", action="store_true")
     parser.add_argument("--power-on", type=float, default=2700)
     parser.add_argument("--slow", type=float, default=1)

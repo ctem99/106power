@@ -10,11 +10,17 @@
 #
 # Usage: src/p7-first/first.sh [option ...]
 #   --only-read           ends in petitboot after the reading, and switches the machine off
-#   --only-off            switches the machine off, nothing else
-#   --restart             a running machine is switched off first. Without it a machine that is on is left alone unless petitboot shows
+#   --only-off            switches the machine off at once, nothing else
+#   --restart             a running system is asked to shut down first, by the service processor's soft power-off, and is given 10 minutes.
+#                         Without it a machine that is on is left alone unless petitboot shows
+#   --stay                the machine stays at the shell at the end, when all went well
+#   --files <folder>      no start: writes the files of one into the folder, for the machine's own disk
+#   --from <path>         that folder on the Linux at SCSI 0:2:2, which petitboot mounts read-only; the files are taken from there when
+#                         their sums are those of this start, else from this Mac
+#   --set text|card|whole the drivers: text has none for a screen, card has the Radeon R7 430's (default), whole all of drivers.sh
 #   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-outside-programs)
-#   --drivers <mkext>     another driver package than that of parts.sh, e.g. the whole one of src/p20-xnu/drivers.sh
-#   --disk <image>        another memory disk than that of parts.sh
+#   --drivers <mkext>     another driver package than that of parts.sh
+#   --disk <image>        another memory disk than that of parts.sh; none: no memory disk, the root is where --args says
 #   --checks <file>       another list than checks.tsv
 #   --args "<boot-args>"  other ones than "rd=md0 -v -s serial=2 panic_restart=0"
 #   --serve <address[:port]>  this Mac's address as the machine sees it (without it: that of the default route's port, a free port)
@@ -37,16 +43,18 @@ fail() { echo "first: $*" >&2; exit 2; }
 
 ipmi=$root/tools/s822-access/ipmi
 own=1 kernel=${P20_KERNEL:-$main/work/p20-xnu/kernel-outside-programs}
-drivers='' disk='' checks=$here/checks.tsv bootargs='rd=md0 -v -s serial=2 panic_restart=0' serve='' record='' pass=() off=''
+set=card files='' drivers='' disk='' checks=$here/checks.tsv bootargs='rd=md0 -v -s serial=2 panic_restart=0' serve='' record='' pass=() off=''
 command=$(printf ' %q' "$0" "$@")
 while [ $# -gt 0 ]; do
   case $1 in
-    --only-read | --restart) pass+=("$1"); shift; continue ;;
+    --only-read | --restart | --stay) pass+=("$1"); shift; continue ;;
     --only-off) off=1; pass+=("$1"); shift; continue ;;
-    --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow) [ $# -ge 2 ] || usage ;;
+    --files | --from | --set | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow) [ $# -ge 2 ] || usage ;;
     *) usage ;;
   esac
   case $1 in
+    --files) files=$2 ;;
+    --set) set=$2 ;;
     --kernel) kernel=$2 ;;
     --drivers) drivers=$2 ;;
     --disk) disk=$2 ;;
@@ -59,6 +67,7 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
+case $set in text | card | whole) ;; *) usage ;; esac
 case $bootargs in *[\'\"\\\$\`]*) fail 'the boot-args have quotation marks or signs of the shell' ;; esac
 [ -x "$ipmi" ] || fail "cannot run $ipmi"
 command -v ipmitool > /dev/null || fail 'ipmitool is not there (brew install ipmitool)'
@@ -86,13 +95,14 @@ trap end EXIT
 if [ -z "$off" ]; then
   mach=$kernel/xnu-1504.15.3.obj/RELEASE_PPC/mach_kernel
   if [ -z "$drivers" ] || [ -z "$disk" ]; then
-    parts=$("$here/parts.sh" "$kernel") || fail 'drivers and memory disk are not made'
+    parts=$("$here/parts.sh" "$kernel" "$set") || fail 'drivers and memory disk are not made'
     drivers=${drivers:-$(sed -n 1p <<< "$parts")} disk=${disk:-$(sed -n 2p <<< "$parts")}
   fi
-  for f in "$mach" "$drivers" "$disk" "$checks"; do [ -s "$f" ] || fail "cannot read $f"; done
+  for f in "$mach" "$drivers" "$disk" "$checks"; do [ "$f" = none ] || [ -s "$f" ] || fail "cannot read $f"; done
+  memory=(--disk "$disk"); [ "$disk" != none ] || memory=()
   layer=$("$root/src/p36-leopard/layer.sh" "$record/layer.txt") || fail "the firmware layer does not build: $record/layer.txt"
   ln "$layer" "$www/layer.elf" 2> /dev/null || cp "$layer" "$www/layer.elf"
-  python3 -I "$root/src/p6-firmware/bundle.py" -o "$www/bundle" --drivers "$drivers" --disk "$disk" "$mach" > "$record/bundle.txt" || fail "no bundle: $record/bundle.txt"
+  python3 -I "$root/src/p6-firmware/bundle.py" -o "$www/bundle" --drivers "$drivers" ${memory[@]+"${memory[@]}"} "$mach" > "$record/bundle.txt" || fail "no bundle: $record/bundle.txt"
   {
     for name in layer bundle; do
       f=$www/$name; [ $name = bundle ] || f=$f.elf
@@ -101,8 +111,15 @@ if [ -z "$off" ]; then
     echo "words='$bootargs'"
     cat "$here/machine.sh"
   } > "$www/machine.sh"
-  shasum -a 256 "$mach" "$drivers" "$disk" "$layer" "$www/bundle" "$here"/*.* > "$record/sha256.txt"
+  shasum -a 256 "$mach" "$drivers" ${memory[1]+"${memory[1]}"} "$layer" "$www/bundle" "$here"/*.* > "$record/sha256.txt"
   git -C "$root" log -1 --format='commit %h' >> "$record/sha256.txt"
+  if [ -n "$files" ]; then
+    mkdir -p "$files"
+    { echo 'url='; cat "$www/machine.sh"; } > "$files/machine.sh"
+    cp "$www/layer.elf" "$www/bundle" "$files/"
+    echo "files of one start: $files (layer.elf, bundle, machine.sh)"
+    exit 0
+  fi
 fi
 if [ -z "$serve" ]; then
   port=$(route -n get default | awk '$1 == "interface:" { print $2 }')

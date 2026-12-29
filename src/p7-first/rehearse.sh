@@ -2,7 +2,10 @@
 # P7: the rehearsal of first.sh on this Mac: the same command against bench.py, a powernv8 of QEMU behind a service processor that the
 # same ipmitool switches and whose console it carries. Its firmware starts petitboot's own Linux (op-build v2.7); it has a network card in
 # QEMU's own network, where this Mac is 10.0.2.2, and no disk.
-# Usage: src/p7-first/rehearse.sh [-p <processors>] [-m <memory>] [-q "<QEMU arguments>"] [-b "<options of bench.py>"] [-- <option of first.sh> ...]
+# Usage: src/p7-first/rehearse.sh [-s] [-p <processors>] [-m <memory>] [-q "<QEMU arguments>"] [-b "<options of bench.py>"] [-- <option of first.sh> ...]
+#   -s  a machine laid out as an S822: four chips with five cores, a switch with a disk controller and a card of four network ports, a
+#       Radeon R7 430, a switch with an xHCI and two empty ports, a display behind a bridge to PCI. The disk has a menu whose default
+#       entry petitboot starts by itself when nothing stops it, and is compared at the end: nothing may have been written to it
 #   -p  QEMU's -smp (10,sockets=1,cores=10,threads=1)     -m  its -m (8G)
 #   REHEARSE_LID=<file>    another skiboot         REHEARSE_IMAGE=<file>  another petitboot
 #   REHEARSE_QEMU=<file>   another QEMU than the project's fork
@@ -13,9 +16,10 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
-smp=10,sockets=1,cores=10,threads=1 memory=8G more=() options=()
-while getopts p:m:q:b: o; do
+smp=10,sockets=1,cores=10,threads=1 memory=8G more=() options=() like=''
+while getopts sp:m:q:b: o; do
   case $o in
+    s) like=1 smp=20,sockets=4,cores=5,threads=1 ;;
     p) smp=$OPTARG ;;
     m) memory=$OPTARG ;;
     q) read -ra more <<< "$OPTARG" ;;
@@ -53,14 +57,40 @@ end() {
 }
 trap end EXIT
 trap 'exit 1' INT TERM
+cards=(-device e1000e,netdev=lan,bus=pcie.1,addr=0 -netdev user,id=lan)
+if [ -n "$like" ]; then
+  mkdir "$tmp/files"
+  ln "$image" "$tmp/files/other-system" 2> /dev/null || cp "$image" "$tmp/files/other-system"
+  printf 'set default=0\nset timeout=1\nmenuentry "Another system" {\n  linux /other-system console=hvc0 another=system\n}\n' > "$tmp/files/grub.cfg"
+  "$brew/opt/e2fsprogs/sbin/mke2fs" -q -t ext4 -L OTHER -E root_owner=0:0 -d "$tmp/files" "$tmp/disk.img" 128m
+  before=$(shasum -a 256 < "$tmp/disk.img")
+  rom=/Volumes/osport/resources/dumps/amd/HP-R7-430_275792.rom
+  cards=(-device x3130-upstream,id=a,bus=pcie.1,addr=0
+    -device xio3130-downstream,id=a1,bus=a,addr=1,chassis=11,slot=11
+    -device xio3130-downstream,id=a8,bus=a,addr=8,chassis=12,slot=12 -device ich9-ahci,id=sas,bus=a8,addr=0
+    -drive "file=$tmp/disk.img,format=raw,if=none,id=other" -device ide-hd,bus=sas.0,drive=other
+    -device xio3130-downstream,id=a9,bus=a,addr=9,chassis=13,slot=13
+    -device e1000e,bus=a9,addr=0.0,multifunction=on -device e1000e,bus=a9,addr=0.1 -device e1000e,bus=a9,addr=0.2
+    -device e1000e,bus=a9,addr=0.3,netdev=lan -netdev user,id=lan
+    -device "ati-r7-430,romfile=$rom,bus=pcie.3,addr=0"
+    -device x3130-upstream,id=b,bus=pcie.4,addr=0
+    -device xio3130-downstream,id=b1,bus=b,addr=1,chassis=21,slot=21 -device qemu-xhci,id=usb,bus=b1,addr=0 -device usb-kbd,bus=usb.0
+    -device xio3130-downstream,id=b9,bus=b,addr=9,chassis=22,slot=22 -device xio3130-downstream,id=b11,bus=b,addr=0x11,chassis=23,slot=23
+    -device pcie-pci-bridge,id=c,bus=pcie.6,addr=0 -device cirrus-vga,bus=c,addr=1)
+fi
 printf '#!/bin/sh\nexec ipmitool -I lanplus -C 3 -H 127.0.0.1 -p %s -U bench -P bench "$@"\n' "$port" > "$tmp/ipmi"
 chmod +x "$tmp/ipmi"
 "$python" "$here/bench.py" --port "$port" ${options[@]+"${options[@]}"} "$tmp/bench" -- "$qemu" -M powernv8 -m "$memory" -smp "$smp" \
   -bios "$lid" -kernel "$image" -append 'console=tty0 console=hvc0 quiet nowatchdog' -vga none -display none -net none -monitor none \
-  -device e1000e,netdev=lan,bus=pcie.1,addr=0 -netdev user,id=lan ${more[@]+"${more[@]}"} 2> "$tmp/python.txt" &
+  "${cards[@]}" ${more[@]+"${more[@]}"} 2> "$tmp/python.txt" &
 bench=$!
 until [ -e "$tmp/bench/ready" ]; do
   kill -0 "$bench" 2> /dev/null || { cat "$tmp/python.txt" >&2; exit 1; }
   sleep 0.2
 done
-"$here/first.sh" --ipmi "$tmp/ipmi" --serve 10.0.2.2 --slow 10 --record "$record" "$@"
+rc=0
+"$here/first.sh" --ipmi "$tmp/ipmi" --serve 10.0.2.2 --slow 10 --record "$record" "$@" || rc=$?
+if [ -n "$like" ]; then
+  [ "$(shasum -a 256 < "$tmp/disk.img")" = "$before" ] && echo 'rehearse: the disk is as it was' || { echo 'rehearse: THE DISK WAS WRITTEN TO'; rc=1; }
+fi
+exit $rc

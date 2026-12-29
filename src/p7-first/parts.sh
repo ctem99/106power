@@ -1,16 +1,19 @@
 #!/bin/bash
-# Makes what the first start (first.sh) needs beside the kernel and the firmware layer, for one kernel: its drivers without any that
-# writes to a disk, and the memory disk with the programs of checks.tsv. Both are kept in the main checkout's work/p7/ and made anew when
-# something they are made of has changed.
-# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh>
+# Makes what the first start (first.sh) needs beside the kernel and the firmware layer, for one kernel: its drivers, and the memory disk
+# with the programs of checks.tsv. Both are kept in the main checkout's work/p7/ and made anew when something they are made of has changed.
+# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh> [text | card | whole]
+#   text   the machine itself: processors, interrupts, clock, power, NVRAM, sensors, PCI. No driver of a disk, USB, network, screen or
+#          file system: the start runs from memory, and what is not there cannot write
+#   card   the same with the driver of the Radeon R7 430 and the graphics family (default)
+#   whole  all that src/p20-xnu/drivers.sh packs, for a system with a disk: disks can be written then
 # Prints two lines, the path of the driver package and that of the disk. Exits 0; 1 when a step fails, 2 on usage.
 set -euo pipefail
 
-[ $# -eq 1 ] || { sed -n 's/^# Usage: /usage: /p' "$0" >&2; exit 2; }
+[ $# -ge 1 ] && [ $# -le 2 ] || { sed -n 's/^# Usage: /usage: /p' "$0" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
-build=$1 kernel=$1/xnu-1504.15.3.obj/RELEASE_PPC/mach_kernel headers=$1/xnu-1504.15.3.obj/EXPORT_HDRS
+set=${2:-card} build=$1 kernel=$1/xnu-1504.15.3.obj/RELEASE_PPC/mach_kernel headers=$1/xnu-1504.15.3.obj/EXPORT_HDRS
 assym=$1/xnu-1504.15.3.obj/RELEASE_PPC/osfmk/RELEASE/assym.s
 first=$main/work/p6-root/root-commands.img
 work=$main/work/p7
@@ -28,13 +31,17 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-# The drivers. Left out are those of disk controllers, disks, disk images, USB, networks, displays and file systems: the start runs
-# from memory, and what is not there cannot write.
 kept=(AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVNVRAM PowerNVSensors IOPCIFamily PowerNVPCI)
+case $set in
+  text) ;;
+  card) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland) ;;
+  whole) kept=() ;;
+  *) echo "parts: no set $set" >&2; exit 2 ;;
+esac
 key=$({ shasum -a 256 < "$kernel"; cd "$root" && git ls-files -z -co --exclude-standard -- src/p17-kexts src/p4-r7430 src/p20-xnu/drivers.sh \
   src/p20-xnu/system_kext.py src/p2-kextbuild src/p6-firmware/mkext.py | sort -z | xargs -0 shasum -a 256; } | sum)
 all=$work/drivers-$key
-drivers=$all-$(cat "$here"/PowerNVLook/* "$here/parts.sh" | sum).mkext
+drivers=$all-$set-$(cat "$here"/PowerNVLook/* "$here/parts.sh" | sum).mkext
 if [ ! -s "$drivers" ]; then
   if [ ! -s "$all/drivers.mkext" ]; then
     echo "parts: building the kernel's drivers into $all, some minutes" >&2
@@ -43,10 +50,15 @@ if [ ! -s "$drivers" ]; then
   offset=$(awk '$2 == "pfHID0" { print $3 }' "$assym")
   "$root/src/p2-kextbuild/kext.sh" -a ppc64 -K "$headers" -C -Wall -C -Werror -D "PF_HID0=${offset:?}" -o "$tmp" -s "$here/PowerNVLook" \
     -p "$here/PowerNVLook/Info.plist" PowerNVLook.cpp > "$tmp/look.txt" 2>&1 || { tail -20 "$tmp/look.txt" >&2; fail 'PowerNVLook does not build'; }
-  packed=("$all/System.kext")
-  for name in "${kept[@]}"; do packed+=("$all/$name.kext"); done
+  if [ "$set" = whole ]; then
+    packed=(--from "$all/drivers.mkext")
+  else
+    packed=("$all/System.kext")
+    for name in "${kept[@]}"; do packed+=("$all/$name.kext"); done
+    packed+=("$all"/System.kext/PlugIns/*.kext)
+  fi
   python3 -I "$root/src/p6-firmware/mkext.py" -o "$tmp/drivers.mkext" --arch ppc64 "${packed[@]}" "$tmp/PowerNVLook.kext" \
-    "$all"/System.kext/PlugIns/*.kext > "$tmp/package.txt" || fail 'no driver package'
+    > "$tmp/package.txt" || fail 'no driver package'
   mv "$tmp/drivers.mkext" "$drivers"
 fi
 

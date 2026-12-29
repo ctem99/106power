@@ -1,6 +1,8 @@
 # What runs at the shell of the first start, one after another: name, seconds it may take, what its answer has to hold (a regular
 # expression over the answer and a last line "status N"; the words in braces are the machine's own figures, from its device tree and
 # from the layer's line), and the command. A check that is wanted several times stands there several times. Tabs between the four.
+# clock: first.py measures the 30 s by this Mac's clock as well. heartbeat: the service processor of an S822 expects a sign of the host every
+# 120 s (skiboot 5.4.11 hw/fsp/fsp-surveillance.c) and may restart it without one; the kernel sends it by calling OPAL_POLL_EVENTS.
 kernel	30	Darwin .*xnu-1504	/usr/bin/uname -a
 processors	30	hw\.ncpu: {threads}\n(?s:.*)hw\.physicalcpu: {cores}\n(?s:.*)hw\.logicalcpu: {threads}\n	/usr/sbin/sysctl hw.ncpu hw.activecpu hw.physicalcpu hw.logicalcpu hw.packages; /usr/sbin/sysctl hw.model hw.cputype hw.cpusubtype hw.cachelinesize hw.l1icachesize hw.l1dcachesize hw.l2cachesize hw.l3cachesize
 memory	30	hw\.memsize: {memory}\n	/usr/sbin/sysctl hw.memsize hw.pagesize vm.swapusage
@@ -8,6 +10,7 @@ timebase	30	hw\.tbfrequency: {timebase}\n	/usr/sbin/sysctl hw.tbfrequency hw.cpu
 HID0	60	look: (\d+) of \1 processors read, 1 sets of values, HID0 changed on 0\n	/usr/sbin/sysctl -n debug.look
 HID0 of the layer	60	HID0 {hid0} at entry	/usr/sbin/sysctl -n debug.look
 clock	60	status 0	/bin/sleep 30
+heartbeat	400	status 0	/bin/sleep 240
 denormal	60	(?s)\A(?!.* gives ).*status 0	/usr/local/bin/denormal
 traps dcba	30	is stepped over\nstatus 0	/usr/local/bin/traps dcba
 traps mcrxr	30	traps: mcrxr gives e, XER [0-9a-f]+\nstatus 0	/usr/local/bin/traps mcrxr
