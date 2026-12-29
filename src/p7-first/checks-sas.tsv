@@ -5,4 +5,4 @@ processors	30	hw\.ncpu: {threads}\n(?s:.*)hw\.physicalcpu: {cores}\n(?s:.*)hw\.l
 memory	30	hw\.memsize: {memory}\n	/usr/sbin/sysctl hw.memsize hw.pagesize vm.swapusage
 HID0	60	look: (\d+) of \1 processors read, 1 sets of values, HID0 changed on 0\n	/usr/sbin/sysctl -n debug.look
 volumes	60	(?s)\A(?!.*BAD).*sha256 [0-9a-f]{{64}} of the first 1048576 bytes.*status 0	/usr/local/bin/volumes
-mounted	30	dev/md0 on /	/sbin/mount
+mounted	30	(?s)\A(?!.*/dev/disk)root_device on / \(hfs, local, read-only\).*status 0	/sbin/mount
