@@ -1,0 +1,938 @@
+What a processor has and needs is a set of named properties in place of one bit, pfPower8.
+The set is a word of 64 bits, its names in ppc/properties.h: in lowGlo for assembler, in each per_proc for C.  The processor's entry in
+start.s gives the set known for its version (PVR).  Before anything of the kernel's asks for it, ppc_init takes away what the device
+tree does not grant: under /cpus/ibm,powerpc-cpu-features skiboot has a node for each feature (core/cpufeatures.c), and a property
+whose feature is not there goes.  Nothing is added.  The node is optional, and a Power Mac's tree has none: then the set stays.
+
+The instructions that are exchanged at the start go by a property, there or not there, and not by a processor.  They are exchanged
+in ppc_init, after the device tree is asked; nothing before it runs them.
+
+The first lines of the kernel name the set, and what the device tree took away.
+
+properties.c and properties.h use nothing of the kernel but its device tree calls, so that a little-endian kernel can take them.
+
+The size of the L3 is set by the start of the processor, as that of the L2 is.
+
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -29,6 +29,7 @@ osfmk/ppc/mcount.s			optional profile
+ osfmk/ppc/cpu.c 			standard
+ osfmk/ppc/cpu_table.c		standard
+ osfmk/ppc/ppc_init.c		standard
++osfmk/ppc/properties.c		standard
+ osfmk/ppc/ppc_vm_init.c		standard
+ osfmk/ppc/model_dep.c		standard
+ osfmk/ppc/locks_ppc.c			standard
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -51,6 +51,7 @@
+ #include <pexpert/pexpert.h>
+ #include <IOKit/IOInterrupts.h>
+ #include <ppc/machine_routines.h>
++#include <ppc/properties.h>
+ #include <ppc/rtclock.h>
+ 
+ /*	Per processor CPU features */
+@@ -147,7 +148,8 @@ struct procFeatures {
+ #define pmDualPLL		0x00000001
+ 	unsigned int	pfPowerTune0;		/* 0x080 */
+ 	unsigned int	pfPowerTune1;		/* 0x084 */
+-	unsigned int	rsrvd88[6];			/* 0x088 */
++	uint64_t		pfProperties;		/* 0x088 What the processor has (ppc/properties.h) */
++	unsigned int	rsrvd90[4];			/* 0x090 */
+ };
+ #pragma pack()
+ 
+@@ -269,24 +271,16 @@ struct patch_entry {
+ 	unsigned int	*addr;
+ 	unsigned int	data;
+ 	unsigned int	type;
+-	unsigned int	value;
++	uint64_t		value;				/* A processor type or a property */
+ };
+ 
+ typedef struct patch_entry patch_entry_t;
+ 
+ #define	PATCH_INVALID		0
+ #define	PATCH_PROCESSOR		1
+-#define	PATCH_FEATURE		2
++#define	PATCH_PROPERTY		2			/* For processors that have the property */
+ #define PATCH_END_OF_TABLE  3
+-
+-#define PatchExt32		0x80000000
+-#define PatchExt32b		0
+-#define PatchLwsync		0x40000000
+-#define PatchLwsyncb	1
+-#define PatchPower8		0x20000000
+-#define PatchPower8b	2
+-#define PatchByteOrders	0x10000000
+-#define PatchByteOrdersb	3
++#define	PATCH_NO_PROPERTY	4			/* For those that do not */
+ 
+ /* When an exception is taken, this info is accessed via sprg0 */
+ /* We should always have this one on a cache line boundary */
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -85,6 +85,9 @@
+ 
+ #define DECLARE(SYM,VAL) \
+ 	__asm("#DEFINITION##define\t" SYM "\t%0" : : "n" ((u_int)(VAL)))
++/* For what fills 64 bits: the other one gives a number with bit 0 of 32 set as a negative one */
++#define DECLARE64(SYM,VAL) \
++	__asm("#DEFINITION##define\t" SYM "\t%0" : : "n" ((unsigned long)(VAL)))
+ 
+ /*
+  *	What the assembler and other files take for granted; the compiler refuses the
+@@ -111,6 +114,7 @@ HOLDS(savearea_regs,	offsetof(struct savearea *, save_r0) == 0x80);
+ HOLDS(savearea_power8,	offsetof(struct savearea *, save_ppr) == 0x1E0 && offsetof(struct savearea *, save_amr) == 0x1E8 &&
+ 	offsetof(struct savearea *, save_purr) == 0x1F0);
+ HOLDS(savearea_vsr,		offsetof(struct savearea_fpu *, save_vsrvalid) == 0x7C && offsetof(struct savearea_fpu *, save_vsrlow) == 0x180);
++HOLDS(properties,		(offsetof(struct per_proc_info *, pf.pfProperties) & 7) == 0 && offsetof(struct lowglo *, lgProperties) == 0x5050);
+ HOLDS(lowglo_trace,		offsetof(struct lowglo *, lgTrcWork) == 0x5080);
+ HOLDS(lowglo_anchor,	offsetof(struct lowglo *, lgSaveanchor) == 0x5100);
+ HOLDS(lowglo_tlbie,		offsetof(struct lowglo *, lgTlbieLck) == 0x5180);
+@@ -236,6 +240,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("spcTRp", 				offsetof(struct per_proc_info *, spcTRp));
+ 	DECLARE("ruptStamp", 			offsetof(struct per_proc_info *, ruptStamp));
+ 	DECLARE("pfAvailable", 			offsetof(struct per_proc_info *, pf.Available));
++	DECLARE("pfProperties", 		offsetof(struct per_proc_info *, pf.pfProperties));
+ 	DECLARE("pfFloat",				pfFloat);
+ 	DECLARE("pfFloatb",				pfFloatb);
+ 	DECLARE("pfAltivec",			pfAltivec);
+@@ -541,22 +546,51 @@ int main(int argc, char *argv[])
+ 	DECLARE("PP_PROCESSOR_SIZE",	sizeof(((struct per_proc_info *)0)->processor));
+ 	DECLARE("PROCESSOR_SIZE",		sizeof (struct processor));
+ 
+-	DECLARE("patchAddr",			offsetof(struct patch_entry *, addr));
+-	DECLARE("patchData",			offsetof(struct patch_entry *, data));
+-	DECLARE("patchType",			offsetof(struct patch_entry *, type));
+-	DECLARE("patchValue",			offsetof(struct patch_entry *, value));
+-	DECLARE("peSize", 				sizeof(patch_entry_t));
+-	DECLARE("PATCH_PROCESSOR",		PATCH_PROCESSOR);
+-	DECLARE("PATCH_FEATURE",		PATCH_FEATURE);
+-    DECLARE("PATCH_END_OF_TABLE",   PATCH_END_OF_TABLE);
+-	DECLARE("PatchExt32",			PatchExt32);
+-	DECLARE("PatchExt32b",			PatchExt32b);
+-	DECLARE("PatchLwsync",			PatchLwsync);
+-	DECLARE("PatchLwsyncb",			PatchLwsyncb);
+-	DECLARE("PatchPower8",			PatchPower8);
+-	DECLARE("PatchPower8b",			PatchPower8b);
+-	DECLARE("PatchByteOrders",		PatchByteOrders);
+-	DECLARE("PatchByteOrdersb",		PatchByteOrdersb);
++	DECLARE64("prHypervisor",		prHypervisor);
++	DECLARE64("prHypervisorb",		prHypervisorb);
++	DECLARE64("prHashSDR1",			prHashSDR1);
++	DECLARE64("prHashSDR1b",		prHashSDR1b);
++	DECLARE64("prHashPartition",	prHashPartition);
++	DECLARE64("prHashPartitionb",	prHashPartitionb);
++	DECLARE64("prRadix",			prRadix);
++	DECLARE64("prRadixb",			prRadixb);
++	DECLARE64("prTlbieMany",		prTlbieMany);
++	DECLARE64("prTlbieManyb",		prTlbieManyb);
++	DECLARE64("prDcbz128",			prDcbz128);
++	DECLARE64("prDcbz128b",			prDcbz128b);
++	DECLARE64("prHID",				prHID);
++	DECLARE64("prHIDb",				prHIDb);
++	DECLARE64("prIOHole",			prIOHole);
++	DECLARE64("prIOHoleb",			prIOHoleb);
++	DECLARE64("prNap",				prNap);
++	DECLARE64("prNapb",				prNapb);
++	DECLARE64("prStop",				prStop);
++	DECLARE64("prStopb",			prStopb);
++	DECLARE64("prXICS",				prXICS);
++	DECLARE64("prXICSb",			prXICSb);
++	DECLARE64("prXIVE",				prXIVE);
++	DECLARE64("prXIVEb",			prXIVEb);
++	DECLARE64("prStrongOrder",		prStrongOrder);
++	DECLARE64("prStrongOrderb",		prStrongOrderb);
++	DECLARE64("prTransactions",		prTransactions);
++	DECLARE64("prTransactionsb",	prTransactionsb);
++	DECLARE64("prVSX",				prVSX);
++	DECLARE64("prVSXb",				prVSXb);
++	DECLARE64("prPrefixed",			prPrefixed);
++	DECLARE64("prPrefixedb",		prPrefixedb);
++	DECLARE64("prMMA",				prMMA);
++	DECLARE64("prMMAb",				prMMAb);
++	DECLARE64("prThreadRegs",		prThreadRegs);
++	DECLARE64("prThreadRegsb",		prThreadRegsb);
++	DECLARE64("prByteOrders",		prByteOrders);
++	DECLARE64("prByteOrdersb",		prByteOrdersb);
++	DECLARE64("prLwsync",			prLwsync);
++	DECLARE64("prLwsyncb",			prLwsyncb);
++	DECLARE64("pr32Bit",			pr32Bit);
++	DECLARE64("pr32Bitb",			pr32Bitb);
++	DECLARE64("prSet32",			prSet32);
++	DECLARE64("prSet970",			prSet970);
++	DECLARE64("prSetPower8",		prSetPower8);
+ 	DECLARE("KERN_NOT_SUPPORTED",	KERN_NOT_SUPPORTED);
+ 
+ 	DECLARE("RESET_HANDLER_REAL",	RESET_HANDLER_REAL);
+@@ -1488,6 +1522,7 @@ int main(int argc, char *argv[])
+ 
+ 	DECLARE("lgVerCode", 			offsetof(struct lowglo *, lgVerCode));
+ 	DECLARE("lgPPStart", 			offsetof(struct lowglo *, lgPPStart));
++	DECLARE("lgProperties", 		offsetof(struct lowglo *, lgProperties));
+ 	DECLARE("maxDec", 				offsetof(struct lowglo *, lgMaxDec));
+ 	DECLARE("mckFlags", 			offsetof(struct lowglo *, lgMckFlags));
+ 	DECLARE("lgPMWvaddr",			offsetof(struct lowglo *, lgPMWvaddr));
+--- a/osfmk/ppc/lowglobals.h
++++ b/osfmk/ppc/lowglobals.h
+@@ -69,7 +69,8 @@ typedef struct lowglo {
+ 	unsigned int	lgMaxDec;				/* 5040 Maximum decrementer we can set */
+ 	unsigned int	lgRsv044;				/* 5044 reserved */
+ 	uint64_t		lgPmsCtlp;				/* 5048 Pointer to power management stepper control */
+-	unsigned int	lgRsv050[12];			/* 5050 reserved */
++	uint64_t		lgProperties;			/* 5050 What the processors have (ppc/properties.h) */
++	unsigned int	lgRsv058[10];			/* 5058 reserved */
+ 	traceWork		lgTrcWork;				/* 5080 Tracing control block - trcWork */
+ 	unsigned int	lgRsv0A8[22];			/* 50A8 reserved */
+ 	struct Saveanchor	lgSaveanchor;		/* 5100 Savearea anchor - saveanchor */
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -3960,8 +3960,7 @@ EXT(maxDec):
+ EXT(pmsCtlp):
+ 			.quad	0								; 5048 Pointer to power management stepper control
+ 			
+-			.long	0								; 5050 reserved
+-			.long	0								; 5054 reserved
++			.quad	0								; 5050 What the processors have (ppc/properties.h)
+ 			.long	0								; 5058 reserved
+ 			.long	0								; 505C reserved
+ 			.long	0								; 5060 reserved
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -58,8 +58,10 @@
+ #include <ppc/rtclock.h>
+ #include <ppc/memory_handover.h>
+ #include <ppc/cpu_table.h>
++#include <ppc/lowglobals.h>
+ 
+ #include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
+ 
+ extern unsigned int mckFlags;
+ 
+@@ -98,38 +100,92 @@ int wcte = 0;				/* Non-cache gather timer disabled */
+ int debug_task;
+ 
+ patch_entry_t patch_table[] = {
+-	{&extPatch32,			0x60000000, PATCH_FEATURE,		PatchExt32},
++	{&extPatch32,			0x60000000, PATCH_PROPERTY,		pr32Bit},
+ 	{&extPatchMCK,			0x60000000, PATCH_PROCESSOR,	CPU_SUBTYPE_POWERPC_970},
+-	{&hwulckPatch_isync,	0x60000000, PATCH_FEATURE,		PatchLwsync},
+-	{&hwulckPatch_eieio,	0x7c2004ac, PATCH_FEATURE,		PatchLwsync},
+-	{&hwulckbPatch_isync,   0x60000000, PATCH_FEATURE,		PatchLwsync},
+-	{&hwulckbPatch_eieio,   0x7c2004ac, PATCH_FEATURE,		PatchLwsync},
+-	{&mulckPatch_isync,		0x60000000, PATCH_FEATURE,		PatchLwsync},
+-	{&mulckPatch_eieio,		0x7c2004ac, PATCH_FEATURE,		PatchLwsync},
+-	{&mulckePatch_isync,	0x60000000, PATCH_FEATURE,		PatchLwsync},
+-	{&mulckePatch_eieio,	0x7c2004ac, PATCH_FEATURE,		PatchLwsync},
+-	{&sulckPatch_isync,		0x60000000, PATCH_FEATURE,		PatchLwsync},
+-	{&sulckPatch_eieio,		0x7c2004ac, PATCH_FEATURE,		PatchLwsync},
+-	{&rwlesPatch_isync,		0x60000000, PATCH_FEATURE,		PatchLwsync},
+-	{&rwlesPatch_eieio,		0x7c2004ac, PATCH_FEATURE,		PatchLwsync},
+-	{&rwldPatch_isync,		0x60000000, PATCH_FEATURE,		PatchLwsync},
+-	{&rwldPatch_eieio,		0x7c2004ac, PATCH_FEATURE,		PatchLwsync},
+-	{&bcopy_nop_if_32bit,	0x60000000, PATCH_FEATURE,		PatchExt32},
+-	{&bcopy_nc_nop_if_32bit,0x60000000, PATCH_FEATURE,		PatchExt32},
+-	{&memcpy_nop_if_32bit,	0x60000000, PATCH_FEATURE,		PatchExt32},
+-	{&xsum_nop_if_32bit,	0x60000000,	PATCH_FEATURE,		PatchExt32},
+-	{&uft_nop_if_32bit,		0x60000000,	PATCH_FEATURE,		PatchExt32},
+-	{&uft_uaw_nop_if_32bit,	0x60000000,	PATCH_FEATURE,		PatchExt32},
+-	{&uft_cuttrace,			0x60000000,	PATCH_FEATURE,		PatchExt32},
+-	{&extPatchP8Entry,		0x60000000, PATCH_FEATURE, PatchPower8},
+-	{&extPatchP8Exit,		0x60000000, PATCH_FEATURE, PatchPower8},
+-	{&extPatchP8Ppr,		0x7f80e3a6, PATCH_FEATURE, PatchPower8},	/* mtspr ppr,r28 */
+-	{&extPatchP8Nap,		0x38200000, PATCH_FEATURE, PatchPower8},	/* li r1,0 */
+-	{&uft_byte_order,		0x60000000, PATCH_FEATURE, PatchByteOrders},
++	{&hwulckPatch_isync,	0x60000000, PATCH_PROPERTY,		prLwsync},
++	{&hwulckPatch_eieio,	0x7c2004ac, PATCH_PROPERTY,		prLwsync},
++	{&hwulckbPatch_isync,   0x60000000, PATCH_PROPERTY,		prLwsync},
++	{&hwulckbPatch_eieio,   0x7c2004ac, PATCH_PROPERTY,		prLwsync},
++	{&mulckPatch_isync,		0x60000000, PATCH_PROPERTY,		prLwsync},
++	{&mulckPatch_eieio,		0x7c2004ac, PATCH_PROPERTY,		prLwsync},
++	{&mulckePatch_isync,	0x60000000, PATCH_PROPERTY,		prLwsync},
++	{&mulckePatch_eieio,	0x7c2004ac, PATCH_PROPERTY,		prLwsync},
++	{&sulckPatch_isync,		0x60000000, PATCH_PROPERTY,		prLwsync},
++	{&sulckPatch_eieio,		0x7c2004ac, PATCH_PROPERTY,		prLwsync},
++	{&rwlesPatch_isync,		0x60000000, PATCH_PROPERTY,		prLwsync},
++	{&rwlesPatch_eieio,		0x7c2004ac, PATCH_PROPERTY,		prLwsync},
++	{&rwldPatch_isync,		0x60000000, PATCH_PROPERTY,		prLwsync},
++	{&rwldPatch_eieio,		0x7c2004ac, PATCH_PROPERTY,		prLwsync},
++	{&bcopy_nop_if_32bit,	0x60000000, PATCH_PROPERTY,		pr32Bit},
++	{&bcopy_nc_nop_if_32bit,0x60000000, PATCH_PROPERTY,		pr32Bit},
++	{&memcpy_nop_if_32bit,	0x60000000, PATCH_PROPERTY,		pr32Bit},
++	{&xsum_nop_if_32bit,	0x60000000,	PATCH_PROPERTY,		pr32Bit},
++	{&uft_nop_if_32bit,		0x60000000,	PATCH_PROPERTY,		pr32Bit},
++	{&uft_uaw_nop_if_32bit,	0x60000000,	PATCH_PROPERTY,		pr32Bit},
++	{&uft_cuttrace,			0x60000000,	PATCH_PROPERTY,		pr32Bit},
++	{&extPatchP8Entry,		0x60000000, PATCH_PROPERTY,		prThreadRegs},
++	{&extPatchP8Exit,		0x60000000, PATCH_PROPERTY,		prThreadRegs},
++	{&extPatchP8Ppr,		0x7f80e3a6, PATCH_PROPERTY,		prThreadRegs},	/* mtspr ppr,r28 */
++	{&extPatchP8Nap,		0x38200000, PATCH_NO_PROPERTY,	prHID},	/* li r1,0 */
++	{&uft_byte_order,		0x60000000, PATCH_PROPERTY,		prByteOrders},
+     {NULL,                  0x00000000, PATCH_END_OF_TABLE, 0}
+ 	};
+ 
+ 
++/*
++ *		What the processor has, by its version (start.s) and by the device tree, and the instructions of the kernel that depend on it.
++ *		Comes before all else: translation is off, no other processor runs, and nothing of what is exchanged has been used.
++ */
++
++static uint64_t	properties_by_version;
++static int		properties_told;						/* The device tree has a say */
++
++static void
++ppc_init_properties(boot_args *args)
++{
++	const patch_entry_t	*patch;
++	uint64_t			set;
++	boolean_t			wanted;
++
++	properties_by_version = BootProcInfo.pf.pfProperties;
++	DTInit((void *)(uintptr_t)args->deviceTreeP);
++	set = processor_properties_narrow(properties_by_version, &properties_told);
++	BootProcInfo.pf.pfProperties = lowGlo.lgProperties = set;
++
++	if (!(set & (prNap | prHID))) {						/* Nothing to nap with */
++		BootProcInfo.pf.Available &= ~pfCanNap;
++		__asm__ volatile("mtsprg 2,%0" : : "r" (BootProcInfo.pf.Available));	/* Set live value */
++	}
++
++	for (patch = patch_table; patch->type != PATCH_END_OF_TABLE; patch++) {
++		switch (patch->type) {
++			case PATCH_PROCESSOR:	wanted = patch->value == BootProcInfo.pf.rptdProc; break;
++			case PATCH_PROPERTY:	wanted = (set & patch->value) != 0; break;
++			case PATCH_NO_PROPERTY:	wanted = (set & patch->value) == 0; break;
++			default:				wanted = FALSE;
++		}
++		if (!wanted)
++			continue;
++		*(volatile unsigned int *)patch->addr = patch->data;
++		__asm__ volatile("dcbf 0,%0; sync; icbi 0,%0; isync; sync" : : "r" (patch->addr) : "memory");
++	}
++}
++
++/* The names of a set, in one line */
++static void
++ppc_init_names(const char *what, uint64_t set)
++{
++	const char		*name;
++	uint64_t		property;
++	unsigned int	n;
++
++	printf("%s:", what);
++	for (n = 0; (name = processor_property_name(n, &property)) != NULL; n++)
++		if (set & property)
++			printf(" %s", name);
++	printf("\n");
++}
++
+ /*
+  * Forward definition
+  */
+@@ -153,12 +209,15 @@ ppc_init_report(void)
+ 	uint64_t			msr, pir;
+ 
+ 	__asm__ volatile("mfmsr %0" : "=r" (msr));
+-	if(BootProcInfo.pf.Available & pfPower8) __asm__ volatile("mfspr %0,1023" : "=r" (pir));
++	if(BootProcInfo.pf.pfProperties & prHypervisor) __asm__ volatile("mfspr %0,1023" : "=r" (pir));
+ 	else pir = cpu_tree_running();						/* A Power Mac's device tree names no PIR */
+ 
+ 	printf_init();										/* printf writes to bsd's message buffer too */
+ 	printf("Processor version %08X, thread 0x%llX, MSR %016llX, stack at %p\n",
+ 		mfpvr(), pir, msr, __builtin_frame_address(0));
++	ppc_init_names(properties_told ? "Properties by version and device tree" : "Properties by version", BootProcInfo.pf.pfProperties);
++	if(properties_by_version != BootProcInfo.pf.pfProperties)
++		ppc_init_names("Not in the device tree", properties_by_version & ~BootProcInfo.pf.pfProperties);
+ 
+ 	if(!memory_handover(&banks, &in_use))
+ 		panic("ppc_init: no memory banks from the loader\n");
+@@ -186,6 +245,8 @@ ppc_init(
+ 	uint64_t 			scdata;
+ 
+ 
++	ppc_init_properties(args);							/* What the processor has, before anything asks for it */
++
+ 	/*
+ 	 * Setup per_proc info for first cpu.
+ 	 */
+@@ -292,7 +353,7 @@ ppc_init(
+ 
+ 	ppc_vm_init(xmaxmem, args);
+ 	
+-	if((BootProcInfo.pf.Available & (pf64Bit | pfPower8)) == pf64Bit) {			/* Are we on a 64-bit machine */
++	if((BootProcInfo.pf.Available & pf64Bit) && (BootProcInfo.pf.pfProperties & prHID)) {	/* Are we on a 64-bit machine whose SCOMs and HIDs are ours */
+ 		
+ 		if(!wcte) {
+ 			(void)ml_scom_read(GUSModeReg << 8, &scdata);	/* Get GUS mode register */
+@@ -326,7 +387,7 @@ ppc_init_cpu(
+ 
+ 	proc_info->cpu_flags &= ~SleepState;
+ 
+-	if((BootProcInfo.pf.Available & (pf64Bit | pfPower8)) == pf64Bit && !wcte) {	/* Should we disable the store gather timer? */
++	if((BootProcInfo.pf.Available & pf64Bit) && (BootProcInfo.pf.pfProperties & prHID) && !wcte) {	/* Should we disable the store gather timer? */
+ 		(void)ml_scom_read(GUSModeReg << 8, &scdata);	/* Get GUS mode register */
+ 		scdata = scdata | GUSMstgttoff;					/* Disable the NCU store gather timer */
+ 		(void)ml_scom_write(GUSModeReg << 8, scdata);	/* Get GUS mode register */
+new file mode 100644
+--- /dev/null
++++ b/osfmk/ppc/properties.c
+@@ -0,0 +1,105 @@
++/*
++ * The properties of the processor (ppc/properties.h): their names, and those that the device tree does not grant.
++ */
++
++#include <stdint.h>
++#include <string.h>
++#include <pexpert/device_tree.h>
++#include <ppc/properties.h>
++
++static const struct {
++	uint64_t	property;
++	const char	*name;
++} names[] = {
++	{ prHypervisor,		"opal" },
++	{ prHashSDR1,		"hash-by-sdr1" },
++	{ prHashPartition,	"hash-by-partition-table" },
++	{ prRadix,			"radix" },
++	{ prTlbieMany,		"many-tlbie" },
++	{ prDcbz128,		"dcbz-128" },
++	{ prHID,			"hid" },
++	{ prIOHole,			"io-hole" },
++	{ prNap,			"nap" },
++	{ prStop,			"stop" },
++	{ prXICS,			"xics" },
++	{ prXIVE,			"xive" },
++	{ prStrongOrder,	"strong-order" },
++	{ prTransactions,	"transactions" },
++	{ prVSX,			"vsx" },
++	{ prPrefixed,		"prefixed" },
++	{ prMMA,			"mma" },
++	{ prThreadRegs,		"thread-registers" },
++	{ prByteOrders,		"byte-orders" },
++	{ prLwsync,			"lwsync" },
++	{ pr32Bit,			"32-bit" }
++};
++
++/*
++ * The features a property rests on, by the names of skiboot (core/cpufeatures.c, cpu_features_table).  A property that rests on several
++ * needs all of them; one that is not here has no name in the node, and stays.
++ */
++static const struct {
++	uint64_t	property;
++	const char	*feature;
++} features[] = {
++	{ prHypervisor,		"hypervisor" },
++	{ prHashSDR1,		"mmu-hash" },
++	{ prHashPartition,	"mmu-hash-v3" },
++	{ prRadix,			"mmu-radix" },
++	{ prNap,			"idle-nap" },
++	{ prStop,			"idle-stop" },
++	{ prXIVE,			"hypervisor-virtualization-interrupt" },
++	{ prStrongOrder,	"strong-access-ordering" },
++	{ prTransactions,	"transactional-memory" },
++	{ prVSX,			"vector-scalar" },
++	{ prPrefixed,		"prefix-instructions" },
++	{ prMMA,			"matrix-multiply-accumulate" },
++	{ prThreadRegs,		"program-priority-register" },
++	{ prThreadRegs,		"processor-utilization-of-resources-register" },
++	{ prThreadRegs,		"virtual-page-class-key-protection" },
++	{ prByteOrders,		"little-endian" }
++};
++
++#define COUNT(table)	(sizeof (table) / sizeof (table)[0])
++
++/* Enters a node of the features into the set of those found, a bit for each line of the table */
++static int
++feature_found(DTEntry node, void *with)
++{
++	uint32_t		*found = with;
++	char			*name;
++	unsigned int	size, i;
++
++	if (DTGetProperty(node, "name", (void **)&name, &size) != kSuccess)
++		return kSuccess;
++	for (i = 0; i < COUNT(features); i++)
++		if (size >= strlen(features[i].feature) && strncmp(name, features[i].feature, size) == 0)
++			*found |= 1U << i;
++	return kSuccess;
++}
++
++uint64_t
++processor_properties_narrow(uint64_t set, int *told)
++{
++	DTEntry			node;
++	uint32_t		found = 0;
++	unsigned int	i;
++
++	*told = DTLookupEntry(NULL, "/cpus/ibm,powerpc-cpu-features", &node) == kSuccess;
++	if (!*told)
++		return set;
++	(void)DTEachChild(node, feature_found, &found);
++	for (i = 0; i < COUNT(features); i++)
++		if (!(found & 1U << i))
++			set &= ~features[i].property;
++	return set;
++}
++
++const char *
++processor_property_name(unsigned int n, uint64_t *property)
++{
++	if (n >= COUNT(names))
++		return NULL;
++	*property = names[n].property;
++	return names[n].name;
++}
+new file mode 100644
+--- /dev/null
++++ b/osfmk/ppc/properties.h
+@@ -0,0 +1,78 @@
++/*
++ * What a processor has and what it needs of the kernel: a set of properties, each named for what it changes, in a word of 64 bits.
++ *
++ * The entry of a processor in processor_types (start.s) gives the set known for its version.  Where the device tree has
++ * /cpus/ibm,powerpc-cpu-features, a property that the node does not name is taken away (processor_properties_narrow); none is
++ * ever added.  The set is the same for all processors.  Assembler reads it at lgProperties(0), with translation on or off, C in
++ * pf.pfProperties of a per_proc.
++ *
++ * The assembler has the names from genassym.c.
++ *
++ * This header and properties.c are free of the kernel's other headers, so that a kernel of another byte order can take them.
++ */
++
++#ifndef _PPC_PROPERTIES_H_
++#define _PPC_PROPERTIES_H_
++
++/* The name with a b is the bit's number in the low word, for rlwinm and mtcrf; bits 4 to 7 go together into CR1 (mtcrf 0x40) */
++
++#define prHypervisor		0x80000000ULL		/* The kernel has the hypervisor state, and OPAL below it, whose tree names each thread */
++#define prHypervisorb		0
++#define prHashSDR1			0x40000000ULL		/* The hash table is found by SDR1 */
++#define prHashSDR1b			1
++#define prHashPartition		0x20000000ULL		/* The hash table is found by the partition table */
++#define prHashPartitionb	2
++#define prRadix				0x10000000ULL		/* Radix trees */
++#define prRadixb			3
++#define prTlbieMany			0x08000000ULL		/* Any number of processors do a tlbie at a time, without a lock; it names the partition */
++#define prTlbieManyb		4
++#define prDcbz128			0x04000000ULL		/* dcbz clears 128 bytes only, no HID5 makes it 32 */
++#define prDcbz128b			5
++#define prHID				0x02000000ULL		/* HID0 to HID5 and the SCOM registers are the kernel's: power saving, caches, errors */
++#define prHIDb				6
++#define prIOHole			0x01000000ULL		/* Devices are at 2 to 4 GiB, reached without the caches by HID4; else they are what is in
++											   no bank of memory, reached by lwzcix and its like */
++#define prIOHoleb			7
++#define prNap				0x00800000ULL		/* The nap instruction */
++#define prNapb				8
++#define prStop				0x00400000ULL		/* The stop instruction */
++#define prStopb				9
++#define prXICS				0x00200000ULL		/* An XICS presenter with registers; OPAL's emulation of one is none */
++#define prXICSb				10
++#define prXIVE				0x00100000ULL		/* XIVE */
++#define prXIVEb				11
++#define prStrongOrder		0x00080000ULL		/* Pages of strong access order */
++#define prStrongOrderb		12
++#define prTransactions		0x00040000ULL		/* Transactional memory */
++#define prTransactionsb		13
++#define prVSX				0x00020000ULL		/* VSX */
++#define prVSXb				14
++#define prPrefixed			0x00010000ULL		/* Instructions of 8 bytes */
++#define prPrefixedb			15
++#define prMMA				0x00008000ULL		/* The accumulators of the matrix instructions */
++#define prMMAb				16
++#define prThreadRegs		0x00004000ULL		/* PPR, PURR and AMR: a thread's priority, its share of the core and its storage keys */
++#define prThreadRegsb		17
++#define prByteOrders		0x00002000ULL		/* MSR[LE]: a program runs big-endian or little-endian */
++#define prByteOrdersb		18
++#define prLwsync			0x00001000ULL		/* lwsync orders what a lock needs */
++#define prLwsyncb			19
++#define pr32Bit				0x00000800ULL		/* A processor of 32 bits */
++#define pr32Bitb			20
++
++/* The sets known by version */
++
++#define prSet32				(prHashSDR1 | prHID | pr32Bit)
++#define prSet970			(prHashSDR1 | prHID | prIOHole | prLwsync)
++#define prSetPower8			(prHypervisor | prHashSDR1 | prTlbieMany | prDcbz128 | prNap | prXICS | prStrongOrder | prTransactions \
++							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
++
++#include <stdint.h>
++
++/* What is left of a set after the device tree, and in *told whether the tree has the node.  DTInit comes first; needs no memory */
++uint64_t	processor_properties_narrow(uint64_t set, int *told);
++
++/* The short name of the n-th property, from 0, and the property itself; NULL past the last */
++const char	*processor_property_name(unsigned int n, uint64_t *property);
++
++#endif /* _PPC_PROPERTIES_H_ */
+--- a/osfmk/ppc/start.s
++++ b/osfmk/ppc/start.s
+@@ -51,16 +51,16 @@
+ #define ptFeatures	8
+ #define ptCPUCap	12
+ #define ptPwrModes	16
+-#define ptPatch		20
+-#define ptInitRout	24							/* a pointer, 8 bytes */
+-#define ptRptdProc	32
+-#define ptLineSize	36
+-#define ptl1iSize	40
+-#define ptl1dSize	44
+-#define ptPTEG		48
+-#define ptMaxVAddr	52
+-#define ptMaxPAddr	56
+-#define ptSize		60
++#define ptProperties	20						/* 8 bytes */
++#define ptInitRout	28							/* a pointer, 8 bytes */
++#define ptRptdProc	36
++#define ptLineSize	40
++#define ptl1iSize	44
++#define ptl1dSize	48
++#define ptPTEG		52
++#define ptMaxVAddr	56
++#define ptMaxPAddr	60
++#define ptSize		64
+ 
+ 
+ ; We use cr2 for flags:
+@@ -207,11 +207,12 @@ donePVR:	ld		r20,ptInitRout(r26)					; Grab the special init routine
+ 			mtlr	r20									; Setup to call the init
+ 
+ ;
+-;			POWER8: external interruptions put the address and MSR they came from into HSRR0 and HSRR1 while LPCR[LPES] is 0, as
+-;			firmware leaves it. We read SRR0 and SRR1. Each processor that starts or wakes passes here and has its own LPCR.
++;			With a hypervisor state external interruptions put the address and MSR they came from into HSRR0 and HSRR1 while
++;			LPCR[LPES] is 0, as firmware leaves it. We read SRR0 and SRR1. Each processor that starts or wakes passes here and has
++;			its own LPCR.
+ ;
+-			lwz		r9,ptFeatures(r26)					; Get the features of this processor
+-			rlwinm.	r9,r9,0,pfPower8b,pfPower8b			; Is it a POWER8?
++			ld		r9,ptProperties(r26)				; Get what this processor has
++			rlwinm.	r9,r9,0,prHypervisorb,prHypervisorb	; Is it one with an LPCR, and that ours?
+ 			beq		noLPES								; No, there is no such register...
+ 			mfspr	r9,lpcr								; Get the LPCR
+ 			ori		r9,r9,8								; Set LPES, bit 60
+@@ -256,38 +257,10 @@ noLPES:
+ 			lwz		r13,ptMaxPAddr(r26)					; Get max physical address
+ 			stw		r13,pfMaxPAddr(r30)					; Save it
+ 
+-            
+-;           Go through the patch table, changing performance sensitive kernel routines based on the
+-;           processor type or other things.
+-
+-			lis		r11,hi16(EXT(patch_table))
+-			ori		r11,r11,lo16(EXT(patch_table))
+-			lwz		r19,ptPatch(r26)					; Get ptPatch field
+-patch_loop:
+-			lwz		r16,patchType(r11)					; Load the patch type
+-			lwz		r15,patchValue(r11)					; Load the patch value
+-			cmplwi	cr1,r16,PATCH_FEATURE				; Is it a patch feature entry
+-            cmplwi  cr7,r16,PATCH_END_OF_TABLE          ; end of table?
+-			and.	r14,r15,r19							; Is it set in the patch feature
+-			crandc	cr0_eq,cr1_eq,cr0_eq				; Do we have a match
+-            beq     cr7,doOurInit                       ; end of table, Go do processor specific initialization
+-			beq		patch_apply							; proc feature matches, so patch memory
+-			cmplwi	cr1,r16,PATCH_PROCESSOR				; Is it a patch processor entry
+-			cmplw	cr0,r15,r18							; Check matching processor
+-			crand	cr0_eq,cr1_eq,cr0_eq				; Do we have a match
+-			bne		patch_skip							; No, skip patch memory
+-patch_apply:
+-			ld		r13,patchAddr(r11)					; Load the address to patch
+-			lwz		r14,patchData(r11)					; Load the patch data
+-			stw		r14,0(r13)							; Patch the location
+-			dcbf	0,r13								; Flush the old one
+-			sync										; Make sure we see it all
+-			icbi	0,r13								; Flush the i-cache
+-			isync										; Hang out
+-			sync										; Hang out some more...
+-patch_skip:
+-			addi	r11,r11,peSize						; Point to the next patch entry
+-			b       patch_loop							; handle next
++			ld		r13,ptProperties(r26)				; Get what it has, by its version
++			std		r13,pfProperties(r30)				; Save it, ppc_init asks the device tree and exchanges instructions
++			std		r13,lgProperties(0)					; For the assembler
++			b		doOurInit							; Go do processor specific initialization
+ 
+ 
+ ;           Additional processors join here after skipping above code.
+@@ -339,8 +312,9 @@ doOurInit:	mr.		r20,r20								; See if initialization routine
+ 			b		startcommon							; Go join up the common start routine
+ 			
+ start64:	lis		r5,hi16(startcommon)				; Get top of address of continue point
+-			rlwinm.	r0,r17,0,pfPower8b,pfPower8b		; Is this a POWER8?
++			ld		r0,lgProperties(0)					; Get what the processor has
+ 			mfspr	r6,hid0								; Get the HID0
++			rlwinm.	r0,r0,0,prHIDb,prHIDb				; Is that register ours?
+ 			ori		r5,r5,lo16(startcommon)				; Get low of address of continue point
+ 			lis		r9,hi16(MASK(MSR_HV)|MASK(MSR_SF))	; ?
+ 			lis		r20,hi16(dozem|napm|sleepm)			; Get mask of power saving features	
+@@ -350,7 +324,7 @@ start64:	lis		r5,hi16(startcommon)				; Get top of address of continue point
+ 			sldi	r20,r20,32							; Slide power stuff into position
+ 			or		r9,r9,r7							; Form initial MSR
+ 			andc	r6,r6,r20							; Remove any vestiges of sleep
+-			bne--	st64NoHID							; POWER8: 8 to 10 are reserved there, firmware has the attn bit, 31, off
++			beq--	st64NoHID							; No: POWER8 has 8 to 10 reserved, firmware has the attn bit, 31, off
+ 			isync
+ 			mtspr	hid0,r6								; Set the insominac HID0
+ 			mfspr	r6,hid0								; Get it
+@@ -469,8 +443,9 @@ noFloat:	rlwinm.	r0,r17,0,pfAltivecb,pfAltivecb		; See if there is Altivec
+ 			mtmsr	r0
+ 			isync
+ 
+-noVector:	rlwinm.	r0,r17,0,pfPower8b,pfPower8b		; Has it storage keys and are we their master?
+-			beq-	noKeys								; Only a POWER8...
++noVector:	ld		r0,lgProperties(0)					; Get what the processor has
++			rlwinm.	r0,r0,0,prThreadRegsb,prThreadRegsb	; Has it storage keys and are we their master?
++			beq-	noKeys								; No...
+ 
+ 			li		r0,0								; Every key is open...
+ 			mtspr	amr,r0								; ...to loads and stores, whatever ran here before us
+@@ -950,6 +925,7 @@ inin970ki:	icbi	0,r11								; Kill I$
+ ;
+ 
+ initPower8:
++			lis		r20,hi16(8*1024*1024)				; The core's own part of the L3
+ 			li		r0,HFSCR_ALL						; Every facility...
+ 			li		r11,0								; None...
+ 			mtspr	hfscr,r0							; ...as far as the hypervisor is asked
+@@ -962,8 +938,10 @@ initPower8:
+ 
+ 			bflr	firstBoot							; HIDs are not ours, so a wakeup or second processor has nothing to restore
+ 
+-			lis		r20,8								; Set up for 512K L2
+ 			lis		r0,0x8000							; Synthesize a "valid" but non-existant L2CR
++			stw		r0,pfl3cr(r30)						; So with the L3: it is on, and has no register that says so
++			stw		r20,pfl3Size(r30)					; Set the L3 size
++			lis		r20,8								; Set up for 512K L2
+ 			stw		r0,pfl2crOriginal(r30)				; Set a dummy L2CR
+ 			stw		r0,pfl2cr(r30)						; Set a dummy L2CR
+ 			stw		r20,pfl2Size(r30)					; Set the L2 size
+@@ -1008,7 +986,7 @@ bootStacks:
+ ;	.long	ptFeatures		- Available features
+ ;	.long	ptCPUCap		- Default value for _cpu_capabilities
+ ;	.long	ptPwrModes		- Available power management features
+-;	.long	ptPatch			- Patch features
++;	.quad	ptProperties	- What it has and needs (ppc/properties.h)
+ ;	.quad	ptInitRout		- Initilization routine.  Can modify any of the other attributes.
+ ;	.long	ptRptdProc		- Processor type reported
+ ;	.long	ptLineSize		- Level 1 cache line size
+@@ -1033,7 +1011,7 @@ processor_types:
+ 			.long   pfFloat | pfCanSleep | pfCanNap | pfCanDoze | pf32Byte | pfL2
+ 			.long   kCache32 | kHasGraphicsOps | kHasStfiwx
+ 			.long   0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long   init750CX
+ 			.long   CPU_SUBTYPE_POWERPC_750
+ 			.long   32
+@@ -1052,7 +1030,7 @@ processor_types:
+ 			.long	pfFloat | pfCanSleep | pfCanNap | pfCanDoze | pf32Byte | pfL2
+ 			.long   kCache32 | kHasGraphicsOps | kHasStfiwx
+ 			.long   0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init750
+ 			.long	CPU_SUBTYPE_POWERPC_750
+ 			.long	32
+@@ -1071,7 +1049,7 @@ processor_types:
+ 			.long   pfFloat | pfCanSleep | pfCanNap | pfCanDoze | pfSlowNap | pfNoMuMMCK | pf32Byte | pfL2
+ 			.long   kCache32 | kHasGraphicsOps | kHasStfiwx
+ 			.long   pmDualPLL
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long   init750FX
+ 			.long   CPU_SUBTYPE_POWERPC_750
+ 			.long   32
+@@ -1090,7 +1068,7 @@ processor_types:
+ 			.long   pfFloat | pfCanSleep | pfCanNap | pfCanDoze | pfSlowNap | pfNoMuMMCK | pf32Byte | pfL2
+ 			.long   kCache32 | kHasGraphicsOps | kHasStfiwx
+ 			.long   pmDualPLL | pmDPLLVmin
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long   init750FXV2
+ 			.long   CPU_SUBTYPE_POWERPC_750
+ 			.long   32
+@@ -1109,7 +1087,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pfCanDoze | pf32Byte | pfL1fa | pfL2 | pfL2fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init7400v2_7
+ 			.long	CPU_SUBTYPE_POWERPC_7400
+ 			.long	32
+@@ -1128,7 +1106,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pfCanDoze | pf32Byte | pfL1fa | pfL2 | pfL2fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init7400
+ 			.long	CPU_SUBTYPE_POWERPC_7400
+ 			.long	32
+@@ -1147,7 +1125,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pfCanDoze | pf32Byte | pfL1fa | pfL2 | pfL2fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init7410
+ 			.long	CPU_SUBTYPE_POWERPC_7400
+ 			.long	32
+@@ -1166,7 +1144,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pfCanDoze | pf32Byte | pfL1fa | pfL2 | pfL2fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init7410
+ 			.long	CPU_SUBTYPE_POWERPC_7400
+ 			.long	32
+@@ -1185,7 +1163,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfNoMSRir | pfNoL2PFNap | pfLClck | pf32Byte | pfL2 | pfL2fa | pfL2i | pfL3 | pfL3fa  | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init7450
+ 			.long	CPU_SUBTYPE_POWERPC_7450
+ 			.long	32
+@@ -1204,7 +1182,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfNoMSRir | pfNoL2PFNap | pfLClck | pf32Byte | pfL2 | pfL2fa | pfL2i | pfL3 | pfL3fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init7450
+ 			.long	CPU_SUBTYPE_POWERPC_7450
+ 			.long	32
+@@ -1223,7 +1201,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfWillNap | pfNoMSRir | pfNoL2PFNap | pfLClck | pf32Byte | pfL2 | pfL2fa | pfL2i | pfL3 | pfL3fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init7450
+ 			.long	CPU_SUBTYPE_POWERPC_7450
+ 			.long	32
+@@ -1242,7 +1220,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfNoMSRir | pfNoL2PFNap | pfLClck | pf32Byte | pfL2 | pfL2fa | pfL2i | pfL3 | pfL3fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init745X
+ 			.long	CPU_SUBTYPE_POWERPC_7450
+ 			.long	32
+@@ -1261,7 +1239,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfWillNap | pfNoMSRir | pfNoL2PFNap | pfLClck | pf32Byte | pfL2 | pfL2fa | pfL2i | pfL3 | pfL3fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init745X
+ 			.long	CPU_SUBTYPE_POWERPC_7450
+ 			.long	32
+@@ -1280,7 +1258,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pfNoMSRir | pfNoL2PFNap | pfLClck | pf32Byte | pfL2 | pfL2fa | pfL2i | pfL3 | pfL3fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init745X
+ 			.long	CPU_SUBTYPE_POWERPC_7450
+ 			.long	32
+@@ -1299,7 +1277,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pfNoMSRir | pfNoL2PFNap | pfLClck | pf32Byte | pfL2 | pfL2fa | pfL2i | pfL3 | pfL3fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init745X
+ 			.long	CPU_SUBTYPE_POWERPC_7450
+ 			.long	32
+@@ -1318,7 +1296,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pfNoMSRir | pfNoL2PFNap | pfLClck | pf32Byte | pfL2 | pfL2fa | pfL2i | pfL3 | pfL3fa | pfHasDcba
+ 			.long   kHasAltivec | kCache32 | kDcbaAvailable | kDataStreamsRecommended | kDataStreamsAvailable | kHasGraphicsOps | kHasStfiwx
+ 			.long	pmDFS
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.long	init745X
+ 			.long	CPU_SUBTYPE_POWERPC_7450
+ 			.long	32
+@@ -1339,7 +1317,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2 | pfSCOMFixUp
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+-			.long	PatchLwsync
++			.quad	prSet970
+ 			.quad	init970
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+@@ -1358,7 +1336,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	pmPowerTune
+-			.long	PatchLwsync
++			.quad	prSet970
+ 			.quad	init970
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+@@ -1378,7 +1356,7 @@ processor_types:
+ 			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	pmPowerTune
+-			.long	PatchLwsync
++			.quad	prSet970
+ 			.quad	init970MP
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+@@ -1395,10 +1373,10 @@ processor_types:
+ 			.long	0xFFFF0000		; All revisions
+ 			.short	PROCESSOR_VERSION_POWER8E
+ 			.short	0
+-			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pfByteOrders | pf64Bit | pfL2
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+-			.long	PatchLwsync | PatchPower8 | PatchByteOrders
++			.quad	prSetPower8
+ 			.quad	initPower8
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+@@ -1414,10 +1392,10 @@ processor_types:
+ 			.long	0xFFFF0000		; All revisions
+ 			.short	PROCESSOR_VERSION_POWER8NVL
+ 			.short	0
+-			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pfByteOrders | pf64Bit | pfL2
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+-			.long	PatchLwsync | PatchPower8 | PatchByteOrders
++			.quad	prSetPower8
+ 			.quad	initPower8
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+@@ -1433,10 +1411,10 @@ processor_types:
+ 			.long	0xFFFF0000		; All revisions
+ 			.short	PROCESSOR_VERSION_POWER8
+ 			.short	0
+-			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pfByteOrders | pf64Bit | pfL2
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+-			.long	PatchLwsync | PatchPower8 | PatchByteOrders
++			.quad	prSetPower8
+ 			.quad	initPower8
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+@@ -1455,7 +1433,7 @@ processor_types:
+ 			.long	pfFloat | pf32Byte
+ 			.long   kCache32 | kHasGraphicsOps | kHasStfiwx
+ 			.long	0
+-			.long	PatchExt32
++			.quad	prSet32
+ 			.quad	initUnsupported
+ 			.long	CPU_SUBTYPE_POWERPC_ALL
+ 			.long	32

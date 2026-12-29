@@ -34,7 +34,7 @@ static std::unique_ptr<llvm::TargetMachine> machine(const llvm::Triple &triple) 
         target->createTargetMachine(triple, "pwr8", "", options, llvm::Reloc::Static, std::nullopt, llvm::CodeGenOptLevel::Default));
 }
 
-std::unique_ptr<llvm::Module> new_module(llvm::LLVMContext &context, const options &opt) {
+std::unique_ptr<llvm::Module> new_module(llvm::LLVMContext &context, const region_options &opt) {
     llvm::Triple triple(opt.little ? "powerpc64le-unknown-linux-gnu" : "powerpc64-unknown-linux-gnu");
     auto module = std::make_unique<llvm::Module>("p18", context);
     module->setTargetTriple(triple);
