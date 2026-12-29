@@ -10,7 +10,7 @@ Two ways to set it:
   the same (arch/powerpc/kernel/syscalls.c).
 - by a thread state: MSR_IMPORT_BITS has MSR[LE] already, so thread_set_state, thread_create_running and the LC_UNIXTHREAD of a program file
   set it with srr1.
-Whether a processor has both orders is a property of its own in the table of processors, pfByteOrders, which the two POWER8 have. For the
+Whether a processor has both orders is a property of its own in the table of processors, pfByteOrders, which the entries of POWER8 have. For the
 970, "Little-endian mode is not supported (MSR[LE] and MSR[ILE] are treated as reserved)" (PowerPC 970FX User's Manual 1.7, PDF page 41);
 this kernel took the bit into the MSR of a thread there. Now a thread state with it is refused with KERN_NOT_SUPPORTED, and the thread keeps the state
 it had; the fast trap comes back big-endian with KERN_NOT_SUPPORTED in r0. A caller that does not know the processor puts the word 0x08000048
@@ -157,7 +157,7 @@ hw.optional.byteorders is 1 where the trap exists, and is absent elsewhere.
  
 --- a/osfmk/ppc/start.s
 +++ b/osfmk/ppc/start.s
-@@ -1366,10 +1366,10 @@ processor_types:
+@@ -1395,10 +1395,10 @@ processor_types:
  			.long	0xFFFF0000		; All revisions
  			.short	PROCESSOR_VERSION_POWER8E
  			.short	0
@@ -170,7 +170,20 @@ hw.optional.byteorders is 1 where the trap exists, and is absent elsewhere.
  			.quad	initPower8
  			.long	CPU_SUBTYPE_POWERPC_970
  			.long	128
-@@ -1385,10 +1385,10 @@ processor_types:
+@@ -1414,10 +1414,10 @@ processor_types:
+ 			.long	0xFFFF0000		; All revisions
+ 			.short	PROCESSOR_VERSION_POWER8NVL
+ 			.short	0
+-			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pf64Bit | pfL2
++			.long	pfFloat | pfAltivec | pfSMPcap | pfCanSleep | pfCanNap | pf128Byte | pfPower8 | pfByteOrders | pf64Bit | pfL2
+ 			.long   kHasAltivec | k64Bit | kCache128 | kDataStreamsAvailable | kDcbtStreamsRecommended | kDcbtStreamsAvailable | kHasGraphicsOps | kHasStfiwx | kHasFsqrt
+ 			.long	0
+-			.long	PatchLwsync | PatchPower8
++			.long	PatchLwsync | PatchPower8 | PatchByteOrders
+ 			.quad	initPower8
+ 			.long	CPU_SUBTYPE_POWERPC_970
+ 			.long	128
+@@ -1433,10 +1433,10 @@ processor_types:
  			.long	0xFFFF0000		; All revisions
  			.short	PROCESSOR_VERSION_POWER8
  			.short	0
