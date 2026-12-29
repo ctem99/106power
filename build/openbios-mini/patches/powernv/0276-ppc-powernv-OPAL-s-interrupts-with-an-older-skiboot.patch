@@ -1,0 +1,43 @@
+From: 106power <106power@local>
+Date: Wed, 30 Dec 2026 01:10:00 +0300
+Subject: [PATCH 276] ppc/powernv: OPAL's interrupts with an older skiboot
+
+skiboot names the interrupts that it handles itself in the standard property
+"interrupts" of /ibm,opal from 6.0 on. An older one has them in opal-interrupts
+alone, a cell for each and no interrupt-parent. The standard properties are made
+of these, so that the kernel finds the sources with either.
+---
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -979,7 +979,9 @@
+     const void *fdt = powernv_fdt();
+     uint32_t parent;
+     phandle_t ph, ics_ph = 0;
+-    int c, n, len, clock = 0, nvram = 0;
++    const uint32_t *source;
++    uint32_t *pairs;
++    int c, i, n, len, clock = 0, nvram = 0;
+ 
+     if (!fdt)
+         return;
+@@ -993,6 +995,20 @@
+         ph = copy_root_child(fdt, c);
+         if (!pnv_fdt_u32(fdt, c, "interrupt-parent", &parent))
+             ics_ph = powernv_ics_phandle(parent);
++        /* skiboot before 6.0 has the sources in opal-interrupts alone, a cell
++           for each and without a parent (core/interrupts.c
++           add_opal_interrupts); 1 says that a source is a level */
++        source = pnv_fdt_prop(fdt, c, "opal-interrupts", &len);
++        if (source && len >= 4 && nics && !pnv_fdt_prop(fdt, c, "interrupts", &n)
++            && (pairs = malloc(2 * len))) {
++            for (i = 0; i < len / 4; i++) {
++                pairs[2 * i] = source[i];
++                pairs[2 * i + 1] = 1;
++            }
++            set_property(ph, "interrupts", (char *)pairs, len / 4 * 8);
++            free(pairs);
++            ics_ph = ics[0].ph;
++        }
+         if (ics_ph)
+             set_int_property(ph, "interrupt-parent", ics_ph);
+         for (n = pnv_fdt_first_child(fdt, c); n >= 0;

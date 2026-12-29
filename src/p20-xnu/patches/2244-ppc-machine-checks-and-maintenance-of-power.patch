@@ -1,0 +1,962 @@
+POWER8 says what a machine check was (User's Manual 1.3, tables 3-19 and 3-25), and OPAL mends what a maintenance interruption is about.
+
+Each processor has a page of its own, the fault block, with a stack for each of the two interruptions and a ring of records. The handlers are C
+in real mode, machine_faults.c, without a structure of this kernel's.
+
+Machine checks: the cause is looked up in a table. A multiple hit or a parity error in SLB, ERAT or TLB is gone when the array is empty, and the
+instruction runs again; more than 64 in a second are a panic. A memory error in a program's page takes the page out of use (2241) and gives
+the program SIGBUS with BUS_OBJERR; in copyin and copyout it ends the copy with EFAULT. Everything else, and what comes to code that runs
+with translation off, is a panic, with the cause in words. The table holds for a processor with the property prFaultsPower8 (properties.h; in
+the device tree machine-check-power8); a POWER9 has another one, and until that is here each of its machine checks is a panic.
+
+Maintenance: the handler at 0xE60 calls OPAL_HANDLE_HMI2, or OPAL_HANDLE_HMI, before it clears a cause, and sets the decrementer so that it
+interrupts at once and is set for the next deadline. It cleared the causes itself before, so that a wrong time base stayed wrong. A time base
+that OPAL cannot start is a panic.
+
+--- a/bsd/dev/ppc/fbt_ppc.c
++++ b/bsd/dev/ppc/fbt_ppc.c
+@@ -462,6 +462,8 @@ __fbt_provide_module(void *arg, struct modctl *ctl)
+ 			LIT_STRNEQL(name, "Emulate") ||
+ 			LIT_STRNEQL(name, "Emulate64") ||
+ 			LIT_STRNEQL(name, "switchSegs") ||
++			LIT_STRNSTART(name, "machine_fault_") ||
++			LIT_STRNEQL(name, "ml_opal_call") ||
+ 			LIT_STRNEQL(name, "save_ret_phys"))
+ 			continue;
+ 
+--- a/bsd/dev/ppc/unix_signal.c
++++ b/bsd/dev/ppc/unix_signal.c
+@@ -545,8 +545,8 @@ sendsig(struct proc *p, user_addr_t catcher, int sig, int mask, __unused uint32_
+ 			} else {
+ 				sinfo.si_addr = CAST_USER_ADDR_T(mctx.es.dar);
+ 			}
+-			/* on ppc we generate only if EXC_PPC_UNALIGNED */
+-			sinfo.si_code = BUS_ADRALN;
++			/* on ppc we generate only if EXC_PPC_UNALIGNED; a machine check (0x200) is an error of the memory */
++			sinfo.si_code = (ctx32 == 0 ? mctx64.es.exception : mctx.es.exception) == 2 ? BUS_OBJERR : BUS_ADRALN;
+ 			break;
+ 
+ 		case SIGSEGV:
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -48,6 +48,7 @@
+ #include <ppc/fpu_protos.h>
+ #include <ppc/machine_routines.h>
+ #include <ppc/cpu_internal.h>
++#include <ppc/machine_faults.h>
+ #include <ppc/exception.h>
+ #include <ppc/asm.h>
+ #include <ppc/hw_perfmon.h>
+@@ -281,6 +282,13 @@ cpu_per_proc_alloc(
+ 
+ 	bzero((void *)proc_info, sizeof(struct per_proc_info));
+ 
++	if (!machine_fault_alloc(proc_info)) {
++		kfree(debugger_stack, kernel_stack_size);
++		kfree(interrupt_stack, INTSTACK_SIZE);
++		kfree(proc_info, sizeof(struct per_proc_info));
++		return (struct per_proc_info *)NULL;
++	}
++
+ 	/* Set physical address of the second page */
+ 	proc_info->pp2ndPage = (addr64_t)pmap_find_phys(kernel_pmap,
+ 				((addr64_t)(uintptr_t)proc_info) + 0x1000)
+@@ -313,6 +321,7 @@ cpu_per_proc_free(
+ 		return;
+ 	kfree((void *)(proc_info->intstack_top_ss - INTSTACK_SIZE + FM_SIZE), INTSTACK_SIZE);
+ 	kfree((void *)(proc_info->debstack_top_ss -  kernel_stack_size + FM_SIZE), kernel_stack_size);
++	machine_fault_free(proc_info);
+ 	kfree((void *)proc_info, sizeof(struct per_proc_info));			/* Release the per_proc */
+ }
+ 
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -536,8 +536,8 @@ struct per_proc_info {
+ 	addr64_t		hvR12;					/* Its R12 */
+ 	uint32_t		hvCR;					/* Its CR */
+ 	uint32_t		hvrsvd;					/* Reserved */
+-	uint64_t		hvHmer;					/* Every bit a hypervisor maintenance interruption found in HMER */
+-	uint64_t		hvHmerOff;				/* Those that could not be cleared, turned off in HMEER */
++	addr64_t		ppFaultReal;			/* Our fault block (ppc/machine_faults.h) by its real address, 0 but on IBM's POWER */
++	struct fault_block	*ppFaults;			/* The same */
+ 	addr64_t		hvMaintPC;				/* Where the last of them came */
+ 	uint64_t		exitPurr;				/* PURR when the kernel was last left, POWER8 */
+ 	uint32_t		pprsvd0B38[2];			/* Reserved */
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -455,8 +455,7 @@ int main(int argc, char *argv[])
+ 	DECLARE("exitPurr",	offsetof(struct per_proc_info *, exitPurr));
+ 	DECLARE("hvR12",				offsetof(struct per_proc_info *, hvR12));
+ 	DECLARE("hvCR",				offsetof(struct per_proc_info *, hvCR));
+-	DECLARE("hvHmer",			offsetof(struct per_proc_info *, hvHmer));
+-	DECLARE("hvHmerOff",			offsetof(struct per_proc_info *, hvHmerOff));
++	DECLARE("ppFaultReal",			offsetof(struct per_proc_info *, ppFaultReal));
+ 	DECLARE("hvMaintPC",			offsetof(struct per_proc_info *, hvMaintPC));
+ 
+ 	DECLARE("hwCounts",				offsetof(struct per_proc_info *, hwCtr));
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -41,6 +41,7 @@
+ #include <ppc/Performance.h>
+ #include <ppc/savearea.h>
+ #include <mach/ppc/vm_param.h>
++#include <ppc/machine_faults.h>
+ 
+ #define ESPDEBUG 0
+ #define INSTRUMENT 0
+@@ -708,9 +709,13 @@ hvVirt:		lwz		r11,hwhvirt(r13)				; Get the count of these
+ 			stw		r11,hwhvirt(r13)				; Save it
+ 			b		hvReturn11						; Go back...
+ 
+-;			Hypervisor maintenance: keep the cause and clear it. The bits of HMER stay until they are cleared, and mtspr ands
+-;			into it, so that a bit that comes meanwhile is kept for the next interruption. A bit that does not go
+-;			would bring us here without end: its source is turned off.
++;			Hypervisor maintenance: the core has mended an error of its own, or something else of the machine is wrong. OPAL is
++;			asked, by machine_fault_maintenance, in real mode and on a stack of our fault block (ppc/machine_faults.h). It wants
++;			HMER as it is, so no cause is cleared here. This comes only with EE or PR on, so none of our own handlers is
++;			interrupted, but the program's or the kernel's registers are all in use.
++;
++;			After the core has run an instruction again, "Software restores the SLB" (POWER8 User's Manual 1.3, page 113): the
++;			next change between a program and the kernel loads it anew.
+ 
+ hvMaint:	mfcr	r11								; Get the CR
+ 			std		r12,hvR12(r13)					; Save R12
+@@ -718,27 +723,83 @@ hvMaint:	mfcr	r11								; Get the CR
+ 			lwz		r11,hwMaintenances(r13)			; Get the count of these
+ 			addi	r11,r11,1						; Count this one
+ 			stw		r11,hwMaintenances(r13)			; Save it
+-			mfspr	r11,hsrr0						; Get where it came
+-			std		r11,hvMaintPC(r13)				; Remember it
+-			mfspr	r11,hmer						; Get the causes
+-			ld		r12,hvHmer(r13)					; Get those we had before
+-			or		r12,r12,r11						; Add these
+-			std		r12,hvHmer(r13)					; Remember them
+-			nor		r12,r11,r11						; All bits but the causes
+-			mtspr	hmer,r12						; Clear the causes
+-			isync									; Make sure of it
+-hvMaintLook:
+-			mfspr	r12,hmer						; Look again
+-			and.	r12,r12,r11						; Is one of them still there?
+-			beq++	hvMaintDone						; No, as it should be...
+-			ld		r11,hvHmerOff(r13)				; Get those turned off before
+-			or		r11,r11,r12						; Add these
+-			std		r11,hvHmerOff(r13)				; Remember them
+-			mfspr	r11,hmeer						; Get the sources that are on
+-			andc	r11,r11,r12						; Take these out
+-			mtspr	hmeer,r11						; They come no more
+-hvMaintDone:
++			ld		r12,ppFaultReal(r13)			; Point to our fault block
++			std		r0,FAULT_SAVE+0x00(r12)			; Save what a function in C may use, by register number
++			std		r1,FAULT_SAVE+0x08(r12)
++			std		r2,FAULT_SAVE+0x10(r12)
++			std		r3,FAULT_SAVE+0x18(r12)
++			std		r4,FAULT_SAVE+0x20(r12)
++			std		r5,FAULT_SAVE+0x28(r12)
++			std		r6,FAULT_SAVE+0x30(r12)
++			std		r7,FAULT_SAVE+0x38(r12)
++			std		r8,FAULT_SAVE+0x40(r12)
++			std		r9,FAULT_SAVE+0x48(r12)
++			std		r10,FAULT_SAVE+0x50(r12)
++			mfspr	r3,hsprg1						; Get R13
++			mflr	r4								; Get the LR
++			mfctr	r5								; Get the CTR
++			mfxer	r6								; Get the XER
++			mfspr	r7,hsrr0						; Get where it came
++			mfspr	r8,hsrr1						; Get the MSR there
++			std		r3,FAULT_SAVE+0x68(r12)
++			std		r4,FAULT_SAVE+0x70(r12)
++			std		r5,FAULT_SAVE+0x78(r12)
++			std		r6,FAULT_SAVE+0x80(r12)
++			std		r7,FAULT_SAVE+0x88(r12)
++			std		r8,FAULT_SAVE+0x90(r12)
++			std		r7,hvMaintPC(r13)				; Remember where the last one came
++			li		r9,1							; The SLB is to be loaded anew...
++			sth		r9,ppInvSeg(r13)				; ...at the next change of segments
++			mr		r3,r12							; Pass the block
++			addi	r1,r12,FAULT_MAINTENANCE_STACK	; Get the stack in it
++			bl		EXT(machine_fault_maintenance)	; See what it was
++			mfsprg	r13,0							; Get the per_proc
++			ld		r12,ppFaultReal(r13)			; Point to our fault block
++			mr		r11,r3							; Keep the answer
++			ld		r3,FAULT_SAVE+0x68(r12)
++			ld		r4,FAULT_SAVE+0x70(r12)
++			ld		r5,FAULT_SAVE+0x78(r12)
++			ld		r6,FAULT_SAVE+0x80(r12)
++			ld		r7,FAULT_SAVE+0x88(r12)
++			ld		r8,FAULT_SAVE+0x90(r12)
++			mtspr	hsprg1,r3						; Restore what OPAL may have used
++			mtlr	r4
++			mtctr	r5
++			mtxer	r6
++			mtspr	hsrr0,r7
++			mtspr	hsrr1,r8
++			cmplwi	r11,FAULT_MENDED				; Is all well again?
++			ld		r0,FAULT_SAVE+0x00(r12)			; Restore the registers
++			ld		r1,FAULT_SAVE+0x08(r12)
++			ld		r2,FAULT_SAVE+0x10(r12)
++			ld		r3,FAULT_SAVE+0x18(r12)
++			ld		r4,FAULT_SAVE+0x20(r12)
++			ld		r5,FAULT_SAVE+0x28(r12)
++			ld		r6,FAULT_SAVE+0x30(r12)
++			ld		r7,FAULT_SAVE+0x38(r12)
++			ld		r8,FAULT_SAVE+0x40(r12)
++			ld		r9,FAULT_SAVE+0x48(r12)
++			ld		r10,FAULT_SAVE+0x50(r12)
++			bne--	hvMaintLost						; No, there is no time base any more...
+ 			ld		r12,hvR12(r13)					; Restore R12
++			b		hvReturn						; Go back...
++
++;			The kernel cannot run without a time base. It comes up as an exception of its own, for the panic
++
++hvMaintLost:
++			mfspr	r12,hsrr0						; Get where it came
++			mfspr	r11,hsrr1						; Get the MSR there
++			mtsrr0	r12								; Hand on the address
++			mtsrr1	r11								; Hand on the MSR
++			ld		r12,hvR12(r13)					; Restore R12
++			lwz		r11,hvCR(r13)					; Get the CR
++			mtcrf	255,r11							; Restore it
++			ld		r11,hvR11(r13)					; Get R11
++			mfspr	r13,hsprg1						; Get R13
++			mtsprg	3,r11							; They are saved where every exception has them
++			mtsprg	2,r13
++			li		r11,T_MAINTENANCE				; Set rupt code
++			b		.L_exception_entry				; Join common...
+ 
+ ;			The way back
+ 
+@@ -2307,7 +2368,7 @@ xcpTable:
+ 			.quad	EXT(handleISeg)					; T_INSTRUCTION_SEGMENT	
+ 
+ 			.quad	PassUpTrap						; T_SOFT_PATCH			
+-			.quad	WhoaBaby						; T_MAINTENANCE			
++			.quad	PassUpTrap						; T_MAINTENANCE			
+ 			.quad	WhoaBaby						; T_INSTRUMENTATION		
+ 			.quad	WhoaBaby						; T_ARCHDEP0
+ 			.quad	EatRupt							; T_HDEC
+@@ -3061,13 +3122,50 @@ mckDUE:		lwz		r21,hwMckDUE(r2)				; Get deferred uncorrectable error count
+ 			ld		r3,saver12(r13)					; Get the original MSR
+ 			ld		r5,savelr(r13)					; Get the return address
+ 			li		r4,0							; Get fail code
+-			blt--	ueMck							; This is a normal machine check, just pass up...
++			blt--	mckNoProbe						; This is a normal machine check...
+ 			std		r5,savesrr0(r13)				; Set the return MSR
+ 			
+ 			std		r3,savesrr1(r13)				; Set the return address
+ 			std		r4,saver3(r13)					; Set failure return code
+ 			b		ceMck							; All recovered...
+ 
++;
++;			A POWER8 says in SRR1 and DSISR what it was. machine_fault_check empties the array that has two answers or a wrong
++;			one, and the instruction runs again; an error in memory is passed up. It runs in real mode on a stack of our fault
++;			block (ppc/machine_faults.h), and never on top of itself.
++;
++
++mckNoProbe:	ld		r14,ppFaultReal(r2)				; Point to our fault block
++			mr.		r14,r14							; Is there one?
++			beq--	ueMck							; No, a 970's is just passed up...
++			li		r3,FAULT_STOP					; Assume the worst
++			lwz		r0,FAULT_CHECKING(r14)			; Did it come to the handler of another one?
++			cmplwi	r0,0							; Do we go there again?
++			li		r0,1							; Get set to say that we are there
++			bne--	mckP8up							; No, pass up...
++			stw		r0,FAULT_CHECKING(r14)			; We are there
++			mfcr	r15								; Our CR is not one that a function keeps
++			mr		r3,r14							; Pass the block,
++			mr		r4,r23							; SRR0,
++			mr		r5,r20							; SRR1,
++			mr		r6,r22							; the DAR,
++			lwz		r7,savedsisr(r13)				; and the DSISR
++			addi	r1,r14,FAULT_CHECK_STACK		; Get the stack in the block
++			bl		EXT(machine_fault_check)		; See what it was
++			mfsprg	r2,0							; Get the per_proc back
++			mtcrf	255,r15							; Get our CR back
++			li		r0,1							; The SLB may be empty now...
++			sth		r0,ppInvSeg(r2)					; ...it is loaded anew on our way out
++			li		r0,0							; Get set to say that we are out
++			stw		r0,FAULT_CHECKING(r14)			; We are out
++			cmplwi	r3,FAULT_MENDED					; Is it gone?
++			beq++	EatRupt							; Yes, run the instruction again...
++mckP8up:	lwz		r4,FAULT_CAUSE(r14)				; Get what it was
++			rlwimi	r3,r4,8,0,23					; Put it above what is to become of it
++			std		r3,savexdat0(r13)				; Tell handleMck
++			li		r11,T_MACHINE_CHECK				; Recall the exception code
++			b		ueMck							; Pass it up...
++
+ mckDTW:		lwz		r21,hwMckDTW(r2)				; Get deferred tablewalk uncorrectable error count
+ 			addi	r21,r21,1						; Count it
+ 			stw		r21,hwMckDTW(r2)				; Stuff it
+--- /dev/null
++++ b/osfmk/ppc/machine_faults.c
+@@ -0,0 +1,285 @@
++/*
++ * Faults of the processor and its memory on IBM's POWER (ppc/machine_faults.h).
++ *
++ * machine_fault_check and machine_fault_maintenance run in real mode, on a stack of their own, with interruptions off: they touch the
++ * processor's fault block, static data, which lies at its own real address, and nothing else.  They wait for nobody and print nothing;
++ * what they find goes into the block's records.  DTrace leaves every function named machine_fault_* alone.
++ */
++
++#include <ppc/machine_faults.h>
++#include <ppc/opal_events.h>
++
++/*
++ * POWER8's causes: POWER8 Processor User's Manual 1.3, table 3-25 (pages 120 and 121) for the bits, table 3-19 (page 114) for what they
++ * mean.  An error of the memory comes before the others, since several bits can be on.  A multiple hit or a parity error is gone when the
++ * array is empty; the core mends its other parity errors by itself and then reports maintenance.
++ *
++ * Linux's tables are the same in bits and flushes (arch/powerpc/kernel/mce_power.c, mce_p8_derror_table and mce_p8_ierror_table).
++ */
++#define DATA(bit)		(uint32_t)POWER_BIT(bit), (uint32_t)POWER_BIT(bit)
++#define FETCH_MASK		((uint32_t)(POWER_BIT(36) | POWER_BIT(43) | POWER_BIT(44) | POWER_BIT(45)))
++#define FETCH(code)		FETCH_MASK, (uint32_t)(((code) & 8) << 24 | ((code) & 7) << 18)
++#define SRR1_DATA		POWER_BIT(42)			/* A load or store has found it: DSISR tells the cause */
++#define SRR1_TRANSLATED	(POWER_BIT(49) | POWER_BIT(58) | POWER_BIT(62))		/* PR, IR, RI */
++
++const struct machine_fault_cause machine_fault_causes[] = {
++	{ 0, 0, FAULT_STOP, "cause unknown" },
++	{ 0, 0, FAULT_MENDED, "maintenance" },
++#define FAULT_FIRST_DATA	2
++	{ DATA(48), FAULT_PAGE | FAULT_AT_OPERAND, "memory error, load or store" },
++	{ DATA(49), FAULT_STOP | FAULT_AT_DAR, "memory error, page table search for a load or store" },
++	{ DATA(51), FAULT_STOP | FAULT_AT_DAR, "nest abort, page table search for a load or store" },
++	{ DATA(50), FAULT_PROGRAM | FAULT_AT_OPERAND, "nest abort, load or store" },
++	{ DATA(56), FAULT_MENDED | FAULT_FLUSH_SLB | FAULT_AT_DAR, "SLB multiple hit, load or store" },
++	{ DATA(55), FAULT_MENDED | FAULT_FLUSH_SLB | FAULT_AT_DAR, "SLB parity error, load or store" },
++	{ DATA(53), FAULT_MENDED | FAULT_FLUSH_SLB | FAULT_FLUSH_TLB | FAULT_AT_DAR, "TLB multiple hit, load or store" },
++	{ DATA(52), FAULT_MENDED | FAULT_FLUSH_SLB | FAULT_AT_DAR, "D-ERAT multiple hit" },
++	{ DATA(54), FAULT_MENDED | FAULT_FLUSH_SLB | FAULT_AT_DAR, "secondary D-ERAT multiple hit" },
++#define FAULT_FIRST_FETCH	11
++	{ FETCH(1), FAULT_PAGE | FAULT_AT_SRR0, "memory error, instruction fetch" },
++	{ FETCH(2), FAULT_MENDED | FAULT_FLUSH_SLB | FAULT_AT_SRR0, "SLB parity error, instruction fetch" },
++	{ FETCH(3), FAULT_MENDED | FAULT_FLUSH_SLB | FAULT_AT_SRR0, "SLB multiple hit, instruction fetch" },
++	{ FETCH(4), FAULT_MENDED | FAULT_FLUSH_SLB | FAULT_AT_SRR0, "I-ERAT multiple hit" },
++	{ FETCH(5), FAULT_MENDED | FAULT_FLUSH_SLB | FAULT_FLUSH_TLB | FAULT_AT_SRR0, "TLB multiple hit, instruction fetch" },
++	{ FETCH(6), FAULT_STOP | FAULT_AT_SRR0, "memory error, page table search for an instruction fetch" },
++	{ FETCH(8), FAULT_PROGRAM | FAULT_AT_SRR0, "nest abort, instruction fetch" },
++	{ FETCH(9), FAULT_STOP | FAULT_AT_SRR0, "nest abort, page table search for an instruction fetch" },
++#define FAULT_CAUSES		19
++};
++
++unsigned int			machine_fault_power8 = 0;
++unsigned int			machine_fault_opal_call = 0;
++volatile unsigned int	machine_fault_no_time = 0;
++
++/* More errors than this in a second, and the array itself is broken */
++#define FAULT_REPEATED	64
++#define FAULT_SECOND	512000000ULL				/* The time base has 512 MHz (Power ISA 2.07B, Book II, chapter 6) */
++
++static void
++machine_fault_record(struct fault_block *block, unsigned int cause, unsigned int result, uint64_t srr0, uint64_t srr1, uint64_t data,
++	uint32_t dsisr)
++{
++	struct machine_fault_record	*record;
++
++	if (block->put - block->taken >= FAULT_RECORDS) {
++		block->lost++;
++		return;
++	}
++	record = &block->records[block->put % FAULT_RECORDS];
++	record->time = host_time();
++	record->srr0 = srr0;
++	record->srr1 = srr1;
++	record->data = data;
++	record->dsisr = dsisr;
++	record->cause = (uint16_t)cause;
++	record->result = (uint16_t)result;
++	__asm__ volatile("lwsync" : : : "memory");			/* It is whole before it counts */
++	block->put++;
++}
++
++/*
++ * slbia with IH = 0 drops the entries of the SLB but the first, and what the ERATs have (Power ISA 2.07B, Book III-S, 5.9.3.1).  The first is written as an invalid one.  What the kernel had in the SLB comes back on the way out: the caller asks for
++ * it by ppInvSeg.
++ */
++static inline void
++machine_fault_flush_slb(void)
++{
++	power_isync();
++	__asm__ volatile("slbmte %0,%0" : : "r" (0));
++	__asm__ volatile("slbia" : : : "memory");
++	power_isync();
++}
++
++/* TLBIEL with IS = 0b11 drops one of the 512 sets, for every partition (User's Manual page 111).  The core's threads share the TLB: the others only
++   load again what they still use */
++static inline void
++machine_fault_flush_tlb(void)
++{
++	unsigned int	set;
++
++	power_ptesync();
++	for (set = 0; set < 512; set++)
++		__asm__ volatile("tlbiel %0" : : "r" ((uint64_t)set << 12 | 0xC00));
++	power_ptesync();
++	power_isync();
++}
++
++unsigned int
++machine_fault_check(struct fault_block *block, uint64_t srr0, uint64_t srr1, uint64_t dar, uint32_t dsisr)
++{
++	unsigned int	i, last, cause = FAULT_CAUSE_UNKNOWN, what, flush = 0, result;
++	uint32_t		bits;
++	uint64_t		now;
++
++	block->checks++;
++
++	/* A load or store may have several bits, a fetch has one number */
++	if (srr1 & SRR1_DATA) {
++		i = FAULT_FIRST_DATA;
++		last = FAULT_FIRST_FETCH;
++		bits = dsisr;
++	} else {
++		i = FAULT_FIRST_FETCH;
++		last = FAULT_CAUSES;
++		bits = (uint32_t)srr1;
++	}
++	if (!machine_fault_power8)
++		last = i;
++	for (; i < last; i++) {
++		if ((bits & machine_fault_causes[i].mask) != machine_fault_causes[i].value)
++			continue;
++		if (cause == FAULT_CAUSE_UNKNOWN)
++			cause = i;
++		flush |= machine_fault_causes[i].what;
++	}
++	what = machine_fault_causes[cause].what;
++	result = what & 0xF;
++
++	if (flush & FAULT_FLUSH_TLB)
++		machine_fault_flush_tlb();
++	if (flush & FAULT_FLUSH_SLB)
++		machine_fault_flush_slb();
++
++	/*
++	 * Code that runs with translation off is that of the interruptions themselves, whose registers this one has overwritten, or OPAL's.  An
++	 * emulator that reads a program's storage has RI on and its state saved
++	 */
++	if (!(srr1 & SRR1_TRANSLATED))
++		result = FAULT_STOP;
++
++	if (result == FAULT_MENDED) {
++		now = host_time();
++		if (now - block->second > FAULT_SECOND) {
++			block->second = now;
++			block->repeated = 0;
++		}
++		if (++block->repeated > FAULT_REPEATED)
++			result = FAULT_STOP;
++	}
++
++	block->cause = cause;
++	machine_fault_record(block, cause, result, srr0, srr1, what & FAULT_AT_DAR ? dar : 0, srr1 & SRR1_DATA ? dsisr : 0);
++	return result;
++}
++
++/* Does the time base run?  It counts up at least once in the time of two instructions (512 MHz); thousands are far more than that */
++static inline int
++machine_fault_time_runs(void)
++{
++	uint64_t		start = host_time();
++	unsigned int	i;
++
++	for (i = 0; i < 10000; i++)
++		if (host_time() != start)
++			return 1;
++	return 0;
++}
++
++/*
++ * The core has mended an error of its own, another one or an accelerator has stopped, or the time base is wrong (skiboot
++ * doc/opal-api/opal-handle-hmi-98-166.rst).  OPAL finds out which by HMER, so it is called before a bit is cleared; for an error of the time
++ * base it waits there for the core's other threads, which all come here, and sets it again.  It tells the kernel the rest by a message.
++ *
++ * Returns FAULT_STOP when there is no time base any more, FAULT_MENDED else.
++ */
++unsigned int
++machine_fault_maintenance(struct fault_block *block)
++{
++	unsigned long long	args[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++	uint64_t			causes = power_get(POWER_HMER), flags = 0, left;
++	unsigned int		result = FAULT_MENDED;
++
++	block->maintenances++;
++	block->hmer |= causes;
++
++	if (machine_fault_opal_call) {
++		block->flags = 0;
++		if (machine_fault_opal_call == OPAL_HANDLE_HMI2)
++			args[0] = (uint64_t)(uintptr_t)&block->flags;
++		(void)ml_opal_call(machine_fault_opal_call, args);
++		flags = FW64(block->flags);
++	}
++
++	/* OPAL clears what it knows.  A bit stays until it is cleared, by a 0 in its place, and one that does not go would bring us here without end */
++	left = causes & power_get(POWER_HMER) & power_get(POWER_HMEER);
++	if (left) {
++		power_put(POWER_HMER, ~left);
++		power_isync();
++		left &= power_get(POWER_HMER);
++		if (left) {
++			block->hmer_off |= left;
++			power_put(POWER_HMEER, power_get(POWER_HMEER) & ~left);
++		}
++	}
++
++	/*
++	 * The decrementers may be lost with the time base.  The older call does not say so.  The next interruption of the decrementer comes at once and
++	 * sets it for the next deadline; the hypervisor's, which only watches the processors (watch.c), comes once more within 4.2 s
++	 */
++	if (machine_fault_opal_call != OPAL_HANDLE_HMI2 || (flags & OPAL_HMI_FLAGS_HDEC_LOST))
++		power_put(POWER_HDEC, 0x7FFFFFFF);
++	power_put(POWER_DEC, 1);
++
++	if ((flags & OPAL_HMI_FLAGS_TOD_TB_FAIL) || !machine_fault_time_runs()) {
++		machine_fault_no_time = 1;
++		result = FAULT_STOP;
++	}
++	machine_fault_record(block, FAULT_CAUSE_MAINTENANCE, result, block->save[17], block->save[18], causes, (uint32_t)flags);
++	return result;
++}
++
++/*
++ * The storage operand of a load or store (Power ISA 2.07B, Book I, 1.6).  For a load that has met an error in memory DAR is undefined (User's
++ * Manual page 121, DAR, 7), and only the instruction tells what it was after.
++ */
++int
++machine_fault_operand(uint32_t instruction, const uint64_t registers[32], uint64_t *address)
++{
++	unsigned int	primary = instruction >> 26, extended = instruction >> 1 & 0x3FF;
++	unsigned int	a = instruction >> 16 & 31, b = instruction >> 11 & 31;
++	int16_t			d = (int16_t)instruction;
++	uint64_t		base = a ? registers[a] : 0;
++
++	if (primary >= 32 && primary <= 55)					/* lwz to stfdu, with a displacement of 16 bits */
++		*address = base + (int64_t)d;
++	else if (primary == 56)								/* lq */
++		*address = base + (int64_t)(d & ~15);
++	else if (primary == 57 || primary == 58 || primary == 61 || primary == 62)	/* lfdp, ld, stfdp, std and those beside them */
++		*address = base + (int64_t)(d & ~3);
++	else if (primary == 31 && (extended == 597 || extended == 725))		/* lswi, stswi: a length in the place of the index */
++		*address = base;
++	else if (primary == 31)
++		*address = base + registers[b];
++	else
++		return 0;
++	return 1;
++}
++
++void
++machine_fault_report(struct fault_block *block, unsigned int processor)
++{
++	static const char *const			ends[] = { "mended", "not recoverable", "memory damaged", "access failed" };
++	const struct machine_fault_record	*r;
++	struct machine_fault_record			copy;
++	unsigned int						lost;
++
++	while (block->taken != block->put) {
++		__asm__ volatile("lwsync" : : : "memory");
++		r = &block->records[block->taken % FAULT_RECORDS];
++		copy = *r;
++		__asm__ volatile("lwsync" : : : "memory");		/* The copy is whole before the place is free */
++		block->taken++;
++		if (copy.cause == FAULT_CAUSE_MAINTENANCE)
++			host_log("Processor %u: maintenance interruption, HMER %016llx, OPAL's flags %x, pc %016llx: %s\n", processor,
++				(unsigned long long)copy.data, copy.dsisr, (unsigned long long)copy.srr0, ends[copy.result & 3]);
++		else
++			host_log("Processor %u: machine check, %s, pc %016llx, msr %016llx, dsisr %08x, dar %016llx: %s\n", processor,
++				machine_fault_causes[copy.cause].name, (unsigned long long)copy.srr0, (unsigned long long)copy.srr1, copy.dsisr,
++				(unsigned long long)copy.data, ends[copy.result & 3]);
++	}
++	lost = block->lost;
++	if (lost) {
++		block->lost = 0;
++		host_log("Processor %u: %u further faults without a record\n", processor, lost);
++	}
++}
+--- /dev/null
++++ b/osfmk/ppc/machine_faults.h
+@@ -0,0 +1,116 @@
++/*
++ * Machine checks and hypervisor maintenance interruptions of IBM's POWER: what the processor and its memory report of faults of their
++ * own.  machine_faults.c decides in real mode what a fault is and mends what can be mended; power_host.c does the rest in the
++ * kernel's own terms: a program's page, its signal, the text of a panic.
++ */
++
++#ifndef _PPC_MACHINE_FAULTS_H_
++#define _PPC_MACHINE_FAULTS_H_
++
++/*
++ * One page for each processor, reached by its real address, which the per_proc holds (ppFault).  Behind the structure below lie two
++ * stacks, one for each kind of interruption, since a machine check can come to the handler of the other.
++ */
++#define FAULT_BLOCK_SIZE		4096
++#define FAULT_FRAME				112						/* The frame a function called from assembler finds above its own */
++#define FAULT_SAVE				0x000					/* Registers of the code a maintenance interruption came to */
++#define FAULT_CHECKING			0x100					/* Not 0 while a machine check is handled */
++#define FAULT_CAUSE				0x104					/* What the last machine check was */
++#define FAULT_MAINTENANCE_STACK	(0x0A00 - FAULT_FRAME)
++#define FAULT_CHECK_STACK		(0x1000 - FAULT_FRAME)
++
++/* What becomes of a machine check */
++#define FAULT_MENDED			0						/* The instruction runs again */
++#define FAULT_STOP				1						/* The kernel cannot go on */
++#define FAULT_PAGE				2						/* A page of memory is damaged: its program gets a signal, the page is taken out of use */
++#define FAULT_PROGRAM			3						/* An access has failed, the memory is sound: its program gets a signal */
++
++/* Bits of machine_fault_causes[].what, beside one of the above */
++#define FAULT_FLUSH_SLB			0x10					/* Empties SLB and ERAT */
++#define FAULT_FLUSH_TLB			0x20					/* Empties the TLB too */
++#define FAULT_AT_DAR			0x100					/* DAR has the address */
++#define FAULT_AT_SRR0			0x200					/* SRR0 has it */
++#define FAULT_AT_OPERAND		0x400					/* No register has it, the instruction at SRR0 tells */
++
++#ifndef ASSEMBLER
++
++#include <ppc/power_host.h>
++
++#define FAULT_RECORDS			8
++
++struct machine_fault_cause {
++	uint32_t		mask;								/* In DSISR for a load or store, in the upper bits of SRR1 for a fetch */
++	uint32_t		value;
++	unsigned int	what;
++	const char		*name;
++};
++
++struct machine_fault_record {
++	uint64_t		time;								/* Time base */
++	uint64_t		srr0;
++	uint64_t		srr1;
++	uint64_t		data;								/* DAR; HMER of a maintenance interruption */
++	uint32_t		dsisr;								/* DSISR; what OPAL says of the interruption */
++	uint16_t		cause;								/* An index of machine_fault_causes */
++	uint16_t		result;								/* FAULT_MENDED and the others */
++};
++
++struct fault_block {
++	uint64_t		save[32];							/* FAULT_SAVE */
++	uint32_t		checking;							/* FAULT_CHECKING */
++	uint32_t		cause;								/* FAULT_CAUSE */
++	uint64_t		second;								/* Time base at the start of the second that is counted */
++	uint32_t		repeated;							/* Machine checks mended in it */
++	uint32_t		lost;								/* Records there was no room for */
++	volatile uint32_t	put;							/* Records written, by this processor */
++	volatile uint32_t	taken;							/* Records read, by the thread that writes them to the log */
++	uint64_t		checks;								/* Machine checks so far */
++	uint64_t		maintenances;						/* Maintenance interruptions so far */
++	uint64_t		hmer;								/* Every bit found in HMER */
++	uint64_t		hmer_off;							/* Bits that did not go and are off in HMEER */
++	uint64_t		flags;								/* Written by OPAL_HANDLE_HMI2 */
++	struct machine_fault_record	records[FAULT_RECORDS];
++};
++
++/* The causes a POWER8 can name.  The first entry is for what is none of the others, the second for maintenance */
++#define FAULT_CAUSE_UNKNOWN		0
++#define FAULT_CAUSE_MAINTENANCE	1
++extern const struct machine_fault_cause	machine_fault_causes[];
++
++/* The table is this processor's; without one for it every machine check has the first entry, which ends the kernel */
++extern unsigned int	machine_fault_power8;
++
++/* The call by which OPAL handles a maintenance interruption, 0 without one */
++extern unsigned int	machine_fault_opal_call;
++
++/* A time base that stands still: nobody may wait by it */
++extern volatile unsigned int	machine_fault_no_time;
++
++/* In real mode, from lowmem_vectors.s.  The block is given by its real address */
++extern unsigned int	machine_fault_check(struct fault_block *block, uint64_t srr0, uint64_t srr1, uint64_t dar, uint32_t dsisr);
++extern unsigned int	machine_fault_maintenance(struct fault_block *block);
++
++/* Where a load or store goes; the registers are the program's r0 to r31 */
++extern int		machine_fault_operand(uint32_t instruction, const uint64_t registers[32], uint64_t *address);
++
++/* Writes to the log what a processor has recorded since the last time */
++extern void		machine_fault_report(struct fault_block *block, unsigned int processor);
++
++/* Of the kernel it stands in (power_host.c): every processor's block to machine_fault_report */
++extern void		machine_fault_report_all(void);
++
++#ifdef MACH_KERNEL_PRIVATE
++struct per_proc_info;
++struct savearea;
++
++extern void		machine_fault_boot(struct per_proc_info *proc_info);
++extern int		machine_fault_alloc(struct per_proc_info *proc_info);
++extern void		machine_fault_free(struct per_proc_info *proc_info);
++
++/* A machine check that was passed up.  True when a program is to get the exception for the address */
++extern boolean_t	machine_fault_trap(struct savearea *ssp, addr64_t *address);
++#endif
++
++#endif /* ASSEMBLER */
++
++#endif /* _PPC_MACHINE_FAULTS_H_ */
+--- /dev/null
++++ b/osfmk/ppc/power_host.c
+@@ -0,0 +1,155 @@
++/*
++ * What machine_faults.c and opal_events.c ask of this kernel (ppc/power_host.h, ppc/machine_faults.h).
++ */
++
++#include <mach/mach_types.h>
++#include <kern/cpu_number.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <ppc/cpu_internal.h>
++#include <ppc/exception.h>
++#include <ppc/lowglobals.h>
++#include <ppc/machine_faults.h>
++#include <ppc/machine_routines.h>
++#include <ppc/misc_protos.h>
++#include <ppc/pmap.h>
++#include <ppc/proc_reg.h>
++#include <ppc/savearea.h>
++#include <ppc/trap.h>
++#include <libkern/OSByteOrder.h>
++#include <vm/pmap.h>
++#include <vm/vm_map.h>
++#include <vm/vm_page.h>
++#include <pexpert/pexpert.h>
++
++/* The boot processor's block, static since it starts before there is memory to ask for */
++static struct {
++	char	page[FAULT_BLOCK_SIZE];
++} fault_boot __attribute__((aligned(FAULT_BLOCK_SIZE)));
++
++/* The assembler's offsets are those of the structure, and the stacks begin behind it */
++typedef char	fault_checking_place[__builtin_offsetof(struct fault_block, checking) == FAULT_CHECKING ? 1 : -1];
++typedef char	fault_cause_place[__builtin_offsetof(struct fault_block, cause) == FAULT_CAUSE ? 1 : -1];
++typedef char	fault_block_room[sizeof (struct fault_block) <= 0x400 ? 1 : -1];
++
++unsigned int
++host_first_thread(void)
++{
++	return PerProcTable[master_cpu].ppe_vaddr->ppPIR;
++}
++
++void
++machine_fault_boot(struct per_proc_info *proc_info)
++{
++	machine_fault_power8 = (proc_info->pf.pfProperties & prFaultsPower8) != 0;
++	proc_info->ppFaults = (struct fault_block *)&fault_boot;
++	proc_info->ppFaultReal = (addr64_t)(uintptr_t)&fault_boot;
++}
++
++int
++machine_fault_alloc(struct per_proc_info *proc_info)
++{
++	void	*block;
++
++	if (BootProcInfo.ppFaults == NULL)					/* None of IBM's POWER */
++		return 1;
++	if ((block = kalloc(FAULT_BLOCK_SIZE)) == NULL)
++		return 0;
++	bzero(block, FAULT_BLOCK_SIZE);
++	proc_info->ppFaults = block;
++	proc_info->ppFaultReal = ((addr64_t)pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)block) << PAGE_SHIFT)
++		| ((uintptr_t)block & PAGE_MASK);
++	return 1;
++}
++
++void
++machine_fault_free(struct per_proc_info *proc_info)
++{
++	if (proc_info->ppFaults != NULL)
++		kfree(proc_info->ppFaults, FAULT_BLOCK_SIZE);
++	proc_info->ppFaults = NULL;
++	proc_info->ppFaultReal = 0;
++}
++
++void
++machine_fault_report_all(void)
++{
++	unsigned int	i;
++
++	for (i = 0; i < real_ncpus; i++)
++		if (PerProcTable[i].ppe_vaddr->ppFaults != NULL)
++			machine_fault_report(PerProcTable[i].ppe_vaddr->ppFaults, i);
++}
++
++/* The instruction a machine check came to, as its thread reads it; 0, which is none, when it cannot be read */
++static uint32_t
++machine_fault_instruction(struct savearea *ssp)
++{
++	uint32_t	instruction;
++
++	if (!USER_MODE(ssp->save_srr1))
++		return *(uint32_t *)(uintptr_t)ssp->save_srr0;
++	if (copyin(ssp->save_srr0, (char *)&instruction, sizeof (instruction)))
++		return 0;
++	return ssp->save_srr1 & MASK(MSR_LE) ? OSSwapInt32(instruction) : instruction;
++}
++
++/*
++ * A machine check that machine_fault_check could not mend, back in virtual mode, on the thread it came to and with the interruptions as that had
++ * them.  The savearea has the result, and the cause above it, in save_xdat0.
++ *
++ * True: a program is to get EXC_BAD_ACCESS with KERN_MEMORY_ERROR for the address, which is SIGBUS.  False: the copy it came to returns
++ * EFAULT.  There is no way back from anything else.
++ */
++boolean_t
++machine_fault_trap(struct savearea *ssp, addr64_t *address)
++{
++	unsigned int	result = (unsigned int)(ssp->save_xdat0 & 0xFF), cause = (unsigned int)(ssp->save_xdat0 >> 8);
++	const struct machine_fault_cause	*c = &machine_fault_causes[cause];
++	thread_t		thread = current_thread();
++	boolean_t		user = USER_MODE(ssp->save_srr1), known = TRUE;
++	addr64_t		at = 0;
++	ppnum_t			page = 0;
++
++	if (result == FAULT_PAGE || result == FAULT_PROGRAM) {
++		if (c->what & FAULT_AT_SRR0)
++			at = ssp->save_srr0;
++		else if (c->what & FAULT_AT_OPERAND)
++			known = machine_fault_operand(machine_fault_instruction(ssp), &ssp->save_r0, &at);
++		else
++			at = ssp->save_dar;
++		if (known && user && !(ssp->save_srr1 & POWER_BIT(0)))
++			at = (uint32_t)at;
++
++		if (!user) {									/* Only the program's side of a copy is a program's memory */
++			known = known && thread->recover && at - lowGlo.lgUMWvaddr < 0x20000000ULL;
++			if (known)
++				at += thread->machine.umwRelo;
++		}
++		if (known && result == FAULT_PAGE)
++			page = vm_page_retire(thread->map, at);
++
++		if (user || known) {
++			printf("Machine check: %s, %s %016llx of a program: %s\n", c->name, known ? "address" : "near pc",
++				known ? at : ssp->save_srr0, user ? "signal" : "copy fails");
++			if (page)
++				printf("Machine check: page %llx out of use\n", (unsigned long long)page << PAGE_SHIFT);
++			else if (result == FAULT_PAGE)
++				printf("Machine check: page not out of use (wired, in transfer or not found)\n");
++		}
++		if (user) {
++			*address = known ? at : ssp->save_srr0;
++			return TRUE;
++		}
++		if (known) {
++			ssp->save_srr0 = thread->recover;
++			thread->recover = 0;
++			return FALSE;
++		}
++	}
++
++	machine_fault_report(getPerProc()->ppFaults, cpu_number());
++	panic("Machine check not recovered: %s, pc = %016llX, msr = %016llX, dsisr = %08X, dar = %016llX\n", c->name, ssp->save_srr0,
++		ssp->save_srr1, ssp->save_dsisr, ssp->save_dar);
++	return FALSE;
++}
+--- a/osfmk/ppc/ppc_init.c
++++ b/osfmk/ppc/ppc_init.c
+@@ -39,6 +39,7 @@
+ #include <kern/processor.h>
+ #include <kern/startup.h>
+ #include <machine/machine_routines.h>
++#include <ppc/machine_faults.h>
+ #include <ppc/boot.h>
+ #include <ppc/proc_reg.h>
+ #include <ppc/misc_protos.h>
+@@ -265,6 +266,8 @@ ppc_init(
+ 	queue_init(&BootProcInfo.rtclock_timer.queue);
+ 	BootProcInfo.rtclock_timer.deadline = EndOfAllTime;
+ 	BootProcInfo.pp2ndPage = (addr64_t)(uintptr_t)&BootProcInfo;	/* Initial physical address of the second page */
++	if (BootProcInfo.pf.pfProperties & prHypervisor)
++		machine_fault_boot(&BootProcInfo);				/* The others get a fault block when this one has it (cpu_per_proc_alloc) */
+ 
+  	BootProcInfo.pms.pmsStamp = 0;						/* Dummy transition time */
+  	BootProcInfo.pms.pmsPop = EndOfAllTime;				/* Set the pop way into the future */
+--- a/osfmk/ppc/properties.c
++++ b/osfmk/ppc/properties.c
+@@ -31,7 +31,8 @@ static const struct {
+ 	{ prThreadRegs,		"thread-registers" },
+ 	{ prByteOrders,		"byte-orders" },
+ 	{ prLwsync,			"lwsync" },
+-	{ pr32Bit,			"32-bit" }
++	{ pr32Bit,			"32-bit" },
++	{ prFaultsPower8,	"power8-machine-checks" }
+ };
+ 
+ /*
+@@ -57,7 +58,8 @@ static const struct {
+ 	{ prThreadRegs,		"program-priority-register" },
+ 	{ prThreadRegs,		"processor-utilization-of-resources-register" },
+ 	{ prThreadRegs,		"virtual-page-class-key-protection" },
+-	{ prByteOrders,		"little-endian" }
++	{ prByteOrders,		"little-endian" },
++	{ prFaultsPower8,	"machine-check-power8" }
+ };
+ 
+ #define COUNT(table)	(sizeof (table) / sizeof (table)[0])
+--- a/osfmk/ppc/properties.h
++++ b/osfmk/ppc/properties.h
+@@ -59,13 +59,15 @@
+ #define prLwsyncb			19
+ #define pr32Bit				0x00000800ULL		/* A processor of 32 bits */
+ #define pr32Bitb			20
++#define prFaultsPower8		0x00000400ULL		/* SRR1 and DSISR tell the cause of a machine check as a POWER8's do (machine_faults.c) */
++#define prFaultsPower8b		21
+ 
+ /* The sets known by version */
+ 
+ #define prSet32				(prHashSDR1 | prHID | pr32Bit)
+ #define prSet970			(prHashSDR1 | prHID | prIOHole | prLwsync)
+ #define prSetPower8			(prHypervisor | prHashSDR1 | prTlbieMany | prDcbz128 | prNap | prXICS | prStrongOrder | prTransactions \
+-							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
++							 | prVSX | prThreadRegs | prByteOrders | prLwsync | prFaultsPower8)
+ #define prSetPower9			(prHypervisor | prHashPartition | prRadix | prTlbieMany | prDcbz128 | prStop | prXIVE | prStrongOrder \
+ 							 | prVSX | prThreadRegs | prByteOrders | prLwsync)
+ 
+--- a/osfmk/ppc/trap.c
++++ b/osfmk/ppc/trap.c
+@@ -47,6 +47,7 @@
+ #include <vm/vm_fault.h>
+ #include <vm/vm_kern.h> 	/* For kernel_map */
+ 
++#include <ppc/machine_faults.h>
+ #include <ppc/misc_protos.h>
+ #include <ppc/trap.h>
+ #include <ppc/exception.h>
+@@ -172,6 +173,9 @@ struct savearea *trap(int trapno,
+ 	}
+ #endif
+ 
++	if (trapno == T_MAINTENANCE)				/* machine_fault_maintenance sends it only then; nothing may wait for a time any more */
++		panic("Maintenance interruption: the time base is lost, pc = %016llX\n", ssp->save_srr0);
++
+ 	exception = 0;								/* Clear exception for now */
+ 
+ /*
+@@ -229,6 +233,11 @@ struct savearea *trap(int trapno,
+  */
+ 
+ 		case T_MACHINE_CHECK:
++			if (getPerProc()->ppFaults && !ssp->save_hdr.save_misc3) {	/* Does the processor say what it was? */
++				if(intr) ml_set_interrupts_enabled(TRUE);	/* Enable if we were */
++				(void)machine_fault_trap(ssp, &dar);	/* The copy from or to a program fails, or it panics */
++				break;
++			}
+ 			handleMck(ssp);						/* Common to both user and kernel */
+ 			break;
+ 
+@@ -504,6 +513,16 @@ struct savearea *trap(int trapno,
+ 	 */
+ 	
+ 			case T_MACHINE_CHECK:
++				if (getPerProc()->ppFaults && !ssp->save_hdr.save_misc3) {	/* Does the processor say what it was? */
++					if (machine_fault_trap(ssp, &dar)) {	/* Is it the program's own memory? */
++						ssp->save_dar = dar;			/* It is the program that is told where */
++						UPDATE_PPC_EXCEPTION_STATE;
++						exception = EXC_BAD_ACCESS;
++						code = KERN_MEMORY_ERROR;
++						subcode = dar;
++					}
++					break;
++				}
+ 				handleMck(ssp);							/* Common to both user and kernel */
+ 				break;
+ 	
