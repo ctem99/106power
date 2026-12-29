@@ -2,24 +2,28 @@ The kernel starts on the POWER8 with NVLink and on the 970MP.
 processor_types had no entry for PVR 0x004C (POWER8 with NVLink, data sheet version 1.7, table 1-1) and 0x0044 (970MP), and a processor
 without an entry goes back to the loader.
 
-0x004C is POWER8's entry. The two places that ask the PVR itself, in start.s for LPCR[LPES] and in lowmem_vectors.s for the end of a
-nap, take 0x004B to 0x004D.
+0x004C is POWER8's entry. Two places compared the PVR with 0x004B and 0x004D: start.s for LPCR[LPES], and lowmem_vectors.s for the end of
+a nap. Both ask for the feature pfPower8 now, the first in the entry found, the second in the per_proc of the first processor.
 0x0044 has the 970FX's features, capabilities and power modes and a start routine that differs from the 970's in the size of the L2
 alone, 1 MB for each core. The released PowerPC kernel of 10.6.8 has the same values.
 
 --- a/osfmk/ppc/lowmem_vectors.s
 +++ b/osfmk/ppc/lowmem_vectors.s
-@@ -1810,10 +1810,9 @@ xcp32xit:	mr		r14,r11							; Save the interrupt code across the call
+@@ -1808,12 +1808,11 @@ xcp32xit:	mr		r14,r11							; Save the interrupt code across the call
  
- rxNapEnd:	mfpvr	r13								; We may have no per_proc yet, so ask the processor
- 			srwi	r13,r13,16						; Get the version alone
+ 			.align	5
+ 
+-rxNapEnd:	mfpvr	r13								; We may have no per_proc yet, so ask the processor
+-			srwi	r13,r13,16						; Get the version alone
 -			cmplwi	r13,PROCESSOR_VERSION_POWER8	; Is it one POWER8...
 -			cmplwi	cr1,r13,PROCESSOR_VERSION_POWER8E	; or the other?
 -			cror	cr0_eq,cr0_eq,cr1_eq			; Either will do
 -			bne--	rxNoNap							; No, a 970 only sleeps this way, treat it as any reset...
-+			subi	r13,r13,PROCESSOR_VERSION_POWER8E	; The three of POWER8 follow each other
-+			cmplwi	r13,PROCESSOR_VERSION_POWER8-PROCESSOR_VERSION_POWER8E	; Is it one of them?
-+			bgt--	rxNoNap							; No, a 970 only sleeps this way, treat it as any reset...
++rxNapEnd:	lis		r13,hi16(EXT(BootProcInfo))		; We may have no per_proc yet, so ask the first processor's
++			ori		r13,r13,lo16(EXT(BootProcInfo))	; Low part of it
++			lwz		r13,pfAvailable(r13)			; Get the features, the same on all processors
++			rlwinm.	r13,r13,0,pfPower8b,pfPower8b	; Is it a POWER8?
++			beq--	rxNoNap							; No, a 970 only sleeps this way, treat it as any reset...
  
  			mfsprg	r12,0							; Get the per_proc
  			lwz		r11,pfAvailable(r12)			; Get the features
@@ -37,21 +41,22 @@ alone, 1 MB for each core. The released PowerPC kernel of 10.6.8 has the same va
  #endif /* _PPC_SPEC_REG_H_ */
 --- a/osfmk/ppc/start.s
 +++ b/osfmk/ppc/start.s
-@@ -211,10 +211,9 @@ donePVR:	ld		r20,ptInitRout(r26)					; Grab the special init routine
+@@ -210,11 +210,9 @@ donePVR:	ld		r20,ptInitRout(r26)					; Grab the special init routine
+ ;			POWER8: external interruptions put the address and MSR they came from into HSRR0 and HSRR1 while LPCR[LPES] is 0, as
  ;			firmware leaves it. We read SRR0 and SRR1. Each processor that starts or wakes passes here and has its own LPCR.
  ;
- 			srwi	r9,r27,16							; Get the version alone
+-			srwi	r9,r27,16							; Get the version alone
 -			cmplwi	r9,PROCESSOR_VERSION_POWER8			; Is it one POWER8...
 -			cmplwi	cr1,r9,PROCESSOR_VERSION_POWER8E	; or the other?
 -			cror	cr0_eq,cr0_eq,cr1_eq				; Either will do
 -			bne		noLPES								; No, there is no such register...
-+			subi	r9,r9,PROCESSOR_VERSION_POWER8E		; The three of POWER8 follow each other
-+			cmplwi	r9,PROCESSOR_VERSION_POWER8-PROCESSOR_VERSION_POWER8E	; Is it one of them?
-+			bgt		noLPES								; No, there is no such register...
++			lwz		r9,ptFeatures(r26)					; Get the features of this processor
++			rlwinm.	r9,r9,0,pfPower8b,pfPower8b			; Is it a POWER8?
++			beq		noLPES								; No, there is no such register...
  			mfspr	r9,lpcr								; Get the LPCR
  			ori		r9,r9,8								; Set LPES, bit 60
  			mtspr	lpcr,r9								; External interruptions use SRR0 and SRR1
-@@ -823,6 +822,10 @@ init7450done:
+@@ -823,6 +821,10 @@ init7450done:
  #endif	/* __ppc64__ */
  
  
@@ -62,7 +67,7 @@ alone, 1 MB for each core. The released PowerPC kernel of 10.6.8 has the same va
  init970:
  			lis		r20,8								; Set up for 512K L2
  init970x:
-@@ -1367,6 +1370,26 @@ processor_types:
+@@ -1367,6 +1369,26 @@ processor_types:
  			.long	42
  
  
@@ -89,7 +94,7 @@ alone, 1 MB for each core. The released PowerPC kernel of 10.6.8 has the same va
  ;	POWER8 (Murano)
  
  			.align	2
-@@ -1386,6 +1409,25 @@ processor_types:
+@@ -1386,6 +1408,25 @@ processor_types:
  			.long	68
  			.long	50
  
