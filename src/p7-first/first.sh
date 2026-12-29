@@ -1,0 +1,119 @@
+#!/bin/bash
+# P7: the first start of the kernel on an S822, from this Mac with one command. Switches the machine on through its service processor,
+# stops petitboot in its shell, reads there what the work on this Mac needs from the machine, fetches the firmware layer, the kernel,
+# its drivers and a memory disk from this Mac over the ordinary network, starts them by kexec, follows the console to the shell, runs the
+# checks of checks.tsv there and switches the machine off.
+#
+# Nothing is written on the machine but its memory: no disk is opened or mounted, the kernel gets no driver of a disk, NVRAM, flash and
+# the service processor's settings are not touched. The service processor is asked for five things only: the power's state, on, off, the
+# console and its end (first.py ASKED); what runs in petitboot's shell is machine.sh, whole.
+#
+# Usage: src/p7-first/first.sh [option ...]
+#   --only-read           ends in petitboot after the reading, and switches the machine off
+#   --only-off            switches the machine off, nothing else
+#   --restart             a running machine is switched off first. Without it a machine that is on is left alone unless petitboot shows
+#   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-outside-programs)
+#   --drivers <mkext>     another driver package than that of parts.sh, e.g. the whole one of src/p20-xnu/drivers.sh
+#   --disk <image>        another memory disk than that of parts.sh
+#   --checks <file>       another list than checks.tsv
+#   --args "<boot-args>"  other ones than "rd=md0 -v -s serial=2 panic_restart=0"
+#   --serve <address[:port]>  this Mac's address as the machine sees it (without it: that of the default route's port, a free port)
+#   --ipmi <command>      in place of tools/s822-access/ipmi, whose words it takes: the rehearsal's (rehearse.sh)
+#   --record <folder>     in place of runs/P7/first/<UTC time>
+#   --power-on <seconds>  how long the machine's own firmware may take to petitboot (2700)
+#   --slow <n>            every other wait n times as long, for QEMU
+# The record: report.txt (what happened, with the verdicts), console.txt (the console with the seconds since the start), console.raw (as it
+# came), checks/ (each answer), machine/ (what the machine sent: device tree, PCI list, firmware's log and versions, ROM of a graphics
+# card; it may hold serial numbers and stays in runs/ and work/s822/, both ignored by git), sha256.txt, command.txt.
+# Exits 0 when the shell was reached, every check is good and the machine is off; 1 when not, the machine being off or in petitboot, as the
+# last lines say; 2 on usage or a missing file, the machine untouched; 3 when the machine's state is not known.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
+usage() { sed -n '/^# Usage/,/^# The record/{/^# The record/d;s/^# \{0,1\}//;p;}' "$0" >&2; exit 2; }
+fail() { echo "first: $*" >&2; exit 2; }
+
+ipmi=$root/tools/s822-access/ipmi
+own=1 kernel=${P20_KERNEL:-$main/work/p20-xnu/kernel-outside-programs}
+drivers='' disk='' checks=$here/checks.tsv bootargs='rd=md0 -v -s serial=2 panic_restart=0' serve='' record='' pass=() off=''
+command=$(printf ' %q' "$0" "$@")
+while [ $# -gt 0 ]; do
+  case $1 in
+    --only-read | --restart) pass+=("$1"); shift; continue ;;
+    --only-off) off=1; pass+=("$1"); shift; continue ;;
+    --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow) [ $# -ge 2 ] || usage ;;
+    *) usage ;;
+  esac
+  case $1 in
+    --kernel) kernel=$2 ;;
+    --drivers) drivers=$2 ;;
+    --disk) disk=$2 ;;
+    --checks) checks=$2 ;;
+    --args) bootargs=$2 ;;
+    --serve) serve=$2 ;;
+    --ipmi) ipmi=$2 own='' ;;
+    --record) record=$2 ;;
+    *) pass+=("$1" "$2") ;;
+  esac
+  shift 2
+done
+case $bootargs in *[\'\"\\\$\`]*) fail 'the boot-args have quotation marks or signs of the shell' ;; esac
+[ -x "$ipmi" ] || fail "cannot run $ipmi"
+command -v ipmitool > /dev/null || fail 'ipmitool is not there (brew install ipmitool)'
+
+umask 077
+record=${record:-$main/runs/P7/first/$(date -u +%Y%m%dT%H%M%SZ)}
+[ ! -e "$record/report.txt" ] || fail "$record has a run already"
+mkdir -p "$record/machine"
+echo "${command# }" > "$record/command.txt"
+www=$(mktemp -d "${TMPDIR:-/tmp}/p7first.XXXXXX")
+end() {
+  rm -rf "$www"
+  rmdir "$record/machine" 2> /dev/null || true
+  # the record of a session with the real service processor is kept only without its password
+  if [ -n "$own" ]; then
+    for f in "$record"/console.*; do
+      [ -s "$f" ] || continue
+      "$ipmi" --not-in "$f" || { rm -f "$f"; echo "first: $f held the service processor's password and is not kept"; }
+    done
+  fi
+  echo "record: $record"
+}
+trap end EXIT
+
+if [ -z "$off" ]; then
+  mach=$kernel/xnu-1504.15.3.obj/RELEASE_PPC/mach_kernel
+  if [ -z "$drivers" ] || [ -z "$disk" ]; then
+    parts=$("$here/parts.sh" "$kernel") || fail 'drivers and memory disk are not made'
+    drivers=${drivers:-$(sed -n 1p <<< "$parts")} disk=${disk:-$(sed -n 2p <<< "$parts")}
+  fi
+  for f in "$mach" "$drivers" "$disk" "$checks"; do [ -s "$f" ] || fail "cannot read $f"; done
+  layer=$("$root/src/p36-leopard/layer.sh" "$record/layer.txt") || fail "the firmware layer does not build: $record/layer.txt"
+  ln "$layer" "$www/layer.elf" 2> /dev/null || cp "$layer" "$www/layer.elf"
+  python3 -I "$root/src/p6-firmware/bundle.py" -o "$www/bundle" --drivers "$drivers" --disk "$disk" "$mach" > "$record/bundle.txt" || fail "no bundle: $record/bundle.txt"
+  {
+    for name in layer bundle; do
+      f=$www/$name; [ $name = bundle ] || f=$f.elf
+      echo "${name}_sum=$(shasum -a 256 "$f" | cut -d' ' -f1) ${name}_md5=$(md5 -q "$f")"
+    done
+    echo "words='$bootargs'"
+    cat "$here/machine.sh"
+  } > "$www/machine.sh"
+  shasum -a 256 "$mach" "$drivers" "$disk" "$layer" "$www/bundle" "$here"/*.* > "$record/sha256.txt"
+  git -C "$root" log -1 --format='commit %h' >> "$record/sha256.txt"
+fi
+if [ -z "$serve" ]; then
+  port=$(route -n get default | awk '$1 == "interface:" { print $2 }')
+  serve=$(ipconfig getifaddr "$port") || fail "no address on $port, the port of the default route"
+fi
+
+# A signal goes on to first.py, which brings the machine to its end state. This Mac does not fall asleep before that
+python3 -I "$here/first.py" --ipmi "$ipmi" --serve "$serve" --www "$www" --record "$record" --machine "$record/machine" \
+  --checks "$checks" ${pass[@]+"${pass[@]}"} &
+pid=$! rc=0
+trap 'kill -TERM $pid 2> /dev/null || true' INT TERM HUP
+caffeinate -i -w $pid &
+while kill -0 $pid 2> /dev/null; do rc=0; wait $pid || rc=$?; done
+exit $rc

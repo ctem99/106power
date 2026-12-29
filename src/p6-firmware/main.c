@@ -106,6 +106,14 @@ void *memset(void *dst, int c, size_t n)
 
 /* --- console --- */
 
+static uint64_t mftb(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("mftb %0" : "=r"(v));
+	return v;
+}
+
 struct line {
 	char buf[160];
 	int64_t len;
@@ -144,18 +152,22 @@ static void line_dec(struct line *l, uint64_t v)
 /*
  * OPAL_CONSOLE_WRITE on terminal 0 (doc/opal-api/opal-console-read-write-1-2.rst lines 29-49): the
  * length goes by pointer and comes back as the count written; partial writes are valid, so the
- * rest is written again; OPAL_BUSY and OPAL_BUSY_EVENT are retried a bounded number of times.
+ * rest is written again; OPAL_BUSY, OPAL_BUSY_EVENT and OPAL_HARDWARE, a service processor's console
+ * without room, are retried for 5 s. That console sends what follows the first text only when OPAL is
+ * polled (skiboot hw/fsp/fsp-console.c fsp_write_vserial, out_poke), so each write is followed by a poll.
  */
 static long console_write(const char *buf, int64_t len)
 {
+	uint64_t began = mftb(), events;
 	int tries = 0;
 
 	while (len > 0) {
 		int64_t n = len;
 		long rc = opal_console_write(0, &n, buf);
 
-		if (rc == OPAL_BUSY || rc == OPAL_BUSY_EVENT) {
-			if (++tries > 1000)
+		opal_poll_events(&events);
+		if (rc == OPAL_BUSY || rc == OPAL_BUSY_EVENT || rc == OPAL_HARDWARE) {
+			if (mftb() - began > 5 * 512000000UL)	/* POWER8's timebase */
 				return rc;
 			continue;
 		}
@@ -187,14 +199,6 @@ static uint64_t mfmsr(void)
 	uint64_t v;
 
 	__asm__ volatile("mfmsr %0" : "=r"(v));
-	return v;
-}
-
-static uint64_t mftb(void)
-{
-	uint64_t v;
-
-	__asm__ volatile("mftb %0" : "=r"(v));
 	return v;
 }
 
@@ -698,7 +702,7 @@ static void kept_write(const char *text, uint64_t len)
 		if (rc == OPAL_SUCCESS && n > 0) {
 			done += n;
 			began = mftb();
-		} else if ((rc != OPAL_SUCCESS && rc != OPAL_BUSY && rc != OPAL_BUSY_EVENT) ||
+		} else if ((rc != OPAL_SUCCESS && rc != OPAL_BUSY && rc != OPAL_BUSY_EVENT && rc != OPAL_HARDWARE) ||
 			   mftb() - began > 5 * 512000000UL) {	/* POWER8's timebase */
 			return;
 		}

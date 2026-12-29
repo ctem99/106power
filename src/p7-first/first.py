@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""The console side of first.sh, which calls it with everything it needs (its head says what the two do).
+
+Every wait has an end: a step that does not say what it is to say in its time stops the run. The end is one of three, and is said:
+the machine is switched off (after the kexec always, whatever happened); it stands in petitboot, where first.sh can be started again;
+or, when the service processor does not answer, its state is not known. A second process, which signals do not reach, switches the
+machine off when this one ends without having come to an end of its own.
+"""
+import argparse, errno, functools, gzip, hashlib, http.server, os, pty, re, secrets, select, signal, struct, subprocess
+import sys, threading, time, tty
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# All that the service processor is ever asked. No word of it changes a setting; "sol activate" is the console
+ASKED = {"status": ("chassis", "power", "status"), "on": ("chassis", "power", "on"), "off": ("chassis", "power", "off"),
+         "free": ("sol", "deactivate"), "console": ("sol", "activate", "usesolkeepalive")}
+CODES = re.compile(rb"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|[()][0-9A-Z]|[^\[()])|[\x00-\x08\x0b-\x1f\x7f]")
+CUT = re.compile(rb"\x1b(?:\[[0-9;?]*[ -/]*|[()])?\Z")
+
+MENU = r"Petitboot \(|Welcome to Petitboot"
+LINUX = r"(?:^|\n)[^\n]{0,60}[#$] \Z"
+MAC = r":/ root# \Z"
+LOGIN = r"login: \Z"
+STARTED = r"Starting new kernel|kexec_core: Starting|Sent SIGKILL to all processes"
+REDRAW, ENTER = "\x0c", "\r"        # in petitboot's menu ENTER starts the selected entry, REDRAW nothing
+
+# From the kexec to the shell: what the console says at each stage, and the seconds it may take. analysis/s822-first-start.md
+# says for each what can be otherwise on the machine than under QEMU
+STAGES = [
+    ("the layer runs", r"p6-firmware: 64-bit mode[^\n]*\n", 180),
+    ("interrupts are taken big-endian", r"p6-firmware: big-endian interrupts asked of OPAL[^\n]*\n", 60),
+    ("OpenBIOS runs", r">> OpenBIOS [^\n]*\n", 120),
+    ("the kernel is started", r">> macosx: starting the kernel[^\n]*\n", 180),
+    ("the kernel speaks", r"Darwin Kernel Version[^\n]*\n", 180),
+    ("the memory disk is the root", r"BSD root: md0[^\n]*\n", 300),
+    ("the shell", MAC, 300),
+]
+# What ends the wait at once: the machine says that it does not go on, or it has started again
+DEAD = {"panic": r"panic\(cpu [^\n]*\n|We are hanging here", "the layer gives up": r"p6-firmware: [^\n]*powering down",
+        "Linux panics": r"Kernel panic - not syncing[^\n]*\n", "the machine started again": MENU,
+        "OPAL gives up": r"\*{5,}[^\n]*(?:Unexpected exception|Fatal)[^\n]*\n"}
+
+
+class Failed(Exception):
+    """The run stops here."""
+
+
+class Late(Failed):
+    """What was waited for did not come in its time."""
+
+
+def say(text):
+    print(f"{time.strftime('%H:%M:%S')} {text}", flush=True)
+    if say.report:
+        print(f"{time.strftime('%H:%M:%S')} {text}", file=say.report, flush=True)
+
+
+say.report = None
+
+
+def ask(command, what, seconds=60):
+    """Exit status and words of one question to the service processor."""
+    try:
+        done = subprocess.run([command, *ASKED[what]], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return 1, "no answer"
+    return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def switch_off(command, slow=1, tell=say):
+    """True when the service processor says that the machine is off."""
+    end, again = time.monotonic() + 900 * slow, 0
+    while time.monotonic() < end:
+        if time.monotonic() >= again:
+            code, words = ask(command, "off")
+            tell(f"switching off: {words}")
+            again = time.monotonic() + (120 if code == 0 else 15)
+        code, words = ask(command, "status")
+        if code == 0 and "is off" in words:
+            tell("the machine is off")
+            return True
+        time.sleep(5)
+    return False
+
+
+class Guard:
+    """The second process. It hears by a pipe whether the machine is to be switched off when the pipe closes."""
+
+    def __init__(self, command, report):
+        away, self.pipe = os.pipe()
+        if os.fork():
+            os.close(away)
+            return
+        os.close(self.pipe)
+        os.setsid()
+        for number in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
+            signal.signal(number, signal.SIG_IGN)
+        armed = False
+        while word := os.read(away, 1):
+            armed = word == b"1"
+        if armed:
+            with open(report, "a") as log:
+                def tell(text):
+                    print(f"{time.strftime('%H:%M:%S')} guard: {text}", file=log, flush=True)
+                tell("first.py ended before the machine was in a known state")
+                if not switch_off(command, tell=tell):
+                    tell("THE STATE OF THE MACHINE IS NOT KNOWN: the service processor did not say that it is off")
+        os._exit(0)
+
+    def arm(self, on):
+        os.write(self.pipe, b"1" if on else b"0")
+
+
+class Console:
+    def __init__(self, command, folder):
+        self.command = command
+        self.process, self.text, self.rest, self.count = None, "", b"", 0
+        self.token = secrets.token_hex(2)
+        self.raw = open(os.path.join(folder, "console.raw"), "ab", buffering=0)
+        self.lines = open(os.path.join(folder, "console.txt"), "a", buffering=1)
+        self.began, self.part = time.monotonic(), ""
+        self.opened = 0
+
+    def open(self):
+        self.close()
+        ask(self.command, "free")
+        self.line, side = pty.openpty()
+        tty.setraw(side)
+        self.process = subprocess.Popen([self.command, *ASKED["console"]], stdin=side, stdout=side, stderr=side, start_new_session=True)
+        os.close(side)
+        self.rest = b""
+        self.opened = time.monotonic()
+
+    def close(self):
+        if self.process:
+            self.process.terminate()
+            try:
+                self.process.wait(10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+            os.close(self.line)
+            self.process = None
+
+    def note(self, text):
+        """console.txt: the text without control codes, each line with the seconds since the start."""
+        *whole, self.part = (self.part + text).split("\n")
+        for line in whole:
+            print(f"{time.monotonic() - self.began:8.1f} {line}", file=self.lines)
+
+    def read(self, seconds):
+        """Takes what comes in that time; False when nothing did. A line that ends is taken up again, at most every 5 s."""
+        if not self.process:
+            time.sleep(max(0, min(seconds, self.opened + 5 - time.monotonic())))
+            if time.monotonic() < self.opened + 5:
+                return False
+            self.open()
+        if not select.select([self.line], [], [], max(0, seconds))[0]:
+            return False
+        try:
+            data = os.read(self.line, 65536)
+        except OSError:
+            data = b""
+        if not data:
+            self.note("\n[the console's line ended]\n")
+            self.close()
+            return False
+        self.raw.write(data)
+        data = self.rest + data
+        cut = CUT.search(data)
+        self.rest = data[cut.start():] if cut else b""
+        text = CODES.sub(b"", data[:cut.start()] if cut else data).decode(errors="replace")
+        self.note(text)
+        self.text = (self.text + text)[-1 << 20:]
+        return True
+
+    def wait(self, patterns, seconds, quiet=None):
+        """Name and match of the first of the named patterns in the text, which is dropped up to the match's end. (None, None) when
+        nothing came for `quiet` seconds; Late when none of them came in `seconds`."""
+        end = time.monotonic() + seconds
+        heard = time.monotonic()
+        while True:
+            hits = [(found.start(), name, found) for name, pattern in patterns.items() if (found := re.search(pattern, self.text))]
+            if hits:
+                _, name, found = min(hits, key=lambda hit: hit[0])
+                self.before, self.text = self.text[:found.start()], self.text[found.end():]
+                return name, found
+            now = time.monotonic()
+            if now >= end:
+                raise Late(f"nothing of {', '.join(patterns)} in {seconds:.0f} s; the last words: {self.last()}")
+            if quiet and now - heard >= quiet:
+                return None, None
+            if self.read(min(end - now, 1)):
+                heard = time.monotonic()
+
+    def last(self):
+        lines = [line.strip() for line in (self.text or self.part).split("\n") if line.strip()]
+        return " / ".join(lines[-3:])[-300:] or "none"
+
+    def settle(self, seconds, most):
+        """Hears on until nothing came for `seconds`, at most `most`."""
+        end = heard = time.monotonic()
+        while time.monotonic() - heard < seconds and time.monotonic() - end < most:
+            if self.read(1):
+                heard = time.monotonic()
+
+    def type(self, text):
+        """In pieces, each after an answer to the one before, so that no buffer on the way runs over."""
+        for at in range(0, len(text), 16):
+            if self.process:
+                try:
+                    os.write(self.line, text[at:at + 16].encode())
+                except OSError:
+                    pass                                    # read() finds the line ended and opens it again
+            self.read(5)
+
+    def run(self, command, seconds, tries=1):
+        """Exit status and output of one line in a shell. Its marks are filled in by printf, so the echo of the line is not taken for them;
+        a line lost on the way is typed again, at most three times, as long as it has not begun."""
+        for _ in range(3):
+            self.count += 1
+            mark = f"{self.token}{self.count}"
+            self.type(f"\x15printf '\\n@@%s@@\\n' b{mark}; {command}; printf '\\n@@%s=%s@@\\n' e{mark} $?\r")
+            try:
+                self.wait({"the command's begin": f"@@b{mark}@@\n"}, 60)
+                break
+            except Late:
+                self.type("\x03")
+        else:
+            raise Late(f"the shell does not take a command; the last words: {self.last()}")
+        self.began_at = time.monotonic()
+        _, found = self.wait({"the command's end": rf"\n?@@e{mark}=(\d+)@@\n"}, seconds)
+        return int(found[1]), self.before.strip("\n")
+
+
+class Server(threading.Thread):
+    """Gives the files of one folder and takes those the machine sends, both under a name made for this start."""
+
+    def __init__(self, folder, into, address, port):
+        super().__init__(daemon=True)
+        token, pieces = secrets.token_hex(8), {}
+
+        class Files(http.server.BaseHTTPRequestHandler):
+            def answer(self, code, data=b""):
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def keep(self, name, data):
+                with open(os.path.join(into, name), "wb") as f:
+                    f.write(data)
+                self.answer(200, f"{hashlib.sha256(data).hexdigest()} {hashlib.md5(data).hexdigest()}\n".encode())
+
+            def do_GET(self):
+                found = re.fullmatch(rf"/{token}/(?:(new|add|end)/)?([\w.-]+)(?:/([0-9a-f]+))?", self.path)
+                if not found or found[2].startswith("."):
+                    return self.answer(404)
+                what, name, part = found.groups()
+                if what == "new":
+                    pieces[name] = b""
+                    return self.answer(200)
+                if what == "add" and name in pieces and part and len(part) % 2 == 0:
+                    pieces[name] += bytes.fromhex(part)
+                    return self.answer(200)
+                if what == "end" and name in pieces:
+                    try:
+                        return self.keep(name, gzip.decompress(pieces.pop(name)))
+                    except (OSError, EOFError):
+                        return self.answer(400)
+                path = os.path.join(folder, name)
+                if what or not os.path.isfile(path):
+                    return self.answer(404)
+                with open(path, "rb") as f:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+                    self.end_headers()
+                    while data := f.read(1 << 20):
+                        self.wfile.write(data)
+
+            def do_POST(self):
+                found = re.fullmatch(rf"/{token}/put/([\w.-]+)", self.path)
+                size = int(self.headers.get("Content-Length") or 0)
+                if not found or found[1].startswith(".") or size > 1 << 28:
+                    return self.answer(404)
+                self.keep(found[1], self.rfile.read(size))
+
+            def log_message(self, *_):
+                pass
+        make = functools.partial(http.server.ThreadingHTTPServer, RequestHandlerClass=Files)
+        try:
+            self.server = make((address, port))
+        except OSError as error:
+            if error.errno != errno.EADDRNOTAVAIL:
+                raise
+            self.server = make(("127.0.0.1", port))         # an address that is this Mac only for a guest of QEMU's
+        self.url = f"http://{address}:{self.server.server_address[1]}/{token}"
+
+    def run(self):
+        self.server.serve_forever()
+
+
+def tree(path):
+    """Of a flattened device tree: processors, threads, bytes of memory, timebase (Devicetree Specification, chapter 5)."""
+    data = open(path, "rb").read()
+    magic, _, at, strings = struct.unpack_from(">4I", data)
+    if magic != 0xD00DFEED:
+        raise ValueError(f"{path} is no device tree")
+    names, node, nodes = [], {}, []
+    while True:
+        token, = struct.unpack_from(">I", data, at)
+        at += 4
+        if token == 1:
+            end = data.index(b"\0", at)
+            names.append(data[at:end].decode())
+            node = {"path": "/".join(names)}
+            nodes.append(node)
+            at = end + 4 & ~3
+        elif token == 2:
+            names.pop()
+        elif token == 3:
+            size, name = struct.unpack_from(">2I", data, at)
+            name += strings
+            node[data[name:data.index(b"\0", name)].decode()] = data[at + 8:at + 8 + size]
+            at = at + 8 + size + 3 & ~3
+        elif token == 9:
+            break
+    cores = [n for n in nodes if n.get("device_type") == b"cpu\0" and n.get("status", b"okay\0") == b"okay\0"]
+    memory = [n for n in nodes if n.get("device_type") == b"memory\0"]
+    return {"model": nodes[0].get("model", b"").rstrip(b"\0").decode(), "compatible": nodes[0].get("compatible", b"").decode(),
+            "cores": len(cores), "threads": sum(len(n["ibm,ppc-interrupt-server#s"]) // 4 for n in cores),
+            "chips": len({n.get("ibm,chip-id") for n in cores}), "banks": len(memory),
+            "memory": sum(size for n in memory for _, size in struct.iter_unpack(">2Q", n["reg"])),
+            "timebase": struct.unpack(">I", cores[0]["timebase-frequency"])[0]}
+
+
+class First:
+    def __init__(self, o, console, server, guard):
+        self.o, self.console, self.server, self.guard = o, console, server, guard
+        self.machine = {}
+        self.where = "untouched"        # untouched, petitboot, on, off: what the end of the run rests on
+        self.bad = []
+
+    # --- to petitboot's shell
+
+    def power(self):
+        code, words = ask(self.o.ipmi, "status")
+        for _ in range(4):
+            if code == 0:
+                break
+            time.sleep(10)
+            code, words = ask(self.o.ipmi, "status")
+        if code:
+            raise Failed(f"the service processor does not answer: {words}")
+        say(f"the service processor answers: {words}")
+        if "is on" in words and self.o.restart:
+            self.where = "on"
+            self.guard.arm(True)
+            if not switch_off(self.o.ipmi, self.o.slow):
+                raise Failed("the machine does not go off")
+            time.sleep(10)
+        elif "is on" in words:
+            return False
+        self.where = "on"
+        self.guard.arm(True)
+        code, words = ask(self.o.ipmi, "on")
+        if code:
+            raise Failed(f"the machine is not switched on: {words}")
+        say("the machine is switched on; its own firmware comes first and is silent for minutes")
+        return True
+
+    def petitboot(self, new):
+        """To the shell of petitboot. The first text of its menu is answered at once: any key ends its countdown."""
+        end = time.monotonic() + (self.o.power_on if new else 180) * self.o.slow
+        shows = {"menu": MENU, "Linux's shell": LINUX, "the Mac's shell": MAC, "a login": LOGIN}
+        if new:
+            shows["another system"] = STARTED
+        self.console.open()
+        quiet, keys = 0, [REDRAW, REDRAW] if new else [REDRAW, REDRAW, ENTER]
+        while True:
+            name, _ = self.console.wait(shows, end - time.monotonic(), quiet=15)
+            if not name:                                    # a menu drawn before the console was there is drawn again
+                self.console.type(keys[min(quiet, len(keys) - 1)])
+                quiet += 1
+                continue
+            if name == "menu":
+                say("petitboot's menu")
+                self.console.type("x")
+                try:
+                    name, _ = self.console.wait({"Linux's shell": LINUX}, 60 * self.o.slow, quiet=20)
+                except Late:
+                    continue
+                if not name:
+                    continue
+            if name == "the Mac's shell" or name == "a login" or name == "another system":
+                raise Failed(f"{name} is on the console, not petitboot" + ("" if new else "; first.sh --restart switches the machine off first"))
+            code, _ = self.console.run("[ -d /var/petitboot ]", 30 * self.o.slow)
+            if code:
+                raise Failed("the shell on the console is not petitboot's")
+            self.where = "petitboot"
+            say("petitboot's shell")
+            return
+
+    # --- in petitboot's shell
+
+    def part(self, word, seconds):
+        """Runs one part of machine.sh; its own lines are said."""
+        code, out = self.console.run(f"sh /tmp/first/machine.sh {word}", seconds * self.o.slow)
+        lines = re.findall(r"^first: (.*)$", out, re.M)
+        for line in lines:
+            say(f"  {line}")
+        if code:
+            raise Failed(lines[-1] if lines else f"machine.sh {word} ends with {code}: {out[-300:]}")
+        return lines
+
+    def read(self):
+        url = self.server.url
+        code, out = self.console.run(f"mkdir -p /tmp/first; n=0; until wget -q -O /tmp/first/machine.sh {url}/machine.sh; do n=$((n+1)); "
+                                     "[ $n != 40 ] || break; sleep 3; done; [ $n != 40 ]", 400 * self.o.slow)
+        if code:
+            _, out = self.console.run("ip addr; ip route; dmesg | grep -i 'link is\\|tg3\\|bnx2x\\|eth' | tail -n 30", 60 * self.o.slow)
+            raise Failed(f"petitboot's Linux does not reach this Mac on {url.split('/')[2]}: no cable, no address or a closed port\n{out}")
+        self.part("read", 900)
+        path = os.path.join(self.o.machine, "s822.fdt")
+        if os.path.exists(path):
+            self.machine = tree(path)
+            m = self.machine
+            say(f"the machine by its tree: {m['model']}, {m['chips']} chips, {m['cores']} cores, {m['threads']} threads, "
+                f"{m['memory'] / (1 << 30):.0f} GiB in {m['banks']} banks, timebase {m['timebase']} Hz")
+            if "ibm,powernv" not in m["compatible"]:
+                raise Failed(f"this machine does not run OPAL: {m['compatible']!r}")
+
+    def start(self):
+        self.part("load", 900)
+        self.where = "on"
+        say("kexec: the layer and the kernel take over")
+        self.console.type("\x15kexec -e -f\r")
+        for name, pattern, seconds in STAGES:
+            dead = {k: v for k, v in DEAD.items() if not (name == "the layer runs" and k == "the machine started again")}
+            came, found = self.console.wait({name: pattern, **dead}, seconds * self.o.slow)
+            if came != name:
+                self.console.settle(20 * self.o.slow, 120 * self.o.slow)
+                raise Failed(f"{came} before \"{name}\": {found[0].strip()[:200]}")
+            say(f"{name}: {found[0].strip()[:200]}")
+            if name.startswith("interrupts"):
+                self.machine["hid0"] = re.findall(r"0x[0-9a-f]{16}", found[0])[-1]
+
+    # --- at the Mac's shell
+
+    def checks(self):
+        m = self.machine
+        names = {name: m.get(name, "unknown") for name in ("chips", "cores", "threads", "memory", "timebase", "hid0")}
+        folder = os.path.join(self.o.record, "checks")
+        os.makedirs(folder, exist_ok=True)
+        with open(self.o.checks) as f:
+            rows = [line.rstrip("\n").split("\t") for line in f if line.strip() and not line.startswith("#")]
+        for name, seconds, right, command in rows:
+            command = command.format(**names)
+            try:
+                code, out = self.console.run(command, int(seconds) * self.o.slow)
+            except Late as late:
+                self.bad.append(name)
+                say(f"BAD  {name}: {late}")
+                if re.search("|".join(DEAD.values()), self.console.text):
+                    self.console.settle(20 * self.o.slow, 120 * self.o.slow)
+                    raise Failed(f"the kernel stopped in the check {name}")
+                self.console.type("\x03\x03\r")
+                self.console.run("true", 30 * self.o.slow)  # a shell that does not come back ends the checks
+                continue
+            took = time.monotonic() - self.console.began_at
+            out = "\n".join(line.rstrip() for line in out.split("\n"))
+            with open(os.path.join(folder, re.sub(r"\W+", "-", name) + ".txt"), "w") as f:
+                print(f"$ {command}\n{out}\nstatus {code}, {took:.1f} s", file=f)
+            good = re.search(right.format(**names), f"{out}\nstatus {code}")
+            if name == "clock":
+                good = good and 29.5 <= took <= 33
+            if good:
+                say(f"good {name}, {took:.1f} s: {good[0].splitlines()[0][:150]}")
+            else:
+                self.bad.append(name)
+                say(f"BAD  {name}: " + " / ".join([*out.split("\n")[-3:], f"status {code}, {took:.1f} s"])[:400])
+
+    # --- all of it
+
+    def go(self):
+        self.petitboot(self.power())
+        self.read()
+        if self.o.only_read:
+            say("only read, as asked")
+            return
+        self.start()
+        self.checks()
+
+    def finish(self, went):
+        """Brings the machine to its end state and says it. After the kexec, and when it is not known what runs, that is off."""
+        if self.where == "untouched":
+            say("the machine is as it was found")
+            return True
+        if self.where == "petitboot" and not went:
+            say("the machine stands in petitboot, nothing was started; first.sh started again goes on there, first.sh --off switches it off")
+            self.guard.arm(False)
+            return True
+        if switch_off(self.o.ipmi, self.o.slow):
+            self.guard.arm(False)
+            return True
+        self.guard.arm(False)
+        say("THE STATE OF THE MACHINE IS NOT KNOWN: the service processor did not say that it is off. "
+            "By hand: ASMI, Power/Restart Control, Immediate Power Off")
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    for name in ("ipmi", "serve", "www", "record", "machine", "checks"):
+        parser.add_argument(f"--{name}", required=True)
+    for name in ("restart", "only-read", "only-off"):
+        parser.add_argument(f"--{name}", action="store_true")
+    parser.add_argument("--power-on", type=float, default=2700)
+    parser.add_argument("--slow", type=float, default=1)
+    o = parser.parse_args()
+    say.report = open(os.path.join(o.record, "report.txt"), "a", buffering=1)
+    if o.only_off:
+        return 0 if switch_off(o.ipmi, o.slow) else 3
+    for number in signal.SIGTERM, signal.SIGHUP:
+        signal.signal(number, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    guard = Guard(o.ipmi, os.path.join(o.record, "report.txt"))
+    address, _, port = o.serve.partition(":")
+    server = Server(o.www, o.machine, address, int(port or 0))
+    with open(os.path.join(o.www, "machine.sh"), "r+") as script:
+        text = script.read()
+        script.seek(0)
+        script.write(f"url={server.url}\n{text}")
+    server.start()
+    first = First(o, Console(o.ipmi, o.record), server, guard)
+    went = False
+    try:
+        first.go()
+        went = True
+    except KeyboardInterrupt:
+        say("stopped by a signal")
+    except Exception as error:                              # whatever it was, the machine comes to its end state
+        say(f"NOT DONE: {error if isinstance(error, Failed) else repr(error)}")
+    for number in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
+        signal.signal(number, signal.SIG_IGN)
+    try:
+        known = first.finish(went)
+    finally:
+        first.console.close()
+        ask(o.ipmi, "free")
+    if first.bad:
+        say(f"bad checks: {', '.join(first.bad)}")
+    say("done, all as it is to be" if went and known and not first.bad else "not all as it is to be")
+    return 3 if not known else 0 if went and not first.bad else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
