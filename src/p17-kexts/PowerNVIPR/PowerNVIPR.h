@@ -175,7 +175,7 @@ class org_106power_PowerNVIPRDisk : public IOBlockStorageDevice
 public:
     UInt32 number;                      /* the volume is 0:2:number, as Linux names it */
     UInt32 handle;                      /* the adapter's for it, another one after each reset */
-    UInt64 device, lun, identity;       /* that by which it is the same volume after a reset; the last half of its world-wide name */
+    UInt64 device, lun, identity;       /* that by which it is the same volume after a reset; the name after '@' in ipr_write */
     bool seen;
 
     static org_106power_PowerNVIPRDisk *withEntry(org_106power_PowerNVIPR *adapter, UInt32 number, const UInt8 *entry);

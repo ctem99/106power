@@ -6,7 +6,7 @@
  * What may be written to. A volume is read-only, for programs and for the kernel, unless the boot-arg
  *     ipr_write=0:2:<n>[@<name>][,...]
  * names it, by the name Linux gives it: host 0, bus 2, target n, in the order of the adapter's table (C 7036-7062, 1151-1155). <name> is
- * the last half of the volume's world-wide name, as the log gives it; with it the volume is only written to when it is that one: the
+ * the last half of the volume's world-wide name, 16 digits, as the log gives it; with it the volume is only written to when it is that one: the
  * numbers move when a volume is missing. A list with an error in it names nothing. The volumes 0:2:0, 0:2:1 and 0:2:4 (never[]) and
  * any that begins as a disk of AIX does are not written to even when named.
  * This is decided three times: the volume says that it is write-protected, so that nothing opens it for writing; add() refuses a write;
@@ -64,6 +64,7 @@ enum {
     DATA_BYTES = 0x21000, SHARED = DATA_AT + DATA_BYTES,
 
     TRIES = 5, NOT_READY_TRIES = 60,    /* one each second */
+    PATIENCE_SECONDS = 5,               /* for the partitions of a volume, before the next is offered */
     PERIOD = 1000, DEAF_PERIOD = 2      /* of the timer, in milliseconds */
 };
 
@@ -1151,8 +1152,10 @@ bool org_106power_PowerNVIPR::start(IOService *provider)
     running = true;
     listen((1 << MESSAGES) - 1);
     for (n = 0; n < count; n++)
-        if (!disks[n]->isGone())
+        if (!disks[n]->isGone()) {
             disks[n]->registerService();
+            disks[n]->waitQuiet(PATIENCE_SECONDS * 1000000000ULL);                      /* so that disk0, disk1, ... are in the order of the volumes */
+        }
     PMinit();
     provider->joinPMtree(this);
     if (!getDepth(gIOPowerPlane))
@@ -1254,7 +1257,8 @@ bool org_106power_PowerNVIPRDisk::prepare(org_106power_PowerNVIPR *itsAdapter, U
     snprintf(name, sizeof(name), "0:2:%u", (unsigned)number);
     device = ::number(entry + ENTRY_DEVICE, 8);
     lun = ::number(entry + ENTRY_LUN, 8);
-    identity = ::number(entry + ENTRY_NAME + 8, 8);
+    if (!(identity = ::number(entry + ENTRY_NAME + 8, 8)) && !(identity = ::number(entry + ENTRY_NAME, 8)))
+        identity = device;
     text(vendor, inquiry + 8, 8);
     text(product, inquiry + 16, 16);
     text(revision, inquiry + 32, 4);
