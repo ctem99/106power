@@ -1,0 +1,99 @@
+From: 106power <106power@local>
+Date: Tue, 29 Dec 2026 02:00:00 +0300
+Subject: [PATCH 260] ppc/powernv: the serial number and the processor's type where programs read them
+
+The serial number stood in powernv,system-id alone, and a program that asks
+for IOPlatformSerialNumber got none while System Profiler showed one. The
+root has serial-number too, as a G5 has it.
+
+Gestalt's processor type was 0x14D, a number that Apple's list does not
+have, beside a 970 everywhere else. cpu-version is now a 970's with the
+processor's own revision, and powernv,cpu-version has the PVR.
+---
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -103,6 +103,36 @@
+         pnv_fdt_u32(fdt, core, "clock-frequency", &clock))
+         return 0;
+     return clock / 2;
++}
++
++/*
++ * The machine's serial number where a G5 has its own: the root's
++ * serial-number, 43 bytes, of which xnu makes IOPlatformSerialNumber, the
++ * place programs read it from (Apple's TN1103). xnu takes 8 letters at 13
++ * and 3 more at 0; with a '-' anywhere 8 at 12, and up to 12 behind them
++ * (iokit/Kernel/IOPlatformExpert.cpp, createSystemSerialNumberString). A
++ * number that does not go in whole, or that skiboot does not know, is left
++ * out.
++ */
++static void
++root_serial(phandle_t root, const void *fdt)
++{
++    char out[43];
++    const char *s;
++    int len, dash;
++
++    s = fdt ? pnv_fdt_prop(fdt, pnv_fdt_root(fdt), "system-id", &len) : NULL;
++    if (!s || len < 2 || s[len - 1] || !strcasecmp(s, "unavailable") || !strcasecmp(s, "unknown"))
++        return;
++    len = strlen(s);
++    dash = strchr(s, '-') != NULL;
++    if (len > (dash ? 7 : 11))
++        return;
++    memset(out, 0, sizeof(out));
++    memcpy(out + (dash ? 12 : 13), s, len > 8 ? 8 : len);
++    if (len > 8)
++        memcpy(out, s + 8, len - 8);
++    set_property(root, "serial-number", out, sizeof(out));
+ }
+ 
+ /* what skiboot says of the machine itself, for programs that show it */
+@@ -124,6 +154,21 @@
+         if (p && len > 1)
+             set_property(root, names[i][1], p, len);
+     }
++    root_serial(root, fdt);
++}
++
++/*
++ * A processor's version. Programs ask Gestalt for the processor's type
++ * ('cput'), which is 0x100 and the upper half of cpu-version (CarbonCore),
++ * and know Apple's list of it (Gestalt.h: 0x139 is the 970), as sysctl and
++ * host_info say 970 too. So cpu-version has the 970's upper half and the
++ * processor's own revision; the PVR as it is stands in powernv,cpu-version.
++ */
++static void
++cpu_version(phandle_t ph, uint32_t pvr)
++{
++    set_int_property(ph, "powernv,cpu-version", pvr);
++    set_int_property(ph, "cpu-version", 0x00390000 | (pvr & 0xffff));
+ }
+ 
+ /*
+@@ -255,7 +300,7 @@
+          uint32_t n, uint32_t pir, uint32_t server, int boot)
+ {
+     static const char * const copied[] = {
+-        "cpu-version", "clock-frequency", "timebase-frequency",
++        "clock-frequency", "timebase-frequency",
+         "i-cache-size", "d-cache-size", "i-cache-line-size",
+         "d-cache-line-size", "i-cache-block-size", "d-cache-block-size",
+         "ibm,vmx", "64-bit", "ibm,chip-id",
+@@ -278,6 +323,7 @@
+     set_int_property(ph, "reg", n);
+     for (i = 0; i < sizeof(copied) / sizeof(copied[0]); i++)
+         copy_prop(fdt, core, ph, copied[i]);
++    cpu_version(ph, pnv_fdt_u32(fdt, core, "cpu-version", &v) ? mfpvr() : v);
+     /* skiboot leaves out a line size equal to the block size on a real
+        machine (hdata/cpu-common.c 199-204); a G5 gives both */
+     if (!pnv_fdt_prop(fdt, core, "i-cache-line-size", NULL) &&
+@@ -331,7 +377,7 @@
+         fword("active-package");
+         ph = POP();
+         set_int_property(ph, "reg", 0);
+-        set_int_property(ph, "cpu-version", mfpvr());
++        cpu_version(ph, mfpvr());
+         set_int_property(ph, "timebase-frequency",
+                          powernv_table.timebase_freq ?
+                          powernv_table.timebase_freq : POWERNV_TIMEBASE_FREQ);

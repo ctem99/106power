@@ -1,0 +1,24 @@
+A system call that any program can make stopped a processor for good. 0x6004 was vmm_dispatch, of the virtual machine monitor that is not in this
+kernel; its place in the table of the ultra fast traps led to WhoaBaby, an endless branch with the interrupts off. It goes the way of the other
+calls of the monitor now, which hw_exception.s refuses. Virtual PC and other programs that look for the monitor make these calls.
+
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -792,7 +792,7 @@
+  *    The UFTs are dispatched here, the Fast Traps are dispatched in hw_exceptions.s.
+  *
+  * 2. If (syscall & 0xFFFFF000) == 0x00006000, then it is a PPC-only trap.
+- *    One of these (0x6004) is a UFT, but most are dispatched in hw_exceptions.s.  These
++ *    All are dispatched in hw_exceptions.s; 0x6004, once a UFT too, has its bit in the index.  These
+  *    are mostly Blue Box or VMM (Virtual Machine) calls.
+  *
+  * 3. If (syscall & 0xFFFFFFF0) == 0xFFFFFFF0, then it is also a UFT and is dispatched here.
+@@ -873,7 +873,7 @@
+ 			.short	WhoaBaby-baseR					; 0100 1  0x6001 is an impossible index
+ 			.short	WhoaBaby-baseR					; 0100 2  0x6002 is an impossible index
+ 			.short	WhoaBaby-baseR					; 0100 3  0x6003 is an impossible index
+-			.short	WhoaBaby-baseR					; 0100 4  0x6004 is an impossible index
++			.short	uftNormalSyscall-baseR			; 0100 4  0x6004 was vmm_dispatch: refused as the other disabled calls are
+ 			.short	WhoaBaby-baseR					; 0100 5  0x6005 is an impossible index (bb_enable_bluebox)
+ 			.short	WhoaBaby-baseR					; 0100 6  0x6006 is an impossible index (bb_disable_bluebox)
+ 			.short	WhoaBaby-baseR					; 0100 7  0x6007 is an impossible index (bb_settaskenv)
