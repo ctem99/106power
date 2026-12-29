@@ -1,0 +1,985 @@
+Descriptors that close at fork, descriptors with a guard, and the calls that use them.
+  UF_FORKCLOSE   beside UF_EXCLOSE; fork leaves such a descriptor out of the child. F_GETFD and F_SETFD know it as FD_CLOFORK. F_SETFD
+                 gave close-on-exec to any descriptor that had another flag set ("|" binds closer than "?:"): mended.
+  guard          a value and what it forbids stand in struct fileproc; close, dup, dup2, F_DUPFD, F_SETFD, /dev/fd, write, a message over
+                 a local socket and a file port look at them. The guarded calls are in bsd/kern/kern_guarded.c, taken from later xnu.
+  fcntl          F_DUPFD_CLOEXEC (67), and of macOS 27 F_DUPFD_CLOFORK (115) and F_RDADVISEV (116).
+  pipe2, dup3    of macOS 27; preadv and pwritev, with one function for all writes that a guard is asked of.
+  file ports     fileport_makeport and fileport_makefd are compiled for every configuration; their numbers are in bsd/kern/sysent_later.c.
+  fg_dir         where getattrlistbulk stands in a folder, freed with the open file.
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -96,6 +96,10 @@
+ #include <sys/uio_internal.h>
+ 
+ #include <security/audit/audit.h>
++#include <sys/guarded.h>
++#include <sys/reason.h>
++#include <sys/sysent_later.h>
++#include <vfs/vfs_from.h>
+ 
+ #include <sys/mount_internal.h>
+ #include <sys/kdebug.h>
+@@ -126,23 +130,14 @@ int falloc_locked(proc_t p, struct fileproc **resultfp, int *resultfd, vfs_conte
+ void fg_drop(struct fileproc * fp);
+ void fg_free(struct fileglob *fg);
+ void fg_ref(struct fileproc * fp);
+-#if CONFIG_EMBEDDED
+ void fileport_releasefg(struct fileglob *fg);
+-#endif /* CONFIG_EMBEDDED */
+ 
+ /* flags for close_internal_locked */
+ #define FD_DUP2RESV 1
+-static int close_internal_locked(struct proc *p, int fd, struct fileproc *fp, int flags);
++int close_internal_locked(struct proc *p, int fd, struct fileproc *fp, int flags);
+ 
+ static int closef_finish(struct fileproc *fp, struct fileglob *fg, proc_t p, vfs_context_t ctx);
+ 
+-/* We don't want these exported */
+-__private_extern__
+-int open1(vfs_context_t, struct nameidata *, int, struct vnode_attr *, int32_t *);
+-
+-__private_extern__
+-int unlink1(vfs_context_t, struct nameidata *, int);
+-
+ static void _fdrelse(struct proc * p, int fd);
+ 
+ 
+@@ -441,6 +436,18 @@ out:
+ 
+ 
+ 
++/*
++ * The flags a descriptor starts with: O_CLOEXEC and O_CLOFORK of `flags'. Called under proc_fdlock.
++ */
++void
++fdflags_open(proc_t p, int fd, int flags)
++{
++	if (flags & O_CLOEXEC)
++		*fdflags(p, fd) |= UF_EXCLOSE;
++	if (flags & O_CLOFORK)
++		*fdflags(p, fd) |= UF_FORKCLOSE;
++}
++
+ /*
+  * dup
+  *
+@@ -469,6 +476,12 @@ dup(proc_t p, struct dup_args *uap, int32_t *retval)
+ 		proc_fdunlock(p);
+ 		return(error);
+ 	}
++	if (fp_isguarded(fp, GUARD_DUP)) {
++		error = fp_guard_exception(p, old, fp, kGUARD_EXC_DUP);
++		fp_drop(p, old, fp, 1);
++		proc_fdunlock(p);
++		return (error);
++	}
+ 	if ( (error = fdalloc(p, 0, &new)) ) {
+ 		fp_drop(p, old, fp, 1);
+ 		proc_fdunlock(p);
+@@ -482,6 +495,8 @@ dup(proc_t p, struct dup_args *uap, int32_t *retval)
+ }
+ 
+ 
++static int dup2_common(proc_t p, int old, int new, int flags, int32_t *retval);
++
+ /*
+  * dup2
+  *
+@@ -500,9 +515,26 @@ dup(proc_t p, struct dup_args *uap, int32_t *retval)
+  */
+ int
+ dup2(proc_t p, struct dup2_args *uap, int32_t *retval)
++{
++	return (dup2_common(p, uap->from, uap->to, 0, retval));
++}
++
++/*
++ * dup3, as macOS 27 has it (its source is not published; answers read from macOS 27.2.1 by calling it): dup2 with
++ * the flags of the new descriptor, O_CLOEXEC and O_CLOFORK. The same descriptor twice is an error.
++ */
++int
++dup3(proc_t p, struct dup3_args *uap, int32_t *retval)
++{
++	if ((uap->flags & ~(O_CLOEXEC | O_CLOFORK)) || uap->from == uap->to)
++		return (EINVAL);
++	return (dup2_common(p, uap->from, uap->to, uap->flags, retval));
++}
++
++static int
++dup2_common(proc_t p, int old, int new, int flags, int32_t *retval)
+ {
+ 	struct filedesc *fdp = p->p_fd;
+-	int old = uap->from, new = uap->to;
+ 	int i, error;
+ 	struct fileproc *fp, *nfp;
+ 
+@@ -513,6 +545,12 @@ startover:
+ 		proc_fdunlock(p);
+ 		return(error);
+ 	}
++	if (fp_isguarded(fp, GUARD_DUP)) {
++		error = fp_guard_exception(p, old, fp, kGUARD_EXC_DUP);
++		fp_drop(p, old, fp, 1);
++		proc_fdunlock(p);
++		return (error);
++	}
+ 	if (new < 0 ||
+ 		(rlim_t)new >= p->p_rlimit[RLIMIT_NOFILE].rlim_cur ||
+ 	    new >= maxfiles) {
+@@ -549,6 +587,12 @@ closeit:
+ 
+ 		if ((fdp->fd_ofiles[new] != NULL)  && ((error = fp_lookup(p, new, &nfp, 1)) == 0)) {
+ 			fp_drop(p, old, fp, 1);
++			if (fp_isguarded(nfp, GUARD_CLOSE)) {
++				error = fp_guard_exception(p, new, nfp, kGUARD_EXC_CLOSE);
++				fp_drop(p, new, nfp, 1);
++				proc_fdunlock(p);
++				return (error);
++			}
+ 			(void)close_internal_locked(p, new, nfp, FD_DUP2RESV);
+ #if DIAGNOSTIC
+ 			proc_fdlock_assert(p, LCK_MTX_ASSERT_OWNED);
+@@ -575,6 +619,8 @@ closeit:
+ 		panic("dup2-1: unreserved  fileflags  with new %d\n", new);
+ #endif
+ 	error = finishdup(p, fdp, old, new, retval);
++	if (error == 0)
++		fdflags_open(p, new, flags);
+ 	fp_drop(p, old, fp, 1);
+ 	proc_fdunlock(p);
+ 
+@@ -723,6 +769,12 @@ fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 	switch (uap->cmd) {
+ 
+ 	case F_DUPFD:
++	case F_DUPFD_CLOEXEC:
++	case F_DUPFD_CLOFORK:
++		if (fp_isguarded(fp, GUARD_DUP)) {
++			error = fp_guard_exception(p, fd, fp, kGUARD_EXC_DUP);
++			goto out;
++		}
+ 		newmin = CAST_DOWN_EXPLICIT(int, uap->arg); /* arg is an int, so we won't lose bits */
+ 		AUDIT_ARG(value32, newmin);
+ 		if ((u_int)newmin >= p->p_rlimit[RLIMIT_NOFILE].rlim_cur ||
+@@ -733,17 +785,32 @@ fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 		if ( (error = fdalloc(p, newmin, &i)) )
+ 			goto out;
+ 		error = finishdup(p, fdp, fd, i, retval);
++		if (error == 0 && uap->cmd != F_DUPFD)
++			fdflags_open(p, i, uap->cmd == F_DUPFD_CLOEXEC ? O_CLOEXEC : O_CLOFORK);
+ 		goto out;
+ 
+ 	case F_GETFD:
+-		*retval = (*pop & UF_EXCLOSE)? 1 : 0;
++		*retval = ((*pop & UF_EXCLOSE) ? FD_CLOEXEC : 0) | ((*pop & UF_FORKCLOSE) ? FD_CLOFORK : 0);
+ 		error = 0;
+ 		goto out;
+ 
+ 	case F_SETFD:
+ 		AUDIT_ARG(value32, uap->arg);
+-		*pop = (*pop &~ UF_EXCLOSE) |
+-			(uap->arg & 1)? UF_EXCLOSE : 0;
++		/*
++		 * A guarded descriptor stays close-on-exec: to ask for less breaks the guard. One guarded against
++		 * closing stays close-on-fork, and nothing is said of it.
++		 */
++		if (fp->fp_guard_attrs && (uap->arg & FD_CLOEXEC) == 0) {
++			error = fp_guard_exception(p, fd, fp, kGUARD_EXC_NOCLOEXEC);
++			goto out;
++		}
++		*pop &= ~UF_EXCLOSE;
++		if (uap->arg & FD_CLOEXEC)
++			*pop |= UF_EXCLOSE;
++		if (uap->arg & FD_CLOFORK)
++			*pop |= UF_FORKCLOSE;
++		else if (!fp_isguarded(fp, GUARD_CLOSE))
++			*pop &= ~UF_FORKCLOSE;
+ 		error = 0;
+ 		goto out;
+ 
+@@ -1170,6 +1237,66 @@ fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 		goto outdrop;
+ 		}
+ 
++	/*
++	 * Several of them in one call, as macOS 27 has it; its source is not published: limits and errors were read
++	 * from macOS 27.2.1 by calling it on HFS Plus.
++	 */
++	case F_RDADVISEV: {
++		/* as programs lay out an array of them; this header packs its own */
++		struct { off_t offset; int count, pad; } *ranges;
++		struct radvisory one;
++		user_addr_t from;
++		unsigned int flags, count, n;
++
++		if (fp->f_type != DTYPE_VNODE) {
++			error = EBADF;
++			goto out;
++		}
++		vp = (struct vnode *)fp->f_data;
++		proc_fdunlock(p);
++
++		if (is64bit) {
++			struct { unsigned int flags, count; user64_addr_t ranges; } v;
++
++			error = copyin(argp, (caddr_t)&v, sizeof (v));
++			flags = v.flags; count = v.count; from = v.ranges;
++		} else {
++			struct { unsigned int flags, count; user32_addr_t ranges; } v;
++
++			error = copyin(argp, (caddr_t)&v, sizeof (v));
++			flags = v.flags; count = v.count; from = v.ranges;
++		}
++		if (error)
++			goto outdrop;
++		if (count == 0 || count > 64) {
++			error = EINVAL;
++			goto outdrop;
++		}
++		if (flags != 0) {
++			error = (flags & F_RDADVISEV_NOAGE) ? EPERM : ENOTTY;
++			goto outdrop;
++		}
++		MALLOC(ranges, void *, count * sizeof (*ranges), M_TEMP, M_WAITOK);
++		if (ranges == NULL) {
++			error = ENOMEM;
++			goto outdrop;
++		}
++		error = copyin(from, (caddr_t)ranges, count * sizeof (*ranges));
++		for (n = 0; n < count && error == 0; n++)
++			if (ranges[n].offset < 0 || ranges[n].count < 0)
++				error = EINVAL;
++		if (error == 0 && (error = vnode_getwithref(vp)) == 0) {
++			for (n = 0; n < count && error == 0; n++) {
++				one.ra_offset = ranges[n].offset;
++				one.ra_count = ranges[n].count;
++				error = VNOP_IOCTL(vp, F_RDADVISE, (caddr_t)&one, 0, &context);
++			}
++			(void)vnode_put(vp);
++		}
++		FREE(ranges, M_TEMP);
++		goto outdrop;
++		}
++
+ 	case F_READBOOTSTRAP:
+ 	case F_WRITEBOOTSTRAP: {
+ 		user32_fbootstraptransfer_t user32_fbt_struct;
+@@ -1849,6 +1976,13 @@ close_nocancel(proc_t p, struct close_nocancel_args *uap, __unused int32_t *retv
+ 		return(error);
+ 	}
+ 
++	if (fp_isguarded(fp, GUARD_CLOSE)) {
++		error = fp_guard_exception(p, fd, fp, kGUARD_EXC_CLOSE);
++		fp_drop(p, fd, fp, 1);
++		proc_fdunlock(p);
++		return (error);
++	}
++
+ 	error = close_internal_locked(p, fd, fp, 0);
+ 
+ 	proc_fdunlock(p);
+@@ -1880,7 +2014,7 @@ close_nocancel(proc_t p, struct close_nocancel_args *uap, __unused int32_t *retv
+  *		has not been subsequently changes out from under it, if the
+  *		caller made the call with the lock held.
+  */
+-static int
++int
+ close_internal_locked(proc_t p, int fd, struct fileproc *fp, int flags)
+ {
+ 	struct filedesc *fdp = p->p_fd;
+@@ -2003,7 +2137,7 @@ close_internal_locked(proc_t p, int fd, struct fileproc *fp, int flags)
+  *		XXX switch on node type is bogus; need a stat in struct
+  *		XXX fileops instead.
+  */
+-static int
++int
+ fstat1(proc_t p, int fd, user_addr_t ub, user_addr_t xsecurity, user_addr_t xsecurity_size, int isstat64)
+ {
+ 	struct fileproc *fp;
+@@ -3222,6 +3356,32 @@ file_vnode(int fd, struct vnode **vpp)
+ 	return(0);
+ }
+ 
++/*
++ * vnode_getfromfd
++ *
++ * Description:	The vnode of an open file, with an iocount, which the caller gives back with vnode_put(). The vnode's
++ *		identity is taken with the descriptor: one that has been recycled meanwhile is not returned.
++ *
++ * Returns:	0, EBADF, ENOTSUP (not a file or a folder), ENOENT
++ */
++int
++vnode_getfromfd(vfs_context_t ctx, int fd, vnode_t *vpp)
++{
++	proc_t p = vfs_context_proc(ctx);
++	struct fileproc *fp;
++	vnode_t vp;
++	int error;
++
++	*vpp = NULLVP;
++	if ((error = fp_getfvp(p, fd, &fp, &vp)) != 0)
++		return (error);
++	error = vnode_getwithref(vp);
++	(void) fp_drop(p, fd, fp, 0);
++	if (error == 0)
++		*vpp = vp;
++	return (error);
++}
++
+ 
+ /*
+  * file_vnode_withvid
+@@ -3663,6 +3823,7 @@ fg_free(struct fileglob *fg)
+ 	if (IS_VALID_CRED(fg->fg_cred)) {
+ 		kauth_cred_unref(&fg->fg_cred);
+ 	}
++	fd_dir_free(fg);
+ 	lck_mtx_destroy(&fg->fg_lock, file_lck_grp);
+ 
+ #if CONFIG_MACF
+@@ -3900,6 +4061,22 @@ fdcopy(proc_t p, vnode_t uth_cdir)
+ 		(void) memcpy(newfdp->fd_ofileflags, fdp->fd_ofileflags,
+ 					(newfdp->fd_lastfile + 1) * sizeof(*fdp->fd_ofileflags));
+ 
++		/*
++		 * Those marked close-on-fork stay with the parent; they were copied as addresses only. A guard is not
++		 * inherited either: the child's descriptor is without one.
++		 */
++		for (i = newfdp->fd_lastfile; i >= 0; i--) {
++			if (newfdp->fd_ofiles[i] != NULL &&
++			    (newfdp->fd_ofileflags[i] & (UF_FORKCLOSE | UF_RESERVED)) == UF_FORKCLOSE) {
++				newfdp->fd_ofiles[i] = NULL;
++				newfdp->fd_ofileflags[i] = 0;
++				if (i < newfdp->fd_freefile)
++					newfdp->fd_freefile = i;
++			}
++			if (newfdp->fd_ofiles[i] == NULL && i == newfdp->fd_lastfile && i > 0)
++				newfdp->fd_lastfile--;
++		}
++
+ 		/*
+ 		 * kq descriptors cannot be copied.
+ 		 */
+@@ -4329,7 +4506,11 @@ out1:
+ 
+ }
+ 
+-#if CONFIG_EMBEDDED
++/*
++ * The two calls below are 430 and 431 of xnu-12377 and later, which mean other calls to programs of this kernel's
++ * time: they are reached through the table for later programs only (bsd/kern/sysent_later.c).
++ */
++
+ /*
+  * fileport_makeport
+  *
+@@ -4370,6 +4551,14 @@ fileport_makeport(proc_t p, struct fileport_makeport_args *uap,
+ 		goto out;
+ 	}
+ 
++	proc_fdlock(p);
++	if (fp_isguarded(fp, GUARD_FILEPORT)) {
++		err = fp_guard_exception(p, fd, fp, kGUARD_EXC_FILEPORT);
++		proc_fdunlock(p);
++		goto out;
++	}
++	proc_fdunlock(p);
++
+ 	/* Dropped when port is deallocated */
+ 	fg = fp->f_fglob;
+ 	fg_ref(fp);
+@@ -4500,7 +4689,6 @@ out:
+ 
+ 	return err;
+ }
+-#endif /* CONFIG_EMBEDDED */
+ 
+ 
+ /*
+@@ -4550,6 +4738,10 @@ dupfdopen(struct filedesc *fdp, int indx, int dfd, int mode, int error)
+ 	        proc_fdunlock(p);
+ 		return (EBADF);
+ 	}
++	if (fp_isguarded(wfp, GUARD_DUP)) {	/* an error only, as in later xnu */
++		proc_fdunlock(p);
++		return (EPERM);
++	}
+ #if CONFIG_MACF
+ 	myerror = mac_file_check_dup(proc_ucred(p), wfp->f_fglob, dfd);
+ 	if (myerror) {
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -1053,8 +1053,19 @@ kqueue_dealloc(struct kqueue *kq)
+ 	FREE_ZONE(kq, sizeof(struct kqueue), M_KQUEUE);
+ }
+ 
++int kqueue_internal(struct proc *p, fp_initfn_t fp_init, void *initarg, int32_t *retval);
++
+ int
+ kqueue(struct proc *p, __unused struct kqueue_args *uap, int32_t *retval)
++{
++	return (kqueue_internal(p, NULL, NULL, retval));
++}
++
++/*
++ * kqueue() for a descriptor that is guarded from the start (kern_guarded.c): it is close-on-exec and close-on-fork.
++ */
++int
++kqueue_internal(struct proc *p, fp_initfn_t fp_init, void *initarg, int32_t *retval)
+ {
+ 	struct kqueue *kq;
+ 	struct fileproc *fp;
+@@ -1065,6 +1076,8 @@ kqueue(struct proc *p, __unused struct kqueue_args *uap, int32_t *retval)
+ 		return (error);
+ 	}
+ 
++	if (fp_init != NULL)
++		(*fp_init)(fp, initarg);
+ 	kq = kqueue_alloc(p);
+ 	if (kq == NULL) {
+ 		fp_free(p, fd, fp);
+@@ -1077,6 +1090,8 @@ kqueue(struct proc *p, __unused struct kqueue_args *uap, int32_t *retval)
+ 	fp->f_data = (caddr_t)kq;
+ 
+ 	proc_fdlock(p);
++	if (fp_init != NULL)
++		fdflags_open(p, fd, O_CLOEXEC | O_CLOFORK);
+ 	procfdtbl_releasefd(p, fd, NULL);
+ 	fp_drop(p, fd, fp, 1);
+ 	proc_fdunlock(p);
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -130,6 +130,15 @@
+ #include <kern/wait_queue.h>
+ #include <kern/kalloc.h>
+ #include <sys/vnode_internal.h>
++#include <sys/guarded.h>
++
++/* read and write at a place in the file (FOF_OFFSET) or at its own, with a guard to give or without (kern_guarded.c) */
++int	write_internal(proc_t p, int fd, user_addr_t buf, user_size_t nbyte, off_t offset, int flags, guardid_t *puguard,
++	    user_ssize_t *retval);
++int	writev_uio(proc_t p, int fd, user_addr_t user_iovp, int iovcnt, off_t offset, int flags, guardid_t *puguard,
++	    user_ssize_t *retval);
++static int readv_uio(proc_t p, int fd, user_addr_t user_iovp, int iovcnt, off_t offset, int flags, user_ssize_t *retval);
++static int write_lookup(proc_t p, int fd, off_t offset, int flags, guardid_t *puguard, struct fileproc **fpp);
+ 
+ /* XXX should be in a header file somewhere */
+ void evsofree(struct socket *);
+@@ -138,8 +147,8 @@ void postpipeevent(struct pipe *, int);
+ void postevent(struct socket *, struct sockbuf *, int);
+ extern kern_return_t IOBSDGetPlatformUUID(__darwin_uuid_t uuid, mach_timespec_t timeoutp);
+ 
+-int rd_uio(struct proc *p, int fdes, uio_t uio, user_ssize_t *retval);
+-int wr_uio(struct proc *p, int fdes, uio_t uio, user_ssize_t *retval);
++int rd_uio(struct proc *p, int fdes, uio_t uio, int flags, user_ssize_t *retval);
++int wr_uio(struct proc *p, int fdes, uio_t uio, int flags, guardid_t *puguard, user_ssize_t *retval);
+ extern void	*get_bsduthreadarg(thread_t);
+ extern int	*get_bsduthreadrval(thread_t);
+ 
+@@ -380,20 +389,39 @@ readv(struct proc *p, struct readv_args *uap, user_ssize_t *retval)
+ 
+ int
+ readv_nocancel(struct proc *p, struct readv_nocancel_args *uap, user_ssize_t *retval)
++{
++	return (readv_uio(p, uap->fd, uap->iovp, uap->iovcnt, 0, 0, retval));
++}
++
++int
++preadv(proc_t p, struct preadv_args *uap, user_ssize_t *retval)
++{
++	__pthread_testcancel(1);
++	return (preadv_nocancel(p, (struct preadv_nocancel_args *)uap, retval));
++}
++
++int
++preadv_nocancel(proc_t p, struct preadv_nocancel_args *uap, user_ssize_t *retval)
++{
++	return (readv_uio(p, uap->fd, uap->iovp, uap->iovcnt, uap->offset, FOF_OFFSET, retval));
++}
++
++static int
++readv_uio(proc_t p, int fd, user_addr_t user_iovp, int iovcnt, off_t offset, int flags, user_ssize_t *retval)
+ {
+ 	uio_t auio = NULL;
+ 	int error;
+ 	struct user_iovec *iovp;
+ 
+-	/* Verify range bedfore calling uio_create() */
+-	if (uap->iovcnt <= 0 || uap->iovcnt > UIO_MAXIOV)
++	/* Verify range before calling uio_create() */
++	if (iovcnt <= 0 || iovcnt > UIO_MAXIOV)
+ 		return (EINVAL);
+ 
+ 	/* allocate a uio large enough to hold the number of iovecs passed */
+-	auio = uio_create(uap->iovcnt, 0,
++	auio = uio_create(iovcnt, offset,
+ 				  (IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32),
+ 				  UIO_READ);
+-				  
++
+ 	/* get location of iovecs within the uio.  then copyin the iovecs from
+ 	 * user space.
+ 	 */
+@@ -402,13 +430,13 @@ readv_nocancel(struct proc *p, struct readv_nocancel_args *uap, user_ssize_t *re
+ 		error = ENOMEM;
+ 		goto ExitThisRoutine;
+ 	}
+-	error = copyin_user_iovec_array(uap->iovp,
++	error = copyin_user_iovec_array(user_iovp,
+ 		IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32,
+-		uap->iovcnt, iovp);
++		iovcnt, iovp);
+ 	if (error) {
+ 		goto ExitThisRoutine;
+ 	}
+-	
++
+ 	/* finalize uio_t for use and do the IO 
+ 	 */
+ 	uio_calculateresid(auio);
+@@ -417,7 +445,7 @@ readv_nocancel(struct proc *p, struct readv_nocancel_args *uap, user_ssize_t *re
+ 		error = EINVAL;
+ 		goto ExitThisRoutine;
+ 	}
+-	error = rd_uio(p, uap->fd, auio, retval);
++	error = rd_uio(p, fd, auio, flags, retval);
+ 
+ ExitThisRoutine:
+ 	if (auio != NULL) {
+@@ -445,29 +473,7 @@ write(struct proc *p, struct write_args *uap, user_ssize_t *retval)
+ int
+ write_nocancel(struct proc *p, struct write_nocancel_args *uap, user_ssize_t *retval)
+ {
+-	struct fileproc *fp;
+-	int error;      
+-	int fd = uap->fd;
+-
+-	AUDIT_ARG(fd, fd);
+-
+-	error = fp_lookup(p,fd,&fp,0);
+-	if (error)
+-		return(error);
+-	if ((fp->f_flag & FWRITE) == 0) {
+-		error = EBADF;
+-	} else {
+-		struct vfs_context context = *(vfs_context_current());
+-		context.vc_ucred = fp->f_fglob->fg_cred;
+-
+-		error = dofilewrite(&context, fp, uap->cbuf, uap->nbyte,
+-			(off_t)-1, 0, retval);
+-	}
+-	if (error == 0)
+-	        fp_drop_written(p, fd, fp);
+-	else
+-	        fp_drop(p, fd, fp, 0);
+-	return(error);  
++	return (write_internal(p, uap->fd, uap->cbuf, uap->nbyte, (off_t)-1, 0, NULL, retval));
+ }
+ 
+ /*                          
+@@ -491,54 +497,68 @@ pwrite(struct proc *p, struct pwrite_args *uap, user_ssize_t *retval)
+ int
+ pwrite_nocancel(struct proc *p, struct pwrite_nocancel_args *uap, user_ssize_t *retval)
+ {
+-        struct fileproc *fp;
+-        int error; 
+-	int fd = uap->fd;
+-	vnode_t vp  = (vnode_t)0;
++	int error = write_internal(p, uap->fd, uap->buf, uap->nbyte, uap->offset, FOF_OFFSET, NULL, retval);
+ 
+-	AUDIT_ARG(fd, fd);
++	KERNEL_DEBUG_CONSTANT((BSDDBG_CODE(DBG_BSD_SC_EXTENDED_INFO, SYS_pwrite) | DBG_FUNC_NONE),
++	      uap->fd, uap->nbyte, (unsigned int)((uap->offset >> 32)), (unsigned int)(uap->offset), 0);
++	return (error);
++}
+ 
+-	error = fp_lookup(p,fd,&fp,0);
+-	if (error)
+-		return(error);
++/*
++ * The open file of a descriptor that is to be written to: `puguard' is the guard the caller gives, NULL where it
++ * knows of none. With FOF_OFFSET the file has to have places.
++ */
++static int
++write_lookup(proc_t p, int fd, off_t offset, int flags, guardid_t *puguard, struct fileproc **fpp)
++{
++	struct fileproc *fp;
++	vnode_t vp;
++	int error;
+ 
++	AUDIT_ARG(fd, fd);
++	error = puguard ? fp_lookup_guarded(p, fd, *puguard, &fp, 0) : fp_lookup(p, fd, &fp, 0);
++	if (error)
++		return (error);
+ 	if ((fp->f_flag & FWRITE) == 0) {
+ 		error = EBADF;
+-	} else {
+-		struct vfs_context context = *vfs_context_current();
+-		context.vc_ucred = fp->f_fglob->fg_cred;
+-
+-		if (fp->f_type != DTYPE_VNODE) {
+-			error = ESPIPE;
+-			goto errout;
+-		}
++	} else if (puguard == NULL && fp->fp_guard_attrs != 0 && fp_isguarded(fp, GUARD_WRITE)) {
++		proc_fdlock(p);
++		error = fp_guard_exception(p, fd, fp, kGUARD_EXC_WRITE);
++		proc_fdunlock(p);
++	} else if (flags & FOF_OFFSET) {
+ 		vp = (vnode_t)fp->f_fglob->fg_data;
+-		if (vnode_isfifo(vp)) {
++		if (fp->f_type != DTYPE_VNODE || vnode_isfifo(vp))
+ 			error = ESPIPE;
+-			goto errout;
+-		} 
+-		if ((vp->v_flag & VISTTY)) {
++		else if ((vp->v_flag & VISTTY))
+ 			error = ENXIO;
+-			goto errout;
+-		}
+-		if (uap->offset == (off_t)-1) {
++		else if (offset < 0)
+ 			error = EINVAL;
+-			goto errout;
+-		}
++	}
++	if (error) {
++		fp_drop(p, fd, fp, 0);
++		return (error);
++	}
++	*fpp = fp;
++	return (0);
++}
+ 
+-		    error = dofilewrite(&context, fp, uap->buf, uap->nbyte,
+-			uap->offset, FOF_OFFSET, retval);
+-        }
+-errout:
++int
++write_internal(proc_t p, int fd, user_addr_t buf, user_size_t nbyte, off_t offset, int flags, guardid_t *puguard,
++    user_ssize_t *retval)
++{
++	struct vfs_context context = *(vfs_context_current());
++	struct fileproc *fp;
++	int error;
++
++	if ((error = write_lookup(p, fd, offset, flags, puguard, &fp)) != 0)
++		return (error);
++	context.vc_ucred = fp->f_fglob->fg_cred;
++	error = dofilewrite(&context, fp, buf, nbyte, offset, flags, retval);
+ 	if (error == 0)
+ 	        fp_drop_written(p, fd, fp);
+ 	else
+ 	        fp_drop(p, fd, fp, 0);
+-
+-	KERNEL_DEBUG_CONSTANT((BSDDBG_CODE(DBG_BSD_SC_EXTENDED_INFO, SYS_pwrite) | DBG_FUNC_NONE),
+-	      uap->fd, uap->nbyte, (unsigned int)((uap->offset >> 32)), (unsigned int)(uap->offset), 0);
+-	
+-        return(error);
++	return (error);
+ }
+ 
+ /*
+@@ -598,22 +618,41 @@ writev(struct proc *p, struct writev_args *uap, user_ssize_t *retval)
+ 
+ int
+ writev_nocancel(struct proc *p, struct writev_nocancel_args *uap, user_ssize_t *retval)
++{
++	return (writev_uio(p, uap->fd, uap->iovp, uap->iovcnt, 0, 0, NULL, retval));
++}
++
++int
++pwritev(proc_t p, struct pwritev_args *uap, user_ssize_t *retval)
++{
++	__pthread_testcancel(1);
++	return (pwritev_nocancel(p, (struct pwritev_nocancel_args *)uap, retval));
++}
++
++int
++pwritev_nocancel(proc_t p, struct pwritev_nocancel_args *uap, user_ssize_t *retval)
++{
++	return (writev_uio(p, uap->fd, uap->iovp, uap->iovcnt, uap->offset, FOF_OFFSET, NULL, retval));
++}
++
++int
++writev_uio(proc_t p, int fd, user_addr_t user_iovp, int iovcnt, off_t offset, int flags, guardid_t *puguard,
++    user_ssize_t *retval)
+ {
+ 	uio_t auio = NULL;
+ 	int error;
+ 	struct user_iovec *iovp;
+ 
+-	AUDIT_ARG(fd, uap->fd);
+-
+-	/* Verify range bedfore calling uio_create() */
+-	if (uap->iovcnt <= 0 || uap->iovcnt > UIO_MAXIOV)
++	AUDIT_ARG(fd, fd);
++	/* Verify range before calling uio_create() */
++	if (iovcnt <= 0 || iovcnt > UIO_MAXIOV)
+ 		return (EINVAL);
+ 
+ 	/* allocate a uio large enough to hold the number of iovecs passed */
+-	auio = uio_create(uap->iovcnt, 0,
++	auio = uio_create(iovcnt, offset,
+ 				  (IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32),
+ 				  UIO_WRITE);
+-				  
++
+ 	/* get location of iovecs within the uio.  then copyin the iovecs from
+ 	 * user space.
+ 	 */
+@@ -622,13 +661,13 @@ writev_nocancel(struct proc *p, struct writev_nocancel_args *uap, user_ssize_t *
+ 		error = ENOMEM;
+ 		goto ExitThisRoutine;
+ 	}
+-	error = copyin_user_iovec_array(uap->iovp,
++	error = copyin_user_iovec_array(user_iovp,
+ 		IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32,
+-		uap->iovcnt, iovp);
++		iovcnt, iovp);
+ 	if (error) {
+ 		goto ExitThisRoutine;
+ 	}
+-	
++
+ 	/* finalize uio_t for use and do the IO 
+ 	 */
+ 	uio_calculateresid(auio);
+@@ -637,7 +676,7 @@ writev_nocancel(struct proc *p, struct writev_nocancel_args *uap, user_ssize_t *
+ 		error = EINVAL;
+ 		goto ExitThisRoutine;
+ 	}
+-	error = wr_uio(p, uap->fd, auio, retval);
++	error = wr_uio(p, fd, auio, flags, puguard, retval);
+ 
+ ExitThisRoutine:
+ 	if (auio != NULL) {
+@@ -648,25 +687,19 @@ ExitThisRoutine:
+ 
+ 
+ int
+-wr_uio(struct proc *p, int fdes, uio_t uio, user_ssize_t *retval)
++wr_uio(struct proc *p, int fdes, uio_t uio, int flags, guardid_t *puguard, user_ssize_t *retval)
+ {
+ 	struct fileproc *fp;
+ 	int error;
+ 	user_ssize_t count;
+ 	struct vfs_context context = *vfs_context_current();
+ 
+-	error = fp_lookup(p,fdes,&fp,0);
+-	if (error)
+-		return(error);
+-
+-	if ((fp->f_flag & FWRITE) == 0) {
+-		error = EBADF;
+-		goto out;
+-	}
++	if ((error = write_lookup(p, fdes, uio_offset(uio), flags, puguard, &fp)) != 0)
++		return (error);
+ 	count = uio_resid(uio);
+ 
+ 	context.vc_ucred = fp->f_cred;
+-	error = fo_write(fp, uio, 0, &context);
++	error = fo_write(fp, uio, flags, &context);
+ 	if (error) {
+ 		if (uio_resid(uio) != count && (error == ERESTART ||
+ 						error == EINTR || error == EWOULDBLOCK))
+@@ -677,7 +710,6 @@ wr_uio(struct proc *p, int fdes, uio_t uio, user_ssize_t *retval)
+ 	}
+ 	*retval = count - uio_resid(uio);
+ 
+-out:
+ 	if ( (error == 0) )
+ 	        fp_drop_written(p, fdes, fp);
+ 	else
+@@ -687,21 +719,21 @@ out:
+ 
+ 
+ int
+-rd_uio(struct proc *p, int fdes, uio_t uio, user_ssize_t *retval)
++rd_uio(struct proc *p, int fdes, uio_t uio, int flags, user_ssize_t *retval)
+ {
+ 	struct fileproc *fp;
+ 	int error;
+ 	user_ssize_t count;
+ 	struct vfs_context context = *vfs_context_current();
+ 
+-	if ( (error = preparefileread(p, &fp, fdes, 0)) )
++	if ( (error = preparefileread(p, &fp, fdes, (flags & FOF_OFFSET) != 0)) )
+ 	        return (error);
+ 
+ 	count = uio_resid(uio);
+ 
+ 	context.vc_ucred = fp->f_cred;
+ 
+-	error = fo_read(fp, uio, 0, &context);
++	error = fo_read(fp, uio, flags, &context);
+ 
+ 	if (error) {
+ 	        if (uio_resid(uio) != count && (error == ERESTART ||
+--- a/bsd/kern/sys_pipe.c
++++ b/bsd/kern/sys_pipe.c
+@@ -325,8 +325,28 @@ pipe_touch(struct pipe *tpipe, int touch)
+  */
+ 
+ /* ARGSUSED */
++static int pipe_common(proc_t p, int flags, int32_t *retval);
++
+ int
+ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
++{
++	return (pipe_common(p, 0, retval));
++}
++
++/*
++ * pipe2, as macOS 27 has it (its source is not published; answers read from macOS 27.2.1 by calling it): both
++ * descriptors come in the result registers, as from pipe.
++ */
++int
++pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)
++{
++	if (uap->flags & ~(O_NONBLOCK | O_CLOEXEC | O_CLOFORK))
++		return (EINVAL);
++	return (pipe_common(p, uap->flags, retval));
++}
++
++static int
++pipe_common(proc_t p, int flags, int32_t *retval)
+ {
+ 	struct fileproc *rf, *wf;
+ 	struct pipe *rpipe, *wpipe;
+@@ -374,7 +394,7 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+ 	 * pipes... this is what we've always
+ 	 * supported..
+ 	 */
+-	rf->f_flag = FREAD;
++	rf->f_flag = FREAD | (flags & FNONBLOCK);
+ 	rf->f_type = DTYPE_PIPE;
+ 	rf->f_data = (caddr_t)rpipe;
+ 	rf->f_ops = &pipeops;
+@@ -384,7 +404,7 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+ 		fp_free(p, retval[0], rf);
+ 	        goto freepipes;
+ 	}
+-	wf->f_flag = FWRITE;
++	wf->f_flag = FWRITE | (flags & FNONBLOCK);
+ 	wf->f_type = DTYPE_PIPE;
+ 	wf->f_data = (caddr_t)wpipe;
+ 	wf->f_ops = &pipeops;
+@@ -408,6 +428,8 @@ pipe(proc_t p, __unused struct pipe_args *uap, int32_t *retval)
+ 	wpipe->pipe_label = rpipe->pipe_label;
+ #endif
+ 	proc_fdlock_spin(p);
++	fdflags_open(p, retval[0], flags);
++	fdflags_open(p, retval[1], flags);
+ 	procfdtbl_releasefd(p, retval[0], NULL);
+ 	procfdtbl_releasefd(p, retval[1], NULL);
+ 	fp_drop(p, retval[0], rf, 1);
+--- a/bsd/kern/uipc_usrreq.c
++++ b/bsd/kern/uipc_usrreq.c
+@@ -86,6 +86,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/un.h>
+ #include <sys/unpcb.h>
++#include <sys/guarded.h>
+ #include <sys/vnode_internal.h>
+ #include <sys/kdebug.h>
+ 
+@@ -1837,6 +1838,10 @@ unp_internalize(struct mbuf *control, proc_t p)
+ 		} else if (!filetype_issendable(tmpfp->f_fglob->fg_type)) {
+ 			proc_fdunlock(p);
+ 			return (EINVAL);
++		} else if (fp_isguarded(tmpfp, GUARD_SOCKET_IPC)) {
++			error = fp_guard_exception(p, fds[i], tmpfp, kGUARD_EXC_SOCKET_IPC);
++			proc_fdunlock(p);
++			return (error);
+ 		}
+ 	}
+ 	rp = (struct fileglob **)(cm + 1);
+--- a/bsd/sys/file_internal.h
++++ b/bsd/sys/file_internal.h
+@@ -92,8 +92,13 @@ struct fileproc {
+ 	int32_t f_iocount;
+ 	struct fileglob * f_fglob;
+ 	void *	f_waddr;
++	u_int	fp_guard_attrs;		/* what the descriptor is guarded against (sys/guarded.h); 0: not guarded */
++	uint64_t fp_guard;		/* what whoever closes or changes it has to give */
+ };
+ 
++/* called with a descriptor's new struct before anything else can find it */
++typedef void (*fp_initfn_t)(struct fileproc *, void *);
++
+ #define FILEPROC_NULL (struct fileproc *)0
+ 
+ #define FP_INCREATE 	0x0001
+@@ -142,6 +147,7 @@ struct fileglob {
+ 	int32_t	fg_count;	/* reference count */
+ 	int32_t	fg_msgcount;	/* references from message queue */
+ 	kauth_cred_t fg_cred;	/* credentials associated with descriptor */
++	struct fd_dir *fg_dir;	/* getattrlistbulk's place in a folder (vfs/vfs_attrfrom.c) */
+ 	struct	fileops {
+ 		int	(*fo_read)	(struct fileproc *fp, struct uio *uio,
+ 					 int flags, vfs_context_t ctx);
+@@ -204,6 +210,10 @@ int fp_getfpipe(struct proc *p, int fd, struct fileproc **resultfp, struct pipe
+ struct atalk;
+ int fp_getfatalk(struct proc *p, int fd, struct fileproc **resultfp, struct atalk  **resultatalk);
+ struct vnode;
++void fd_dir_free(struct fileglob *fg);
++int fp_isguarded(struct fileproc *fp, u_int attrs);
++int fp_guard_exception(proc_t p, int fd, struct fileproc *fp, u_int flavor);
++int fp_lookup_guarded(proc_t p, int fd, uint64_t guard, struct fileproc **fpp, int locked);
+ int fp_getfvp(struct proc *p, int fd, struct fileproc **resultfp, struct vnode  **resultvp);
+ int fp_getfvpandvid(struct proc *p, int fd, struct fileproc **resultfp, struct vnode  **resultvp, uint32_t * vidp);
+ struct socket;
+--- a/bsd/sys/filedesc.h
++++ b/bsd/sys/filedesc.h
+@@ -116,12 +116,13 @@ struct filedesc {
+  * Per-process open flags.
+  */
+ #define	UF_EXCLOSE 	0x01		/* auto-close on exec */
++#define	UF_FORKCLOSE	0x02		/* auto-close on fork */
+ #define UF_RESERVED	0x04		/* open pending / in progress */
+ #define UF_CLOSING	0x08		/* close in progress */
+ 
+ #ifdef KERNEL
+ #define UF_RESVWAIT	0x10		/* close in progress */
+-#define UF_VALID_FLAGS	(UF_EXCLOSE| UF_RESERVED | UF_CLOSING | UF_RESVWAIT)
++#define UF_VALID_FLAGS	(UF_EXCLOSE| UF_FORKCLOSE | UF_RESERVED | UF_CLOSING | UF_RESVWAIT)
+ #endif /* KERNEL */
+ 
+ /*
+@@ -135,6 +136,7 @@ struct filedesc {
+  */
+ extern int	dupfdopen(struct filedesc *fdp,
+ 				int indx, int dfd, int mode, int error);
++extern void	fdflags_open(proc_t p, int fd, int flags);
+ extern int	fdalloc(proc_t p, int want, int *result);
+ extern void	fdrelse(proc_t p, int fd);
+ extern int	fdavail(proc_t p, int n);
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -159,7 +159,7 @@ osfmk/kern/ipc_clock.c		standard
+ osfmk/kern/ipc_host.c			standard
+ osfmk/kern/ipc_kobject.c		standard
+ osfmk/kern/ipc_mig.c			standard
+-osfmk/kern/ipc_misc.c			optional config_embedded
++osfmk/kern/ipc_misc.c			standard
+ osfmk/kern/ipc_sync.c			standard
+ osfmk/kern/ipc_tt.c			standard
+ osfmk/kern/kalloc.c			standard
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -637,12 +637,10 @@ ipc_kobject_notify(
+ 			   return TRUE;
+ 		   }
+ #endif
+-#if CONFIG_EMBEDDED
+ 		   if (ip_kotype(port) == IKOT_FILEPORT) {
+ 			fileport_notify(request_header);
+ 			return TRUE;
+ 		   }
+-#endif
+ 
+ 	  	   break;
+ 
