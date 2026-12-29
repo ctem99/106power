@@ -4,8 +4,8 @@
   sweep.py sets <corpus> <file>                       every function of the harvested libraries, plain or under each planned set
                                                       of function-constant values, for corpus-pipeline --specializations, which
                                                       takes a function once a run: the k-th sets go to <file>.<k>
-  sweep.py report <corpus> <lib folder> [<pipeline output> [<compile log>]]
-                                                      per library: translated, refused by cause, made into pipelines, compiled
+  sweep.py report <corpus> <lib folder> <profile> [<pipeline output>]
+                                                      per library: translated, refused by cause, made into pipelines
 
 <corpus> is the root corpus-harvest and corpus-triage wrote (its .index.sqlite); <lib folder> holds the harvested *.metallib."""
 import collections, glob, hashlib, json, os, sqlite3, sys
@@ -31,15 +31,15 @@ def main():
     fn = {h: (lib[l], s, e) for h, l, s, e in db.execute(
         'select air_sha256, lib_sha256, stage, entry from source_library_memberships join sources using(air_sha256)') if l in lib}
     plain, spec = {}, collections.defaultdict(list)
-    for h, oc, k, d in db.execute('select air_sha256, outcome, outcome_key, detail from new_engine_translation_audit'):
+    for h, oc, k, d in db.execute('select air_sha256, outcome, outcome_key, detail from new_engine_translation_audit where profile=?', sys.argv[4:5]):
         if h in fn:
             plain[h] = (oc, k, d)
-    for h, oc, k, d in db.execute('select air_sha256, outcome, outcome_key, detail from specialization_audit'):
+    for h, oc, k, d in db.execute('select air_sha256, outcome, outcome_key, detail from specialization_audit where profile=?', sys.argv[4:5]):
         if h in fn:
             spec[h].append((oc, k, d))
     made = collections.defaultdict(collections.Counter)
-    if len(sys.argv) > 4:
-        for l in open(sys.argv[4], errors='replace'):
+    if len(sys.argv) > 5:
+        for l in open(sys.argv[5], errors='replace'):
             f = l.rstrip('\n').split('\t')
             if len(f) > 4 and f[0].split('/')[0] in fn:
                 made[f[0].split('/')[0]][f[3]] += 1
