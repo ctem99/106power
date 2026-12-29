@@ -13,7 +13,6 @@
 #                     a single core is not named: 3.42 GHz POWER8.
 #                     The L3 cache is a core's, and below it stand the threads of a core: 8 threads per core, 1 thread per core.
 #                     The code is about.s
-#   hostinfo          says cores and threads where it said processors
 #   vImage            starts a thread for each hardware thread, not for each core. The shared cache of libraries, which has it too,
 #                     is made again; dyld takes a library from the disk whose file is not the one in the cache
 #   dtrace            curcpu's cpu_id is the thread's number and cpu_chip the chip's. The kernel's types, /mach_kernel.ctfsys, come
@@ -70,13 +69,14 @@ code $((0xb59b8 + 240)) 906100487d2802a639297132200300017d2901949121004cb8610038
 code $((0xb59b8 + 288)) 6879736963616c6370755f6d61780068772e6e63707500
 code 0xb6078 4bfff9c1
 code 0xa013c 48015949
-# the first line's format under a name of its own: other programs read AppleSystemInfo.strings too
+# two formats under names of its own: Finder, System UI Server, Setup Assistant and others read AppleSystemInfo.strings too, and find Mac OS X's lines there
 text 0xd1660 19 CoresAndTypeFormat
+text 0xd1674 12 2xCPUNumber
 give
 for f in /System/Library/CoreServices/Resources/*.lproj/AppleSystemInfo.strings; do
-  edit "$f" -E -e 's/^("2xCPUFormat"[[:space:]]*=[[:space:]]*).*/\1"2 x %@";/' \
+  edit "$f" -E -e '/^"2xCPUFormat"/{' -e p -e 's/^"2xCPUFormat"([[:space:]]*=[[:space:]]*).*/"2xCPUNumber"\1"2 x %@";/' -e '}' \
     -e '/^"SpeedAndTypeFormat"/{' -e p -e 's/^"Speed/"Cores/' -e 's/= *"/= "%3$d-core /' -e '}'
-  [ "$(iconv -f UTF-16 -t UTF-8 "$f" | grep -cF -e '= "2 x %@";' -e '= "%3$d-core %')" = 2 ] || fail "$f has other lines for the processor"
+  [ "$(iconv -f UTF-16 -t UTF-8 "$f" | grep -cE -e '^"2xCPUNumber".*= "2 x %@";' -e '^"CoresAndTypeFormat".*= "%3[$]d-core %')" = 2 ] || fail "$f has other lines for the processor"
 done
 # renamed <file> <how many>: the title in a file of text
 renamed() {
@@ -106,15 +106,6 @@ for f in /System/Library/CoreServices/loginwindow.app/Contents/Resources/*.lproj
     fail "$f has another line for the L3 cache"
 done
 
-take /usr/bin/hostinfo '4270328701 38640'
-text 0x6e30 44 'Kernel configured for up to %d threads.\n'
-text 0x6e98 40 '%d core%s physically available.\n'
-text 0x6ec0 40 '%d thread%s logically available.\n'
-text 0x6ef8 12 ' POWER8\n'
-text 0x6f0c 20 'Thread%s active:'
-text 0x6f7c 60 'Processor set: %d tasks, %d threads, %d hardware threads\n'
-give
-
 take /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vImage.framework/Versions/A/vImage '398916870 4217264'
 for at in 0x115fe8 0x24cfe8; do text $at 24 hw.logicalcpu_max; done       # for ppc and for ppc64
 give
@@ -142,14 +133,20 @@ install -m 755 "$programs/SPHardwareReporter" "$to/Contents/MacOS/SPHardwareRepo
 for key in CFBundleExecutable CFBundleName NSPrincipalClass; do
   /usr/libexec/PlistBuddy -c "Set :$key SPHardwareReporter" "$to/Contents/Info.plist"
 done
-# lines of its own: their place in the list, behind Number Of CPUs (20) and L2 (26), and their names, in English everywhere. Of two lines
+# lines of its own: their place in the list, and their names, in English everywhere, or those of a line of Mac OS X in each language (=<key>). Of two lines
 # with one place the key first in the alphabet comes first: l1d_cache_core before Mac OS X's l2_cache_core
 while read -r key order name; do
+  /usr/libexec/PlistBuddy -c "Delete :$key" "$to/Contents/Resources/SPProperties.plist" > /dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Add :$key dict" -c "Add :$key:_order string $order" "$to/Contents/Resources/SPProperties.plist"
-  printf '"%s" = "%s";\n' "$key" "$name" >> "$new/names"
+  case $name in
+    =*) printf '/^"*%s"* *=/d\n/^"*%s"* *=/{\np\ns/%s/%s/\n}\n' "$key" "${name#=}" "${name#=}" "$key" >> "$new/lines" ;;
+    *) printf '"%s" = "%s";\n' "$key" "$name" >> "$new/names" ;;
+  esac
 done << 'E'
+system_name 10 =machine_name
+system_model 11 =machine_model
+packages 20 =number_cpus
 number_chips 21 Number Of Chips
-number_cores 22 Total Number Of Cores
 number_threads 23 Total Number Of Threads
 threads_core 24 Threads (per core)
 l1i_cache_core 25 L1 Instruction Cache (per core)
@@ -158,8 +155,13 @@ l3_cache_core 27 L3 Cache (per core)
 l3_cache_cpu 28 L3 Cache (per CPU)
 l4_cache 29 L4 Cache
 E
+# entries of Mac OS X's reporter that the page says otherwise: programs find them in the XML, the page has no line for them
+for key in machine_name machine_model number_cpus l2_cache_size l3_cache_size bus_speed; do
+  /usr/libexec/PlistBuddy -c "Add :$key:org.106power.notShown bool true" "$to/Contents/Resources/SPProperties.plist"
+done
 for f in "$to"/Contents/Resources/*.lproj/Localizable.strings; do
-  edit "$f" -e "\$r $new/names"
+  edit "$f" -f "$new/lines" -e "\$r $new/names"
+  [ "$(iconv -f UTF-16 -t UTF-8 "$f" | grep -cE '^"?(system_name|system_model|packages)"? *=')" = 3 ] || fail "$f has other names for the lines"
 done
 plutil -lint "$to/Contents/Info.plist" "$to/Contents/Resources/SPProperties.plist"
 cksum "$to/Contents/MacOS/SPHardwareReporter"

@@ -68,6 +68,9 @@ repository skips every path ("Skipped patch"), and the build continues without t
 | `patches/powernv/0190` | A card's own ROM has an address: the BAR at 0x30 lies in the window like the others, closed, and is the last entry of the node's `reg` and `assigned-addresses` |
 | `patches/powernv/0200` | Interrupts of a PCI device as after a reset: in each function the interrupt line is on, and MSI and MSI-X are off. The Linux of petitboot leaves an AHCI controller with its line off and MSI on |
 | `patches/powernv/0260` | A range for the text that a 64-bit kernel keeps over a restart. The entry table, version 5, names it; it is a range in use of the kind 6. The node `dump` of OPAL (restart with memory preserved) is copied |
+| `patches/powernv/0262` | The root node has `serial-number` in the form of a Power Mac G5, where the machine names one, and the processors the `cpu-version` of a 970; the processor's own version is in `powernv,cpu-version`. |
+| `patches/powernv/0265` | `/cpus` has the node `ibm,powerpc-cpu-features` of skiboot with all nodes and properties below it, unchanged. The kernel takes from it what the processors can do |
+| `patches/powernv/0270` | Address translation on a POWER9: the hash table is found by a partition table (PTCR), since a POWER9 has no SDR1 |
 
 Not taken from the branches for the G5:
 

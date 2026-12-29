@@ -50,7 +50,7 @@ static BOOL hasQueue(NSDictionary *nx, NSString *name)
     add(items, @"gzip", @"accelerator_engines", gzip);
     all = [childrenOf(@"/cpus", nil) objectEnumerator];
     while ((node = [all nextObject]))
-        if (numberOf(node, @"cpu-version", &number) && number >> 16 >= 0x4b && number >> 16 <= 0x4f && numberOf(node, @"powernv,core", &core))
+        if (numberOf(node, @"powernv,cpu-version", &number) && number >> 16 >= 0x4b && number >> 16 <= 0x4f && numberOf(node, @"powernv,core", &core))
             [cores addObject:[NSNumber numberWithUnsignedLongLong:core]];
     if (firmware(@"powernv,model")) add(items, @"aes", @"accelerator_cores", [cores count]);
     add(items, @"rng", @"accelerator_chips", [opalNodes(@"hwrng") count]);

@@ -1,0 +1,83 @@
+From: 106power <106power@local>
+Date: Tue, 29 Dec 2026 05:31:02 +0300
+Subject: [PATCH 270] ppc/powernv: a hash table on a POWER9
+
+A POWER9 has no SDR1: it finds the hash table by a partition table, which PTCR names.
+setup_mmu makes one with a single entry, and the hash table's place comes from its
+constants instead of SDR1. The page table entries, tlbie and the SLB stay as they are:
+for 4 KB pages in 256 MB segments Power ISA 3.0B has the same form as 2.07B.
+---
+diff --git a/arch/ppc/powernv/ofmem.c b/arch/ppc/powernv/ofmem.c
+index ed1bf27..9eef8c7 100644
+--- a/arch/ppc/powernv/ofmem.c
++++ b/arch/ppc/powernv/ofmem.c
+@@ -46,6 +46,7 @@ extern void setup_mmu(void);
+  *	0x20800000	Open Firmware (us), POWERNV_OF_BASE
+  *	  _end		malloc heap
+  *	0x20c00000	Hash table, POWERNV_HASH_BASE
++ *	0x20c80000	Partition table of a POWER9 and later, PARTITION_BASE
+  *	0x20d00000	Free space, POWERNV_OF_END
+  *	0x30000000	skiboot (claimed through the entry table)
+  *
+@@ -63,6 +64,8 @@ extern void setup_mmu(void);
+ #define OF_MALLOC_BASE	&_end
+ 
+ #define HASH_BASE		POWERNV_HASH_BASE
++#define PARTITION_BASE		(HASH_BASE + 0x80000)
++#define PARTITION_SIZE		0x10000
+ #define FREE_BASE_2		POWERNV_OF_END
+ 
+ static ofmem_t s_ofmem;
+@@ -83,6 +86,33 @@ static unsigned long get_hash_size(void)
+     return MAX(HASH_SIZE, 1UL << 18);
+ }
+ 
++/* Where the hash table is and how large, as SDR1 of a POWER8 has it and the
++   partition table of a POWER9 */
++static unsigned long get_hash_place(void)
++{
++    return HASH_BASE | MAX(HASH_BITS - 18, 0);
++}
++
++/*
++ * A POWER9 and later have no SDR1. PTCR (SPR 464) names a partition table,
++ * of 64 KB whatever the size in it says (POWER9 User's Manual 2.1, 4.9.4,
++ * p. 96), and the entry of a partition has in its first doubleword what
++ * SDR1 has, with HR, bit 0, off for a hash table (Power ISA 3.0B, Book III
++ * 5.7.6.1). Here all is partition 0. A POWER8's versions end with 0x004D.
++ */
++static void setup_partition_table(void)
++{
++    uint32_t *table = (uint32_t *)PARTITION_BASE;
++    unsigned long t;
++
++    if ((mfpvr() >> 16) < 0x4e)
++        return;
++    memset(table, 0, PARTITION_SIZE);
++    table[1] = get_hash_place();
++    asm volatile(".long 0x7c4004ac ; clrldi %0,%1,32 ; mtspr 464,%0 ; isync"
++                 : "=&r" (t) : "r" (PARTITION_BASE | 4UL) : "memory");
++}
++
+ static unsigned long
+ get_heap_top(void)
+ {
+@@ -337,7 +367,7 @@ hash_page(unsigned long ea, uint64_t phys, ucell mode)
+     vsid = (ea >> 28) + SEGR_BASE;
+     vsid_sh = 7;
+     vsid_mask = 0x00003FFFFFFFFF80ULL;
+-    sdr = mfsdr1();
++    sdr = get_hash_place();
+     sdr_sh = 18;
+     sdr_mask = 0x3FF80;
+     page_mask = 0x0FFFFFFF; // XXX correct?
+@@ -452,7 +482,8 @@ setup_mmu(void)
+ {
+ 	// Configure SDR1 for the hash tables
+     memset((void *)HASH_BASE, 0, get_hash_size());
+-	mtsdr1(HASH_BASE | MAX(HASH_BITS - 18, 0));
++	mtsdr1(get_hash_place());
++	setup_partition_table();
+ 
+ 	// Reconfigure SLBs to cover 4GB of address space (16x 256MB segments).
+ 	// The registers are 64 bits wide in 32-bit mode too: RS and RB are
