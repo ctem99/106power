@@ -431,7 +431,9 @@ class First:
                     continue
             if name in ("the Mac's shell", "a login", "another system"):
                 raise Failed(f"{name} is on the console, not petitboot" + ("" if new else "; it is to be shut down first (first.sh --shut-down)"))
-            code, _ = self.console.run("[ -d /var/petitboot ]", 30 * self.o.slow)
+            # its folder comes some seconds after the menu, with its search for disks and networks
+            code, _ = self.console.run("n=0; while [ ! -d /var/petitboot ] && [ $n -lt 45 ]; do n=$((n+1)); sleep 1; done; "
+                                       "[ -d /var/petitboot ] || which pb-sos", 90 * self.o.slow)
             if code:
                 raise Failed("the shell on the console is not petitboot's")
             self.where = "petitboot"
