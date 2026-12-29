@@ -2,26 +2,19 @@
  * is and is asked first: it finds the machine, its memory and its speeds, and its entries are what programs read from `system_profiler -xml`. They keep
  * their names, their types and their meaning: number_cpus is the number of cores there, as on every PowerPC Mac. It takes a processor for a core with
  * one thread, though, and has one line for their number. Entries of its own stand beside them: CPUs, chips, cores and threads each, as the kernel counts
- * them, the caches of a core, and the model, name and serial number of an IBM machine, which the firmware layer hands over from OPAL's device tree. CPUs, cores
+ * them, the caches of a core, of a CPU and of the machine, and the model, name and serial number of an IBM machine, which the firmware layer hands over from OPAL's device tree. CPUs, cores
  * and the L2 cache of a core have the names Mac OS X uses for them on other Macs: packages, number_processors, l2_cache_core.
  *   The page shows less than the entries: the ones it says otherwise are marked in the bundle's SPProperties.plist (notShown below) and left out when the
  * lines are written, and the processor goes by its name alone. src/p36-leopard/levels.sh makes the bundle. */
-#import <Foundation/Foundation.h>
-#include <IOKit/IOKitLib.h>
+#import "opaltree.h"
 #include <objc/objc-runtime.h>
-#include <sys/types.h>
-#include <sys/sysctl.h>
 
-@interface SPReporter : NSObject        /* SPSupport.framework's */
-{
-    NSBundle *_bundle;
-}
-- (id)updateDictionary:(NSDictionary *)request;
+@interface SPReporter (Lines)
 - (NSDictionary *)propertiesDictionary;
 - (NSString *)localizedStringForKey:(NSString *)key;
 @end
 
-@interface SPDocument : NSObject        /* the same: writes the lines of a page */
+@interface SPDocument : NSObject        /* SPSupport.framework's: writes the lines of a page */
 - (NSDictionary *)propertiesForDataType:(NSString *)type;
 @end
 
@@ -53,22 +46,6 @@ static NSString *nameOfModel(NSBundle *apple)
 
     if (!types || sysctlbyname("hw.model", model, &size, NULL, 0)) return nil;
     return [[NSDictionary dictionaryWithContentsOfFile:types] objectForKey:[NSString stringWithUTF8String:model]];
-}
-
-/* A text the firmware layer has put into the root of the device tree; nil on a machine without it. */
-static NSString *firmware(NSString *name)
-{
-    io_registry_entry_t root = IORegistryEntryFromPath(kIOMasterPortDefault, "IODeviceTree:/");
-    NSString *text = nil;
-    id value;
-
-    if (!root) return nil;
-    value = (id)IORegistryEntryCreateCFProperty(root, (CFStringRef)name, NULL, 0);
-    IOObjectRelease(root);
-    if ([value isKindOfClass:[NSData class]] && memchr([value bytes], 0, [value length]))
-        text = [[NSString stringWithUTF8String:[value bytes]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    [value release];
-    return [text length] ? text : nil;
 }
 
 /* IBM's POWER8 machines, for a firmware that gives the model alone or a name that is not the product's. From the titles and first pages of IBM's
@@ -103,6 +80,51 @@ static NSString *speed(void)
     return [NSString stringWithFormat:@"%u.%02u GHz", hundredths / 100, hundredths % 100];
 }
 
+/* The size of a cache as Mac OS X writes it, for number of them; nil when the kernel does not know it */
+static NSString *cache(const char *name, unsigned number)
+{
+    int64_t bytes = 0;
+    int32_t shorter = 0;
+    size_t size = sizeof bytes;
+
+    if (sysctlbyname(name, &bytes, &size, NULL, 0)) return nil;
+    if (size == sizeof shorter) {
+        memcpy(&shorter, &bytes, sizeof shorter);
+        bytes = shorter;
+    }
+    bytes *= number;
+    if (bytes < 1024) return nil;
+    return bytes % 1048576 ? [NSString stringWithFormat:@"%lld KB", bytes / 1024] : [NSString stringWithFormat:@"%lld MB", bytes / 1048576];
+}
+
+/* The memory buffers below a node of OPAL's tree: those it has nodes for (ibm,centaur), and one in each CDIMM */
+static unsigned buffers(NSDictionary *node, BOOL modules)
+{
+    NSData *compatible = [[node objectForKey:@"properties"] objectForKey:@"opal,compatible"];
+    NSArray *children = [node objectForKey:@"children"];
+    unsigned i, found = 0;
+
+    if (modules) found = hasBuffer(node);
+    else if ([compatible isKindOfClass:[NSData class]] && [compatible length] >= sizeof "ibm,centaur" && !memcmp([compatible bytes], "ibm,centaur", sizeof "ibm,centaur"))
+        found = 1;
+    for (i = 0; i < [children count]; i++) found += buffers([children objectAtIndex:i], modules);
+    return found;
+}
+
+/* The L4 cache, 16 MB in each memory buffer (IBM REDP-5097, 2.1.6); nil on a machine that names none, as QEMU's */
+static NSString *l4(void)
+{
+    NSArray *nodes = opalNodes(nil);
+    unsigned i, chips = 0, modules = 0;
+
+    for (i = 0; i < [nodes count]; i++) {
+        chips += buffers([nodes objectAtIndex:i], NO);
+        modules += buffers([nodes objectAtIndex:i], YES);
+    }
+    if (!chips) chips = modules;
+    return chips ? [NSString stringWithFormat:@"%u MB", chips * 16] : nil;
+}
+
 static void describeIBM(NSMutableDictionary *item, NSString *model)
 {
     NSString *name = firmware(@"powernv,model-name"), *serial = firmware(@"powernv,system-id"), *clock = speed();
@@ -112,6 +134,7 @@ static void describeIBM(NSMutableDictionary *item, NSString *model)
     [item setObject:name ? name : model forKey:@"system_name"];
     if (serial && [serial caseInsensitiveCompare:@"unknown"] && [serial caseInsensitiveCompare:@"unavailable"]) [item setObject:serial forKey:@"serial_number"];
     if (clock) [item setObject:clock forKey:@"current_processor_speed"];
+    if (l4()) [item setObject:l4() forKey:@"l4_cache"];
 }
 
 static NSDictionary *describe(NSDictionary *found, NSBundle *apple)
@@ -128,6 +151,9 @@ static NSDictionary *describe(NSDictionary *found, NSBundle *apple)
     [item setObject:[NSNumber numberWithInt:[threads intValue] / [cores intValue]] forKey:@"threads_core"];
     also(item, @"l2_cache_size", @"l2_cache_core");
     also(item, @"l3_cache_size", @"l3_cache_core");
+    if (cache("hw.l1icachesize", 1)) [item setObject:cache("hw.l1icachesize", 1) forKey:@"l1i_cache_core"];
+    if (cache("hw.l1dcachesize", 1)) [item setObject:cache("hw.l1dcachesize", 1) forKey:@"l1d_cache_core"];
+    if (cache("hw.l3cachesize", 1)) [item setObject:cache("hw.l3cachesize", [cores intValue] / [cpus intValue]) forKey:@"l3_cache_cpu"];
     if (model) [item setObject:model forKey:@"machine_name"];
     also(item, @"machine_name", @"system_name");
     also(item, @"machine_model", @"system_model");
@@ -171,14 +197,11 @@ static NSArray *orderedAndShown(id self, SEL name, NSDictionary *item, NSString 
 {
     NSMutableDictionary *report = [super updateDictionary:request];
     NSBundle *apple = [NSBundle bundleWithPath:@"/System/Library/SystemProfiler/SPPlatformReporter.spreporter"];
-    SPReporter *asked = [[[[apple principalClass] alloc] init] autorelease];
-    NSMutableArray *items = [report objectForKey:@"_items"];
-    NSEnumerator *all = [[NSArray arrayWithArray:[[asked updateDictionary:request] objectForKey:@"_items"]] objectEnumerator];
+    NSEnumerator *all = [entriesOfApple(apple, request, report) objectEnumerator];
     NSDictionary *found;
 
     [[report objectForKey:@"_properties"] addEntriesFromDictionary:[self propertiesDictionary]];         /* Mac OS X's reporter has put its own over them */
-    [items removeAllObjects];           /* the list is the request's own: the entry found is in it already */
-    while ((found = [all nextObject])) [items addObject:describe(found, apple)];
+    while ((found = [all nextObject])) [[report objectForKey:@"_items"] addObject:describe(found, apple)];
     return report;
 }
 
