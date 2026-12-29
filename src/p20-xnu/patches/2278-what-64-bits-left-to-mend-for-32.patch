@@ -1,0 +1,214 @@
+What the patches for 64 bits left that does not compile for 32 (XNU_BUILD_ARCH=ppc of src/p20-xnu/build.sh): offsets of the default pager
+that are given on in 32 bits say so, and what a page's place in its object is told by keeps 64; the pages counted as zero-filled have 64
+bits in both kernels; the address of the display is put together in 64 bits; OSAddAtomic64 is there for 32 bits
+(libkern/ppc/OSAddAtomic64.c), and OSAddAtomicLong adds to a long of 32. The 64-bit kernel's code is the same.
+--- a/libkern/conf/files.ppc
++++ b/libkern/conf/files.ppc
+@@ -1,4 +1,5 @@
+ libkern/ppc/OSAtomic.s			standard
++libkern/ppc/OSAddAtomic64.c		standard
+ libkern/ppc/bcmp.s			standard
+ libkern/ppc/memcmp.s			standard
+ libkern/ppc/strlen.s			standard
+--- a/libkern/libkern/OSAtomic.h
++++ b/libkern/libkern/OSAtomic.h
+@@ -67,7 +67,7 @@ extern Boolean OSCompareAndSwap64(
+ 
+ #endif /* defined(__i386__) || defined(__x86_64__) */
+ 
+-#if defined(__i386__) || defined(__x86_64__) || defined(__arm__) || (defined(__ppc__) && defined(__LP64__))
++#if defined(__i386__) || defined(__x86_64__) || defined(__arm__) || defined(__ppc__)
+ 
+ /*!
+  * @function OSAddAtomic64
+--- a/libkern/ppc/OSAtomic.s
++++ b/libkern/ppc/OSAtomic.s
+@@ -107,6 +107,14 @@ long	OSAddAtomicLong(long amount, long * value)
+ SInt64	OSAddAtomic64(SInt64 amount, SInt64 * value)
+ */
+ 
++#ifndef __LP64__	/* a long has 32 bits; OSAddAtomic64 is in OSAddAtomic64.c */
++
++    ENTRY	_OSAddAtomicLong
++
++    b		_OSAddAtomic
++
++#else
++
+     .align	5
+ 
+     ENTRY	_OSAddAtomicLong
+@@ -119,3 +127,5 @@ SInt64	OSAddAtomic64(SInt64 amount, SInt64 * value)
+     stdcx.	r6, 0, r4	/* Try to save the new value */
+     bne-	.L_AALretry	/* Didn't get it, try again... */
+     blr				/* Return the original value */
++
++#endif /* __LP64__ */
+--- a/osfmk/default_pager/dp_backing_store.c
++++ b/osfmk/default_pager/dp_backing_store.c
+@@ -1988,7 +1988,7 @@ ps_clmap(
+ 	 * Don't allocate if just doing a lookup.
+ 	 */
+ 	if (vs->vs_indirect) {
+-		long	ind_block = cluster/CLMAP_ENTRIES;
++		long	ind_block = (long)(cluster/CLMAP_ENTRIES);
+ 
+ 		/* Is the indirect block allocated? */
+ 		vsmap = vs->vs_imap[ind_block];
+@@ -2653,13 +2653,13 @@ ps_write_device(
+ }
+ 
+ #endif /* DEVICE_PAGING */
+-void pvs_object_data_provided(vstruct_t, upl_t, upl_offset_t, upl_size_t);	/* forward */
++void pvs_object_data_provided(vstruct_t, upl_t, dp_offset_t, upl_size_t);	/* forward */
+ 
+ void
+ pvs_object_data_provided(
+ 	__unused vstruct_t		vs,
+ 	__unused upl_t			upl,
+-	__unused upl_offset_t	offset,
++	__unused dp_offset_t	offset,
+ 	upl_size_t				size)
+ {
+ 
+@@ -3146,7 +3146,7 @@ vs_cluster_write(
+ 		page_list_count = 0;
+ 		memory_object_super_upl_request(vs->vs_control,
+ 				(memory_object_offset_t)offset,
+-				cnt, super_size, 
++				(upl_size_t)cnt, (upl_size_t)super_size, 
+ 				&upl, NULL, &page_list_count,
+ 				request_flags | UPL_FOR_PAGEOUT);
+ 
+@@ -3327,7 +3327,7 @@ vs_cluster_write(
+ 				seg_offset = (upl_offset_in_object + upl_offset) % cl_size;
+ 
+ 				error = ps_write_file(psp[seg_index], 
+-						upl, upl_offset,
++						upl, (upl_offset_t)upl_offset,
+ 						ps_offset[seg_index] 
+ 								+ seg_offset, 
+ 						transfer_size, flags);
+@@ -3482,7 +3482,7 @@ ps_vstruct_allocated_pages(
+ 						num_pages++;
+ 						if (num_pages < pages_size)
+ 							pages++->dpp_offset =
+-								offset;
++								(vm_offset_t)offset;
+ 					}
+ 					offset += vm_page_size;
+ 				}
+@@ -3504,7 +3504,7 @@ ps_vstruct_allocated_pages(
+ 				if ((VSM_BMAP(vsmap[j])) & (1 << k)) {
+ 					num_pages++;
+ 					if (num_pages < pages_size)
+-						pages++->dpp_offset = offset;
++						pages++->dpp_offset = (vm_offset_t)offset;
+ 				}
+ 				offset += vm_page_size;
+ 			}
+@@ -3655,7 +3655,7 @@ vs_get_map_entry(
+ 
+ 	cluster = atop_64(offset) >> vs->vs_clshift;
+ 	if (vs->vs_indirect) {
+-		long	ind_block = cluster/CLMAP_ENTRIES;
++		long	ind_block = (long)(cluster/CLMAP_ENTRIES);
+ 
+ 		/* Is the indirect block allocated? */
+ 		vsmap = vs->vs_imap[ind_block];
+@@ -4115,7 +4115,7 @@ ps_write_file(
+ 		 * encrypt all the pages that we're going
+ 		 * to pageout.
+ 		 */
+-		upl_encrypt(upl, upl_offset, size);
++		upl_encrypt(upl, upl_offset, (upl_size_t)size);
+ 	}
+ 	assert((upl_size_t) size == size);
+ 	if (vnode_pageout(ps->ps_vnode,	upl, upl_offset, f_offset, (upl_size_t)size, flags, NULL))
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -6959,7 +6959,7 @@ vm_object_cluster_size(vm_object_t object, vm_object_offset_t *start,
+ 			 * power of 2 nor a multiple of PAGE_SIZE... so round
+ 			 * it up to the nearest PAGE_SIZE boundary
+ 			 */
+-			pre_heat_size = (ph_mult * (max_length * object->pages_used) / object->pages_created);
++			pre_heat_size = (vm_size_t)(ph_mult * (max_length * object->pages_used) / object->pages_created);
+ 			
+ 			if (pre_heat_size < PAGE_SIZE * min_ph_size)
+ 				pre_heat_size = PAGE_SIZE * min_ph_size;
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -1088,13 +1088,8 @@ vm_pageout_scan(void)
+ 	unsigned int msecs = 0;
+ 	vm_object_t	object;
+ 	vm_object_t	last_object_tried;
+-#if defined(__ppc__) && !defined(__LP64__) /* On ppc, vm statistics are still 32-bit */
+-	unsigned int	zf_ratio;
+-	unsigned int	zf_run_count;
+-#else
+ 	uint64_t	zf_ratio;
+ 	uint64_t	zf_run_count;
+-#endif
+ 	uint64_t	catch_up_count = 0;
+ 	uint32_t	inactive_reclaim_run;
+ 	boolean_t	forced_reclaim;
+@@ -1163,13 +1158,8 @@ Restart:
+ 	 *	but at the moment mach vm cannot do this.
+ 	 */
+ 	{
+-#if defined(__ppc__) && !defined(__LP64__) /* On ppc, vm statistics are still 32-bit */
+- 		uint32_t  total  = vm_page_active_count + vm_page_inactive_count;
+- 		uint32_t  normal = total - vm_zf_count;
+-#else
+ 		uint64_t  total  = vm_page_active_count + vm_page_inactive_count;
+ 		uint64_t  normal = total - vm_zf_count;
+-#endif
+ 
+ 		/* zf_ratio is the number of zf pages we victimize per normal page */
+ 		
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -642,12 +642,10 @@ vm_page_bootstrap(
+ 		printf("vm_page_bootstrap: WARNING -- strange page hash\n");
+ 
+ 	vm_page_buckets = (vm_page_bucket_t *)
+-		pmap_steal_memory(vm_page_bucket_count *
+-				  sizeof(vm_page_bucket_t));
++		pmap_steal_memory((vm_size_t)(vm_page_bucket_count * sizeof(vm_page_bucket_t)));
+ 
+ 	vm_page_bucket_locks = (lck_spin_t *)
+-		pmap_steal_memory(vm_page_bucket_lock_count *
+-				  sizeof(lck_spin_t));
++		pmap_steal_memory((vm_size_t)(vm_page_bucket_lock_count * sizeof(lck_spin_t)));
+ 
+ 	for (i = 0; i < vm_page_bucket_count; i++) {
+ 		register vm_page_bucket_t *bucket = &vm_page_buckets[i];
+@@ -811,7 +809,7 @@ pmap_startup(
+ 	tmpaddr = tmpaddr + (addr64_t)(round_page(virtual_space_start) - virtual_space_start);	/* Account for any slop */
+ 	npages = tmpaddr / (addr64_t)(PAGE_SIZE + sizeof(*vm_pages));	/* Figure size of all vm_page_ts, including enough to hold the vm_page_ts */
+ 
+-	vm_pages = (vm_page_t) pmap_steal_memory(npages * sizeof *vm_pages);
++	vm_pages = (vm_page_t) pmap_steal_memory((vm_size_t)(npages * sizeof *vm_pages));
+ 
+ 	/*
+ 	 *	Initialize the page frames.
+@@ -937,7 +935,7 @@ vm_page_module_init(void)
+          * in vm_page_create(). [Q: is this really what we want?]
+          */
+         vm_page_zone->count += vm_page_pages;
+-        vm_page_zone->cur_size += vm_page_pages * vm_page_zone->elem_size;
++        vm_page_zone->cur_size += (vm_size_t)(vm_page_pages * vm_page_zone->elem_size);
+ 
+ 	lck_mtx_init(&vm_page_alloc_lock, &vm_page_lck_grp_alloc, &vm_page_lck_attr);
+ }
+--- a/pexpert/ppc/pe_init.c
++++ b/pexpert/ppc/pe_init.c
+@@ -89,7 +89,7 @@ static void PE_find_high_video(void)
+      || DTGetProperty(map, "FrameBuffer", (void **)&range, &size) != kSuccess
+      || size != 4 * sizeof(uint32_t))
+ 	return;
+-    PE_state.video.v_baseAddr = (unsigned long)range[0] << 32 | range[1];
++    PE_state.video.v_baseAddr = (unsigned long)((uint64_t)range[0] << 32 | range[1]);
+ }
+ 
+ int (*PE_read_write_time_of_day)(unsigned int options, long * secs)

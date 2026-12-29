@@ -7,6 +7,7 @@
 #include "../runtime/calls.h"
 #include "../runtime/image.h"
 #include "../runtime/message.h"
+#include "exact.h"
 #include "state.h"
 
 namespace p18 {
@@ -64,7 +65,8 @@ void p18_drop_stack(p18::state *s, u64 address) {
 region p18_find(p18::state *, u64 address) { return code_at(address); }
 
 u64 p18_arm64_trap(state *s, u64 what, u64 number) {
-    static const char *const names[] = {"is no instruction", "is a breakpoint", "has an address that is not aligned"};
+    static const char *const names[] = {"is no instruction", "is a breakpoint", "has an address that is not aligned",
+                                        "raises an exception of floating point that traps"};
     (say() << "the instruction at " << hex{s->pc} << " " << names[what] << " (" << number << ")").end();
 }
 
@@ -148,6 +150,7 @@ void start(const start_values &v) {
     guest.alone = 1;
     guest.x[31] = make_stack(v, "aarch64", features, more_features);
     table[0].address = 1;                             // no entry has an address of its own place
+    p18_arm64_enter_floats(&guest);
     p18_drop_stack(reinterpret_cast<p18::state *>(&guest), program.entry);
 }
 
