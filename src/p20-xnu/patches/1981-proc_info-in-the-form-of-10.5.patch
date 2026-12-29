@@ -1,0 +1,321 @@
+proc_info() in the form of Mac OS X 10.5's programs.
+The structures of its answers have grown since (bsd/sys/proc_info.h: proc_bsdinfo 128 bytes and 136, socket_fdinfo 744 and 792, and
+eleven others), and a program that gives the room of 10.5's got ENOMEM: lsof and fuser listed nothing, PROC_PIDTBSDINFO and
+PROC_PIDTASKALLINFO failed for every program that uses them. vnode_info has the same size and two fields in another order. On a system of
+10.5 the answers are now the older structures, byte for byte as a 32-bit kernel laid them out, whatever the caller's own size.
+
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -133,7 +133,156 @@
+ 		return (pself->p_dispatchqueue_offset);
+ 	} else {
+ 		return (uint64_t)0;
++	}
++}
++
++/*
++ * Mac OS X 10.5's programs know the answers of proc_info() as the structures of xnu-1228.15.4's bsd/sys/proc_info.h, shorter than those here, and ask
++ * with exactly their room; those here have words more, and some fields at other places.  lsof, fuser and whatever else asks for the files of a
++ * program were refused with ENOMEM.  To the programs of that system the older structures are given, in the form a 32-bit kernel had them:
++ * the numbers below are their sizes and offsets in it.
++ */
++enum {
++	OLDER_FILE = 20, OLDER_VNODE = 152, OLDER_VNODEPATH = OLDER_VNODE + MAXPATHLEN, OLDER_BSD = 128, OLDER_THREAD = 304,
++	OLDER_SOCKET = 724, OLDER_PIPE = 156, OLDER_KQUEUE = 140, OLDER_SEM = 1160, OLDER_SHM = 1168,
++	OLDER_MOST = 2 * OLDER_VNODEPATH,
++	FD = 100		/* added to a flavor of proc_pidfdinfo() */
++};
++
++static uint32_t
++older_size(int flavor, uint32_t size)
++{
++	if (!system_of_10_5)
++		return(size);
++	switch (flavor) {
++		case PROC_PIDTBSDINFO:			return(OLDER_BSD);
++		case PROC_PIDTASKALLINFO:		return(OLDER_BSD + sizeof(struct proc_taskinfo));
++		case PROC_PIDTHREADINFO:		return(OLDER_THREAD);
++		case PROC_PIDTHREADPATHINFO:		return(OLDER_THREAD + OLDER_VNODEPATH);
++		case FD + PROC_PIDFDVNODEINFO:		return(OLDER_FILE + OLDER_VNODE);
++		case FD + PROC_PIDFDVNODEPATHINFO:	return(OLDER_FILE + OLDER_VNODEPATH);
++		case FD + PROC_PIDFDSOCKETINFO:		return(OLDER_FILE + OLDER_SOCKET);
++		case FD + PROC_PIDFDPSEMINFO:		return(OLDER_FILE + OLDER_SEM);
++		case FD + PROC_PIDFDPSHMINFO:		return(OLDER_FILE + OLDER_SHM);
++		case FD + PROC_PIDFDPIPEINFO:		return(OLDER_FILE + OLDER_PIPE);
++		case FD + PROC_PIDFDKQUEUEINFO:		return(OLDER_FILE + OLDER_KQUEUE);
++	}
++	return(size);
++}
++
++static void
++older_bsd(char *to, const struct proc_bsdinfo *b)
++{
++	uint32_t last[3] = { (uint32_t)b->pbi_start_tvsec, (uint32_t)b->pbi_start_tvusec, (uint32_t)b->pbi_nice };
++
++	bcopy(b, to, offsetof(struct proc_bsdinfo, rfu_1));
++	bcopy(b->pbi_comm, to + 44, sizeof(b->pbi_comm));		/* one byte more there, for the end */
++	bcopy(b->pbi_name, to + 61, sizeof(b->pbi_name));
++	bcopy(&b->pbi_nfiles, to + 96, 20);				/* to e_tpgid */
++	bcopy(last, to + 116, sizeof(last));
++}
++
++static void
++older_vnode(char *to, const struct vnode_info *v)
++{
++	bcopy(v, to, offsetof(struct vnode_info, vi_pad));
++	bcopy(&v->vi_fsid, to + 140, sizeof(v->vi_fsid));
++}
++
++static void
++older_vnodepath(char *to, const struct vnode_info_path *v)
++{
++	older_vnode(to, &v->vip_vi);
++	bcopy(v->vip_path, to + OLDER_VNODE, MAXPATHLEN);
++}
++
++static void
++older_socket(char *to, const struct socket_info *s)
++{
++	const struct vinfo_stat *v = &s->soi_stat;
++	uint32_t stat[20] = {						/* struct stat of 32 bits */
++		v->vst_dev, (uint32_t)v->vst_ino, (uint32_t)v->vst_mode << 16 | v->vst_nlink, v->vst_uid, v->vst_gid, v->vst_rdev,
++		(uint32_t)v->vst_atime, (uint32_t)v->vst_atimensec, (uint32_t)v->vst_mtime, (uint32_t)v->vst_mtimensec,
++		(uint32_t)v->vst_ctime, (uint32_t)v->vst_ctimensec, (uint32_t)(v->vst_size >> 32), (uint32_t)v->vst_size,
++		(uint32_t)(v->vst_blocks >> 32), (uint32_t)v->vst_blocks, v->vst_blksize, v->vst_flags, v->vst_gen, 0
++	};
++	const char *from = (const char *)&s->soi_proto;
++
++	bcopy(stat, to, sizeof(stat));
++	bcopy(&s->soi_so, to + 96, offsetof(struct socket_info, soi_kind) - offsetof(struct socket_info, soi_so));
++	bcopy(&s->soi_kind, to + 192, sizeof(s->soi_kind));
++	to += 196;
++	if (s->soi_kind != SOCKINFO_IN && s->soi_kind != SOCKINFO_TCP) {
++		bcopy(from, to, sizeof(s->soi_proto));
++		return;
++	}
++	bcopy(from, to, offsetof(struct in_sockinfo, rfu_1));
++	bcopy(from + offsetof(struct in_sockinfo, insi_faddr), to + 28, sizeof(struct in_sockinfo) - offsetof(struct in_sockinfo, insi_faddr));
++	if (s->soi_kind == SOCKINFO_TCP) {
++		bcopy(from + offsetof(struct tcp_sockinfo, tcpsi_state), to + 76, offsetof(struct tcp_sockinfo, rfu_1) - offsetof(struct tcp_sockinfo, tcpsi_state));
++		bcopy(from + offsetof(struct tcp_sockinfo, tcpsi_tp), to + 104, sizeof(uint64_t));
++	}
++}
++
++/* An answer of the kernel's own form and size goes out, in the caller's form */
++static int
++answer(int flavor, const void *info, uint32_t size, user_addr_t buffer, int32_t *retval)
++{
++	uint32_t length = older_size(flavor, size);
++	const char *from = info;
++	char *older = NULL;
++	int error;
++
++	if (system_of_10_5) {
++		if ((older = kalloc(OLDER_MOST)) == NULL)
++			return(ENOMEM);
++		bzero(older, OLDER_MOST);
++		if (flavor > FD) {
++			bcopy(from, older, OLDER_FILE);
++			from += sizeof(struct proc_fileinfo);
++		}
++		switch (flavor) {
++			case PROC_PIDTBSDINFO:
++				older_bsd(older, info);
++				break;
++			case PROC_PIDTASKALLINFO:
++				older_bsd(older, info);
++				bcopy(from + sizeof(struct proc_bsdinfo), older + OLDER_BSD, sizeof(struct proc_taskinfo));
++				break;
++			case PROC_PIDTHREADINFO:
++				bcopy(info, older, sizeof(struct proc_threadinfo));
++				break;
++			case PROC_PIDTHREADPATHINFO:
++				bcopy(info, older, sizeof(struct proc_threadinfo));
++				older_vnodepath(older + OLDER_THREAD, &((const struct proc_threadwithpathinfo *)info)->pvip);
++				break;
++			case PROC_PIDREGIONPATHINFO:
++				bcopy(info, older, sizeof(struct proc_regioninfo));
++				older_vnodepath(older + sizeof(struct proc_regioninfo), &((const struct proc_regionwithpathinfo *)info)->prp_vip);
++				break;
++			case PROC_PIDVNODEPATHINFO:
++				older_vnodepath(older, &((const struct proc_vnodepathinfo *)info)->pvi_cdir);
++				older_vnodepath(older + OLDER_VNODEPATH, &((const struct proc_vnodepathinfo *)info)->pvi_rdir);
++				break;
++			case FD + PROC_PIDFDVNODEINFO:
++				older_vnode(older + OLDER_FILE, (const struct vnode_info *)from);
++				break;
++			case FD + PROC_PIDFDVNODEPATHINFO:
++				older_vnodepath(older + OLDER_FILE, (const struct vnode_info_path *)from);
++				break;
++			case FD + PROC_PIDFDSOCKETINFO:
++				older_socket(older + OLDER_FILE, (const struct socket_info *)from);
++				break;
++			default:			/* the last word, reserved, is not there */
++				bcopy(from, older + OLDER_FILE, length - OLDER_FILE);
++				break;
++		}
+ 	}
++	if ((error = copyout(older ? older : info, buffer, length)) == 0)
++		*retval = length;
++	if (older)
++		kfree(older, OLDER_MOST);
++	return(error);
+ }
+ 
+ /***************************** proc_info ********************/
+@@ -605,9 +754,7 @@
+ 			vnode_put(vp);
+ 		}
+ 	}
+-	error = copyout(&preginfo, buffer, sizeof(struct proc_regionwithpathinfo));
+-	if (error == 0)
+-		*retval = sizeof(struct proc_regionwithpathinfo);
++	error = answer(PROC_PIDREGIONPATHINFO, &preginfo, sizeof(struct proc_regionwithpathinfo), buffer, retval);
+ 	return(error);
+ }
+ 
+@@ -669,9 +816,7 @@
+ 		}
+ 	}
+ 	if (error == 0) {
+-		error = copyout(&pvninfo, buffer, sizeof(struct proc_vnodepathinfo));
+-		if (error == 0)
+-			*retval = sizeof(struct proc_vnodepathinfo);
++		error = answer(PROC_PIDVNODEPATHINFO, &pvninfo, sizeof(struct proc_vnodepathinfo), buffer, retval);
+ 	}
+ out:
+ 	return(error);
+@@ -790,7 +935,7 @@
+ 			return(EINVAL);
+ 	}
+ 
+-	if (buffersize < size) 
++	if (buffersize < older_size(flavor, size))
+ 		return(ENOMEM);
+ 
+ 	if ((flavor == PROC_PIDPATHINFO) && (buffersize > PROC_PIDPATHINFO_MAXSIZE)) {
+@@ -843,9 +988,7 @@
+ 			if (refheld != 0)
+ 				proc_rele(p);
+ 			if (error == 0) {
+-				error = copyout(&pbsd, buffer, sizeof(struct proc_bsdinfo));
+-				if (error == 0)
+-					*retval = sizeof(struct proc_bsdinfo);
++				error = answer(PROC_PIDTBSDINFO, &pbsd, sizeof(struct proc_bsdinfo), buffer, retval);
+ 			}	
+ 		}
+ 		break;
+@@ -868,9 +1011,7 @@
+ 			error = proc_pidbsdinfo(p, &pall.pbsd, 0);
+ 			error =  proc_pidtaskinfo(p, &pall.ptinfo);
+ 			if (error == 0) {
+-				error = copyout(&pall, buffer, sizeof(struct proc_taskallinfo));
+-				if (error == 0)
+-					*retval = sizeof(struct proc_taskallinfo);
++				error = answer(PROC_PIDTASKALLINFO, &pall, sizeof(struct proc_taskallinfo), buffer, retval);
+ 			}	
+ 		}
+ 		break;
+@@ -880,9 +1021,7 @@
+ 
+ 			error  = proc_pidthreadinfo(p,  arg, &pthinfo);
+ 			if (error == 0) {
+-				error = copyout(&pthinfo, buffer, sizeof(struct proc_threadinfo));
+-				if (error == 0)
+-					*retval = sizeof(struct proc_threadinfo);
++				error = answer(PROC_PIDTHREADINFO, &pthinfo, sizeof(struct proc_threadinfo), buffer, retval);
+ 			}	
+ 		}
+ 		break;
+@@ -914,9 +1053,7 @@
+ 
+ 			error  = proc_pidthreadpathinfo(p,  arg, &pinfo);
+ 			if (error == 0) {
+-				error = copyout((caddr_t)&pinfo, buffer, sizeof(struct proc_threadwithpathinfo));
+-				if (error == 0)
+-						*retval = sizeof(struct proc_threadwithpathinfo);
++				error = answer(PROC_PIDTHREADPATHINFO, &pinfo, sizeof(struct proc_threadwithpathinfo), buffer, retval);
+ 			}
+ 		}
+ 		break;
+@@ -970,9 +1107,7 @@
+ 	error = fill_vnodeinfo(vp, &vfi.pvi);
+ 	vnode_put(vp);
+ 	if (error == 0) {
+-		error = copyout((caddr_t)&vfi, buffer, sizeof(struct vnode_fdinfo));
+-		if (error == 0)
+-			*retval = sizeof(struct vnode_fdinfo);
++		error = answer(FD + PROC_PIDFDVNODEINFO, &vfi, sizeof(struct vnode_fdinfo), buffer, retval);
+ 	}
+ 	return(error);
+ }
+@@ -994,9 +1129,7 @@
+ 		vn_getpath(vp, &vfip.pvip.vip_path[0], &count);
+ 		vfip.pvip.vip_path[MAXPATHLEN-1] = 0;
+ 		vnode_put(vp);
+-		error = copyout((caddr_t)&vfip, buffer, sizeof(struct vnode_fdinfowithpath));
+-		if (error == 0)
+-			*retval = sizeof(struct vnode_fdinfowithpath);
++		error = answer(FD + PROC_PIDFDVNODEPATHINFO, &vfip, sizeof(struct vnode_fdinfowithpath), buffer, retval);
+ 	} else 
+ 		vnode_put(vp);
+ 	return(error);
+@@ -1054,8 +1187,7 @@
+ 	bzero(&s, sizeof(struct socket_fdinfo));
+ 	fill_fileinfo(fp, closeonexec, &s.pfi);
+ 	if ((error = fill_socketinfo(so, &s.psi)) == 0) {
+-		if ((error = copyout(&s, buffer, sizeof(struct socket_fdinfo))) == 0)
+-				*retval = sizeof(struct socket_fdinfo);
++		error = answer(FD + PROC_PIDFDSOCKETINFO, &s, sizeof(struct socket_fdinfo), buffer, retval);
+ 	}
+ 	return (error);
+ #else
+@@ -1074,8 +1206,7 @@
+ 	fill_fileinfo(fp, closeonexec, &pseminfo.pfi);
+ 
+ 	if ((error = fill_pseminfo(psem, &pseminfo.pseminfo)) == 0) {
+-		if ((error = copyout(&pseminfo, buffer, sizeof(struct psem_fdinfo))) == 0)
+-				*retval = sizeof(struct psem_fdinfo);
++		error = answer(FD + PROC_PIDFDPSEMINFO, &pseminfo, sizeof(struct psem_fdinfo), buffer, retval);
+ 	}
+ 
+ 	return(error);
+@@ -1091,8 +1222,7 @@
+ 	fill_fileinfo(fp, closeonexec, &pshminfo.pfi);
+ 
+ 	if ((error = fill_pshminfo(pshm, &pshminfo.pshminfo)) == 0) {
+-		if ((error = copyout(&pshminfo, buffer, sizeof(struct pshm_fdinfo))) == 0)
+-				*retval = sizeof(struct pshm_fdinfo);
++		error = answer(FD + PROC_PIDFDPSHMINFO, &pshminfo, sizeof(struct pshm_fdinfo), buffer, retval);
+ 	}
+ 
+ 	return(error);
+@@ -1107,8 +1237,7 @@
+ 	bzero(&pipeinfo, sizeof(struct pipe_fdinfo));
+ 	fill_fileinfo(fp, closeonexec, &pipeinfo.pfi);
+ 	if ((error = fill_pipeinfo(p, &pipeinfo.pipeinfo)) == 0) {
+-		if ((error = copyout(&pipeinfo, buffer, sizeof(struct pipe_fdinfo))) == 0)
+-				*retval = sizeof(struct pipe_fdinfo);
++		error = answer(FD + PROC_PIDFDPIPEINFO, &pipeinfo, sizeof(struct pipe_fdinfo), buffer, retval);
+ 	}
+ 
+ 	return(error);
+@@ -1125,8 +1254,7 @@
+ 	fill_fileinfo(fp, closeonexec, &kqinfo.pfi);
+ 
+ 	if ((error = fill_kqueueinfo(kq, &kqinfo.kqueueinfo)) == 0) {
+-		if ((error = copyout(&kqinfo, buffer, sizeof(struct kqueue_fdinfo))) == 0)
+-				*retval = sizeof(struct kqueue_fdinfo);
++		error = answer(FD + PROC_PIDFDKQUEUEINFO, &kqinfo, sizeof(struct kqueue_fdinfo), buffer, retval);
+ 	}
+ 
+ 	return(error);
+@@ -1181,7 +1309,7 @@
+ 
+ 	}
+ 
+-	if (buffersize < size)
++	if (buffersize < older_size(FD + flavor, size))
+ 		return(ENOMEM);
+ 
+ 	if ((p = proc_find(pid)) == PROC_NULL) {

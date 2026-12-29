@@ -1,0 +1,112 @@
+The scheduler's sets go by the chip and core that the device tree names, not by the fields of a PIR.
+cpu_enter_sets took them out of the PIR as a POWER8 lays it out, chip above bit 7 and core above bit 3 from the right.  On a POWER9 they
+are above bits 8 and 2 (skiboot include/chip.h).  cpu_places has them for every number already, from ibm,chip-id and powernv,core.
+
+One of the first lines counts what the tree has at each level.  For that the hash table is made after the table of processors.
+
+--- a/osfmk/ppc/cpu.c
++++ b/osfmk/ppc/cpu.c
+@@ -448,6 +448,18 @@ cpu_table_count(
+ }
+ 
+ 
++/*
++ *	Routine:	cpu_table_report
++ *	Function:	One of the first lines: the processors as the device tree has them, each level counted by itself
++ */
++void
++cpu_table_report(void)
++{
++	printf("Processors in the device tree: %u CPUs, %u chips, %u cores, %u threads\n", cpu_table_count(CPU_PACKAGE),
++		cpu_table_count(CPU_CHIP), cpu_table_count(CPU_CORE), cpu_table_used());
++}
++
++
+ /*
+  *	Routine:	cpu_table_core_threads
+  *	Function:	The hardware threads a core has: with cores of unequal size, the core with the most
+@@ -487,11 +499,9 @@ cpu_core_down(
+  *	Routine:	cpu_enter_sets
+  *	Function:	Tells the scheduler where a processor is.  Threads of a chip share a processor set, so that work first moves where the
+  *				caches are near; threads of a core share a processor_meta, so that an idle core is taken before the second thread of
+- *				a busy one.  A POWER8's PIR is chip, core (4 bits) and thread (3 bits).
++ *				a busy one.  The device tree says which chip and core a thread is in (cpu_places); that of a Power Mac names neither,
++ *				and its processors are all in one set.
+  */
+-#define PIR_CORE(pir)	((pir) >> 3)
+-#define PIR_CHIP(pir)	((pir) >> 7)
+-
+ void
+ cpu_enter_sets(
+ 	struct per_proc_info	*proc_info)
+@@ -499,22 +509,21 @@ cpu_enter_sets(
+ 	processor_t				processor = (processor_t)proc_info->processor, other, primary = processor;
+ 	processor_set_t			pset = PROCESSOR_SET_NULL;
+ 	struct per_proc_info	*pp;
+-	unsigned int			pir, chip = PIR_CHIP(proc_info->ppPIR);
++	struct cpu_place		*place = &cpu_places[proc_info->cpu_number];
++	unsigned int			cpu;
+ 
+ 	if (!(proc_info->pf.pfProperties & prHypervisor)) {
+ 		processor_init(processor, proc_info->cpu_number, processor_pset(master_processor));
+ 		return;
+ 	}
+ 
+-	for (pir = chip << 7; pir < cpu_pir_count && PIR_CHIP(pir) == chip; pir++) {
+-		if (cpu_pir_map[pir] == CPU_NO_NUMBER)
+-			continue;
+-		pp = PerProcTable[cpu_pir_map[pir]].ppe_vaddr;
+-		if (pp == &cpu_absent || pp == proc_info)
++	for (cpu = 0; cpu < real_ncpus; cpu++) {
++		pp = PerProcTable[cpu].ppe_vaddr;
++		if (pp == &cpu_absent || pp == proc_info || cpu_places[cpu].number[CPU_CHIP] != place->number[CPU_CHIP])
+ 			continue;
+ 		other = (processor_t)pp->processor;
+ 		pset = processor_pset(other);
+-		if (PIR_CORE(pir) == PIR_CORE(proc_info->ppPIR)) {
++		if (cpu_places[cpu].number[CPU_CORE] == place->number[CPU_CORE]) {
+ 			if (other->processor_meta == PROCESSOR_META_NULL)	/* The boot processor */
+ 				processor_meta_init(other, other);
+ 			primary = other->processor_meta->primary;
+@@ -524,7 +533,7 @@ cpu_enter_sets(
+ 	if (pset == PROCESSOR_SET_NULL) {
+ 		if ((pset = pset_create(pset_node_root())) == PROCESSOR_SET_NULL)
+ 			panic("cpu_enter_sets: no processor set");
+-		pset->pset_chip = cpu_places[proc_info->cpu_number].number[CPU_CHIP];	/* the boot processor's is 0 */
++		pset->pset_chip = place->number[CPU_CHIP];				/* the boot processor's is 0 */
+ 	}
+ 	processor_init(processor, proc_info->cpu_number, pset);
+ 	processor_meta_init(processor, primary);
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -605,6 +605,7 @@ extern	void		cpu_enter_sets(struct per_proc_info *proc_info);
+ extern	vm_size_t	cpu_table_size(void);
+ extern	unsigned int	cpu_table_numbers(void);
+ extern	void		cpu_table_make(vm_offset_t room);
++extern	void		cpu_table_report(void);
+ extern	unsigned int	cpu_table_count(unsigned int level);
+ extern	unsigned int	cpu_table_core_threads(void);
+ extern	boolean_t	cpu_core_up(unsigned int cpu);
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -500,9 +500,6 @@ pmap_bootstrap(uint64_t msize, vm_size_t kmapsize)
+ 
+ 	addr += (InitialSaveBloks + BackPocketSaveBloks) * PAGE_SIZE;	/* Point past saveareas */
+ 
+-	hw_hash_init();											/* Initiaize the hash table and PCA */
+-	hw_setup_trans();										/* Set up hardware registers needed for translation */
+-
+ 	trcWork.traceCurr = addr;								/* Set first trace slot to use */
+ 	trcWork.traceStart = addr;								/* Set start of trace table */
+ 	trcWork.traceEnd = addr + trcWork.traceSize;			/* Set end of trace table */
+@@ -511,6 +508,10 @@ pmap_bootstrap(uint64_t msize, vm_size_t kmapsize)
+ 
+ 	cpu_table_make(addr);									/* A place for each thread of the machine */
+ 	addr += cpusize;
++	cpu_table_report();
++
++	hw_hash_init();											/* Initiaize the hash table and PCA */
++	hw_setup_trans();										/* Set up hardware registers needed for translation */
+ 		
+ 	pmapTrans = (pmapTransTab *)addr;						/* Point to the pmap to hash translation table */
+ 		

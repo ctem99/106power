@@ -1,0 +1,87 @@
+From: 106power <106power@local>
+Date: Tue, 29 Dec 2026 05:58:00 +0300
+Subject: [PATCH 260] ppc/powernv: a range for the text kept over a restart
+
+A 64-bit kernel leaves its last messages and the text of a panic in memory at a fixed
+address, and the payload shows them at the next start. The entry table, version 5, names
+the range (kept, kept_size); it is one of the reserved ranges, which OpenBIOS hands to
+nobody. The kernel finds it among the ranges in use, with the kind 6. The node
+/ibm,opal/dump of skiboot's tree, there where a restart can preserve memory, is copied.
+---
+--- a/arch/ppc/powernv/handover.c
++++ b/arch/ppc/powernv/handover.c
+@@ -236,6 +236,8 @@
+         return 0;
+     }
+     return read_reserved(fdt) &&
++           powernv_memory_use(powernv_table.kept, powernv_table.kept_size,
++                              KIND_KEPT) &&
+            powernv_memory_use(POWERNV_PAYLOAD_BASE,
+                               POWERNV_OF_END - POWERNV_PAYLOAD_BASE,
+                               KIND_UNTIL_STARTED) &&
+--- a/arch/ppc/powernv/handover.h
++++ b/arch/ppc/powernv/handover.h
+@@ -55,6 +55,8 @@
+ #define KIND_WHILE_USED		4
+ /* the kernel, with boot_args and the device tree */
+ #define KIND_KERNEL		5
++/* the text the kernel leaves for the start after a restart */
++#define KIND_KEPT		6
+ 
+ /* a child of /chosen, made when it is not there */
+ extern phandle_t powernv_chosen_node(const char *name);
+--- a/arch/ppc/powernv/powernv.h
++++ b/arch/ppc/powernv/powernv.h
+@@ -73,13 +73,15 @@
+  * returns its return code; a pointer among them is a real address.
+  *
+  * The ranges at reserved, a list of nr_reserved in the payload's own memory
+- * (skiboot's memory, the payload's image with that list), and the initramfs
+- * are claimed at start, so OpenBIOS never hands them out.
++ * (skiboot's memory, the payload's image with that list, the range at kept),
++ * and the initramfs are claimed at start, so OpenBIOS never hands them out.
++ * The range at kept, of whole pages, is the kernel's for its last messages
++ * and the text of a panic, which the payload shows after a restart.
+  */
+ #define POWERNV_TABLE_OFFSET	0x10
+ #define POWERNV_TABLE_SIZE	0x48
+ #define POWERNV_TABLE_MAGIC	0x504e4f46	/* "PNOF" */
+-#define POWERNV_TABLE_VERSION	4
++#define POWERNV_TABLE_VERSION	5
+ 
+ #ifndef __ASSEMBLER__
+ struct powernv_range {
+@@ -99,9 +101,9 @@
+     uint32_t timebase_freq;		/* 0x30 Hz, 0: POWERNV_TIMEBASE_FREQ */
+     uint32_t nr_reserved;		/* 0x34 */
+     uint32_t reserved;			/* 0x38 address of their list */
+-    uint32_t pad2;			/* 0x3c */
++    uint32_t kept;			/* 0x3c text kept over a restart, 0: none */
+     uint32_t opal_call;			/* 0x40 */
+-    uint32_t pad;			/* 0x44 */
++    uint32_t kept_size;			/* 0x44 */
+ };					/* 0x48 bytes */
+ 
+ _Static_assert(sizeof(struct powernv_table) == POWERNV_TABLE_SIZE, "entry table size");
+--- a/arch/ppc/powernv/tree970.c
++++ b/arch/ppc/powernv/tree970.c
+@@ -869,7 +869,9 @@
+  * service (consoles, rtc, nvram, ...), those are here that a driver serves:
+  * the clock, compatible with ibm,opal-rtc (hw/ipmi/ipmi-rtc.c 182-183,
+  * hw/fsp/fsp-rtc.c 551-552), and the NVRAM, compatible with ibm,opal-nvram
+- * (core/nvram.c). For the others a driver would wait in vain.
++ * (core/nvram.c). For the others a driver would wait in vain. The node dump,
++ * compatible with ibm,opal-dump (core/opal-dump.c), says that a restart can
++ * preserve memory; the kernel itself reads it.
+  *
+  * os-may-write, empty, is this layer's: the driver writes the NVRAM only
+  * where the node has it. A machine's own NVRAM is its firmware's as well,
+@@ -903,6 +905,8 @@
+                 copy_child("/ibm,opal", fdt, n);
+                 clock = 1;
+             }
++            if (pnv_fdt_streq(fdt, n, "compatible", "ibm,opal-dump"))
++                copy_child("/ibm,opal", fdt, n);
+             if (pnv_fdt_streq(fdt, n, "compatible", "ibm,opal-nvram")) {
+                 ph = copy_child("/ibm,opal", fdt, n);
+                 if (compatible_with(fdt, pnv_fdt_root(fdt), "qemu,powernv"))
