@@ -1,6 +1,6 @@
 In a map with pages of 16 KB the page with the end of a file is filled up with zeros, to 16 KB.
 The vnode pager fills the last 4 KB of a file with zeros and has nothing behind them; a program for pages of 16 KB finds zeros there up to the end
-of its page, may write there, and gets SIGBUS in the next page only (macOS 27, arm64: runs/P43/pages16k, mac27.txt).
+of its page, may write there, and gets SIGBUS in the next page only (observed on macOS 27.2.1, arm64).
 vm_fault_page() makes such a page out of the one the pager refused, and leaves it in the file's object marked absent, unusual and past_end:
 - The fast path passes it by, as any absent page. In a map of 4 KB the slow path frees it and asks the pager, which refuses: SIGBUS, as without it.
 - It is never written to the file. A write by a call and a read from disk take it for a page without data and fill it.

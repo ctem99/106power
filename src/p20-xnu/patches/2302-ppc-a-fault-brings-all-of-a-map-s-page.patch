@@ -4,7 +4,7 @@ kinds of maps apart takes no instruction in a fault of a map with pages of 4 KB:
 - trap() gives vm_fault() the word map->fault_pmap as "caller_pmap", where it gave NULL. It is NULL in a map of 4 KB, the map's pmap in the other kind.
 - vm_fault() tests "caller_pmap" as before. Only when it is set, vm_fault_enter_caller() runs, which has a trap's fault answer KERN_MAP_PAGE.
 - trap() compares the answer with KERN_SUCCESS as before. Only when it is another one, KERN_MAP_PAGE is looked for.
-Counted on qemu powernv8 by function, for five kinds of faults: runs/P43/pages16k.
+By function, five kinds of faults in a map of 4 KB execute no more instructions than before (counted on qemu powernv8).
 
 diff --git a/osfmk/ppc/trap.c b/osfmk/ppc/trap.c
 index b38571b..ac6a761 100644
