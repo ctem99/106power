@@ -32,6 +32,13 @@
  * line. The driver's work loop takes the answers. One queue is enough here: the volumes are disks, and all of them together make some
  * thousand answers a second.
  *
+ * What a flush means. The 57D7 has no write cache of its own (IBM, Managing PCIe adapters, p8hcd.pdf PDF p. 252, and p. 247: a volatile one
+ * for Linux alone, which Linux's driver switches on, commit 1a47af26b71e). While it is off a volume has no caching page and refuses
+ * SYNCHRONIZE CACHE, both with 05240000; Linux's sd then takes the volume as "write through" and sends no flush (sd_read_cache_type()).
+ * A volume that refuses both has nothing to flush: a write is on the disk when it is answered, and a flush succeeds without a command. In
+ * every other case the command is sent, and its failure is the flush's. A cache that another system has switched on goes off with a
+ * reset of the adapter and may lose what it held: the next flush fails then.
+ *
  * Errors. A request that ends with a passing cause is sent again, up to TRIES times. When the adapter stops, says so, or does not answer
  * a request within VOLUME_TIME, it is reset and started anew, up to four times; what it had is then sent once more, and a request that
  * was with it at two such resets fails. After the reset each volume is found again by its identity, never by its number or handle.
@@ -927,6 +934,8 @@ void org_106power_PowerNVIPR::repair(const char *why)
         ask(0, KIND_ADAPTER, command, 0, false, SHORT_SHUTDOWN_TIME);
     }
     works = bringUpAgain(true);
+    for (n = 0; works && n < count; n++)
+        disks[n]->cacheAgain();
     for (n = 0; n < count; n++)
         disks[n]->recover(works);
     refused = 0;
@@ -1364,13 +1373,11 @@ static void transfer(UInt8 *command, bool out, bool through, UInt64 block, UInt3
     write(command + (wide ? 10 : 7), wide ? 4 : 2, count);
 }
 
-/* What the volume says of itself, after the adapter's start and before anything else knows of the volume. No command here writes */
-bool org_106power_PowerNVIPRDisk::identify(void)
+/* until the volume takes commands */
+bool org_106power_PowerNVIPRDisk::getReady(void)
 {
-    static const UInt8 label[4] = { 0xc9, 0xc2, 0xd4, 0xc1 };
     UInt8 command[16];
-    const UInt8 *is = adapter->data();
-    UInt32 code = 0, at;
+    UInt32 code = 0;
     IOReturn status;
     int i;
 
@@ -1379,7 +1386,7 @@ bool org_106power_PowerNVIPRDisk::identify(void)
         command[0] = TEST_UNIT_READY;
         status = adapter->ask(this, KIND_SCSI, command, 0, false, VOLUME_TIME, &code);
         if (status == kIOReturnSuccess)
-            break;
+            return true;
         if (status != kIOReturnIOError || judge(code) == FAIL || judge(code) == RESET || i == NOT_READY_TRIES) {
             IOLog(NAME "%s: it does not get ready, 0x%08x\n", name, (unsigned)code);
             return false;
@@ -1397,7 +1404,81 @@ bool org_106power_PowerNVIPRDisk::identify(void)
         if (i >= TRIES || judge(code) == LATER)
             IOSleep(1000);
     }
+}
 
+/* The caching page, as sd_read_cache_type() takes it (Linux 6.18.71 drivers/scsi/sd.c 3040-3206): no such page, no write cache. With an
+ * answer that is neither the page nor its refusal the volume counts as one that has a cache */
+bool org_106power_PowerNVIPRDisk::askCache(void)
+{
+    UInt8 command[16];
+    const UInt8 *is = adapter->data();
+    UInt32 code = 0, at;
+    IOReturn status;
+
+    cached = true;
+    through = false;
+    bzero(command, sizeof(command));
+    command[0] = MODE_SENSE;
+    command[2] = CACHING_PAGE;
+    command[4] = 64;
+    status = adapter->ask(this, KIND_SCSI, command, command[4], false, VOLUME_TIME, &code);
+    at = 4 + is[3];
+    if (status == kIOReturnSuccess && at + 3 <= 64 && (is[at] & 0x3f) == CACHING_PAGE) {
+        cached = (is[at + 2] & 0x04) != 0;
+        through = (is[2] & 0x10) != 0;
+        protect = (is[2] & 0x80) != 0;
+    } else if (status == kIOReturnIOError && (code & 0xffffff00) == CODE_INVALID_FIELD)
+        cached = false;
+    else if (status == kIOReturnSuccess || status == kIOReturnIOError)
+        IOLog(NAME "%s: the caching page is not understood, 0x%08x: flushes are sent\n", name, (unsigned)code);
+    else
+        return false;
+    return true;
+}
+
+/* for a volume that may be written to and says that it has no write cache: whether it refuses a flush as well. When it takes one, or fails
+ * in another way, flushes are sent */
+void org_106power_PowerNVIPRDisk::tryFlush(void)
+{
+    UInt8 command[16];
+    UInt32 code = 0;
+
+    if (!writable || cached)
+        return;
+    bzero(command, sizeof(command));
+    command[0] = SYNCHRONIZE_CACHE;
+    cached = adapter->ask(this, KIND_SCSI, command, 0, false, VOLUME_TIME, &code) != kIOReturnIOError ||
+        (code & 0xffffff00) != CODE_INVALID_FIELD;
+    if (cached)
+        IOLog(NAME "%s: no caching page, but a flush ends with 0x%08x: flushes are sent\n", name, (unsigned)code);
+    else
+        IOLog(NAME "%s: no write cache: no caching page, and a flush is refused (0x%08x): what is written is on the disk\n", name,
+              (unsigned)code);
+}
+
+/* the adapter has been reset while the system runs */
+void org_106power_PowerNVIPRDisk::cacheAgain(void)
+{
+    if (gone || !writable || !cached)
+        return;
+    IOSimpleLockLock(lock);
+    dropped = true;
+    IOSimpleLockUnlock(lock);
+    if (getReady() && askCache())
+        tryFlush();
+    else
+        cached = true;
+}
+
+/* What the volume says of itself, after the adapter's start and before anything else knows of the volume. No command here writes */
+bool org_106power_PowerNVIPRDisk::identify(void)
+{
+    static const UInt8 label[4] = { 0xc9, 0xc2, 0xd4, 0xc1 };
+    UInt8 command[16];
+    const UInt8 *is = adapter->data();
+
+    if (!getReady())
+        return false;
     bzero(command, sizeof(command));
     command[0] = SERVICE_ACTION_IN;
     command[1] = READ_CAPACITY_16;
@@ -1411,19 +1492,7 @@ bool org_106power_PowerNVIPRDisk::identify(void)
         return false;
     }
 
-    /* the caching page: whether the volume has a write cache. Without an answer it counts as one that has */
-    cached = true;
-    bzero(command, sizeof(command));
-    command[0] = MODE_SENSE;
-    command[2] = CACHING_PAGE;
-    command[4] = 64;
-    status = adapter->ask(this, KIND_SCSI, command, command[4], false, VOLUME_TIME, &code);
-    at = 4 + is[3];
-    if (status == kIOReturnSuccess && at + 3 <= 64 && (is[at] & 0x3f) == CACHING_PAGE) {
-        cached = (is[at + 2] & 0x04) != 0;
-        through = (is[2] & 0x10) != 0;
-        protect = (is[2] & 0x80) != 0;
-    } else if (status != kIOReturnSuccess && status != kIOReturnIOError)
+    if (!askCache())
         return false;
 
     /* A disk of AIX begins with "IBMA" in EBCDIC, or has "_LVM" at sector 7 (Linux 6.18.71 block/partitions/msdos.c 67-71, aix.c
@@ -1461,6 +1530,7 @@ void org_106power_PowerNVIPRDisk::decide(const char *named, bool moved)
     else if (may && protect)
         why = "write-protected by the adapter";
     writable = may && !why && !forbidden(number) && !ofAIX;
+    tryFlush();
     describe();
     IOLog(NAME "%s: handle 0x%08x, device id %llx, %s %s, %lld blocks of %u bytes, write cache %s, AIX's label %s, %s%s%s\n", name,
           (unsigned)handle, device, vendor, product, blocks, (unsigned)blockSize, cached ? "on" : "off", ofAIX ? "yes" : "no",
@@ -1949,25 +2019,37 @@ void org_106power_PowerNVIPRDisk::wake(void *target, void *, IOReturn status, UI
     IOLockUnlock(waiter->lock);
 }
 
-/* what was written before is on the medium when this comes back. Nothing is written to a read-only volume, so it has nothing to do */
+/* What was written before is on the medium when this comes back. Nothing is written to a read-only volume, and one without a write cache
+ * holds nothing back (this file's head) */
 IOReturn org_106power_PowerNVIPRDisk::doSynchronizeCache(void)
 {
     Waiter waiter = { 0, false, kIOReturnSuccess };
     IOStorageCompletion completion = { &waiter, wake, 0 };
-    IOReturn status;
+    IOReturn status = kIOReturnSuccess;
+    bool lost;
 
-    if (!writable || !cached)
+    if (!writable)
         return kIOReturnSuccess;
-    if (!(waiter.lock = IOLockAlloc()))
-        return kIOReturnNoMemory;
-    status = add(0, 0, 0, false, &completion);
-    if (status == kIOReturnSuccess) {
-        IOLockLock(waiter.lock);
-        while (!waiter.done)
-            IOLockSleep(waiter.lock, &waiter, THREAD_UNINT);
-        IOLockUnlock(waiter.lock);
-        status = waiter.status;
+    if (cached) {
+        if (!(waiter.lock = IOLockAlloc()))
+            return kIOReturnNoMemory;
+        status = add(0, 0, 0, false, &completion);
+        if (status == kIOReturnSuccess) {
+            IOLockLock(waiter.lock);
+            while (!waiter.done)
+                IOLockSleep(waiter.lock, &waiter, THREAD_UNINT);
+            IOLockUnlock(waiter.lock);
+            status = waiter.status;
+        }
+        IOLockFree(waiter.lock);
     }
-    IOLockFree(waiter.lock);
+    IOSimpleLockLock(lock);
+    lost = dropped;
+    dropped = false;
+    IOSimpleLockUnlock(lock);
+    if (lost) {
+        IOLog(NAME "%s: the adapter was reset with a write cache on: what was written before may be lost, so this flush fails\n", name);
+        status = kIOReturnIOError;
+    }
     return status;
 }
