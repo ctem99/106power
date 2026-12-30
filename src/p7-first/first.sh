@@ -19,8 +19,14 @@
 #                         processor's own soft power-off does not reach a system under OPAL: skiboot 5.4.11 has it in hw/ipmi/ipmi-sel.c only)
 #   --stay                the system stays at its shell at the end, also when a check is bad or this command is ended by hand. One started without -s among its boot-args, a whole
 #                         system from a disk, always stays: it is to be shut down by itself, so that its disk is written out
-#   --entry <name>        starts this entry of petitboot's menu, e.g. "Mac OS X" of a disk of src/p35-startup, in place of the files of this
-#                         Mac, and follows it; --args then says only what the disk's entry has (without it: "-v")
+#   --put <address>       no start: puts kernel, drivers and layer as the next startup set onto the disk of the Mac OS X that runs at this address
+#                         (src/p35-startup/live.sh, over ssh). The sets there are kept: the newest two and the last that worked. --set, --kernel, --drivers
+#                         and --args say what is put; without --args the boot-args are those of the newest set there
+#   --entry <name>        the ordinary start: the set an entry of our disk's menu names, "Mac OS X" (the newest), "Mac OS X, the set before" or
+#                         "Mac OS X, the last that worked". It is loaded in petitboot's shell from the disk itself, with the entry's own files
+#                         and boot-args: no network, nothing from this Mac. The system stays; checks-desktop.tsv is asked on its console
+#   --by-menu             with --entry: the entry is chosen in the menu with the cursor, and petitboot does the rest. --args then says what the
+#                         entry has (without it: "-v")
 #   --files <folder>      no start: writes the files of one into the folder, for the machine's own disk
 #   --from <path>         that folder on the Linux at SCSI 0:2:2, which petitboot mounts read-only; the files are taken from there when
 #                         their sums are those of this start, else from this Mac
@@ -66,17 +72,18 @@ fail() { echo "first: $*" >&2; exit 2; }
 
 ipmi=$root/tools/s822-access/ipmi
 own=1 kernel=${P20_KERNEL:-$main/work/p20-xnu/kernel-s822-start3}
-entry='' own_root='' may='' set=card volumes=$main/work/s822/ipr-linux.txt ids=$main/work/s822/first-mib-linux.txt after='' files='' drivers='' disk='' checks='' bootargs='rd=md0 -v -s serial=2 panic_restart=600' serve='' record='' pass=() off='' given=''
+entry='' put='' own_root='' may='' set=card volumes=$main/work/s822/ipr-linux.txt ids=$main/work/s822/first-mib-linux.txt after='' files='' drivers='' disk='' checks='' bootargs='rd=md0 -v -s serial=2 panic_restart=600' serve='' record='' pass=() off='' given=''
 command=$(printf ' %q' "$0" "$@")
 while [ $# -gt 0 ]; do
   case $1 in
-    --only-read | --read-all | --stay) pass+=("$1"); shift; continue ;;
+    --only-read | --read-all | --stay | --by-menu) pass+=("$1"); shift; continue ;;
     --only-off | --end) off=1; pass+=("$1"); shift; continue ;;
-    --files | --from | --entry | --set | --volumes | --root | --write | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow | --shut-down) [ $# -ge 2 ] || usage ;;
+    --files | --from | --put | --entry | --set | --volumes | --root | --write | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow | --shut-down) [ $# -ge 2 ] || usage ;;
     *) usage ;;
   esac
   case $1 in
     --files) files=$2 ;;
+    --put) put=$2 ;;
     --entry) entry=$2; pass+=("$1" "$2") ;;
     --set) set=$2 ;;
     --root) own_root=$2 ;;
@@ -119,6 +126,7 @@ case $bootargs in *[\'\"\\\$\`]*) fail 'the boot-args have quotation marks or si
 [ -x "$ipmi" ] || fail "cannot run $ipmi"
 command -v ipmitool > /dev/null || fail 'ipmitool is not there (brew install ipmitool)'
 
+if [ -n "$put" ]; then disk=none; [ -n "$given" ] || bootargs=''; fi
 umask 077
 record=${record:-$main/runs/P7/first/$(date -u +%Y%m%dT%H%M%SZ)}
 [ ! -e "$record/report.txt" ] || fail "$record has a run already"
@@ -139,7 +147,7 @@ end() {
 }
 trap end EXIT
 
-if [ -z "$off" ]; then
+if [ -z "$off" ] && [ -z "$entry" ]; then
   mach=$kernel/xnu-1504.15.3.obj/RELEASE_PPC/mach_kernel
   if [ -z "$drivers" ] || [ -z "$disk" ]; then
     parts=$("$here/parts.sh" "$kernel" "$set") || fail 'drivers and memory disk are not made'
@@ -160,6 +168,10 @@ if [ -z "$off" ]; then
   } > "$www/machine.sh"
   shasum -a 256 "$mach" "$drivers" ${memory[1]+"${memory[1]}"} "$layer" "$www/bundle" "$here"/*.* > "$record/sha256.txt"
   git -C "$root" log -1 --format='commit %h' >> "$record/sha256.txt"
+  if [ -n "$put" ]; then
+    "$root/src/p35-startup/live.sh" put "$put" "$layer" "$www/bundle" ${bootargs:+"$bootargs"} | tee "$record/put.txt"
+    exit 0
+  fi
   if [ -n "$files" ]; then
     mkdir -p "$files"
     { echo 'url='; cat "$www/machine.sh"; } > "$files/machine.sh"
@@ -175,7 +187,7 @@ fi
 
 # A signal goes on to first.py, which brings the machine to its end state. This Mac does not fall asleep before that
 python3 -I "$here/first.py" --ipmi "$ipmi" --serve "$serve" --www "$www" --record "$record" --machine "$record/machine" \
-  --checks "$checks" --words "$bootargs" --volumes "$volumes" --after "$after" ${pass[@]+"${pass[@]}"} &
+  --checks "$checks" --words="$bootargs" --volumes "$volumes" --after "$after" ${pass[@]+"${pass[@]}"} &
 pid=$! rc=0
 trap 'kill -TERM $pid 2> /dev/null || true' INT TERM HUP
 caffeinate -i -w $pid &

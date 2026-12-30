@@ -2,7 +2,7 @@
 # P7: the rehearsal of first.sh on this Mac: the same command against bench.py, a powernv8 of QEMU behind a service processor that the
 # same ipmitool switches and whose console it carries. Its firmware starts petitboot's own Linux (op-build v2.7); it has a network card in
 # QEMU's own network, where this Mac is 10.0.2.2, and no disk.
-# Usage: src/p7-first/rehearse.sh [-e] [-s [-f <folder>] [-d <disk>]] [-p <processors>] [-m <memory>] [-q "<QEMU arguments>"] [-b "<options of bench.py>"] [-- <option of first.sh> ...]
+# Usage: src/p7-first/rehearse.sh [-e] [-t <port>] [-c <script>] [-s [-f <folder>] [-d <disk> [-k]]] [-p <processors>] [-m <memory>] [-q "<QEMU arguments>"] [-b "<options of bench.py>"] [-- <option of first.sh> ...]
 #   -s  a machine laid out as an S822: four chips with five cores, a switch with the SAS adapter and a card of four network ports, a
 #       Radeon R7 430, a switch with an xHCI and two empty ports, a display behind a bridge to PCI. The disk at SCSI 0:2:2 has a menu whose
 #       default entry petitboot starts by itself when nothing stops it. It and four others, 0:2:0, 0:2:1, 0:2:3 and 0:2:4, are compared at the
@@ -12,6 +12,9 @@
 #       the xHCI is the tusb73x0 with a receiver of a keyboard and a mouse where the QEMU has them (patches/tusb73x0, usb-receiver)
 #   -d  with -s: a startup disk of src/p35-startup as the volume 0:2:5 (REHEARSE_OWN: another number). What is written to it is thrown away
 #   -f  with -s: a folder made by first.sh --files, which the Linux on 0:2:2 then has as /root/first
+#   -k  what is written to the disk of -d is kept in it, from one start to the next (a qcow2 overlay, say)
+#   -t <port>  this port of this Mac is ssh of the machine's address, for first.sh --put 127.0.0.1:<port>
+#   -c <script>  in place of the one start: this script, which calls first.sh as "$FIRST" <name> <option> ..., each with a record <name> of its own
 #   -e  the system that stays is shut down by first.sh --end, with a record of its own in end/
 #   -p  QEMU's -smp (10,sockets=1,cores=10,threads=1)     -m  its -m (8G)
 #   REHEARSE_LID=<file>    another skiboot         REHEARSE_IMAGE=<file>  another petitboot
@@ -23,11 +26,14 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
-smp=10,sockets=1,cores=10,threads=1 memory=8G more=() options=() like='' folder='' own='' down=''
-while getopts esf:d:p:m:q:b: o; do
+smp=10,sockets=1,cores=10,threads=1 memory=8G more=() options=() like='' folder='' own='' down='' kept=,snapshot=on ssh='' script=''
+while getopts eskc:t:f:d:p:m:q:b: o; do
   case $o in
     d) own=$OPTARG ;;
     e) down=1 ;;
+    k) kept='' ;;
+    c) script=$OPTARG ;;
+    t) ssh=",hostfwd=tcp:127.0.0.1:$OPTARG-:22" ;;
     f) folder=$OPTARG ;;
     s) like=1 smp=20,sockets=4,cores=5,threads=1 ;;
     p) smp=$OPTARG ;;
@@ -71,7 +77,7 @@ machine=powernv8
 if [ -n "$like" ]; then
   "$qemu" -M powernv8,help | grep -q dual-chip-modules && machine+=,dual-chip-modules=on || echo 'rehearse: this QEMU numbers the chips 0 to 3' >&2
 fi
-cards=(-device e1000e,netdev=lan,bus=pcie.1,addr=0 -netdev user,id=lan)
+cards=(-device e1000e,netdev=lan,bus=pcie.1,addr=0 -netdev "user,id=lan$ssh")
 if [ -n "$like" ]; then
   mkdir "$tmp/files"
   ln "$image" "$tmp/files/other-system" 2> /dev/null || cp "$image" "$tmp/files/other-system"
@@ -86,7 +92,8 @@ if [ -n "$like" ]; then
   done
   if [ -n "$own" ]; then
     n=${REHEARSE_OWN:-5}
-    drives+=(-drive "file=$own,format=raw,if=none,id=volume$n,snapshot=on") volumes+=,drive$n=volume$n
+    format=raw; [[ $own != *.qcow2 ]] || format=qcow2
+    drives+=(-drive "file=$own,format=$format,if=none,id=volume$n$kept") volumes+=,drive$n=volume$n
   fi
   disks() { shasum -a 256 "$tmp"/disk?.img; }
   before=$(disks)
@@ -101,7 +108,7 @@ if [ -n "$like" ]; then
     -device xio3130-downstream,id=a8,bus=a,addr=8,chassis=12,slot=12 "${drives[@]}" -device "ibm-ipr,bus=a8,addr=0$volumes"
     -device xio3130-downstream,id=a9,bus=a,addr=9,chassis=13,slot=13
     -device "$net,bus=a9,addr=0.0,multifunction=on" -device "$net,bus=a9,addr=0.1" -device "$net,bus=a9,addr=0.2"
-    -device "$net,bus=a9,addr=0.3,netdev=lan" -netdev user,id=lan
+    -device "$net,bus=a9,addr=0.3,netdev=lan" -netdev "user,id=lan$ssh"
     -device "ati-r7-430,romfile=$rom,bus=pcie.3,addr=0"
     -device x3130-upstream,id=b,bus=pcie.4,addr=0
     -device xio3130-downstream,id=b1,bus=b,addr=1,chassis=21,slot=21 -device "$xhci,id=usb,bus=b1,addr=0" -device "$keys,bus=usb.0"
@@ -119,7 +126,13 @@ until [ -e "$tmp/bench/ready" ]; do
   sleep 0.2
 done
 rc=0
-"$here/first.sh" --ipmi "$tmp/ipmi" --serve 10.0.2.2 --slow 10 --record "$record" "$@" || rc=$?
+if [ -n "$script" ]; then
+  printf '#!/bin/bash\nname=$1; shift\nexec %q --ipmi %q --serve 10.0.2.2 --slow 10 --record %q/"$name" "$@"\n' "$here/first.sh" "$tmp/ipmi" "$record" > "$tmp/first"
+  chmod +x "$tmp/first"
+  FIRST=$tmp/first "$script" || rc=$?
+else
+  "$here/first.sh" --ipmi "$tmp/ipmi" --serve 10.0.2.2 --slow 10 --record "$record" "$@" || rc=$?
+fi
 if [ -n "$down" ]; then "$here/first.sh" --ipmi "$tmp/ipmi" --serve 10.0.2.2 --slow 10 --record "$record/end" --end || rc=$?; fi
 if [ -n "$like" ]; then
   if [ "$(disks)" = "$before" ]; then echo 'rehearse: the other disks are as they were'; else echo 'rehearse: A DISK WAS WRITTEN TO'; rc=1; fi

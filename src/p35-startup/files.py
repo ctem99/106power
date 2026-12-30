@@ -23,6 +23,8 @@ SETS = (
     ('grubenv', None),
     ('osx/*/layer.elf', 'the firmware layer, src/p6-firmware'),
     ('osx/*/startup', 'the kernel and its drivers, src/p6-firmware/bundle.py'),
+    ('osx/*/sums', 'the sha256 of the two, src/p35-startup/beside.sh'),
+    ('osx/*/state', 'whether the set has worked, src/p35-startup/beside.sh'),
     ('osx/*/args', "the kernel's boot-args"),
 )
 CORES = 'counts CPUs, cores and threads apart, src/p36-leopard/levels.sh'
