@@ -230,7 +230,7 @@ Development takes place on the development Mac. S822 #1 serves trials.
 | `src/p13-payload` | First payload for POWER8 under OPAL: start, exception vectors, OPAL calls, change to 32-bit mode |
 | `src/p6-firmware` | Firmware layer, made from this payload. `bundle.py` joins kernel, drivers and memory disk into one file; `tree-970.txt` defines the device tree |
 | `build/openbios-mini` | Patches and build script of OpenBIOS. `patches/powernv` holds the POWER8 part |
-| `src/p35-startup` | Startup disk in an image file, for petitboot. `disk.sh` makes it: a GUID partition table, a FAT partition, and a copy of a Mac OS X volume. `grow.sh` makes it as large as the disk it is written to. `set.sh` puts the firmware layer, the kernel and its drivers on the FAT partition, keeps the set before, and lists each file on the disk that is not from Apple |
+| `src/p35-startup` | Startup disk in an image file, for petitboot. `disk.sh` makes it: a GUID partition table, a FAT partition, and a copy of a Mac OS X volume. `grow.sh` makes it as large as the disk it is written to. `set.sh` puts the firmware layer, the kernel and its drivers on the FAT partition, keeps the set before, and lists each file on the disk that is not from Apple. `live.sh` puts a set there over ssh while the disk's own system runs |
 
 ### Kernel and drivers
 

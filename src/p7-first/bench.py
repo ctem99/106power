@@ -131,7 +131,12 @@ class Machine(bmc.Bmc):
             if self.o.rate:
                 room = min(room, int((time.monotonic() - self.since) * self.o.rate) - self.given)
             if room > 0:
-                self.sol.send_data(self.waiting[:room])
+                try:
+                    self.sol.send_data(self.waiting[:room])
+                except AttributeError:                      # pyghmi's server falls over a session that has gone away
+                    self.say("console lost")
+                    self.sol = None
+                    return
                 self.given += len(self.waiting[:room])
                 self.waiting = self.waiting[room:]
         if not self.waiting:
