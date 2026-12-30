@@ -1,0 +1,6 @@
+# The libraries under whose names programs of 10.5.8 find what 10A190 no longer has: the library, its source here, what it hands on where that is
+# not 10A190's library of the same path (-), what it is linked with (SDK/: a library in Apple's SDK)
+System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices	ApplicationServices.c	-	-framework CoreServices -framework CoreFoundation SDK/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices
+System/Library/PrivateFrameworks/DesktopServicesPriv.framework/Versions/A/DesktopServicesPriv	DesktopServicesPriv.c	-	
+System/Library/PrivateFrameworks/QuickLookUI.framework/Versions/A/QuickLookUI	QuickLookUI.m	System/Library/Frameworks/Quartz.framework/Versions/A/Frameworks/QuickLookUI.framework/Versions/A/QuickLookUI	-framework Foundation -lobjc
+System/Library/PrivateFrameworks/SystemUIPlugin.framework/Versions/A/SystemUIPlugin	SystemUIPlugin.m	-	-framework Foundation -lobjc
