@@ -284,8 +284,9 @@ class Server(threading.Thread):
                 self.wfile.write(data)
 
             def keep(self, name, data):
-                with open(os.path.join(into, name), "wb") as f:
-                    f.write(data)
+                if name != "sent":                          # the bytes made by programs/net.c are only counted
+                    with open(os.path.join(into, name), "wb") as f:
+                        f.write(data)
                 self.answer(200, f"{hashlib.sha256(data).hexdigest()} {hashlib.md5(data).hexdigest()}\n".encode())
 
             def do_GET(self):
@@ -330,6 +331,7 @@ class Server(threading.Thread):
             if error.errno != errno.EADDRNOTAVAIL:
                 raise
             self.server = make(("127.0.0.1", port))         # an address that is this Mac only for a guest of QEMU's
+        self.server.handle_error = lambda *_: None          # who breaks off says so itself
         self.url = f"http://{address}:{self.server.server_address[1]}/{token}"
 
     def run(self):
@@ -653,11 +655,21 @@ class First:
             self.bad.append("volumes")
             say("BAD  volumes: " + ("; ".join(wrong) or "none is named on the console"))
 
+    def ports(self):
+        """What the driver of the network chip said, each line once."""
+        with open(os.path.join(self.o.record, "console.txt")) as f:
+            lines = re.findall(r"PowerNVBCM5719: \S+ (port \d: [^\n]*)", f.read())
+        for line in dict.fromkeys(lines):
+            say(f"  {line[:200]}")
+
     # --- at the Mac's shell
 
     def checks(self, rows):
         m = self.machine
         names = {name: m.get(name, "unknown") for name in ("chips", "cores", "threads", "memory", "timebase", "hid0")}
+        names["url"] = self.server.url
+        with open(os.path.join(self.o.www, "machine.sh")) as f:         # the files of this start and their sums, for the network's check
+            names["bundle"] = (re.search(r"^bundle_sum=([0-9a-f]{64})", f.read(), re.M) or ["", "unknown"])[1]
         folder = os.path.join(self.o.record, "checks")
         os.makedirs(folder, exist_ok=True)
         with open(rows) as f:
@@ -725,6 +737,7 @@ class First:
                 time.sleep(10)
         if self.single:
             self.checks(self.o.checks)
+            self.ports()
         if self.o.after:
             self.whole()
 

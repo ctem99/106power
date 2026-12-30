@@ -1,13 +1,15 @@
 #!/bin/bash
 # Makes what the first start (first.sh) needs beside the kernel and the firmware layer, for one kernel: its drivers, and the memory disk
 # with the programs of checks.tsv. Both are kept in the main checkout's work/p7/ and made anew when something they are made of has changed.
-# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh> [bare | text | card | sas | whole]
+# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh> [bare | text | card | sas | net | whole | wired]
 #   bare   as text, without the PCI host bridges: no card is touched by the kernel
 #   text   the machine itself: processors, interrupts, clock, power, NVRAM, sensors, PCI. No driver of a disk, USB, network, screen or
 #          file system: the start runs from memory, and what is not there cannot write
 #   card   the same with the driver of the Radeon R7 430 and the graphics family (default)
 #   sas    the same with IBM's SAS RAID adapter and the disk family: the volumes are read-only unless the boot-arg ipr_write names one
-#   whole  all that src/p20-xnu/drivers.sh packs, for a system with a disk: disks can be written then
+#   net    sas with the BCM5719's driver and the network family; the memory disk's program net uses it
+#   whole  all that src/p20-xnu/drivers.sh packs but the BCM5719's driver, for a system with a disk: disks can be written then
+#   wired  all of them
 # Prints two lines, the path of the driver package and that of the disk. Exits 0; 1 when a step fails, 2 on usage.
 set -euo pipefail
 
@@ -39,7 +41,8 @@ case $set in
   text) ;;
   card) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland) ;;
   sas) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland IOStorageFamily PowerNVIPR) ;;
-  whole) kept=() ;;
+  net) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland IOStorageFamily PowerNVIPR IONetworkingFamily PowerNVBCM5719) ;;
+  whole | wired) kept=() ;;
   *) echo "parts: no set $set" >&2; exit 2 ;;
 esac
 key=$({ shasum -a 256 < "$kernel"; cd "$root" && git ls-files -z -co --exclude-standard -- src/p17-kexts src/p4-r7430 src/p20-xnu/drivers.sh \
@@ -54,8 +57,10 @@ if [ ! -s "$drivers" ]; then
   offset=$(awk '$2 == "pfHID0" { print $3 }' "$assym")
   "$root/src/p2-kextbuild/kext.sh" -a ppc64 -K "$headers" -C -Wall -C -Werror -D "PF_HID0=${offset:?}" -o "$tmp" -s "$here/PowerNVLook" \
     -p "$here/PowerNVLook/Info.plist" PowerNVLook.cpp > "$tmp/look.txt" 2>&1 || { tail -20 "$tmp/look.txt" >&2; fail 'PowerNVLook does not build'; }
-  if [ "$set" = whole ]; then
+  if [ "$set" = wired ]; then
     packed=(--from "$all/drivers.mkext")
+  elif [ "$set" = whole ]; then      # until its first run on the chip itself is good: net
+    packed=(--from "$all/drivers.mkext" --without org.106power.driver.PowerNVBCM5719)
   else
     packed=("$all/System.kext")
     for name in "${kept[@]}"; do packed+=("$all/$name.kext"); done

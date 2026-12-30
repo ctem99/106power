@@ -1,7 +1,7 @@
 /* gcc: -framework IOKit -framework CoreFoundation */
 /* net: the network without a system around it, for the memory disk of a first start. Usage: net <http url> [<MiB to send>]
  * Has the kernel name all Ethernet interfaces (a whole system's configd does that), switches them on, waits for the links, asks for an address
- * by DHCP on each port with a link until one gives an answer, fetches <url> over TCP and says its sha256; then sends that many MiB of made
+ * by DHCP on each port with a link in turn until one gives an answer (petitboot's on the machine took up to 100 s), fetches <url> over TCP and says its sha256; then sends that many MiB of made
  * bytes by POST to <url's folder>/put/sent, whose answer is the sha256 of what arrived there, and compares.
  * Every wait has an end. Lines begin with "net: "; one with BAD says what failed. Exits 0 when all went well. */
 #include <arpa/inet.h>
@@ -25,7 +25,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 
-enum { PORTS = 8, LINK_WAIT = 20, DHCP_TRIES = 6, REGISTER_ALL = 2 /* IONetworkStack.h kRegisterAllInterfaces */ };
+enum { PORTS = 8, LINK_WAIT = 20, DHCP_WAIT = 200, DHCP_TRIES = 2, REGISTER_ALL = 2 /* IONetworkStack.h kRegisterAllInterfaces */ };
 
 struct port { char name[IFNAMSIZ]; unsigned char mac[6]; int link; };
 struct lease { struct in_addr own, mask, router, server; };
@@ -217,7 +217,6 @@ static int lease(const struct port *p, struct lease *l)
 		}
 	}
 	close(bpf), free(buffer);
-	printf("net: BAD %s: no %s by DHCP\n", p->name, kind == 1 ? "offer" : "lease");
 	return 1;
 }
 
@@ -248,7 +247,7 @@ static int settle(int s, const struct port *p, const struct lease *l)
 	m.h.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC, m.h.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
 	put((struct sockaddr *)&m.to[0], none), put((struct sockaddr *)&m.to[1], l->router), put((struct sockaddr *)&m.to[2], none);
 	way = socket(PF_ROUTE, SOCK_RAW, 0);
-	if (way < 0 || write(way, &m, sizeof m) != sizeof m)
+	if (way < 0 || (write(way, &m, sizeof m) != sizeof m && errno != EEXIST))
 		printf("net: no way beyond the own network: %s\n", strerror(errno));
 	close(way);
 	return 0;
@@ -312,6 +311,8 @@ static int hear(int s, char *keep, size_t room, unsigned char *digest, long long
 	n = have - (end + 4 - head);
 	memcpy(buffer, end + 4, n);
 	memset(keep, 0, room);
+	if (!n && want)						/* the head came alone */
+		n = read(s, buffer, sizeof buffer);
 	while (n > 0) {
 		if ((size_t)got < room - 1)
 			memcpy(keep + got, buffer, (size_t)n < room - 1 - got ? (size_t)n : room - 1 - (size_t)got);
@@ -374,14 +375,15 @@ int main(int argc, char **argv)
 		printf("net: %s %02x:%02x:%02x:%02x:%02x:%02x %s, media 0x%x\n", ports[i].name, m[0], m[1], m[2], m[3], m[4], m[5],
 		    ports[i].link ? "has a link" : "has no link", word);
 	}
-	for (i = 0; i < count && chosen < 0; i++)
-		if (ports[i].link && !lease(&ports[i], &l) && !settle(s, &ports[i], &l))
-			chosen = i;
+	for (began = now(); chosen < 0 && now() < began + DHCP_WAIT; usleep(250000))
+		for (i = 0; i < count && chosen < 0; i++)
+			if (look(s, &ports[i], &word) == 1 && !lease(&ports[i], &l) && !settle(s, &ports[i], &l))
+				chosen = i;
 	if (chosen < 0)
-		return printf("net: BAD no port has an address\n"), 1;
+		return printf("net: BAD no port has an address after %d s\n", DHCP_WAIT), 1;
 	strlcpy(line, inet_ntoa(l.own), 32);
 	printf("net: %s has %s by DHCP", ports[chosen].name, line);
-	printf(" from %s\n", inet_ntoa(l.server));
+	printf(" from %s after %.0f s\n", inet_ntoa(l.server), now() - began);
 
 	began = now();
 	if ((s = connected(host, number)) < 0)

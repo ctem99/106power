@@ -2,14 +2,16 @@
 # P7: the rehearsal of first.sh on this Mac: the same command against bench.py, a powernv8 of QEMU behind a service processor that the
 # same ipmitool switches and whose console it carries. Its firmware starts petitboot's own Linux (op-build v2.7); it has a network card in
 # QEMU's own network, where this Mac is 10.0.2.2, and no disk.
-# Usage: src/p7-first/rehearse.sh [-s [-f <folder>] [-d <disk>]] [-p <processors>] [-m <memory>] [-q "<QEMU arguments>"] [-b "<options of bench.py>"] [-- <option of first.sh> ...]
+# Usage: src/p7-first/rehearse.sh [-e] [-s [-f <folder>] [-d <disk>]] [-p <processors>] [-m <memory>] [-q "<QEMU arguments>"] [-b "<options of bench.py>"] [-- <option of first.sh> ...]
 #   -s  a machine laid out as an S822: four chips with five cores, a switch with the SAS adapter and a card of four network ports, a
 #       Radeon R7 430, a switch with an xHCI and two empty ports, a display behind a bridge to PCI. The disk at SCSI 0:2:2 has a menu whose
 #       default entry petitboot starts by itself when nothing stops it. It and four others, 0:2:0, 0:2:1, 0:2:3 and 0:2:4, are compared at the
 #       end: nothing may have been written to them. Needs a QEMU with ati-r7-430, ibm-ipr and the option
-#       dual-chip-modules (src/p16-qemu/patches/r7430, ipr, dual-chip-modules); without the last the chips are numbered 0 to 3
+#       dual-chip-modules (src/p16-qemu/patches/r7430, ipr, dual-chip-modules); without the last the chips are numbered 0 to 3. The network card
+#       is the bcm5719 where the QEMU has it (patches/bcm5719), else an e1000e; the cable is in its fourth port, as on the machine
 #   -d  with -s: a startup disk of src/p35-startup as the volume 0:2:5 (REHEARSE_OWN: another number). What is written to it is thrown away
 #   -f  with -s: a folder made by first.sh --files, which the Linux on 0:2:2 then has as /root/first
+#   -e  the system that stays is shut down by first.sh --end, with a record of its own in end/
 #   -p  QEMU's -smp (10,sockets=1,cores=10,threads=1)     -m  its -m (8G)
 #   REHEARSE_LID=<file>    another skiboot         REHEARSE_IMAGE=<file>  another petitboot
 #   REHEARSE_QEMU=<file>   another QEMU than the project's fork
@@ -20,10 +22,11 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 main=$(dirname "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)")
-smp=10,sockets=1,cores=10,threads=1 memory=8G more=() options=() like='' folder='' own=''
-while getopts sf:d:p:m:q:b: o; do
+smp=10,sockets=1,cores=10,threads=1 memory=8G more=() options=() like='' folder='' own='' down=''
+while getopts esf:d:p:m:q:b: o; do
   case $o in
     d) own=$OPTARG ;;
+    e) down=1 ;;
     f) folder=$OPTARG ;;
     s) like=1 smp=20,sockets=4,cores=5,threads=1 ;;
     p) smp=$OPTARG ;;
@@ -87,12 +90,14 @@ if [ -n "$like" ]; then
   disks() { shasum -a 256 "$tmp"/disk?.img; }
   before=$(disks)
   rom=/Volumes/osport/resources/dumps/amd/HP-R7-430_275792.rom
+  net=e1000e
+  ! "$qemu" -device help 2> /dev/null | grep -q '"bcm5719"' || net=bcm5719
   cards=(-device x3130-upstream,id=a,bus=pcie.1,addr=0
     -device xio3130-downstream,id=a1,bus=a,addr=1,chassis=11,slot=11
     -device xio3130-downstream,id=a8,bus=a,addr=8,chassis=12,slot=12 "${drives[@]}" -device "ibm-ipr,bus=a8,addr=0$volumes"
     -device xio3130-downstream,id=a9,bus=a,addr=9,chassis=13,slot=13
-    -device e1000e,bus=a9,addr=0.0,multifunction=on -device e1000e,bus=a9,addr=0.1 -device e1000e,bus=a9,addr=0.2
-    -device e1000e,bus=a9,addr=0.3,netdev=lan -netdev user,id=lan
+    -device "$net,bus=a9,addr=0.0,multifunction=on" -device "$net,bus=a9,addr=0.1" -device "$net,bus=a9,addr=0.2"
+    -device "$net,bus=a9,addr=0.3,netdev=lan" -netdev user,id=lan
     -device "ati-r7-430,romfile=$rom,bus=pcie.3,addr=0"
     -device x3130-upstream,id=b,bus=pcie.4,addr=0
     -device xio3130-downstream,id=b1,bus=b,addr=1,chassis=21,slot=21 -device qemu-xhci,id=usb,bus=b1,addr=0 -device usb-kbd,bus=usb.0
@@ -111,6 +116,7 @@ until [ -e "$tmp/bench/ready" ]; do
 done
 rc=0
 "$here/first.sh" --ipmi "$tmp/ipmi" --serve 10.0.2.2 --slow 10 --record "$record" "$@" || rc=$?
+if [ -n "$down" ]; then "$here/first.sh" --ipmi "$tmp/ipmi" --serve 10.0.2.2 --slow 10 --record "$record/end" --end || rc=$?; fi
 if [ -n "$like" ]; then
   if [ "$(disks)" = "$before" ]; then echo 'rehearse: the other disks are as they were'; else echo 'rehearse: A DISK WAS WRITTEN TO'; rc=1; fi
 fi
