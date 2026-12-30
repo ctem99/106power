@@ -1,0 +1,8 @@
+# What is asked in the shell on the console of the whole system, started from a volume of the machine (first.sh --root, --entry); the form is that
+# of checks.tsv. picture: the desktop as the window server has it, small, as a JPEG file in base64; first.py keeps it as checks/picture.jpg.
+kernel	30	Darwin .*xnu-1504	/usr/bin/uname -a
+root	30	/dev/disk\d+s\d+ on / \(hfs, local, journaled\)	/sbin/mount
+desktop	900	(?s)WindowServer.*status 0	n=0; until [ $n = 170 ] || {{ /bin/ps axc | /usr/bin/grep -q ' Finder$' && /bin/ps axc | /usr/bin/grep -q ' Dock$'; }}; do n=$((n+1)); /bin/sleep 5; done; /bin/ps axc | /usr/bin/egrep ' (WindowServer|Finder|Dock|loginwindow|kextd)$'; [ $n != 170 ]
+room	30	status 0	/bin/df -k /; /bin/ls -l /private/var/vm; /usr/sbin/sysctl hw.memsize vm.swapusage hw.ncpu
+crashes	30	(?s)status 0	/bin/ls -lt /Library/Logs/CrashReporter /Library/Logs/PanicReporter 2> /dev/null | /usr/bin/head -20; true
+~picture	600	(?s)begin\s+([A-Za-z0-9+/=\s]+)\s+end.*status 0	/bin/sleep 20; cd /private/var/tmp && D=$(/bin/ps axc | /usr/bin/awk '$5 == "Dock" {{ print $1; exit }}') && /bin/launchctl bsexec $D /usr/sbin/screencapture -x d.png && /usr/bin/sips -Z 640 -s format jpeg -s formatOptions 40 d.png --out d.jpg > /dev/null && echo begin && /usr/bin/openssl base64 -in d.jpg && echo end

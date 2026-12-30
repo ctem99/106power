@@ -12,6 +12,8 @@
 #   --only-read           ends in petitboot after the reading, and switches the machine off
 #   --read-all            all of the reading before the start too; without it only what the start is judged by
 #   --only-off            switches the machine off at once, nothing else
+#   --end                 shuts the running system down by the shell on its console (that of single user, or the one checks-root.tsv puts on
+#                         a volume), waits until the SAS adapter's cache is on the disks and the machine is off. Nothing is switched off by force
 #   --shut-down <command> when the machine is on, this command of the Mac's shell is run first, e.g. "ssh root@<machine> poweroff", and the
 #                         system has 10 minutes to end. Without it a machine that is on is left alone unless petitboot shows. (The service
 #                         processor's own soft power-off does not reach a system under OPAL: skiboot 5.4.11 has it in hw/ipmi/ipmi-sel.c only)
@@ -24,13 +26,17 @@
 #                         their sums are those of this start, else from this Mac
 #   --set bare|text|card|sas|whole   the drivers (parts.sh says which): bare touches no card, text has the PCI host bridges, card the
 #                         Radeon R7 430 as well (default), sas also the SAS adapter with its volumes, whole all of drivers.sh
-#   --volumes <file>      the volumes as Linux sees them, to compare with (without it: work/s822/ipr-linux.txt, when it is there)
+#   --volumes <file>      the volumes as Linux sees them, to compare with (without it: work/s822/ipr-linux.txt, when it is there, and for --write
+#                         work/s822/first-mib-linux.txt)
 #   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-s822-start2)
 #   --drivers <mkext>     another driver package than that of parts.sh
 #   --disk <image>        another memory disk than that of parts.sh; none: no memory disk, the root is where --args says
 #   --checks <file>       another list than checks.tsv (with --set sas: checks-sas.tsv, which only reads the volumes)
 #   --root <disk>         the root is the Mac OS X volume of this startup disk of src/p35-startup, an image on this Mac whose copy is on the
-#                         machine's disk: no memory disk, and rd= the UUID of its partition
+#                         machine's disk: no memory disk, and rd= the UUID of its partition. Without --args it starts to the single user's shell;
+#                         checks-root.tsv has the volume checked whole there before it is mounted for writing and puts a shell on the console
+#                         for the whole system, which then starts; checks-desktop.tsv is asked in that shell. The system stays, --end ends it.
+#                         After an --entry checks-desktop.tsv is asked too
 #   --write <volume>      0:2:3, 0:2:5 or 0:2:6: this volume may be written to; ipr_write= with its device id from the file of --volumes
 #   --args "<boot-args>"  other ones than "rd=md0 -v -s serial=2 panic_restart=600". With 600 a kernel that panics calls OPAL for 10 minutes before it
 #                         restarts the machine: its text goes out and the service processor sees a living host, until first.py switches off.
@@ -56,12 +62,12 @@ fail() { echo "first: $*" >&2; exit 2; }
 
 ipmi=$root/tools/s822-access/ipmi
 own=1 kernel=${P20_KERNEL:-$main/work/p20-xnu/kernel-s822-start2}
-entry='' own_root='' may='' set=card volumes=$main/work/s822/ipr-linux.txt files='' drivers='' disk='' checks='' bootargs='rd=md0 -v -s serial=2 panic_restart=600' serve='' record='' pass=() off='' given=''
+entry='' own_root='' may='' set=card volumes=$main/work/s822/ipr-linux.txt ids=$main/work/s822/first-mib-linux.txt after='' files='' drivers='' disk='' checks='' bootargs='rd=md0 -v -s serial=2 panic_restart=600' serve='' record='' pass=() off='' given=''
 command=$(printf ' %q' "$0" "$@")
 while [ $# -gt 0 ]; do
   case $1 in
     --only-read | --read-all | --stay) pass+=("$1"); shift; continue ;;
-    --only-off) off=1; pass+=("$1"); shift; continue ;;
+    --only-off | --end) off=1; pass+=("$1"); shift; continue ;;
     --files | --from | --entry | --set | --volumes | --root | --write | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow | --shut-down) [ $# -ge 2 ] || usage ;;
     *) usage ;;
   esac
@@ -71,7 +77,7 @@ while [ $# -gt 0 ]; do
     --set) set=$2 ;;
     --root) own_root=$2 ;;
     --write) may=$2 ;;
-    --volumes) volumes=$2 ;;
+    --volumes) volumes=$2 ids=$2 ;;
     --kernel) kernel=$2 ;;
     --drivers) drivers=$2 ;;
     --disk) disk=$2 ;;
@@ -85,17 +91,22 @@ while [ $# -gt 0 ]; do
   shift 2
 done
 [ -z "$entry" ] || [ -n "$given" ] || bootargs=-v
+[ -z "$entry$own_root" ] || after=$here/checks-desktop.tsv
 if [ -n "$own_root" ]; then
   where=$(python3 -I "$here/../p35-startup/table.py" read "$own_root") || fail "$own_root is no whole startup disk"
   disk=none
-  [ -n "$given" ] || bootargs='-v serial=2 panic_restart=600'
+  [ -n "$given" ] || bootargs='-v -s serial=2 panic_restart=600'
+  [ -n "$checks" ] || checks=$here/checks-root.tsv
   bootargs+=" rd=${where##* }"
 fi
 if [ -n "$may" ]; then
   case $may in 0:2:3 | 0:2:5 | 0:2:6) ;; *) fail "$may is not one of the project's volumes (0:2:3, 0:2:5, 0:2:6)" ;; esac
-  [ -r "$volumes" ] || fail "no list of the volumes to take the device id of $may from: --volumes"
-  id=$(awk -v name="== $may:0" '/^== /{ on = $0 == name } on && sub(/^  device_id=0x/, "") { print $1; exit }' "$volumes")
-  [ -n "$id" ] || fail "$volumes has no device id of $may"
+  # a list has "0:2:5 ... device_id=0x..." on one line, or "== 0:2:5:0" with the id on a line below
+  id_in() { awk -v name="$may" '/^== /{ on = $2 == name ":0" } $1 == name || on { if (sub(/^.*device_id=0x/, "")) { print $1; exit } }' "$1"; }
+  [ -r "$ids" ] || fail "no list of the volumes to take the device id of $may from: --volumes"
+  id=$(id_in "$ids")
+  [ -n "$id" ] || fail "$ids has no device id of $may"
+  [ ! -r "$volumes" ] || [ "$(id_in "$volumes")" = "$id" ] || fail "$ids and $volumes have different device ids of $may"
   bootargs+=" ipr_write=$may@$id"
 fi
 case $set in bare | text | card | sas | whole) ;; *) usage ;; esac
@@ -160,7 +171,7 @@ fi
 
 # A signal goes on to first.py, which brings the machine to its end state. This Mac does not fall asleep before that
 python3 -I "$here/first.py" --ipmi "$ipmi" --serve "$serve" --www "$www" --record "$record" --machine "$record/machine" \
-  --checks "$checks" --words "$bootargs" --volumes "$volumes" ${pass[@]+"${pass[@]}"} &
+  --checks "$checks" --words "$bootargs" --volumes "$volumes" --after "$after" ${pass[@]+"${pass[@]}"} &
 pid=$! rc=0
 trap 'kill -TERM $pid 2> /dev/null || true' INT TERM HUP
 caffeinate -i -w $pid &

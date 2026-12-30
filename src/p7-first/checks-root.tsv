@@ -1,0 +1,10 @@
+# What runs at the single user's shell of a start with the root on a volume of the machine (first.sh --root), before the whole system starts; the
+# form is that of checks.tsv. fsck looks at the whole volume before it is mounted for writing for the first time. console puts a service
+# on the volume that keeps a root shell on the console, the one way into the whole system without a keyboard and a network: whoever has the
+# service processor's console has petitboot's root shell as well. To take it away: rm /Library/LaunchDaemons/org.106power.console.plist
+kernel	30	Darwin .*xnu-1504	/usr/bin/uname -a
+read-only	30	/dev/disk\d+s\d+ on / \(hfs, local, read-only\)	/sbin/mount
+fsck	900	(?s)\A(?!.*(?:MODIFIED|REPAIRED)).*appears to be OK.*status 0	/sbin/fsck -fy
+writable	120	/dev/disk\d+s\d+ on / \(hfs, local, journaled\)	/sbin/mount -uw / && /sbin/mount
+console	60	(?s)\A(?=.*org\.106power\.console)(?=.*KeepAlive = true)(?=.*dev/console).*status 0	P=/Library/LaunchDaemons/org.106power.console.plist; [ -s $P ] || for c in 'Label string org.106power.console' 'KeepAlive bool true' 'ProgramArguments array' 'ProgramArguments:0 string /bin/sh' 'ProgramArguments:1 string -c' "ProgramArguments:2 string exec /bin/bash --norc -i < /dev/console > /dev/console 2>&1"; do /usr/libexec/PlistBuddy -c "Add :$c" $P; done; /usr/libexec/PlistBuddy -c Print $P
+sync	60	status 0	/bin/sync; /bin/sync

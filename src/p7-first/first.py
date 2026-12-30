@@ -6,7 +6,7 @@ the machine is switched off (after the kexec always, whatever happened); it stan
 or, when the service processor does not answer, its state is not known. A second process, which signals do not reach, switches the
 machine off when this one ends without having come to an end of its own.
 """
-import argparse, errno, functools, gzip, hashlib, http.server, os, pty, re, secrets, select, signal, struct, subprocess
+import argparse, base64, errno, functools, gzip, hashlib, http.server, os, pty, re, secrets, select, signal, struct, subprocess
 import sys, threading, time, tty
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,8 +30,9 @@ REDRAW, ENTER, UP, DOWN = "\x0c", "\r", "\x1b[A", "\x1b[B"
 
 # Into the loaded kernel by petitboot's own way: init ends the processes, takes the file systems away and then runs kexec -f -e (petitboot v1.4.2
 # utils/bb-kexec-reboot; op-build v1.17 openpower/overlay/etc/inittab, "restart", and package/petitboot/kexec-restart). `kexec -e -f` typed in the shell
-# leaves that out; with it petitboot's Linux once stood still on the machine before the new kernel ("soft lockup", kopald)
-INTO = "if grep -q ':restart:.*kexec' /etc/inittab; then kill -QUIT 1; else kexec -e -f; fi"
+# leaves that out; with it petitboot's Linux stood still on the machine before the new kernel in two of four starts ("soft lockup", kopald). Its
+# messages go to the console from here on, so that one that stands still says where
+INTO = "dmesg -n 8; if grep -q ':restart:.*kexec' /etc/inittab; then kill -QUIT 1; else kexec -e -f; fi"
 
 # From the kexec to the shell: what the console says at each stage, and the seconds it may take. analysis/s822-first-start.md
 # says for each what can be otherwise on the machine than under QEMU
@@ -606,7 +607,7 @@ class First:
             say(f"{name}: {found[0].strip()[:200]}")
             if name == "the root is there" and ("rd=md0" in self.o.words.split()) != ("md0" in found[0]):
                 raise Failed("the root is not the one asked for")
-            if name == SHELL[0] and self.o.stay:
+            if name == SHELL[0] and (self.o.stay or self.o.after):      # a root on a disk is not cut off from its writes
                 self.where = "stays"
                 self.guard.arm(False)
             if name.startswith("interrupts"):
@@ -615,7 +616,7 @@ class First:
     def volumes(self):
         """What PowerNVIPR said of each volume: into volumes.txt, compared with the list Linux gave. Without ipr_write all are read-only. A
         volume of another system that wants START UNIT does not get it: the driver leaves it alone and has no device id to show."""
-        end = time.monotonic() + 180 * self.o.slow              # the adapter of the S822 is there 24 s after the driver's start
+        end = time.monotonic() + 60 * self.o.slow               # the adapter of the S822 is there 24 s after the driver's start
         while True:
             with open(os.path.join(self.o.record, "console.txt")) as f:
                 text = re.sub(r"(?m)^ *[0-9.]+ ", "", f.read())
@@ -627,7 +628,7 @@ class First:
             if wanted and len(told) >= int(wanted[1]) or "PowerNVIPR: " in text and re.search(r"PowerNVIPR: \S+: given up", text):
                 break
             if time.monotonic() > end:
-                say("  the adapter's volumes are not all named in 180 s")
+                say("  the adapter's volumes are not all named in 60 s")
                 break
             self.console.settle(2, 5)
         with open(os.path.join(self.o.record, "volumes.txt"), "w") as f:
@@ -654,15 +655,16 @@ class First:
 
     # --- at the Mac's shell
 
-    def checks(self):
+    def checks(self, rows):
         m = self.machine
         names = {name: m.get(name, "unknown") for name in ("chips", "cores", "threads", "memory", "timebase", "hid0")}
         folder = os.path.join(self.o.record, "checks")
         os.makedirs(folder, exist_ok=True)
-        with open(self.o.checks) as f:
+        with open(rows) as f:
             rows = [line.rstrip("\n").split("\t") for line in f if line.strip() and not line.startswith("#")]
         self.console.settle(5, 60 * self.o.slow)            # drivers still speak when the first prompt is there
-        self.volumes()
+        if not os.path.exists(os.path.join(self.o.record, "volumes.txt")):
+            self.volumes()
         for name, seconds, right, command in rows:
             command = command.format(**names)
             try:
@@ -685,6 +687,9 @@ class First:
             with open(os.path.join(folder, re.sub(r"\W+", "-", name) + ".txt"), "w") as f:
                 print(f"$ {command}\n{out}\nstatus {code}, {took:.1f} s", file=f)
             good = re.search(right.format(**names), f"{out}\nstatus {code}")
+            if name == "~picture" and good:
+                with open(os.path.join(folder, "picture.jpg"), "wb") as f:
+                    f.write(base64.b64decode("".join(good[1].split())))
             if name == "clock":
                 good = good if 29.5 <= took <= 33 else None
             if good:
@@ -719,7 +724,56 @@ class First:
                     raise Failed("the machine does not go off")
                 time.sleep(10)
         if self.single:
-            self.checks()
+            self.checks(self.o.checks)
+        if self.o.after:
+            self.whole()
+
+    def whole(self):
+        """The whole system of a disk, and what is asked in the shell it has on the console (checks-root.tsv puts it there)."""
+        if self.single:
+            if self.bad:
+                raise Failed("the volume does not go on to the whole system with a bad check; its shell is on the console")
+            say("the single user's shell ends, the whole system starts")
+            self.console.type("\x15exit\r")
+            name, pattern, seconds = WHOLE
+            name, found = self.console.wait({name: pattern, **DEAD}, seconds * self.o.slow)
+            if name != WHOLE[0]:
+                self.where = "on"
+                raise Failed(f"{name} before the login window: {found[0].strip()[:200]}")
+            say(f"{name}: {found[0].strip()[:200]}")
+        try:
+            self.console.run("true", 120 * self.o.slow)
+        except Late:
+            say("no shell answers on the console of the whole system")
+            self.bad.append("console shell")
+            return
+        self.checks(self.o.after)
+
+    def end(self):
+        """Shuts a running system down by the shell on its console, and waits until its disk is written out and the machine is off."""
+        code, words = ask(self.o.ipmi, "status")
+        if code or "is on" not in words:
+            raise Failed(f"nothing to shut down: {words}")
+        self.console.open()
+        self.console.run("sync", 120 * self.o.slow)
+        say("the system is asked to shut down")
+        self.console.type("\x15/sbin/shutdown -h now\r")
+        try:
+            name, found = self.console.wait({"written out": r"PowerNVIPR: [^\n]*its cache is on the disks[^\n]*\n", **DEAD}, 300 * self.o.slow)
+            say(f"{name}: {found[0].strip()[:200]}")
+        except Late as late:
+            name = ""
+            say(f"BAD  the SAS adapter's driver does not say that its cache is on the disks: {late}")
+        if name != "written out":
+            self.bad.append("cache on the disks")
+        end = time.monotonic() + 300 * self.o.slow
+        while time.monotonic() < end:
+            code, words = ask(self.o.ipmi, "status")
+            if code == 0 and "is off" in words:
+                say("the machine is off by itself")
+                return
+            self.console.settle(5, 10)
+        raise Failed("the machine is still on; its system is left as it is, first.sh --only-off switches off at once")
 
     def finish(self, went):
         """Brings the machine to its end state and says it. After the kexec, and when it is not known what runs, that is off, unless
@@ -755,7 +809,8 @@ def main():
     parser.add_argument("--from", dest="source", default="")
     parser.add_argument("--shut-down", default="")
     parser.add_argument("--entry", default="")
-    for name in ("only-read", "read-all", "only-off", "stay"):
+    parser.add_argument("--after", default="")
+    for name in ("only-read", "read-all", "only-off", "stay", "end"):
         parser.add_argument(f"--{name}", action="store_true")
     parser.add_argument("--power-on", type=float, default=2700)
     parser.add_argument("--slow", type=float, default=1)
@@ -776,7 +831,7 @@ def main():
     first = First(o, Console(o.ipmi, o.record), server, guard)
     went = False
     try:
-        first.go()
+        first.end() if o.end else first.go()
         went = True
     except Dead as dead:
         first.where = "on"
@@ -788,7 +843,7 @@ def main():
     for number in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
         signal.signal(number, signal.SIG_IGN)
     try:
-        known = first.finish(went)
+        known = o.end or first.finish(went)
     finally:
         first.console.close()
         ask(o.ipmi, "free")
