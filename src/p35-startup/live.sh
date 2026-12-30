@@ -53,8 +53,20 @@ fi
 [ -b "${disk}s1" ] || { echo "live: the root is on no disk with a startup partition" >&2; exit 1; }
 ! /sbin/mount | grep -q "^${disk}s1 " || { echo "live: ${disk}s1 is mounted already" >&2; exit 1; }
 mkdir "$far/fat"
-/sbin/mount -t msdos -o "$how" "${disk}s1" "$far/fat"
-trap 'cd /; /sbin/umount "$far/fat" && rmdir "$far/fat"' EXIT
+/sbin/mount -t msdos -o "$how,nobrowse" "${disk}s1" "$far/fat"
+away() {                    # Spotlight and the like look into a volume just mounted and hold it for a moment
+  rc=$?
+  cd /
+  sync
+  for n in 1 2 3 4 5 6 7 8 9 10; do
+    ! /sbin/umount "$far/fat" 2> /dev/null || { rmdir "$far/fat"; exit $rc; }
+    sleep 1
+  done
+  /sbin/umount -f "$far/fat" && rmdir "$far/fat" && exit $rc
+  echo "live: ${disk}s1 stays mounted" >&2
+  exit 1
+}
+trap away EXIT
 cd "$far/fat"
 [ -f kboot.conf ] || { echo "live: ${disk}s1 has no kboot.conf" >&2; exit 1; }
 "$@"
