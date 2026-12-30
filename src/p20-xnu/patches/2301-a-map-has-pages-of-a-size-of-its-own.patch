@@ -1,0 +1,2016 @@
+A map has pages of a size of its own: the kernel's, 4 KB, or 16 KB, which are four of the kernel's.
+vm_map_header has page_shift, and the rounding macros take the page's mask: vm_map_round_page(x, VM_MAP_PAGE_MASK(map)), outside osfmk
+vm_map_page_mask(map). Names and forms are those of xnu-2422.1.72 (osfmk/vm/vm_map.h), the first tag with a page shift in a map, so that code
+of later xnu finds what it expects. Every use of the two macros in the kernel is changed here; an extension's source keeps the forms of 10.5 and 10.6.
+What is mapped in a map with pages of 16 KB fills whole pages of that size:
+- vm_map_enter() begins a mapping at a page of the map. Where the object ends within one (memory made in a map of 4 KB, a driver's buffer),
+  zero-filled memory follows up to the end of the page (vm_map_pad_page), so that a call for the whole page finds no hole.
+- A copy keeps the pages of the map it comes from (cpy_hdr.page_shift). In a map with smaller pages it is cut to them (vm_map_copy_trim, the idea
+  of xnu-7195.50.7.100.1), so that the receiver can free all it got; in a map with larger ones it is filled up.
+- vm_map_remap() counts in the smaller of the two maps' pages. vm_map_fork() hands the size on. vm_map_exec() leaves the shared region out of
+  such a map: the libraries in it begin and end at multiples of 4 KB.
+- Page queries answer for all of a map's page, and numbers of pages are told in pages of the map of the program that asks.
+vm_map_set_page_shift() sets the size, also in a map that has entries, when these fill whole pages of the new size.
+Pages, objects, the pmap and the kernel's own maps go by 4 KB as before.
+
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index 1676295..2b67eff 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -739,8 +739,8 @@ mprotect(__unused proc_t p, struct mprotect_args *uap, __unused int32_t *retval)
+ 		 * compromised because the check would always succeed and thusly any
+ 		 * process could sign dynamically. */
+ 		result = vm_map_sign(user_map, 
+-				     vm_map_trunc_page(user_addr), 
+-				     vm_map_round_page(user_addr+user_size));
++				     vm_map_trunc_page(user_addr, vm_map_page_mask(user_map)), 
++				     vm_map_round_page(user_addr+user_size, vm_map_page_mask(user_map)));
+ 		switch (result) {
+ 			case KERN_SUCCESS:
+ 				break;
+@@ -987,7 +987,7 @@ mlock(__unused proc_t p, struct mlock_args *uap, __unused int32_t *retvalval)
+ 
+ 	pageoff = (addr & PAGE_MASK);
+ 	addr -= pageoff;
+-	size = vm_map_round_page(size+pageoff);
++	size = vm_map_round_page(size+pageoff, vm_map_page_mask(current_map()));
+ 	user_map = current_map();
+ 
+ 	/* have to call vm_map_wire directly to pass "I don't know" protections */
+@@ -1177,8 +1177,8 @@ map_fd_funneled(
+ 				       (vm_map_size_t)map_size, TRUE, &tmp);
+ 		if (result != KERN_SUCCESS) {
+ 			
+-			(void) vm_map_remove(my_map, vm_map_trunc_page(map_addr),
+-					vm_map_round_page(map_addr + map_size),
++			(void) vm_map_remove(my_map, vm_map_trunc_page(map_addr, vm_map_page_mask(my_map)),
++					vm_map_round_page(map_addr + map_size, vm_map_page_mask(my_map)),
+ 					VM_MAP_NO_FLAGS);
+ 			(void)vnode_put(vp);
+ 			err = result;
+@@ -1197,8 +1197,8 @@ map_fd_funneled(
+ 		// K64todo bug compatible now, should fix for 64bit user
+ 		uint32_t user_map_addr = CAST_DOWN_EXPLICIT(uint32_t, map_addr);
+ 		if (copyout(&user_map_addr, CAST_USER_ADDR_T(va), sizeof (user_map_addr))) {
+-			(void) vm_map_remove(my_map, vm_map_trunc_page(map_addr),
+-					vm_map_round_page(map_addr + map_size),
++			(void) vm_map_remove(my_map, vm_map_trunc_page(map_addr, vm_map_page_mask(my_map)),
++					vm_map_round_page(map_addr + map_size, vm_map_page_mask(my_map)),
+ 					VM_MAP_NO_FLAGS);
+ 			(void)vnode_put(vp);
+ 			err = KERN_INVALID_ADDRESS;
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 91681fe..15e953e 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1251,7 +1251,7 @@ load_dylinker(
+ 		 *	Load the Mach-O.
+ 		 *	Use a temporary map to do the work.
+ 		 */
+-		copy_map = vm_map_create(pmap_create(vm_map_round_page(macho_size),
++		copy_map = vm_map_create(pmap_create(vm_map_round_page(macho_size, PAGE_MASK),
+ 						     is_64bit),
+ 					 get_map_min(map), get_map_max(map), TRUE);
+ 		if (VM_MAP_NULL == copy_map) {
+@@ -1291,8 +1291,8 @@ load_dylinker(
+ 					    TRUE, &tmp);
+ 			if (ret != KERN_SUCCESS) {
+ 				(void) vm_map_remove(map,
+-					     vm_map_trunc_page(map_addr),
+-					     vm_map_round_page(map_addr + dyl_length),
++					     vm_map_trunc_page(map_addr, PAGE_MASK),
++					     vm_map_round_page(map_addr + dyl_length, PAGE_MASK),
+ 					     VM_MAP_NO_FLAGS);
+ 				vm_map_deallocate(copy_map);
+ 				goto out;
+@@ -1304,8 +1304,8 @@ load_dylinker(
+ 			if (ret != KERN_SUCCESS) {
+ 				vm_map_copy_discard(tmp);
+ 				(void) vm_map_remove(map,
+-					     vm_map_trunc_page(map_addr),
+-					     vm_map_round_page(map_addr + dyl_length),
++					     vm_map_trunc_page(map_addr, PAGE_MASK),
++					     vm_map_round_page(map_addr + dyl_length, PAGE_MASK),
+ 					     VM_MAP_NO_FLAGS);
+ 				vm_map_deallocate(copy_map);
+ 				goto out;
+diff --git a/bsd/nfs/nfs_gss.c b/bsd/nfs/nfs_gss.c
+index 4c94bbc..6d2b5cb 100644
+--- a/bsd/nfs/nfs_gss.c
++++ b/bsd/nfs/nfs_gss.c
+@@ -2928,8 +2928,8 @@ nfs_gss_mach_alloc_buffer(u_char *buf, uint32_t buflen, vm_map_copy_t *addr)
+ 		return;
+ 	}
+ 
+-	kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(kmem_buf),
+-		vm_map_round_page(kmem_buf + tbuflen),
++	kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(kmem_buf, vm_map_page_mask(ipc_kernel_map)),
++		vm_map_round_page(kmem_buf + tbuflen, vm_map_page_mask(ipc_kernel_map)),
+ 		VM_PROT_READ|VM_PROT_WRITE, FALSE);
+ 	if (kr != 0) {
+ 		printf("nfs_gss_mach_alloc_buffer: vm_map_wire failed\n");
+@@ -2940,8 +2940,8 @@ nfs_gss_mach_alloc_buffer(u_char *buf, uint32_t buflen, vm_map_copy_t *addr)
+ 	// Shouldn't need to bzero below since vm_allocate returns zeroed pages
+ 	// bzero(kmem_buf + buflen, tbuflen - buflen);
+ 	
+-	kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(kmem_buf),
+-		vm_map_round_page(kmem_buf + tbuflen), FALSE);
++	kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(kmem_buf, vm_map_page_mask(ipc_kernel_map)),
++		vm_map_round_page(kmem_buf + tbuflen, vm_map_page_mask(ipc_kernel_map)), FALSE);
+ 	if (kr != 0) {
+ 		printf("nfs_gss_mach_alloc_buffer: vm_map_unwire failed\n");
+ 		return;
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 25562d2..82ec534 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -166,7 +166,7 @@ useracc(
+ {
+ 	return (vm_map_check_protection(
+ 			current_map(),
+-			vm_map_trunc_page(addr), vm_map_round_page(addr+len),
++			vm_map_trunc_page(addr, vm_map_page_mask(current_map())), vm_map_round_page(addr+len, vm_map_page_mask(current_map())),
+ 			prot == B_READ ? VM_PROT_READ : VM_PROT_WRITE));
+ }
+ 
+@@ -176,8 +176,8 @@ vslock(
+ 	user_size_t	len)
+ {
+ 	kern_return_t kret;
+-	kret = vm_map_wire(current_map(), vm_map_trunc_page(addr),
+-			vm_map_round_page(addr+len), 
++	kret = vm_map_wire(current_map(), vm_map_trunc_page(addr, vm_map_page_mask(current_map())),
++			vm_map_round_page(addr+len, vm_map_page_mask(current_map())), 
+ 			VM_PROT_READ | VM_PROT_WRITE ,FALSE);
+ 
+ 	switch (kret) {
+@@ -210,8 +210,8 @@ vsunlock(
+ #if FIXME  /* [ */
+ 	if (dirtied) {
+ 		pmap = get_task_pmap(current_task());
+-		for (vaddr = vm_map_trunc_page(addr);
+-		     vaddr < vm_map_round_page(addr+len);
++		for (vaddr = vm_map_trunc_page(addr, vm_map_page_mask(current_map()));
++		     vaddr < vm_map_round_page(addr+len, vm_map_page_mask(current_map()));
+ 				vaddr += PAGE_SIZE) {
+ 			paddr = pmap_extract(pmap, vaddr);
+ 			pg = PHYS_TO_VM_PAGE(paddr);
+@@ -222,8 +222,8 @@ vsunlock(
+ #ifdef	lint
+ 	dirtied++;
+ #endif	/* lint */
+-	kret = vm_map_unwire(current_map(), vm_map_trunc_page(addr),
+-				vm_map_round_page(addr+len), FALSE);
++	kret = vm_map_unwire(current_map(), vm_map_trunc_page(addr, vm_map_page_mask(current_map())),
++				vm_map_round_page(addr+len, vm_map_page_mask(current_map())), FALSE);
+ 	switch (kret) {
+ 	case KERN_SUCCESS:
+ 		return (0);
+diff --git a/osfmk/ddb/db_watch.c b/osfmk/ddb/db_watch.c
+index f4a7400..e712521 100644
+--- a/osfmk/ddb/db_watch.c
++++ b/osfmk/ddb/db_watch.c
+@@ -315,8 +315,8 @@ db_set_watchpoints(void)
+ 	    for (watch = db_watchpoint_list; watch != 0; watch = watch->link) {
+ 		map = (watch->task)? watch->task->map: kernel_map;
+ 		pmap_protect(map->pmap,
+-			     vm_map_trunc_page(watch->loaddr),
+-			     vm_map_round_page(watch->hiaddr),
++			     vm_map_trunc_page(watch->loaddr, PAGE_MASK),
++			     vm_map_round_page(watch->hiaddr, PAGE_MASK),
+ 			     VM_PROT_READ);
+ 	    }
+ 	    db_watchpoints_inserted = TRUE;
+diff --git a/osfmk/default_pager/dp_memory_object.c b/osfmk/default_pager/dp_memory_object.c
+index 8eaacca..d5a7cb5 100644
+--- a/osfmk/default_pager/dp_memory_object.c
++++ b/osfmk/default_pager/dp_memory_object.c
+@@ -1027,8 +1027,8 @@ default_pager_objects(
+ 		pagers[--ppotential] = MEMORY_OBJECT_NULL;
+ 	}
+ 
+-	kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(oaddr),
+-			   vm_map_round_page(oaddr + osize), FALSE);
++	kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(oaddr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++			   vm_map_round_page(oaddr + osize, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 	assert(KERN_SUCCESS == kr);
+ 	kr = vm_map_copyin(ipc_kernel_map, (vm_map_address_t)oaddr,
+ 			   (vm_map_size_t)osize, TRUE, &pcopy);
+@@ -1125,8 +1125,8 @@ default_pager_object_pages(
+ 	while (actual < potential)
+ 		pages[--potential].dpp_offset = 0;
+ 
+-	kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr),
+-			   vm_map_round_page(addr + size), FALSE);
++	kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++			   vm_map_round_page(addr + size, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 	assert(KERN_SUCCESS == kr);
+ 	kr = vm_map_copyin(ipc_kernel_map, (vm_map_address_t)addr,
+ 			   (vm_map_size_t)size, TRUE, &copy);
+diff --git a/osfmk/i386/commpage/commpage.c b/osfmk/i386/commpage/commpage.c
+index 5303064..fa0fe09 100644
+--- a/osfmk/i386/commpage/commpage.c
++++ b/osfmk/i386/commpage/commpage.c
+@@ -131,7 +131,7 @@ commpage_allocate(
+ 	 *
+ 	 * JMM - What we really need is a way to create it like this in the first place.
+ 	 */
+-	if (!vm_map_lookup_entry( kernel_map, vm_map_trunc_page(kernel_addr), &entry) || entry->is_sub_map)
++	if (!vm_map_lookup_entry( kernel_map, vm_map_trunc_page(kernel_addr, PAGE_MASK), &entry) || entry->is_sub_map)
+ 		panic("cannot find commpage entry");
+ 	entry->object.vm_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index 07b3cf4..540296b 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -795,7 +795,7 @@ kernel_trap(
+ #endif /* CONFIG_DTRACE */
+ 
+ 		result = vm_fault(map,
+-				  vm_map_trunc_page(vaddr),
++				  vm_map_trunc_page(vaddr, PAGE_MASK),
+ 				  prot,
+ 				  FALSE, 
+ 				  THREAD_UNINT, NULL, 0);
+@@ -1409,7 +1409,7 @@ user_trap(
+ 		if (err & T_PF_EXECUTE)
+ 		        prot |= VM_PROT_EXECUTE;
+ #endif
+-		kret = vm_fault(thread->map, vm_map_trunc_page(vaddr),
++		kret = vm_fault(thread->map, vm_map_trunc_page(vaddr, PAGE_MASK),
+ 				 prot, FALSE,
+ 				 THREAD_ABORTSAFE, NULL, 0);
+ 
+diff --git a/osfmk/ipc/mach_debug.c b/osfmk/ipc/mach_debug.c
+index 04442f1..3032cc6 100644
+--- a/osfmk/ipc/mach_debug.c
++++ b/osfmk/ipc/mach_debug.c
+@@ -376,8 +376,8 @@ mach_port_space_info(
+ 			bzero((char *)&table_info[infop->iis_table_size],
+ 			      table_size - infop->iis_table_size * sizeof(ipc_info_name_t));
+ 
+-		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(table_addr),
+-				   vm_map_round_page(table_addr + table_size), FALSE);
++		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(table_addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				   vm_map_round_page(table_addr + table_size, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 		assert(kr == KERN_SUCCESS);
+ 		kr = vm_map_copyin(ipc_kernel_map, (vm_map_address_t)table_addr, 
+ 				   (vm_map_size_t)table_size, TRUE, &copy);
+@@ -395,8 +395,8 @@ mach_port_space_info(
+ 			bzero((char *)&tree_info[infop->iis_tree_size],
+ 			      tree_size - infop->iis_tree_size * sizeof(ipc_info_tree_name_t));
+ 
+-		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(tree_addr),
+-				   vm_map_round_page(tree_addr + tree_size), FALSE);
++		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(tree_addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				   vm_map_round_page(tree_addr + tree_size, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 		assert(kr == KERN_SUCCESS);
+ 		kr = vm_map_copyin(ipc_kernel_map, (vm_map_address_t)tree_addr, 
+ 				   (vm_map_size_t)tree_size, TRUE, &copy);
+diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
+index 389e80b..e4b4879 100644
+--- a/osfmk/ipc/mach_port.c
++++ b/osfmk/ipc/mach_port.c
+@@ -277,8 +277,8 @@ mach_port_names(
+ 
+ 		/* can't fault while we hold locks */
+ 
+-		kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr1),
+-				 vm_map_round_page(addr1 + size),
++		kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr1, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				 vm_map_round_page(addr1 + size, VM_MAP_PAGE_MASK(ipc_kernel_map)),
+ 				 VM_PROT_READ|VM_PROT_WRITE, FALSE);
+ 		if (kr != KERN_SUCCESS) {
+ 			kmem_free(ipc_kernel_map, addr1, size);
+@@ -286,8 +286,8 @@ mach_port_names(
+ 			return KERN_RESOURCE_SHORTAGE;
+ 		}
+ 
+-		kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr2),
+-				 vm_map_round_page(addr2 + size),
++		kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr2, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				 vm_map_round_page(addr2 + size, VM_MAP_PAGE_MASK(ipc_kernel_map)),
+ 				 VM_PROT_READ|VM_PROT_WRITE, FALSE);
+ 		if (kr != KERN_SUCCESS) {
+ 			kmem_free(ipc_kernel_map, addr1, size);
+@@ -353,12 +353,12 @@ mach_port_names(
+ 		 *	copied-in form.  Free any unused memory.
+ 		 */
+ 
+-		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr1),
+-				   vm_map_round_page(addr1 + vm_size_used), FALSE);
++		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr1, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				   vm_map_round_page(addr1 + vm_size_used, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 		assert(kr == KERN_SUCCESS);
+ 
+-		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr2),
+-				   vm_map_round_page(addr2 + vm_size_used), FALSE);
++		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr2, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				   vm_map_round_page(addr2 + vm_size_used, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 		assert(kr == KERN_SUCCESS);
+ 
+ 		kr = vm_map_copyin(ipc_kernel_map, (vm_map_address_t)addr1,
+@@ -1247,8 +1247,8 @@ mach_port_get_set_status(
+ 		 *	copied-in form.  Free any unused memory.
+ 		 */
+ 
+-		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr), 
+-				   vm_map_round_page(addr + vm_size_used), FALSE);
++		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(ipc_kernel_map)), 
++				   vm_map_round_page(addr + vm_size_used, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 		assert(kr == KERN_SUCCESS);
+ 
+ 		kr = vm_map_copyin(ipc_kernel_map, (vm_map_address_t)addr,
+diff --git a/osfmk/kern/host.c b/osfmk/kern/host.c
+index 621e213..9eadfb8 100644
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -716,8 +716,8 @@ host_processor_info(
+ 	if (size != needed) 
+ 		bzero((char *) addr + needed, size - needed);
+ 
+-	result = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr),
+-			       vm_map_round_page(addr + size), FALSE);
++	result = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++			       vm_map_round_page(addr + size, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 	assert(result == KERN_SUCCESS);
+ 	result = vm_map_copyin(ipc_kernel_map, (vm_map_address_t)addr,
+ 			       (vm_map_size_t)size, TRUE, &copy);
+diff --git a/osfmk/kern/kext_alloc.c b/osfmk/kern/kext_alloc.c
+index 407efcf..7717ab9 100644
+--- a/osfmk/kern/kext_alloc.c
++++ b/osfmk/kern/kext_alloc.c
+@@ -65,9 +65,9 @@ kext_alloc_init(void)
+      */
+ 
+     text = getsegbyname(SEG_TEXT);
+-    text_start = vm_map_trunc_page(text->vmaddr);
++    text_start = vm_map_trunc_page(text->vmaddr, VM_MAP_PAGE_MASK(kernel_map));
+     text_start &= ~((512ULL * 1024 * 1024 * 1024) - 1);
+-    text_end = vm_map_round_page(text->vmaddr + text->vmsize);
++    text_end = vm_map_round_page(text->vmaddr + text->vmsize, VM_MAP_PAGE_MASK(kernel_map));
+     text_size = text_end - text_start;
+ 
+     kext_alloc_base = text_end - KEXT_ALLOC_MAX_OFFSET;
+diff --git a/osfmk/kern/stack.c b/osfmk/kern/stack.c
+index a591225..107005e 100644
+--- a/osfmk/kern/stack.c
++++ b/osfmk/kern/stack.c
+@@ -301,7 +301,7 @@ stack_collect(void)
+ 			 * back in stack_alloc().
+ 			 */
+ 
+-			stack = (vm_offset_t)vm_map_trunc_page(stack);
++			stack = (vm_offset_t)vm_map_trunc_page(stack, PAGE_MASK);
+ 			stack -= PAGE_SIZE;
+ 			if (vm_map_remove(
+ 				    kernel_map,
+diff --git a/osfmk/mach/vm_param.h b/osfmk/mach/vm_param.h
+index 08c55bf..dff646d 100644
+--- a/osfmk/mach/vm_param.h
++++ b/osfmk/mach/vm_param.h
+@@ -251,6 +251,14 @@ extern vm_size_t	page_size;
+ extern vm_size_t	page_mask;
+ extern int			page_shift;
+ 
++/* the pages a map may have */
++#define FOURK_PAGE_SIZE		0x1000
++#define FOURK_PAGE_MASK		0xFFF
++#define FOURK_PAGE_SHIFT	12
++#define SIXTEENK_PAGE_SIZE	0x4000
++#define SIXTEENK_PAGE_MASK	0x3FFF
++#define SIXTEENK_PAGE_SHIFT	14
++
+ /* We need a way to get rid of compiler warnings when we cast from   */
+ /* a 64 bit value to an address (which may be 32 bits or 64-bits).   */
+ /* An intptr_t is used convert the value to the right precision, and */
+diff --git a/osfmk/ppc/commpage/commpage.c b/osfmk/ppc/commpage/commpage.c
+index affb6dd..8c9fd7a 100644
+--- a/osfmk/ppc/commpage/commpage.c
++++ b/osfmk/ppc/commpage/commpage.c
+@@ -220,7 +220,7 @@ commpage_allocate(
+      *
+      * JMM - What we really need is a way to create it like this in the first place.
+      */
+-    if (!vm_map_lookup_entry( kernel_map, vm_map_trunc_page(kernel_addr), &entry) || entry->is_sub_map)
++    if (!vm_map_lookup_entry( kernel_map, vm_map_trunc_page(kernel_addr, PAGE_MASK), &entry) || entry->is_sub_map)
+         panic("cannot find commpage entry");
+     entry->object.vm_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 	
+diff --git a/osfmk/ppc/mappings.c b/osfmk/ppc/mappings.c
+index 8feee7a..e522cee 100644
+--- a/osfmk/ppc/mappings.c
++++ b/osfmk/ppc/mappings.c
+@@ -1632,7 +1632,7 @@ hw_copypv_32(addr64_t source, addr64_t sink, unsigned int size, int which)
+ 						panic("copypv: No vaild mapping on memory %s %16llx", "RD", vaddr);
+ 
+ 					splx(s);						/* Restore the interrupt level */
+-					ret = vm_fault(map, vm_map_trunc_page(vaddr), prot, FALSE, THREAD_UNINT, NULL, 0);	/* Didn't find it, try to fault it in... */
++					ret = vm_fault(map, vm_map_trunc_page(vaddr, PAGE_MASK), prot, FALSE, THREAD_UNINT, NULL, 0);	/* Didn't find it, try to fault it in... */
+ 				
+ 					if(ret != KERN_SUCCESS)return KERN_FAILURE;	/* Didn't find any, return no good... */
+ 					
+@@ -1658,7 +1658,7 @@ hw_copypv_32(addr64_t source, addr64_t sink, unsigned int size, int which)
+ 					panic("copypv: No vaild mapping on memory %s %16llx", "RDWR", vaddr);
+ 				splx(s);							/* Restore the interrupt level */
+ 				
+-				ret = vm_fault(map, vm_map_trunc_page(vaddr), VM_PROT_READ | VM_PROT_WRITE, FALSE, THREAD_UNINT, NULL, 0);	/* check for a COW area */
++				ret = vm_fault(map, vm_map_trunc_page(vaddr, PAGE_MASK), VM_PROT_READ | VM_PROT_WRITE, FALSE, THREAD_UNINT, NULL, 0);	/* check for a COW area */
+ 				if (ret != KERN_SUCCESS) return KERN_FAILURE;	/* We couldn't get it R/W, leave in disgrace... */
+ 				s = splhigh();						/* Don't bother me */
+ 			}
+diff --git a/osfmk/ppc/pmap.c b/osfmk/ppc/pmap.c
+index 5822ee5..9271b9a 100644
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -763,11 +763,11 @@ static boolean_t pmap_fetch_own(vm_map_t map, addr64_t va, ppnum_t page) {
+ 	boolean_t		own = FALSE;
+ 	
+ 	vm_map_lock_read(map);
+-	if(vm_map_lookup_entry(map, vm_map_trunc_page(va), &entry) && !entry->is_sub_map &&
++	if(vm_map_lookup_entry(map, vm_map_trunc_page(va, PAGE_MASK), &entry) && !entry->is_sub_map &&
+ 		(object = entry->object.vm_object) != VM_OBJECT_NULL) {
+ 		vm_object_lock_shared(object);
+ 		if(object->internal) {
+-			m = vm_page_lookup(object, vm_map_trunc_page(va) - entry->vme_start + entry->offset);
++			m = vm_page_lookup(object, vm_map_trunc_page(va, PAGE_MASK) - entry->vme_start + entry->offset);
+ 			own = (m != VM_PAGE_NULL) && (m->phys_page == page);
+ 		}
+ 		vm_object_unlock(object);
+diff --git a/osfmk/ppc/trap.c b/osfmk/ppc/trap.c
+index 9582db1..b38571b 100644
+--- a/osfmk/ppc/trap.c
++++ b/osfmk/ppc/trap.c
+@@ -341,9 +341,9 @@ struct savearea *trap(int trapno,
+ 				}
+ #endif
+ 
+-				code = vm_fault(map, vm_map_trunc_page(offset),
++				code = vm_fault(map, vm_map_trunc_page(offset, PAGE_MASK),
+ 						dsisr & MASK(DSISR_WRITE) ? PROT_RW : PROT_RO,
+-						FALSE, THREAD_UNINT, NULL, vm_map_trunc_page(0));
++						FALSE, THREAD_UNINT, NULL, vm_map_trunc_page(0, PAGE_MASK));
+ 
+ 				if (code != KERN_SUCCESS) {
+ 					unresolved_kernel_trap(trapno, ssp, dsisr, dar, NULL);
+@@ -377,9 +377,9 @@ struct savearea *trap(int trapno,
+ 			
+ 			offset = (vm_map_offset_t)(thread->machine.umwRelo + dar);	/* Compute the user space address */
+ 
+-			code = vm_fault(map, vm_map_trunc_page(offset),
++			code = vm_fault(map, vm_map_trunc_page(offset, PAGE_MASK),
+ 					dsisr & MASK(DSISR_WRITE) ? PROT_RW : PROT_RO,
+-					FALSE, THREAD_UNINT, NULL, vm_map_trunc_page(0));
++					FALSE, THREAD_UNINT, NULL, vm_map_trunc_page(0, PAGE_MASK));
+ 
+ 			/* If we failed, there should be a recovery
+ 			 * spot to rfi to.
+@@ -421,8 +421,8 @@ struct savearea *trap(int trapno,
+ 
+ 			map = kernel_map;
+ 			
+-			code = vm_fault(map, vm_map_trunc_page(ssp->save_srr0),
+-					(PROT_EXEC | PROT_RO), FALSE, THREAD_UNINT, NULL, vm_map_trunc_page(0));
++			code = vm_fault(map, vm_map_trunc_page(ssp->save_srr0, PAGE_MASK),
++					(PROT_EXEC | PROT_RO), FALSE, THREAD_UNINT, NULL, vm_map_trunc_page(0, PAGE_MASK));
+ 
+ 			if (code != KERN_SUCCESS) {
+ 				unresolved_kernel_trap(trapno, ssp, dsisr, dar, NULL);
+@@ -646,9 +646,9 @@ struct savearea *trap(int trapno,
+ 					break;
+ 				}
+ 				
+-				code = vm_fault(map, vm_map_trunc_page(dar),
++				code = vm_fault(map, vm_map_trunc_page(dar, PAGE_MASK),
+ 					 dsisr & MASK(DSISR_WRITE) ? PROT_RW : PROT_RO,
+-					 FALSE, THREAD_ABORTSAFE, NULL, vm_map_trunc_page(0));
++					 FALSE, THREAD_ABORTSAFE, NULL, vm_map_trunc_page(0, PAGE_MASK));
+ 	
+ 				if ((code != KERN_SUCCESS) && (code != KERN_ABORTED)) {
+ 					UPDATE_PPC_EXCEPTION_STATE;
+@@ -667,8 +667,8 @@ struct savearea *trap(int trapno,
+ 				 */
+ 				map = thread->map;
+ 				
+-				code = vm_fault(map, vm_map_trunc_page(ssp->save_srr0),
+-						(PROT_EXEC | PROT_RO), FALSE, THREAD_ABORTSAFE, NULL, vm_map_trunc_page(0));
++				code = vm_fault(map, vm_map_trunc_page(ssp->save_srr0, PAGE_MASK),
++						(PROT_EXEC | PROT_RO), FALSE, THREAD_ABORTSAFE, NULL, vm_map_trunc_page(0, PAGE_MASK));
+ 	
+ 				if ((code != KERN_SUCCESS) && (code != KERN_ABORTED)) {
+ 					UPDATE_PPC_EXCEPTION_STATE;
+diff --git a/osfmk/ppc/vmachmon.c b/osfmk/ppc/vmachmon.c
+index 7ec8efa..bc9939d 100644
+--- a/osfmk/ppc/vmachmon.c
++++ b/osfmk/ppc/vmachmon.c
+@@ -1006,7 +1006,7 @@ kern_return_t vmm_map_page(
+ 				ml_set_interrupts_enabled(TRUE);
+ 												/* Open 'rupt window */
+ 				ret = vm_fault(map,				/* Didn't find it, try to fault in host page read/write */
+-					vm_map_trunc_page(cva), 
++					vm_map_trunc_page(cva, PAGE_MASK), 
+ 					VM_PROT_READ | VM_PROT_WRITE,
+ 					FALSE, /* change wiring */
+ 					THREAD_UNINT,
+@@ -1051,7 +1051,7 @@ kern_return_t vmm_map_page(
+ 	
+ 			ml_set_interrupts_enabled(TRUE);	/* Enable interruptions */
+ 			ret = vm_fault(map,					/* Didn't find it, try to fault it in read/write... */
+-					vm_map_trunc_page(cva), 
++					vm_map_trunc_page(cva, PAGE_MASK), 
+ 					VM_PROT_READ | VM_PROT_WRITE,
+ 					FALSE, /*change wiring */
+ 					THREAD_UNINT,
+diff --git a/osfmk/vm/bsd_vm.c b/osfmk/vm/bsd_vm.c
+index d21016c..8005c9c 100644
+--- a/osfmk/vm/bsd_vm.c
++++ b/osfmk/vm/bsd_vm.c
+@@ -1247,16 +1247,16 @@ fill_procregioninfo(task_t task, uint64_t arg, struct proc_regioninfo_internal *
+ 	    vm_map_region_top_walk(entry, &top);
+ 
+ 	
+-	    pinfo->pri_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_resident);
+-	    pinfo->pri_pages_shared_now_private = VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_shared_now_private);
+-	    pinfo->pri_pages_swapped_out = VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_swapped_out);
+-	    pinfo->pri_pages_dirtied = VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_dirtied);
++	    pinfo->pri_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(extended.pages_resident));
++	    pinfo->pri_pages_shared_now_private = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(extended.pages_shared_now_private));
++	    pinfo->pri_pages_swapped_out = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(extended.pages_swapped_out));
++	    pinfo->pri_pages_dirtied = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(extended.pages_dirtied));
+ 	    pinfo->pri_ref_count = extended.ref_count;
+ 	    pinfo->pri_shadow_depth = extended.shadow_depth;
+ 	    pinfo->pri_share_mode = extended.share_mode;
+ 
+-	    pinfo->pri_private_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(top.private_pages_resident);
+-	    pinfo->pri_shared_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(top.shared_pages_resident);
++	    pinfo->pri_private_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(top.private_pages_resident));
++	    pinfo->pri_shared_pages_resident = VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(top.shared_pages_resident));
+ 	    pinfo->pri_obj_id = top.obj_id;
+ 		
+ 	    pinfo->pri_address = (uint64_t)start;
+diff --git a/osfmk/vm/vm32_user.c b/osfmk/vm/vm32_user.c
+index f37fd36..2d61089 100644
+--- a/osfmk/vm/vm32_user.c
++++ b/osfmk/vm/vm32_user.c
+@@ -484,7 +484,7 @@ vm32_purgable_control(
+ 		return KERN_INVALID_ARGUMENT;
+ 
+ 	return vm_map_purgable_control(map,
+-				       vm_map_trunc_page(address),
++				       vm_map_trunc_page(address, VM_MAP_PAGE_MASK(map)),
+ 				       control,
+ 				       state);
+ }
+@@ -500,7 +500,7 @@ vm32_map_page_query(
+ 		return KERN_INVALID_ARGUMENT;
+ 
+ 	return vm_map_page_query_internal(map,
+-					  vm_map_trunc_page(offset),
++					  vm_map_trunc_page(offset, VM_MAP_PAGE_MASK(map)),
+ 					  disposition, ref_count);
+ }
+ 
+diff --git a/osfmk/vm/vm_debug.c b/osfmk/vm/vm_debug.c
+index 2694bee..7f3c6df 100644
+--- a/osfmk/vm/vm_debug.c
++++ b/osfmk/vm/vm_debug.c
+@@ -274,8 +274,8 @@ vm32_region_info(
+ 		if (kr != KERN_SUCCESS)
+ 			return KERN_RESOURCE_SHORTAGE;
+ 
+-		kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr),
+-				 vm_map_round_page(addr + size),
++		kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				 vm_map_round_page(addr + size, VM_MAP_PAGE_MASK(ipc_kernel_map)),
+ 				 VM_PROT_READ|VM_PROT_WRITE, FALSE);
+ 		assert(kr == KERN_SUCCESS);
+ 	}
+@@ -291,8 +291,8 @@ vm32_region_info(
+ 		vm_size_t size_used =
+ 			round_page(used * sizeof(vm_info_object_t));
+ 
+-		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr),
+-				   vm_map_round_page(addr + size_used), FALSE);
++		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				   vm_map_round_page(addr + size_used, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 		assert(kr == KERN_SUCCESS);
+ 
+ 		kr = vm_map_copyin(ipc_kernel_map, (vm_map_address_t)addr,
+@@ -477,8 +477,8 @@ vm32_region_info_64(
+ 		if (kr != KERN_SUCCESS)
+ 			return KERN_RESOURCE_SHORTAGE;
+ 
+-		kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr),
+-				 vm_map_round_page(addr + size),
++		kr = vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				 vm_map_round_page(addr + size, VM_MAP_PAGE_MASK(ipc_kernel_map)),
+ 				 VM_PROT_READ|VM_PROT_WRITE, FALSE);
+ 		assert(kr == KERN_SUCCESS);
+ 	}
+@@ -494,8 +494,8 @@ vm32_region_info_64(
+ 		vm_size_t size_used =
+ 			round_page(used * sizeof(vm_info_object_t));
+ 
+-		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr),
+-				   vm_map_round_page(addr + size_used), FALSE);
++		kr = vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				   vm_map_round_page(addr + size_used, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 		assert(kr == KERN_SUCCESS);
+ 
+ 		kr = vm_map_copyin(ipc_kernel_map, (vm_map_address_t)addr,
+@@ -540,8 +540,8 @@ vm32_mapped_pages_info(
+ 
+ 	for (;;) {
+ 	    (void) vm_allocate(ipc_kernel_map, &addr, size, VM_FLAGS_ANYWHERE);
+-	    (void) vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr),
+-				 vm_map_round_page(addr + size), FALSE);
++	    (void) vm_map_unwire(ipc_kernel_map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				 vm_map_round_page(addr + size, VM_MAP_PAGE_MASK(ipc_kernel_map)), FALSE);
+ 
+ 	    list = (page_address_array_t) addr;
+ 	    space = (unsigned int) (size / sizeof(vm_offset_t));
+@@ -570,8 +570,8 @@ vm32_mapped_pages_info(
+ 	else {
+ 	    *pages_count = actual;
+ 	    size_used = round_page(actual * sizeof(vm_offset_t));
+-	    (void) vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr),
+-				vm_map_round_page(addr + size), 
++	    (void) vm_map_wire(ipc_kernel_map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(ipc_kernel_map)),
++				vm_map_round_page(addr + size, VM_MAP_PAGE_MASK(ipc_kernel_map)), 
+ 				VM_PROT_READ|VM_PROT_WRITE, FALSE);
+ 	    (void) vm_map_copyin(ipc_kernel_map,
+ 				(vm_map_address_t)addr,
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index 55073ad..ea65966 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -132,7 +132,7 @@ kmem_alloc_contig(
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
+-	map_size = vm_map_round_page(size);
++	map_size = vm_map_round_page(size, VM_MAP_PAGE_MASK(map));
+ 	map_mask = (vm_map_offset_t)mask;
+ 
+ 	/*
+@@ -164,8 +164,8 @@ kmem_alloc_contig(
+ 	kr = cpm_allocate(CAST_DOWN(vm_size_t, map_size), &pages, max_pnum, pnum_mask, FALSE, flags);
+ 
+ 	if (kr != KERN_SUCCESS) {
+-		vm_map_remove(map, vm_map_trunc_page(map_addr),
+-			      vm_map_round_page(map_addr + map_size), 0);
++		vm_map_remove(map, vm_map_trunc_page(map_addr, VM_MAP_PAGE_MASK(map)),
++			      vm_map_round_page(map_addr + map_size, VM_MAP_PAGE_MASK(map)), 0);
+ 		vm_object_deallocate(object);
+ 		*addrp = 0;
+ 		return kr;
+@@ -181,16 +181,16 @@ kmem_alloc_contig(
+ 	}
+ 	vm_object_unlock(object);
+ 
+-	if ((kr = vm_map_wire(map, vm_map_trunc_page(map_addr),
+-			      vm_map_round_page(map_addr + map_size), VM_PROT_DEFAULT, FALSE)) 
++	if ((kr = vm_map_wire(map, vm_map_trunc_page(map_addr, VM_MAP_PAGE_MASK(map)),
++			      vm_map_round_page(map_addr + map_size, VM_MAP_PAGE_MASK(map)), VM_PROT_DEFAULT, FALSE)) 
+ 		!= KERN_SUCCESS) {
+ 		if (object == kernel_object) {
+ 			vm_object_lock(object);
+ 			vm_object_page_remove(object, offset, offset + map_size);
+ 			vm_object_unlock(object);
+ 		}
+-		vm_map_remove(map, vm_map_trunc_page(map_addr), 
+-			      vm_map_round_page(map_addr + map_size), 0);
++		vm_map_remove(map, vm_map_trunc_page(map_addr, VM_MAP_PAGE_MASK(map)), 
++			      vm_map_round_page(map_addr + map_size, VM_MAP_PAGE_MASK(map)), 0);
+ 		vm_object_deallocate(object);
+ 		return kr;
+ 	}
+@@ -254,7 +254,7 @@ kernel_memory_allocate(
+ 		*addrp = 0;
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+-	map_size = vm_map_round_page(size);
++	map_size = vm_map_round_page(size, VM_MAP_PAGE_MASK(map));
+ 	map_mask = (vm_map_offset_t) mask;
+ 	vm_alloc_flags = 0;
+ 
+@@ -525,10 +525,10 @@ kmem_realloc(
+ 	vm_page_t		mem;
+ 	kern_return_t		kr;
+ 
+-	oldmapmin = vm_map_trunc_page(oldaddr);
+-	oldmapmax = vm_map_round_page(oldaddr + oldsize);
++	oldmapmin = vm_map_trunc_page(oldaddr, VM_MAP_PAGE_MASK(map));
++	oldmapmax = vm_map_round_page(oldaddr + oldsize, VM_MAP_PAGE_MASK(map));
+ 	oldmapsize = oldmapmax - oldmapmin;
+-	newmapsize = vm_map_round_page(newsize);
++	newmapsize = vm_map_round_page(newsize, VM_MAP_PAGE_MASK(map));
+ 
+ 
+ 	/*
+@@ -670,7 +670,7 @@ kmem_alloc_pageable(
+ #else
+ 	map_addr = vm_map_min(map);
+ #endif
+-	map_size = vm_map_round_page(size);
++	map_size = vm_map_round_page(size, VM_MAP_PAGE_MASK(map));
+ 
+ 	kr = vm_map_enter(map, &map_addr, map_size,
+ 			  (vm_map_offset_t) 0, VM_FLAGS_ANYWHERE,
+@@ -711,8 +711,8 @@ kmem_free(
+ 		return;
+ 	}
+ 
+-	kr = vm_map_remove(map, vm_map_trunc_page(addr),
+-				vm_map_round_page(addr + size), 
++	kr = vm_map_remove(map, vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(map)),
++				vm_map_round_page(addr + size, VM_MAP_PAGE_MASK(map)), 
+ 				VM_MAP_REMOVE_KUNWIRE);
+ 	if (kr != KERN_SUCCESS)
+ 		panic("kmem_free");
+@@ -774,8 +774,8 @@ kmem_remap_pages(
+ 	/*
+ 	 *	Mark the pmap region as not pageable.
+ 	 */
+-	map_start = vm_map_trunc_page(start);
+-	map_end = vm_map_round_page(end);
++	map_start = vm_map_trunc_page(start, PAGE_MASK);
++	map_end = vm_map_round_page(end, PAGE_MASK);
+ 
+ 	pmap_pageable(kernel_pmap, map_start, map_end, FALSE);
+ 
+@@ -853,7 +853,7 @@ kmem_suballoc(
+ 	vm_map_size_t	map_size;
+ 	kern_return_t	kr;
+ 
+-	map_size = vm_map_round_page(size);
++	map_size = vm_map_round_page(size, VM_MAP_PAGE_MASK(parent));
+ 
+ 	/*
+ 	 *	Need reference on submap object because it is internal
+@@ -863,7 +863,7 @@ kmem_suballoc(
+ 	vm_object_reference(vm_submap_object);
+ 
+ 	map_addr = (flags & VM_FLAGS_ANYWHERE) ?
+-	           vm_map_min(parent) : vm_map_trunc_page(*addr);
++	           vm_map_min(parent) : vm_map_trunc_page(*addr, VM_MAP_PAGE_MASK(parent));
+ 
+ 	kr = vm_map_enter(parent, &map_addr, map_size,
+ 			  (vm_map_offset_t) 0, flags,
+@@ -909,8 +909,8 @@ kmem_init(
+ 	vm_map_offset_t map_start;
+ 	vm_map_offset_t map_end;
+ 
+-	map_start = vm_map_trunc_page(start);
+-	map_end = vm_map_round_page(end);
++	map_start = vm_map_trunc_page(start, PAGE_MASK);
++	map_end = vm_map_round_page(end, PAGE_MASK);
+ 
+ 	kernel_map = vm_map_create(pmap_kernel(),VM_MIN_KERNEL_ADDRESS,
+ 			    map_end, FALSE);
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index 3215164..b110077 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -159,6 +159,14 @@ static kern_return_t	vm_map_delete(
+ 	int		flags,
+ 	vm_map_t	zap_map);
+ 
++static void		vm_map_pad_page(
++	vm_map_t	map,
++	vm_map_entry_t	entry);
++
++static void		vm_map_copy_trim(
++	vm_map_copy_t	copy,
++	int		new_page_shift);
++
+ static kern_return_t	vm_map_copy_overwrite_unaligned(
+ 	vm_map_t	dst_map,
+ 	vm_map_entry_t	entry,
+@@ -649,6 +657,7 @@ vm_map_create(
+ 	vm_map_last_entry(result)  = vm_map_to_entry(result);
+ 	result->hdr.nentries = 0;
+ 	result->hdr.entries_pageable = pageable;
++	result->hdr.page_shift = PAGE_SHIFT;
+ 
+ 	result->size = 0;
+ 	result->user_wire_limit = MACH_VM_MAX_ADDRESS;	/* default limit is unlimited */
+@@ -756,8 +765,8 @@ first_free_is_valid(
+ 	
+ 	entry = vm_map_to_entry(map);
+ 	next = entry->vme_next;
+-	while (vm_map_trunc_page(next->vme_start) == vm_map_trunc_page(entry->vme_end) ||
+-	       (vm_map_trunc_page(next->vme_start) == vm_map_trunc_page(entry->vme_start) &&
++	while (vm_map_trunc_page(next->vme_start, PAGE_MASK) == vm_map_trunc_page(entry->vme_end, PAGE_MASK) ||
++	       (vm_map_trunc_page(next->vme_start, PAGE_MASK) == vm_map_trunc_page(entry->vme_start, PAGE_MASK) &&
+ 		next != vm_map_to_entry(map))) {
+ 		entry = next;
+ 		next = entry->vme_next;
+@@ -788,10 +797,10 @@ first_free_is_valid(
+ 	UFF_map = (map); 						\
+ 	UFF_first_free = (new_first_free);				\
+ 	UFF_next_entry = UFF_first_free->vme_next; 			\
+-	while (vm_map_trunc_page(UFF_next_entry->vme_start) == 		\
+-	       vm_map_trunc_page(UFF_first_free->vme_end) || 			\
+-	       (vm_map_trunc_page(UFF_next_entry->vme_start) == 		\
+-		vm_map_trunc_page(UFF_first_free->vme_start) &&		\
++	while (vm_map_trunc_page(UFF_next_entry->vme_start, PAGE_MASK) == 		\
++	       vm_map_trunc_page(UFF_first_free->vme_end, PAGE_MASK) || 			\
++	       (vm_map_trunc_page(UFF_next_entry->vme_start, PAGE_MASK) == 		\
++		vm_map_trunc_page(UFF_first_free->vme_start, PAGE_MASK) &&		\
+ 		UFF_next_entry != vm_map_to_entry(UFF_map))) { 		\
+ 		UFF_first_free = UFF_next_entry; 			\
+ 		UFF_next_entry = UFF_first_free->vme_next; 		\
+@@ -1581,6 +1590,7 @@ vm_map_enter(
+ 	unsigned int		superpage_size = ((flags & VM_FLAGS_SUPERPAGE_MASK) >> VM_FLAGS_SUPERPAGE_SHIFT);
+ 	char			alias;
+ 	vm_map_offset_t		effective_min_offset, effective_max_offset;
++	vm_map_size_t		pad = 0;	/* what the last page of the map has behind the mapping */
+ 	kern_return_t		kr;
+ 
+ 	if (superpage_size) {
+@@ -1672,6 +1682,24 @@ vm_map_enter(
+ 	assert(page_aligned(*address));
+ 	assert(page_aligned(size));
+ 
++	if (VM_MAP_PAGE_SHIFT(map) != PAGE_SHIFT && !is_submap &&
++	    !(flags & VM_FLAGS_BEYOND_MAX)) {
++		/*
++		 * The map has larger pages.  A mapping begins with one of them;
++		 * where its object ends within one, zero-filled memory follows
++		 * up to the end of the page.
++		 */
++		pad = vm_map_round_page(size, VM_MAP_PAGE_MASK(map)) - size;
++		if (object == VM_OBJECT_NULL) {
++			size += pad;
++			pad = 0;
++		}
++		if (anywhere)
++			mask |= VM_MAP_PAGE_MASK(map);
++		else if (!VM_MAP_PAGE_ALIGNED(*address, VM_MAP_PAGE_MASK(map)))
++			return KERN_INVALID_ADDRESS;
++	}
++
+ 	/*
+ 	 * Only zero-fill objects are allowed to be purgable.
+ 	 */
+@@ -1695,7 +1723,7 @@ vm_map_enter(
+ 		 */
+ 		zap_old_map = vm_map_create(PMAP_NULL,
+ 					    *address,
+-					    *address + size,
++					    *address + size + pad,
+ 					    map->hdr.entries_pageable);
+ 	}
+ 
+@@ -1752,7 +1780,7 @@ StartAgain: ;
+ 			if (end < start)
+ 				RETURN(KERN_NO_SPACE);
+ 			start = end;
+-			end += size;
++			end += size + pad;
+ 
+ 			if ((end > effective_max_offset) || (end < start)) {
+ 				if (map->wait_for_space) {
+@@ -1809,7 +1837,7 @@ StartAgain: ;
+ 		 *	...	the address is within bounds
+ 		 */
+ 
+-		end = start + size;
++		end = start + size + pad;
+ 
+ 		if ((start < effective_min_offset) ||
+ 		    (end > effective_max_offset) ||
+@@ -1924,6 +1952,7 @@ StartAgain: ;
+ 	 *
+ 	 *		the map should be locked.
+ 	 */
++	end -= pad;
+ 
+ 	/*
+ 	 *	See whether we can avoid creating a new entry (and object) by
+@@ -2090,6 +2119,8 @@ StartAgain: ;
+ 			 (tmp_end = (tmp2_end - tmp_end > (vm_map_size_t)ANON_CHUNK_SIZE) ? 
+ 			  tmp_end + (vm_map_size_t)ANON_CHUNK_SIZE : tmp2_end));
+ 	}
++	if (pad != 0)
++		vm_map_pad_page(map, entry);
+ 
+ 	vm_map_unlock(map);
+ 	map_locked = FALSE;
+@@ -2180,13 +2211,13 @@ BailOut: ;
+ 			 */
+ 			zap_new_map = vm_map_create(PMAP_NULL,
+ 						    *address,
+-						    *address + size,
++						    *address + size + pad,
+ 						    map->hdr.entries_pageable);
+ 			if (!map_locked) {
+ 				vm_map_lock(map);
+ 				map_locked = TRUE;
+ 			}
+-			(void) vm_map_delete(map, *address, *address+size,
++			(void) vm_map_delete(map, *address, *address+size+pad,
+ 					     VM_MAP_REMOVE_SAVE_ENTRIES,
+ 					     zap_new_map);
+ 		}
+@@ -2268,6 +2299,34 @@ BailOut: ;
+ #undef	RETURN
+ }
+ 
++/*
++ *	vm_map_pad_page:	[ internal use only ]
++ *
++ *	Zero-filled memory from the end of "entry" to the end of the map's
++ *	page, for a mapping that ends within one.  The map is locked, and
++ *	nothing else is there.
++ */
++static void
++vm_map_pad_page(
++	vm_map_t	map,
++	vm_map_entry_t	entry)
++{
++	vm_map_entry_t	new_entry;
++	vm_map_offset_t	end;
++
++	end = vm_map_round_page(entry->vme_end, VM_MAP_PAGE_MASK(map));
++	if (end == entry->vme_end)
++		return;
++	new_entry = vm_map_entry_insert(map, entry, entry->vme_end, end,
++					VM_OBJECT_NULL, 0, FALSE,
++					FALSE, FALSE,
++					entry->protection, entry->max_protection,
++					VM_BEHAVIOR_DEFAULT,
++					entry->inheritance, 0, entry->no_cache,
++					entry->permanent, 0);
++	new_entry->alias = entry->alias;
++}
++
+ kern_return_t
+ vm_map_enter_mem_object(
+ 	vm_map_t		target_map,
+@@ -2298,8 +2357,8 @@ vm_map_enter_mem_object(
+ 	    initial_size == 0)
+ 		return KERN_INVALID_ARGUMENT;
+ 
+-	map_addr = vm_map_trunc_page(*address);
+-	map_size = vm_map_round_page(initial_size);
++	map_addr = vm_map_trunc_page(*address, VM_MAP_PAGE_MASK(target_map));
++	map_size = vm_map_round_page(initial_size, VM_MAP_PAGE_MASK(target_map));
+ 	size = vm_object_round_page(initial_size);	
+ 
+ 	/*
+@@ -2325,6 +2384,27 @@ vm_map_enter_mem_object(
+ 		if ((named_entry->protection & cur_protection) !=
+ 		    cur_protection)
+ 			return KERN_INVALID_RIGHT;
++		if (VM_MAP_PAGE_SHIFT(target_map) != PAGE_SHIFT &&
++		    !named_entry->is_sub_map) {
++			int	tag;
++
++			/*
++			 * Counted in the map's pages, of which the entry
++			 * may fill the last one in part.  A driver's memory
++			 * may begin at any of the kernel's pages.
++			 */
++			VM_GET_FLAGS_ALIAS(flags, tag);
++			if (tag == VM_MEMORY_IOKIT)
++				map_size = size;
++			else if (!VM_MAP_PAGE_ALIGNED(offset, VM_MAP_PAGE_MASK(target_map)) ||
++			    offset >= named_entry->size ||
++			    vm_map_round_page(named_entry->size, VM_MAP_PAGE_MASK(target_map)) <
++			    offset + map_size)
++				return KERN_INVALID_ARGUMENT;
++			else if (map_size > named_entry->size - offset)
++				map_size = vm_object_round_page(named_entry->size - offset);
++			size = map_size;
++		}
+ 		if (named_entry->size < (offset + size))
+ 			return KERN_INVALID_ARGUMENT;
+ 
+@@ -2474,6 +2554,7 @@ vm_map_enter_mem_object(
+ 		 * instead is just a raw memory object.
+ 		 */
+ 		 
++		size = vm_object_round_page(map_size);
+ 		object = vm_object_enter((memory_object_t)port,
+ 					 size, FALSE, FALSE, FALSE);
+ 		if (object == VM_OBJECT_NULL)
+@@ -2645,9 +2726,9 @@ vm_map_enter_mem_object_control(
+ 	    initial_size == 0)
+ 		return KERN_INVALID_ARGUMENT;
+ 
+-	map_addr = vm_map_trunc_page(*address);
+-	map_size = vm_map_round_page(initial_size);
+-	size = vm_object_round_page(initial_size);	
++	map_addr = vm_map_trunc_page(*address, VM_MAP_PAGE_MASK(target_map));
++	map_size = vm_map_round_page(initial_size, VM_MAP_PAGE_MASK(target_map));
++	size = vm_object_round_page(map_size);	
+ 
+ 	object = memory_object_control_to_vm_object(control);
+ 
+@@ -2803,8 +2884,8 @@ vm_map_enter_cpm(
+ 	if (anywhere)
+ 		*addr = vm_map_min(map);
+ 	else
+-		*addr = vm_map_trunc_page(*addr);
+-	size = vm_map_round_page(size);
++		*addr = vm_map_trunc_page(*addr, VM_MAP_PAGE_MASK(map));
++	size = vm_map_round_page(size, VM_MAP_PAGE_MASK(map));
+ 
+ 	/*
+ 	 * LP64todo - cpm_allocate should probably allow
+@@ -5326,6 +5407,54 @@ vm_map_copy_discard(
+ 	zfree(vm_map_copy_zone, copy);
+ }
+ 
++/*
++ *	Routine:	vm_map_copy_trim	[internal use only]
++ *
++ *	Description:
++ *		Go over to smaller pages for a copy out of a map with larger
++ *		ones: what lies before the smaller page of the first byte and
++ *		behind that of the last one is given up.  Nothing of the copy
++ *		has been used yet.
++ */
++static void
++vm_map_copy_trim(
++	vm_map_copy_t	copy,
++	int		new_page_shift)
++{
++	vm_map_entry_t	entry, next;
++	vm_map_offset_t	start, end, delta;
++	vm_map_offset_t	mask = (1 << new_page_shift) - 1;
++
++	assert(copy->type == VM_MAP_COPY_ENTRY_LIST);
++	/* the first entry begins with the page of the first byte */
++	delta = vm_map_copy_first_entry(copy)->vme_start -
++		vm_map_trunc_page(copy->offset, VM_MAP_COPY_PAGE_MASK(copy));
++	start = vm_map_trunc_page(copy->offset, mask) + delta;
++	end = vm_map_round_page(copy->offset + copy->size, mask) + delta;
++	copy->cpy_hdr.page_shift = new_page_shift;
++
++	for (entry = vm_map_copy_first_entry(copy);
++	     entry != vm_map_copy_to_entry(copy);
++	     entry = next) {
++		next = entry->vme_next;
++		if (entry->vme_end <= start || entry->vme_start >= end) {
++			vm_map_copy_entry_unlink(copy, entry);
++			if (entry->is_sub_map)
++				vm_map_deallocate(entry->object.sub_map);
++			else
++				vm_object_deallocate(entry->object.vm_object);
++			vm_map_copy_entry_dispose(copy, entry);
++			continue;
++		}
++		if (entry->vme_start < start) {
++			entry->offset += start - entry->vme_start;
++			entry->vme_start = start;
++		}
++		if (entry->vme_end > end)
++			entry->vme_end = end;
++	}
++}
++
+ /*
+  *	Routine:	vm_map_copy_copy
+  *
+@@ -5405,7 +5534,7 @@ vm_map_overwrite_submap_recurse(
+ 	 *	splitting entries in strange ways.
+ 	 */
+ 
+-	dst_end = vm_map_round_page(dst_addr + dst_size);
++	dst_end = vm_map_round_page(dst_addr + dst_size, VM_MAP_PAGE_MASK(dst_map));
+ 	vm_map_lock(dst_map);
+ 
+ start_pass_1:
+@@ -5414,7 +5543,7 @@ start_pass_1:
+ 		return(KERN_INVALID_ADDRESS);
+ 	}
+ 
+-	vm_map_clip_start(dst_map, tmp_entry, vm_map_trunc_page(dst_addr));
++	vm_map_clip_start(dst_map, tmp_entry, vm_map_trunc_page(dst_addr, VM_MAP_PAGE_MASK(dst_map)));
+ 	assert(!tmp_entry->use_pmap); /* clipping did unnest if needed */
+ 
+ 	for (entry = tmp_entry;;) {
+@@ -5592,6 +5721,7 @@ vm_map_copy_overwrite_nested(
+ 	vm_map_offset_t		base_addr;
+ 	vm_map_size_t		copy_size;
+ 	vm_map_size_t		total_size;
++	int			copy_page_shift;
+ 
+ 
+ 	/*
+@@ -5618,6 +5748,7 @@ vm_map_copy_overwrite_nested(
+ 	 */
+ 
+ 	assert(copy->type == VM_MAP_COPY_ENTRY_LIST);
++	copy_page_shift = VM_MAP_COPY_PAGE_SHIFT(copy);
+ 
+ 	if (copy->size == 0) {
+ 		vm_map_copy_discard(copy);
+@@ -5631,12 +5762,13 @@ vm_map_copy_overwrite_nested(
+ 	 *	splitting entries in strange ways.
+ 	 */
+ 
+-	if (!page_aligned(copy->size) ||
+-	    !page_aligned (copy->offset) ||
+-	    !page_aligned (dst_addr))
++	if (!VM_MAP_PAGE_ALIGNED(copy->size, VM_MAP_PAGE_MASK(dst_map)) ||
++	    !VM_MAP_PAGE_ALIGNED(copy->offset, VM_MAP_COPY_PAGE_MASK(copy)) ||
++	    !VM_MAP_PAGE_ALIGNED(dst_addr, VM_MAP_PAGE_MASK(dst_map)) ||
++	    VM_MAP_COPY_PAGE_SHIFT(copy) != VM_MAP_PAGE_SHIFT(dst_map))
+ 	{
+ 		aligned = FALSE;
+-		dst_end = vm_map_round_page(dst_addr + copy->size);
++		dst_end = vm_map_round_page(dst_addr + copy->size, VM_MAP_PAGE_MASK(dst_map));
+ 	} else {
+ 		dst_end = dst_addr + copy->size;
+ 	}
+@@ -5657,7 +5789,7 @@ start_pass_1:
+ 		vm_map_unlock(dst_map);
+ 		return(KERN_INVALID_ADDRESS);
+ 	}
+-	vm_map_clip_start(dst_map, tmp_entry, vm_map_trunc_page(dst_addr));
++	vm_map_clip_start(dst_map, tmp_entry, vm_map_trunc_page(dst_addr, VM_MAP_PAGE_MASK(dst_map)));
+ 	for (entry = tmp_entry;;) {
+ 		vm_map_entry_t	next = entry->vme_next;
+ 
+@@ -5991,6 +6123,7 @@ start_overwrite:
+ 					vm_map_copy_last_entry(copy) =
+ 					vm_map_copy_to_entry(copy);
+ 				copy->type = VM_MAP_COPY_ENTRY_LIST;
++				copy->cpy_hdr.page_shift = copy_page_shift;
+ 				copy->offset = new_offset;
+ 
+ 				total_size -= copy_size;
+@@ -6151,7 +6284,7 @@ start_overwrite:
+ 				break;
+ 			}
+ 		}
+-		vm_map_clip_start(dst_map, tmp_entry, vm_map_trunc_page(base_addr));
++		vm_map_clip_start(dst_map, tmp_entry, vm_map_trunc_page(base_addr, VM_MAP_PAGE_MASK(dst_map)));
+ 
+ 		entry = tmp_entry;
+ 	} /* while */
+@@ -6171,6 +6304,11 @@ vm_map_copy_overwrite(
+ 	vm_map_copy_t	copy,
+ 	boolean_t	interruptible)
+ {
++	if (copy != VM_MAP_COPY_NULL &&
++	    copy->type == VM_MAP_COPY_ENTRY_LIST &&
++	    VM_MAP_COPY_PAGE_SHIFT(copy) > VM_MAP_PAGE_SHIFT(dst_map))
++		vm_map_copy_trim(copy, VM_MAP_PAGE_SHIFT(dst_map));
++
+ 	return vm_map_copy_overwrite_nested(
+ 		dst_map, dst_addr, copy, interruptible, (pmap_t) NULL);
+ }
+@@ -6221,7 +6359,7 @@ vm_map_copy_overwrite_unaligned(
+ 
+ 	vm_map_lock_write_to_read(dst_map);
+ 
+-	src_offset = copy->offset - vm_object_trunc_page(copy->offset);
++	src_offset = copy->offset - vm_map_trunc_page(copy->offset, VM_MAP_COPY_PAGE_MASK(copy));
+ 	amount_left = copy->size;
+ /*
+  *	unaligned so we never clipped this entry, we need the offset into
+@@ -6720,8 +6858,8 @@ vm_map_copyin_kernel_buffer(
+ 		return kr;
+ 	}
+ 	if (src_destroy) {
+-		(void) vm_map_remove(src_map, vm_map_trunc_page(src_addr), 
+-				     vm_map_round_page(src_addr + len),
++		(void) vm_map_remove(src_map, vm_map_trunc_page(src_addr, VM_MAP_PAGE_MASK(src_map)), 
++				     vm_map_round_page(src_addr + len, VM_MAP_PAGE_MASK(src_map)),
+ 				     VM_MAP_REMOVE_INTERRUPTIBLE |
+ 				     VM_MAP_REMOVE_WAIT_FOR_KWIRE |
+ 				     (src_map == kernel_map) ?
+@@ -6761,7 +6899,7 @@ vm_map_copyout_kernel_buffer(
+ 		*addr = 0;
+ 		kr = vm_map_enter(map, 
+ 				  addr, 
+-				  vm_map_round_page(copy->size),
++				  vm_map_round_page(copy->size, VM_MAP_PAGE_MASK(map)),
+ 				  (vm_map_offset_t) 0, 
+ 				  VM_FLAGS_ANYWHERE,
+ 				  VM_OBJECT_NULL, 
+@@ -6816,9 +6954,9 @@ vm_map_copyout_kernel_buffer(
+ 			 * Deallocate the space we allocated in the target map.
+ 			 */
+ 			(void) vm_map_remove(map,
+-					     vm_map_trunc_page(*addr),
++					     vm_map_trunc_page(*addr, VM_MAP_PAGE_MASK(map)),
+ 					     vm_map_round_page(*addr +
+-							       vm_map_round_page(copy->size)),
++							       vm_map_round_page(copy->size, VM_MAP_PAGE_MASK(map)), VM_MAP_PAGE_MASK(map)),
+ 					     VM_MAP_NO_FLAGS);
+ 			*addr = 0;
+ 		}
+@@ -6874,7 +7012,7 @@ vm_map_copyout(
+ 	vm_map_address_t	*dst_addr,	/* OUT */
+ 	vm_map_copy_t		copy)
+ {
+-	vm_map_size_t		size;
++	vm_map_size_t		size, pad;
+ 	vm_map_size_t		adjustment;
+ 	vm_map_offset_t		start;
+ 	vm_object_offset_t	vm_copy_start;
+@@ -6903,7 +7041,7 @@ vm_map_copyout(
+ 
+ 		offset = vm_object_trunc_page(copy->offset);
+ 		size = vm_map_round_page(copy->size + 
+-					 (vm_map_size_t)(copy->offset - offset));
++					 (vm_map_size_t)(copy->offset - offset), VM_MAP_PAGE_MASK(dst_map));
+ 		*dst_addr = 0;
+ 		kr = vm_map_enter(dst_map, dst_addr, size,
+ 				  (vm_map_offset_t) 0, VM_FLAGS_ANYWHERE,
+@@ -6928,13 +7066,17 @@ vm_map_copyout(
+ 						    copy, FALSE));
+ 	}
+ 
++	if (VM_MAP_COPY_PAGE_SHIFT(copy) > VM_MAP_PAGE_SHIFT(dst_map))
++		vm_map_copy_trim(copy, VM_MAP_PAGE_SHIFT(dst_map));
++
+ 	/*
+-	 *	Find space for the data
++	 *	Find space for the data, in whole pages of the map
+ 	 */
+ 
+-	vm_copy_start = vm_object_trunc_page(copy->offset);
+-	size =	vm_map_round_page((vm_map_size_t)copy->offset + copy->size) 
++	vm_copy_start = vm_map_trunc_page(copy->offset, VM_MAP_COPY_PAGE_MASK(copy));
++	size =	vm_map_round_page((vm_map_size_t)copy->offset + copy->size, VM_MAP_COPY_PAGE_MASK(copy)) 
+ 		- vm_copy_start;
++	pad = vm_map_round_page(size, VM_MAP_PAGE_MASK(dst_map)) - size;
+ 
+ StartAgain: ;
+ 
+@@ -6942,10 +7084,11 @@ StartAgain: ;
+ 	assert(first_free_is_valid(dst_map));
+ 	start = ((last = dst_map->first_free) == vm_map_to_entry(dst_map)) ?
+ 		vm_map_min(dst_map) : last->vme_end;
++	start = vm_map_round_page(start, VM_MAP_PAGE_MASK(dst_map));
+ 
+ 	while (TRUE) {
+ 		vm_map_entry_t	next = last->vme_next;
+-		vm_map_offset_t	end = start + size;
++		vm_map_offset_t	end = start + size + pad;
+ 
+ 		if ((end > dst_map->max_offset) || (end < start)) {
+ 			if (dst_map->wait_for_space) {
+@@ -6966,7 +7109,7 @@ StartAgain: ;
+ 			break;
+ 
+ 		last = next;
+-		start = last->vme_end;
++		start = vm_map_round_page(last->vme_end, VM_MAP_PAGE_MASK(dst_map));
+ 	}
+ 
+ 	/*
+@@ -7128,7 +7271,10 @@ StartAgain: ;
+ 	 *	Link in the copy
+ 	 */
+ 
++	entry = vm_map_copy_last_entry(copy);
+ 	vm_map_copy_insert(dst_map, last, copy);
++	if (pad != 0)
++		vm_map_pad_page(dst_map, entry);
+ 
+ 	vm_map_unlock(dst_map);
+ 
+@@ -7249,8 +7395,8 @@ vm_map_copyin_common(
+ 	/*
+ 	 *	Compute (page aligned) start and end of region
+ 	 */
+-	src_start = vm_map_trunc_page(src_addr);
+-	src_end = vm_map_round_page(src_end);
++	src_start = vm_map_trunc_page(src_addr, VM_MAP_PAGE_MASK(src_map));
++	src_end = vm_map_round_page(src_end, VM_MAP_PAGE_MASK(src_map));
+ 
+ 	XPR(XPR_VM_MAP, "vm_map_copyin_common map 0x%x addr 0x%x len 0x%x dest %d\n", src_map, src_addr, len, src_destroy, 0);
+ 
+@@ -7267,6 +7413,7 @@ vm_map_copyin_common(
+ 	copy->type = VM_MAP_COPY_ENTRY_LIST;
+ 	copy->cpy_hdr.nentries = 0;
+ 	copy->cpy_hdr.entries_pageable = TRUE;
++	copy->cpy_hdr.page_shift = VM_MAP_PAGE_SHIFT(src_map);
+ 
+ 	copy->offset = src_addr;
+ 	copy->size = len;
+@@ -7300,6 +7447,16 @@ vm_map_copyin_common(
+ 
+  	vm_map_lock(src_map);
+ 
++	if (VM_MAP_PAGE_SHIFT(src_map) != PAGE_SHIFT &&
++	    !vm_map_range_check(src_map, src_start, src_end, NULL)) {
++		/*
++		 * Not whole pages of the map, as at the end of the
++		 * commpage: by the kernel's.
++		 */
++		copy->cpy_hdr.page_shift = PAGE_SHIFT;
++		src_start = vm_map_trunc_page(src_addr, PAGE_MASK);
++		src_end = vm_map_round_page(src_addr + len, PAGE_MASK);
++	}
+ 	if (!vm_map_lookup_entry(src_map, src_start, &tmp_entry))
+ 		RETURN(KERN_INVALID_ADDRESS);
+ 	if(!tmp_entry->is_sub_map) {
+@@ -7710,7 +7867,7 @@ vm_map_copyin_common(
+ 	 */
+ 	if (src_destroy) {
+ 		(void) vm_map_delete(src_map,
+-				     vm_map_trunc_page(src_addr),
++				     vm_map_trunc_page(src_addr, VM_MAP_PAGE_MASK(src_map)),
+ 				     src_end,
+ 				     (src_map == kernel_map) ?
+ 				     VM_MAP_REMOVE_KUNWIRE :
+@@ -7719,8 +7876,8 @@ vm_map_copyin_common(
+ 	} else {
+ 		/* fix up the damage we did in the base map */
+ 		vm_map_simplify_range(src_map,
+-				      vm_map_trunc_page(src_addr), 
+-				      vm_map_round_page(src_end));
++				      vm_map_trunc_page(src_addr, VM_MAP_PAGE_MASK(src_map)), 
++				      vm_map_round_page(src_end, VM_MAP_PAGE_MASK(src_map)));
+ 	}
+ 
+ 	vm_map_unlock(src_map);
+@@ -8123,6 +8280,7 @@ vm_map_fork(
+ 				old_map->min_offset,
+ 				old_map->max_offset,
+ 				old_map->hdr.entries_pageable);
++	new_map->hdr.page_shift = old_map->hdr.page_shift;
+ 
+ 	for (
+ 		old_entry = vm_map_first_entry(old_map);
+@@ -8244,7 +8402,10 @@ vm_map_exec(
+ 		("shared_region: task %p: vm_map_exec(%p,%p,%p,0x%x): ->\n",
+ 		 current_task(), new_map, task, fsroot, cpu));
+ 	(void) vm_commpage_enter(new_map, task);
+-	(void) vm_shared_region_enter(new_map, task, fsroot, cpu);
++	if (VM_MAP_PAGE_SHIFT(new_map) == PAGE_SHIFT)
++		(void) vm_shared_region_enter(new_map, task, fsroot, cpu);
++	else	/* the libraries in it begin and end at the kernel's pages */
++		vm_shared_region_set(task, NULL);
+ 	SHARED_REGION_TRACE_DEBUG(
+ 		("shared_region: task %p: vm_map_exec(%p,%p,%p,0x%x): <-\n",
+ 		 current_task(), new_map, task, fsroot, cpu));
+@@ -9097,13 +9258,13 @@ vm_map_region_recurse_64(
+ 
+ 	if (look_for_pages) {
+ 		submap_info->pages_resident =
+-			VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_resident);
++			VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(extended.pages_resident));
+ 		submap_info->pages_swapped_out =
+-			VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_swapped_out);
++			VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(extended.pages_swapped_out));
+ 		submap_info->pages_shared_now_private =
+-			VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_shared_now_private);
++			VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(extended.pages_shared_now_private));
+ 		submap_info->pages_dirtied =
+-			VM_STATISTICS_TRUNCATE_TO_32_BIT(extended.pages_dirtied);
++			VM_STATISTICS_TRUNCATE_TO_32_BIT(VM_MAP_PAGES_TOLD(extended.pages_dirtied));
+ 		submap_info->external_pager = extended.external_pager;
+ 		submap_info->shadow_depth = extended.shadow_depth;
+ 		submap_info->share_mode = extended.share_mode;
+@@ -9278,6 +9439,10 @@ vm_map_region(
+ 
+ 		if (extended->external_pager && extended->ref_count == 2 && extended->share_mode == SM_SHARED)
+ 			extended->share_mode = SM_PRIVATE;
++		extended->pages_resident = VM_MAP_PAGES_TOLD(extended->pages_resident);
++		extended->pages_swapped_out = VM_MAP_PAGES_TOLD(extended->pages_swapped_out);
++		extended->pages_shared_now_private = VM_MAP_PAGES_TOLD(extended->pages_shared_now_private);
++		extended->pages_dirtied = VM_MAP_PAGES_TOLD(extended->pages_dirtied);
+ 
+ 		if (flavor == VM_REGION_EXTENDED_INFO_64) {
+ 			*(vm_region_extended_info_64_t) info = pages;
+@@ -9334,6 +9499,8 @@ vm_map_region(
+ 		bzero(top, sizeof (*top));
+ 
+ 		vm_map_region_top_walk(entry, top);
++		top->private_pages_resident = VM_MAP_PAGES_TOLD(top->private_pages_resident);
++		top->shared_pages_resident = VM_MAP_PAGES_TOLD(top->shared_pages_resident);
+ 
+ 		if (flavor == VM_REGION_TOP_INFO_64) {
+ 			*(vm_region_top_info_64_t) info = pages;
+@@ -9818,8 +9985,8 @@ vm_map_simplify_range(
+ 		return;
+ 	}
+ 
+-	start = vm_map_trunc_page(start);
+-	end = vm_map_round_page(end);
++	start = vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map));
++	end = vm_map_round_page(end, VM_MAP_PAGE_MASK(map));
+ 
+ 	if (!vm_map_lookup_entry(map, start, &entry)) {
+ 		/* "start" is not mapped and "entry" ends before "start" */
+@@ -10895,7 +11062,7 @@ vm_map_remap_extract(
+ 	boolean_t		new_entry_needs_copy;
+ 
+ 	assert(map != VM_MAP_NULL);
+-	assert(size != 0 && size == vm_map_round_page(size));
++	assert(size != 0 && size == vm_map_round_page(size, PAGE_MASK));
+ 	assert(inheritance == VM_INHERIT_NONE ||
+ 	       inheritance == VM_INHERIT_COPY ||
+ 	       inheritance == VM_INHERIT_SHARE);
+@@ -10903,8 +11070,8 @@ vm_map_remap_extract(
+ 	/*
+ 	 *	Compute start and end of region.
+ 	 */
+-	src_start = vm_map_trunc_page(addr);
+-	src_end = vm_map_round_page(src_start + size);
++	src_start = vm_map_trunc_page(addr, PAGE_MASK);
++	src_end = vm_map_round_page(src_start + size, PAGE_MASK);
+ 
+ 	/*
+ 	 *	Initialize map_header.
+@@ -11216,6 +11383,8 @@ vm_map_remap(
+ 	vm_map_entry_t		insp_entry = VM_MAP_ENTRY_NULL;
+ 	vm_map_entry_t		new_entry;
+ 	struct vm_map_header	map_header;
++	vm_map_size_t		map_size;
++	int			pgmask;
+ 
+ 	if (target_map == VM_MAP_NULL)
+ 		return KERN_INVALID_ARGUMENT;
+@@ -11231,7 +11400,16 @@ vm_map_remap(
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
+-	size = vm_map_round_page(size);
++	/*
++	 * In pages of the map that has the smaller ones; the target gets
++	 * whole pages of its own.
++	 */
++	pgmask = VM_MAP_PAGE_MASK(src_map) & VM_MAP_PAGE_MASK(target_map);
++	memory_address = vm_map_trunc_page(memory_address, pgmask);
++	size = vm_map_round_page(size, pgmask);
++	map_size = vm_map_round_page(size, VM_MAP_PAGE_MASK(target_map));
++	if (flags & VM_FLAGS_ANYWHERE)
++		mask |= VM_MAP_PAGE_MASK(target_map);
+ 
+ 	result = vm_map_remap_extract(src_map, memory_address,
+ 				      size, copy, &map_header,
+@@ -11249,9 +11427,9 @@ vm_map_remap(
+ 	 * Allocate/check a range of free virtual address
+ 	 * space for the target
+ 	 */
+-	*address = vm_map_trunc_page(*address);
++	*address = vm_map_trunc_page(*address, VM_MAP_PAGE_MASK(target_map));
+ 	vm_map_lock(target_map);
+-	result = vm_map_remap_range_allocate(target_map, address, size,
++	result = vm_map_remap_range_allocate(target_map, address, map_size,
+ 					     mask, flags, &insp_entry);
+ 
+ 	for (entry = map_header.links.next;
+@@ -11277,6 +11455,8 @@ vm_map_remap(
+ 	if (result == KERN_SUCCESS) {
+ 		target_map->size += size;
+ 		SAVE_HINT_MAP_WRITE(target_map, insp_entry);
++		if (map_size != size)
++			vm_map_pad_page(target_map, insp_entry);
+ 	}
+ 	vm_map_unlock(target_map);
+ 
+@@ -11748,20 +11928,28 @@ vm_map_page_query_internal(
+ 	kern_return_t			kr;
+ 	vm_page_info_basic_data_t	info;
+ 	mach_msg_type_number_t		count;
+-
+-	count = VM_PAGE_INFO_BASIC_COUNT;
+-	kr = vm_map_page_info(target_map,
+-			      offset,
+-			      VM_PAGE_INFO_BASIC,
+-			      (vm_page_info_t) &info,
+-			      &count);
+-	if (kr == KERN_SUCCESS) {
+-		*disposition = info.disposition;
+-		*ref_count = info.ref_count;
+-	} else {
+-		*disposition = 0;
+-		*ref_count = 0;
+-	}
++	vm_map_offset_t			end;
++
++	*disposition = 0;
++	*ref_count = 0;
++	end = offset + VM_MAP_PAGE_SIZE(target_map);
++	do {
++		count = VM_PAGE_INFO_BASIC_COUNT;
++		kr = vm_map_page_info(target_map,
++				      offset,
++				      VM_PAGE_INFO_BASIC,
++				      (vm_page_info_t) &info,
++				      &count);
++		if (kr != KERN_SUCCESS) {
++			*disposition = 0;
++			*ref_count = 0;
++			break;
++		}
++		*disposition |= info.disposition;
++		if (info.ref_count > *ref_count)
++			*ref_count = info.ref_count;
++		offset += PAGE_SIZE;
++	} while (offset < end);
+ 
+ 	return kr;
+ }
+@@ -11803,7 +11991,7 @@ vm_map_page_info(
+ 	depth = 0;
+ 
+ 	retval = KERN_SUCCESS;
+-	offset = vm_map_trunc_page(offset);
++	offset = vm_map_trunc_page(offset, PAGE_MASK);
+ 
+ 	vm_map_lock_read(map);
+ 
+@@ -12044,8 +12232,8 @@ vm_map_msync(
+ 	/*
+ 	 * align address and size on page boundaries
+ 	 */
+-	size = vm_map_round_page(address + size) - vm_map_trunc_page(address);
+-	address = vm_map_trunc_page(address);
++	size = vm_map_round_page(address + size, VM_MAP_PAGE_MASK(map)) - vm_map_trunc_page(address, VM_MAP_PAGE_MASK(map));
++	address = vm_map_trunc_page(address, VM_MAP_PAGE_MASK(map));
+ 
+         if (map == VM_MAP_NULL)
+                 return(KERN_INVALID_TASK);
+@@ -12062,7 +12250,7 @@ vm_map_msync(
+ 
+ 		vm_map_lock(map);
+ 		if (!vm_map_lookup_entry(map,
+-					 vm_map_trunc_page(address), &entry)) {
++					 vm_map_trunc_page(address, VM_MAP_PAGE_MASK(map)), &entry)) {
+ 
+ 			vm_map_size_t	skip;
+ 
+@@ -12583,7 +12771,7 @@ vm_map_raise_min_offset(
+ {
+ 	vm_map_entry_t	first_entry;
+ 
+-	new_min_offset = vm_map_round_page(new_min_offset);
++	new_min_offset = vm_map_round_page(new_min_offset, VM_MAP_PAGE_MASK(map));
+ 
+ 	vm_map_lock(map);
+ 
+@@ -12729,3 +12917,71 @@ kern_return_t vm_map_sign(vm_map_t map,
+ 	return KERN_SUCCESS;
+ }
+ #endif
++
++/*
++ *	The size of a map's pages, as in xnu-2422.1.72.
++ */
++int
++vm_map_page_shift(
++	vm_map_t map)
++{
++	return VM_MAP_PAGE_SHIFT(map);
++}
++
++int
++vm_map_page_size(
++	vm_map_t map)
++{
++	return VM_MAP_PAGE_SIZE(map);
++}
++
++int
++vm_map_page_mask(
++	vm_map_t map)
++{
++	return VM_MAP_PAGE_MASK(map);
++}
++
++/*
++ *	vm_map_set_page_shift:
++ *
++ *	Gives a map pages of another size, the kernel's or 16 KB.  A map that
++ *	has entries takes the larger page only when what is mapped fills whole
++ *	pages of that size; submaps and what stands in the last page of the
++ *	address space, the commpage, are left as they are.  A map in which
++ *	libraries of the shared region are in use does not take it.
++ */
++kern_return_t
++vm_map_set_page_shift(
++	vm_map_t  	map,
++	int		pageshift)
++{
++	vm_map_entry_t	entry;
++	vm_map_offset_t	mask, last;
++
++	if (pageshift != PAGE_SHIFT && pageshift != SIXTEENK_PAGE_SHIFT)
++		return KERN_INVALID_ARGUMENT;
++
++	mask = (1 << pageshift) - 1;
++	vm_map_lock(map);
++	last = vm_map_trunc_page(map->max_offset, mask);
++	for (entry = vm_map_first_entry(map);
++	     entry != vm_map_to_entry(map) && pageshift != PAGE_SHIFT;
++	     entry = entry->vme_next) {
++		if (entry->is_sub_map)
++			continue;
++		if (entry->alias == VM_MEMORY_SHARED_PMAP ||
++		    (!VM_MAP_PAGE_ALIGNED(entry->vme_start, mask) &&
++		     entry->vme_prev->vme_end != entry->vme_start) ||
++		    (!VM_MAP_PAGE_ALIGNED(entry->vme_end, mask) &&
++		     entry->vme_next->vme_start != entry->vme_end &&
++		     entry->vme_end < last)) {
++			vm_map_unlock(map);
++			return KERN_FAILURE;
++		}
++	}
++	map->hdr.page_shift = pageshift;
++	vm_map_unlock(map);
++
++	return KERN_SUCCESS;
++}
+diff --git a/osfmk/vm/vm_map.h b/osfmk/vm/vm_map.h
+index dd39abb..f891e39 100644
+--- a/osfmk/vm/vm_map.h
++++ b/osfmk/vm/vm_map.h
+@@ -263,8 +263,13 @@ struct vm_map_header {
+ 	int			nentries;	/* Number of entries */
+ 	boolean_t		entries_pageable;
+ 						/* are map entries pageable? */
++	int			page_shift;	/* page shift */
+ };
+ 
++#define VM_MAP_HDR_PAGE_SHIFT(hdr) ((hdr)->page_shift)
++#define VM_MAP_HDR_PAGE_SIZE(hdr) (1 << VM_MAP_HDR_PAGE_SHIFT((hdr)))
++#define VM_MAP_HDR_PAGE_MASK(hdr) (VM_MAP_HDR_PAGE_SIZE((hdr)) - 1)
++
+ /*
+  *	Type:		vm_map_t [exported; contents invisible]
+  *
+@@ -394,6 +399,9 @@ struct vm_map_copy {
+ #define cpy_kdata		c_u.c_k.kdata
+ #define cpy_kalloc_size		c_u.c_k.kalloc_size
+ 
++#define VM_MAP_COPY_PAGE_SHIFT(copy) ((copy)->cpy_hdr.page_shift)
++#define VM_MAP_COPY_PAGE_SIZE(copy) (1 << VM_MAP_COPY_PAGE_SHIFT((copy)))
++#define VM_MAP_COPY_PAGE_MASK(copy) (VM_MAP_COPY_PAGE_SIZE((copy)) - 1)
+ 
+ /*
+  *	Useful macros for entry list copy objects
+@@ -964,6 +972,19 @@ extern void vm_map_switch_protect(
+ 				vm_map_t		map, 
+ 				boolean_t		val);
+ 
++/*
++ * The size of a map's pages: PAGE_SIZE, or a larger one that is made of
++ * several of the kernel's.  As in xnu-2422.1.72.
++ */
++extern int 		vm_map_page_shift(
++				vm_map_t 		map);
++
++extern int		vm_map_page_mask(
++				vm_map_t 		map);
++
++extern int		vm_map_page_size(
++				vm_map_t 		map);
++
+ #ifdef XNU_KERNEL_PRIVATE
+ extern kern_return_t vm_map_page_info(
+ 	vm_map_t		map,
+@@ -994,13 +1015,41 @@ extern kern_return_t vm_map_page_info(
+ 		vm_map_copyin_common(src_map, src_addr, len, src_destroy, \
+ 					FALSE, copy_result, TRUE)
+ 
++/*
++ * A map's own page.  The entries of a map with pages larger than the
++ * kernel's begin and end at such pages; faults, objects and the pmap go by
++ * the kernel's.
++ */
++#define VM_MAP_PAGE_SHIFT(map) ((map) ? (map)->hdr.page_shift : PAGE_SHIFT)
++#define VM_MAP_PAGE_SIZE(map) (1 << VM_MAP_PAGE_SHIFT((map)))
++#define VM_MAP_PAGE_MASK(map) (VM_MAP_PAGE_SIZE((map)) - 1)
++#define VM_MAP_PAGE_ALIGNED(x,pgmask) (((x) & (pgmask)) == 0)
++
++/*
++ * A number of the kernel's pages, told to a program in pages of its own map
++ */
++#define VM_MAP_PAGES_TOLD(n) \
++	(((n) + (VM_MAP_PAGE_SIZE(current_map()) >> PAGE_SHIFT) - 1) >> \
++	 (VM_MAP_PAGE_SHIFT(current_map()) - PAGE_SHIFT))
++
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
++#ifdef XNU_KERNEL_PRIVATE
++extern kern_return_t vm_map_set_page_shift(vm_map_t map, int pageshift);
++#endif /* XNU_KERNEL_PRIVATE */
++
+ /*
+- * Macros for rounding and truncation of vm_map offsets and sizes
++ * Macros for rounding and truncation of vm_map offsets and sizes,
++ * to the page of "pgmask": VM_MAP_PAGE_MASK(map) or vm_map_page_mask(map).
++ * Extensions have the form of 10.5 and 10.6, by the kernel's page.
+  */
++#ifdef XNU_KERNEL_PRIVATE
++#define vm_map_round_page(x,pgmask) (((vm_map_offset_t)(x) + (pgmask)) & ~((signed)(pgmask)))
++#define vm_map_trunc_page(x,pgmask) ((vm_map_offset_t)(x) & ~((signed)(pgmask)))
++#else
+ #define vm_map_round_page(x) (((vm_map_offset_t)(x) + PAGE_MASK) & ~((signed)PAGE_MASK))
+ #define vm_map_trunc_page(x) ((vm_map_offset_t)(x) & ~((signed)PAGE_MASK))	
++#endif /* XNU_KERNEL_PRIVATE */
+ 
+ /*
+  * Flags for vm_map_remove() and vm_map_delete()
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 7d9b394..9a9dd58 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -4392,8 +4392,8 @@ process_upl_to_remove:
+ 			upl_unlock(upl);
+ 		
+ 			vm_map_remove(map,
+-				vm_map_trunc_page(addr),
+-				vm_map_round_page(addr + size),
++				vm_map_trunc_page(addr, PAGE_MASK),
++				vm_map_round_page(addr + size, PAGE_MASK),
+ 				VM_MAP_NO_FLAGS);
+ 		
+ 			return KERN_SUCCESS;
+@@ -6336,7 +6336,7 @@ vm_paging_map_object(
+ 	}
+ 
+ 	object_offset = vm_object_trunc_page(offset);
+-	map_size = vm_map_round_page(*size);
++	map_size = vm_map_round_page(*size, PAGE_MASK);
+ 
+ 	/*
+ 	 * Try and map the required range of the object
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 05fa656..4fc3066 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -934,7 +934,7 @@ vm_shared_region_map_file(
+ 			 * We have to create the VM object now, so that it
+ 			 * can be mapped "copy-on-write".
+ 			 */
+-			obj_size = vm_map_round_page(mappings[i].sfm_size);
++			obj_size = vm_map_round_page(mappings[i].sfm_size, PAGE_MASK);
+ 			object = vm_object_allocate(obj_size);
+ 			if (object == VM_OBJECT_NULL) {
+ 				kr = KERN_RESOURCE_SHORTAGE;
+@@ -942,7 +942,7 @@ vm_shared_region_map_file(
+ 				kr = vm_map_enter(
+ 					sr_map,
+ 					&target_address,
+-					vm_map_round_page(mappings[i].sfm_size),
++					vm_map_round_page(mappings[i].sfm_size, PAGE_MASK),
+ 					0,
+ 					VM_FLAGS_FIXED | VM_FLAGS_ALREADY,
+ 					object,
+@@ -957,7 +957,7 @@ vm_shared_region_map_file(
+ 			kr = vm_map_enter_mem_object(
+ 				sr_map,
+ 				&target_address,
+-				vm_map_round_page(mappings[i].sfm_size),
++				vm_map_round_page(mappings[i].sfm_size, PAGE_MASK),
+ 				0,
+ 				VM_FLAGS_FIXED | VM_FLAGS_ALREADY,
+ 				map_port,
+diff --git a/osfmk/vm/vm_user.c b/osfmk/vm/vm_user.c
+index 1b8459f..f958eb6 100644
+--- a/osfmk/vm/vm_user.c
++++ b/osfmk/vm/vm_user.c
+@@ -166,8 +166,8 @@ mach_vm_allocate(
+ 		if (map_addr == 0)
+ 			map_addr += PAGE_SIZE;
+ 	} else
+-		map_addr = vm_map_trunc_page(*addr);
+-	map_size = vm_map_round_page(size);
++		map_addr = vm_map_trunc_page(*addr, VM_MAP_PAGE_MASK(map));
++	map_size = vm_map_round_page(size, VM_MAP_PAGE_MASK(map));
+ 	if (map_size == 0) {
+ 	  return(KERN_INVALID_ARGUMENT);
+ 	}
+@@ -233,8 +233,8 @@ vm_allocate(
+ 		if (map_addr == 0)
+ 			map_addr += PAGE_SIZE;
+ 	} else
+-		map_addr = vm_map_trunc_page(*addr);
+-	map_size = vm_map_round_page(size);
++		map_addr = vm_map_trunc_page(*addr, VM_MAP_PAGE_MASK(map));
++	map_size = vm_map_round_page(size, VM_MAP_PAGE_MASK(map));
+ 	if (map_size == 0) {
+ 	  return(KERN_INVALID_ARGUMENT);
+ 	}
+@@ -273,8 +273,8 @@ mach_vm_deallocate(
+ 	if (size == (mach_vm_offset_t) 0)
+ 		return(KERN_SUCCESS);
+ 
+-	return(vm_map_remove(map, vm_map_trunc_page(start),
+-			     vm_map_round_page(start+size), VM_MAP_NO_FLAGS));
++	return(vm_map_remove(map, vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++			     vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)), VM_MAP_NO_FLAGS));
+ }
+ 
+ /*
+@@ -295,8 +295,8 @@ vm_deallocate(
+ 	if (size == (vm_offset_t) 0)
+ 		return(KERN_SUCCESS);
+ 
+-	return(vm_map_remove(map, vm_map_trunc_page(start),
+-			     vm_map_round_page(start+size), VM_MAP_NO_FLAGS));
++	return(vm_map_remove(map, vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++			     vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)), VM_MAP_NO_FLAGS));
+ }
+ 
+ /*
+@@ -319,8 +319,8 @@ mach_vm_inherit(
+ 		return KERN_SUCCESS;
+ 
+ 	return(vm_map_inherit(map,
+-			      vm_map_trunc_page(start),
+-			      vm_map_round_page(start+size),
++			      vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++			      vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)),
+ 			      new_inheritance));
+ }
+ 
+@@ -344,8 +344,8 @@ vm_inherit(
+ 		return KERN_SUCCESS;
+ 
+ 	return(vm_map_inherit(map,
+-			      vm_map_trunc_page(start),
+-			      vm_map_round_page(start+size),
++			      vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++			      vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)),
+ 			      new_inheritance));
+ }
+ 
+@@ -371,8 +371,8 @@ mach_vm_protect(
+ 		return KERN_SUCCESS;
+ 
+ 	return(vm_map_protect(map,
+-			      vm_map_trunc_page(start),
+-			      vm_map_round_page(start+size),
++			      vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++			      vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)),
+ 			      new_protection,
+ 			      set_maximum));
+ }
+@@ -400,8 +400,8 @@ vm_protect(
+ 		return KERN_SUCCESS;
+ 
+ 	return(vm_map_protect(map,
+-			      vm_map_trunc_page(start),
+-			      vm_map_round_page(start+size),
++			      vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++			      vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)),
+ 			      new_protection,
+ 			      set_maximum));
+ }
+@@ -426,8 +426,8 @@ mach_vm_machine_attribute(
+ 		return KERN_SUCCESS;
+ 
+ 	return vm_map_machine_attribute(map, 
+-				vm_map_trunc_page(addr),
+-				vm_map_round_page(addr+size),
++				vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(map)),
++				vm_map_round_page(addr+size, VM_MAP_PAGE_MASK(map)),
+ 				attribute,
+ 				value);
+ }
+@@ -453,8 +453,8 @@ vm_machine_attribute(
+ 		return KERN_SUCCESS;
+ 
+ 	return vm_map_machine_attribute(map, 
+-				vm_map_trunc_page(addr),
+-				vm_map_round_page(addr+size),
++				vm_map_trunc_page(addr, VM_MAP_PAGE_MASK(map)),
++				vm_map_round_page(addr+size, VM_MAP_PAGE_MASK(map)),
+ 				attribute,
+ 				value);
+ }
+@@ -1099,11 +1099,11 @@ mach_vm_wire(
+ 		return KERN_INVALID_ARGUMENT;
+ 
+ 	if (access != VM_PROT_NONE) {
+-		rc = vm_map_wire(map, vm_map_trunc_page(start),
+-				 vm_map_round_page(start+size), access, TRUE);
++		rc = vm_map_wire(map, vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++				 vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)), access, TRUE);
+ 	} else {
+-		rc = vm_map_unwire(map, vm_map_trunc_page(start),
+-				   vm_map_round_page(start+size), TRUE);
++		rc = vm_map_unwire(map, vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++				   vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)), TRUE);
+ 	}
+ 	return rc;
+ }
+@@ -1140,11 +1140,11 @@ vm_wire(
+ 	if (size == 0) {
+ 		rc = KERN_SUCCESS;
+ 	} else if (access != VM_PROT_NONE) {
+-		rc = vm_map_wire(map, vm_map_trunc_page(start),
+-				 vm_map_round_page(start+size), access, TRUE);
++		rc = vm_map_wire(map, vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++				 vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)), access, TRUE);
+ 	} else {
+-		rc = vm_map_unwire(map, vm_map_trunc_page(start),
+-				   vm_map_round_page(start+size), TRUE);
++		rc = vm_map_unwire(map, vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)),
++				   vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)), TRUE);
+ 	}
+ 	return rc;
+ }
+@@ -1267,8 +1267,8 @@ mach_vm_behavior_set(
+ 	if (size == 0)
+ 		return KERN_SUCCESS;
+ 
+-	return(vm_map_behavior_set(map, vm_map_trunc_page(start), 
+-				   vm_map_round_page(start+size), new_behavior));
++	return(vm_map_behavior_set(map, vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)), 
++				   vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)), new_behavior));
+ }
+ 
+ /*
+@@ -1297,8 +1297,8 @@ vm_behavior_set(
+ 	if (size == 0)
+ 		return KERN_SUCCESS;
+ 
+-	return(vm_map_behavior_set(map, vm_map_trunc_page(start), 
+-				   vm_map_round_page(start+size), new_behavior));
++	return(vm_map_behavior_set(map, vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map)), 
++				   vm_map_round_page(start+size, VM_MAP_PAGE_MASK(map)), new_behavior));
+ }
+ 
+ /*
+@@ -1575,7 +1575,7 @@ mach_vm_purgable_control(
+ 		return KERN_INVALID_ARGUMENT;
+ 
+ 	return vm_map_purgable_control(map,
+-				       vm_map_trunc_page(address),
++				       vm_map_trunc_page(address, VM_MAP_PAGE_MASK(map)),
+ 				       control,
+ 				       state);
+ }
+@@ -1591,7 +1591,7 @@ vm_purgable_control(
+ 		return KERN_INVALID_ARGUMENT;
+ 
+ 	return vm_map_purgable_control(map,
+-				       vm_map_trunc_page(address),
++				       vm_map_trunc_page(address, VM_MAP_PAGE_MASK(map)),
+ 				       control,
+ 				       state);
+ }
+@@ -1657,7 +1657,7 @@ mach_vm_page_query(
+ 		return KERN_INVALID_ARGUMENT;
+ 
+ 	return vm_map_page_query_internal(map,
+-					  vm_map_trunc_page(offset),
++					  vm_map_trunc_page(offset, VM_MAP_PAGE_MASK(map)),
+ 					  disposition, ref_count);
+ }
+ 
+@@ -1672,7 +1672,7 @@ vm_map_page_query(
+ 		return KERN_INVALID_ARGUMENT;
+ 
+ 	return vm_map_page_query_internal(map,
+-					  vm_map_trunc_page(offset),
++					  vm_map_trunc_page(offset, VM_MAP_PAGE_MASK(map)),
+ 					  disposition, ref_count);
+ }
+ 
+@@ -1831,8 +1831,8 @@ mach_make_memory_entry_64(
+ 	user_handle = IP_NULL;
+ 	user_entry = NULL;
+ 
+-	map_offset = vm_map_trunc_page(offset);
+-	map_size = vm_map_round_page(*size);
++	map_offset = vm_map_trunc_page(offset, VM_MAP_PAGE_MASK(target_map));
++	map_size = vm_map_round_page(*size, VM_MAP_PAGE_MASK(target_map));
+ 
+ 	if (permission & MAP_MEM_ONLY) {
+ 		boolean_t		parent_is_object;
+@@ -2986,7 +2986,7 @@ kernel_upl_abort(
+ 
+ kern_return_t
+ vm_region_object_create(
+-	__unused vm_map_t	target_map,
++	vm_map_t		target_map,
+ 	vm_size_t		size,
+ 	ipc_port_t		*object_handle)
+ {
+@@ -3003,7 +3003,8 @@ vm_region_object_create(
+ 	/* Create a named object based on a submap of specified size */
+ 
+ 	new_map = vm_map_create(PMAP_NULL, VM_MAP_MIN_ADDRESS,
+-				vm_map_round_page(size), TRUE);
++				vm_map_round_page(size, VM_MAP_PAGE_MASK(target_map)), TRUE);
++	vm_map_set_page_shift(new_map, VM_MAP_PAGE_SHIFT(target_map));
+ 
+ 	user_entry->backing.map = new_map;
+ 	user_entry->internal = TRUE;
+@@ -3033,7 +3034,7 @@ vm_map_get_phys_page(
+ 	vm_map_entry_t		entry;
+ 	ppnum_t			phys_page = 0;
+ 
+-	map_offset = vm_map_trunc_page(addr);
++	map_offset = vm_map_trunc_page(addr, PAGE_MASK);
+ 
+ 	vm_map_lock(map);
+ 	while (vm_map_lookup_entry(map, map_offset, &entry)) {
