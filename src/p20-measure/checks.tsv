@@ -1,0 +1,12 @@
+# What src/p7-first/first.sh --checks runs at the shell of the measuring memory disk (src/p20-measure/disk.sh): name, seconds it may take, what its
+# answer has to hold, the command; tabs between the four. Each line of the answer is explained at the head of programs/measure.c. In parts, so that
+# a test that stands still leaves the others' tables.
+calls	120	status 0	/usr/local/bin/measure null
+faults	120	status 0	/usr/local/bin/measure fault
+maps	120	status 0	/usr/local/bin/measure share map protect
+forks	120	status 0	/usr/local/bin/measure fork
+pipes	180	status 0	/usr/local/bin/measure pass pipes
+remap	120	status 0	/usr/local/bin/measure "remap 1" "remap 20"
+remap 60	120	status 0	/usr/local/bin/measure "remap 60"
+remap 120	120	status 0	/usr/local/bin/measure "remap 120"
+old contents	120	no old contents\nstatus 0	/usr/local/bin/remap 1000 60

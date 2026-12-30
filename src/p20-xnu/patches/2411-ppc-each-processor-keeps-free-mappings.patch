@@ -1,0 +1,307 @@
+Each processor keeps up to 62 free mappings of its own. Every page that is mapped or unmapped took the one lock of all free mappings;
+now one in 31 does. The blocks with free entries are linked both ways, since a block that became empty was looked for through the whole
+list with that lock held; and a large mapping is looked for in 16 blocks, after which a small one does, as it did before when none was found.
+
+--- a/osfmk/ppc/mappings.c
++++ b/osfmk/ppc/mappings.c
+@@ -64,6 +64,7 @@
+ #include <ppc/new_screen.h>
+ #include <ppc/Firmware.h>
+ #include <ppc/mappings.h>
++#include <ppc/machine_host.h>
+ #include <ddb/db_output.h>
+ 
+ #include <console/video_console.h>		/* (TEST/DEBUG) */
+@@ -883,10 +884,89 @@ void mapping_adjust(void) {										/* Adjust free ma
+  *		If this release fills a block and we are above the threshold, we release the block
+  */
+ 
+-void mapping_free(struct mapping *mp) {							/* Release a mapping */
++/*
++ *		Each processor keeps some free mappings of the basic size.  Taking one and giving one back needs no lock then, and
++ *		mapCtl.mapclock, which all processors share, is taken once for MAPKEPT / 2 of them.  A mapping that is kept counts as in use,
++ *		and its bit in the block stays off.  Large ones, one in 256, go the long way.
++ *
++ *		A processor's own list is used with interruptions off, as mapCtl.mapclock is.
++ */
+ 
+-	mappingblok_t	*mb, *mbn;
+-	spl_t			s;
++#define MAPKEPT 62
++
++struct mapkept {
++	unsigned int	count;
++	unsigned int	unused;
++	mapping_t		*free[MAPKEPT];
++	uint64_t		pad;								/* 512 bytes: no line belongs to two processors */
++};
++
++static struct mapkept *mapping_kept;					/* By the processor's number; NULL until there is memory for it */
++
++void
++mapping_keep(void)
++{
++	size_t				size = host_cpus() * sizeof(struct mapkept);
++	struct mapkept		*kept = (struct mapkept *)host_memory(size + 128);
++
++	if (kept == NULL)
++		return;
++	kept = (struct mapkept *)(((uintptr_t)kept + 127) & ~(uintptr_t)127);
++	bzero((void *)kept, size);
++	__asm__ volatile("sync");
++	mapping_kept = kept;
++}
++
++/* The first block of the list has given its last entry and leaves the list.  mapCtl.mapclock is held */
++static void
++mapping_first_full(mappingblok_t *mb)
++{
++	mapCtl.mapcnext = mb->nextblok;
++	if (mapCtl.mapcnext)
++		mapCtl.mapcnext->prevblok = NULL;
++	else
++		mapCtl.mapclast = NULL;
++}
++
++/* A block with free entries becomes the first of the list.  mapCtl.mapclock is held */
++static void
++mapping_first(mappingblok_t *mb)
++{
++	mb->prevblok = NULL;
++	mb->nextblok = mapCtl.mapcnext;
++	if (mapCtl.mapcnext)
++		mapCtl.mapcnext->prevblok = mb;
++	else
++		mapCtl.mapclast = mb;
++	mapCtl.mapcnext = mb;
++}
++
++/* Fills up a processor's own list by half, as long as there are plenty.  mapCtl.mapclock is held */
++static void
++mapping_keep_more(struct mapkept *kept)
++{
++	while (kept->count < MAPKEPT / 2 && mapCtl.mapcnext && mapCtl.mapcfree > MAPPERBLOK * 4) {
++		mappingblok_t	*mb = mapCtl.mapcnext;
++		int				mindx = mapalc1(mb);
++
++		if (mindx == 0)
++			panic("mapping_keep_more - empty mapping block detected at %p\n", mb);
++		if (mindx < 0) {
++			mindx = -mindx;
++			mapping_first_full(mb);
++		}
++		mapCtl.mapcfree--;
++		mapCtl.mapcinuse++;
++		kept->free[kept->count] = &((mapping_t *)mb)[mindx];
++		kept->free[kept->count++]->mpFlags = mpBasicLists;	/* Of the basic size, should it go back unused */
++	}
++}
++
++/* Gives a mapping back to its block.  mapCtl.mapclock is held */
++static void
++mapping_free_locked(struct mapping *mp) {
++
++	mappingblok_t *mb;
+ 	unsigned int	full, mindx, lists;
+ 
+ 	mindx = ((uintptr_t)mp & (PAGE_SIZE - 1)) >> 6;			/* Get index to mapping */
+@@ -921,11 +1001,8 @@ void mapping_free(struct mapping *mp) {							/* Relea
+ #endif	
+ 	
+ 
+-	s = splhigh();												/* Don't bother from now on */
+-	if(!hw_lock_to((hw_lock_t)&mapCtl.mapclock, LockTimeOut)) {	/* Lock the control header */ 
+-		panic("mapping_free - timeout getting control lock\n");	/* Tell all and die */
+-	}
+ 	
++	
+ 	full = !(mb->mapblokfree[0] | mb->mapblokfree[1]);			/* See if full now */ 
+ 	mb->mapblokfree[mindx >> 5] |= (0x80000000 >> (mindx & 31));	/* Flip on the free bit */
+     if ( lists > mpBasicLists ) {								/* if big block, lite the 2nd bit too */
+@@ -936,10 +1013,8 @@ void mapping_free(struct mapping *mp) {							/* Relea
+     }
+ 	
+ 	if(full) {													/* If it was full before this: */
+-		mb->nextblok = mapCtl.mapcnext;							/* Move head of list to us */
+-		mapCtl.mapcnext = mb;									/* Chain us to the head of the list */
+-		if(!mapCtl.mapclast)
+-			mapCtl.mapclast = mb;
++		mapping_first(mb);										/* Chain us to the head of the list */
++	
+ 	}
+ 
+ 	mapCtl.mapcfree++;											/* Bump free count */
+@@ -950,23 +1025,14 @@ void mapping_free(struct mapping *mp) {							/* Relea
+ 	if(mapCtl.mapcfree > mapCtl.mapcmin) {						/* Should we consider releasing this? */
+ 		if(((mb->mapblokfree[0] | 0x80000000) & mb->mapblokfree[1]) == 0xFFFFFFFF) {	/* See if empty now */ 
+ 
+-			if(mapCtl.mapcnext == mb) {							/* Are we first on the list? */
+-				mapCtl.mapcnext = mb->nextblok;					/* Unchain us */
+-				if(!mapCtl.mapcnext) mapCtl.mapclast = NULL;	/* If last, remove last */
+-			}
+-			else {												/* We're not first */
+-				for(mbn = mapCtl.mapcnext; mbn != 0; mbn = mbn->nextblok) {	/* Search for our block */
+-					if(mbn->nextblok == mb) break;				/* Is the next one our's? */
+-				}
+-				if(!mbn) panic("mapping_free: attempt to release mapping block (%p) not on list\n", mp);
+-				mbn->nextblok = mb->nextblok;					/* Dequeue us */
+-				if(mapCtl.mapclast == mb) mapCtl.mapclast = mbn;	/* If last, make our predecessor last */
+-			}
++			if(mb->prevblok) mb->prevblok->nextblok = mb->nextblok;	/* Unchain us */
++			else mapCtl.mapcnext = mb->nextblok;
++			if(mb->nextblok) mb->nextblok->prevblok = mb->prevblok;
++			else mapCtl.mapclast = mb->prevblok;
+ 			
+ 			if(mb->mapblokflags & mbPerm) {						/* Is this permanently assigned? */
+-				mb->nextblok = mapCtl.mapcnext;					/* Move chain head to us */
+-				mapCtl.mapcnext = mb;							/* Chain us to the head */
+-				if(!mb->nextblok) mapCtl.mapclast = mb;	/* If last, make us so */
++				mapping_first(mb);								/* Chain us to the head */
++			
+ 			}
+ 			else {
+ 				mapCtl.mapcfree -= MAPPERBLOK;					/* Remove the block from the free count */
+@@ -982,13 +1048,41 @@ void mapping_free(struct mapping *mp) {							/* Relea
+ 			thread_call_enter(mapping_adjust_call);				/* Go toss some */
+ 		}
+ 	}
++	}
++
++void mapping_free(struct mapping *mp) {							/* Release a mapping */
++
++	unsigned int	lists = (mp->mpFlags & mpLists), i;
++	spl_t			s = splhigh();								/* Don't bother from now on */
++
++	if (mapping_kept && lists <= mpBasicLists && lists != 0) {
++		struct mapkept	*kept = &mapping_kept[cpu_number()];
++
++		if (kept->count == MAPKEPT) {							/* No room: the half that waits the longest goes back */
++			if(!hw_lock_to((hw_lock_t)&mapCtl.mapclock, LockTimeOut)) {
++				panic("mapping_free - timeout getting control lock\n");	/* Tell all and die */
++			}
++			for (i = 0; i < MAPKEPT / 2; i++)
++				mapping_free_locked(kept->free[i]);
++			hw_lock_unlock((hw_lock_t)&mapCtl.mapclock);
++			for (i = MAPKEPT / 2; i < MAPKEPT; i++)
++				kept->free[i - MAPKEPT / 2] = kept->free[i];
++			kept->count = MAPKEPT - MAPKEPT / 2;
++		}
++		kept->free[kept->count++] = mp;
++		splx(s);
++		return;
++	}
++	if(!hw_lock_to((hw_lock_t)&mapCtl.mapclock, LockTimeOut)) {	/* Lock the control header */ 
++		panic("mapping_free - timeout getting control lock\n");	/* Tell all and die */
++	}
++	mapping_free_locked(mp);
+ 	hw_lock_unlock((hw_lock_t)&mapCtl.mapclock);				/* Unlock our stuff */
+ 	splx(s);													/* Restore 'rupts */
+-
+-	return;														/* Bye, dude... */
+ }
+ 
+ 
++
+ /*
+  *		mapping_alloc(lists) - obtain a mapping from the free list 
+  *
+@@ -1019,9 +1113,19 @@ mapping_alloc(int lists) {								/* Obtain a mapping 
+ 	unsigned int	space, i;
+ 	addr64_t		va, nextva = 0;
+ 	boolean_t		found_mapping;
+-	boolean_t		do_rescan;
++	boolean_t			do_rescan;
++	struct mapkept		*kept = NULL;
+     
+ 	s = splhigh();												/* Don't bother from now on */
++	if (mapping_kept && !big) {
++		kept = &mapping_kept[cpu_number()];
++		if (kept->count) {										/* One of our own */
++			mp = kept->free[--kept->count];
++			splx(s);
++			mp->mpFlags = lists;
++			return mp;
++		}
++	}
+ 	if(!hw_lock_to((hw_lock_t)&mapCtl.mapclock, LockTimeOut)) {	/* Lock the control header */ 
+ 		panic("mapping_alloc - timeout getting control lock\n");	/* Tell all and die */
+ 	}
+@@ -1127,7 +1231,7 @@ rescued:
+         mapCtl.mapcbig++;										/* count attempts to allocate a big mapping */
+         mbn = NULL;												/* this will be prev ptr */
+         mindx = 0;
+-        while( mb ) {											/* loop over mapping blocks with free entries */
++        for (i = 0; mb && i < 16; i++) {						/* loop over some mapping blocks with free entries */
+             mindx = mapalc2(mb);								/* try for 2 consequtive free bits in this block */
+ 
+            if ( mindx )	break;									/* exit loop if we found them */
+@@ -1147,6 +1251,7 @@ rescued:
+                 if (mbn) {										/* if this wasn't the first block */
+                     mindx = -mindx;								/* make positive */
+                     mbn->nextblok = mb->nextblok;				/* unlink this one from the middle of block list */
++                    if (mb->nextblok) mb->nextblok->prevblok = mbn;
+                     if (mb ==  mapCtl.mapclast)	{				/* if we emptied last block */
+                         mapCtl.mapclast = mbn;					/* then prev block is now last */
+                     }
+@@ -1162,8 +1267,7 @@ rescued:
+ 	
+ 	if(mindx < 0) {												/* Did we just take the last one */
+ 		mindx = -mindx;											/* Make positive */
+-		mapCtl.mapcnext = mb->nextblok;							/* Remove us from the list */
+-		if(!mapCtl.mapcnext) mapCtl.mapclast = NULL;	/* Removed the last one */
++		mapping_first_full(mb);									/* Remove us from the list */
+ 	}
+ 	
+ 	mapCtl.mapcfree--;											/* Decrement free count */
+@@ -1171,6 +1275,9 @@ rescued:
+ 	
+ 	mapCtl.mapcallocc++;										/* Count total calls */
+ 
++	if (kept)
++		mapping_keep_more(kept);
++
+ /*
+  *	Note: in the following code, we will attempt to rescue blocks only one at a time.
+  *	Eventually, after a few more mapping_alloc calls, we will catch up.  If there are none
+@@ -1317,10 +1424,12 @@ void mapping_free_init(vm_offset_t mbl, int perm, bool
+ 		mapCtl.mapcfree += MAPPERBLOK;						/* Bump count */
+ 		
+ 		if(!mapCtl.mapcnext) {				/* First entry on list? */
+-			mapCtl.mapcnext = mapCtl.mapclast = mb;			/* Chain to us */
++			mapCtl.mapcnext = mapCtl.mapclast = mb;				/* Chain to us */
++			mb->prevblok = NULL;
+ 		}
+ 		else {												/* We are not the first */
+ 			mapCtl.mapclast->nextblok = mb;					/* Point the last to us */
++			mb->prevblok = mapCtl.mapclast;
+ 			mapCtl.mapclast = mb;							/* We are now last */
+ 		}
+ 	}
+--- a/osfmk/ppc/mappings.h
++++ b/osfmk/ppc/mappings.h
+@@ -329,6 +329,7 @@ typedef struct mappingblok {
+ 	unsigned int		mapblokflags;	/* Various flags */
+ #define mbPerm 0x80000000				/* Block is permanent */
+ 	struct mappingblok	*nextblok;		/* Pointer to the next mapping block */
++	struct mappingblok	*prevblok;		/* The one before in the list of blocks with free entries, NULL in the first */
+ } mappingblok_t;
+ 
+ #define mapRemChunk 128
+@@ -384,6 +385,7 @@ extern void 		mapping_free(struct mapping *mp);			/* R
+ extern void 		mapping_init(void);							/* Do initial stuff */
+ extern mapping_t    *mapping_alloc(int lists);					/* Obtain a mapping */
+ extern void 		mapping_free(struct mapping *mp);			/* Release a mapping */
++extern void		mapping_keep(void);							/* From now on each processor keeps some free mappings */
+ extern boolean_t 	mapping_tst_ref(ppnum_t pa);				/* Tests the reference bit of a physical page */
+ extern boolean_t 	mapping_tst_mod(ppnum_t pa);				/* Tests the change bit of a physical page */
+ extern void 		mapping_set_ref(ppnum_t pa);				/* Sets the reference bit of a physical page */
+--- a/osfmk/ppc/model_dep.c
++++ b/osfmk/ppc/model_dep.c
+@@ -466,6 +466,7 @@ machine_init(void)
+ /*	Note that we must initialize the stepper tables AFTER the clock is configured!!!!! */
+ 	if(pmsExperimental & 1) pmsCPUConf();	/* (EXPERIMENTAL) Initialize the stepper tables */
+ 	perfmon_init();
++	mapping_keep();
+ 	watch_prepare();
+ 	return;
+ 

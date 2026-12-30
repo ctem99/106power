@@ -1,0 +1,169 @@
+An idle processor looks for 50 microseconds for something to run before it naps (boot-arg idlepoll=<microseconds>, 0 for none).
+Who gives it a thread in that time sends no signal: two processes that pass a word to and fro through pipes wait for the interrupt
+controller and for the end of the nap at each word, and the signal is sent with the lock of a set of processors held. It looks at the lowest
+priority of its core.
+
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -145,6 +145,7 @@ processor_init(
+ 	run_queue_init(&processor->runq);
+ 
+ 	processor->state = PROCESSOR_OFF_LINE;
++	processor->polls = FALSE;
+ 	processor->active_thread = processor->next_thread = processor->idle_thread = THREAD_NULL;
+ 	processor->processor_set = pset;
+ 	processor->current_pri = MINPRI;
+--- a/osfmk/kern/processor.h
++++ b/osfmk/kern/processor.h
+@@ -137,6 +137,7 @@ struct processor {
+ 	queue_chain_t		processor_queue;/* idle/active queue link,
+ 										 * MUST remain the first element */
+ 	int					state;			/* See below */
++	volatile int		polls;			/* idle, and sees by itself what it gets: no signal is needed */
+ 	struct thread
+ 						*active_thread,	/* thread running on processor */
+ 						*next_thread,	/* next thread when dispatched */
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -217,6 +217,14 @@ int		sched_preempt_pri[NRQBM];
+ int8_t		sched_load_shifts[NRQS];
+ int		sched_preempt_pri[NRQBM];
+ 
++/* How long an idle processor looks for work before it saves power: processor_idle_poll() */
++#define DEFAULT_IDLE_POLL_US	50
++
++static uint64_t		sched_idle_poll;
++
++static void			processor_signal_idle(
++						processor_t			processor);
++
+ void
+ sched_init(void)
+ {
+@@ -241,12 +249,29 @@ sched_init(void)
+ 	ast_init();
+ }
+ 
++/*
++ *	A processor that was idle has something to run now, which was stored before.
++ */
++static void
++processor_signal_idle(
++	processor_t			processor)
++{
++	__sync_synchronize();
++	if (!processor->polls)
++		machine_signal_idle(processor);
++}
++
+ void
+ sched_timebase_init(void)
+ {
++	uint32_t	poll_us;
+ 	uint64_t	abstime;
+ 	uint32_t	shift;
+ 
++		if (!PE_parse_boot_argn("idlepoll", &poll_us, sizeof (poll_us)))
++		poll_us = DEFAULT_IDLE_POLL_US;
++	clock_interval_to_absolutetime_interval(poll_us, NSEC_PER_USEC, &sched_idle_poll);
++
+ 	/* standard timeslicing quantum */
+ 	clock_interval_to_absolutetime_interval(
+ 							std_quantum_us, NSEC_PER_USEC, &abstime);
+@@ -464,7 +489,7 @@ thread_unblock(
+ 			processor_t		processor = thread->last_processor;
+ 
+ 			if (processor != current_processor())
+-				machine_signal_idle(processor);
++				processor_signal_idle(processor);
+ 		}
+ 		result = TRUE;
+ 	}
+@@ -2178,7 +2203,7 @@ realtime_setrun(
+ 		pset_unlock(pset);
+ 
+ 		if (processor != current_processor())
+-			machine_signal_idle(processor);
++			processor_signal_idle(processor);
+ 		return;
+ 	}
+ 
+@@ -2269,7 +2294,7 @@ processor_setrun(
+ 		pset_unlock(pset);
+ 
+ 		if (processor != current_processor())
+-			machine_signal_idle(processor);
++			processor_signal_idle(processor);
+ 		return;
+ 	}
+ 
+@@ -3153,6 +3178,45 @@ steal_thread(
+ }
+ 
+ /*
++ *	An idle processor looks for a while for something to run before it goes into a power-saving mode, at the lowest
++ *	priority of its core: who gives it a thread then sends no signal, and the thread starts without the way out of
++ *	that mode.  Interruptions come in between.  The boot-arg idlepoll is the time in microseconds, 0 for none.
++ */
++#define PROCESSOR_HAS_NOTHING(processor, thread)	\
++	((processor)->next_thread == THREAD_NULL && (processor)->runq.count == 0 && rt_runq.count == 0 &&	\
++		((thread) == THREAD_NULL || (((thread)->state & (TH_WAIT|TH_SUSP)) == TH_WAIT && !(thread)->wake_active)))
++
++static void
++processor_idle_poll(
++	processor_t			processor,
++	thread_t			thread)
++{
++	uint64_t	end;
++	int			i;
++
++	if (sched_idle_poll == 0 || processor->state == PROCESSOR_INACTIVE || processor->state == PROCESSOR_SHUTDOWN)
++		return;
++	end = mach_absolute_time() + sched_idle_poll;
++	processor->polls = TRUE;
++	__sync_synchronize();
++	do {
++		cpu_poll_begin();
++		for (i = 0; i < 64; i++) {
++			if (!PROCESSOR_HAS_NOTHING(processor, thread))
++				break;
++			__asm__ volatile("" : : : "memory");
++		}
++		cpu_wait_end();
++		if (i < 64)
++			break;
++		spllo();
++		(void)splsched();
++	} while (mach_absolute_time() < end);
++	processor->polls = FALSE;
++	__sync_synchronize();					/* From here on a signal comes; what came before is seen by who called */
++}
++
++/*
+  *	This is the processor idle loop, which just looks for other threads
+  *	to execute.  Processor idle threads invoke this without supplying a
+  *	current thread to idle without an asserted wait state.
+@@ -3177,8 +3241,11 @@ processor_idle(
+ 									mach_absolute_time(), &PROCESSOR_DATA(processor, idle_state));
+ 	PROCESSOR_DATA(processor, current_state) = &PROCESSOR_DATA(processor, idle_state);
+ 
+-	while (processor->next_thread == THREAD_NULL && processor->runq.count == 0 && rt_runq.count == 0 &&
+-				(thread == THREAD_NULL || ((thread->state & (TH_WAIT|TH_SUSP)) == TH_WAIT && !thread->wake_active))) {
++		while (PROCESSOR_HAS_NOTHING(processor, thread)) {
++		processor_idle_poll(processor, thread);
++		if (!PROCESSOR_HAS_NOTHING(processor, thread))
++			break;
++
+ 		machine_idle();
+ 
+ 		(void)splsched();
+--- a/osfmk/ppc/machine_cpu.h
++++ b/osfmk/ppc/machine_cpu.h
+@@ -54,6 +54,7 @@ int32_t cpu_broadcast(uint32_t *, broadcastFunc, uintp
+  * A processor without threads takes both for no-ops.
+  */
+ #define cpu_wait_begin()	__asm__ volatile("or r1,r1,r1")
++#define cpu_poll_begin()	__asm__ volatile("or r31,r31,r31")	/* The lowest one (Power ISA 2.07B, Book II, 3.1) */
+ #define cpu_wait_end()		__asm__ volatile("or r2,r2,r2")
+ 
+ #endif /* _PPC_MACHINE_CPU_H_ */

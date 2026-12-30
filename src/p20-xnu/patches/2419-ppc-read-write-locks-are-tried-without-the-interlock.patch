@@ -1,0 +1,133 @@
+Who waits for a read-write lock tries to get it as hw_lock.s does, in one step on its word, and takes the interlock only before it sleeps.
+Each of the waiting threads took the interlock several times, and the threads that let the lock go, or get a share of it beside
+others, waited for that too.
+
+--- a/osfmk/ppc/locks_ppc.c
++++ b/osfmk/ppc/locks_ppc.c
+@@ -1010,6 +1010,83 @@ MACRO_END
+ 
+ 
+ /*
++ * The first word of a lock, as hw_lock.s changes it in one step: the count of the shares in its upper half, the flags below.
++ * What follows tries for a while to get a lock in the same way, without the interlock: that is one more thing all who wait would
++ * wait for, and who holds it holds up those that let the lock go.  The word is only read while it says no.
++ */
++#define RW_WORD(lck)		(*(volatile uint32_t *)(lck))
++#define RW_ILK				0x00000001U
++#define RW_WAITING			0x00000002U
++#define RW_WANT_UPGRADE		0x00000004U
++#define RW_WANT_EXCL		0x00000008U
++#define RW_PRIV_EXCL		0x00008000U
++#define RW_ONE_SHARE		0x00010000U
++#define RW_SHARES			0xFFFF0000U
++
++#define RW_NO_SHARE(word)	\
++	(((word) & (RW_WANT_EXCL | RW_WANT_UPGRADE)) != 0 && (((word) & RW_SHARES) == 0 || ((word) & RW_PRIV_EXCL) != 0))
++
++static boolean_t
++lck_rw_try_shared_for_a_while(
++	lck_rw_t	*lck)
++{
++	uint64_t	deadline = 0;
++	uint32_t	word;
++
++	for (;;) {
++		word = RW_WORD(lck);
++		if (!RW_NO_SHARE(word) && !(word & RW_ILK)) {
++			if (hw_compare_and_store(word, word + RW_ONE_SHARE, (volatile uint32_t *)lck))
++				return (TRUE);
++			continue;
++		}
++		if (deadline == 0) {
++			if ((deadline = lck_rw_deadline_for_spin(lck)) == 0)
++				return (FALSE);
++		} else if (mach_absolute_time() >= deadline)
++			return (FALSE);
++		cpu_wait_begin();
++		while ((RW_NO_SHARE(word = RW_WORD(lck)) || (word & RW_ILK)) && mach_absolute_time() < deadline)
++			continue;
++		cpu_wait_end();
++	}
++}
++
++/* Returns 0 when the lock is ours, 1 when it is said to be wanted for us and has shares yet, 2 when not even that */
++static int
++lck_rw_try_exclusive_for_a_while(
++	lck_rw_t	*lck)
++{
++	uint64_t	deadline = 0;
++	uint32_t	word;
++	int			wanted = 0;
++
++	for (;;) {
++		word = RW_WORD(lck);
++		if (wanted) {
++			if ((word & (RW_SHARES | RW_WANT_UPGRADE)) == 0) {
++				__asm__ volatile("isync" : : : "memory");
++				return (0);
++			}
++		} else if ((word & (RW_WANT_EXCL | RW_ILK)) == 0) {
++			if (hw_compare_and_store(word, word | RW_WANT_EXCL, (volatile uint32_t *)lck))
++				wanted = 1;
++			continue;
++		}
++		if (deadline == 0) {
++			if ((deadline = lck_rw_deadline_for_spin(lck)) == 0)
++				return (wanted? 1: 2);
++		} else if (mach_absolute_time() >= deadline)
++			return (wanted? 1: 2);
++		cpu_wait_begin();
++		while (((word = RW_WORD(lck)) & (wanted? (RW_SHARES | RW_WANT_UPGRADE): (RW_WANT_EXCL | RW_ILK))) != 0 &&
++				mach_absolute_time() < deadline)
++			continue;
++		cpu_wait_end();
++	}
++}
++
++/*
+  * The sleep of a thread that waits for a read-write lock; the measurement counts it by who wants the lock.
+  */
+ static wait_result_t
+@@ -1035,13 +1112,20 @@ lck_rw_lock_exclusive_gen(
+ lck_rw_lock_exclusive_gen(
+ 	lck_rw_t	*lck)
+ {
+-	wait_result_t	res;
++	wait_result_t	res = THREAD_AWAKENED;
++	int				tried;
+ #if	CONFIG_DTRACE
+ 	uint64_t wait_interval = 0;
+ 	int slept = 0;
+ 	int readers_at_sleep;
+ #endif
+ 
++	tried = lck_rw_try_exclusive_for_a_while(lck);
++	if (tried == 0) {
++		LOCKSTAT_RECORD(LS_LCK_RW_LOCK_EXCL_ACQUIRE, lck, 1);
++		return;
++	}
++
+ 	lck_rw_ilk_lock(lck);
+ #if	CONFIG_DTRACE
+ 	readers_at_sleep = lck->lck_rw_shared_cnt;
+@@ -1050,7 +1134,7 @@ lck_rw_lock_exclusive_gen(
+ 	/*
+ 	 *	Try to acquire the lck_rw_want_excl bit.
+ 	 */
+-	while (lck->lck_rw_want_excl) {
++	while (tried == 2 && lck->lck_rw_want_excl) {
+ 		KERNEL_DEBUG(MACHDBG_CODE(DBG_MACH_LOCKS, LCK_RW_LCK_EXCLUSIVE_CODE) | DBG_FUNC_START, (int)lck, 0, 0, 0, 0);
+ 
+ #if	CONFIG_DTRACE
+@@ -1202,6 +1286,11 @@ lck_rw_lock_shared_gen(
+ 	int slept = 0;
+ 	int readers_at_sleep;
+ #endif
++
++	if (lck_rw_try_shared_for_a_while(lck)) {
++		LOCKSTAT_RECORD(LS_LCK_RW_LOCK_SHARED_ACQUIRE, lck, 0);
++		return;
++	}
+ 
+ 	lck_rw_ilk_lock(lck);
+ #if	CONFIG_DTRACE

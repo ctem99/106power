@@ -1,0 +1,89 @@
+A thread that waits for the whole lock of an address space keeps others from getting a share of it.
+Who enters a mapping needs the lock alone, and there was no way to say so: while threads of one program fault, some always have a share, and 60 %
+of the kernel's time of 20 such threads on a machine with 160 was this wait, with 90,000 pages a second in place of the 226,000 of one thread.
+
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -8799,6 +8799,11 @@ mSSnotblk:	rlwinm	r11,r6,16,24,31				; Isolate just th
+ ;			an atomic operation.  If anyone else has a share, the operation fails.
+ ;			A conversion first drops the share and then takes an exclusive lock.
+ ;
++;			Bit 0 says that it is held exclusively, bit 1 that someone waits for that; the shares are counted below.  Nobody gets a share
++;			while bit 1 is on: when many threads fault in one address space there is always one that has a share, and who
++;			wants to enter a mapping would wait until all of them pause.  Who takes the lock exclusively turns bit 1 off,
++;			and the others that wait turn it on again.  So nobody may take a second share of a lock he has.
++;
+ ;			We will want to add a timeout to this eventually.
+ ;
+ ;			R3 is set to 0 for success, non-zero for failure
+@@ -8877,7 +8882,7 @@ sxlkXTry:	lwarx	r2,0,r3						; Get the lock word
+ #endif
+ 		
+ sxlkXTry:	lwarx	r2,0,r3						; Get the lock word
+-			mr.		r2,r2						; Is it locked?
++			rlwinm.	r2,r2,2,0,30				; Is it locked?  (All of it but bit 1, which is bit 31 now)
+ 			bne--	sxlkXWait					; Yes...
+ 			stwcx.	r0,0,r3						; Try to take it
+ 			bne--	sxlkXTry					; Collision, try again...
+@@ -8888,13 +8893,30 @@ sxlkXTry:	lwarx	r2,0,r3						; Get the lock word
+ 			
+ 			.align	5
+ 
+-sxlkXWait:	li		r2,lgKillResv				; Point to killing field
++sxlkXWait:	or		r1,r1,r1					; Wait at low priority
++
++sxlkXWant:	lwarx	r2,0,r3						; Get the lock word
++			rlwinm.	r0,r2,0,1,1					; Is it said already that someone waits for all of it?
++			oris	r2,r2,0x4000				; Say so
++			bne--	sxlkXWanted					; Yes...
++			stwcx.	r2,0,r3						; Try to say it
++			bne--	sxlkXWant					; Collision, try again...
++			
++sxlkXWanted:
++			li		r2,lgKillResv				; Point to killing field
+ 			stwcx.	r2,0,r2						; Kill reservation
+-			or		r1,r1,r1					; Wait at low priority
++			lis		r0,0x8000					; Get the locked lock image again
+ 			
+ sxlkXWaiu:	lwz		r2,0(r3)					; Get the lock again
+-			mr.		r2,r2						; Is it free yet?
++			cmplwi	cr0,r2,0					; Is it free, and someone else took bit 1 off?
++			beq--	sxlkXFree					; Yes...
++			andis.	r2,r2,0x4000				; Is bit 1 still on?
++			beq--	sxlkXWant					; No, one of us got the lock: say it again...
++			lwz		r2,0(r3)					; Get the lock again
++			rlwinm.	r2,r2,2,0,30				; Is it free yet?
+ 			bne--	sxlkXWaiu					; Hang around a bit more...
++			
++sxlkXFree:
+ 			or		r2,r2,r2					; Back to medium priority
+ 			b		sxlkXTry					; Yup...
+ 
+@@ -8905,7 +8927,7 @@ sxlkShared:	lwarx	r2,0,r3						; Get the lock word
+ 			.align	5
+ 			
+ sxlkShared:	lwarx	r2,0,r3						; Get the lock word
+-			rlwinm.	r0,r2,0,0,0					; Is it locked exclusively?
++			rlwinm.	r0,r2,0,0,1					; Is it locked exclusively, or about to be?
+ 			addi	r2,r2,1						; Up the share count
+ 			bne--	sxlkSWait					; Yes...
+ 			stwcx.	r2,0,r3						; Try to take it
+@@ -8922,7 +8944,7 @@ sxlkSWaiu:	lwz		r2,0(r3)					; Get the lock again
+ 			or		r1,r1,r1					; Wait at low priority
+ 
+ sxlkSWaiu:	lwz		r2,0(r3)					; Get the lock again
+-			rlwinm.	r0,r2,0,0,0					; Is it locked exclusively?
++			rlwinm.	r0,r2,0,0,1					; Is it still?
+ 			bne--	sxlkSWaiu					; Hang around a bit more...
+ 			or		r2,r2,r2					; Back to medium priority
+ 			b		sxlkShared					; Nope...
+@@ -8937,8 +8959,8 @@ sxlkUnTry:	lwarx	r2,0,r3						; Get the lock
+ 		
+ sxlkUnTry:	lwarx	r2,0,r3						; Get the lock
+ 			rlwinm.	r0,r2,0,0,0					; Do we hold it exclusively?
++			rlwinm	r0,r2,0,1,1					; Then only bit 1 stays, for who waits
+ 			subi	r2,r2,1						; Remove our share if we have one
+-			li		r0,0						; Clear this
+ 			bne--	sxlkUExclu					; We hold exclusive...
+ 			
+ 			stwcx.	r2,0,r3						; Try to lose our share
