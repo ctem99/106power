@@ -153,12 +153,12 @@ class Guard:
 
 
 class Console:
-    def __init__(self, command, folder):
-        self.command = command
+    def __init__(self, command, folder, name="console", clock=False):
+        self.command, self.clock = command, clock
         self.process, self.text, self.rest, self.count = None, "", b"", 0
         self.token = secrets.token_hex(2)
-        self.raw = open(os.path.join(folder, "console.raw"), "ab", buffering=0)
-        self.lines = open(os.path.join(folder, "console.txt"), "a", buffering=1)
+        self.raw = open(os.path.join(folder, f"{name}.raw"), "ab", buffering=0)
+        self.lines = open(os.path.join(folder, f"{name}.txt"), "a", buffering=1)
         self.began, self.part = time.monotonic(), ""
         self.opened = self.cuts = 0
 
@@ -186,10 +186,10 @@ class Console:
             self.process = None
 
     def note(self, text):
-        """console.txt: the text without control codes, each line with the seconds since the start."""
+        """console.txt: the text without control codes, each line with the seconds since the start, or with the time of day."""
         *whole, self.part = (self.part + text).split("\n")
         for line in whole:
-            print(f"{time.monotonic() - self.began:8.1f} {line}", file=self.lines)
+            print(f"{time.strftime('%m-%d %H:%M:%S') if self.clock else f'{time.monotonic() - self.began:8.1f}'} {line}", file=self.lines)
 
     def read(self, seconds):
         """Takes what comes in that time; False when nothing did. A line that ends is taken up again, at most every 5 s."""
@@ -396,6 +396,7 @@ class First:
         self.single = "-s" in o.words.split()
         self.where = "untouched"        # untouched, petitboot, on, off: what the end of the run rests on
         self.bad = []
+        self.runs = False               # our system is left running: its console goes on being recorded
 
     # --- to petitboot's shell
 
@@ -526,6 +527,8 @@ class First:
         if "soft lockup" in out:
             say(f"  petitboot's Linux had a processor caught: {re.search(r'soft lockup[^\n]*', out)[0]}; where: "
                 + (re.search(r"NIP \[[^\n]*", out) or ["not said"])[0])
+        storm = max(before.values(), default=0) > STORM
+        say("  the storm of a console's events " + ("WAS THERE before the serial port's menu was closed" if storm else "was not there"))
         if max(after.values(), default=0) > STORM:
             say("  THE STORM GOES ON: this kexec may hang")
 
@@ -778,6 +781,14 @@ class First:
                 self.console.type("\x03\x03\r")
                 self.console.run("true", 30 * self.o.slow)  # a shell that does not come back ends the checks
                 continue
+            if name == "fsck" and not code and "appears to be OK" in out and re.search("MODIFIED|REPAIRED", out) and "REBOOT" not in out:
+                # after a loss of power this is its way to say "repaired": the volume counts when a second look finds nothing to do
+                say("  fsck: THE VOLUME WAS REPAIRED (fsck-repaired.txt); it is looked at once more")
+                with open(os.path.join(folder, "fsck-repaired.txt"), "w") as f:
+                    print(f"$ {command}\n{out}\nstatus {code}", file=f)
+                code, out = self.console.run(command, int(seconds) * self.o.slow)
+                say("  fsck, the second look: " + ("nothing found, nothing changed" if not code and "appears to be OK" in out
+                                                   and not re.search("MODIFIED|REPAIRED", out) else "NOT CLEAN, the start stops here"))
             took = time.monotonic() - self.console.began_at
             out = "\n".join(line.rstrip() for line in out.split("\n"))
             with open(os.path.join(folder, re.sub(r"\W+", "-", name) + ".txt"), "w") as f:
@@ -889,9 +900,11 @@ class First:
             say("the system runs and stays" + ("" if self.single else ", it is to be shut down by itself")
                 + "; first.sh --only-off switches the machine off at once")
             self.guard.arm(False)
+            self.runs = True
             return True
         if self.where == "stays":
             say("the system runs on, however this ends: first.sh --end shuts it down; --only-off takes the power from it")
+            self.runs = True
             return True
         if self.where == "on" and hasattr(self, "from_here"):
             self.console.settle(3, 10)
@@ -920,20 +933,85 @@ class First:
         return False
 
 
+def recorder(path):
+    """(pid, record) of the recorder in the background, when there is one."""
+    try:
+        with open(path) as f:
+            pid, record = f.read().split("\n")[:2]
+        line = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))], capture_output=True, text=True).stdout
+    except (OSError, ValueError):
+        return None
+    return (int(pid), record) if "--watch" in line else None
+
+
+def take_over(path):
+    """There is one console session: the recorder of an earlier start gives it up before anything else is done."""
+    found = recorder(path)
+    if not found:
+        return
+    os.kill(found[0], signal.SIGTERM)
+    end = time.monotonic() + 40
+    while recorder(path) and time.monotonic() < end:
+        time.sleep(0.5)
+    if recorder(path):
+        os.kill(found[0], signal.SIGKILL)
+    say(f"the console was recorded until now: {found[1]}/after.txt")
+
+
+def watch(o):
+    """The recorder: the console of a system that stays, into after.raw and after.txt of its start's record, each line with the time of day. It opens a
+    session that was cut again, and ends when another first.py asks for the console, when the machine is off, or when the command that
+    reaches the service processor is gone (a rehearsal's end)."""
+    ends = []
+    for number in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
+        signal.signal(number, lambda *_: ends.append("the console is wanted elsewhere"))
+    with open(o.watch_file, "w") as f:
+        print(f"{os.getpid()}\n{o.record}", file=f)
+    subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    console, heard, off = Console(o.ipmi, o.record, "after", clock=True), time.monotonic(), 0
+    console.note("[the recorder begins]\n")
+    while not ends:
+        if console.read(2):
+            heard = time.monotonic()
+        if not os.path.exists(o.ipmi):
+            ends.append("the way to the service processor is gone")
+        elif time.monotonic() - heard > 60:
+            heard = time.monotonic()
+            code, words = ask(o.ipmi, "status")
+            off = off + 1 if code == 0 and "is off" in words else 0
+            if off > 1:
+                ends.append("the machine is off")
+    console.note(f"\n[the recorder ends: {ends[0]}]\n")
+    console.close()
+    if os.path.exists(o.ipmi):
+        ask(o.ipmi, "free")
+    for name in ("after.raw", "after.txt") if o.own else ():
+        if subprocess.run([o.ipmi, "--not-in", os.path.join(o.record, name)]).returncode:
+            os.remove(os.path.join(o.record, name))
+    os.remove(o.watch_file)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--watch-file", required=True)
     for name in ("ipmi", "serve", "www", "record", "machine", "checks", "words", "volumes"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--from", dest="source", default="")
     parser.add_argument("--shut-down", default="")
     parser.add_argument("--entry", default="")
     parser.add_argument("--after", default="")
-    for name in ("only-read", "read-all", "only-off", "stay", "end", "by-menu"):
+    for name in ("only-read", "read-all", "only-off", "stay", "end", "by-menu", "free", "watch", "own"):
         parser.add_argument(f"--{name}", action="store_true")
     parser.add_argument("--power-on", type=float, default=2700)
     parser.add_argument("--slow", type=float, default=1)
     o = parser.parse_args()
+    if o.watch:
+        return watch(o)
     say.report = open(os.path.join(o.record, "report.txt"), "a", buffering=1)
+    take_over(o.watch_file)
+    if o.free:
+        return 0
     if o.only_off:
         return 0 if switch_off(o.ipmi, o.slow) else 3
     for number in signal.SIGTERM, signal.SIGHUP:
@@ -966,6 +1044,11 @@ def main():
     finally:
         first.console.close()
         ask(o.ipmi, "free")
+        if first.runs or o.end and not went and "is on" in ask(o.ipmi, "status")[1]:
+            subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--watch", *(["--own"] if o.own else []), "--watch-file", o.watch_file, "--ipmi", o.ipmi,
+                              "--record", o.record, "--serve=", "--www=", "--machine=", "--checks=", "--words=", "--volumes="],
+                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(os.path.join(o.record, "after.err"), "w"))
+            say("the console goes on being recorded, in after.txt of this record, until --end, --only-off, --free or the next start")
     if first.bad:
         say(f"bad checks: {', '.join(first.bad)}")
     say("done, all as it is to be" if went and known and not first.bad else "not all as it is to be")

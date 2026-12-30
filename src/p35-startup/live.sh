@@ -34,8 +34,9 @@ fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/p35live.XXXXXX")
 far=/private/var/tmp/osxset.$$ sent=''
 guest() { ssh -F "$config" -o HostName="$address" -p "$port" -o ConnectTimeout=20 -o ServerAliveInterval=15 leopard "$@"; }
+# Only what was sent goes, each file by its name: nothing is ever removed with all that is in it, since a partition could be mounted there
 cleanup() {
-  [ -z "$sent" ] || guest "rm -rf $far" < /dev/null || true
+  [ -z "$sent" ] || guest "cd $far && rm -f beside.sh there.sh set/layer.elf set/startup set/args set/sums && { [ ! -d set ] || rmdir set; } && cd / && rmdir $far" < /dev/null || true
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -52,22 +53,24 @@ if [ -z "$disk" ]; then     # "root_device on /", as a system says that was star
 fi
 [ -b "${disk}s1" ] || { echo "live: the root is on no disk with a startup partition" >&2; exit 1; }
 ! /sbin/mount | grep -q "^${disk}s1 " || { echo "live: ${disk}s1 is mounted already" >&2; exit 1; }
-mkdir "$far/fat"
-/sbin/mount -t msdos -o "$how,nobrowse" "${disk}s1" "$far/fat"
+fat=/private/var/run/osxset          # root's own, apart from what was sent
+[ -d $fat ] || mkdir -m 700 $fat
+! /sbin/mount | grep -q " on $fat " || { echo "live: something is mounted on $fat" >&2; exit 1; }
+/sbin/mount_msdos -u 0 -g 0 -m 700 -o "$how,nobrowse" "${disk}s1" $fat
 away() {                    # Spotlight and the like look into a volume just mounted and hold it for a moment
   rc=$?
   cd /
   sync
   for n in 1 2 3 4 5 6 7 8 9 10; do
-    ! /sbin/umount "$far/fat" 2> /dev/null || { rmdir "$far/fat"; exit $rc; }
+    ! /sbin/umount $fat 2> /dev/null || { rmdir $fat; exit $rc; }
     sleep 1
   done
-  /sbin/umount -f "$far/fat" && rmdir "$far/fat" && exit $rc
+  /sbin/umount -f $fat && rmdir $fat && exit $rc
   echo "live: ${disk}s1 stays mounted" >&2
   exit 1
 }
 trap away EXIT
-cd "$far/fat"
+cd $fat
 [ -f kboot.conf ] || { echo "live: ${disk}s1 has no kboot.conf" >&2; exit 1; }
 "$@"
 EOF
@@ -78,7 +81,7 @@ there() {   # there rdonly|rw <command ...>
 mkdir "$tmp/new"
 cp "$here/beside.sh" "$tmp/there.sh" "$tmp/new/"
 sent=1
-COPYFILE_DISABLE=1 tar -C "$tmp/new" -cf - . | guest "rm -rf $far && mkdir -m 700 $far && tar -C $far -xf -" || fail "$2 takes no files over ssh"
+COPYFILE_DISABLE=1 tar -C "$tmp/new" -cf - . | guest "mkdir -m 700 $far && tar -C $far -xf -" || fail "$2 takes no files over ssh"
 
 running=$(guest 'sysctl -n kern.bootargs' < /dev/null | tr ' ' '\n' | sed -n 's/^osxset=//p')
 case $action in

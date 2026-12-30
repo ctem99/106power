@@ -17,6 +17,7 @@
 #   --shut-down <command> when the machine is on, this command of the Mac's shell is run first, e.g. "ssh root@<machine> poweroff", and the
 #                         system has 10 minutes to end. Without it a machine that is on is left alone unless petitboot shows. (The service
 #                         processor's own soft power-off does not reach a system under OPAL: skiboot 5.4.11 has it in hw/ipmi/ipmi-sel.c only)
+#   --free                only ends the recorder in the background, so that another program can have the console
 #   --stay                the system stays at its shell at the end, also when a check is bad or this command is ended by hand. One started without -s among its boot-args, a whole
 #                         system from a disk, always stays: it is to be shut down by itself, so that its disk is written out
 #   --put <address>       no start: puts kernel, drivers and layer as the next startup set onto the disk of the Mac OS X that runs at this address
@@ -59,6 +60,8 @@
 # The record: report.txt (what happened, with the verdicts), console.txt (the console with the seconds since the start), console.raw (as it
 # came), checks/ (each answer), machine/ (what the machine sent: device tree, PCI list, firmware's log and versions, ROM of a graphics
 # card; it may hold serial numbers and stays in runs/ and work/s822/, both ignored by git), sha256.txt, command.txt.
+# A system that stays goes on being recorded in the background, into after.txt and after.raw of its start's record, until --end, --only-off, --free or
+# the next start, which take the one console session over; another program that wants the console says --free first.
 # When petitboot's Linux does not come through to the firmware layer in 40 s the machine is switched off and started again, twice at most.
 # Exits 0 when the shell was reached, every check is good and the machine is off; 1 when not, the machine being off or in petitboot, as the
 # last lines say; 2 on usage or a missing file, the machine untouched; 3 when the machine's state is not known.
@@ -77,7 +80,7 @@ command=$(printf ' %q' "$0" "$@")
 while [ $# -gt 0 ]; do
   case $1 in
     --only-read | --read-all | --stay | --by-menu) pass+=("$1"); shift; continue ;;
-    --only-off | --end) off=1; pass+=("$1"); shift; continue ;;
+    --only-off | --end | --free) off=1; pass+=("$1"); shift; continue ;;
     --files | --from | --put | --entry | --set | --volumes | --root | --write | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow | --shut-down) [ $# -ge 2 ] || usage ;;
     *) usage ;;
   esac
@@ -185,8 +188,11 @@ if [ -z "$serve" ]; then
   serve=$(ipconfig getifaddr "$port") || fail "no address on $port, the port of the default route"
 fi
 
+# the recorder in the background is one for each service processor, whichever checkout started it
+watch=$main/work/p7/watch-s822
+[ -n "$own" ] || watch=$main/work/p7/watch-$(printf %s "$ipmi" | shasum | cut -c1-8)
 # A signal goes on to first.py, which brings the machine to its end state. This Mac does not fall asleep before that
-python3 -I "$here/first.py" --ipmi "$ipmi" --serve "$serve" --www "$www" --record "$record" --machine "$record/machine" \
+python3 -I "$here/first.py" --ipmi "$ipmi" ${own:+--own} --watch-file "$watch" --serve "$serve" --www "$www" --record "$record" --machine "$record/machine" \
   --checks "$checks" --words="$bootargs" --volumes "$volumes" --after "$after" ${pass[@]+"${pass[@]}"} &
 pid=$! rc=0
 trap 'kill -TERM $pid 2> /dev/null || true' INT TERM HUP
