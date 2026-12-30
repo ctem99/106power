@@ -54,7 +54,7 @@ kext() { # name, more folders of headers
   "$here/../../p2-kextbuild/kext.sh" -a ppc64 -K "$headers" -s "$source" -p "$tmp/$name.plist" -j 3 -I . "${include[@]}" -I "$pci" \
     -I "$hid" -o "$out" "${files[@]}"
 }
-files=(IOUSBFamily/Classes/*.cpp IOUSBUserClient/Classes/IOUSB{Interface,Device}UserClient.cpp)
+files=(IOUSBFamily/Classes/*.cpp IOUSBUserClient/Classes/IOUSB{InterfaceUserClient,InterfaceUserClientV3,DeviceUserClient}.cpp)
 kext IOUSBFamily
 files=(IOUSBUserClient/Classes/IOUSBUserClientInit.cpp)
 kext IOUSBUserClient

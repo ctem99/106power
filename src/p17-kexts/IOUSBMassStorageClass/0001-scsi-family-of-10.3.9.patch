@@ -1,0 +1,206 @@
+On IOSCSIArchitectureModelFamily-139.0.2, the SCSI family of Mac OS X 10.3.9, which this project builds because no later one is published:
+it keeps no work loop for its protocol drivers, has no trace points, leaves the power of a drive to its own commands, and does not wire
+the buffers of the commands it makes itself, which IODMACommand asks for.
+
+--- a/Debugging.h
++++ b/Debugging.h
+@@ -67,7 +67,7 @@ IOSCSIArchitectureModelFamilyDebugAssert ( 	const char * componentNameString,
+ 
+ #endif	/* KERNEL */
+ 
+-#include </usr/include/AssertMacros.h>
++#include <AssertMacros.h>
+ 
+ // Other helpful macros (maybe some day these will make
+ // their way into /usr/include/AssertMacros.h)
+--- a/IOUSBMassStorageClass.cpp
++++ b/IOUSBMassStorageClass.cpp
+@@ -54,7 +54,8 @@ enum
+ enum
+ {
+ 	kDefaultMaximumByteCountRead			=	131072,
+-	kDefaultMaximumByteCountWrite			=	131072
++	kDefaultMaximumByteCountWrite			=	131072,
++	kSuperSpeedMaximumByteCount				=	1048576		// as IOUSBMassStorageClass-360.0.3 and Linux have it
+ };
+ 
+ //	Maximum number of consecutive I/Os which can be aborted with a Device Reset,
+@@ -69,7 +70,13 @@ enum
+ //	Macros
+ //--------------------------------------------------------------------------------------------------
+ 
+-#define fWorkLoop 	fIOSCSIProtocolInterfaceReserved->fWorkLoop
++#define fWorkLoop 	getWorkLoop ( )
++
++// IOSCSIArchitectureModelFamily-139.0.2 knows no such feature and so never asks for it; the numbers are none of its own
++#define kSCSIProtocolFeature_ProtocolSpecificPowerControl	( ( SCSIProtocolFeature ) 0x1000 )
++#define kSCSIProtocolPowerStateOff							0
++#define kSCSIProtocolPowerStateOn							1
++#define kIOPropertyAutonomousSpinDownKey					"Autonomous Spin Down"
+ 
+ 
+ //--------------------------------------------------------------------------------------------------
+@@ -1176,6 +1183,7 @@ IOUSBMassStorageClass::SendSCSICommand (
+ 	*serviceResponse =  kSCSIServiceResponse_Request_In_Process;
+     
+ 	GetCommandDescriptorBlock( request, &cdbData );
++	status = HoldData ( request );
+ 	
+ 	RecordUSBTimeStamp (	UMC_TRACE ( kCDBLog1 ),
+ 							( uintptr_t ) this, ( uintptr_t ) request,
+@@ -1215,7 +1223,12 @@ IOUSBMassStorageClass::SendSCSICommand (
+                     cdbData[14], cdbData[15] ) );
+ #endif
+ 	
+-	if ( isInactive ( ) ) {
++	if ( status != kIOReturnSuccess )
++	{
++		// failed below
++	}
++	
++	else if ( isInactive ( ) ) {
+ 		
+ 		status = kIOReturnNoDevice;
+ 		
+@@ -1280,6 +1293,46 @@ Exit:
+ }
+ 
+ 
++IOReturn
++IOUSBMassStorageClass::HoldData ( SCSITaskIdentifier request )
++{
++	
++	IOMemoryDescriptor *	data 	= GetDataBuffer ( request );
++	IOReturn				status	= kIOReturnSuccess;
++	
++	if ( ( data != NULL ) && ( GetRequestedDataTransferCount ( request ) != 0 ) )
++	{
++		
++		status = data->prepare ( );
++		if ( status == kIOReturnSuccess )
++		{
++			data->retain ( );
++			fHeldData = data;
++		}
++		
++	}
++	
++	return status;
++	
++}
++
++
++void
++IOUSBMassStorageClass::LetDataGo ( void )
++{
++	
++	IOMemoryDescriptor *	data = fHeldData;
++	
++	if ( data != NULL )
++	{
++		fHeldData = NULL;
++		data->complete ( );
++		data->release ( );
++	}
++	
++}
++
++
+ //--------------------------------------------------------------------------------------------------
+ //	CompleteSCSICommand																	 [PROTECTED]
+ //--------------------------------------------------------------------------------------------------
+@@ -1313,6 +1366,7 @@ IOUSBMassStorageClass::CompleteSCSICommand ( SCSITaskIdentifier request, IORetur
+ 						( uintptr_t ) this, ( uintptr_t ) request,
+ 						kSCSIServiceResponse_TASK_COMPLETE, taskStatus );
+ 	
++	LetDataGo ( );
+ 	CommandCompleted ( request, kSCSIServiceResponse_TASK_COMPLETE, taskStatus );
+ 	
+ 	//	If didTerminate() was called while this SCSI task was outstanding, then termination would
+@@ -1403,7 +1457,7 @@ IOUSBMassStorageClass::IsProtocolServiceSupported (
+ 		case kSCSIProtocolFeature_MaximumReadTransferByteCount:
+ 		{
+ 			
+-			UInt32		maxByteCount = kDefaultMaximumByteCountRead;
++			UInt32		maxByteCount = ( GetInterfaceReference()->GetDevice()->GetSpeed() >= kUSBDeviceSpeedSuper ) ? kSuperSpeedMaximumByteCount : kDefaultMaximumByteCountRead;
+ 			
+ 			if ( characterDict != NULL )
+ 			{
+@@ -1418,7 +1472,7 @@ IOUSBMassStorageClass::IsProtocolServiceSupported (
+ 				
+ 			}
+ 			
+-			*( ( UInt32 * ) serviceValue ) = maxByteCount;
++			*( ( UInt64 * ) serviceValue ) = maxByteCount;	// 64 bits in the family that asks
+ 			isSupported = true;
+ 			
+ 		}
+@@ -1427,7 +1481,7 @@ IOUSBMassStorageClass::IsProtocolServiceSupported (
+ 		case kSCSIProtocolFeature_MaximumWriteTransferByteCount:
+ 		{
+ 			
+-			UInt32		maxByteCount = kDefaultMaximumByteCountWrite;
++			UInt32		maxByteCount = ( GetInterfaceReference()->GetDevice()->GetSpeed() >= kUSBDeviceSpeedSuper ) ? kSuperSpeedMaximumByteCount : kDefaultMaximumByteCountWrite;
+ 			
+ 			if ( characterDict != NULL )
+ 			{
+@@ -1442,7 +1496,7 @@ IOUSBMassStorageClass::IsProtocolServiceSupported (
+ 				
+ 			}
+ 			
+-			*( ( UInt32 * ) serviceValue ) = maxByteCount;
++			*( ( UInt64 * ) serviceValue ) = maxByteCount;	// 64 bits in the family that asks
+ 			isSupported = true;
+ 			
+ 		}
+@@ -2083,6 +2137,7 @@ IOUSBMassStorageClass::GatedCompleteSCSICommand (
+ 						( uintptr_t ) this, ( uintptr_t ) request,
+ 						*serviceResponse, *taskStatus );
+ 	
++	LetDataGo ( );
+ 	CommandCompleted ( request, *serviceResponse, *taskStatus );
+ 	
+ 	//	If didTerminate() was called while this SCSI task was outstanding, then termination would
+@@ -2772,6 +2827,7 @@ IOUSBMassStorageClass::AbortCurrentSCSITask ( void )
+ 							( uintptr_t ) this, ( uintptr_t ) currentTask,
+ 							kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE, taskStatus );
+ 		
++		LetDataGo ( );
+ 		CommandCompleted ( currentTask, kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE, taskStatus );
+ 		
+ 		//	If didTerminate() was called while this SCSI task was outstanding, then termination would
+--- a/IOUSBMassStorageClass.h
++++ b/IOUSBMassStorageClass.h
+@@ -190,6 +190,7 @@ protected:
+ 		bool					fClearStallInProgress;				/* OBSOLETE */
+ 		bool					fTerminationDeferred;
+ 		UInt32					fRequiredMaxBusStall;
++		IOMemoryDescriptor *	fHeldData;							/* the data of the command, wired for the controller */
+ 	};
+     ExpansionData *				reserved;
+ 	
+@@ -213,6 +214,11 @@ protected:
+ 	#define fClearStallInProgress				reserved->fClearStallInProgress
+ 	#define fTerminationDeferred				reserved->fTerminationDeferred
+ 	#define fRequiredMaxBusStall				reserved->fRequiredMaxBusStall
++	#define fHeldData							reserved->fHeldData
++	
++	// that SCSI family wires no buffer of its own commands: it is done here, from SendSCSICommand to CommandCompleted
++	IOReturn	HoldData ( SCSITaskIdentifier request );
++	void		LetDataGo ( void );
+ 	
+ 	// Enumerated constants used to control various aspects of this
+ 	// driver.
+--- a/IOUSBMassStorageClassTimestamps.h
++++ b/IOUSBMassStorageClassTimestamps.h
+@@ -28,7 +28,9 @@
+ 
+ #include <sys/kdebug.h>
+ #include <IOKit/IOTimeStamp.h>
+-#include <IOKit/scsi/IOSCSIArchitectureModelFamilyTimestamps.h>
++// IOSCSIArchitectureModelFamily-139.0.2 has no trace points: its part of these is here, by the numbers below
++#define kSAMClassUSB	0x22
++#define SAM_TRACE_CODE(samClass, code)	IOKDBG_CODE(DBG_IOSAM, ((samClass) << 8) | (code))
+ 
+ #ifdef __cplusplus
+ extern "C" {

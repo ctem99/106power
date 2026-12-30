@@ -19,10 +19,16 @@ TUSB73x0: "TUSB73x0 USB3.0 xHCI Controller Errata" (SLLZ067), "Driver Workaround
 counted in KiB and the fields for the transfer type and for bursts are reserved. Not followed: item 6, a split transaction that a Stop
 Endpoint cuts off, because nothing says when it has ended; item 5, the length in an event after a short packet, which Linux uses too.
 
+Without no-op transfers: the two stages of SetAddress, which a command has done, and a transfer to a device that has to be reset
+complete from the work loop. One no-op on a control endpoint gets no event from every controller.
+
+A bulk endpoint has a ring of 16 KiB, so that a transfer of up to 1 MB is one transfer descriptor with one event at its end.
+
 Mended for every controller: an endpoint that is not one of streams starts again after an error of one of its transfers; a transfer that
 moves to another queue keeps no link to the queue it was in; an endpoint in the error state gets a new dequeue pointer; the memory of the
 rings is given back in the size it was taken; the last slot is looked at too; a port's changes are not lost when its warm reset change is
-cleared at the start; no index past the last port.
+cleared at the start; no index past the last port; an endpoint that is made again
+lets go of its queue.
 
 What the log gets: a line for each stage of the start, each refusal with its reason, and for a command without an answer what the
 controller, its interrupt and its event ring say.
@@ -891,15 +897,15 @@ controller, its interrupt and its event ring say.
  void AppleUSBXHCI::DecodeSupportedProtocol(XHCIXECPRegistersPtr protocolBase)
  {
 -	XHCIXECPProtoRegistersPtr CurrentProtoBase = (XHCIXECPProtoRegistersPtr)protocolBase;
-+	volatile UInt32	*words = (volatile UInt32 *)protocolBase;		// xHCI 1.0, 7.2
-+	UInt8			major = Read32Reg(&words[0]) >> 24;
-+	UInt32			ports = Read32Reg(&words[2]);
- 	
+-	
 -	USBLog(3, "AppleUSBXHCI[%p]::DecodeSupportedProtocol - xEP CapabilityID %d", this, CurrentProtoBase->Header.CapabilityID);
 -
 -	USBLog(3, "AppleUSBXHCI[%p]::DecodeSupportedProtocol portSpeed: %d startPort: %d endPort: %d nameString: 0x%lx", this, (int)CurrentProtoBase->MajRevision, 
 -		   (int)CurrentProtoBase->compatiblePortOffset, (int)CurrentProtoBase->compatiblePortOffset+CurrentProtoBase->compatiblePortCount, (long unsigned int)CurrentProtoBase->NameString);
--	
++	volatile UInt32	*words = (volatile UInt32 *)protocolBase;		// xHCI 1.0, 7.2
++	UInt8			major = Read32Reg(&words[0]) >> 24;
++	UInt32			ports = Read32Reg(&words[2]);
+ 	
 -	if( CurrentProtoBase->MajRevision == kUSBSSMajversion && CurrentProtoBase->NameString == kUSBNameString )
 +	if (Read32Reg(&words[1]) != kUSBNameString)
 +		return;
@@ -1447,7 +1453,22 @@ controller, its interrupt and its event ring say.
  		}
  		else
  		{
-@@ -7315,6 +7298,9 @@ AppleUSBXHCI::CreateEndpoint(int						slotID,
+@@ -7241,6 +7224,14 @@ AppleUSBXHCI::CreateEndpoint(int						slotID,
+     }
+     else
+     {
++        if ((epType == kXHCIEpCtx_EPType_BulkIN || epType == kXHCIEpCtx_EPType_BulkOut) && maxStream <= 1 && ringX->TRBBuffer == NULL)
++			ringX->transferRingPages = ringSizeInPages = kBulkRingPages;
++		if (ringX->pEndpoint)			// the endpoint is made again, with another packet size
++		{
++			((AppleXHCIAsyncEndpoint *)ringX->pEndpoint)->Abort();
++			((AppleXHCIAsyncEndpoint *)ringX->pEndpoint)->release();
++			DecConfiguredEpCount();
++		}
+         ringX->pEndpoint     = AllocateAppleXHCIAsyncEndpoint(ringX, maxPacketSize, maxBurst, mult);
+         
+         if(ringX->pEndpoint == NULL)
+@@ -7315,6 +7306,9 @@ AppleUSBXHCI::CreateEndpoint(int						slotID,
  	// MaxPStreams zero
  	// LSA zero
  	inputContext = GetInputContextByIndex(endpointIdx + 1);
@@ -1457,7 +1478,7 @@ controller, its interrupt and its event ring say.
  	SetEPCtxInterval(inputContext, pollingRate);
  	
  	// CErr = 3
-@@ -7387,7 +7373,7 @@ AppleUSBXHCI::CreateEndpoint(int						slotID,
+@@ -7387,7 +7381,7 @@ AppleUSBXHCI::CreateEndpoint(int						slotID,
  	}
  	
  	SetEPCtxAveTRBLen(inputContext, maxPacketSize /* ave TRB len initial */);
@@ -1466,7 +1487,7 @@ controller, its interrupt and its event ring say.
  	{   // Only valid for periodic endpoints
  		SetEPCtxMaxESITPayload(inputContext, maxPacketSize * (maxBurst+1));
  	}
-@@ -8560,9 +8546,7 @@ void AppleUSBXHCI::DeallocRing(XHCIRing *ring)
+@@ -8560,9 +8554,7 @@ void AppleUSBXHCI::DeallocRing(XHCIRing *ring)
          if(ring->TRBBuffer != NULL)
          {
              USBLog(2, "AppleUSBXHCI[%p]::DeallocRing - completing phys:%llx, siz:%x, TRBBuffer:%p", this, ring->transferRingPhys, (unsigned int)ring->transferRingSize, ring->TRBBuffer);
@@ -1477,7 +1498,7 @@ controller, its interrupt and its event ring say.
          }
          ring->transferRing = 0;
          ring->transferRingPhys = 0;
-@@ -8792,7 +8776,7 @@ IOReturn AppleUSBXHCI::UIMDeleteEndpoint(short				functionNumber,
+@@ -8792,7 +8784,7 @@ IOReturn AppleUSBXHCI::UIMDeleteEndpoint(short				functionNumber,
  		}
          
  		DeallocRing(ringX);
@@ -1486,7 +1507,7 @@ controller, its interrupt and its event ring say.
          _slots[slotID].potentialStreams[endpointIdx] = 0;
          _slots[slotID].maxStream[endpointIdx] = 0;
          _slots[slotID].rings[endpointIdx] = NULL;
-@@ -8828,12 +8812,10 @@ IOReturn AppleUSBXHCI::UIMDeleteEndpoint(short				functionNumber,
+@@ -8828,12 +8820,10 @@ IOReturn AppleUSBXHCI::UIMDeleteEndpoint(short				functionNumber,
      _slots[slotID].deviceContext = NULL;    // Do this first to mark its deleted.
  	_slots[slotID].deviceContext64 = NULL;
      
@@ -1501,7 +1522,7 @@ controller, its interrupt and its event ring say.
      _slots[slotID].deviceContextPhys = 0;
      _slots[slotID].deviceNeedsReset = false;
  
-@@ -9243,7 +9225,8 @@ void 		AppleUSBXHCI::PollInterrupts( IOUSBCompletionAction safeAction)
+@@ -9243,7 +9233,8 @@ void 		AppleUSBXHCI::PollInterrupts( IOUSBCompletionAction safeAction)
  	USBTrace_Start( kUSBTXHCIInterrupts, kTPXHCIInterruptsPollInterrupts, (uintptr_t)this, (uintptr_t)0, 0, 0 );
  	
  	while(PollEventRing2(kPrimaryInterrupter)) ;
@@ -1511,7 +1532,7 @@ controller, its interrupt and its event ring say.
  	
  	USBTrace_End( kUSBTXHCIInterrupts, kTPXHCIInterruptsPollInterrupts, (uintptr_t)this, 0, 0, 0 );
  }
-@@ -9269,6 +9252,8 @@ AppleUSBXHCI::StopUSBBus()
+@@ -9269,6 +9260,8 @@ AppleUSBXHCI::StopUSBBus()
  	if( CMD & kXHCICMDRunStop )
  	{	
  		// Stop the controller
@@ -1520,7 +1541,7 @@ controller, its interrupt and its event ring say.
  		CMD &= ~kXHCICMDRunStop;
  		Write32Reg(&_pXHCIRegisters->USBCMD, CMD);
  		
-@@ -9362,47 +9347,39 @@ IOReturn
+@@ -9362,47 +9355,39 @@ IOReturn
  AppleUSBXHCI::ResetController()
  {
      int i;
@@ -1587,7 +1608,18 @@ controller, its interrupt and its event ring say.
      return status;
  }
  
-@@ -9804,7 +9781,7 @@ void AppleUSBXHCI::UIMCheckForTimeouts(void)
+@@ -9440,7 +9425,9 @@ AppleUSBXHCI::ConfigureDeviceZero(UInt8 maxPacketSize, UInt8 speed, USBDeviceAdd
+     {
+         UInt8 rhSpeed = (hub == _rootHubFuncAddressHS) ? kUSBDeviceSpeedHigh : kUSBDeviceSpeedSuper;
+         
+-        AdjustRootHubPortNumbers(rhSpeed, (UInt16*)&port);
++		UInt16 rootHubPort = port;
++		AdjustRootHubPortNumbers(rhSpeed, &rootHubPort);
++		port = rootHubPort;
+     }
+     
+     USBLog(3, "AppleUSBXHCI[%p]::UIM **** - ConfigureDeviceZero maxPacketSize:%d, speed:%d, hub:%d, adj port:%d", this, maxPacketSize, speed, hub, port);
+@@ -9804,7 +9791,7 @@ void AppleUSBXHCI::UIMCheckForTimeouts(void)
  	{
  		USBLog(3, "AppleUSBXHCI[%p]::UIMCheckForTimeouts - Controller is not available - complete outstanding requests", this);
  		
@@ -1596,7 +1628,7 @@ controller, its interrupt and its event ring say.
  		{
  			CheckSlotForTimeouts(slot, 0);
  		}
-@@ -9823,7 +9800,7 @@ void AppleUSBXHCI::UIMCheckForTimeouts(void)
+@@ -9823,7 +9810,7 @@ void AppleUSBXHCI::UIMCheckForTimeouts(void)
  	}
  
  	// Return any transactions for a disconnected device before we check to see if the power is stable
@@ -1605,7 +1637,7 @@ controller, its interrupt and its event ring say.
  	{
  		if ( !IsStillConnectedAndEnabled(slot) )
  		{
-@@ -9862,7 +9839,7 @@ void AppleUSBXHCI::UIMCheckForTimeouts(void)
+@@ -9862,7 +9849,7 @@ void AppleUSBXHCI::UIMCheckForTimeouts(void)
  	
      
  	//USBLog(3, "AppleUSBXHCI[%p]::UIMCheckForTimeouts - num interrupts: %d, num primary: %d, inactive:%d, unavailable:%d, is controller available:%d", this, (int)_numInterrupts, (int)_numPrimaryInterrupts, (int)_numInactiveInterrupts, (int)_numUnavailableInterrupts, (int)_controllerAvailable);
@@ -1614,7 +1646,7 @@ controller, its interrupt and its event ring say.
  	{
  		CheckSlotForTimeouts(slot, curFrame);
  	}
-@@ -10028,46 +10005,13 @@ AppleUSBXHCI::HCSelect ( UInt8 port, UInt8 controllerType )
+@@ -10028,46 +10015,13 @@ AppleUSBXHCI::HCSelect ( UInt8 port, UInt8 controllerType )
  bool 
  AppleUSBXHCI::DiscoverMuxedPorts( )
  {
@@ -1665,7 +1697,18 @@ controller, its interrupt and its event ring say.
  bool 
  AppleUSBXHCI::HasMuxedPorts( )
  {
-@@ -10569,6 +10513,9 @@ IODMACommand*
+@@ -10323,7 +10277,9 @@ AppleUSBXHCI::PlacePortInMode(UInt32 port, UInt32 mode)
+ 
+ 	// Port adjustment applicable only for USB 2 ports. For SS RH Simulation the ports are mapped
+ 	// to HS.
+-	AdjustRootHubPortNumbers(kUSBDeviceSpeedHigh, (UInt16*)&port);
++	UInt16 rootHubPort = port;
++	AdjustRootHubPortNumbers(kUSBDeviceSpeedHigh, &rootHubPort);
++	port = rootHubPort;
+ 
+ 	UInt32	portPMSC = Read32Reg(&_pXHCIRegisters->PortReg[port].PortPMSC);
+ 	if (_lostRegisterAccess)
+@@ -10569,6 +10525,9 @@ IODMACommand*
  AppleUSBXHCI::GetNewDMACommand()
  {
  	USBLog(7, "AppleUSBXHCI[%p]::GetNewDMACommand - creating %d bit IODMACommand", this, _AC64 ? 64 : 32);
@@ -1678,6 +1721,15 @@ controller, its interrupt and its event ring say.
  
 --- a/AppleUSBXHCI/Classes/AppleUSBXHCI_AsyncQueues.cpp
 +++ b/AppleUSBXHCI/Classes/AppleUSBXHCI_AsyncQueues.cpp
+@@ -179,7 +179,7 @@ AppleXHCIAsyncEndpoint::init(AppleUSBXHCI *controller, XHCIRing *pRing, UInt16 m
+     _mult           = mult;
+     
+     UInt32 maxBurstPayload      = _maxPacketSize*(_maxBurst+1)*(_mult+1);
+-    UInt32 numberOfMaxBursts    = kAsyncMaxFragmentSize/maxBurstPayload;
++    UInt32 numberOfMaxBursts    = (_ring->transferRingPages >= kBulkRingPages ? kBulkMaxFragmentSize : kAsyncMaxFragmentSize)/maxBurstPayload;
+     _actualFragmentSize         = numberOfMaxBursts * maxBurstPayload;
+ 
+ 	return ret;
 @@ -263,6 +263,7 @@ AppleXHCIAsyncEndpoint::PutTD(AppleXHCIAsyncTransferDescriptor **qStart, AppleXH
      }
      
@@ -2003,6 +2055,18 @@ controller, its interrupt and its event ring say.
  	
      // Internal routines
      IOReturn  XHCIRootHubPower(bool on);
+--- a/AppleUSBXHCI/Headers/AppleUSBXHCI_AsyncQueues.h
++++ b/AppleUSBXHCI/Headers/AppleUSBXHCI_AsyncQueues.h
+@@ -14,6 +14,9 @@ class AppleXHCIAsyncEndpoint;
+ class AppleUSBXHCI;
+ 
+ #define kFreeTDs                        1
++// A bulk endpoint has a ring in which a transfer of 1 MB is one TD with one event at its end, and room for the next ones
++#define kBulkRingPages					4
++#define kBulkMaxFragmentSize			(PAGE_SIZE*256)
+ #define kAsyncMaxFragmentSize           PAGE_SIZE*32      // 4K * 32 = 128K this is > the max value for TRB length field 
+                                                           // but ::_createTransfer->GenerateNextPhysicalSegment takes care 
+                                                           // of the range not crossing 64K boundary
 --- a/AppleUSBXHCI/Headers/XHCI.h
 +++ b/AppleUSBXHCI/Headers/XHCI.h
 @@ -343,6 +343,7 @@ enum

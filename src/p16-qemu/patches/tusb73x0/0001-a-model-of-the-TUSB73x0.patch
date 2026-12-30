@@ -1,0 +1,494 @@
+From: 106power
+Subject: [PATCH] hw/usb: a model of the xHCI controller TUSB73x0
+
+Origin: 106power P8
+
+tusb73x0-xhci (104c:8241) is what a driver for the controller of an IBM Power
+System S822 has to be tried with where that machine is not at hand: xHCI 0.96,
+contexts of 64 bytes, a scratchpad buffer, a legacy support whose firmware never
+gives the controller up, the USB control register with its ports switched off
+(ports-off=<mask>, bit 0 for port 1), and four things that the real one does not
+forgive, each told on the standard error: a register of a port that is off, a
+second event ring, more than 128 endpoints of long intervals, and a slot context
+with the root hub port of the other speed.
+
+Sources: Texas Instruments SLLSE76R, SLLZ067B and SLLZ076.
+
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -21,6 +21,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/timer.h"
++#include "qemu/error-report.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "qemu/queue.h"
+@@ -53,6 +54,13 @@
+ #define OFF_RUNTIME     0x1000
+ #define OFF_DOORBELL    0x2000
+ 
++/* TUSB73x0 (Texas Instruments SLLSE76R 8.3): contexts of 64 bytes, its own places */
++#define CTX_SIZE(xhci)  ((xhci)->tusb ? 64 : 32)
++#define OFF_TUSB_EXT    0x9c0
++#define LEN_TUSB_EXT    0x40
++#define OFF_TUSB_CTRL   0xc100
++#define LEN_TUSB_CTRL   0x40
++
+ #if (OFF_OPER + LEN_OPER) > OFF_RUNTIME
+ #error Increase OFF_RUNTIME
+ #endif
+@@ -1179,6 +1187,12 @@
+     epctx = xhci_alloc_epctx(xhci, slotid, epid);
+     slot->eps[epid-1] = epctx;
+     xhci_init_epctx(epctx, pctx, ctx);
++    if (xhci->tusb && epid > 1 && epctx->interval >= 128 &&
++        ++xhci->tusb_long_intervals > 128) {
++        warn_report("tusb73x0: no more endpoints with an interval of 128 "
++                    "microframes or more (SLLZ076, 4)");
++        return CC_BANDWIDTH_ERROR;
++    }
+ 
+     DPRINTF("xhci: endpoint %d.%d type is %d, max transaction (burst) "
+             "size is %d\n", epid/2, epid%2, epctx->type, epctx->max_psize);
+@@ -2145,8 +2159,8 @@
+         return CC_TRB_ERROR;
+     }
+ 
+-    xhci_dma_read_u32s(xhci, ictx+32, slot_ctx, sizeof(slot_ctx));
+-    xhci_dma_read_u32s(xhci, ictx+64, ep0_ctx, sizeof(ep0_ctx));
++    xhci_dma_read_u32s(xhci, ictx + CTX_SIZE(xhci), slot_ctx, sizeof(slot_ctx));
++    xhci_dma_read_u32s(xhci, ictx + 2 * CTX_SIZE(xhci), ep0_ctx, sizeof(ep0_ctx));
+ 
+     DPRINTF("xhci: input slot context: %08x %08x %08x %08x\n",
+             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
+@@ -2160,6 +2174,14 @@
+         return CC_TRB_ERROR;
+     }
+     trace_usb_xhci_slot_address(slotid, uport->path);
++    if (xhci->tusb) {
++        i = (slot_ctx[1] >> 16) & 0xff;
++        if (!(xhci->ports[i - 1].portsc & PORTSC_CCS)) {
++            warn_report("tusb73x0: no device at root hub port %d of the slot "
++                        "context", i);
++            return CC_USB_TRANSACTION_ERROR;
++        }
++    }
+ 
+     dev = uport->dev;
+     if (!dev || !dev->attached) {
+@@ -2204,7 +2226,7 @@
+         usb_packet_cleanup(&p);
+     }
+ 
+-    res = xhci_enable_ep(xhci, slotid, 1, octx+32, ep0_ctx);
++    res = xhci_enable_ep(xhci, slotid, 1, octx + CTX_SIZE(xhci), ep0_ctx);
+ 
+     DPRINTF("xhci: output slot context: %08x %08x %08x %08x\n",
+             slot_ctx[0], slot_ctx[1], slot_ctx[2], slot_ctx[3]);
+@@ -2212,7 +2234,7 @@
+             ep0_ctx[0], ep0_ctx[1], ep0_ctx[2], ep0_ctx[3], ep0_ctx[4]);
+ 
+     xhci_dma_write_u32s(xhci, octx, slot_ctx, sizeof(slot_ctx));
+-    xhci_dma_write_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
++    xhci_dma_write_u32s(xhci, octx + CTX_SIZE(xhci), ep0_ctx, sizeof(ep0_ctx));
+ 
+     xhci->slots[slotid-1].addressed = 1;
+     return res;
+@@ -2264,7 +2286,7 @@
+         return CC_TRB_ERROR;
+     }
+ 
+-    xhci_dma_read_u32s(xhci, ictx+32, islot_ctx, sizeof(islot_ctx));
++    xhci_dma_read_u32s(xhci, ictx + CTX_SIZE(xhci), islot_ctx, sizeof(islot_ctx));
+     xhci_dma_read_u32s(xhci, octx, slot_ctx, sizeof(slot_ctx));
+ 
+     if (SLOT_STATE(slot_ctx[3]) < SLOT_ADDRESSED) {
+@@ -2279,19 +2301,19 @@
+             xhci_disable_ep(xhci, slotid, i);
+         }
+         if (ictl_ctx[1] & (1<<i)) {
+-            xhci_dma_read_u32s(xhci, ictx+32+(32*i), ep_ctx, sizeof(ep_ctx));
++            xhci_dma_read_u32s(xhci, ictx + CTX_SIZE(xhci) * (1 + i), ep_ctx, sizeof(ep_ctx));
+             DPRINTF("xhci: input ep%d.%d context: %08x %08x %08x %08x %08x\n",
+                     i/2, i%2, ep_ctx[0], ep_ctx[1], ep_ctx[2],
+                     ep_ctx[3], ep_ctx[4]);
+             xhci_disable_ep(xhci, slotid, i);
+-            res = xhci_enable_ep(xhci, slotid, i, octx+(32*i), ep_ctx);
++            res = xhci_enable_ep(xhci, slotid, i, octx + CTX_SIZE(xhci) * i, ep_ctx);
+             if (res != CC_SUCCESS) {
+                 return res;
+             }
+             DPRINTF("xhci: output ep%d.%d context: %08x %08x %08x %08x %08x\n",
+                     i/2, i%2, ep_ctx[0], ep_ctx[1], ep_ctx[2],
+                     ep_ctx[3], ep_ctx[4]);
+-            xhci_dma_write_u32s(xhci, octx+(32*i), ep_ctx, sizeof(ep_ctx));
++            xhci_dma_write_u32s(xhci, octx + CTX_SIZE(xhci) * i, ep_ctx, sizeof(ep_ctx));
+         }
+     }
+ 
+@@ -2347,7 +2369,7 @@
+     }
+ 
+     if (ictl_ctx[1] & 0x1) {
+-        xhci_dma_read_u32s(xhci, ictx+32, islot_ctx, sizeof(islot_ctx));
++        xhci_dma_read_u32s(xhci, ictx + CTX_SIZE(xhci), islot_ctx, sizeof(islot_ctx));
+ 
+         DPRINTF("xhci: input slot context: %08x %08x %08x %08x\n",
+                 islot_ctx[0], islot_ctx[1], islot_ctx[2], islot_ctx[3]);
+@@ -2367,13 +2389,13 @@
+     }
+ 
+     if (ictl_ctx[1] & 0x2) {
+-        xhci_dma_read_u32s(xhci, ictx+64, iep0_ctx, sizeof(iep0_ctx));
++        xhci_dma_read_u32s(xhci, ictx + 2 * CTX_SIZE(xhci), iep0_ctx, sizeof(iep0_ctx));
+ 
+         DPRINTF("xhci: input ep0 context: %08x %08x %08x %08x %08x\n",
+                 iep0_ctx[0], iep0_ctx[1], iep0_ctx[2],
+                 iep0_ctx[3], iep0_ctx[4]);
+ 
+-        xhci_dma_read_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
++        xhci_dma_read_u32s(xhci, octx + CTX_SIZE(xhci), ep0_ctx, sizeof(ep0_ctx));
+ 
+         ep0_ctx[1] &= ~0xFFFF0000; /* max packet size*/
+         ep0_ctx[1] |= iep0_ctx[1] & 0xFFFF0000;
+@@ -2381,7 +2403,7 @@
+         DPRINTF("xhci: output ep0 context: %08x %08x %08x %08x %08x\n",
+                 ep0_ctx[0], ep0_ctx[1], ep0_ctx[2], ep0_ctx[3], ep0_ctx[4]);
+ 
+-        xhci_dma_write_u32s(xhci, octx+32, ep0_ctx, sizeof(ep0_ctx));
++        xhci_dma_write_u32s(xhci, octx + CTX_SIZE(xhci), ep0_ctx, sizeof(ep0_ctx));
+     }
+ 
+     return CC_SUCCESS;
+@@ -2769,14 +2791,14 @@
+ 
+     switch (reg) {
+     case 0x00: /* HCIVERSION, CAPLENGTH */
+-        ret = 0x01000000 | LEN_CAP;
++        ret = (xhci->tusb ? 0x00960000 : 0x01000000) | LEN_CAP;
+         break;
+     case 0x04: /* HCSPARAMS 1 */
+         ret = ((xhci->numports_2+xhci->numports_3)<<24)
+             | (xhci->numintrs<<8) | xhci->numslots;
+         break;
+     case 0x08: /* HCSPARAMS 2 */
+-        ret = 0x0000000f;
++        ret = xhci->tusb ? 0x0c0000f1 : 0x0000000f;     /* a scratchpad */
+         break;
+     case 0x0c: /* HCSPARAMS 3 */
+         ret = 0x00000000;
+@@ -2787,6 +2809,9 @@
+         } else {
+             ret = 0x00080001 | (xhci->max_pstreams_mask << 12);
+         }
++        if (xhci->tusb) {
++            ret = 0x0270f06d;
++        }
+         break;
+     case 0x14: /* DBOFF */
+         ret = OFF_DOORBELL;
+@@ -2829,11 +2854,32 @@
+     return ret;
+ }
+ 
++/* the controller answers no more after this (SLLZ067) */
++static bool xhci_tusb_port_off(XHCIPort *port)
++{
++    XHCIState *xhci = port->xhci;
++
++    if (!xhci->tusb || !extract32(xhci->tusb_ports_off,
++                                  (port->portnr - 1) % 4, 1)) {
++        return false;
++    }
++    if (!xhci->tusb_dead) {
++        warn_report("tusb73x0: a register of port %d, which is off, is used "
++                    "(SLLZ067)", port->portnr);
++    }
++    xhci->tusb_dead = true;
++    return true;
++}
++
+ static uint64_t xhci_port_read(void *ptr, hwaddr reg, unsigned size)
+ {
+     XHCIPort *port = ptr;
+     uint32_t ret;
+ 
++    if (xhci_tusb_port_off(port)) {
++        return UINT32_MAX;
++    }
++
+     switch (reg) {
+     case 0x00: /* PORTSC */
+         ret = port->portsc;
+@@ -2864,6 +2910,10 @@
+     XHCIPort *port = ptr;
+     uint32_t portsc, notify;
+ 
++    if (xhci_tusb_port_off(port)) {
++        return;
++    }
++
+     trace_usb_xhci_port_write(port->portnr, reg, val);
+ 
+     switch (reg) {
+@@ -2942,6 +2992,10 @@
+ {
+     XHCIState *xhci = ptr;
+     uint32_t ret;
++
++    if (xhci->tusb_dead) {
++        return UINT32_MAX;
++    }
+ 
+     switch (reg) {
+     case 0x00: /* USBCMD */
+@@ -3150,6 +3204,10 @@
+         break;
+     case 0x14: /* ERSTBA high */
+         intr->erstba_high = val;
++        if (xhci->tusb && v && (intr->erstba_low || val)) {
++            warn_report("tusb73x0: event ring %d beside the first "
++                        "(SLLZ076, 3)", v);
++        }
+         xhci_er_reset(xhci, v);
+         break;
+     case 0x18: /* ERDP low */
+@@ -3449,6 +3507,78 @@
+     }
+ }
+ 
++/*
++ * The extended capabilities of a TUSB73x0 as firmware leaves them: the legacy
++ * support says that the firmware owns the controller, and nothing but a write
++ * of the bit itself ends that; then USB 3 ports 1 to 4, USB 2 ports 5 to 8.
++ */
++static uint64_t xhci_tusb_ext_read(void *ptr, hwaddr reg, unsigned size)
++{
++    XHCIState *xhci = ptr;
++
++    switch (reg) {
++    case 0x00:
++    case 0x04:
++        return xhci->tusb_legacy[reg / 4];
++    case 0x10:
++        return 0x03000402;
++    case 0x14:
++    case 0x24:
++        return 0x20425355; /* "USB " */
++    case 0x18:
++        return (xhci->numports_3 << 8) | 1;
++    case 0x20:
++        return 0x02000002;
++    case 0x28:
++        return (xhci->numports_2 << 8) | (xhci->numports_3 + 1);
++    }
++    return 0;
++}
++
++static void xhci_tusb_ext_write(void *ptr, hwaddr reg, uint64_t val,
++                                unsigned size)
++{
++    XHCIState *xhci = ptr;
++
++    if (reg == 0) {
++        xhci->tusb_legacy[0] = 0x0401 | (val & 0x01010000);
++    } else if (reg == 4) {
++        xhci->tusb_legacy[1] = val & ~0xe0000000;
++    }
++}
++
++static const MemoryRegionOps xhci_tusb_ext_ops = {
++    .read = xhci_tusb_ext_read,
++    .write = xhci_tusb_ext_write,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/* the registers of SLLZ076, 11 and 12: they keep what is written */
++static uint64_t xhci_tusb_control_read(void *ptr, hwaddr reg, unsigned size)
++{
++    return ((XHCIState *)ptr)->tusb_control[reg / 4];
++}
++
++static void xhci_tusb_control_write(void *ptr, hwaddr reg, uint64_t val,
++                                    unsigned size)
++{
++    ((XHCIState *)ptr)->tusb_control[reg / 4] = val;
++}
++
++static const MemoryRegionOps xhci_tusb_control_ops = {
++    .read = xhci_tusb_control_read,
++    .write = xhci_tusb_control_write,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
+ static void usb_xhci_realize(DeviceState *dev, Error **errp)
+ {
+     int i;
+@@ -3479,7 +3609,8 @@
+     usb_xhci_init(xhci);
+     xhci->mfwrap_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xhci_mfwrap_timer, xhci);
+ 
+-    memory_region_init(&xhci->mem, OBJECT(dev), "xhci", XHCI_LEN_REGS);
++    memory_region_init(&xhci->mem, OBJECT(dev), "xhci",
++                       xhci->tusb ? 0x10000 : XHCI_LEN_REGS);
+     memory_region_init_io(&xhci->mem_cap, OBJECT(dev), &xhci_cap_ops, xhci,
+                           "capabilities", LEN_CAP);
+     memory_region_init_io(&xhci->mem_oper, OBJECT(dev), &xhci_oper_ops, xhci,
+@@ -3493,6 +3624,18 @@
+     memory_region_add_subregion(&xhci->mem, OFF_OPER,     &xhci->mem_oper);
+     memory_region_add_subregion(&xhci->mem, OFF_RUNTIME,  &xhci->mem_runtime);
+     memory_region_add_subregion(&xhci->mem, OFF_DOORBELL, &xhci->mem_doorbell);
++    if (xhci->tusb) {
++        memory_region_init_io(&xhci->mem_tusb_ext, OBJECT(dev),
++                              &xhci_tusb_ext_ops, xhci, "extended",
++                              LEN_TUSB_EXT);
++        memory_region_init_io(&xhci->mem_tusb_control, OBJECT(dev),
++                              &xhci_tusb_control_ops, xhci, "control",
++                              LEN_TUSB_CTRL);
++        memory_region_add_subregion(&xhci->mem, OFF_TUSB_EXT,
++                                    &xhci->mem_tusb_ext);
++        memory_region_add_subregion(&xhci->mem, OFF_TUSB_CTRL,
++                                    &xhci->mem_tusb_control);
++    }
+ 
+     for (i = 0; i < xhci->numports; i++) {
+         XHCIPort *port = &xhci->ports[i];
+@@ -3562,7 +3705,7 @@
+         assert(slot->uport && slot->uport->dev);
+ 
+         for (epid = 1; epid <= 31; epid++) {
+-            pctx = slot->ctx + 32 * epid;
++            pctx = slot->ctx + CTX_SIZE(xhci) * epid;
+             xhci_dma_read_u32s(xhci, pctx, ep_ctx, sizeof(ep_ctx));
+             state = ep_ctx[0] & EP_STATE_MASK;
+             if (state == EP_DISABLED) {
+--- a/hw/usb/hcd-xhci.h
++++ b/hw/usb/hcd-xhci.h
+@@ -223,6 +223,16 @@
+     XHCIRing cmd_ring;
+ 
+     bool nec_quirks;
++
++    /* TUSB73x0, hcd-xhci-tusb.c */
++    bool tusb;
++    bool tusb_dead;                 /* a register of a port that is off was used */
++    uint32_t tusb_ports_off;        /* bit 0 for port 1 */
++    uint32_t tusb_long_intervals;   /* endpoints of 128 microframes and more */
++    uint32_t tusb_legacy[2];
++    uint32_t tusb_control[0x40 / 4];
++    MemoryRegion mem_tusb_ext;
++    MemoryRegion mem_tusb_control;
+ } XHCIState;
+ 
+ extern const VMStateDescription vmstate_xhci;
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -23,7 +23,7 @@
+ system_ss.add(when: 'CONFIG_USB_XHCI', if_true: files('hcd-xhci.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI_PCI', if_true: files('hcd-xhci-pci.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI_SYSBUS', if_true: files('hcd-xhci-sysbus.c'))
+-system_ss.add(when: 'CONFIG_USB_XHCI_NEC', if_true: files('hcd-xhci-nec.c'))
++system_ss.add(when: 'CONFIG_USB_XHCI_NEC', if_true: files('hcd-xhci-nec.c', 'hcd-xhci-tusb.c'))
+ system_ss.add(when: 'CONFIG_USB_DWC2', if_true: files('hcd-dwc2.c'))
+ system_ss.add(when: 'CONFIG_USB_DWC3', if_true: files('hcd-dwc3.c'))
+ system_ss.add(when: 'CONFIG_USB_CHIPIDEA', if_true: files('chipidea.c'))
+--- a/hw/usb/hcd-xhci-tusb.c
++++ b/hw/usb/hcd-xhci-tusb.c
+@@ -0,0 +1,88 @@
++/*
++ * tusb73x0-xhci: the xHCI controller TUSB7340 of Texas Instruments
++ * (104c:8241), as far as a driver has to know it from others: version 0.96,
++ * contexts of 64 bytes, a scratchpad, the legacy support with an owner that
++ * does not go by itself, ports that the USB control register switches off,
++ * and three of the controller's errata, which are told on the standard error.
++ *
++ * Sources: "TUSB73x0 USB 3.0 xHCI Host Controller" (SLLSE76R), "TUSB73x0
++ * USB3.0 xHCI Controller Errata" (SLLZ067B), "Driver Workarounds for TUSB73x0
++ * USB3.0 xHCI Host Controller Errata" (SLLZ076).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/usb/usb.h"
++#include "qemu/module.h"
++#include "hw/pci/pci.h"
++#include "hw/core/qdev-properties.h"
++
++#include "hcd-xhci-pci.h"
++
++#define TYPE_TUSB_XHCI "tusb73x0-xhci"
++#define USB_CONTROL 0xe0            /* bits 8 to 11: port 1 to 4 off */
++
++OBJECT_DECLARE_SIMPLE_TYPE(XHCITusbState, TUSB_XHCI)
++
++struct XHCITusbState {
++    XHCIPciState parent_obj;
++
++    uint32_t ports_off;
++};
++
++static const Property tusb_xhci_properties[] = {
++    DEFINE_PROP_UINT32("ports-off", XHCITusbState, ports_off, 0),
++};
++
++static void tusb_xhci_instance_init(Object *obj)
++{
++    XHCIPciState *pci = XHCI_PCI(obj);
++
++    pci->xhci.numintrs = 8;
++    pci->xhci.numslots = 64;
++    pci->xhci.tusb = true;
++}
++
++static void tusb_xhci_reset(DeviceState *dev)
++{
++    PCIDevice *pci = PCI_DEVICE(dev);
++    XHCITusbState *tusb = TUSB_XHCI(dev);
++    XHCIState *xhci = &XHCI_PCI(dev)->xhci;
++
++    xhci->tusb_dead = false;
++    xhci->tusb_long_intervals = 0;
++    xhci->tusb_ports_off = tusb->ports_off & 0xf;
++    xhci->tusb_legacy[0] = 0x00010401;      /* the firmware's */
++    xhci->tusb_legacy[1] = 0x0000e001;
++    pci_set_long(pci->config + USB_CONTROL, xhci->tusb_ports_off << 8);
++    device_cold_reset(DEVICE(xhci));
++}
++
++static void tusb_xhci_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_props(dc, tusb_xhci_properties);
++    device_class_set_legacy_reset(dc, tusb_xhci_reset);
++    dc->desc        = "Texas Instruments TUSB73x0 USB 3.0 xHCI Controller";
++    k->vendor_id    = 0x104c;
++    k->device_id    = 0x8241;
++    k->revision     = 0x02;
++}
++
++static const TypeInfo tusb_xhci_info = {
++    .name          = TYPE_TUSB_XHCI,
++    .parent        = TYPE_XHCI_PCI,
++    .instance_size = sizeof(XHCITusbState),
++    .instance_init = tusb_xhci_instance_init,
++    .class_init    = tusb_xhci_class_init,
++};
++
++static void tusb_xhci_register_types(void)
++{
++    type_register_static(&tusb_xhci_info);
++}
++
++type_init(tusb_xhci_register_types)
