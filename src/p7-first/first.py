@@ -836,11 +836,12 @@ def main():
     guard = Guard(o.ipmi, os.path.join(o.record, "report.txt"))
     address, _, port = o.serve.partition(":")
     server = Server(o.www, o.machine, address, int(port or 0))
-    with open(os.path.join(o.www, "machine.sh"), "r+") as script:
-        text = script.read()
-        script.seek(0)
-        script.write(f"url={server.url}\n{text}")
-    server.start()
+    if not o.end:                                           # nothing is fetched then
+        with open(os.path.join(o.www, "machine.sh"), "r+") as script:
+            text = script.read()
+            script.seek(0)
+            script.write(f"url={server.url}\n{text}")
+        server.start()
     first = First(o, Console(o.ipmi, o.record), server, guard)
     went = False
     try:

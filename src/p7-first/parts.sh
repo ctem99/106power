@@ -59,7 +59,7 @@ if [ ! -s "$drivers" ]; then
     -p "$here/PowerNVLook/Info.plist" PowerNVLook.cpp > "$tmp/look.txt" 2>&1 || { tail -20 "$tmp/look.txt" >&2; fail 'PowerNVLook does not build'; }
   if [ "$set" = wired ]; then
     packed=(--from "$all/drivers.mkext")
-  elif [ "$set" = whole ]; then      # until its first run on the chip itself is good: net
+  elif [ "$set" = whole ]; then
     packed=(--from "$all/drivers.mkext" --without org.106power.driver.PowerNVBCM5719)
   else
     packed=("$all/System.kext")
