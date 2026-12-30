@@ -1,0 +1,161 @@
+Each processor keeps the segments of the kernel that it met last to itself and loads them on its way into the kernel.
+The one cache for the kernel has 16 segments. With 160 processors the stacks, threads and pages in use lie in more, so each miss
+replaced an entry that others needed, and all others read the cache again or waited for its lock: 98 % of the kernel's time of 160
+threads that make null system calls, and half of that of 60 that take page faults.
+
+--- a/osfmk/ppc/exception.h
++++ b/osfmk/ppc/exception.h
+@@ -553,7 +553,13 @@ struct per_proc_info {
+ 
+ 	/* C00 */
+ 	unsigned int	ppInject[16];			/* C00 Instructions to run in place of the interrupted ones, with a trap at the end */
+-	unsigned int	pprsvd0C40[240];		/* Reserved out to next page boundary */
++	unsigned int		ppKSegUsed;				/* C40 The segments of the kernel that this processor met last: how many are in ppKSeg */
++	unsigned int		ppKSegNext;				/* The one that the next new one replaces when all are used */
++	unsigned int		pprsvd0C48[14];
++	struct {
++		uint64_t		esid, vsid;				/* As in a pmap's pmapSegCache */
++	}					ppKSeg[16];				/* C80, two cache lines */
++	unsigned int		pprsvd0D80[160];		/* Reserved out to next page boundary */
+ /*								   - 1000 */
+ 
+ /*
+--- a/osfmk/ppc/genassym.c
++++ b/osfmk/ppc/genassym.c
+@@ -105,6 +105,7 @@ HOLDS(per_proc_counts,	(offsetof(struct per_proc_info 
+ HOLDS(per_proc_fp,		(offsetof(struct per_proc_info *, emfp0) & 127) == 0);
+ HOLDS(per_proc_vec,		(offsetof(struct per_proc_info *, emvr0) & 15) == 0);
+ HOLDS(per_proc_counts,	(offsetof(struct per_proc_info *, hwCtr) & 127) == 0);
++HOLDS(per_proc_segs,		(offsetof(struct per_proc_info *, ppKSeg) & 127) == 0 && sizeof(((struct per_proc_info *)0)->ppKSeg) == 256);
+ HOLDS(per_proc_entry,	sizeof(struct per_proc_entry) == 16);
+ HOLDS(reset_handler,	RESET_HANDLER_REAL + sizeof(struct resethandler) == 0x100);
+ HOLDS(savearea_size,	sizeof(struct savearea) == 0x280);
+@@ -215,6 +216,9 @@ int main(int argc, char *argv[])
+ 	DECLARE("ppSigSrc",				offsetof(struct per_proc_info *, ppSigSrc));
+ 	DECLARE("PP_CPU_NUMBER",		offsetof(struct per_proc_info *, cpu_number));
+ 	DECLARE("ppTraceOff",			offsetof(struct per_proc_info *, ppTraceOff));
++	DECLARE("ppKSegUsed",			offsetof(struct per_proc_info *, ppKSegUsed));
++	DECLARE("ppKSegNext",			offsetof(struct per_proc_info *, ppKSegNext));
++	DECLARE("ppKSeg",				offsetof(struct per_proc_info *, ppKSeg));
+ 	DECLARE("ppInject",				offsetof(struct per_proc_info *, ppInject));
+ 	DECLARE("PP_CPU_FLAGS",			offsetof(struct per_proc_info *, cpu_flags));
+ 	DECLARE("PP_ISTACKPTR",			offsetof(struct per_proc_info *, istackptr));
+--- a/osfmk/ppc/hw_vm.s
++++ b/osfmk/ppc/hw_vm.s
+@@ -4331,6 +4331,15 @@ hpfGVfound:	rlwinm.	r0,r27,0,dsiMissb,dsiMissb	; Did w
+ 
+ 			bne--	cr5,hpfNoCacheEnt2			; Skip the cache entry if this is a "special nest" fault....
+ 			
++			lis		r8,hi16(EXT(kernel_pmap_phys))	; Point to the kernel's pmap pointer
++			ori		r8,r8,lo16(EXT(kernel_pmap_phys))
++			bf--	pf64Bitb,hpfUserSeg			; With segment registers all have one way...
++			ld		r8,0(r8)					; Get it
++			cmpld	r25,r8						; Is this segment the kernel's?
++			beq--	hpfKernSeg					; Yes...
++			
++hpfUserSeg:
++			
+ 			mr		r3,r25						; Point to the pmap
+ 			mr		r4,r30						; The faulting vaddr
+ 			bl		pmapCacheLookup				; Go see if this is in the cache already
+@@ -4385,11 +4394,51 @@ hpfSCSTbottom:
+ 			stw		r11,pmapSCSubTag+4(r25)		; Save the bottom of the sub-tag
+ 
+ 
+-hpfNoCacheEnt:	
++hpfNoCacheEnt: 
+ 			eieio								; Make sure cache is updated before lock
+ 			stw		r4,pmapCCtl(r25)			; Unlock, allocate, and bump generation number
++			b		hpfNoCacheEnt2
+ 
++;
++;			A segment of the kernel goes into this processor's own list, for switchSegs.  It may be there already and have lost its SLB entry;
++;			twice in the SLB it would be a machine check.
++;
+ 
++hpfKernSeg:	lwz		r11,ppKSegUsed(r19)			; How many are there?
++			rldicr	r5,r30,0,35					; Isolate the ESID
++			la		r9,ppKSeg(r19)				; Point to them
++			mr.		r10,r11						; Is there any?
++			beq--	hpfKernNew					; No...
++
++hpfKernLook:
++			ld		r7,sgcESID(r9)				; Get the ESID of one
++			subic.	r10,r10,1					; Is this the last?
++			cmpld	cr1,r7,r5					; Is it ours?
++			addi	r9,r9,16					; Point to the next one
++			beq--	cr1,hpfNoCacheEnt2			; Yes, all is there...
++			bne++	hpfKernLook					; Look at the next...
++
++hpfKernNew:	cmplwi	r11,pmapSegCacheUse			; Is there room?
++			lwz		r10,ppKSegNext(r19)			; Assume there is none, and the oldest goes
++			blt--	hpfKernRoom					; There is...
++			addi	r7,r10,1					; The next oldest
++			rlwinm	r7,r7,0,28,31				; Wrap into the number we are using
++			stw		r7,ppKSegNext(r19)			; Is the next to go
++			b		hpfKernPut
++
++hpfKernRoom:
++			mr		r10,r11						; It goes behind the others
++			addi	r11,r11,1					; One more
++
++hpfKernPut:	la		r9,ppKSeg(r19)				; Point to them again
++			slwi	r10,r10,4					; Get index into them
++			add		r9,r9,r10					; Point to the slot
++			std		r5,sgcESID(r9)				; Save the ESID
++			std		r12,sgcVSID(r9)				; Save the VSID and the key
++			stw		r11,ppKSegUsed(r19)			; Now it is there
++
++
++
+ hpfNoCacheEnt2:
+ 			lwz		r4,ppMapFlags(r19)			; Get the protection key modifier
+ 			bt++	pf64Bitb,hpfLoadSeg64		; If 64-bit, go load the segment...
+@@ -5789,9 +5838,12 @@ LEXT(switchSegs)
+ 			la		r10,pmapCCtl(r28)			; Point to the segment cache control
+ 			la		r9,pmapSegCache(r28)		; Point to the segment cache
+ 			bf--	pf64Bitb,ssgLock			; With segment registers the lock is taken
++			mr.		r2,r2						; Do we go to the kernel?
++			beq++	ssgKern						; Yes, with what this processor needs of it...
+ 
++
+ ;
+-;			Every way into the kernel and out of it comes by here, on all processors, and all of them read the kernel's cache.  So it is read
++;			Every way out of the kernel comes by here.  The threads of a program share its cache, so it is read
+ ;			without its lock, and the control word again behind the entries: it is another one when an entry was made or
+ ;			thrown away meanwhile (hpfNoCacheEnt, invalidateSegs), and then all is read again.  After some times in vain
+ ;			the lock is taken as before; then r18 is 0.
+@@ -5805,6 +5857,33 @@ ssgRead:	lwz		r15,pmapCCtl(r28)			; Get the segment ca
+ 			bne--	ssgReadW					; Yes, let it be finished...
+ 			.long	0x7C2004AC					; lwsync: the entries are read after the control word
+ 			b		ssgLoad						; Go load them...
++
++			.align	5
++
++;
++;			Every way into the kernel comes by here.  Each processor has the segments of the kernel that it met last to itself, in its
++;			per_proc (hpfKernSeg makes them): the kernel has more segments in use than a cache has room, and one for all processors
++;			was changed all the time by those that needed others.  They never become wrong, for a segment of the kernel always has the
++;			same VSID and key.
++;
++
++ssgKern:	lwz		r11,ppKSegUsed(r29)			; How many are there?
++			la		r9,ppKSeg(r29)				; Point to them
++			slbia								; Trash all SLB entries (except for entry 0 that is)
++			li		r17,1						; Get SLB index to load (skip slb 0)
++			mr.		r11,r11						; Is there any?
++			beq--	ssgSet						; No, the misses bring them...
++
++ssgKern1:	ld		r5,sgcESID(r9)				; Get the ESID part
++			ld		r6,sgcVSID(r9)				; And get the VSID part
++			oris	r5,r5,0x0800				; Turn on the valid bit
++			subic.	r11,r11,1					; Is this the last?
++			or		r5,r5,r17					; Insert the SLB slot
++			addi	r9,r9,16					; Point to the next one
++			addi	r17,r17,1					; Bump to the next slot
++			slbmte	r6,r5						; Make that SLB entry
++			bne++	ssgKern1					; Go enter the next...
++			b		ssgSet						; All done...
+ 
+ ssgReadW:	or		r1,r1,r1					; Wait at low priority
+ 

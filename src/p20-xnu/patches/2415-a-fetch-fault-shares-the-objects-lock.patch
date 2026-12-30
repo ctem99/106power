@@ -1,0 +1,79 @@
+A fetch from a page of a program that has been looked through takes its object's lock with others together.
+Since a program's dcbz words are replaced in a second page, every fetch fault took the lock for itself, although only the first one
+of a page changes something: all programs wait there for each other at their start, at the text of dyld and libSystem. On a machine with 160 threads 60 processes
+that made children had 855,000 sleeps on one such lock in 3 seconds and made 158 children a second, one process alone 1,794.
+
+--- a/osfmk/ppc/pmap.c
++++ b/osfmk/ppc/pmap.c
+@@ -652,6 +652,11 @@ static unsigned int pmap_fetch_get(ppnum_t pa) {
+ 	return word ? (*word >> shift) & 3 : 0;
+ }
+ 
++boolean_t pmap_fetch_known(ppnum_t pa) {				/* It has been looked through, and nobody has written it since */
++
++	return (pmap_fetch_get(pa) & FETCH_CHECKED) != 0;
++}
++
+ static void pmap_fetch_set(ppnum_t pa, unsigned int state) {
+ 
+ 	unsigned int	shift;
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -381,8 +381,10 @@ extern boolean_t	pmap_fetch_anywhere(pmap_t pmap);
+ 				unsigned int flags, boolean_t wired);
+ extern void		pmap_fetch_end(ppnum_t pn);	/* the kernel is about to change this page */
+ extern boolean_t	pmap_fetch_anywhere(pmap_t pmap);
++extern boolean_t	pmap_fetch_known(ppnum_t pn);	/* a fetch fault on this page changes nothing but the program's own map */
+ #else
+ #define pmap_fetch_split	0
++#define pmap_fetch_known(pn)	TRUE
+ #define pmap_fetch_end(pn)
+ #endif
+ 
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2744,12 +2744,9 @@ vm_fault(
+ 	if (original_fault_type & VM_PROT_WRITE)
+ 		fault_kind = PMAP_STORE;
+ 	else if (original_fault_type & VM_PROT_EXECUTE) {
++				/* what is known of a page's instructions changes under its object's lock: see FastPmapEnter */
+ 		fault_kind = PMAP_FETCH;
+-		if (pmap_fetch_split) {
+-			/* what is known of a page's instructions changes under its object's lock */
+-			object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+-			cur_object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+-		}
++
+ 	}
+ 
+ RetryFault:
+@@ -3139,8 +3136,28 @@ FastPmapEnter:
+ 				 * m contains valid data
+ 				 * object == m->object
+ 				 * cur_object == NULL or it's been unlocked
+-				 * no paging references on either object or cur_object
++				 			 * no paging references on either object or cur_object
++			 */
++			if (fault_kind == PMAP_FETCH && pmap_fetch_split &&
++			    object_lock_type == OBJECT_LOCK_SHARED &&
++			    (wired || VM_PAGE_WIRED(m) || !pmap_fetch_known(m->phys_page))) {
++				/*
++				 * The page has to be looked through, which is once for all programs that share it, and needs
++				 * its object for itself.  All other fetches of it, and there are as many as programs
++				 * times pages, share the lock.
+ 				 */
++				if (top_object != VM_OBJECT_NULL) {
++					vm_object_unlock(top_object);
++					top_object = VM_OBJECT_NULL;
++				}
++				vm_object_unlock(object);
++				vm_map_unlock_read(map);
++				if (real_map != map)
++					vm_map_unlock(real_map);
++				object_lock_type = OBJECT_LOCK_EXCLUSIVE;
++				cur_object_lock_type = OBJECT_LOCK_EXCLUSIVE;
++				goto RetryFault;
++			}
+ #if	MACH_KDB
+ 				if (db_watchpoint_list && (fault_type & VM_PROT_WRITE) == 0)
+ 					prot &= ~VM_PROT_WRITE;

@@ -16,7 +16,12 @@ window-colours
 usb-frame-number
 r7430
 chip-memory
+dual-chip-modules
 ipr
 facilities
 bcm5719
 undefined
+vfio-no-dma
+tusb73x0
+xhci-events
+usb-receiver

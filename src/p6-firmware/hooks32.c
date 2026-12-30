@@ -54,17 +54,21 @@ void *memset(void *dst, int c, size_t n)
 
 /*
  * One OPAL call of 'token' on terminal 0 for len bytes at buf: the bytes moved, 0 when OPAL is busy
- * (OPAL_BUSY, OPAL_BUSY_EVENT: OpenBIOS tries again), OPAL's negative return code on an error.
+ * (OPAL_BUSY, OPAL_BUSY_EVENT) or a service processor's console has no room (OPAL_HARDWARE): OpenBIOS
+ * tries again. OPAL's negative return code on an error. OPAL is polled each time: a service processor's
+ * console sends its text only then (main.c console_write).
  */
 static int console_call(uint32_t token, const char *buf, int len)
 {
 	int64_t n = len;
+	uint64_t events;
 	int32_t rc;
 
 	if (len <= 0)
 		return 0;
 	rc = p32_opal_call(token, 0, (uint32_t)&n, (uint32_t)buf);
-	if (rc == OPAL_BUSY || rc == OPAL_BUSY_EVENT)
+	p32_opal_call(OPAL_POLL_EVENTS, (uint32_t)&events, 0, 0);
+	if (rc == OPAL_BUSY || rc == OPAL_BUSY_EVENT || rc == OPAL_HARDWARE)
 		return 0;
 	if (rc != OPAL_SUCCESS)
 		return rc < 0 ? rc : -1;

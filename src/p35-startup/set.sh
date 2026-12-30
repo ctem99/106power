@@ -2,7 +2,7 @@
 # P35: puts a startup set on the startup disk of src/p35-startup/disk.sh. A set is a folder on the disk's FAT partition with the firmware
 # layer, the startup file (kernel and drivers) and the kernel's boot-args; petitboot reads the menu there, grub.cfg, and starts one.
 #
-#   src/p35-startup/set.sh put <disk> <layer> <startup file> [<boot-args>]
+#   src/p35-startup/set.sh put [--beside] <disk> <layer> <startup file> [<boot-args>]
 #   src/p35-startup/set.sh good <disk>
 #   src/p35-startup/set.sh list <disk>
 #
@@ -11,6 +11,14 @@
 #        payload64.elf (src/p36-leopard/layer.sh prints its path), <startup file> what src/p6-firmware/bundle.py made. <boot-args>
 #        is -v when not given; behind them come the "Kernel Flags" of the volume's com.apple.Boot.plist and, where neither has an rd=,
 #        rd=<UUID of the volume's partition>, by which the kernel finds its root (src/p20-xnu/patches/1940-*). The set keeps all of them
+#        --beside: for a disk in a machine whose own default entry, on another disk, is to stay the default. The sets are kept by
+#        src/p35-startup/beside.sh, in folders of their own, two and the last that worked; src/p35-startup/live.sh puts one there from
+#        this Mac while the disk's own system runs. The menu is then kboot.conf, whose
+#        entries petitboot offers and never starts by itself: v1.4.2 marks an entry as a default in its parsers for grub.cfg, yaboot.conf
+#        and PXE, not in the one for kboot.conf (discover/kboot-parser.c); later versions only when the file has a line default=. A
+#        grub.cfg would not do: without a default of its own its first entry becomes one (discover/grub2/script.c set_fallback_default),
+#        and of two disks' defaults the one found first counts (discover/device-handler.c set_default). Such a disk has no trial of a new
+#        set: the sets are chosen by hand. FAT knows no capitals, and petitboot looks for KBOOT.CONF too: v1.4.2 shows each entry twice
 # good   notes that the newest set has worked: the system it started is up
 # list   every file on the disk that is not Apple's, with why it is there (src/p35-startup/files.py)
 # The menu tries a new set once: petitboot notes "tried" in grubenv when it reads the menu, and with that note there the next
@@ -28,7 +36,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 fail() { echo "set: $*" >&2; exit 1; }
 usage() { sed -n 's/^#   \(src\/p35-startup.*\)/usage: \1/p' "$0" >&2; exit 2; }
 
-action=${1:-}
+action=${1:-} beside=''
+if [ "$action" = put ] && [ "${2:-}" = --beside ]; then beside=1; shift 2; set -- put "$@"; fi
 case $action:$# in put:4 | put:5 | good:2 | list:2) ;; *) usage ;; esac
 [ -f "$2" ] || fail "$2 is not an image file"
 disk=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
@@ -107,6 +116,7 @@ menuentry "$2" --id=$1 {
 EOF
 }
 menu() {
+  rm -f kboot.conf
   {
     cat << 'EOF'
 load_env
@@ -136,7 +146,13 @@ EOF
 }
 state=$([ ! -e grubenv ] || sed -n 's/^state=//p' grubenv)
 
+[ "$action" != put ] || [ -z "$beside" ] || action=beside
+[ "$action" != good ] || [ ! -e kboot.conf ] || action=works
 case $action in
+  works) "$here/beside.sh" good ;;
+  beside)
+    id=$("$here/beside.sh" make "$layer" "$file" "$words" "$tmp/set")
+    "$here/beside.sh" put "$tmp/set" "$id" ;;
   good)
     [ -e osx/current/startup ] || fail "no set on $disk"
     environment good ;;
@@ -166,7 +182,7 @@ if [ "$action" != list ]; then      # this Mac's own notes on the files it wrote
   find . -name '._*' -type f -delete
   rm -rf .fseventsd .Spotlight-V100 .Trashes
 fi
-[ "$action" = good ] || python3 -I "$here/files.py" startup . > "$tmp/startup"
+[ "$action" = good ] || [ "$action" = works ] || python3 -I "$here/files.py" startup . > "$tmp/startup"
 sync
 detach
-[ "$action" = good ] || cat "$tmp/startup" "$tmp/files"
+[ "$action" = good ] || [ "$action" = works ] || cat "$tmp/startup" "$tmp/files"

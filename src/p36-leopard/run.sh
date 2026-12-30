@@ -2,9 +2,10 @@
 # Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
 # with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window; with --system a build of Mac OS X 10.6.
 #
-#   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--network <card>] [--link <cable>:<end>] [--folder <folder>]
+#   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--network <card>] [--usb <controller>] [--link <cable>:<end>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
+#   src/p36-leopard/run.sh console [--folder <folder>]
 #   src/p36-leopard/run.sh types [--folder <folder>]
 #   src/p36-leopard/run.sh status [--folder <folder>]
 #
@@ -16,13 +17,15 @@
 #         (src/p4-r7430) runs: what the firmware and the kernel say until then is in serial.txt alone
 #         --second-card: another graphics device beside it, e.g. ati-r7-430,romfile=<file>; the screen stays on the first.
 #         Beside ati-radeon-9700 there is no room for the memory of ati-r7-430: take it beside bochs-display
-#         --card none, with --kernel 64: a machine without a graphics card, and so without a window; it is reached by ssh and over --link
+#         --card none, with --kernel 64: a machine without a graphics card, and so without a window; it is reached by ssh, by console and
+#         over --link. The kernel's text is in serial.txt. Whoever is logged in automatically has their programs all the same, on no screen
 #         --network: with --kernel 64, another network card than e1000e. bcm5719: Broadcom's chip of four ports as in IBM's S822
 #         (src/p16-qemu/patches/bcm5719), en0 to en3 in the guest. The ssh connection leads to en0; each of the others has a network of
 #         its own with nothing in it but what gives the address. Options of the device follow it, e.g. bcm5719,ape=off. With --link
 #         the cable is in en1 of the chip, and there is no second card
 #         --link: a second Ethernet card, en1 in the guest, whose cable leads to another guest started with it: <cable> is a path both
 #         are given, <end> 1 for the one and 2 for the other. Neither needs to be there first; en1 has no address until it is given one
+#         --usb: with --kernel 64, another USB controller than pci-ohci: qemu-xhci, nec-usb-xhci or tusb73x0-xhci, the one of IBM's S822
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
 #         drivers of src/p20-xnu/drivers.sh, on the card bochs-display unless --card names another. It has a
 #         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image, the one
@@ -33,6 +36,8 @@
 # stop    shuts Mac OS X down, which ends QEMU: what "Shut Down" in the guest's Apple menu does too. --now ends QEMU at once, as
 #         if the plug were pulled: for a guest that does not answer
 # ssh     a shell in the guest, or one command
+# console  the guest's serial line on this terminal; control-] leaves it. Mac OS X has a login there with the 64-bit kernel, with a card or
+#         without (org.106power.serial-login.plist, on the disks of disk.sh --kernel64); a return brings its prompt again
 # types   gives the guest's DTrace the types and symbols of the 64-bit kernel that runs. Its disk has those of the kernel it was made
 #         with: after a change of the kernel's structures D scripts would read them at the old places
 # --system  10A96 or 10A190, Apple's PowerPC builds of Mac OS X 10.6, in place of 10.5.8. The 64-bit kernel is used, --kernel is not needed,
@@ -48,7 +53,7 @@
 #                   QEMU's when it is not there
 #   serial.txt      what the firmware said at the last start      machine.json   QEMU's process and the ssh port, a free one each time
 #   types           the 64-bit kernel's types and symbols, made at each start by src/p36-leopard/types.py
-#   lock, qmp       held and served by the QEMU that runs: a second start on the same disk is refused
+#   lock, qmp       held and served by the QEMU that runs: a second start on the same disk is refused; tty, its serial line for console
 #   bundle          kernel and drivers, made afresh at each start: src/p6-xnu/build.sh patched and drivers.sh --desktop, or as --kernel says
 # The kernel's boot-args are -v and, for the 64-bit kernel, slto_us=2000000: on a busy Mac QEMU's processors can wait longer for
 # each other than the 250 ms after which that kernel stops. Behind them come those set in the guest, sudo nvram boot-args="...",
@@ -69,8 +74,8 @@ login=$main/work/p2-guests/ssh
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
 folder='' system=''
 
-action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() link=() network=e1000e now=''
-case ${1:-} in start | stop | ssh | types | status) action=$1; shift ;; esac
+action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() link=() network=e1000e usb='' now=''
+case ${1:-} in start | stop | ssh | console | types | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
     *:--folder) [ $# -ge 2 ] && [ -n "$2" ] || usage; folder=$2; shift ;;
@@ -90,6 +95,7 @@ while [ $# -gt 0 ]; do
       cable=${cable//,/,,}
       link=(-netdev "dgram,id=n1,local.type=unix,local.path=$cable.$end,remote.type=unix,remote.path=$cable.$other"
         -device "e1000e,netdev=n1,mac=52:54:00:4c:4b:0$end,bus=pcie.2,addr=0"); shift ;;
+    start:--usb) [ $# -ge 2 ] && [ -n "$2" ] || usage; usb=$2; shift ;;
     start:--petitboot) petitboot=1 ;;
     start:--no-window) window='' ;;
     stop:--now) now=--now ;;
@@ -110,6 +116,7 @@ folder=${folder:-$main/work/p36/leopard$bits${petitboot:+-startup}}
 [ -n "$bits" ] && card=${card:-bochs-display} || card=${card:-ati-radeon-9700}
 [ -n "$bits" ] || { [ "$card" != none ] && [ ${#link[@]} -eq 0 ]; } || usage
 [ "$card" != none ] || window=''
+[ -n "$bits" ] || [ -z "$usb" ] || usage
 [ -n "$bits" ] || [ "$network" = e1000e ] || usage
 
 value() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$folder/machine.json" "$1"; }
@@ -125,6 +132,7 @@ case $action in
   ssh)
     if [ $# -gt 0 ]; then guest leopard "$@"; else guest -t leopard; fi
     exit ;;
+  console) exec python3 -I "$here/machine.py" console "$folder" ;;
   types)
     [ -s "$folder/types" ] || fail "the guest in $folder does not run the 64-bit kernel"
     guest leopard 'cat > /tmp/types' < "$folder/types" || fail "Mac OS X does not take the file over ssh"
@@ -265,7 +273,7 @@ python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name "$title on POWER8"
   -device xio3130-downstream,id=d2,bus=up,addr=1,chassis=102,slot=2 -device ich9-ahci,id=sata0,bus=d2,addr=0 \
   -drive "file=${disk//,/,,},format=$format,if=none,id=hd" -device ide-hd,drive=hd,bus=sata0.0 \
   -drive "file=${folder//,/,,}/nvram.pnor,format=raw,if=mtd" \
-  -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=103,slot=3 -device pci-ohci,id=usb0,bus=d3,addr=0 \
+  -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=103,slot=3 -device "${usb:-pci-ohci},id=usb0,bus=d3,addr=0" \
   -device usb-kbd,bus=usb0.0,port=1 -device usb-tablet,bus=usb0.0,port=2,edge-inset=15 \
   "${net[@]}" ${second[@]+"${second[@]}"} ${link[@]+"${link[@]}"} \
   -netdev "user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:$P36_PORT-:22" -qmp "unix:${folder//,/,,}/qmp,server=on,wait=off" \

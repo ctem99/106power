@@ -1,0 +1,101 @@
+hw/scsi/ipr: volumes without a write cache until it is switched on
+
+The 57D7 has no write cache of its own that outlives the power, and its
+volatile one is off after each reset until service action 14 with byte 2 40
+comes (Linux 1a47af26b71e). Until then the S822's adapter answers MODE SENSE
+for the caching page and SYNCHRONIZE CACHE with 05240000. The model does so
+too; cache-switch=off gives the earlier behaviour.
+
+Origin: 106power P8
+--- a/hw/scsi/ipr.c
++++ b/hw/scsi/ipr.c
+@@ -30,6 +30,14 @@
+  *                       for the volumes it finds again. Linux's read-ahead
+  *                       commands, which are not repeated, end as I/O errors
+  *                       in its log then
++ *   cache-switch=on|off the volumes have no write cache until the adapter gets
++ *                       service action 14 with byte 2 40, and after each reset
++ *                       (on): till then a volume refuses MODE SENSE for the
++ *                       caching page and SYNCHRONIZE CACHE with 05240000. The
++ *                       57D7 with firmware 12511400 does so: Linux's ipr 2.6.3,
++ *                       which does not send the service action, gets "Cache
++ *                       data unavailable" there, 2.6.4 "Write cache: enabled".
++ *                       off: the drive's own page 08, at all times
+  *   stages=on|off       the start reports its stages (on)
+  *   msix=on|off, msi=on|off   which messages the adapter offers (both on, 16
+  *                       each); without them it has INTA alone
+@@ -314,6 +322,7 @@
+     char *log_name;
+     FILE *log;
+     bool members, dual_raid, page_28, start_unit, stages, msix, msi, reverse;
++    bool cache_switch;
+     uint32_t bist_ms, stage_ms, firmware;
+ 
+     /* faults */
+@@ -327,6 +336,7 @@
+     uint64_t sense, mask, was_pending;
+     uint32_t uproc, feedback, dump_addr, ioarrin_hi;
+     bool ioarrin_half, key_written, config_read;
++    bool cache_on;              /* service action 14 40 has come since the reset */
+     uint32_t generation;
+     IprQueue queue[IPR_QUEUES];
+     GQueue ioarrin;
+@@ -1049,8 +1059,25 @@
+             v->wants_start = false;
+         } else if (c->cdb[0] != INQUIRY && c->cdb[0] != REQUEST_SENSE) {
+             ipr_finish(c, IOASC_INIT_REQUIRED, c->data_len);
++            return;
++        }
++    }
++
++    if (s->cache_switch && !s->cache_on) {
++        if ((c->cdb[0] == MODE_SENSE || c->cdb[0] == MODE_SENSE_10) &&
++            (c->cdb[2] & 0x3f) == MODE_PAGE_CACHING) {
++            ipr_log(s, "volume=%d: no caching page, the write cache is not "
++                    "switched on", c->volume);
++            c->specific = SA_FIELD_POINTER | (CB_CDB + 2);
++            ipr_finish(c, IOASC_BAD_PACKET, c->data_len);
+             return;
+         }
++        if (c->cdb[0] == SYNCHRONIZE_CACHE ||
++            c->cdb[0] == SYNCHRONIZE_CACHE_16) {
++            ipr_bad(c, IOASC_BAD_PACKET, CB_CDB, "volume %d has no write "
++                    "cache: it is not switched on", c->volume);
++            return;
++        }
+     }
+ 
+     /* The adapter reports resets by itself */
+@@ -1412,6 +1439,8 @@
+             ipr_bad(c, IOASC_BAD_PACKET, CB_CDB + 1, "no service action "
+                     "%02x %02x", c->cdb[1], c->cdb[2]);
+         } else {
++            ipr_log(s, "the volumes' write cache is switched on");
++            s->cache_on = true;
+             ipr_finish(c, 0, 0);
+         }
+         break;
+@@ -1749,6 +1778,7 @@
+     s->resetting = true;
+     pci_device_reset(PCI_DEVICE(s));
+     s->resetting = false;
++    s->cache_on = false;
+     s->generation++;
+     for (int v = 0; v < IPR_VOLUMES; v++) {
+         s->volume[v].wants_start = s->start_unit;
+@@ -1770,6 +1800,7 @@
+     qemu_bh_cancel(s->bist_bh);
+     s->stage = IPR_WAITING;
+     s->generation = 0;
++    s->cache_on = false;
+     s->record_valid = false;
+     for (int v = 0; v < IPR_VOLUMES; v++) {
+         s->volume[v].wants_start = false;
+@@ -2265,6 +2296,7 @@
+     DEFINE_PROP_BOOL("dual-raid", IprState, dual_raid, false),
+     DEFINE_PROP_BOOL("page-28", IprState, page_28, true),
+     DEFINE_PROP_BOOL("start-unit", IprState, start_unit, true),
++    DEFINE_PROP_BOOL("cache-switch", IprState, cache_switch, true),
+     DEFINE_PROP_BOOL("stages", IprState, stages, true),
+     DEFINE_PROP_BOOL("msix", IprState, msix, true),
+     DEFINE_PROP_BOOL("msi", IprState, msi, true),

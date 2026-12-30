@@ -409,6 +409,10 @@ static void shared(void)
 
 int main(int argc, char **argv)
 {
+	static char text[4096];
+
+	/* a buffer of stdout's own would be mapped at the first line, into the page "fault" has just given back */
+	setvbuf(stdout, text, _IOLBF, sizeof text);
 	line = (unsigned char *)(((unsigned long)room + 256 + 127) & -128UL);
 	while (*++argv) {
 		which = *argv;

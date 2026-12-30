@@ -14,8 +14,9 @@
 # from there, and from its System.kext the library com.apple.kpi.private, which kextload looks for on the disk and Leopard does not have.
 # src/p20-kextd's kextd, kextload, kextunload and kextstat take the place of Mac OS X's own, which that kernel does not answer, and so
 # does its program of System Profiler's Extensions list, which shows what that kernel has loaded; kextd's service gets the port over
-# which that kernel asks it (service below). They are in this layer because Leopard's own kernel, on which the guest makes the layers,
-# does not start from a disk that has them.
+# which that kernel asks it (service below). org.106power.serial-login.plist, a job of launchd's, gives a login on /dev/tty.serial, the
+# machine's serial line, which that kernel alone has: without it the job does not start. All these are in this layer because Leopard's own
+# kernel, on which the guest makes the layers, does not start from a disk that has them.
 # <types> is what src/p36-leopard/types.py made of the kernel: DTrace reads the kernel's types in it. The disk's name does not say of
 # which kernel they are, and a disk that is there keeps its own; src/p36-leopard/run.sh types puts a running kernel's in.
 # With --system 10A96 or 10A190 it is the disk of that Snow Leopard build for the 64-bit kernel: work/p2-guests/snowleopard-<build>.qcow2
@@ -59,7 +60,8 @@ fail() { echo "disk: $*" >&2; exit 1; }
 cluster=$here/../p39-cluster
 [ -z "$bits" ] || disk=${disk%-*}-$({ basename "$disk"; cat "$cluster"/*.[chm] "$cluster/build.sh" "$cluster"/*.plist; } | shasum -a 256 | cut -c1-12).qcow2
 # the files, beside the kexts, whose sum is in the name of the upper layer
-sources() { cat "$kextd/build.sh" "$kextd"/*.[chm] "$kextd"/patches/*.patch; echo "$service"; }
+login=org.106power.serial-login.plist
+sources() { cat "$kextd/build.sh" "$kextd"/*.[chm] "$kextd"/patches/*.patch "$here/$login"; echo "$service"; }
 upper='' made=$disk
 if [ -n "$build" ]; then
   disk=$main/work/p2-guests/snowleopard-$build.qcow2 made=$main/work/p37/snowleopard-$build-64.qcow2
@@ -185,7 +187,7 @@ mkdir -p "$tmp/new/Extensions"
 cp "$types" "$tmp/new/types"
 tar -C "$kexts" -cf - "${extensions[@]}" | tar -C "$tmp/new/Extensions" -xf -
 [ -n "$build" ] || programs
-[ -n "$build" ] || cp "$tmp"/programs/bin/{kextd,kextload,kextunload,kextstat,SPExtensionsReporter} "$tmp/new/"
+[ -n "$build" ] || cp "$tmp"/programs/bin/{kextd,kextload,kextunload,kextstat,SPExtensionsReporter} "$here/$login" "$tmp/new/"
 is_upper() {
   local f
   arrived "$types" /mach_kernel.ctfsys
@@ -199,6 +201,7 @@ is_upper() {
   arrived "$tmp/new/kextunload" /sbin/kextunload
   arrived "$tmp/new/kextstat" /usr/sbin/kextstat
   arrived "$tmp/new/SPExtensionsReporter" "$reporter"
+  arrived "$here/$login" "/Library/LaunchDaemons/$login"
   grep -q '^ *HostSpecialPort = 15$' "$said" || fail "kextd's service has no host port: $said"
 }
 # Leopard's kextd is ended first: when the folder of the extensions changes it writes its cache of them all again, over half an hour on
@@ -223,6 +226,7 @@ else
   layer "$disk" "$upper" leopard-10.5.8-kexts is_upper "$put &&
   install -o root -g wheel -m 555 kextd /usr/libexec/ && install -o root -g wheel -m 555 kextload kextunload /sbin/ &&
   install -o root -g wheel -m 555 kextstat /usr/sbin/ && install -o root -g wheel -m 755 SPExtensionsReporter $reporter &&
-  cksum /usr/libexec/kextd /sbin/kextload /sbin/kextunload /usr/sbin/kextstat $reporter && $service"
+  install -o root -g wheel -m 644 $login /Library/LaunchDaemons/ &&
+  cksum /usr/libexec/kextd /sbin/kextload /sbin/kextunload /usr/sbin/kextstat $reporter /Library/LaunchDaemons/$login && $service"
 fi
 echo "$upper"

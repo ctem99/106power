@@ -1,0 +1,38 @@
+A read of a DTrace script at a wrong address does not end the kernel when the probe is one of an interruption.
+DTrace marks its reads (CPU_DTRACE_NOFAULT); trap() passes over a read that fails and the script gets an error. A fault on the interrupt
+stack does not reach trap(): thandler gives it to ihandler, and interrupt() took it as fatal, so that a script of the profile provider that
+followed a pointer to a program's stack stopped the system ("Unresolved kernel trap: 0x300", dtrace_load64). interrupt() now does what trap()
+does, for a missing page, a missing segment and a miss of the hash table. A fault at interrupt level outside such a read is fatal as before.
+
+--- a/osfmk/ppc/interrupt.c
++++ b/osfmk/ppc/interrupt.c
+@@ -59,6 +59,7 @@
+ #endif
+ 
+ extern vm_offset_t dtrace_get_cpu_int_stack_top(void);
++extern boolean_t dtrace_tally_fault(user_addr_t);
+ 
+ vm_offset_t dtrace_get_cpu_int_stack_top(void)
+ {
+@@ -187,7 +188,20 @@
+ 			panic("returning from cpu_doshutdown()\n");
+ 			break;
+ 	
+-				
++#if CONFIG_DTRACE
++		case T_DATA_ACCESS:
++			/*
++			 * A probe of an interruption, as profile's are, reads what its script names, and the address may be
++			 * wrong or a program's.  Here trap() is not reached: do what it does.  A missing segment and a miss of
++			 * the hash table come as T_DATA_ACCESS too (handleDSeg).  Any other fault is fatal here.
++			 */
++			if ((current_thread()->options & TH_OPT_DTRACE) && dtrace_tally_fault(dar)) {
++				ssp->save_srr0 += 4;				/* The script gets 0 and an error */
++				break;
++			}
++			/* FALLTHROUGH */
++#endif
++
+ 		default:
+ 			if (!Call_Debugger(type, ssp))
+ 				unresolved_kernel_trap(type, ssp, dsisr, dar, NULL);

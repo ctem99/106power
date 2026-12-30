@@ -98,7 +98,7 @@ enum { STATUS_CODE = 0x00, STATUS_RESIDUAL = 0x08, STATUS_BLOCK = 0x28, STATUS_A
 #define CODE_RESET_REQUIRED     0x02048000
 #define CODE_DEVICE_STATUS      0x04448500      /* a SCSI status of the device (C 6169-6171) */
 #define CODE_INVALID_COMMAND    0x05200000      /* SCSI's sense 5/20/00 */
-#define CODE_INVALID_KIND       0x05240000
+#define CODE_INVALID_FIELD      0x05240000      /* 5/24/00: a field of the command, or the request's kind (H 122) */
 #define CODE_ENDED_BY_HOST      0x0b5a0000
 
 /* commands of the adapter (H 190-211) */

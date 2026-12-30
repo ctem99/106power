@@ -1,0 +1,56 @@
+Each device of the family has a command gate on the work loop of its provider, and at its end asks for that work loop to take the gate off
+again. By then the provider is gone and there is no answer: the gate stayed on the work loop, three for each USB stick that was pulled out.
+The work loop is kept from the start, in the place later versions of the family have for it.
+
+--- a/IOSCSIArchitectureModel/IOSCSIProtocolInterface.cpp
++++ b/IOSCSIArchitectureModel/IOSCSIProtocolInterface.cpp
+@@ -126,6 +126,11 @@
+ 	workLoop = getWorkLoop ( );
+ 	require_nonzero ( workLoop, ErrorExit );
+ 	
++	fIOSCSIProtocolInterfaceReserved = IONew ( IOSCSIProtocolInterfaceExpansionData, 1 );
++	require_nonzero ( fIOSCSIProtocolInterfaceReserved, ErrorExit );
++	workLoop->retain ( );
++	fIOSCSIProtocolInterfaceReserved->fWorkLoop = workLoop;
++	
+ 	fCommandGate = IOCommandGate::commandGate ( this );
+ 	require_nonzero ( fCommandGate, ErrorExit );
+ 	
+@@ -176,7 +181,7 @@
+ 	if ( fCommandGate != NULL )
+ 	{
+ 		
+-		workLoop = getWorkLoop ( );
++		workLoop = fIOSCSIProtocolInterfaceReserved->fWorkLoop;
+ 		if ( workLoop != NULL )
+ 		{
+ 			
+@@ -188,7 +193,16 @@
+ 		
+ 		fCommandGate->release ( );
+ 		fCommandGate = NULL;
++		
++	}
++	
++	if ( fIOSCSIProtocolInterfaceReserved != NULL )
++	{
+ 		
++		fIOSCSIProtocolInterfaceReserved->fWorkLoop->release ( );
++		IODelete ( fIOSCSIProtocolInterfaceReserved, IOSCSIProtocolInterfaceExpansionData, 1 );
++		fIOSCSIProtocolInterfaceReserved = NULL;
++		
+ 	}
+ 	
+ 	if ( fPowerManagementThread != NULL )
+--- a/IOSCSIArchitectureModel/IOSCSIProtocolInterface.h
++++ b/IOSCSIArchitectureModel/IOSCSIProtocolInterface.h
+@@ -250,7 +250,8 @@
+ protected:
+ 	
+ 	// Reserve space for future expansion.
+-	struct IOSCSIProtocolInterfaceExpansionData { };
++	// the work loop the command gate is on: at the end the object has lost the provider it came from
++	struct IOSCSIProtocolInterfaceExpansionData { IOWorkLoop * fWorkLoop; };
+ 	IOSCSIProtocolInterfaceExpansionData * fIOSCSIProtocolInterfaceReserved;
+ 	
+ 	// ------ Power Management Support ------

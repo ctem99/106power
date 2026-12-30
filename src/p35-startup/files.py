@@ -19,9 +19,12 @@ import sys
 
 SETS = (
     ('grub.cfg', "petitboot's menu, src/p35-startup/set.sh"),
+    ('kboot.conf', "petitboot's menu beside another system's, src/p35-startup/set.sh put --beside"),
     ('grubenv', None),
     ('osx/*/layer.elf', 'the firmware layer, src/p6-firmware'),
     ('osx/*/startup', 'the kernel and its drivers, src/p6-firmware/bundle.py'),
+    ('osx/*/sums', 'the sha256 of the two, src/p35-startup/beside.sh'),
+    ('osx/*/state', 'whether the set has worked, src/p35-startup/beside.sh'),
     ('osx/*/args', "the kernel's boot-args"),
 )
 CORES = 'counts CPUs, cores and threads apart, src/p36-leopard/levels.sh'
@@ -33,6 +36,7 @@ PORT = (
     ('usr/libexec/kextd', KEXTD), ('sbin/kextload', KEXTD), ('sbin/kextunload', KEXTD), ('usr/sbin/kextstat', KEXTD),
     ('System/Library/SystemProfiler/SPExtensionsReporter.spreporter/*', KEXTD),
     ('System/Library/LaunchDaemons/com.apple.kextd.plist', 'has the port over which the 64-bit kernel asks kextd, src/p36-leopard/disk.sh'),
+    ('Library/LaunchDaemons/org.106power.serial-login.plist', "a login on the machine's serial line, src/p36-leopard/disk.sh"),
     ('mach_kernel.ctfsys', "the 64-bit kernel's types for DTrace, src/p36-leopard/types.py"),
     ('Library/SystemProfiler/SPHardwareReporter.spreporter/*', 'counts CPUs, cores and threads apart, src/p20-kextd'),
     ('System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow', CORES),

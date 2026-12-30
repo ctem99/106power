@@ -1,0 +1,161 @@
+Hooks of the measurement of ppc/measure.h: the performance monitor's interruption comes to interrupt() as the other asynchronous ones do and no
+longer to trap(), the timer's gives a sample where there is no performance monitor, and a sleep on a mutex or a read-write lock is counted.
+Off, each place is one load and one branch.
+
+--- a/bsd/conf/files.ppc
++++ b/bsd/conf/files.ppc
+@@ -15,6 +15,7 @@ bsd/dev/ppc/kept_sysctl.c	standard
+ bsd/dev/ppc/kern_machdep.c	standard
+ bsd/dev/ppc/stubs.c		standard
+ bsd/dev/ppc/kept_sysctl.c	standard
++bsd/dev/ppc/measure_sysctl.c	standard
+ bsd/dev/ppc/fault_test.c	standard
+ bsd/dev/ppc/systemcalls.c	standard
+ bsd/dev/ppc/km.c		standard
+--- a/osfmk/conf/files.ppc
++++ b/osfmk/conf/files.ppc
+@@ -55,6 +55,7 @@ osfmk/ppc/watch.c			standard
+ osfmk/ppc/kept.c			standard
+ osfmk/ppc/panic_restart.c	standard
+ osfmk/ppc/watch.c			standard
++osfmk/ppc/measure.c			standard
+ osfmk/ppc/atomic_switch.s	standard
+ osfmk/ppc/PseudoKernel.c	standard
+ osfmk/ppc/opal.c			standard
+--- a/osfmk/kern/locks.c
++++ b/osfmk/kern/locks.c
+@@ -69,6 +69,9 @@
+ #include <kern/sched_prim.h>
+ #include <kern/debug.h>
+ #include <string.h>
++#ifdef __ppc64__
++#include <ppc/measure.h>
++#endif
+ 
+ 
+ #include <sys/kdebug.h>
+@@ -617,6 +620,16 @@ lck_mtx_lock_wait (
+ 	assert_wait((event_t)(((unsigned int*)lck)+((sizeof(lck_mtx_t)-1)/sizeof(unsigned int))), THREAD_UNINT);
+ 	lck_mtx_ilk_unlock(mutex);
+ 
++#ifdef __ppc64__
++	if (measure_mode) {
++		uint64_t	since = mach_absolute_time();
++		void		***frame = __builtin_frame_address(0);
++
++		thread_block(THREAD_CONTINUE_NULL);
++		/* The frame before this one is lck_mtx_lock's own; LR of who called that is in the one before */
++		measure_slept(MEASURE_MUTEX, lck, (*(void ***)*frame)[2], since);
++	} else
++#endif
+ 	thread_block(THREAD_CONTINUE_NULL);
+ 
+ 	KERNEL_DEBUG(MACHDBG_CODE(DBG_MACH_LOCKS, LCK_MTX_LCK_WAIT_CODE) | DBG_FUNC_END, 0, 0, 0, 0, 0);
+--- a/osfmk/ppc/interrupt.c
++++ b/osfmk/ppc/interrupt.c
+@@ -46,6 +46,8 @@
+ #include <ppc/vmachmon.h>
+ #include <ppc/machine_cpu.h>
+ #include <ppc/watch.h>
++#include <ppc/hw_perfmon.h>
++#include <ppc/measure.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+ 
+@@ -132,6 +134,13 @@ struct savearea * interrupt(
+ 
+ 			etimer_intr(USER_MODE(ssp->save_srr1), ssp->save_srr0);	/* Handle event timer */
+ 			watch_timer(ssp->save_srr0);			/* This processor takes its timer: do the others? */
++			if (measure_mode)
++				measure_timer(ssp);
++			break;
++
++		case T_PERF_MON:
++			if (!measure_interruption(ssp))			/* The kernel's own measurement, or a task's */
++				perfmon_handle_pmi(ssp);
+ 			break;
+ 
+ 		case T_HDEC:
+--- a/osfmk/ppc/locks_ppc.c
++++ b/osfmk/ppc/locks_ppc.c
+@@ -100,6 +100,7 @@
+ #if	CONFIG_DTRACE
+ #define NEED_DTRACE_DEFS
+ #include <../bsd/sys/lockstat.h>
++#include <ppc/measure.h>
+ #endif
+ 
+ #define	LCK_RW_LCK_EXCLUSIVE_CODE	0x100
+@@ -1009,6 +1010,25 @@ MACRO_END
+ 
+ 
+ /*
++ * The sleep of a thread that waits for a read-write lock; the measurement counts it by who wants the lock.
++ */
++static wait_result_t
++lck_rw_block(
++	lck_rw_t	*lck,
++	void		*caller)
++{
++	uint64_t		since;
++	wait_result_t	res;
++
++	if (measure_mode == 0)
++		return thread_block(THREAD_CONTINUE_NULL);
++	since = mach_absolute_time();
++	res = thread_block(THREAD_CONTINUE_NULL);
++	measure_slept(MEASURE_RW, lck, caller, since);
++	return res;
++}
++
++/*
+  *      Routine:        lck_rw_lock_exclusive_gen
+  */
+ void
+@@ -1048,7 +1068,7 @@ lck_rw_lock_exclusive_gen(
+ 			res = assert_wait((event_t)(((unsigned int*)lck)+((sizeof(lck_rw_t)-1)/sizeof(unsigned int))), THREAD_UNINT);
+ 			if (res == THREAD_WAITING) {
+ 				lck_rw_ilk_unlock(lck);
+-				res = thread_block(THREAD_CONTINUE_NULL);
++				res = lck_rw_block(lck, __builtin_return_address(0));
+ #if	CONFIG_DTRACE
+ 				slept = 1;
+ #endif
+@@ -1081,7 +1101,7 @@ lck_rw_lock_exclusive_gen(
+ 			res = assert_wait((event_t)(((unsigned int*)lck)+((sizeof(lck_rw_t)-1)/sizeof(unsigned int))), THREAD_UNINT);
+ 			if (res == THREAD_WAITING) {
+ 				lck_rw_ilk_unlock(lck);
+-				res = thread_block(THREAD_CONTINUE_NULL);
++				res = lck_rw_block(lck, __builtin_return_address(0));
+ #if	CONFIG_DTRACE
+ 				slept = 1;
+ #endif
+@@ -1209,7 +1229,7 @@ lck_rw_lock_shared_gen(
+ 			res = assert_wait((event_t)(((unsigned int*)lck)+((sizeof(lck_rw_t)-1)/sizeof(unsigned int))), THREAD_UNINT);
+ 			if (res == THREAD_WAITING) {
+ 				lck_rw_ilk_unlock(lck);
+-				res = thread_block(THREAD_CONTINUE_NULL);
++				res = lck_rw_block(lck, __builtin_return_address(0));
+ #if	CONFIG_DTRACE
+ 				slept = 1;
+ #endif
+@@ -1311,7 +1331,7 @@ lck_rw_lock_shared_to_exclusive_gen(
+ 			res = assert_wait((event_t)(((unsigned int*)lck)+((sizeof(lck_rw_t)-1)/sizeof(unsigned int))), THREAD_UNINT);
+ 			if (res == THREAD_WAITING) {
+ 				lck_rw_ilk_unlock(lck);
+-				res = thread_block(THREAD_CONTINUE_NULL);
++				res = lck_rw_block(lck, __builtin_return_address(0));
+ #if	CONFIG_DTRACE
+ 				slept = 1;
+ #endif
+--- a/osfmk/ppc/lowmem_vectors.s
++++ b/osfmk/ppc/lowmem_vectors.s
+@@ -2355,7 +2355,7 @@ xcpTable:
+ 			.quad	xcpSyscall						; T_SYSTEM_CALL			
+ 			.quad	PassUpTrap						; T_TRACE				
+ 			.quad	PassUpTrap						; T_FP_ASSIST			
+-			.quad	PassUpTrap						; T_PERF_MON				
++			.quad	PassUpRupt						; T_PERF_MON				
+ 			.quad	PassUpVMX						; T_VMX					
+ 			.quad	PassUpTrap						; T_INVALID_EXCP0		
+ 			.quad	PassUpTrap						; T_INVALID_EXCP1			

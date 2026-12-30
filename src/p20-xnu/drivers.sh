@@ -9,8 +9,9 @@
 # disks of disk images (src/p17-kexts/DiskImages), the read-ahead of a start (src/p17-kexts/BootCache), PPP with its tunnels PPPoE,
 # L2TP and PPTP (src/p17-kexts/PPP), IOGraphicsFamily and IONDRVSupport (src/p17-kexts/IOGraphicsFamily) for the display the firmware
 # set up, IOHIDFamily (src/p17-kexts/IOHIDFamily) for keyboards and mice, IOUSBFamily (src/p17-kexts/IOUSBFamily) with the OHCI
-# controller they are on, IONetworkingFamily (src/p17-kexts/IONetworkingFamily) with the drivers of two network cards, and the driver of
-# the Radeon R7 430 (src/p4-r7430). They are built against the headers of the kernel they are for.
+# and xHCI controllers they are on, USB disks (src/p17-kexts/IOUSBMassStorageClass), IONetworkingFamily
+# (src/p17-kexts/IONetworkingFamily) with the drivers of two network cards, and the driver of the Radeon R7 430 (src/p4-r7430). They
+# are built against the headers of the kernel they are for.
 #
 # Usage: src/p20-xnu/drivers.sh <build folder> <mach_kernel> <out folder>
 #   <build folder>  what src/p20-xnu/build.sh printed: the kernel's source, and beside it what was built of it
@@ -75,6 +76,9 @@ kext PowerNVNVRAM PowerNVNVRAM.cpp opalnvram.cpp
 kext PowerNVSensors PowerNVSensors.cpp
 kext DiskImages DiskImages.cpp
 kext PowerNVATAPI -I "$out/IOSCSIArchitectureModelFamily.source/include" PowerNVATAPI.cpp
+"$kexts/IOUSBMassStorageClass/build.sh" -K "$headers" -U "$out/IOUSBFamily.source" -S "$out/IOSCSIArchitectureModelFamily.source/include" -o "$out" \
+  > "$out/IOUSBMassStorageClass.txt" 2>&1 ||
+  { tail -20 "$out/IOUSBMassStorageClass.txt" >&2; echo 'drivers: IOUSBMassStorageClass does not build' >&2; exit 1; }
 "$kexts/cd9660/build.sh" -K "$headers" -o "$out" > "$out/cd9660.txt" 2>&1 ||
   { tail -20 "$out/cd9660.txt" >&2; echo 'drivers: cd9660 does not build' >&2; exit 1; }
 "$kexts/autofs/build.sh" -K "$headers" -o "$out" > "$out/autofs.txt" 2>&1 ||
@@ -97,11 +101,11 @@ python3 -I "$root/src/p20-xnu/system_kext.py" -o "$out" "$source" "$kernel" > "$
 packed=("$out"/System.kext)
 for name in AppleMacRISC4PE PowerNVXICS PowerNVClock PowerNVPower PowerNVEvents PowerNVNVRAM PowerNVSensors IOPCIFamily PowerNVPCI IOStorageFamily PowerNVAHCI PowerNVIPR \
   IOGraphicsFamily IONDRVSupport IOHIDFamily IOHIDSystem IOHIDUserClient IOHIDEventDriver IOHIDEventDriverSafeBoot IOUSBFamily \
-  IOUSBUserClient AppleUSBOHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver IOUSBHIDDriverSafeBoot; do
+  IOUSBUserClient AppleUSBOHCI AppleUSBXHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver IOUSBHIDDriverSafeBoot; do
   packed+=("$out/$name.kext")
 done
 for name in IOCDStorageFamily IODVDStorageFamily IOSCSIArchitectureModelFamily IOSCSIBlockCommandsDevice IOSCSIMultimediaCommandsDevice \
-    IOSCSIReducedBlockCommandsDevice SCSITaskUserClient PowerNVATAPI DiskImages cd9660 autofs msdosfs ntfs smbfs webdav_fs \
+    IOSCSIReducedBlockCommandsDevice SCSITaskUserClient IOUSBMassStorageClass PowerNVATAPI DiskImages cd9660 autofs msdosfs ntfs smbfs webdav_fs \
     cddafs BootCache PPP L2TP.ppp/Contents/PlugIns/L2TP PPPoE.ppp/Contents/PlugIns/PPPoE PPTP.ppp/Contents/PlugIns/PPTP; do
   packed+=("$out/$name.kext")
 done
