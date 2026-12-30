@@ -106,6 +106,14 @@ void *memset(void *dst, int c, size_t n)
 
 /* --- console --- */
 
+static uint64_t mftb(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("mftb %0" : "=r"(v));
+	return v;
+}
+
 struct line {
 	char buf[160];
 	int64_t len;
@@ -144,18 +152,22 @@ static void line_dec(struct line *l, uint64_t v)
 /*
  * OPAL_CONSOLE_WRITE on terminal 0 (doc/opal-api/opal-console-read-write-1-2.rst lines 29-49): the
  * length goes by pointer and comes back as the count written; partial writes are valid, so the
- * rest is written again; OPAL_BUSY and OPAL_BUSY_EVENT are retried a bounded number of times.
+ * rest is written again; OPAL_BUSY, OPAL_BUSY_EVENT and OPAL_HARDWARE, a service processor's console
+ * without room, are retried for 5 s. That console sends what follows the first text only when OPAL is
+ * polled (skiboot hw/fsp/fsp-console.c fsp_write_vserial, out_poke), so each write is followed by a poll.
  */
 static long console_write(const char *buf, int64_t len)
 {
+	uint64_t began = mftb(), events;
 	int tries = 0;
 
 	while (len > 0) {
 		int64_t n = len;
 		long rc = opal_console_write(0, &n, buf);
 
-		if (rc == OPAL_BUSY || rc == OPAL_BUSY_EVENT) {
-			if (++tries > 1000)
+		opal_poll_events(&events);
+		if (rc == OPAL_BUSY || rc == OPAL_BUSY_EVENT || rc == OPAL_HARDWARE) {
+			if (mftb() - began > 5 * 512000000UL)	/* POWER8's timebase */
 				return rc;
 			continue;
 		}
@@ -187,14 +199,6 @@ static uint64_t mfmsr(void)
 	uint64_t v;
 
 	__asm__ volatile("mfmsr %0" : "=r"(v));
-	return v;
-}
-
-static uint64_t mftb(void)
-{
-	uint64_t v;
-
-	__asm__ volatile("mftb %0" : "=r"(v));
 	return v;
 }
 
@@ -284,6 +288,45 @@ static void exc_install(void)
 	__asm__ volatile("mtspr %0, %1" : : "i"(SPRN_HSPRG0), "r"(&exc_area.frame) : "memory");
 	memcpy(dst, src, len);
 	cache_sync(EXC_COPY_START, len);
+}
+
+/* --- where OPAL is --- */
+
+/*
+ * r8 and r9 hold OPAL's base and entry when skiboot or the kernel's own loader (kexec -s) starts the layer. The
+ * kexec of a petitboot of 2017 loads by kexec -l alone and leaves in them what Linux had there (kexec-lite
+ * 2d3dbf7 kexec_trampoline.S, "Kernel calling convention": r3, r4 and r5). The tree has both in /ibm,opal
+ * (skiboot core/opal.c add_opal_node), and what it says holds.
+ */
+static void opal_by_tree(const void *fdt, uint64_t *base, uint64_t *entry)
+{
+	const struct fdt_hdr *h = fdt;
+	const uint8_t *p = (const uint8_t *)fdt + h->off_dt_struct;
+	const uint8_t *end = p + h->size_dt_struct;
+	const char *strs = (const char *)fdt + h->off_dt_strings;
+	uint64_t b = 0, e = 0;
+
+	while (p < end) {
+		uint32_t tok = be32(p), plen;
+
+		p += 4;
+		if (tok == 1) {
+			p += (str_len((const char *)p) + 4) & ~3UL;
+		} else if (tok == 3) {
+			plen = be32(p);
+			if (plen == 8 && str_eq(strs + be32(p + 4), "opal-base-address"))
+				b = be64(p + 8);
+			if (plen == 8 && str_eq(strs + be32(p + 4), "opal-entry-address"))
+				e = be64(p + 8);
+			p += 8 + ((plen + 3) & ~3U);
+		} else if (tok != 2 && tok != 4) {
+			break;
+		}
+	}
+	if (b && e) {
+		*base = b;
+		*entry = e;
+	}
 }
 
 /* --- the threads kexec may have left waiting --- */
@@ -698,7 +741,7 @@ static void kept_write(const char *text, uint64_t len)
 		if (rc == OPAL_SUCCESS && n > 0) {
 			done += n;
 			began = mftb();
-		} else if ((rc != OPAL_SUCCESS && rc != OPAL_BUSY && rc != OPAL_BUSY_EVENT) ||
+		} else if ((rc != OPAL_SUCCESS && rc != OPAL_BUSY && rc != OPAL_BUSY_EVENT && rc != OPAL_HARDWARE) ||
 			   mftb() - began > 5 * 512000000UL) {	/* POWER8's timebase */
 			return;
 		}
@@ -846,6 +889,9 @@ void c_main(void *fdt, uint64_t opal_base, uint64_t opal_entry, uint64_t here)
 	uint64_t msr = mfmsr();
 	unsigned int i;
 
+	/* before the first line: without OPAL there is no console to say anything on */
+	if (fdt && h->magic == 0xd00dfeed)
+		opal_by_tree(fdt, &opal_base, &opal_entry);
 	p6_opal_base = opal_base;
 	p6_opal_entry = opal_entry;
 

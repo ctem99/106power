@@ -1,0 +1,68 @@
+From: 106power
+Subject: [PATCH] ppc/pnv: machine option for the numbers of chips in dual-chip modules
+
+Origin: 106power P7
+
+POWER8 machines with two chips in a module number them 0, 1, 0x10, 0x11: the
+device tree of an IBM Power System S822L in skiboot's
+hdata/test/p81-811.spira.dts. The numbers of threads (PIR), of interrupt
+presenters and of PCI host bridges follow from them and have gaps. QEMU counts
+0, 1, 2, 3. The machine option dual-chip-modules=on gives the real numbers,
+for example "-M powernv8,dual-chip-modules=on -smp 20,sockets=4,cores=5".
+---
+--- a/hw/ppc/pnv.c
++++ b/hw/ppc/pnv.c
+@@ -1302,7 +1302,9 @@
+ 
+         snprintf(chip_name, sizeof(chip_name), "chip[%d]", i);
+         object_property_add_child(OBJECT(pnv), chip_name, chip);
+-        object_property_set_int(chip, "chip-id", i, &error_fatal);
++        object_property_set_int(chip, "chip-id",
++                                pnv->dual_chip_modules ? (i >> 1) << 4 | (i & 1)
++                                                       : i, &error_fatal);
+         object_property_set_int(chip, "nr-cores", machine->smp.cores,
+                                 &error_fatal);
+         object_property_set_int(chip, "nr-threads", machine->smp.threads,
+@@ -3365,8 +3367,19 @@
+                                               Error **errp)
+ {
+     visit_type_size(v, name, &PNV_MACHINE(obj)->chip_ram_distance, errp);
++}
++
++static bool pnv_machine_get_dual_chip_modules(Object *obj, Error **errp)
++{
++    return PNV_MACHINE(obj)->dual_chip_modules;
+ }
+ 
++static void pnv_machine_set_dual_chip_modules(Object *obj, bool value,
++                                              Error **errp)
++{
++    PNV_MACHINE(obj)->dual_chip_modules = value;
++}
++
+ static void pnv_machine_power8_class_init(ObjectClass *oc, const void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+@@ -3624,6 +3637,12 @@
+     object_class_property_set_description(oc, "hb-mode",
+                               "Use a hostboot like boot loader");
+ 
++    object_class_property_add_bool(oc, "dual-chip-modules",
++                                   pnv_machine_get_dual_chip_modules,
++                                   pnv_machine_set_dual_chip_modules);
++    object_class_property_set_description(oc, "dual-chip-modules",
++                              "Number the chips as modules of two do: "
++                              "0, 1, 0x10, 0x11, 0x20 ...");
+     object_class_property_add(oc, "chip-ram-distance", "size",
+                               pnv_machine_get_chip_ram_distance,
+                               pnv_machine_set_chip_ram_distance, NULL, NULL);
+--- a/include/hw/ppc/pnv.h
++++ b/include/hw/ppc/pnv.h
+@@ -102,6 +102,7 @@
+ 
+     hwaddr       fw_load_addr;
+     uint64_t     chip_ram_distance;
++    bool         dual_chip_modules;
+ 
+     bool         big_core;
+     bool         lpar_per_core;
