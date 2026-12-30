@@ -32,10 +32,6 @@ REDRAW, ENTER, UP, DOWN = "\x0c", "\r", "\x1b[A", "\x1b[B"
 # utils/bb-kexec-reboot; op-build v1.17 openpower/overlay/etc/inittab, "restart", and package/petitboot/kexec-restart). `kexec -e -f` typed in the shell
 # leaves that out; with it petitboot's Linux stood still on the machine before the new kernel in two of four starts ("soft lockup", kopald). Its
 # messages go to the console from here on, so that one that stands still says where
-# In every start in which it came later than some 60 s after the menu the kexec hung (89, 95 and 108 s; 28 to 42 s went through): the threads
-# are in deep idle states by then, which is the likely cause. They are switched off first, and each thread gets up once.
-AWAKE = ("for s in /sys/devices/system/cpu/cpu*/cpuidle/state[1-9]*/disable; do echo 1 > $s; done; "
-         "cat /sys/devices/system/cpu/cpu0/cpuidle/state*/name /sys/devices/system/cpu/cpu0/cpuidle/state*/disable; sleep 3")
 INTO = "dmesg -n 8; if grep -q ':restart:.*kexec' /etc/inittab; then kill -QUIT 1; else kexec -e -f; fi"
 
 # From the kexec to the shell: what the console says at each stage, and the seconds it may take. analysis/s822-first-start.md
@@ -576,8 +572,6 @@ class First:
 
     def start(self):
         self.load()
-        code, out = self.console.run(AWAKE, 60 * self.o.slow)
-        say("deep idle states off: " + ("not all: " if code else "") + " ".join(out.split())[-120:])
         say("kexec: the layer and the kernel take over")
         self.console.type(f"\x15{INTO}\r")
         self.follow()
