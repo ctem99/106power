@@ -1,0 +1,29 @@
+An event service keeps the array with the usages of its device. It overwrote it with one of its own without letting it go, and at its end it
+let the last one go on embedded systems only: the arrays, their dictionaries and numbers stayed behind for each keyboard and each mouse
+that was pulled out.
+
+--- a/IOHIDFamily/IOHIDEventService.cpp
++++ b/IOHIDFamily/IOHIDEventService.cpp
+@@ -840,6 +840,8 @@
+             }
+         }
+         
++        if ( _deviceUsagePairs )        // getDeviceUsagePairs() has the provider's already
++            _deviceUsagePairs->release();
+         _deviceUsagePairs = functions;
+     }
+     
+@@ -1207,12 +1209,12 @@
+         _capsTimerEventSource = 0;
+     }
+     
+-#if TARGET_OS_EMBEDDED
+     if ( _deviceUsagePairs ) {
+         _deviceUsagePairs->release();
+         _deviceUsagePairs = NULL;
+     }
+     
++#if TARGET_OS_EMBEDDED
+     if ( _clientDict ) {
+         assert(_clientDict->getCount() == 0);
+         _clientDict->release();

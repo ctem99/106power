@@ -10,7 +10,7 @@ its end, and waited for the second part for ever.
 
 --- a/hw/usb/hcd-xhci.c
 +++ b/hw/usb/hcd-xhci.c
-@@ -1603,7 +1603,8 @@
+@@ -1677,7 +1677,8 @@
                  edtla = 0;
              }
              xhci_event(xhci, &event, TRB_INTR(*trb));
