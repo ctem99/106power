@@ -261,7 +261,9 @@ def libstdcxx(p):
     build.install(made + "/src/.libs/libstdc++.a", p.archives + "/libstdc++-static.a")
     p.link("/usr/lib/libstdc++.6.0.9.dylib", ["-dylib", "-macosx_version_min", "10.6", "-install_name", "/usr/lib/libstdc++.6.dylib",
            "-compatibility_version", "7", "-current_version", "7.9"] + sorted(glob.glob(made + "/src/*.o") + glob.glob(made + "/libsupc++/*.o")
-           + glob.glob(made + "/libmath/*.o")) + [p.libgcc() + "/libgcc.a", "-lSystem.B"])
+           + glob.glob(made + "/libmath/*.o"))
+           # __eprintf, of old assertions, stands in this library too: 10.5's OpenGL takes it from here
+           + [os.path.dirname(p.obj) + "/runtime/_eprintf.o", p.libgcc() + "/libgcc.a", "-lSystem.B"])
     p.into_root("/usr/lib/libstdc++.6.0.9.dylib")
 
 
@@ -382,6 +384,10 @@ def runtime(p):
                             body[n + 4] &= ~0x10      # no longer private
                 at += word(at + 4)
             files[name] = (body, given, taken)
+    fallback, own = "__Unwind_fallback_frame_state_for", []
+    if p.arch == "ppc64":       # libgcc/fallback.c says why
+        files = {n: f for n, f in files.items() if fallback not in f[1]}
+        own = p.compile([build.HERE + "/libgcc/fallback.c"], ["-Wall", "-Werror", "-std=gnu99"], into="own")
     given = set().union(*(g for _, g, _ in files.values()))
     if wanted - given:
         raise build.Failed("not in the compiler's runtime: " + " ".join(sorted(wanted - given)))
@@ -396,7 +402,7 @@ def runtime(p):
     for n in chosen:
         with open(p.obj + "/" + n, "wb") as f:
             f.write(files[n][0])
-    p.archive("libcompiler_rt.a", [p.obj + "/" + n for n in chosen])
+    p.archive("libcompiler_rt.a", [p.obj + "/" + n for n in chosen] + own)
 
 
 def csu(p):

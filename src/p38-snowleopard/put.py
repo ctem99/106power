@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Puts the slices that build.py made into a running Snow Leopard guest of src/p36-leopard/run.sh, beside the slices its files have.
 
-Usage: put.py --folder FOLDER [--arch ppc64] [PATH ...]
+Usage: put.py --folder FOLDER [--arch ppc64] [--from FOLDER] [--no-cache] [PATH ...]
+--from: a folder that holds files at their places in the system, each with the slice wanted, in place of build.py's.
 PATH: a file's place in the system; without one, every library that is built, and dyld. A file that is not there is added with this one
 slice; the others keep their slices byte by byte. Each is written beside the old one and moved into its place, so that running
 programs keep what they have open. Then the guest's shared cache is made anew: its 32-bit programs would do without it otherwise,
@@ -40,10 +41,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--folder", required=True)
     p.add_argument("--arch", default="ppc64", choices=sorted(build.CPU))
+    p.add_argument("--from", dest="source", default=None)
     p.add_argument("--no-cache", action="store_true")
     p.add_argument("paths", nargs="*")
     a = p.parse_args()
-    out, kept = build.WORK + "/out/" + a.arch, build.WORK + "/guest"
+    out, kept = a.source or build.WORK + "/out/" + a.arch, build.WORK + "/guest"
     shutil.rmtree(kept, ignore_errors=True)
     os.makedirs(kept)
     paths = a.paths or sorted(os.path.join(t, f)[len(out):] for t, _, files in os.walk(out) for f in files if not f.endswith(".o"))
