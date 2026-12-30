@@ -1,0 +1,249 @@
+Each processor keeps free elements of the zones that are often asked: up to 30, and not more than 16 KB of one zone.
+Every element that was taken or given back took the zone's one lock: an entry of a map and an object for each mmap() and munmap(), messages,
+descriptors, all of kalloc(). A zone gets its lists after 1000 elements; one with a limit or with memory of others gets none, and none does
+with the boot-args -zc, -zp and zlog.
+
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -350,6 +350,7 @@ kernel_bootstrap_thread(void)
+ 
+ 	serial_keyboard_init();		/* Start serial keyboard if wanted */
+ 
++	zone_keep_start();
+ 	vm_page_init_local_q();
+ 
+ 	thread_bind(PROCESSOR_NULL);
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -92,6 +92,7 @@
+ #include <vm/vm_page.h>
+ 
+ #include <machine/machparam.h>
++#include <machine/machine_routines.h>
+ 
+ #include <libkern/OSDebug.h>
+ #include <sys/kdebug.h>
+@@ -559,6 +560,9 @@ use_this_allocation:
+ 	 *	Add the zone to the all-zones list.
+ 	 */
+ 
++		z->kept = NULL;
++	z->kept_limit = 0;
++	z->taken = 0;
+ 	z->next_zone = ZONE_NULL;
+ 	thread_call_setup(&z->call_async_alloc, zalloc_async, z);
+ 	simple_lock(&all_zones_lock);
+@@ -883,6 +887,110 @@ extern volatile SInt32 kfree_nop_count;
+ extern volatile SInt32 kfree_nop_count;
+ 
+ /*
++ *	A zone that is often asked gets a list of free elements for each processor.  Taking an element and giving one back needs no
++ *	lock then, and the zone's own is taken once for half a list.  The elements in the lists count as used, and the garbage
++ *	collection does not see them.  A list is used with preemption disabled; zones are not used from interruptions.
++ */
++#define ZONE_KEPT		30
++#define ZONE_KEPT_BYTES	16384			/* No processor keeps more than this of one zone */
++#define ZONE_OFTEN		1000
++
++struct zone_kept {
++	unsigned int	count;
++	unsigned int	unused;
++	vm_offset_t		elem[ZONE_KEPT];
++	uint64_t		pad;				/* 256 bytes: no line belongs to two processors */
++};
++
++extern boolean_t			zone_check;
++static thread_call_data_t	zone_keep_call;
++static volatile boolean_t	zone_keep_ready = FALSE;
++
++/* Gives the lists to all zones that are asked often */
++static void
++zone_keep_all(
++	__unused thread_call_param_t	p0,
++	__unused thread_call_param_t	p1)
++{
++	unsigned int	cpus = ml_get_cpu_slots(), limit;
++	vm_size_t		size = cpus * sizeof(struct zone_kept);
++	zone_t			z;
++	int				i, zones;
++
++	simple_lock(&all_zones_lock);
++	z = first_zone;
++	zones = num_zones;
++	simple_unlock(&all_zones_lock);
++
++	for (i = 0; i < zones; i++, z = z->next_zone) {
++		struct zone_kept	*kept;
++
++		if (z->taken < ZONE_OFTEN || z->kept != NULL || z->exhaustible || z->allows_foreign || !z->collectable)
++			continue;
++		limit = (unsigned int)(ZONE_KEPT_BYTES / z->elem_size);
++		if (limit < 4)
++			continue;
++		if ((kept = (struct zone_kept *)kalloc(size + 128)) == NULL)
++			break;
++		kept = (struct zone_kept *)(((uintptr_t)kept + 127) & ~(uintptr_t)127);
++		bzero((void *)kept, size);
++		z->kept_limit = limit < ZONE_KEPT ? limit : ZONE_KEPT;
++		lock_zone(z);						/* Its end orders the stores before for who does not take the lock */
++		z->kept = kept;
++		unlock_zone(z);
++	}
++}
++
++/* From now on zones get them; called once, when threads run */
++void
++zone_keep_start(void)
++{
++	if (check_freed_element || zfree_clear || zone_check || zrecords)
++		return;								/* Each element is to be looked at */
++	thread_call_setup(&zone_keep_call, zone_keep_all, NULL);
++	zone_keep_ready = TRUE;
++}
++
++/* Fills up this processor's list by half from the zone, which is locked */
++static void
++zone_keep_more(
++	zone_t	zone)
++{
++	struct zone_kept	*kept;
++	vm_offset_t			elem;
++
++	disable_preemption();
++	kept = &zone->kept[cpu_number()];
++	while (kept->count < zone->kept_limit / 2) {
++		REMOVE_FROM_ZONE(zone, elem, vm_offset_t);
++		if (elem == 0)
++			break;
++		kept->elem[kept->count++] = elem;
++	}
++	enable_preemption();
++}
++
++/* Gives the half of this processor's list that waits the longest back to the zone, which is locked */
++static void
++zone_keep_less(
++	zone_t	zone)
++{
++	struct zone_kept	*kept;
++	unsigned int		i, less = zone->kept_limit / 2;
++
++	disable_preemption();
++	kept = &zone->kept[cpu_number()];
++	if (kept->count >= less) {
++		for (i = 0; i < less; i++)
++			ADD_TO_ZONE(zone, kept->elem[i]);
++		for (; i < kept->count; i++)
++			kept->elem[i - less] = kept->elem[i];
++		kept->count -= less;
++	}
++	enable_preemption();
++}
++
++/*
+  *	zalloc returns an element from the specified zone.
+  */
+ void *
+@@ -893,8 +1001,9 @@ zalloc_canblock(
+ 	vm_offset_t	addr;
+ 	kern_return_t retval;
+ 	void	  	*bt[MAX_DEPTH];		/* only used if zone logging is enabled */
+-	int 		numsaved = 0;
++		int		numsaved = 0;
+ 	int		i;
++	boolean_t	often;
+ 
+ 	assert(zone != ZONE_NULL);
+ 
+@@ -903,11 +1012,29 @@ zalloc_canblock(
+ 	 */
+ 
+ 	if (DO_LOGGING(zone))
+-	        numsaved = OSBacktrace(&bt[0], MAX_DEPTH);
++	        		numsaved = OSBacktrace(&bt[0], MAX_DEPTH);
+ 
++	if (zone->kept) {
++		struct zone_kept	*kept;
++
++		disable_preemption();
++		kept = &zone->kept[cpu_number()];
++		if (kept->count) {
++			addr = kept->elem[--kept->count];
++			enable_preemption();
++			TRACE_MACHLEAKS(ZALLOC_CODE, ZALLOC_CODE_2, zone->elem_size, addr);
++			return((void *)addr);
++		}
++		enable_preemption();
++	}
++
+ 	lock_zone(zone);
+ 
+ 	REMOVE_FROM_ZONE(zone, addr, vm_offset_t);
++	if (addr && zone->kept)
++		zone_keep_more(zone);
++	else if (++zone->taken == 0)
++		zone->taken = ZONE_OFTEN;
+ 
+ 	while ((addr == 0) && canblock && (zone->doing_gc)) {
+ 		zone->waiting = TRUE;
+@@ -1137,7 +1264,10 @@ empty_slot:
+ 	}
+ #endif
+ 
++	often = zone->kept == NULL && zone->taken % ZONE_OFTEN == 0 && zone_keep_ready;
+ 	unlock_zone(zone);
++	if (often)
++		thread_call_enter(&zone_keep_call);
+ 
+ success:
+ 	TRACE_MACHLEAKS(ZALLOC_CODE, ZALLOC_CODE_2, zone->elem_size, addr);
+@@ -1251,6 +1381,19 @@ zfree(
+ 		return;
+ 	}
+ 
++	if (zone->kept) {
++		struct zone_kept	*kept;
++
++		disable_preemption();
++		kept = &zone->kept[cpu_number()];
++		if (kept->count < zone->kept_limit) {
++			kept->elem[kept->count++] = elem;
++			enable_preemption();
++			return;
++		}
++		enable_preemption();
++	}
++
+ 	lock_zone(zone);
+ 
+ 	/*
+@@ -1338,6 +1481,8 @@ zfree(
+ 				panic("zfree");
+ 	}
+ 	ADD_TO_ZONE(zone, elem);
++	if (zone->kept)
++		zone_keep_less(zone);
+ #if MACH_ASSERT
+ 	if (zone->count < 0)
+ 		panic("zfree: count < 0!");
+--- a/osfmk/kern/zalloc.h
++++ b/osfmk/kern/zalloc.h
+@@ -113,6 +113,9 @@ struct zone {
+ 	struct zone *	next_zone;	/* Link for all-zones list */
+ 	call_entry_data_t	call_async_alloc;	/* callout for asynchronous alloc */
+ 	const char	*zone_name;	/* a name for the zone */
++	struct zone_kept *kept;		/* free elements that each processor has for itself, by its number, or NULL */
++	unsigned int	kept_limit;	/* how many each may have */
++	unsigned int	taken;		/* how often an element came from the zone itself; from then on see zone_keep_all */
+ #if	ZONE_DEBUG
+ 	queue_head_t	active_zones;	/* active elements */
+ #endif	/* ZONE_DEBUG */
+@@ -128,6 +131,8 @@ extern void		zone_bootstrap(void) __attribute__((secti
+ extern void		zone_bootstrap(void) __attribute__((section("__TEXT, initcode")));
+ 
+ /* Init zone module */
++extern void		zone_keep_start(void);	/* From now on processors keep elements of zones that are often asked */
++
+ extern void		zone_init(
+ 					vm_size_t	map_size) __attribute__((section("__TEXT, initcode")));
+ 
