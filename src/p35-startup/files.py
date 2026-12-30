@@ -36,6 +36,7 @@ PORT = (
     ('usr/libexec/kextd', KEXTD), ('sbin/kextload', KEXTD), ('sbin/kextunload', KEXTD), ('usr/sbin/kextstat', KEXTD),
     ('System/Library/SystemProfiler/SPExtensionsReporter.spreporter/*', KEXTD),
     ('System/Library/LaunchDaemons/com.apple.kextd.plist', 'has the port over which the 64-bit kernel asks kextd, src/p36-leopard/disk.sh'),
+    ('Library/LaunchDaemons/org.106power.serial-login.plist', "a login on the machine's serial line, src/p36-leopard/disk.sh"),
     ('mach_kernel.ctfsys', "the 64-bit kernel's types for DTrace, src/p36-leopard/types.py"),
     ('Library/SystemProfiler/SPHardwareReporter.spreporter/*', 'counts CPUs, cores and threads apart, src/p20-kextd'),
     ('System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow', CORES),
