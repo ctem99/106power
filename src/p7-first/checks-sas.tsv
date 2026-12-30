@@ -1,0 +1,8 @@
+# What runs at the shell of a start whose drivers have the SAS adapter; the form is that of checks.tsv. It only reads: volumes gives the sha256 of
+# the first MiB of each volume, to be compared with what another system reads there. PowerNVIPR's own line of each volume is compared by first.py.
+kernel	30	Darwin .*xnu-1504	/usr/bin/uname -a
+processors	30	hw\.ncpu: {threads}\n(?s:.*)hw\.physicalcpu: {cores}\n(?s:.*)hw\.logicalcpu: {threads}\n	/usr/sbin/sysctl hw.ncpu hw.activecpu hw.physicalcpu hw.logicalcpu hw.packages; /usr/sbin/sysctl hw.model hw.cputype hw.cpusubtype hw.cachelinesize hw.l1icachesize hw.l1dcachesize hw.l2cachesize hw.l3cachesize
+memory	30	hw\.memsize: {memory}\n	/usr/sbin/sysctl hw.memsize hw.pagesize vm.swapusage
+HID0	60	look: (\d+) of \1 processors read, 1 sets of values, HID0 changed on 0\n	/usr/sbin/sysctl -n debug.look
+volumes	60	(?s)\A(?!.*BAD).*sha256 [0-9a-f]{{64}} of the first 1048576 bytes.*status 0	/usr/local/bin/volumes
+mounted	30	(?s)\A(?!.*/dev/disk)root_device on / \(hfs, local, read-only\).*status 0	/sbin/mount

@@ -3,9 +3,9 @@
  * Intel alone. The order of the steps that bring the card up follows OpenBSD's em(4), sys/dev/pci/if_em.c and if_em_hw.c of
  * OpenBSD 6.9, and e1000ereg.h has the registers' names from there (the licence is there).
  *
- * Why this card. QEMU has no model of the BCM5719, and no driver can serve both: they share neither registers nor rings. This one is the
- * nearest it does well: PCI Express, interrupts by message, addresses of 64 bits, checksums made by the card. So what a driver for the
- * other needs around itself is here already: the family, the message's way (PowerNVPCI, PowerNVXICS), the packets' memory and its addresses.
+ * Why this card. QEMU has it, and it is like the BCM5719 of real machines (src/p17-kexts/PowerNVBCM5719) in what a driver needs around
+ * itself: PCI Express, interrupts by message, addresses of 64 bits, checksums made by the card. The two share neither registers nor
+ * rings. A model of the BCM5719 is in the project's fork of QEMU alone (src/p16-qemu/patches/bcm5719).
  *
  * The packets. They go to and from the card where they lie, at their real addresses of 64 bits with the bit that leaves the
  * bridge's table out (PowerNVDMA). A ring of 256 descriptors for each way. The card makes and checks the sums of IPv4, TCP and

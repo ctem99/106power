@@ -19,6 +19,7 @@ import sys
 
 SETS = (
     ('grub.cfg', "petitboot's menu, src/p35-startup/set.sh"),
+    ('kboot.conf', "petitboot's menu beside another system's, src/p35-startup/set.sh put --beside"),
     ('grubenv', None),
     ('osx/*/layer.elf', 'the firmware layer, src/p6-firmware'),
     ('osx/*/startup', 'the kernel and its drivers, src/p6-firmware/bundle.py'),

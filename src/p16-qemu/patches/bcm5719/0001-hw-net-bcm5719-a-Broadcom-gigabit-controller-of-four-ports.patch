@@ -1,0 +1,1905 @@
+From: 106power
+Subject: [PATCH] hw/net: bcm5719, a Broadcom gigabit controller of four ports
+
+Origin: 106power P25
+
+A new device, -device bcm5719: one port of the BCM5719 (14e4:1657, revision
+A1), the Ethernet chip of IBM's Power System S822 and of other POWER machines.
+Four of them as functions 0 to 3 of one slot are the whole chip. A driver
+finds the registers in BAR 0, the window to the chip's memory, configuration
+space, the reset of the core with the boot code's answer, the PHY with its
+negotiation, the send ring with checksums and segmentation, the standard and
+the jumbo ring, the return ring, the status block with its tag, coalescing,
+INTx and MSI with the one-shot mode, and in BAR 2 the management processor
+with its locks and events. partner-speed=10|100|1000 is what the other end of
+the cable can do, ape=off a chip without management firmware, mailbox=off
+one whose boot code leaves no station address in its memory.
+
+Written after Broadcom's programmer's guide (571X-5720-PG102) and what Linux's
+tg3 and OpenBSD's bge(4) rely on. Linux 5.10's tg3 runs all four ports on it.
+What a driver does wrong is said on stderr, "bcm5719.<port>: driver fault:",
+once for each kind: a register touched during the reset, the PHY or a reset
+without the management processor's lock, pieces the chip cannot read, rings
+off their limits, a block that is off on a frame's way.
+
+The BCM570x model of qemu-sgi-origami was looked at and not taken: it is a
+chip of an earlier generation, without PCI Express, MSI, the management
+processor, the jumbo ring's long descriptors and the chip number in 0xF4.
+---
+--- a/hw/net/Kconfig
++++ b/hw/net/Kconfig
+@@ -39,6 +39,11 @@
+     default y if PCI_DEVICES
+     depends on PCI
+ 
++config BCM5719
++    bool
++    default y if PCI_DEVICES
++    depends on PCI_EXPRESS && MSI_NONBROKEN
++
+ config E1000E_PCI_EXPRESS
+     bool
+     default y if PCI_DEVICES || PCIE_DEVICES
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -8,6 +8,7 @@
+ system_ss.add(when: 'CONFIG_PCNET_PCI', if_true: files('pcnet-pci.c'))
+ system_ss.add(when: 'CONFIG_PCNET_COMMON', if_true: files('pcnet.c'))
+ system_ss.add(when: 'CONFIG_E1000_PCI', if_true: files('e1000.c', 'e1000x_common.c'))
++system_ss.add(when: 'CONFIG_BCM5719', if_true: files('bcm5719.c'))
+ system_ss.add(when: 'CONFIG_E1000E_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
+ system_ss.add(when: 'CONFIG_E1000E_PCI_EXPRESS', if_true: files('e1000e.c', 'e1000e_core.c', 'e1000x_common.c'))
+ system_ss.add(when: 'CONFIG_IGB_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
+--- /dev/null
++++ b/hw/net/bcm5719.c
+@@ -0,0 +1,1850 @@
++/*
++ * Broadcom BCM5719, a gigabit Ethernet controller of four ports (PCI
++ * 14e4:1657, revision A1), as a driver of its host rings meets it.
++ *
++ *   -device bcm5719,netdev=<id>[,mac=<address>][,partner-speed=10|100|1000]
++ *           [,ape=off][,mailbox=off][,msi=off][,wol=off]
++ *
++ * One device is one port, a PCI function of its own. The whole chip:
++ *
++ *   -device bcm5719,netdev=n0,addr=0.0,multifunction=on ... addr=0.3
++ *
++ * ape      the management processor's firmware runs (default): its shared
++ *          memory answers, it takes part in the locks and wants to be told
++ *          when a driver comes and goes
++ * mailbox  the boot code leaves the station address in the chip's memory
++ *          (default); without it the address is in the MAC's registers alone
++ * msi      the function can send its interrupts as messages (default)
++ * wol      the boot code's word on the port allows waking by it (default), as
++ *          on IBM's S822. Linux's tg3 then leaves a closed port with a link
++ *          of 100 Mbit/s at most; without it, it switches the PHY off
++ *
++ * What the chip does is written here after its programmer's guide
++ * (Broadcom 571X-5720-PG102, called PG below, with its sections); where that
++ * is silent, after what two drivers rely on: tg3 of Linux and bge(4) of
++ * OpenBSD. No code is taken from either.
++ *
++ * There are: the three ways to the registers and the chip's memory
++ * (BAR 0, the window in it, configuration space), the reset of the core with
++ * its handshake with the boot code, the MII with the PHY's autonegotiation,
++ * the send ring with checksums and segmentation, the standard and the jumbo
++ * producer ring, the first return ring, the status block with its tag, host
++ * coalescing, INTx and MSI with the one-shot mode.
++ *
++ * There are not: MSI-X and with it more than one ring each way, receive
++ * rules, the NVRAM's contents (its arbiter is there), wake-up, EEE, SerDes,
++ * time stamps, migration. An access to a register that has no block here is
++ * logged as unimplemented.
++ *
++ * What a real chip answers with silence, a hang or damaged memory is said
++ * here: "bcm5719.<port>: driver fault: ..." on stderr, once for each kind.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "net/checksum.h"
++#include "net/eth.h"
++#include "net/net.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/net/mii.h"
++#include "hw/pci/msi.h"
++#include "hw/pci/pci_device.h"
++#include "hw/pci/pcie.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define TYPE_BCM5719 "bcm5719"
++#define VENDOR_BROADCOM 0x14e4
++OBJECT_DECLARE_SIMPLE_TYPE(Bcm5719State, BCM5719)
++
++#define REGS_SIZE       0x10000
++#define WINDOW          0x8000
++#define APE_SIZE        0x10000
++#define SRAM_SIZE       0x10000
++#define FRAME_MAX       (64 * KiB + 256)
++#define JUMBO_MAX       9622            /* PG 6.5.2.2 */
++
++/* configuration space (PG 13.2) */
++#define CFG_PM                  0x48
++#define CFG_MSI                 0x58
++#define CFG_MISC_CTL            0x68
++#define   MISC_CLEAR_INT          0x0001
++#define   MISC_MASK_INT           0x0002
++#define   MISC_BYTE_SWAP          0x0004
++#define   MISC_WORD_SWAP          0x0008
++#define   MISC_PCISTATE_RW        0x0010
++#define   MISC_INDIRECT           0x0080
++#define   MISC_TAGGED             0x0200
++#define CFG_DMA_RW              0x6c
++#define CFG_PCISTATE            0x70
++#define   PCISTATE_INT_INACTIVE   0x00000002
++#define   PCISTATE_APE            0x00070000
++#define CFG_CLOCK               0x74
++#define CFG_REG_BASE            0x78
++#define CFG_MEM_BASE            0x7c
++#define CFG_REG_DATA            0x80
++#define CFG_MEM_DATA            0x84
++#define CFG_PCIE                0xac
++#define CFG_PRODID              0xf4
++
++/* mailboxes: the lower word of each pair counts */
++#define MBX_INT0                0x204
++#define MBX_STD_PROD            0x26c
++#define MBX_JUMBO_PROD          0x274
++#define MBX_RET_CONS0           0x284
++#define MBX_SEND_PROD0          0x304
++
++#define MAC_MODE                0x400
++#define   MAC_MODE_HALF           0x00000002
++#define   MAC_MODE_PORT           0x0000000c
++#define   MAC_MODE_MII            0x00000004
++#define   MAC_MODE_GMII           0x00000008
++#define   MAC_MODE_TDE            0x00200000
++#define   MAC_MODE_RDE            0x00400000
++#define   MAC_MODE_FHDE           0x00800000
++#define   MAC_MODE_APE            0x18000000
++#define MAC_STATUS              0x404
++#define   MAC_STATUS_LINK         0x00001000
++#define MAC_EVENT               0x408
++#define MAC_ADDR0               0x410
++#define MAC_RX_MTU              0x43c
++#define MAC_MI_COM              0x44c
++#define   MI_BUSY                 0x20000000
++#define   MI_FAILED               0x10000000
++#define   MI_READ                 0x08000000
++#define   MI_WRITE                0x04000000
++#define MAC_MI_STATUS           0x450
++#define MAC_MI_MODE             0x454
++#define   MI_MODE_AUTOPOLL        0x00000010
++#define MAC_TX_MODE             0x45c
++#define MAC_TX_STATUS           0x460
++#define MAC_RX_MODE             0x468
++#define   MODE_RESET              0x00000001
++#define   MODE_ENABLE             0x00000002
++#define   RX_MODE_PROMISC         0x00000100
++#define MAC_HASH                0x470
++#define SG_DIG_STATUS           0x5b4
++#define TX_STATS                0x800
++#define RX_STATS                0x880
++
++#define SNDDATAI_MODE           0xc00
++#define SNDDATAC_MODE           0x1000
++#define SNDBDS_MODE             0x1400
++#define SNDBDI_MODE             0x1800
++#define SNDBDC_MODE             0x1c00
++#define RCVLPC_MODE             0x2000
++#define RCVLPC_NO_BD            0x224c
++#define RCVDBDI_MODE            0x2400
++#define RCVDBDI_JUMBO           0x2440
++#define RCVDBDI_STD             0x2450
++#define RCVDCC_MODE             0x2800
++#define RCVBDI_MODE             0x2c00
++#define RCVCC_MODE              0x3000
++#define CPMU                    0x3600
++#define CPMU_STATUS             0x362c
++#define CPMU_END                0x36d8
++#define HOSTCC_MODE             0x3c00
++#define   HOSTCC_NOW              0x00000008
++#define   HOSTCC_32BYTE           0x00000100
++#define HOSTCC_RX_TICKS         0x3c08
++#define HOSTCC_TX_TICKS         0x3c0c
++#define HOSTCC_RX_FRAMES        0x3c10
++#define HOSTCC_TX_FRAMES        0x3c14
++#define HOSTCC_RX_FRAMES_INT    0x3c20
++#define HOSTCC_TX_FRAMES_INT    0x3c24
++#define HOSTCC_STATUS_ADDR      0x3c38
++#define MEMARB_MODE             0x4000
++#define BUFMGR_MODE             0x4400
++#define RDMAC_MODE              0x4800
++#define RDMAC_STATUS            0x4804
++#define WDMAC_MODE              0x4c00
++#define WDMAC_STATUS            0x4c04
++#define   DMA_TARGET_ABORT        0x00000004
++#define FTQ_RESET               0x5c00
++#define MSGINT_MODE             0x6000
++#define   MSGINT_ONE_SHOT_OFF     0x00000020
++#define GRC_MODE                0x6800
++#define   GRC_BSWAP_NONFRAME      0x00000002
++#define   GRC_WSWAP_NONFRAME      0x00000004
++#define   GRC_BSWAP_DATA          0x00000010
++#define   GRC_WSWAP_DATA          0x00000020
++#define   GRC_STACK_UP            0x00010000
++#define   GRC_HOST_SENDBDS        0x00020000
++#define   GRC_NO_TX_PHDR          0x00100000
++#define   GRC_NO_RX_PHDR          0x00800000
++#define   GRC_MAC_ATTENTION       0x04000000
++#define GRC_MISC_CFG            0x6804
++#define   GRC_RESET               0x00000001
++#define   GRC_KEEP_PCIE           0x20000000
++#define GRC_LOCAL_CTRL          0x6808
++#define   GRC_SET_INT             0x00000004
++#define NVRAM_CFG1              0x7014
++#define NVRAM_SWARB             0x7020
++
++/* the chip's memory */
++#define SRAM_SEND_RCB           0x100
++#define SRAM_RETURN_RCB         0x200
++#define SRAM_FW_MAILBOX         0xb50
++#define   FW_MAGIC                0x4b657654
++#define SRAM_DATA_SIG           0xb54
++#define SRAM_DATA_CFG           0xb58
++#define   DATA_CFG_BOARD          0x000b0014      /* an S822's: copper, lamps */
++#define   DATA_CFG_WOL            0x00000040
++#define   DATA_CFG_APE            0x00200000
++#define SRAM_PHY_ID             0xb74
++#define SRAM_MAC_HIGH           0xc14
++#define SRAM_MAC_LOW            0xc18
++
++#define RCB_EXTENDED            0x0001
++#define RCB_DISABLED            0x0002
++
++/* send descriptors */
++#define TXD_TCPUDP_CSUM         0x0001
++#define TXD_IP_CSUM             0x0002
++#define TXD_END                 0x0004
++#define TXD_JUMBO               0x0008
++#define TXD_VLAN                0x0040
++#define TXD_PRE_DMA             0x0100
++#define TXD_POST_DMA            0x0200
++
++/* receive descriptors */
++#define RXD_END                 0x0004
++#define RXD_JUMBO               0x0020
++#define RXD_IP_CSUM             0x1000
++#define RXD_TCPUDP_CSUM         0x2000
++#define RXD_IS_TCP              0x4000
++#define RXD_IPV6                0x8000
++#define RXD_ERR_IP_CSUM         0x1000
++
++#define STATUS_UPDATED          0x0001
++#define STATUS_LINK             0x0002
++#define STATUS_ERROR            0x0004
++
++/* BAR 2: the management processor */
++#define APE_EVENT               0x000c
++#define APE_SEG_SIG             0x4000
++#define APE_FW_STATUS           0x400c
++#define APE_FW_FEATURES         0x4010
++#define APE_FW_VERSION          0x4018
++#define APE_HOST_SIG            0x4200
++#define   APE_HOST_MAGIC          0x484f5354
++#define APE_HOST_STATE          0x421c
++#define APE_EVENT_STATUS        0x4300
++#define   APE_EVENT_PENDING       0x80000000
++#define APE_LOCK_REQ            0x8400
++#define APE_LOCK_GRANT          0x8420
++#define APE_LOCKS               8
++#define APE_LOCK_GRC            1
++#define APE_DRIVER              0x1000
++
++/* the PHY */
++#define PHY_ID1                 0x0362
++#define PHY_ID2                 0x5e20          /* as an S822's reads */
++#define PHY_MMD_CTRL            0x0d
++#define PHY_MMD_DATA            0x0e
++#define PHY_AUX_CTL             0x18
++#define PHY_AUX_STAT            0x19
++#define PHY_INT_STAT            0x1a
++#define PHY_SHADOW              0x1c
++
++#define NEGOTIATION_NS          (100 * SCALE_MS)
++#define BOOT_CODE_NS            (2 * SCALE_MS)
++#define RESET_NS                (200 * SCALE_US)    /* tg3 waits 240 */
++
++struct Bcm5719State {
++    PCIDevice parent_obj;
++
++    NICState *nic;
++    NICConf conf;
++    uint32_t partner_speed;
++    bool ape, mailbox, msi, wol;
++
++    MemoryRegion bar0, bar2;
++    uint32_t regs[WINDOW / 4];
++    uint32_t sram[SRAM_SIZE / 4];
++    uint32_t ape_mem[APE_SIZE / 4];     /* the first function's counts */
++
++    uint32_t ape_owner[APE_LOCKS], ape_wanted[APE_LOCKS];
++    int64_t ape_free_at[APE_LOCKS];
++    uint32_t ape_requests;
++    QEMUTimer *ape_timer;
++
++    int64_t usable_at;                  /* the core's reset ends */
++    QEMUTimer *boot_timer;
++
++    uint16_t phy[32], phy_aux[8], phy_shadow[32];
++    struct { uint32_t at; uint16_t value; } mmd[16];    /* clause 45 */
++    uint16_t mmd_at;
++    unsigned int speed;                 /* of the link, 0 without one */
++    bool full;
++    QEMUTimer *link_timer;
++
++    uint32_t send_cons;
++    uint32_t std_cons, jumbo_cons, ret_prod;
++    uint8_t tag;
++    bool pending;                       /* an interrupt the host has not had */
++    uint32_t rx_frames, tx_frames;      /* since the last status block */
++    QEMUTimer *rx_timer, *tx_timer;
++
++    GHashTable *faults;
++    uint8_t frame[FRAME_MAX];
++};
++
++typedef struct Ring {
++    uint64_t address;
++    uint32_t entries, flags;
++} Ring;
++
++static unsigned int port(Bcm5719State *s)
++{
++    return PCI_FUNC(PCI_DEVICE(s)->devfn);
++}
++
++static void fault(Bcm5719State *s, const char *what)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "bcm5719.%u: %s\n", port(s), what);
++    if (g_hash_table_add(s->faults, (gpointer)what)) {
++        error_report("bcm5719.%u: driver fault: %s", port(s), what);
++    }
++}
++
++static inline uint32_t reg(Bcm5719State *s, uint32_t at)
++{
++    return s->regs[at / 4];
++}
++
++static bool on(Bcm5719State *s, uint32_t mode)
++{
++    return reg(s, mode) & MODE_ENABLE;
++}
++
++static uint32_t misc_ctl(Bcm5719State *s)
++{
++    return pci_get_long(PCI_DEVICE(s)->config + CFG_MISC_CTL);
++}
++
++static int64_t now(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++}
++
++/* ---- the host's memory ------------------------------------------------- */
++
++/*
++ * Control data, 32-bit words in the order of the guide's figures. The chip
++ * is big-endian inside (PG 7.1 step 7): with the swap of words alone the
++ * host finds them little-endian, with that of bytes too big-endian.
++ */
++static bool control_read(Bcm5719State *s, uint64_t at, uint32_t *words,
++                         unsigned int count)
++{
++    uint32_t mode = reg(s, GRC_MODE);
++    unsigned int cross = mode & GRC_WSWAP_NONFRAME ? 0 : 1;
++    uint32_t raw[16];
++
++    assert(count <= ARRAY_SIZE(raw) && !(count & 1));
++    if (pci_dma_read(PCI_DEVICE(s), at, raw, 4 * count) != MEMTX_OK) {
++        s->regs[RDMAC_STATUS / 4] |= DMA_TARGET_ABORT;
++        fault(s, "a descriptor lies where the chip cannot read");
++        return false;
++    }
++    for (unsigned int i = 0; i < count; i++) {
++        words[i] = mode & GRC_BSWAP_NONFRAME ? be32_to_cpu(raw[i ^ cross])
++                                             : le32_to_cpu(raw[i ^ cross]);
++    }
++    return true;
++}
++
++static void control_write(Bcm5719State *s, uint64_t at, const uint32_t *words,
++                          unsigned int count)
++{
++    uint32_t mode = reg(s, GRC_MODE);
++    unsigned int cross = mode & GRC_WSWAP_NONFRAME ? 0 : 1;
++    uint32_t raw[16];
++
++    assert(count <= ARRAY_SIZE(raw) && !(count & 1));
++    for (unsigned int i = 0; i < count; i++) {
++        raw[i ^ cross] = mode & GRC_BSWAP_NONFRAME ? cpu_to_be32(words[i])
++                                                   : cpu_to_le32(words[i]);
++    }
++    if (pci_dma_write(PCI_DEVICE(s), at, raw, 4 * count) != MEMTX_OK) {
++        s->regs[WDMAC_STATUS / 4] |= DMA_TARGET_ABORT;
++        fault(s, "a ring or the status block lies where the chip cannot write");
++    }
++}
++
++static void check_swap(Bcm5719State *s)
++{
++    if ((reg(s, GRC_MODE) & (GRC_BSWAP_DATA | GRC_WSWAP_DATA)) !=
++        (GRC_BSWAP_DATA | GRC_WSWAP_DATA)) {
++        fault(s, "frames without the swap of bytes and words are out of order");
++    }
++}
++
++/* an address with the 8 bytes behind it must not pass a 4 GB boundary
++   (PG 7.1 step 22; tg3_4g_overflow_test) */
++static bool crosses(uint64_t at, uint32_t length)
++{
++    return (uint32_t)((uint32_t)at + length + 8) < (uint32_t)at;
++}
++
++/* ---- status block and interrupts ---------------------------------------- */
++
++static bool in_handler(Bcm5719State *s)
++{
++    return reg(s, MBX_INT0) & 0xffffff;
++}
++
++static void update_irq(Bcm5719State *s)
++{
++    PCIDevice *dev = PCI_DEVICE(s);
++    bool active = s->pending && !in_handler(s) &&
++                  !(misc_ctl(s) & MISC_MASK_INT);
++    uint32_t state = pci_get_long(dev->config + CFG_PCISTATE);
++
++    pci_set_long(dev->config + CFG_PCISTATE,
++                 active ? state & ~PCISTATE_INT_INACTIVE
++                        : state | PCISTATE_INT_INACTIVE);
++    if (!msi_enabled(dev)) {
++        pci_set_irq(dev, active);
++        return;
++    }
++    if (!active || !on(s, MSGINT_MODE)) {
++        return;
++    }
++    s->pending = false;
++    /* PG 13.32.1, bit 5: the message masks and acknowledges itself */
++    if (!(reg(s, MSGINT_MODE) & MSGINT_ONE_SHOT_OFF)) {
++        s->regs[MBX_INT0 / 4] = 1;
++        if (!(misc_ctl(s) & MISC_TAGGED)) {
++            fault(s, "one-shot messages without tagged status");
++        }
++    }
++    msi_notify(dev, 0);
++}
++
++static void post_status(Bcm5719State *s)
++{
++    uint64_t at = (uint64_t)reg(s, HOSTCC_STATUS_ADDR) << 32 |
++                  reg(s, HOSTCC_STATUS_ADDR + 4);
++    uint32_t block[8] = { STATUS_UPDATED };
++
++    if (!on(s, HOSTCC_MODE)) {
++        return;
++    }
++    timer_del(s->rx_timer);
++    timer_del(s->tx_timer);
++    s->rx_frames = s->tx_frames = 0;
++    if (!at || (at & 63)) {
++        fault(s, "no status block, or one off its boundary");
++        return;
++    }
++    if ((reg(s, MAC_STATUS) & reg(s, MAC_EVENT) & MAC_STATUS_LINK) &&
++        (reg(s, GRC_MODE) & GRC_MAC_ATTENTION)) {
++        block[0] |= STATUS_LINK;
++    }
++    if (reg(s, RDMAC_STATUS) || reg(s, WDMAC_STATUS)) {
++        block[0] |= STATUS_ERROR;
++    }
++    block[1] = ++s->tag;
++    block[2] = s->std_cons << 16;
++    block[4] = s->send_cons << 16 | s->ret_prod;
++    block[5] = s->jumbo_cons;
++    control_write(s, at, block, ARRAY_SIZE(block));
++    s->pending = true;
++    update_irq(s);
++}
++
++static void post_status_timer(void *opaque)
++{
++    post_status(opaque);
++}
++
++/* a frame more, sent or received: now, or when the time is over */
++static void coalesce(Bcm5719State *s, bool rx)
++{
++    uint32_t most = reg(s, rx ? in_handler(s) ? HOSTCC_RX_FRAMES_INT
++                                              : HOSTCC_RX_FRAMES
++                              : in_handler(s) ? HOSTCC_TX_FRAMES_INT
++                                              : HOSTCC_TX_FRAMES);
++    uint32_t ticks = reg(s, rx ? HOSTCC_RX_TICKS : HOSTCC_TX_TICKS);
++    uint32_t count = rx ? ++s->rx_frames : ++s->tx_frames;
++    QEMUTimer *timer = rx ? s->rx_timer : s->tx_timer;
++
++    if (most && count >= most) {
++        post_status(s);
++    } else if (ticks && !timer_pending(timer)) {
++        timer_mod(timer, now() + ticks * (int64_t)SCALE_US);
++    } else if (!ticks && !most) {
++        fault(s, "neither a time nor a count for the status block");
++    }
++}
++
++static void write_int_mailbox(Bcm5719State *s, uint32_t value)
++{
++    s->regs[MBX_INT0 / 4] = value;
++    /* PG 4.3.1.4: the tag given back is compared with the last one */
++    s->pending = !(value & 0xffffff) && (misc_ctl(s) & MISC_TAGGED) &&
++                 (value >> 24) != s->tag;
++    update_irq(s);
++}
++
++/* ---- the link ----------------------------------------------------------- */
++
++static bool cable(Bcm5719State *s)
++{
++    return s->nic && !qemu_get_queue(s->nic)->link_down;
++}
++
++static void set_link(Bcm5719State *s, unsigned int speed, bool full)
++{
++    if (speed == s->speed && full == s->full) {
++        return;
++    }
++    s->speed = speed;
++    s->full = full;
++    if (speed) {
++        s->phy[MII_BMSR] |= MII_BMSR_LINK_ST;
++        if (s->phy[MII_BMCR] & MII_BMCR_AUTOEN) {
++            s->phy[MII_BMSR] |= MII_BMSR_AN_COMP;
++        }
++    } else {
++        /* the bit stays low until it has been read */
++        s->phy[MII_BMSR] &= ~(MII_BMSR_LINK_ST | MII_BMSR_AN_COMP);
++    }
++    s->regs[MAC_STATUS / 4] |= MAC_STATUS_LINK;
++    if ((reg(s, MAC_EVENT) & MAC_STATUS_LINK) &&
++        (reg(s, GRC_MODE) & GRC_MAC_ATTENTION)) {
++        post_status(s);
++    }
++    if (speed) {
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++    }
++}
++
++/* the end of a negotiation, or of the wait after a forced speed */
++static void link_settles(void *opaque)
++{
++    Bcm5719State *s = opaque;
++    uint16_t control = s->phy[MII_BMCR];
++    bool fast = s->partner_speed >= 100, giga = s->partner_speed == 1000;
++
++    if (!cable(s) || (control & (MII_BMCR_PDOWN | MII_BMCR_ISOLATE))) {
++        set_link(s, 0, false);
++        return;
++    }
++    if (!(control & MII_BMCR_AUTOEN)) {
++        unsigned int speed = control & MII_BMCR_SPEED1000 ? 1000 :
++                             control & MII_BMCR_SPEED100 ? 100 : 10;
++
++        /* the partner negotiates, and takes one that does not for half */
++        set_link(s, speed == s->partner_speed && speed < 1000 ? speed : 0,
++                 false);
++        return;
++    }
++    s->phy[MII_ANLPAR] = MII_ANLPAR_ACK | MII_ANLPAR_CSMACD |
++                         MII_ANLPAR_10 | MII_ANLPAR_10FD |
++                         (fast ? MII_ANLPAR_TX | MII_ANLPAR_TXFD : 0) |
++                         MII_ANLPAR_PAUSE;
++    /* nothing is seen of the partner's 1000 Mbit/s unless it was offered to
++       it: the harder case for a driver. Whether a real PHY shows it then was
++       not looked up */
++    s->phy[MII_STAT1000] = giga && (s->phy[MII_CTRL1000] &
++                           (MII_CTRL1000_FULL | MII_CTRL1000_HALF)) ?
++                           MII_STAT1000_FULL | 0x3000 : 0;
++    if (giga && (s->phy[MII_CTRL1000] & MII_CTRL1000_FULL)) {
++        set_link(s, 1000, true);
++    } else if (fast && (s->phy[MII_ANAR] & MII_ANAR_TXFD)) {
++        set_link(s, 100, true);
++    } else if (fast && (s->phy[MII_ANAR] & MII_ANAR_TX)) {
++        set_link(s, 100, false);
++    } else if (s->phy[MII_ANAR] & MII_ANAR_10FD) {
++        set_link(s, 10, true);
++    } else {
++        set_link(s, s->phy[MII_ANAR] & MII_ANAR_10 ? 10 : 0, false);
++    }
++}
++
++static void negotiate(Bcm5719State *s)
++{
++    set_link(s, 0, false);
++    timer_mod(s->link_timer, now() + NEGOTIATION_NS);
++}
++
++static void phy_reset(Bcm5719State *s)
++{
++    memset(s->phy, 0, sizeof(s->phy));
++    s->phy[MII_BMCR] = MII_BMCR_AUTOEN | MII_BMCR_FD | MII_BMCR_SPEED1000;
++    s->phy[MII_BMSR] = MII_BMSR_100TX_FD | MII_BMSR_100TX_HD |
++                       MII_BMSR_10T_FD | MII_BMSR_10T_HD | MII_BMSR_EXTSTAT |
++                       MII_BMSR_MFPS | MII_BMSR_AUTONEG | MII_BMSR_EXTCAP;
++    s->phy[MII_PHYID1] = PHY_ID1;
++    s->phy[MII_PHYID2] = PHY_ID2;
++    s->phy[MII_ANAR] = MII_ANAR_CSMACD | MII_ANAR_10 | MII_ANAR_10FD |
++                       MII_ANAR_TX | MII_ANAR_TXFD;
++    s->phy[MII_CTRL1000] = MII_CTRL1000_FULL | MII_CTRL1000_HALF;
++    s->phy[MII_EXTSTAT] = 0x3000;
++    negotiate(s);
++}
++
++/*
++ * The registers of clause 45 behind registers 13 and 14 (IEEE 802.3 annex
++ * 22D): what is written there is kept, among it what EEE is offered for; the
++ * partner offers none.
++ */
++static uint16_t mmd_access(Bcm5719State *s, bool write, uint16_t value)
++{
++    uint32_t at = (s->phy[PHY_MMD_CTRL] & 31u) << 16 | s->mmd_at | 1u << 31;
++    unsigned int i;
++
++    if (!(s->phy[PHY_MMD_CTRL] & 0xc000)) {
++        if (write) {
++            s->mmd_at = value;
++        }
++        return s->mmd_at;
++    }
++    for (i = 0; i < ARRAY_SIZE(s->mmd) - 1 && s->mmd[i].at; i++) {
++        if (s->mmd[i].at == at) {
++            break;
++        }
++    }
++    if (write) {
++        s->mmd[i].at = at;
++        s->mmd[i].value = value;
++    }
++    return s->mmd[i].at == at ? s->mmd[i].value : 0;
++}
++
++static uint16_t phy_read(Bcm5719State *s, unsigned int at)
++{
++    uint16_t value = s->phy[at];
++
++    switch (at) {
++    case MII_BMSR:
++        if (s->speed) {
++            s->phy[MII_BMSR] |= MII_BMSR_LINK_ST;
++        }
++        break;
++    case PHY_MMD_DATA:
++        return mmd_access(s, false, 0);
++    case PHY_AUX_CTL:
++        return s->phy_aux[value >> 12 & 7];
++    case PHY_AUX_STAT:
++        value = !s->speed ? 0 :
++                (s->speed == 1000 ? 0x600 : s->speed == 100 ? 0x300 : 0x100) +
++                (s->full ? s->speed == 100 ? 0x200 : 0x100 : 0);
++        break;
++    case PHY_INT_STAT:
++        s->phy[at] = 0;
++        break;
++    case PHY_SHADOW:
++        return s->phy_shadow[value >> 10 & 31];
++    }
++    return value;
++}
++
++static void phy_write(Bcm5719State *s, unsigned int at, uint16_t value)
++{
++    switch (at) {
++    case MII_BMCR:
++        if (value & MII_BMCR_RESET) {
++            phy_reset(s);
++            return;
++        }
++        s->phy[at] = value & ~MII_BMCR_ANRESTART;
++        if ((value & (MII_BMCR_ANRESTART | MII_BMCR_PDOWN | MII_BMCR_ISOLATE)) ||
++            !(value & MII_BMCR_AUTOEN) || !s->speed) {
++            negotiate(s);
++        }
++        return;
++    case MII_BMSR:
++    case MII_PHYID1:
++    case MII_PHYID2:
++    case MII_ANLPAR:
++    case MII_STAT1000:
++    case MII_EXTSTAT:
++    case PHY_AUX_STAT:
++        return;
++    case PHY_MMD_DATA:
++        mmd_access(s, true, value);
++        return;
++    case PHY_AUX_CTL:
++        /* the shadow registers: that of 7 is written with bit 15 only, and
++           selects what is read in bits 14 to 12 */
++        if ((value & 7) != 7 || (value & 0x8000)) {
++            s->phy_aux[value & 7] = value & 0x7ff8;
++        }
++        break;
++    case PHY_SHADOW:
++        if (value & 0x8000) {
++            s->phy_shadow[value >> 10 & 31] = value & 0x3ff;
++        }
++        break;
++    }
++    s->phy[at] = value;
++}
++
++/* ---- the management processor ------------------------------------------- */
++
++/* what the ports share is the first function's */
++static Bcm5719State *chip(Bcm5719State *s)
++{
++    PCIDevice *first = pci_get_function_0(PCI_DEVICE(s));
++
++    return first && object_dynamic_cast(OBJECT(first), TYPE_BCM5719) ?
++           BCM5719(first) : s;
++}
++
++static uint32_t lock_bit(Bcm5719State *s, unsigned int lock)
++{
++    bool phy = lock == 0 || lock == 2 || lock == 3 || lock == 5;
++
++    return phy || !port(s) ? APE_DRIVER : 1u << port(s);
++}
++
++static unsigned int phy_lock(Bcm5719State *s)
++{
++    static const uint8_t locks[8] = { 0, 2, 3, 5 };
++
++    return locks[port(s)];
++}
++
++static bool holds(Bcm5719State *s, unsigned int lock)
++{
++    return chip(s)->ape_owner[lock] == lock_bit(s, lock);
++}
++
++static uint32_t ape_grant(Bcm5719State *c, unsigned int lock)
++{
++    if (!c->ape_owner[lock] && c->ape_wanted[lock] &&
++        now() >= c->ape_free_at[lock]) {
++        c->ape_owner[lock] = c->ape_wanted[lock] & -c->ape_wanted[lock];
++        c->ape_wanted[lock] &= ~c->ape_owner[lock];
++    }
++    return c->ape_owner[lock];
++}
++
++static uint64_t ape_read(void *opaque, hwaddr at, unsigned int size)
++{
++    Bcm5719State *s = opaque, *c = chip(s);
++
++    if (at >= APE_LOCK_GRANT && at < APE_LOCK_GRANT + 4 * APE_LOCKS) {
++        return ape_grant(c, (at - APE_LOCK_GRANT) / 4);
++    }
++    if (at < APE_SEG_SIG || at >= APE_SEG_SIG + 0x1000) {
++        qemu_log_mask(LOG_UNIMP, "bcm5719.%u: APE 0x%04x read\n", port(s),
++                      (unsigned)at);
++    }
++    /* the host's segment is each function's own */
++    return (at >= APE_HOST_SIG && at < APE_EVENT_STATUS ? s : c)->ape_mem[at / 4];
++}
++
++static void ape_event(void *opaque)
++{
++    Bcm5719State *c = opaque;
++
++    c->ape_mem[APE_EVENT_STATUS / 4] &= ~APE_EVENT_PENDING;
++}
++
++static void ape_write(void *opaque, hwaddr at, uint64_t value, unsigned int size)
++{
++    Bcm5719State *s = opaque, *c = chip(s);
++    unsigned int lock = (at & 0x1f) / 4;
++
++    if (!(pci_get_long(PCI_DEVICE(s)->config + CFG_PCISTATE) & PCISTATE_APE)) {
++        fault(s, "the APE's memory written without leave in PCI State");
++        return;
++    }
++    if (at >= APE_LOCK_REQ && at < APE_LOCK_REQ + 4 * APE_LOCKS) {
++        if (value != lock_bit(s, lock)) {
++            fault(s, "an APE lock asked for with another's bit");
++        }
++        if (c->ape_owner[lock] == value) {
++            fault(s, "an APE lock asked for that is held");
++        }
++        c->ape_wanted[lock] |= value;
++        /* the firmware takes the locks too: now and then it is there first */
++        if (s->ape && ++c->ape_requests % 16 == 0) {
++            c->ape_free_at[lock] = now() + 100 * SCALE_US;
++        }
++        return;
++    }
++    if (at >= APE_LOCK_GRANT && at < APE_LOCK_GRANT + 4 * APE_LOCKS) {
++        c->ape_wanted[lock] &= ~value;
++        if (c->ape_owner[lock] == value) {
++            c->ape_owner[lock] = 0;
++        }
++        return;
++    }
++    if (at == APE_EVENT) {
++        if (s->ape && (c->ape_mem[APE_EVENT_STATUS / 4] & APE_EVENT_PENDING)) {
++            if (reg(s, 0) != 0 || s->ape_mem[APE_HOST_SIG / 4] != APE_HOST_MAGIC) {
++                fault(s, "an event for the APE without a driver's signature");
++            }
++            qemu_log_mask(LOG_TRACE, "bcm5719.%u: APE event 0x%08x, "
++                          "driver state %u\n", port(s),
++                          c->ape_mem[APE_EVENT_STATUS / 4],
++                          s->ape_mem[APE_HOST_STATE / 4]);
++            timer_mod(c->ape_timer, now() + 100 * SCALE_US);
++        }
++        return;
++    }
++    if (at >= APE_HOST_SIG && at < APE_EVENT_STATUS) {
++        s->ape_mem[at / 4] = value;
++    } else if (at == APE_EVENT_STATUS) {
++        if (s->ape && !holds(s, 4)) {
++            fault(s, "an event for the APE without the lock of its memory");
++        }
++        c->ape_mem[at / 4] = value;
++    } else {
++        qemu_log_mask(LOG_UNIMP, "bcm5719.%u: APE 0x%04x = 0x%08x\n", port(s),
++                      (unsigned)at, (unsigned)value);
++    }
++}
++
++static const MemoryRegionOps ape_ops = {
++    .read = ape_read,
++    .write = ape_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void mii_access(Bcm5719State *s, uint32_t value)
++{
++    unsigned int address = value >> 21 & 31, at = value >> 16 & 31;
++
++    if (!(value & MI_BUSY)) {
++        return;
++    }
++    if (reg(s, MAC_MI_MODE) & MI_MODE_AUTOPOLL) {
++        fault(s, "the PHY accessed while the MAC polls it");
++    }
++    if (s->ape && !holds(s, phy_lock(s))) {
++        fault(s, "the PHY accessed without the APE's lock");
++    }
++    value &= ~(MI_BUSY | MI_FAILED);
++    if (address != port(s) + 1) {
++        value |= MI_FAILED | 0xffff;    /* another port's, or none there */
++    } else if (value & MI_WRITE) {
++        phy_write(s, at, value);
++    } else {
++        value = (value & ~0xffff) | phy_read(s, at);
++    }
++    s->regs[MAC_MI_COM / 4] = value;
++}
++
++/* ---- checksums ---------------------------------------------------------- */
++
++typedef struct Layers {
++    bool ipv4, ipv6, tcp, udp;          /* tcp, udp: whole, not a fragment */
++    unsigned int ip, l4, end;           /* where they begin and end */
++} Layers;
++
++static Layers dissect(const uint8_t *p, size_t length)
++{
++    Layers l = { .ip = 14 };
++    unsigned int type, protocol = 0;
++
++    if (length < 14) {
++        return l;
++    }
++    type = lduw_be_p(p + 12);
++    if (type == ETH_P_VLAN && length >= 18) {
++        type = lduw_be_p(p + 16);
++        l.ip = 18;
++    }
++    if (type == ETH_P_IP && length >= l.ip + 20 && p[l.ip] >> 4 == 4) {
++        l.l4 = l.ip + (p[l.ip] & 15) * 4;
++        l.end = l.ip + lduw_be_p(p + l.ip + 2);
++        l.ipv4 = l.l4 >= l.ip + 20 && l.end >= l.l4 && l.end <= length;
++        if (l.ipv4 && !(lduw_be_p(p + l.ip + 6) & 0x3fff)) {
++            protocol = p[l.ip + 9];
++        }
++    } else if (type == ETH_P_IPV6 && length >= l.ip + 40) {
++        l.l4 = l.ip + 40;
++        l.end = l.l4 + lduw_be_p(p + l.ip + 4);
++        l.ipv6 = l.end <= length;
++        protocol = l.ipv6 ? p[l.ip + 6] : 0;
++    }
++    l.tcp = protocol == IP_PROTO_TCP && l.end >= l.l4 + 20;
++    l.udp = protocol == IP_PROTO_UDP && l.end >= l.l4 + 8;
++    return l;
++}
++
++static uint32_t pseudo_sum(uint8_t *p, const Layers *l)
++{
++    uint32_t sum = l->ipv4 ? net_checksum_add(8, p + l->ip + 12)
++                           : net_checksum_add(32, p + l->ip + 8);
++
++    return sum + (l->end - l->l4) + (l->tcp ? IP_PROTO_TCP : IP_PROTO_UDP);
++}
++
++static uint16_t *l4_sum(uint8_t *p, const Layers *l)
++{
++    return (uint16_t *)(p + l->l4 + (l->tcp ? 16 : 6));
++}
++
++/* seeded: the host has put the pseudo header's sum in the field */
++static void put_l4_sum(uint8_t *p, const Layers *l, bool seeded)
++{
++    uint16_t *field = l4_sum(p, l);
++    uint32_t sum = 0;
++
++    if (!seeded) {
++        *field = 0;
++        sum = pseudo_sum(p, l);
++    }
++    sum += net_checksum_add(l->end - l->l4, p + l->l4);
++    *field = cpu_to_be16(net_checksum_finish(sum));
++}
++
++static void put_ip_sum(uint8_t *p, const Layers *l)
++{
++    stw_be_p(p + l->ip + 10, 0);
++    stw_be_p(p + l->ip + 10, net_raw_checksum(p + l->ip, l->l4 - l->ip));
++}
++
++/* ---- sending ------------------------------------------------------------ */
++
++static void count(Bcm5719State *s, bool rx, const uint8_t *p, size_t length)
++{
++    uint32_t *stats = &s->regs[(rx ? RX_STATS : TX_STATS) / 4];
++    /* unicast, multicast, broadcast */
++    unsigned int kind = !(p[0] & 1) ? 0 : is_broadcast_ether_addr(p) ? 2 : 1;
++
++    stats[0] += length + 4;
++    stats[(rx ? 0x0c : 0x6c) / 4 + kind]++;
++}
++
++static void to_wire(Bcm5719State *s, uint8_t *p, size_t length)
++{
++    static const uint8_t none[60];
++    uint32_t mode = reg(s, MAC_MODE) & MAC_MODE_PORT;
++
++    if (!s->speed) {
++        return;                         /* the frame is gone, as on a cable */
++    }
++    if (mode != (s->speed == 1000 ? MAC_MODE_GMII : MAC_MODE_MII) ||
++        !(reg(s, MAC_MODE) & MAC_MODE_HALF) != s->full) {
++        fault(s, "the MAC's port mode or duplex is not the link's");
++        return;
++    }
++    if (length < 60) {
++        memcpy(p + length, none, 60 - length);
++        length = 60;
++    }
++    count(s, false, p, length);
++    qemu_send_packet(qemu_get_queue(s->nic), p, length);
++}
++
++/* PG 6.4.3.4: the length of the headers of IP and TCP, spread over the
++   descriptor */
++static unsigned int header_length(uint32_t flags, uint32_t mss)
++{
++    return (mss >> 14 & 3) << 2 | (flags & 0x10) | (flags & 0x7c00) >> 5;
++}
++
++static void segment(Bcm5719State *s, uint8_t *p, size_t length,
++                    uint32_t flags, uint32_t mss)
++{
++    unsigned int headers = header_length(flags, mss), at, size;
++    Layers l = dissect(p, length);
++    g_autofree uint8_t *piece = NULL;
++    uint32_t sequence;
++    uint16_t id;
++    uint8_t bits;
++
++    /* the length in the IP header is one segment's already */
++    l.l4 = l.ip + (l.ipv6 || p[l.ip] >> 4 == 6 ? 40 : (p[l.ip] & 15) * 4);
++    headers += l.ip;
++    mss &= 0x3fff;
++    if (l.l4 + 20 > headers || headers != l.l4 + (p[l.l4 + 12] >> 4) * 4 ||
++        headers >= length) {
++        fault(s, "segmentation with a wrong length of the headers");
++        return;
++    }
++    piece = g_malloc(headers + mss + 64);
++    sequence = ldl_be_p(p + l.l4 + 4);
++    id = lduw_be_p(p + l.ip + 4);
++    bits = p[l.l4 + 13];
++    for (at = headers; at < length; at += size, sequence += size, id++) {
++        size = MIN(mss, length - at);
++        memcpy(piece, p, headers);
++        memcpy(piece + headers, p + at, size);
++        if (p[l.ip] >> 4 == 4) {
++            stw_be_p(piece + l.ip + 2, headers - l.ip + size);
++            stw_be_p(piece + l.ip + 4, id);
++        } else {
++            stw_be_p(piece + l.ip + 4, headers - l.l4 + size);
++        }
++        stl_be_p(piece + l.l4 + 4, sequence);
++        if (at + size < length) {
++            piece[l.l4 + 13] = bits & ~9;       /* no FIN, no PSH */
++        }
++        Layers own = dissect(piece, headers + size);
++        if (!own.tcp) {
++            fault(s, "segmentation of what is not TCP");
++            return;
++        }
++        if (own.ipv4) {
++            put_ip_sum(piece, &own);
++        }
++        put_l4_sum(piece, &own, false);
++        to_wire(s, piece, headers + size);
++    }
++}
++
++static void send_frame(Bcm5719State *s, size_t length, uint32_t flags,
++                       uint32_t mss, uint32_t vlan)
++{
++    uint8_t *p = s->frame;
++
++    if (flags & TXD_VLAN) {
++        memmove(p + 16, p + 12, length - 12);
++        stw_be_p(p + 12, ETH_P_VLAN);
++        stw_be_p(p + 14, vlan);
++        length += 4;
++    }
++    if (mss) {
++        if ((flags & (TXD_PRE_DMA | TXD_POST_DMA)) !=
++            (TXD_PRE_DMA | TXD_POST_DMA)) {
++            fault(s, "segmentation without its two flags");
++        }
++        segment(s, p, length, flags, mss);
++        return;
++    }
++    if (length > 1518 && !(flags & TXD_JUMBO)) {
++        fault(s, "a frame above 1518 bytes without the jumbo flag");
++    }
++    if (length > JUMBO_MAX) {
++        fault(s, "a frame above 9622 bytes");
++        return;
++    }
++    if (flags & (TXD_IP_CSUM | TXD_TCPUDP_CSUM)) {
++        Layers l = dissect(p, length);
++
++        if ((flags & TXD_IP_CSUM) && l.ipv4) {
++            put_ip_sum(p, &l);
++        }
++        if (flags & TXD_TCPUDP_CSUM) {
++            if (!l.tcp && !l.udp) {
++                fault(s, "a checksum asked for of what is neither TCP nor UDP");
++            } else {
++                put_l4_sum(p, &l, reg(s, GRC_MODE) & GRC_NO_TX_PHDR);
++            }
++        }
++    }
++    to_wire(s, p, length);
++}
++
++static Ring sram_ring(Bcm5719State *s, uint32_t at)
++{
++    uint32_t *rcb = &s->sram[at / 4];
++
++    return (Ring) { (uint64_t)rcb[0] << 32 | rcb[1], rcb[2] >> 16,
++                    rcb[2] & 0xffff };
++}
++
++static Ring reg_ring(Bcm5719State *s, uint32_t at)
++{
++    return (Ring) { (uint64_t)reg(s, at) << 32 | reg(s, at + 4),
++                    reg(s, at + 8) >> 16, reg(s, at + 8) & 0xffff };
++}
++
++static bool ring_good(Bcm5719State *s, const Ring *r, uint32_t most,
++                      uint32_t size)
++{
++    if ((r->flags & RCB_DISABLED) || !r->address) {
++        return false;
++    }
++    if (r->entries < 32 || r->entries > most || !is_power_of_2(r->entries)) {
++        fault(s, "a ring of a length the chip does not have");
++        return false;
++    }
++    if (crosses(r->address, r->entries * size - 8)) {
++        fault(s, "a ring across a 4 GB boundary");
++        return false;
++    }
++    return true;
++}
++
++static void send_ring(Bcm5719State *s)
++{
++    static const uint32_t blocks[] = {
++        SNDBDS_MODE, SNDBDI_MODE, SNDDATAI_MODE, SNDDATAC_MODE, SNDBDC_MODE,
++        RDMAC_MODE, MEMARB_MODE, BUFMGR_MODE, HOSTCC_MODE, MAC_TX_MODE,
++    };
++    Ring ring = sram_ring(s, SRAM_SEND_RCB);
++    uint32_t producer = reg(s, MBX_SEND_PROD0) & 0xffff;
++    uint32_t start = s->send_cons, at = start, first = 0;
++    size_t length = 0;
++
++    if (producer == s->send_cons) {
++        return;
++    }
++    if (!(reg(s, GRC_MODE) & GRC_HOST_SENDBDS) ||
++        !(reg(s, MAC_MODE) & MAC_MODE_TDE)) {
++        fault(s, "a frame to send before the send ring is on");
++        return;
++    }
++    for (int i = 0; i < ARRAY_SIZE(blocks); i++) {
++        if (!on(s, blocks[i])) {
++            fault(s, "a frame to send before every block on its way is on");
++            return;
++        }
++    }
++    if (!ring_good(s, &ring, 512, 16) || producer >= ring.entries) {
++        fault(s, "a frame to send without a send ring");
++        return;
++    }
++    check_swap(s);
++    while (at != producer) {
++        uint32_t bd[4], size, flags;
++        uint64_t from;
++
++        if (!control_read(s, ring.address + 16 * at, bd, 4)) {
++            return;
++        }
++        from = (uint64_t)bd[0] << 32 | bd[1];
++        size = bd[2] >> 16;
++        flags = bd[2] & 0xffff;
++        if (size <= 8) {
++            fault(s, "a piece of 8 bytes or less to send");
++        }
++        if (size > 4096) {
++            fault(s, "a piece above 4096 bytes to send");
++        }
++        if (crosses(from, size)) {
++            fault(s, "a piece to send across a 4 GB boundary");
++        }
++        if (!length) {
++            first = flags;
++        } else if ((first ^ flags) & (TXD_TCPUDP_CSUM | TXD_IP_CSUM)) {
++            fault(s, "the pieces of a frame ask for different checksums");
++        }
++        if (length + size > FRAME_MAX - 64) {
++            fault(s, "a frame above 64 KB");
++            length = 0;
++        }
++        if (pci_dma_read(PCI_DEVICE(s), from, s->frame + length, size) !=
++            MEMTX_OK) {
++            s->regs[RDMAC_STATUS / 4] |= DMA_TARGET_ABORT;
++            fault(s, "a frame to send lies where the chip cannot read");
++            post_status(s);
++            return;
++        }
++        length += size;
++        at = (at + 1) % ring.entries;
++        if (flags & TXD_END) {
++            if (length < 14) {
++                fault(s, "a frame below 14 bytes");
++            } else {
++                send_frame(s, length, flags, bd[3] >> 16, bd[3] & 0xffff);
++            }
++            length = 0;
++            s->send_cons = at;
++            coalesce(s, false);
++        }
++    }
++    if (length) {
++        fault(s, "a frame without an end in the send ring");
++    }
++}
++
++/* ---- receiving ---------------------------------------------------------- */
++
++static bool receiver_on(Bcm5719State *s)
++{
++    static const uint32_t blocks[] = {
++        MAC_RX_MODE, RCVLPC_MODE, RCVDBDI_MODE, RCVDCC_MODE, RCVBDI_MODE,
++        RCVCC_MODE, WDMAC_MODE, RDMAC_MODE, MEMARB_MODE, BUFMGR_MODE,
++        HOSTCC_MODE,
++    };
++
++    if (!(reg(s, MAC_MODE) & MAC_MODE_RDE) ||
++        !(reg(s, GRC_MODE) & GRC_STACK_UP)) {
++        return false;
++    }
++    for (int i = 0; i < ARRAY_SIZE(blocks); i++) {
++        if (!on(s, blocks[i])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool ring_has(Bcm5719State *s, uint32_t rcb, uint32_t mailbox,
++                     uint32_t consumer)
++{
++    return (reg(s, rcb + 8) & RCB_DISABLED) ||
++           (reg(s, mailbox) & 0xffff) != consumer;
++}
++
++/* without a buffer a frame waits; the chip's own memory is QEMU's queue */
++static bool bcm5719_can_receive(NetClientState *nc)
++{
++    Bcm5719State *s = qemu_get_nic_opaque(nc);
++    Ring back = sram_ring(s, SRAM_RETURN_RCB);
++
++    if (!s->speed || !receiver_on(s)) {
++        return !s->speed;               /* without a link it is dropped */
++    }
++    return ring_has(s, RCVDBDI_STD, MBX_STD_PROD, s->std_cons) &&
++           ring_has(s, RCVDBDI_JUMBO, MBX_JUMBO_PROD, s->jumbo_cons) &&
++           (!back.entries || (s->ret_prod + 1) % back.entries !=
++                             (reg(s, MBX_RET_CONS0) & 0xffff));
++}
++
++static bool wanted(Bcm5719State *s, const uint8_t *p)
++{
++    if ((reg(s, MAC_RX_MODE) & RX_MODE_PROMISC) || is_broadcast_ether_addr(p)) {
++        return true;
++    }
++    if (p[0] & 1) {
++        /* PG, "Packet Filtering": the CRC's lowest 7 bits, not turned round */
++        uint32_t bit = net_crc32_le(p, 6) & 0x7f;
++
++        return reg(s, MAC_HASH + (bit >> 5) * 4) >> (bit & 31) & 1;
++    }
++    for (int i = 0; i < 4; i++) {
++        if (lduw_be_p(p) == (reg(s, MAC_ADDR0 + 8 * i) & 0xffff) &&
++            ldl_be_p(p + 2) == reg(s, MAC_ADDR0 + 8 * i + 4)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static ssize_t bcm5719_receive(NetClientState *nc, const uint8_t *data,
++                               size_t size)
++{
++    Bcm5719State *s = qemu_get_nic_opaque(nc);
++    Ring back = sram_ring(s, SRAM_RETURN_RCB), ring;
++    g_autofree uint8_t *p = NULL;
++    size_t length = MAX(size, 60), left, done = 0;
++    uint32_t bd[16], out[8] = {}, *consumer, count_of, index;
++    uint64_t at[4];
++    uint32_t room[4] = {};
++    bool jumbo, extended;
++    Layers l;
++
++    if (!s->speed || !receiver_on(s)) {
++        return size;
++    }
++    if (length + 4 > reg(s, MAC_RX_MTU) + (length > 16 &&
++        lduw_be_p(data + 12) == ETH_P_VLAN ? 4 : 0)) {
++        return size;
++    }
++    p = g_malloc0(length + 4);
++    memcpy(p, data, size);
++    if (!wanted(s, p)) {
++        return size;
++    }
++    if (reg(s, MAC_MODE) & MAC_MODE_PORT) {
++        if ((reg(s, MAC_MODE) & MAC_MODE_PORT) !=
++            (s->speed == 1000 ? MAC_MODE_GMII : MAC_MODE_MII)) {
++            fault(s, "the MAC's port mode is not the link's");
++            return size;
++        }
++    }
++    if (s->ape && (reg(s, MAC_MODE) & MAC_MODE_APE) != MAC_MODE_APE) {
++        fault(s, "the APE's frames are cut off in the MAC's mode");
++    }
++    stl_le_p(p + length, net_crc32_le(p, length) ^ 0xffffffff);
++    check_swap(s);
++
++    ring = reg_ring(s, RCVDBDI_STD);
++    jumbo = length + 4 > (ring.flags >> 2 & 0x3fff);
++    if (jumbo) {
++        ring = reg_ring(s, RCVDBDI_JUMBO);
++        if (ring.flags & RCB_DISABLED) {
++            s->regs[RCVLPC_NO_BD / 4]++;
++            return size;
++        }
++    }
++    extended = jumbo && (ring.flags & RCB_EXTENDED);
++    if (!ring_good(s, &ring, jumbo ? 1024 : 2048, extended ? 64 : 32) ||
++        !ring_good(s, &back, 4096, 32)) {
++        fault(s, "a frame comes and there is no ring for it");
++        return size;
++    }
++    if (back.entries < ring.entries) {
++        fault(s, "the return ring is shorter than a producer ring");
++    }
++    consumer = jumbo ? &s->jumbo_cons : &s->std_cons;
++    if (!control_read(s, ring.address + *consumer * (extended ? 64 : 32), bd,
++                      extended ? 16 : 8)) {
++        post_status(s);
++        return size;
++    }
++    *consumer = (*consumer + 1) % ring.entries;
++
++    /* the last eight words are a descriptor as in the standard ring, and it
++       has the first buffer (tg3_ext_rx_buffer_desc) */
++    uint32_t *own = extended ? bd + 8 : bd;
++    at[0] = (uint64_t)own[0] << 32 | own[1];
++    room[0] = own[2] & 0xffff;
++    count_of = 1;
++    if (extended) {
++        room[1] = bd[6] >> 16;
++        room[2] = bd[6] & 0xffff;
++        room[3] = bd[7] >> 16;
++        for (; count_of < 4 && room[count_of]; count_of++) {
++            at[count_of] = (uint64_t)bd[2 * count_of - 2] << 32 |
++                           bd[2 * count_of - 1];
++        }
++    }
++    for (index = 0, left = length + 4; index < count_of && left; index++) {
++        uint32_t part = MIN(left, room[index]);
++
++        if (crosses(at[index], part - 8)) {
++            fault(s, "a buffer across a 4 GB boundary");
++        }
++        if (pci_dma_write(PCI_DEVICE(s), at[index], p + done, part) !=
++            MEMTX_OK) {
++            s->regs[WDMAC_STATUS / 4] |= DMA_TARGET_ABORT;
++            fault(s, "a buffer lies where the chip cannot write");
++            post_status(s);
++            return size;
++        }
++        done += part;
++        left -= part;
++    }
++    if (left) {
++        fault(s, "a frame longer than its buffers");
++    }
++
++    l = dissect(p, length);
++    out[0] = own[0];
++    out[1] = own[1];
++    out[2] = (own[2] & 0xffff0000) | (length + 4);
++    out[3] = RXD_END | (jumbo ? RXD_JUMBO : 0) | (l.ipv6 ? RXD_IPV6 : 0);
++    if (l.ipv4) {
++        bool good = !net_raw_checksum(p + l.ip, l.l4 - l.ip);
++
++        out[3] |= RXD_IP_CSUM;
++        out[4] = good ? 0xffff0000 : 0;
++        out[5] = good ? 0 : RXD_ERR_IP_CSUM << 16;
++    }
++    if (l.tcp || (l.udp && *l4_sum(p, &l))) {
++        uint32_t sum = net_checksum_add(l.end - l.l4, p + l.l4);
++
++        if (!(reg(s, GRC_MODE) & GRC_NO_RX_PHDR)) {
++            sum += pseudo_sum(p, &l);
++        }
++        out[3] |= RXD_TCPUDP_CSUM | (l.tcp ? RXD_IS_TCP : 0);
++        out[4] |= (uint16_t)~net_checksum_finish(sum);
++    }
++    out[6] = own[6];
++    out[7] = own[7];
++    control_write(s, back.address + 32 * s->ret_prod, out, 8);
++    s->ret_prod = (s->ret_prod + 1) % back.entries;
++    count(s, true, p, length);
++    coalesce(s, true);
++    return size;
++}
++
++static void bcm5719_link_status(NetClientState *nc)
++{
++    Bcm5719State *s = qemu_get_nic_opaque(nc);
++
++    if (nc->link_down) {
++        timer_del(s->link_timer);
++        set_link(s, 0, false);
++    } else {
++        negotiate(s);
++    }
++}
++
++/* ---- the core's reset --------------------------------------------------- */
++
++static void load_address(Bcm5719State *s)
++{
++    const uint8_t *mac = s->conf.macaddr.a;
++
++    s->regs[MAC_ADDR0 / 4] = lduw_be_p(mac);
++    s->regs[MAC_ADDR0 / 4 + 1] = ldl_be_p(mac + 2);
++    s->sram[SRAM_MAC_HIGH / 4] = s->mailbox ? 0x484b0000 | lduw_be_p(mac) : 0;
++    s->sram[SRAM_MAC_LOW / 4] = s->mailbox ? ldl_be_p(mac + 2) : 0;
++}
++
++/* the boot code has run: it says so by the magic number's complement */
++static void boot_code(void *opaque)
++{
++    Bcm5719State *s = opaque;
++
++    s->sram[SRAM_DATA_SIG / 4] = FW_MAGIC;
++    s->sram[SRAM_DATA_CFG / 4] = DATA_CFG_BOARD | (s->ape ? DATA_CFG_APE : 0) |
++                                 (s->wol ? DATA_CFG_WOL : 0);
++    s->sram[SRAM_PHY_ID / 4] = PHY_ID1 << 16 | (PHY_ID2 & 0xfff0);
++    load_address(s);
++    s->sram[SRAM_FW_MAILBOX / 4] = ~FW_MAGIC;
++}
++
++static void core_reset(Bcm5719State *s)
++{
++    uint8_t *config = PCI_DEVICE(s)->config;
++    uint32_t cpmu[(CPMU_END - CPMU) / 4];
++
++    timer_del(s->rx_timer);
++    timer_del(s->tx_timer);
++    /* PG 13.19: the power management unit has a reset of its own */
++    memcpy(cpmu, &s->regs[CPMU / 4], sizeof(cpmu));
++    memset(s->regs, 0, sizeof(s->regs));
++    memcpy(&s->regs[CPMU / 4], cpmu, sizeof(cpmu));
++    s->regs[MSGINT_MODE / 4] = MODE_ENABLE;
++    s->regs[NVRAM_CFG1 / 4] = 0x03c00003;       /* a flash nobody knows */
++    s->regs[MAC_RX_MTU / 4] = 1518;
++    s->send_cons = s->std_cons = s->jumbo_cons = s->ret_prod = 0;
++    s->tag = 0;
++    s->pending = false;
++    s->rx_frames = s->tx_frames = 0;
++    pci_set_long(config + CFG_MISC_CTL, 0xf1000000 | MISC_MASK_INT);
++    pci_set_long(config + CFG_DMA_RW, 7 << 19 | 1);
++    pci_set_long(config + CFG_PCISTATE, PCISTATE_INT_INACTIVE);
++    pci_set_long(config + CFG_MEM_BASE, 0);
++    pci_set_long(config + CFG_REG_BASE, 0);
++    update_irq(s);
++}
++
++static void driver_reset(Bcm5719State *s, uint32_t value)
++{
++    PCIDevice *dev = PCI_DEVICE(s);
++
++    if (!(value & GRC_KEEP_PCIE)) {
++        fault(s, "a reset that takes the PCI Express link with it");
++    }
++    if (s->sram[SRAM_FW_MAILBOX / 4] != FW_MAGIC) {
++        fault(s, "a reset without word to the boot code");
++    }
++    if (s->ape && !holds(s, APE_LOCK_GRC)) {
++        fault(s, "a reset without the APE's lock");
++    }
++    core_reset(s);
++    s->usable_at = now() + RESET_NS;
++    timer_mod(s->boot_timer, now() + BOOT_CODE_NS);
++    /* PG 7.2 step 2: the reset clears the way to the registers */
++    pci_default_write_config(dev, PCI_COMMAND,
++                             pci_get_word(dev->config + PCI_COMMAND) &
++                             ~(PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER), 2);
++}
++
++/* ---- registers ---------------------------------------------------------- */
++
++/* blocks whose registers hold what is written, beside those with a meaning */
++static bool known(uint32_t at)
++{
++    static const struct { uint16_t first, last; } blocks[] = {
++        { 0x200, 0x3ff }, { 0x400, 0x5ff }, { 0x630, 0x697 },
++        { 0x800, 0x8ff }, { 0xc00, 0xc1f }, { 0x1000, 0x1007 },
++        { 0x1400, 0x1407 }, { 0x1800, 0x1807 }, { 0x1c00, 0x1c07 },
++        { 0x2000, 0x2025 }, { 0x2200, 0x225b }, { 0x2400, 0x24c3 },
++        { 0x2800, 0x2803 }, { 0x2c00, 0x2c1f }, { 0x2d00, 0x2d07 },
++        { 0x3000, 0x300f }, { 0x3600, 0x36d7 }, { 0x3c00, 0x3dff },
++        { 0x4000, 0x400f }, { 0x4400, 0x445b }, { 0x4800, 0x4807 },
++        { 0x4900, 0x4913 }, { 0x4be0, 0x4bef }, { 0x4c00, 0x4c07 },
++        { 0x5c00, 0x5c03 }, { 0x6000, 0x6007 }, { 0x6800, 0x681f },
++        { 0x6890, 0x6897 }, { 0x6900, 0x690b }, { 0x7000, 0x7027 },
++    };
++
++    for (int i = 0; i < ARRAY_SIZE(blocks); i++) {
++        if (at >= blocks[i].first && at <= blocks[i].last) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool usable(Bcm5719State *s)
++{
++    if (now() < s->usable_at) {
++        fault(s, "a register accessed during the core's reset");
++        return false;
++    }
++    return true;
++}
++
++static uint32_t sram_access(Bcm5719State *s, uint32_t at, bool write,
++                            uint32_t value)
++{
++    if (!on(s, MEMARB_MODE)) {
++        fault(s, "the chip's memory accessed without its arbiter");
++        return 0;
++    }
++    if (at < 0x100 || at >= SRAM_SIZE) {
++        qemu_log_mask(LOG_UNIMP, "bcm5719.%u: memory 0x%05x\n", port(s), at);
++        return 0;
++    }
++    if (write) {
++        s->sram[at / 4] = value;
++    }
++    return s->sram[at / 4];
++}
++
++static uint32_t reg_read(Bcm5719State *s, uint32_t at)
++{
++    uint32_t value = s->regs[at / 4];
++
++    if (!known(at)) {
++        qemu_log_mask(LOG_UNIMP, "bcm5719.%u: register 0x%04x read\n",
++                      port(s), at);
++    }
++    switch (at) {
++    case MAC_MI_STATUS:
++        return s->speed ? 1 : 0;
++    case MAC_TX_STATUS:
++        return s->speed ? 8 : 0;
++    case SG_DIG_STATUS:
++        return 0;                       /* copper */
++    case CPMU_STATUS:
++        /* tg3_timer: both bits of the speed set are no link */
++        return port(s) << 30 | (s->speed == 1000 ? 0 : s->speed == 100 ? 1 :
++                                s->speed == 10 ? 2 : 3) << 19;
++    case TX_STATS ... TX_STATS + 0xfc:
++        s->regs[at / 4] = 0;            /* cleared by being read */
++        break;
++    case RCVLPC_NO_BD:
++        s->regs[at / 4] = 0;
++        break;
++    }
++    return value;
++}
++
++static void reg_write(Bcm5719State *s, uint32_t at, uint32_t value)
++{
++    uint32_t old = s->regs[at / 4];
++
++    if (!known(at)) {
++        qemu_log_mask(LOG_UNIMP, "bcm5719.%u: register 0x%04x = 0x%08x\n",
++                      port(s), at, value);
++    }
++    s->regs[at / 4] = value;
++    switch (at) {
++    case MBX_INT0:
++        write_int_mailbox(s, value);
++        break;
++    case MBX_SEND_PROD0:
++        send_ring(s);
++        break;
++    case MBX_STD_PROD:
++    case MBX_JUMBO_PROD:
++    case MBX_RET_CONS0:
++        if (receiver_on(s)) {
++            qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        }
++        break;
++    case MAC_STATUS:
++        s->regs[at / 4] = old & ~value;
++        break;
++    case MAC_MI_COM:
++        mii_access(s, value);
++        break;
++    case MAC_RX_MODE:
++    case MAC_TX_MODE:
++        s->regs[at / 4] &= ~MODE_RESET;
++        if (at == MAC_RX_MODE && (value & ~old & MODE_ENABLE)) {
++            qemu_flush_queued_packets(qemu_get_queue(s->nic));
++        }
++        break;
++    case HOSTCC_MODE:
++        s->regs[at / 4] &= ~HOSTCC_NOW;
++        if (value & HOSTCC_NOW) {
++            post_status(s);
++        }
++        break;
++    case RDMAC_STATUS:
++    case WDMAC_STATUS:
++        s->regs[at / 4] = old & ~value;
++        break;
++    case GRC_MISC_CFG:
++        if (value & GRC_RESET) {
++            driver_reset(s, value);
++        }
++        break;
++    case GRC_LOCAL_CTRL:
++        s->regs[at / 4] &= ~7;
++        if ((value & GRC_SET_INT) && !in_handler(s)) {
++            s->pending = true;
++            update_irq(s);
++        }
++        break;
++    case NVRAM_SWARB:
++        /* bits 0-3 ask, 4-7 give back, 8-11 grant */
++        value = ((old >> 12 & 15) | (value & 15)) & ~(value >> 4 & 15);
++        s->regs[at / 4] = value << 12 | (value & -value) << 8;
++        break;
++    }
++}
++
++static uint32_t bcm5719_config_read(PCIDevice *dev, uint32_t at, int size)
++{
++    Bcm5719State *s = BCM5719(dev);
++
++    if (size == 4 && (at == CFG_REG_DATA || at == CFG_MEM_DATA)) {
++        uint32_t base = pci_get_long(dev->config + at - 8);
++
++        if (!(misc_ctl(s) & MISC_INDIRECT)) {
++            fault(s, "indirect access that is not allowed");
++            return 0;
++        }
++        return at == CFG_MEM_DATA ? sram_access(s, base, false, 0)
++                                  : reg_read(s, base & (WINDOW - 4));
++    }
++    return pci_default_read_config(dev, at, size);
++}
++
++static void bcm5719_config_write(PCIDevice *dev, uint32_t at, uint32_t value,
++                                 int size)
++{
++    Bcm5719State *s = BCM5719(dev);
++
++    if (size == 4 && (at == CFG_REG_DATA || at == CFG_MEM_DATA)) {
++        uint32_t base = pci_get_long(dev->config + at - 8);
++
++        if (!(misc_ctl(s) & MISC_INDIRECT)) {
++            fault(s, "indirect access that is not allowed");
++        } else if (at == CFG_MEM_DATA) {
++            sram_access(s, base, true, value);
++        } else {
++            reg_write(s, base & (WINDOW - 4), value);
++        }
++        return;
++    }
++    if (at == CFG_PCISTATE && !(misc_ctl(s) & MISC_PCISTATE_RW)) {
++        fault(s, "PCI State written without leave");
++        return;
++    }
++    pci_default_write_config(dev, at, value, size);
++    if (ranges_overlap(at, size, CFG_MISC_CTL, 4)) {
++        if (value & MISC_CLEAR_INT) {
++            s->pending = false;
++        }
++        update_irq(s);
++    } else if (ranges_overlap(at, size, CFG_MSI, 14)) {
++        update_irq(s);
++    }
++}
++
++static uint64_t bar0_read(void *opaque, hwaddr at, unsigned int size)
++{
++    Bcm5719State *s = opaque;
++    uint32_t value, misc = misc_ctl(s);
++
++    if (!usable(s)) {
++        return 0xffffffff;
++    }
++    if (at < 0x100) {
++        value = bcm5719_config_read(PCI_DEVICE(s), at, 4);
++    } else if (at >= WINDOW) {
++        value = sram_access(s, pci_get_long(PCI_DEVICE(s)->config +
++                            CFG_MEM_BASE) + (at - WINDOW), false, 0);
++    } else {
++        value = reg_read(s, at);
++    }
++    if (!(misc & MISC_WORD_SWAP)) {
++        fault(s, "registers without the swap of words");
++    }
++    return misc & MISC_BYTE_SWAP ? bswap32(value) : value;
++}
++
++static void bar0_write(void *opaque, hwaddr at, uint64_t value,
++                       unsigned int size)
++{
++    Bcm5719State *s = opaque;
++
++    if (!usable(s)) {
++        return;
++    }
++    if (misc_ctl(s) & MISC_BYTE_SWAP) {
++        value = bswap32(value);
++    }
++    if (at < 0x100) {
++        if (at >= CFG_MISC_CTL && at < 0x98) {
++            bcm5719_config_write(PCI_DEVICE(s), at, value, 4);
++        }
++    } else if (at >= WINDOW) {
++        sram_access(s, pci_get_long(PCI_DEVICE(s)->config + CFG_MEM_BASE) +
++                    (at - WINDOW), true, value);
++    } else {
++        reg_write(s, at, value);
++    }
++}
++
++static const MemoryRegionOps bar0_ops = {
++    .read = bar0_read,
++    .write = bar0_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++/* ---- the device --------------------------------------------------------- */
++
++static NetClientInfo net_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .can_receive = bcm5719_can_receive,
++    .receive = bcm5719_receive,
++    .link_status_changed = bcm5719_link_status,
++};
++
++static void bcm5719_reset(DeviceState *dev)
++{
++    Bcm5719State *s = BCM5719(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    core_reset(s);
++    s->usable_at = 0;
++    memset(s->sram, 0, sizeof(s->sram));
++    memset(s->ape_mem, 0, sizeof(s->ape_mem));
++    memset(s->ape_owner, 0, sizeof(s->ape_owner));
++    memset(s->ape_wanted, 0, sizeof(s->ape_wanted));
++    memset(s->ape_free_at, 0, sizeof(s->ape_free_at));
++    if (s->ape) {
++        s->ape_mem[APE_SEG_SIG / 4] = 0x41504521;
++        s->ape_mem[APE_FW_STATUS / 4] = 0x100;
++        s->ape_mem[APE_FW_FEATURES / 4] = 2;            /* NC-SI */
++        s->ape_mem[APE_FW_VERSION / 4] = 0x01020300;
++    }
++    /* after power on the boot code has been there before any driver */
++    boot_code(s);
++    memset(s->phy_aux, 0, sizeof(s->phy_aux));
++    memset(s->phy_shadow, 0, sizeof(s->phy_shadow));
++    memset(s->mmd, 0, sizeof(s->mmd));
++    phy_reset(s);
++}
++
++static void bcm5719_realize(PCIDevice *dev, Error **errp)
++{
++    Bcm5719State *s = BCM5719(dev);
++    static const uint8_t held[] = {
++        CFG_DMA_RW, CFG_CLOCK, CFG_REG_BASE, CFG_MEM_BASE, 0x88, 0x8c, 0x90,
++    };
++
++    if (s->partner_speed != 10 && s->partner_speed != 100 &&
++        s->partner_speed != 1000) {
++        error_setg(errp, "bcm5719: partner-speed is 10, 100 or 1000");
++        return;
++    }
++    if (PCI_FUNC(dev->devfn) > 3) {
++        error_setg(errp, "bcm5719: the chip has the functions 0 to 3");
++        return;
++    }
++    dev->config[PCI_INTERRUPT_PIN] = PCI_FUNC(dev->devfn) + 1;
++    dev->config[PCI_CACHE_LINE_SIZE] = 0x10;
++    memory_region_init_io(&s->bar0, OBJECT(s), &bar0_ops, s, "bcm5719-regs",
++                          REGS_SIZE);
++    memory_region_init_io(&s->bar2, OBJECT(s), &ape_ops, s, "bcm5719-ape",
++                          APE_SIZE);
++    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                     PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar0);
++    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_TYPE_64 |
++                     PCI_BASE_ADDRESS_MEM_PREFETCH, &s->bar2);
++
++    if (pci_pm_init(dev, CFG_PM, errp) < 0 ||
++        (s->msi && msi_init(dev, CFG_MSI, 1, true, false, errp) < 0)) {
++        return;
++    }
++    /* wakes from D3, hot and cold, as with auxiliary power (PG 13.2.17) */
++    pci_set_word(dev->config + CFG_PM + PCI_PM_PMC, 0xc003);
++    /* No Soft Reset (PG 13.2.18): what is in configuration space stays */
++    dev->config[CFG_PM + PCI_PM_CTRL] |= PCI_PM_CTRL_NO_SOFT_RESET;
++    if (pcie_endpoint_cap_init(dev, CFG_PCIE) < 0) {
++        error_setg(errp, "bcm5719: no place for the PCI Express capability");
++        return;
++    }
++    pci_set_word(dev->wmask + CFG_MISC_CTL, 0xfffe);
++    pci_set_long(dev->wmask + CFG_PCISTATE, 0x0007ff60);
++    for (int i = 0; i < ARRAY_SIZE(held); i++) {
++        pci_set_long(dev->wmask + held[i], 0xffffffff);
++    }
++    pci_set_long(dev->config + CFG_PRODID, 0x05719001);
++
++    s->faults = g_hash_table_new(NULL, NULL);
++    s->boot_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, boot_code, s);
++    s->link_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, link_settles, s);
++    s->ape_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ape_event, s);
++    s->rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, post_status_timer, s);
++    s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, post_status_timer, s);
++
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++    s->nic = qemu_new_nic(&net_info, &s->conf, TYPE_BCM5719, DEVICE(dev)->id,
++                          &DEVICE(dev)->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++}
++
++static void bcm5719_exit(PCIDevice *dev)
++{
++    Bcm5719State *s = BCM5719(dev);
++
++    qemu_del_nic(s->nic);
++    timer_free(s->boot_timer);
++    timer_free(s->link_timer);
++    timer_free(s->ape_timer);
++    timer_free(s->rx_timer);
++    timer_free(s->tx_timer);
++    g_hash_table_destroy(s->faults);
++    pcie_cap_exit(dev);
++    msi_uninit(dev);
++}
++
++static const Property bcm5719_properties[] = {
++    DEFINE_NIC_PROPERTIES(Bcm5719State, conf),
++    DEFINE_PROP_UINT32("partner-speed", Bcm5719State, partner_speed, 1000),
++    DEFINE_PROP_BOOL("ape", Bcm5719State, ape, true),
++    DEFINE_PROP_BOOL("mailbox", Bcm5719State, mailbox, true),
++    DEFINE_PROP_BOOL("msi", Bcm5719State, msi, true),
++    DEFINE_PROP_BOOL("wol", Bcm5719State, wol, true),
++};
++
++static const VMStateDescription bcm5719_vmstate = {
++    .name = TYPE_BCM5719,
++    .unmigratable = 1,
++};
++
++static void bcm5719_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *c = PCI_DEVICE_CLASS(klass);
++
++    c->realize = bcm5719_realize;
++    c->exit = bcm5719_exit;
++    c->config_read = bcm5719_config_read;
++    c->config_write = bcm5719_config_write;
++    c->vendor_id = VENDOR_BROADCOM;
++    c->device_id = 0x1657;
++    c->subsystem_vendor_id = VENDOR_BROADCOM;
++    c->subsystem_id = 0x1657;
++    c->revision = 1;
++    c->class_id = PCI_CLASS_NETWORK_ETHERNET;
++    device_class_set_legacy_reset(dc, bcm5719_reset);
++    dc->desc = "Broadcom BCM5719 Gigabit Ethernet, one of its four ports";
++    dc->vmsd = &bcm5719_vmstate;
++    device_class_set_props(dc, bcm5719_properties);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++}
++
++static const TypeInfo bcm5719_info = {
++    .name = TYPE_BCM5719,
++    .parent = TYPE_PCI_DEVICE,
++    .instance_size = sizeof(Bcm5719State),
++    .class_init = bcm5719_class_init,
++    .interfaces = (const InterfaceInfo[]) {
++        { INTERFACE_PCIE_DEVICE },
++        { }
++    },
++};
++
++static void bcm5719_register_types(void)
++{
++    type_register_static(&bcm5719_info);
++}
++
++type_init(bcm5719_register_types)
