@@ -117,13 +117,16 @@ The kernel is the 64-bit kernel, started directly under OPAL. A figure comes fro
 | Leopard 10.5.8 from its own disk | Shown | Starts from a volume of 570 GB on the SAS adapter to the desktop with Finder and Dock. ssh logins work. 2 GB are written at 153 MB/s and 187 MB/s in two runs. A copied file of 200 MB has the same checksum |
 | Driver for the R7 430 | Shown | The kernel's text and the desktop appear at 1920 × 1200. petitboot has started the card before the kernel in this case. The start of the card by the driver itself is shown on the same card with QEMU between card and kernel: start-up program, memory controller and a mode of 1920 × 1200 at 60 Hz over DisplayPort. Software draws the picture |
 | Driver for IBM's SAS RAID adapter 57D7 | Shown | The adapter is ready 23.7 s after its start. The driver reads volumes of the project and writes to the one that a boot argument names. It leaves the other volumes alone. A write of 4096 bytes with `fsync` takes 6.29 ms to 7.02 ms, the mean of 200 writes in each of three runs. The loss of power during a write was not tried |
-| Driver for the Broadcom BCM5719 | Shown | Finds the 8 ports of both chips. A port receives its address by DHCP after 1 s. 59,228,160 bytes received and 33,554,432 bytes sent have the same checksums in two runs, at 11.4 MB/s over a link of 100 Mbit/s |
+| Driver for the Broadcom BCM5719 | Shown | Finds the 8 ports of both chips. A port receives its address by DHCP after 1 s. 59,228,160 bytes received and 33,554,432 bytes sent have the same checksums in two runs, at 11.4 MB/s over a link of 100 Mbit/s. Over a link of 1000 Mbit/s, 40 MiB arrive in 2 s with the same checksum |
+| Driver for the USB 3 controller TUSB73x0 | Shown in part | Finds a wireless receiver with one keyboard and one pointing device, and a storage device. Input from the receiver has not been observed yet |
+| Shutdown | Shown | Leopard writes out its disk and switches the S822 off by itself, in 39 s and 41 s in two runs |
 | Kernel and drivers compiled on the S822 | Shown | Leopard with Xcode 3.1.4 compiles the kernel in 36 s and the drivers in 104 s, with 40 compilers at once. The S822 starts them from the startup partition of its own disk to the desktop. The firmware layer of this start was built on the development Mac |
 | Work of many threads at once | Shown in part | With the kernel's locks divided, 160 processes make 54,146,006 empty system calls per second, against 379,483 before. 20 compilers at once translate 187 small C files per second, against 34 before. More compilers are slower: 103 files per second with 160 |
 
 Known limits on the S822:
 
-- Large Ethernet frames pass only after the seven ports without a cable are switched off.
+- Large Ethernet frames are lost while all eight ports are active, because the receive queues of the ports hold almost all network
+  buffers of the kernel. They pass after the seven ports without a cable are switched off.
 - 4 of 16 starts by `kexec` stopped in the Linux of petitboot, before the firmware layer.
 - The system stopped once, with 160 compilers and a DTrace script that followed stack frames running. The cause is not shown on
   the S822. In QEMU the same script ended the kernel through a read of a wrong address, and the kernel now answers such a read
