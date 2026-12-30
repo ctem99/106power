@@ -1,0 +1,261 @@
+A switch between threads and a wake take the locks of the scheduler that they need, no others.
+thread_select took rt_lock, one lock of all processors, for each switch of any thread; now only when a realtime thread waits or runs.
+A thread that wakes went through all sets of processors with their locks when no core was wholly idle, and so did a processor that found nothing to do;
+now they look without the locks and take that of the set that has something. A set counts the threads that wait in its run queues for that.
+
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -255,6 +255,7 @@ pset_init(
+ 	queue_init(&pset->idle_queue);
+ 	pset->processor_count = 0;
+ 	pset->low_pri = pset->low_count = PROCESSOR_NULL;
++	pset->queued = 0;
+ 	pset->cpu_set_low = pset->cpu_set_hi = 0;
+ 	pset->cpu_set_count = 0;
+ 	pset_lock_init(pset);
+--- a/osfmk/kern/processor.h
++++ b/osfmk/kern/processor.h
+@@ -87,6 +87,8 @@ struct processor_set {
+ 
+ 	processor_t			low_pri, low_count;
+ 
++	int					queued;			/* threads in the run queues of its processors */
++
+ 	int					processor_count;
+ 
+ 	int					cpu_set_low, cpu_set_hi;
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -1164,6 +1164,8 @@ thread_select(
+ 	processor_set_t		pset = processor->processor_set;
+ 	thread_t			new_thread = THREAD_NULL;
+ 	boolean_t			inactive_state, secondary, moves;
++	boolean_t		realtime;
++	int				rt_highq;
+ 
+ 	do {
+ 		/*
+@@ -1183,7 +1185,14 @@ thread_select(
+ 
+ 		inactive_state = processor->state != PROCESSOR_SHUTDOWN && machine_processor_is_inactive(processor);
+ 
+-		simple_lock(&rt_lock);
++		/*
++		 *	rt_lock is one lock of all processors.  A realtime thread that is queued for this one is
++		 *	counted before the lock of the set is let go (realtime_setrun), so without one it is not needed.
++		 */
++		realtime = rt_runq.count > 0 || thread->sched_pri >= BASEPRI_RTQUEUES;
++		if (realtime)
++			simple_lock(&rt_lock);
++		rt_highq = realtime? rt_runq.highq: IDLEPRI;
+ 
+ 		/*
+ 		 *	Test to see if the current thread should continue
+@@ -1226,7 +1235,8 @@ thread_select(
+ 					}
+ 				}
+ 
+-				simple_unlock(&rt_lock);
++				if (realtime)
++					simple_unlock(&rt_lock);
+ 
+ 				processor->deadline = thread->realtime.deadline;
+ 
+@@ -1235,10 +1245,11 @@ thread_select(
+ 				return (thread);
+ 			}
+ 
+-			if (!inactive_state && rt_runq.highq < thread->sched_pri &&
++			if (!inactive_state && rt_highq < thread->sched_pri &&
+ 					(new_thread = choose_thread(processor, thread->sched_pri)) == THREAD_NULL) {
+ 
+-				simple_unlock(&rt_lock);
++				if (realtime)
++					simple_unlock(&rt_lock);
+ 
+ 				/* I am the highest priority runnable (non-idle) thread */
+ 
+@@ -1255,9 +1266,10 @@ thread_select(
+ 		}
+ 
+ 		if (new_thread != THREAD_NULL ||
+-				(processor->runq.highq >= rt_runq.highq &&
++				(processor->runq.highq >= rt_highq &&
+ 					 (new_thread = choose_thread(processor, MINPRI)) != THREAD_NULL)) {
+-				simple_unlock(&rt_lock);
++				if (realtime)
++					simple_unlock(&rt_lock);
+ 
+ 				if (!inactive_state) {
+ 					pset_pri_hint(pset, processor, new_thread->sched_pri);
+@@ -1271,9 +1283,10 @@ thread_select(
+ 				return (new_thread);
+ 		}
+ 
+-		if (rt_runq.count > 0) {
++		if (realtime && rt_runq.count > 0) {
+ 			thread = run_queue_dequeue(&rt_runq, SCHED_HEADQ);
+-			simple_unlock(&rt_lock);
++			if (realtime)
++				simple_unlock(&rt_lock);
+ 
+ 			processor->deadline = thread->realtime.deadline;
+ 			pset_unlock(pset);
+@@ -1281,7 +1294,8 @@ thread_select(
+ 			return (thread);
+ 		}
+ 
+-		simple_unlock(&rt_lock);
++		if (realtime)
++			simple_unlock(&rt_lock);
+ 
+ 		processor->deadline = UINT64_MAX;
+ 
+@@ -1467,6 +1481,7 @@ choose_thread(
+ 
+ 				thread->runq = PROCESSOR_NULL;
+ 				rq->count--;
++				processor->processor_set->queued--;
+ 				if (testbit(pri, sched_preempt_pri)) {
+ 					rq->urgency--; assert(rq->urgency >= 0);
+ 				}
+@@ -2218,6 +2233,7 @@ processor_enqueue(
+ 	if (testbit(thread->sched_pri, sched_preempt_pri))
+ 		rq->urgency++;
+ 	rq->count++;
++	processor->processor_set->queued++;
+ 
+ 	return (result);
+ }
+@@ -2374,6 +2390,76 @@ choose_processor(
+ 				return (processor);
+ 	}
+ 
++		/*
++	 *	Look at all sets first, without the locks of the others: nothing that is looked at ever goes away.
++	 *	Only the set that has what the thread wants is locked, and asked again.
++	 */
++	if (thread->sched_pri < BASEPRI_RTQUEUES && thread->affinity_set == AFFINITY_SET_NULL) {
++		if (!queue_empty(&pset->idle_queue))
++			return ((processor_t)queue_first(&pset->idle_queue));
++
++		for (nset = next_pset(pset); nset != pset; nset = next_pset(nset))
++			if (!queue_empty(&nset->idle_queue))
++				break;
++		if (nset == pset) {
++			do {
++				for (nmeta = nset->metas; nmeta != PROCESSOR_META_NULL; nmeta = nmeta->next) {
++					if (nmeta->idle_count > idle || (nmeta == last && idle > 0 && nmeta->idle_count == idle)) {
++						idle = nmeta->idle_count;
++						pmeta = nmeta;
++					}
++				}
++				nset = next_pset(nset);
++			} while (nset != pset);
++			if (pmeta != PROCESSOR_META_NULL)
++				nset = pmeta->primary->processor_set;
++			else {
++				/*
++				 *	No processor is idle.
++				 */
++				do {
++					mprocessor = nset->low_pri;
++					if (mprocessor != PROCESSOR_NULL && mprocessor->state != PROCESSOR_INACTIVE &&
++							mprocessor->state != PROCESSOR_SHUTDOWN && mprocessor->state != PROCESSOR_OFF_LINE &&
++							(processor == PROCESSOR_NULL ||
++							(thread->sched_pri > BASEPRI_DEFAULT && mprocessor->current_pri < thread->sched_pri)))
++						processor = mprocessor;
++					else {
++						mprocessor = nset->low_count;
++						if (mprocessor != PROCESSOR_NULL && mprocessor->state != PROCESSOR_INACTIVE &&
++								mprocessor->state != PROCESSOR_SHUTDOWN && mprocessor->state != PROCESSOR_OFF_LINE &&
++								(processor == PROCESSOR_NULL || (thread->sched_pri <= BASEPRI_DEFAULT &&
++								mprocessor->runq.count < processor->runq.count)))
++							processor = mprocessor;
++					}
++					nset = next_pset(nset);
++				} while (nset != pset);
++				if (processor != PROCESSOR_NULL)
++					goto chosen;
++			}
++		}
++		if (nset != cset) {
++			pset_unlock(cset);
++			cset = nset;
++			pset_lock(cset);
++		}
++		if (!queue_empty(&cset->idle_queue))
++			return ((processor_t)queue_first(&cset->idle_queue));
++		if (pmeta != PROCESSOR_META_NULL && !queue_empty(&pmeta->idle_queue))
++			return ((processor_t)queue_first(&pmeta->idle_queue));
++
++		/*
++		 *	Others were quicker, or a set has no hints: with the locks.
++		 */
++		if (cset != pset) {
++			pset_unlock(cset);
++			cset = pset;
++			pset_lock(cset);
++		}
++		pmeta = PROCESSOR_META_NULL;
++		idle = 0;
++	}
++
+ 	/*
+ 	 *	Iterate through the processor sets to locate
+ 	 *	an appropriate processor.
+@@ -2505,6 +2591,7 @@ again:
+ 		}
+ 	} while (nset != pset);
+ 
++	chosen:
+ 	/*
+ 	 *	Make sure that we pick a running processor,
+ 	 *	and that the correct processor set is locked.
+@@ -2718,6 +2805,7 @@ processor_queue_shutdown(
+ 
+ 				thread->runq = PROCESSOR_NULL;
+ 				rq->count--;
++				pset->queued--;
+ 				if (testbit(pri, sched_preempt_pri)) {
+ 					rq->urgency--; assert(rq->urgency >= 0);
+ 				}
+@@ -2929,6 +3017,8 @@ run_queue_remove(
+ 			 */
+ 			remqueue(&rq->queues[0], (queue_entry_t)thread);
+ 			rq->count--;
++			if (rq != &rt_runq)
++				processor->processor_set->queued--;
+ 			if (testbit(thread->sched_pri, sched_preempt_pri)) {
+ 				rq->urgency--; assert(rq->urgency >= 0);
+ 			}
+@@ -2983,6 +3073,7 @@ steal_processor_thread(
+ 
+ 				thread->runq = PROCESSOR_NULL;
+ 				rq->count--;
++				processor->processor_set->queued--;
+ 				if (testbit(pri, sched_preempt_pri)) {
+ 					rq->urgency--; assert(rq->urgency >= 0);
+ 				}
+@@ -3024,7 +3115,7 @@ steal_thread(
+ 	thread_t			thread;
+ 
+ 	do {
+-		processor = (processor_t)queue_first(&cset->active_queue);
++		processor = cset->queued > 0? (processor_t)queue_first(&cset->active_queue): (processor_t)&cset->active_queue;
+ 		while (!queue_end(&cset->active_queue, (queue_entry_t)processor)) {
+ 			if (processor->runq.count > 0) {
+ 				thread = steal_processor_thread(processor);
+@@ -3041,7 +3132,12 @@ steal_thread(
+ 			processor = (processor_t)queue_next((queue_entry_t)processor);
+ 		}
+ 
++		/*
++		 *	A set where nothing waits is passed by without its lock.
++		 */
+ 		nset = next_pset(cset);
++		while (nset != pset && *(volatile int *)&nset->queued == 0)
++			nset = next_pset(nset);
+ 
+ 		if (nset != pset) {
+ 			pset_unlock(cset);
