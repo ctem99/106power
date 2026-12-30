@@ -1,7 +1,8 @@
 # What runs in petitboot's shell on the machine. first.sh and first.py put these lines before this text: url= (empty when the machine does
 # not reach the Mac), layer_sum=, bundle_sum=, layer_md5=, bundle_md5= and words=. It takes BusyBox's sh and tools as petitboot of 2017
 # has them (Buildroot 2016.05, BusyBox 1.24.2, kexec-lite of June 2017); what a later one lacks is said and gone round.
-#   sh machine.sh read           what the work on the Mac needs from the machine: each item is a file and is sent to first.py
+#   sh machine.sh read [all]     the machine's own description, by which first.py judges the start; with "all" everything the work on the Mac
+#                                needs from the machine. Each item is a file and is sent to first.py
 #   sh machine.sh load [folder]  takes layer and bundle from that folder or from the Mac, compares their sums and gives them to kexec,
 #                                which does not start them yet
 #   sh machine.sh disk <path>    prints the folder <path> of a Linux on the disk at SCSI 0:2:2, where petitboot has it mounted
@@ -71,6 +72,15 @@ read_machine() {
     send device-tree.tar
   fi
   send s822.fdt console
+  if [ "$1" = all ]; then read_all; fi
+  say "processors $(grep -c '^processor' /proc/cpuinfo), $(grep '^timebase' /proc/cpuinfo | tr -d '\t')"
+  say "memory $(grep MemTotal /proc/meminfo | tr -s ' ')"
+  say "disks: $(ls /sys/block | grep -v '^\(loop\|ram\|dm-\|zram\)' | tr '\n' ' ')"
+  say "surveillance: $(grep -i 'surv' /sys/firmware/opal/msglog | tail -n 3 | tr '\n' ' '); $(for f in /sys/firmware/opal/sysparams/*surv*; do echo "${f##*/} $(od -An -tx1 "$f")"; done 2> /dev/null)"
+  say "read"
+}
+
+read_all() {
   item versions.txt 'cd /proc/device-tree; for f in model compatible ibm,opal/compatible ibm,firmware-versions/* ibm,opal/firmware/*version openprom/ibm,fw-*; do
     [ ! -f "$f" ] || { echo "$f: $(tr "\0" " " < "$f")"; }; done; cat /proc/version /etc/os-release; kexec --version; busybox | head -n 1'
   item opal.txt 'cat /sys/firmware/opal/msglog'
@@ -86,11 +96,6 @@ read_machine() {
   item pci.txt 'lspci -nn; lspci -vvv -nn'
   item pci-config.txt 'for d in /sys/bus/pci/devices/*; do echo "== $d $(cat $d/class $d/vendor $d/device | tr "\n" " ")"; cat $d/resource; od -An -v -tx1 $d/config; done'
   [ ! -r /proc/config.gz ] || { cat /proc/config.gz > linux-config.gz; send linux-config.gz; }
-  say "processors $(grep -c '^processor' /proc/cpuinfo), $(grep '^timebase' /proc/cpuinfo | tr -d '\t')"
-  say "memory $(grep MemTotal /proc/meminfo | tr -s ' ')"
-  say "disks: $(ls /sys/block | grep -v '^\(loop\|ram\|dm-\|zram\)' | tr '\n' ' ')"
-  say "surveillance: $(grep -i 'surv' /sys/firmware/opal/msglog | tail -n 3 | tr '\n' ' '); $(for f in /sys/firmware/opal/sysparams/*surv*; do echo "${f##*/} $(od -An -tx1 "$f")"; done 2> /dev/null)"
-  say "read"
 }
 
 # The disk is found by its SCSI address on the machine's own SAS adapter, never by its letter, which changes from start to start
@@ -146,7 +151,7 @@ load() { # folder or nothing
 
 where
 case $1 in
-  read) read_machine ;;
+  read) read_machine "$2" ;;
   load) load "$2" ;;
   disk) disk "$2" ;;
 esac

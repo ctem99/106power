@@ -10,6 +10,7 @@
 #
 # Usage: src/p7-first/first.sh [option ...]
 #   --only-read           ends in petitboot after the reading, and switches the machine off
+#   --read-all            all of the reading before the start too; without it only what the start is judged by
 #   --only-off            switches the machine off at once, nothing else
 #   --shut-down <command> when the machine is on, this command of the Mac's shell is run first, e.g. "ssh root@<machine> poweroff", and the
 #                         system has 10 minutes to end. Without it a machine that is on is left alone unless petitboot shows. (The service
@@ -39,6 +40,7 @@
 # The record: report.txt (what happened, with the verdicts), console.txt (the console with the seconds since the start), console.raw (as it
 # came), checks/ (each answer), machine/ (what the machine sent: device tree, PCI list, firmware's log and versions, ROM of a graphics
 # card; it may hold serial numbers and stays in runs/ and work/s822/, both ignored by git), sha256.txt, command.txt.
+# When petitboot's Linux does not come through to the firmware layer in 40 s the machine is switched off and started again, twice at most.
 # Exits 0 when the shell was reached, every check is good and the machine is off; 1 when not, the machine being off or in petitboot, as the
 # last lines say; 2 on usage or a missing file, the machine untouched; 3 when the machine's state is not known.
 set -euo pipefail
@@ -55,7 +57,7 @@ entry='' set=card volumes=$main/work/s822/ipr-linux.txt files='' drivers='' disk
 command=$(printf ' %q' "$0" "$@")
 while [ $# -gt 0 ]; do
   case $1 in
-    --only-read | --stay) pass+=("$1"); shift; continue ;;
+    --only-read | --read-all | --stay) pass+=("$1"); shift; continue ;;
     --only-off) off=1; pass+=("$1"); shift; continue ;;
     --files | --from | --entry | --set | --volumes | --kernel | --drivers | --disk | --checks | --args | --serve | --ipmi | --record | --power-on | --slow | --shut-down) [ $# -ge 2 ] || usage ;;
     *) usage ;;

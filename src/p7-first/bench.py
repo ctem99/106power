@@ -6,6 +6,7 @@ usage: bench.py [option]... <folder> -- <QEMU command line without -serial>
   --rate N         the console gives at most N characters a second (default: as fast as it comes)
   --start S        seconds from the switch-on to the machine's first instruction, in which the console refuses (default 5)
   --drop N         the console's session is cut once after N characters of the machine
+  --freeze TEXT    the machine stands still when it has said this, once in its first run
   --deaf N         the first N commands to switch the machine off are taken and do nothing
 In <folder>: ready (made when the port is served), bench.txt (what was asked, with the time), qemu.txt. The machine's text without a
 session goes to nobody. Ends on SIGTERM, with QEMU. It is made with pyghmi (python3 -m venv; pip install pyghmi==1.6.20).
@@ -26,7 +27,7 @@ class Machine(bmc.Bmc):
         self.waiting = b""
         self.given, self.since = 0, time.monotonic()
         self.dropped = not options.drop
-        self.text = 0
+        self.text, self.said = 0, b""
         self.log = open(os.path.join(options.folder, "bench.txt"), "a", buffering=1)
         self.path = os.path.join(options.folder, "serial")
         super().__init__({USER: PASSWORD}, port=options.port, address="127.0.0.1")
@@ -105,6 +106,7 @@ class Machine(bmc.Bmc):
             self.line.close()
         if self.qemu:
             if self.qemu.poll() is None:
+                self.qemu.send_signal(signal.SIGCONT)
                 self.qemu.terminate()
             self.say(f"machine off, QEMU ended with {self.qemu.wait()}")
         self.qemu = self.line = None
@@ -119,6 +121,11 @@ class Machine(bmc.Bmc):
             if self.activated:
                 self.waiting += data
                 self.text += len(data)
+            self.said = (self.said + data)[-200:]
+            if self.o.freeze and self.o.freeze.encode() in self.said:
+                self.say("the machine stands still, as asked by --freeze")
+                self.o.freeze = ""
+                self.qemu.send_signal(signal.SIGSTOP)
         if self.waiting and self.activated and self.sol and not self.sol.awaitingack:
             room = 200
             if self.o.rate:
@@ -140,6 +147,7 @@ def main():
     parser.add_argument("--rate", type=int, default=0)
     parser.add_argument("--start", type=float, default=5)
     parser.add_argument("--drop", type=int, default=0)
+    parser.add_argument("--freeze", default="")
     parser.add_argument("--deaf", type=int, default=0)
     parser.add_argument("folder")
     parser.add_argument("command", nargs="+")

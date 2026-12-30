@@ -26,12 +26,17 @@ LOADS = r"OPAL V3 detected|Linux version [^\n]*openpower"      # petitboot's Lin
 # In petitboot's menu ENTER and a space start the selected entry (v1.4.2 ui/ncurses/nc-menu.c pmenu_process_key). REDRAW only draws the
 # screen anew, and in v1.4.2 it ends the countdown as every key does (nc-cui.c cui_process_key); a later version wants another key for
 # that, which the x of the way out is
-REDRAW, ENTER, UP = "\x0c", "\r", "\x1b[A"
+REDRAW, ENTER, UP, DOWN = "\x0c", "\r", "\x1b[A", "\x1b[B"
+
+# Into the loaded kernel by petitboot's own way: init ends the processes, takes the file systems away and then runs kexec -f -e (petitboot v1.4.2
+# utils/bb-kexec-reboot; op-build v1.17 openpower/overlay/etc/inittab, "restart", and package/petitboot/kexec-restart). `kexec -e -f` typed in the shell
+# leaves that out; with it petitboot's Linux once stood still on the machine before the new kernel ("soft lockup", kopald)
+INTO = "if grep -q ':restart:.*kexec' /etc/inittab; then kill -QUIT 1; else kexec -e -f; fi"
 
 # From the kexec to the shell: what the console says at each stage, and the seconds it may take. analysis/s822-first-start.md
 # says for each what can be otherwise on the machine than under QEMU
 STAGES = [
-    ("the layer runs", r"p6-firmware: 64-bit mode[^\n]*\n", 180),
+    ("the layer runs", r"p6-firmware: 64-bit mode[^\n]*\n", 40),
     ("interrupts are taken big-endian", r"p6-firmware: big-endian interrupts asked of OPAL[^\n]*\n", 60),
     ("OpenBIOS runs", r">> OpenBIOS [^\n]*\n", 120),
     ("the kernel is started", r">> macosx: starting the kernel[^\n]*\n", 180),
@@ -53,6 +58,10 @@ class Failed(Exception):
 
 class Late(Failed):
     """What was waited for did not come in its time."""
+
+
+class NotStarted(Failed):
+    """petitboot's Linux did not come through to the layer: a new start from the switch-on can."""
 
 
 class Dead(Failed):
@@ -466,14 +475,24 @@ class First:
             return
 
     def choose(self, entry):
-        """Moves the cursor up until the screen, drawn anew, has the mark at the entry, and starts it; False when it is not found."""
-        for _ in range(40):
+        """Moves the cursor up, and from the top down, until the screen, drawn anew, has the mark at the entry, and starts it; False when it
+        is not found. ENTER is typed only when the last drawing shows the mark there."""
+        key, last = UP, None
+        for _ in range(60):
             self.console.type(REDRAW)
             self.console.settle(1, 5)
-            if re.search(rf"\*{re.escape(entry)} *(?:\n|\Z)", self.console.text[self.console.text.rfind("Petitboot ("):]):
+            screen = self.console.text[self.console.text.rfind("Petitboot ("):]
+            marked = re.search(r"\*([^\n]*)", screen)
+            marked = marked and marked[1].strip()
+            if marked == entry:
                 self.console.type(ENTER)
                 return True
-            self.console.type(UP)
+            if marked == last:
+                if key == DOWN:
+                    return False
+                key, marked = DOWN, None
+            last = marked
+            self.console.type(key)
         return False
 
     def leave_menu(self):
@@ -536,7 +555,9 @@ class First:
 
     def read(self):
         self.reach()
-        self.part("read", 900)
+        if self.machine:                                    # a second try
+            return
+        self.part("read all" if self.o.read_all or self.o.only_read else "read", 900)
         path = os.path.join(self.o.machine, "s822.fdt")
         if os.path.exists(path):
             self.machine = tree(path)
@@ -549,7 +570,7 @@ class First:
     def start(self):
         self.load()
         say("kexec: the layer and the kernel take over")
-        self.console.type("\x15kexec -e -f\r")
+        self.console.type(f"\x15{INTO}\r")
         self.follow()
 
     def load(self):
@@ -566,15 +587,22 @@ class First:
 
     def follow(self):
         for name, pattern, seconds in STAGES + [SHELL if self.single else WHOLE]:
-            dead = {k: v for k, v in DEAD.items() if not (name == "the layer runs" and k == "the machine started again")}
+            dead = DEAD
+            if name == STAGES[0][0]:                        # the menu's last drawing may still come; what petitboot's Linux says counts here
+                dead = {k: v for k, v in DEAD.items() if k != "the machine started again"} | {"Linux stands still": r"BUG: soft lockup[^\n]*\n"}
             end, came = time.monotonic() + seconds * self.o.slow, None
             while not came:                                 # a driver may speak into the prompt: ENTER, when it is quiet, gives another
-                came, found = self.console.wait({name: pattern, **dead}, max(1, end - time.monotonic()), quiet=10 if name == "the shell" else None)
+                try:
+                    came, found = self.console.wait({name: pattern, **dead}, max(1, end - time.monotonic()), quiet=10 if name == SHELL[0] else None)
+                except Late as late:
+                    if name == STAGES[0][0]:
+                        raise NotStarted(str(late))
+                    raise
                 if not came:
                     self.console.type(ENTER)
             if came != name:
                 self.console.settle(20 * self.o.slow, 120 * self.o.slow)
-                raise Failed(f"{came} before \"{name}\": {found[0].strip()[:200]}")
+                raise (NotStarted if name == STAGES[0][0] else Failed)(f"{came} before \"{name}\": {found[0].strip()[:200]}")
             say(f"{name}: {found[0].strip()[:200]}")
             if name == "the root is there" and ("rd=md0" in self.o.words.split()) != ("md0" in found[0]):
                 raise Failed("the root is not the one asked for")
@@ -587,11 +615,21 @@ class First:
     def volumes(self):
         """What PowerNVIPR said of each volume: into volumes.txt, compared with the list Linux gave. Without ipr_write all are read-only. A
         volume of another system that wants START UNIT does not get it: the driver leaves it alone and has no device id to show."""
-        with open(os.path.join(self.o.record, "console.txt")) as f:
-            text = re.sub(r"(?m)^ *[0-9.]+ ", "", f.read())
-        lines = sorted(set(re.findall(r"PowerNVIPR: (0:2:\d+: handle .*)", text)))
-        if "PowerNVIPR" not in text:
-            return
+        end = time.monotonic() + 180 * self.o.slow              # the adapter of the S822 is there 24 s after the driver's start
+        while True:
+            with open(os.path.join(self.o.record, "console.txt")) as f:
+                text = re.sub(r"(?m)^ *[0-9.]+ ", "", f.read())
+            if "PowerNVIPR" not in text:
+                return
+            wanted = re.search(r"PowerNVIPR: \S+: \d+ resources: volumes (\d+)", text)
+            lines = sorted(set(re.findall(r"PowerNVIPR: (0:2:\d+: handle .*)", text)))
+            told = set(re.findall(r"PowerNVIPR: (0:2:\d+): (?:handle|lost)", text))
+            if wanted and len(told) >= int(wanted[1]) or "PowerNVIPR: " in text and re.search(r"PowerNVIPR: \S+: given up", text):
+                break
+            if time.monotonic() > end:
+                say("  the adapter's volumes are not all named in 180 s")
+                break
+            self.console.settle(2, 5)
         with open(os.path.join(self.o.record, "volumes.txt"), "w") as f:
             print("\n".join(lines), file=f)
         here, wrong = {}, []
@@ -660,17 +698,26 @@ class First:
     # --- all of it
 
     def go(self):
-        self.petitboot(self.power())
-        if self.o.entry:
-            self.follow()
-            if self.single:
-                self.checks()
-            return
-        self.read()
-        if self.o.only_read:
-            say("only read, as asked")
-            return
-        self.start()
+        for left in 2, 1, 0:
+            self.petitboot(self.power())
+            try:
+                if self.o.entry:
+                    self.follow()
+                    break
+                self.read()
+                if self.o.only_read:
+                    say("only read, as asked")
+                    return
+                self.start()
+                break
+            except NotStarted as why:
+                self.where = "on"
+                if not left:
+                    raise
+                say(f"not started: {why}; once more from the switch-on")
+                if not switch_off(self.o.ipmi, self.o.slow):
+                    raise Failed("the machine does not go off")
+                time.sleep(10)
         if self.single:
             self.checks()
 
@@ -708,7 +755,7 @@ def main():
     parser.add_argument("--from", dest="source", default="")
     parser.add_argument("--shut-down", default="")
     parser.add_argument("--entry", default="")
-    for name in ("only-read", "only-off", "stay"):
+    for name in ("only-read", "read-all", "only-off", "stay"):
         parser.add_argument(f"--{name}", action="store_true")
     parser.add_argument("--power-on", type=float, default=2700)
     parser.add_argument("--slow", type=float, default=1)
