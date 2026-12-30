@@ -156,10 +156,14 @@ class org_106power_PowerNVIPRDisk : public IOBlockStorageDevice
     UInt64 blocks;
     UInt32 blockSize;
     bool cached, through;               /* the volume has a write cache; it takes writes that go through it */
+    bool dropped;                       /* a reset came while it had one, and no flush has said so yet; with the lock */
     bool writable, protect;             /* may be written to; the adapter says that it may not */
     UInt64 next;                        /* when those in `later` are sent */
     char vendor[9], product[17], revision[5], name[12];
 
+    bool getReady(void);
+    bool askCache(void);
+    void tryFlush(void);
     void describe(void);
     void order(int slot);
     IOReturn build(int slot);
@@ -190,6 +194,7 @@ public:
 
     void hold(void);
     void ended(UInt64 done);
+    void cacheAgain(void);
     void recover(bool works);
     void resume(void);
     bool tick(bool *late);
