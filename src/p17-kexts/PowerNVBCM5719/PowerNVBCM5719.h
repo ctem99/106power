@@ -74,7 +74,7 @@ private:
     IOMbufNaturalMemoryCursor *sendCursor, *receiveCursor;
     IOEthernetAddress address;
 
-    UInt32 chip, function;              /* the chip's revision; which of its ports this is */
+    UInt32 chip, bridge, function;      /* the chip's revision; OPAL's number of the host bridge it is behind; which of its ports this is */
     UInt32 firmware;                    /* the boot code's word on the port, 0 without boot code */
     UInt32 phy;
     UInt8 expressCapability, messageCapability;

@@ -52,13 +52,13 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
  system_ss.add(when: 'CONFIG_IGB_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
 --- /dev/null
 +++ b/hw/net/bcm5719.c
-@@ -0,0 +1,1837 @@
+@@ -0,0 +1,1850 @@
 +/*
 + * Broadcom BCM5719, a gigabit Ethernet controller of four ports (PCI
 + * 14e4:1657, revision A1), as a driver of its host rings meets it.
 + *
 + *   -device bcm5719,netdev=<id>[,mac=<address>][,partner-speed=10|100|1000]
-+ *           [,ape=off][,mailbox=off][,msi=off]
++ *           [,ape=off][,mailbox=off][,msi=off][,wol=off]
 + *
 + * One device is one port, a PCI function of its own. The whole chip:
 + *
@@ -70,6 +70,9 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 + * mailbox  the boot code leaves the station address in the chip's memory
 + *          (default); without it the address is in the MAC's registers alone
 + * msi      the function can send its interrupts as messages (default)
++ * wol      the boot code's word on the port allows waking by it (default), as
++ *          on IBM's S822. Linux's tg3 then leaves a closed port with a link
++ *          of 100 Mbit/s at most; without it, it switches the PHY off
 + *
 + * What the chip does is written here after its programmer's guide
 + * (Broadcom 571X-5720-PG102, called PG below, with its sections); where that
@@ -248,7 +251,8 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +#define   FW_MAGIC                0x4b657654
 +#define SRAM_DATA_SIG           0xb54
 +#define SRAM_DATA_CFG           0xb58
-+#define   DATA_CFG_COPPER         0x00000010
++#define   DATA_CFG_BOARD          0x000b0014      /* an S822's: copper, lamps */
++#define   DATA_CFG_WOL            0x00000040
 +#define   DATA_CFG_APE            0x00200000
 +#define SRAM_PHY_ID             0xb74
 +#define SRAM_MAC_HIGH           0xc14
@@ -298,7 +302,7 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +
 +/* the PHY */
 +#define PHY_ID1                 0x0362
-+#define PHY_ID2                 0x5e21
++#define PHY_ID2                 0x5e20          /* as an S822's reads */
 +#define PHY_MMD_CTRL            0x0d
 +#define PHY_MMD_DATA            0x0e
 +#define PHY_AUX_CTL             0x18
@@ -316,7 +320,7 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +    NICState *nic;
 +    NICConf conf;
 +    uint32_t partner_speed;
-+    bool ape, mailbox, msi;
++    bool ape, mailbox, msi, wol;
 +
 +    MemoryRegion bar0, bar2;
 +    uint32_t regs[WINDOW / 4];
@@ -605,7 +609,12 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +                         MII_ANLPAR_10 | MII_ANLPAR_10FD |
 +                         (fast ? MII_ANLPAR_TX | MII_ANLPAR_TXFD : 0) |
 +                         MII_ANLPAR_PAUSE;
-+    s->phy[MII_STAT1000] = giga ? MII_STAT1000_FULL | 0x3000 : 0;
++    /* nothing is seen of the partner's 1000 Mbit/s unless it was offered to
++       it: the harder case for a driver. Whether a real PHY shows it then was
++       not looked up */
++    s->phy[MII_STAT1000] = giga && (s->phy[MII_CTRL1000] &
++                           (MII_CTRL1000_FULL | MII_CTRL1000_HALF)) ?
++                           MII_STAT1000_FULL | 0x3000 : 0;
 +    if (giga && (s->phy[MII_CTRL1000] & MII_CTRL1000_FULL)) {
 +        set_link(s, 1000, true);
 +    } else if (fast && (s->phy[MII_ANAR] & MII_ANAR_TXFD)) {
@@ -1428,7 +1437,8 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +    Bcm5719State *s = opaque;
 +
 +    s->sram[SRAM_DATA_SIG / 4] = FW_MAGIC;
-+    s->sram[SRAM_DATA_CFG / 4] = DATA_CFG_COPPER | (s->ape ? DATA_CFG_APE : 0);
++    s->sram[SRAM_DATA_CFG / 4] = DATA_CFG_BOARD | (s->ape ? DATA_CFG_APE : 0) |
++                                 (s->wol ? DATA_CFG_WOL : 0);
 +    s->sram[SRAM_PHY_ID / 4] = PHY_ID1 << 16 | (PHY_ID2 & 0xfff0);
 +    load_address(s);
 +    s->sram[SRAM_FW_MAILBOX / 4] = ~FW_MAGIC;
@@ -1797,6 +1807,8 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +        (s->msi && msi_init(dev, CFG_MSI, 1, true, false, errp) < 0)) {
 +        return;
 +    }
++    /* wakes from D3, hot and cold, as with auxiliary power (PG 13.2.17) */
++    pci_set_word(dev->config + CFG_PM + PCI_PM_PMC, 0xc003);
 +    /* No Soft Reset (PG 13.2.18): what is in configuration space stays */
 +    dev->config[CFG_PM + PCI_PM_CTRL] |= PCI_PM_CTRL_NO_SOFT_RESET;
 +    if (pcie_endpoint_cap_init(dev, CFG_PCIE) < 0) {
@@ -1844,6 +1856,7 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +    DEFINE_PROP_BOOL("ape", Bcm5719State, ape, true),
 +    DEFINE_PROP_BOOL("mailbox", Bcm5719State, mailbox, true),
 +    DEFINE_PROP_BOOL("msi", Bcm5719State, msi, true),
++    DEFINE_PROP_BOOL("wol", Bcm5719State, wol, true),
 +};
 +
 +static const VMStateDescription bcm5719_vmstate = {
