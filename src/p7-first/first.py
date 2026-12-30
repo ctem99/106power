@@ -688,6 +688,9 @@ class First:
             say(f"{name}: {found[0].strip()[:200]}")
             if name == "the root is there" and ("rd=md0" in self.o.words.split()) != ("md0" in found[0]):
                 raise Failed("the root is not the one asked for")
+            if name == "the root is there" and "md0" not in found[0] and not self.single:
+                self.where = "stays"                        # from here on it writes to its disk: only a panic ends it by the power
+                self.guard.arm(False)
             if name == SHELL[0] and (self.o.stay or self.o.after):      # a root on a disk is not cut off from its writes
                 self.where = "stays"
                 self.guard.arm(False)
@@ -747,8 +750,10 @@ class First:
         m = self.machine
         names = {name: m.get(name, "unknown") for name in ("chips", "cores", "threads", "memory", "timebase", "hid0")}
         names["url"] = self.server.url
-        with open(os.path.join(self.o.www, "machine.sh")) as f:         # the files of this start and their sums, for the network's check
-            names["bundle"] = (re.search(r"^bundle_sum=([0-9a-f]{64})", f.read(), re.M) or ["", "unknown"])[1]
+        names["bundle"] = "unknown"
+        if not self.o.entry:
+            with open(os.path.join(self.o.www, "machine.sh")) as f:     # the files of this start and their sums, for the network's check
+                names["bundle"] = (re.search(r"^bundle_sum=([0-9a-f]{64})", f.read(), re.M) or ["", "unknown"])[1]
         folder = os.path.join(self.o.record, "checks")
         os.makedirs(folder, exist_ok=True)
         with open(rows) as f:
@@ -886,7 +891,7 @@ class First:
             self.guard.arm(False)
             return True
         if self.where == "stays":
-            say("the system runs on at its shell, as asked, however this ends; first.sh --only-off switches the machine off")
+            say("the system runs on, however this ends: first.sh --end shuts it down; --only-off takes the power from it")
             return True
         if self.where == "on" and hasattr(self, "from_here"):
             self.console.settle(3, 10)
