@@ -253,10 +253,10 @@ The processor's results, by which these were checked with the same program
      }
      if (compute_ov) {
          tcg_gen_mov_tl(cpu_ov, t2);
-@@ -2622,6 +2677,22 @@
+@@ -2620,6 +2675,22 @@
+     return ea;
+ }
  
- #if defined(TARGET_PPC64)
- /* EA <- (ra == 0) ? 0 : GPR[ra] */
 +/*
 + * What an update form leaves in RA. In 32-bit mode the high half of the sum
 + * is ignored for the access only (Power ISA 2.07B Book I 1.5.1): RA gets all
@@ -273,9 +273,9 @@ The processor's results, by which these were checked with the same program
 +    return ea;
 +}
 +
+ #if defined(TARGET_PPC64)
+ /* EA <- (ra == 0) ? 0 : GPR[ra] */
  static TCGv do_ea_calc_ra(DisasContext *ctx, int ra)
- {
-     TCGv EA = tcg_temp_new();
 @@ -3287,11 +3358,6 @@
  #endif
  
