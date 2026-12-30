@@ -1,0 +1,81 @@
+Handlers beside @catch blocks (objc_addExceptionHandler) without libunwind, which has no 64-bit PowerPC.
+--- a/runtime/objc-exception.m
++++ b/runtime/objc-exception.m
+@@ -627,7 +627,9 @@
+ 
+ #else
+ 
++#if !__ppc64__
+ #include <libunwind.h>
++#endif
+ 
+ // Dwarf eh data encodings
+ #define DW_EH_PE_omit      0xff  // no data follows
+@@ -868,8 +870,59 @@
+     uintptr_t cfa;
+ };
+ 
++#if __ppc64__
++// libunwind has no 64-bit PowerPC. The frames come from the compiler's own unwinder, which does not tell a
++// frame's personality function: it is read from the description of the frame.
++extern const void *_Unwind_Find_FDE(void *pc, struct dwarf_eh_bases *bases);
++
++static uintptr_t personalityOf(const int32_t *fde, const struct dwarf_eh_bases *bases)
++{
++    const uint8_t *cie = (const uint8_t *)&fde[1] - fde[1];
++    const char *augmentation = (const char *)cie + 9;     // behind length, id and version
++    uintptr_t p = (uintptr_t)augmentation + strlen(augmentation) + 1;
++    if (augmentation[0] != 'z') return 0;
++    read_uleb(&p);                                       // alignment of code
++    read_sleb(&p);                                       // alignment of data
++    if (cie[8] == 1) p++; else read_uleb(&p);            // register of the return address
++    read_uleb(&p);                                       // length of what follows
++    for (augmentation++; *augmentation; augmentation++) {
++        if (*augmentation == 'P') {
++            uint8_t encoding = *(uint8_t *)p++;
++            return read_address(&p, bases, encoding);
++        }
++        if (*augmentation != 'L'  &&  *augmentation != 'R') return 0;
++        p++;
++    }
++    return 0;
++}
++
++static _Unwind_Reason_Code findHandlerInFrame(struct _Unwind_Context *context, void *arg)
++{
++    struct frame_range *found = (struct frame_range *)arg;
++    struct dwarf_eh_bases bases = {0, 0, 0};
++    uintptr_t ip = _Unwind_GetIP(context) - 1;
++    uintptr_t lsda = (uintptr_t)_Unwind_GetLanguageSpecificData(context);
++    uintptr_t try_start, try_end;
++    const int32_t *fde;
++    if (!lsda) return _URC_NO_REASON;
++    fde = (const int32_t *)_Unwind_Find_FDE((void *)ip, &bases);
++    if (!fde  ||  personalityOf(fde, &bases) != (uintptr_t)__objc_personality_v0) return _URC_NO_REASON;
++    bases.tbase = 0;
++    bases.dbase = 0;
++    if (!isObjCExceptionCatcher(lsda, ip, &bases, &try_start, &try_end)) return _URC_NO_REASON;
++    *found = (struct frame_range){try_start, try_end, _Unwind_GetCFA(context)};
++    return _URC_NORMAL_STOP;
++}
++
+ static struct frame_range findHandler(void)
+ {
++    struct frame_range found = {0, 0, 0};
++    _Unwind_Backtrace(findHandlerInFrame, &found);
++    return found;
++}
++#else
++static struct frame_range findHandler(void)
++{
+     // walk stack looking for frame with objc catch handler
+     unw_context_t    uc;
+     unw_cursor_t    cursor; 
+@@ -902,6 +955,7 @@
+ 
+     return (struct frame_range){0, 0, 0};
+ }
++#endif
+ 
+ 
+ // This data structure assumes the number of 

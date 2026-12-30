@@ -1,0 +1,18 @@
+Relocations of 64-bit PowerPC images as dyld-97.1 and ld64 count them; the rule was lost with ppc64 in 132.
+--- a/src/ImageLoaderMachOClassic.cpp
++++ b/src/ImageLoaderMachOClassic.cpp
+@@ -702,6 +702,14 @@
+ 	// or from the first writable segment address
+ #if __x86_64__
+ 	return getFirstWritableSegmentAddress();
++#elif __ppc64__
++	// images that reach beyond 4GB, page zero included, count from the first writable segment (10.5 and later); others from the
++	// first segment
++	for (unsigned int i=0, count=segmentCount(); i < count; ++i) {
++		if ( segWriteable(i) && ((segPreferredLoadAddress(i) + segSize(i) - segPreferredLoadAddress(0)) > 0x100000000ULL) )
++			return getFirstWritableSegmentAddress();
++	}
++	return segActualLoadAddress(0);
+ #else
+ 	if ( fIsSplitSeg )
+ 		return getFirstWritableSegmentAddress();
