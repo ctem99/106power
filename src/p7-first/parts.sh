@@ -1,13 +1,15 @@
 #!/bin/bash
 # Makes what the first start (first.sh) needs beside the kernel and the firmware layer, for one kernel: its drivers, and the memory disk
 # with the programs of checks.tsv. Both are kept in the main checkout's work/p7/ and made anew when something they are made of has changed.
-# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh> [bare | text | card | sas | net | whole | wired]
+# Usage: src/p7-first/parts.sh <build folder of src/p20-xnu/build.sh> [bare | text | card | sas | net | usb | whole | wired]
 #   bare   as text, without the PCI host bridges: no card is touched by the kernel
 #   text   the machine itself: processors, interrupts, clock, power, NVRAM, sensors, PCI. No driver of a disk, USB, network, screen or
 #          file system: the start runs from memory, and what is not there cannot write
 #   card   the same with the driver of the Radeon R7 430 and the graphics family (default)
 #   sas    the same with IBM's SAS RAID adapter and the disk family: the volumes are read-only unless the boot-arg ipr_write names one
 #   net    sas with the BCM5719's driver and the network family; the memory disk's program net uses it
+#   usb    text with the drivers of a USB 3 controller, of hubs, keyboards and mice, and none of a disk; the memory disk's program usb names
+#          what is there
 #   whole  all that src/p20-xnu/drivers.sh packs but the BCM5719's driver, for a system with a disk: disks can be written then
 #   wired  all of them
 # Prints two lines, the path of the driver package and that of the disk. Exits 0; 1 when a step fails, 2 on usage.
@@ -42,6 +44,8 @@ case $set in
   card) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland) ;;
   sas) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland IOStorageFamily PowerNVIPR) ;;
   net) kept+=(IOGraphicsFamily IONDRVSupport RadeonOland IOStorageFamily PowerNVIPR IONetworkingFamily PowerNVBCM5719) ;;
+  usb) kept+=(IOGraphicsFamily IOHIDFamily IOHIDSystem IOHIDUserClient IOHIDEventDriver IOHIDEventDriverSafeBoot IOUSBFamily IOUSBUserClient
+    AppleUSBXHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver IOUSBHIDDriverSafeBoot) ;;
   whole | wired) kept=() ;;
   *) echo "parts: no set $set" >&2; exit 2 ;;
 esac

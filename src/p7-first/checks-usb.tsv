@@ -1,0 +1,9 @@
+# What runs at the shell of the first start with the USB drivers (first.sh --set usb); the form is that of checks.tsv. usb names the controller, its
+# devices and their drivers; the receiver in the S822 is one device of full speed. Nobody has to press a key: that is for the whole system, at
+# its login. No driver of a disk is there, so a stick in the machine is seen and not read.
+kernel	30	Darwin .*xnu-1504	/usr/bin/uname -a
+HID0	60	look: (\d+) of \1 processors read, 1 sets of values, HID0 changed on 0\n	/usr/sbin/sysctl -n debug.look
+usb	90	(?s)(?=.*xHCI \d[^\n]* event rings?\n)(?!.*(?:no answer|Not started|Not reachable)).*usb: [1-9]\d* keyboards, [1-9]\d* pointing.*status 0	/usr/local/bin/usb 60
+rest	60	status 0	/bin/sleep 20
+usb again	90	(?s)\A(?!.*(?:no answer|Not started|Not reachable)).*usb: [1-9]\d* keyboards, [1-9]\d* pointing.*status 0	/usr/local/bin/usb 60
+mounted	30	(?s)\A(?!.*/dev/disk)root_device on / \(hfs, local, read-only\).*status 0	/sbin/mount
