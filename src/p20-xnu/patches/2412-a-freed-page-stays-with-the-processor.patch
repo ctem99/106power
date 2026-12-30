@@ -1,0 +1,305 @@
+A page that a program takes and gives back passes no lock that all processors share, but once for some hundred pages.
+vm_page_grab had a list for each processor already, filled under vm_page_queue_free_lock; now a freed page goes there too, up to 256 of a processor
+(fewer with less memory free: vm_page_keep_limit()). A fresh page went to vm_page_queue_throttled under vm_page_queue_lock when no default pager
+runs; now it goes to the processor's local queue, and vm_pageout_scan sorts it out. At the end of an object the pages that lie in local
+queues are taken from there with that queue's own lock.
+
+--- a/osfmk/kern/processor_data.h
++++ b/osfmk/kern/processor_data.h
+@@ -71,7 +71,10 @@ struct processor_data {
+ 
+ 	unsigned long			page_grab_count;
+ 	int						start_color;
+-	void					*free_pages;
++	void					*free_pages;	/* The pages this processor has for itself, */
++	unsigned int			free_pages_count;
++	unsigned int			spare_pages_count;
++	void					*spare_pages;	/* and as many again */
+ };
+ 
+ typedef struct processor_data	processor_data_t;
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -747,22 +747,14 @@ vm_fault_zero_page(vm_page_t m, boolean_t no_zero_fill
+ 	assert(m->object != kernel_object);
+ 	//assert(m->pageq.next == NULL && m->pageq.prev == NULL);
+ 
+-	if (!IP_VALID(memory_manager_default) &&
+-		(m->object->purgable == VM_PURGABLE_DENY ||
+-		 m->object->purgable == VM_PURGABLE_NONVOLATILE ||
+-		 m->object->purgable == VM_PURGABLE_VOLATILE )) {
+-		vm_page_lockspin_queues();
+-
+-                queue_enter(&vm_page_queue_throttled, m, vm_page_t, pageq);
+-                m->throttled = TRUE;
+-                vm_page_throttled_count++;
+-
+-		vm_page_unlock_queues();
+-	} else {
+-		if (current_thread()->t_page_creation_count > vm_page_creation_throttle) {
+-			m->zero_fill = TRUE;
+-			VM_ZF_COUNT_INCR();
+-		}
++		/*
++	 * Without a default pager the page went to vm_page_queue_throttled here, with the lock of the queues that all processors
++	 * share taken for each page.  It goes to the processor's local queue as with one; vm_pageout_scan takes it out of
++	 * the way when it meets it.
++	 */
++	if (current_thread()->t_page_creation_count > vm_page_creation_throttle) {
++		m->zero_fill = TRUE;
++		VM_ZF_COUNT_INCR();
+ 	}
+ 	return (my_fault);
+ }
+@@ -2563,7 +2555,7 @@ vm_fault_enter(vm_page_t m,
+ 
+ 					queue_enter(&lq->vpl_queue, m, vm_page_t, pageq);
+ 					m->local = TRUE;
+-					m->local_id = lid;
++					m->local_id = VPL_ID(lid);
+ 					lq->vpl_count++;
+ 					
+ 					VPL_UNLOCK(&lq->vpl_lock);
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -1460,6 +1460,35 @@ vm_object_reap_pages(
+ 		disconnect_on_release = FALSE;
+ 	}
+ 		
++	/*
++	 * Pages in the local queue of a processor, as those of most programs' data are, need only its lock.  Nobody else changes
++	 * a page of this object when it is in no queue, since the object is locked.
++	 */
++	if (reap_type == REAP_REAP && vm_page_local_q) {
++		queue_iterate(&object->memq, p, vm_page_t, listq) {
++			struct vpl	*lq;
++			uint32_t	lid;
++
++			if (!p->local || p->busy || p->cleaning || p->laundry)
++				continue;
++						lid = p->local_id;
++			if (lid == 0)
++				continue;		/* It goes to the active queue just now */
++			lq = &vm_page_local_q[lid - VPL_ID(0)].vpl_un.vpl;
++			VPL_LOCK(&lq->vpl_lock);
++			if (p->local && p->local_id == lid) {
++				queue_remove(&lq->vpl_queue, p, vm_page_t, pageq);
++				p->local_id = 0;
++				p->local = FALSE;
++				lq->vpl_count--;
++				p->pageq.prev = NULL;
++				p->pageq.next = (queue_entry_t) local_free_q;
++				local_free_q = p;
++			}
++			VPL_UNLOCK(&lq->vpl_lock);
++		}
++		VM_OBJ_REAP_FREELIST(local_free_q, disconnect_on_release);
++	}
+ restart_after_sleep:
+ 	if (queue_empty(&object->memq))
+ 		return;
+--- a/osfmk/vm/vm_page.h
++++ b/osfmk/vm/vm_page.h
+@@ -177,6 +177,11 @@ struct vm_page {
+ 	 * why this is safe to do
+ 	 */
+ #define local_id wire_count
++/*
++ * It is one more than the number of the processor whose queue it is.  A page leaves a queue in two steps, first the id and then
++ * 'local'; who looks at a page of a queue he has not locked would else find it in the queue of processor 0 in between.
++ */
++#define VPL_ID(lid)	((lid) + 1)
+ 	unsigned int	wire_count:16,	/* how many wired down maps use me? (O&P) */
+ 	/* boolean_t */	inactive:1,	/* page is in inactive list (P) */
+ 			active:1,	/* page is in active list (P) */
+@@ -760,12 +765,12 @@ extern void vm_page_queues_assert(vm_page_t mem, int v
+ 		assert(mem->object != kernel_object);		\
+ 		assert(!mem->inactive && !mem->speculative);	\
+ 		assert(!mem->active && !mem->throttled);	\
+-		lq = &vm_page_local_q[mem->local_id].vpl_un.vpl;	\
++		lq = &vm_page_local_q[mem->local_id - VPL_ID(0)].vpl_un.vpl;	\
+ 		VPL_LOCK(&lq->vpl_lock);			\
+ 		queue_remove(&lq->vpl_queue,			\
+ 			     mem, vm_page_t, pageq);		\
+-		mem->local = FALSE;				\
+ 		mem->local_id = 0;				\
++		mem->local = FALSE;				\
+ 		lq->vpl_count--;				\
+ 		VPL_UNLOCK(&lq->vpl_lock);			\
+ 	}							\
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -1738,6 +1738,53 @@ vm_page_grablo(void)
+ }
+ 
+ /*
++ *	A page that is freed stays with the processor that frees it, in up to two lists of this many pages, and is the next
++ *	that it takes: no lock of all processors, and the page is in its caches.  The lists are smaller where little is free, and
++ *	nothing stays when somebody waits for a page or the pageout daemon is wanted.  A page there is as one in the list
++ *	that vm_page_grab always had: not counted in vm_page_free_count, and not free for vm_page_find_contiguous.
++ */
++#define VM_PAGE_KEEP	128
++
++static inline uint64_t
++vm_page_keep_limit(void)
++{
++	uint64_t limit = vm_page_free_count >> 14;
++
++	return limit < VM_PAGE_KEEP ? limit : VM_PAGE_KEEP;
++}
++
++/*
++ *	Keeps a page, whose pageq nobody uses.  Returns what goes to the free list of all: pages linked by pageq.next, the same
++ *	page alone when it can not stay, or none.
++ */
++static vm_page_t
++vm_page_keep(
++	vm_page_t	mem)
++{
++	uint64_t	limit = vm_page_keep_limit();
++	vm_page_t	extra = VM_PAGE_NULL;
++
++	if (limit == 0 || vm_page_free_wanted || vm_page_free_wanted_privileged || vm_page_free_count < vm_page_free_target)
++		return mem;
++	disable_preemption();
++	if (PROCESSOR_DATA(current_processor(), free_pages_count) >= limit) {
++		extra = PROCESSOR_DATA(current_processor(), spare_pages);
++		PROCESSOR_DATA(current_processor(), spare_pages) = PROCESSOR_DATA(current_processor(), free_pages);
++		PROCESSOR_DATA(current_processor(), spare_pages_count) = PROCESSOR_DATA(current_processor(), free_pages_count);
++		PROCESSOR_DATA(current_processor(), free_pages) = NULL;
++		PROCESSOR_DATA(current_processor(), free_pages_count) = 0;
++	}
++	mem->pageq.next = (queue_entry_t)PROCESSOR_DATA(current_processor(), free_pages);
++	mem->pageq.prev = NULL;
++	PROCESSOR_DATA(current_processor(), free_pages) = mem;
++	PROCESSOR_DATA(current_processor(), free_pages_count) += 1;
++	enable_preemption();
++	return extra;
++}
++
++static void	vm_page_free_list_for_all(vm_page_t mem, boolean_t prepare_object, boolean_t keep);
++
++/*
+  *	vm_page_grab:
+  *
+  *	first try to grab a page from the per-cpu free list...
+@@ -1769,9 +1816,16 @@ vm_page_grab( void )
+ 
+ 	disable_preemption();
+ 
++		if (PROCESSOR_DATA(current_processor(), free_pages) == NULL && PROCESSOR_DATA(current_processor(), spare_pages) != NULL) {
++		PROCESSOR_DATA(current_processor(), free_pages) = PROCESSOR_DATA(current_processor(), spare_pages);
++		PROCESSOR_DATA(current_processor(), free_pages_count) = PROCESSOR_DATA(current_processor(), spare_pages_count);
++		PROCESSOR_DATA(current_processor(), spare_pages) = NULL;
++		PROCESSOR_DATA(current_processor(), spare_pages_count) = 0;
++	}
+ 	if ((mem = PROCESSOR_DATA(current_processor(), free_pages))) {
+ return_page_from_cpu_list:
+ 	        PROCESSOR_DATA(current_processor(), page_grab_count) += 1;
++	        PROCESSOR_DATA(current_processor(), free_pages_count) -= 1;
+ 	        PROCESSOR_DATA(current_processor(), free_pages) = mem->pageq.next;
+ 		mem->pageq.next = NULL;
+ 
+@@ -1854,7 +1908,9 @@ return_page_from_cpu_list:
+ 		if (vm_page_free_count <= vm_page_free_reserved)
+ 		        pages_to_steal = 1;
+ 		else {
+-		        pages_to_steal = COLOR_GROUPS_TO_STEAL * vm_colors;
++		        		        pages_to_steal = COLOR_GROUPS_TO_STEAL * vm_colors;
++			if (pages_to_steal < vm_page_keep_limit())
++			        pages_to_steal = vm_page_keep_limit();
+ 		
+ 			if (pages_to_steal > (vm_page_free_count - vm_page_free_reserved))
+ 			        pages_to_steal = (vm_page_free_count - vm_page_free_reserved);
+@@ -1862,6 +1918,7 @@ return_page_from_cpu_list:
+ 		color = PROCESSOR_DATA(current_processor(), start_color);
+ 		head = tail = NULL;
+ 
++				PROCESSOR_DATA(current_processor(), free_pages_count) = (unsigned int)pages_to_steal - 1;
+ 		while (pages_to_steal--) {
+ 		        if (--vm_page_free_count < vm_page_free_count_minimum)
+ 			        vm_page_free_count_minimum = vm_page_free_count;
+@@ -1981,6 +2038,20 @@ vm_page_release(
+ //	dbgLog(mem->phys_page, vm_page_free_count, vm_page_wire_count, 5);	/* (TEST/DEBUG) */
+ 
+ 
++	if (!((mem->lopage || vm_lopage_refill == TRUE) &&
++	    vm_lopage_free_count < vm_lopage_free_limit &&
++	    mem->phys_page < max_valid_low_ppnum)) {
++		vm_page_t	extra;
++
++		mem->lopage = FALSE;
++		extra = vm_page_keep(mem);
++		if (extra != mem) {
++			if (extra != VM_PAGE_NULL)
++				vm_page_free_list_for_all(extra, FALSE, FALSE);
++			return;
++		}
++	}
++
+ 	lck_mtx_lock_spin(&vm_page_queue_free_lock);
+ #if DEBUG
+ 	if (mem->free)
+@@ -2364,6 +2435,16 @@ vm_page_free_list(
+ 	vm_page_t	mem,
+ 	boolean_t	prepare_object)
+ {
++	vm_page_free_list_for_all(mem, prepare_object, TRUE);
++}
++
++static void
++vm_page_free_list_for_all(
++	vm_page_t	mem,
++	boolean_t	prepare_object,
++	boolean_t	keep)
++{
++	vm_page_t	extra;
+         vm_page_t	nxt;
+ 	uint64_t	pg_count = 0;
+ 	int		color;
+@@ -2412,16 +2493,27 @@ vm_page_free_list(
+ 			 * cause trouble because the page is not actually
+ 			 * in the free queue yet...
+ 			 */
+-				color = (unsigned int) (mem->phys_page & vm_color_mask);
+-				if (queue_empty(&free_list[color])) {
+-					inuse[color] = inuse_list_head;
+-					inuse_list_head = color;
++								extra = mem;
++				if (keep) {
++					mem->lopage = FALSE;
++					extra = vm_page_keep(mem);
++				} else
++					mem->pageq.next = NULL;
++				while (extra != VM_PAGE_NULL) {
++					vm_page_t	after = extra == mem ? VM_PAGE_NULL : (vm_page_t)extra->pageq.next;
++
++					color = (unsigned int) (extra->phys_page & vm_color_mask);
++					if (queue_empty(&free_list[color])) {
++						inuse[color] = inuse_list_head;
++						inuse_list_head = color;
++					}
++					queue_enter_first(&free_list[color],
++							  extra,
++							  vm_page_t,
++							  pageq);
++					pg_count++;
++					extra = after;
+ 				}
+-				queue_enter_first(&free_list[color],
+-						  mem,
+-						  vm_page_t,
+-						  pageq);
+-				pg_count++;
+ 			}
+ 		} else {
+ 			assert(mem->phys_page == vm_page_fictitious_addr ||
+@@ -3198,7 +3290,7 @@ vm_page_reactivate_local(uint32_t lid, boolean_t force
+ 			assert(!m->throttled);
+ 			assert(!m->fictitious);
+ 
+-			if (m->local_id != lid)
++			if (m->local_id != VPL_ID(lid))
+ 				panic("vm_page_reactivate_local: found vm_page_t(%p) with wrong cpuid", m);
+ 			
+ 			m->local_id = 0;

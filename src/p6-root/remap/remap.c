@@ -1,4 +1,5 @@
-/* usage: remap ROUNDS PROCESSES: whether an address still shows a page that is gone.
+/* usage: remap ROUNDS PROCESSES: whether an address still shows a page that is gone. ROUNDS may be a time, 5s: then each process
+ * goes round until 5 seconds are over, and the last line says how many rounds that were in a second.
  *
  * Each process, in an address space of its own, goes ROUNDS times over the same addresses: it maps fresh memory, which has to
  * read as zero, writes a word of this round and page into each page and reads it back, unmaps it, and maps the pages of a file
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -105,15 +107,28 @@ static void once(unsigned round, char *base, const int *file)
 
 int main(int argc, char **argv)
 {
-	unsigned rounds, round;
+	unsigned rounds, round, seconds = 0;
+	volatile unsigned *done;
+	unsigned long long sum = 0;
+	struct timeval start, end;
+	double took;
+	char *rest;
 	int processes, status, worst = 0, file[FILES], f, page;
 	char name[32];
 	unsigned block[PAGE / sizeof(unsigned)];
 
-	if (argc != 3 || (rounds = strtoul(argv[1], NULL, 10)) < 1 || (processes = atoi(argv[2])) < 1 || processes > 100) {
-		fprintf(stderr, "usage: remap ROUNDS PROCESSES (100 at most)\n");
+	if (argc != 3 || (rounds = strtoul(argv[1], &rest, 10)) < 1 || (*rest && strcmp(rest, "s")) || (processes = atoi(argv[2])) < 1 ||
+	    processes > 127) {
+		fprintf(stderr, "usage: remap ROUNDS|SECONDSs PROCESSES (127 at most)\n");
 		return 2;
 	}
+	if (*rest) {
+		seconds = rounds;
+		rounds = ~0u;
+	}
+	/* a cache line of 128 bytes for each process */
+	done = mmap(NULL, 128 * 128, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
+	must(done != MAP_FAILED, "mmap of the counts");
 	/* the root may be read-only, so the files are shared memory without a name */
 	for (f = 0; f < FILES; f++) {
 		char *whole;
@@ -132,6 +147,7 @@ int main(int argc, char **argv)
 		must(munmap(whole, PAGES * PAGE) == 0, "munmap of a whole file");
 	}
 	fflush(stdout);
+	gettimeofday(&start, NULL);
 	for (me = 1; me <= processes; me++) {
 		pid_t child = fork();
 
@@ -140,8 +156,15 @@ int main(int argc, char **argv)
 			continue;
 		signal(SIGBUS, on_signal);
 		signal(SIGSEGV, on_signal);
-		for (round = 0; round < rounds; round++)
+		for (round = 0; round < rounds; round++) {
 			once(round, place[round % (sizeof place / sizeof place[0])], file);
+			done[me * 32] = round + 1;
+			if (seconds) {
+				gettimeofday(&end, NULL);
+				if (end.tv_sec - start.tv_sec - (end.tv_usec < start.tv_usec) >= (long)seconds)
+					break;
+			}
+		}
 		if (faults > 0)
 			printf("process %d: %d old contents\n", me, faults);
 		fflush(stdout);
@@ -155,7 +178,14 @@ int main(int argc, char **argv)
 		if (code > worst)
 			worst = code;
 	}
-	printf("%d processes, %u rounds each: %s\n", processes, rounds,
-	       worst == 0 ? "no old contents" : worst == 1 ? "OLD CONTENTS" : "a process did not come to its end");
+	gettimeofday(&end, NULL);
+	took = end.tv_sec - start.tv_sec + (end.tv_usec - start.tv_usec) / 1e6;
+	for (me = 1; me <= processes; me++)
+		sum += done[me * 32];
+	if (seconds)
+		printf("%d processes, %.0f rounds/s: ", processes, sum / took);
+	else
+		printf("%d processes, %u rounds each: ", processes, rounds);
+	printf("%s\n", worst == 0 ? "no old contents" : worst == 1 ? "OLD CONTENTS" : "a process did not come to its end");
 	return worst;
 }
