@@ -1,0 +1,166 @@
+// The window language of 27, the part a program without AppKit speaks: 21 requests in Apple's four tables, whose
+// first numbers are 29000, 30000, 32000 and 34000. One run of mig per table, chosen with -DTABLE_<name>.
+// Numbers, sizes and the kinds of the arguments are read from the messages of 27.2.1 and from SkyLight's receive
+// routines (__X...); the names of the arguments are the project's.
+
+#if defined(TABLE_RENDEZVOUS)
+subsystem rendezvous27 29000;
+#elif defined(TABLE_SERVICES)
+subsystem services27 30000;
+#elif defined(TABLE_SERVER)
+subsystem server27 32000;
+#elif defined(TABLE_DISPLAYS)
+subsystem displays27 34000;
+#endif
+
+#include <mach/std_types.defs>
+#include <mach/mach_types.defs>
+
+// mig leaves out one number for each "skip;"
+#define SKIP_1 skip;
+#define SKIP_2 skip; skip;
+#define SKIP_5 SKIP_2 SKIP_2 skip;
+#define SKIP_10 SKIP_5 SKIP_5
+#define SKIP_20 SKIP_10 SKIP_10
+#define SKIP_50 SKIP_20 SKIP_20 SKIP_10
+#define SKIP_100 SKIP_50 SKIP_50
+
+serverprefix s27_;
+import "types27.h";
+
+type bytes_t = ^array[] of MACH_MSG_TYPE_BYTE ctype: bytes_t;
+type name27_t = c_string[*:1024];
+type kinds_t = array[*:1024] of int;
+type number_t = MACH_MSG_TYPE_REAL_32 ctype: float;
+
+#if defined(TABLE_RENDEZVOUS)
+
+routine GetServerVersion(		// 29000
+	server		: mach_port_t;
+out	session		: mach_port_move_send_t;
+out	major		: int;
+out	minor		: int;
+out	allowed		: int);
+SKIP_5 SKIP_2 SKIP_2
+routine GetSessionPort(			// 29010
+	server		: mach_port_t;
+out	session		: mach_port_move_send_t);
+
+#elif defined(TABLE_SERVICES)
+
+SKIP_5
+simpleroutine TerminateWindow(		// 30005
+	connection	: mach_port_t;
+	window		: int);
+simpleroutine MoveWindow(		// 30006
+	connection	: mach_port_t;
+	window		: int;
+	x		: int;
+	y		: int);
+SKIP_2 SKIP_1
+routine OrderWindow(			// 30010
+	connection	: mach_port_t;
+	window		: int;
+	place		: int;
+	relative	: int);
+SKIP_10 SKIP_1
+routine GetWindowDepth(			// 30022
+	connection	: mach_port_t;
+	window		: int;
+out	depth		: int);
+SKIP_2
+simpleroutine SetWindowOpaqueShape(	// 30025
+	connection	: mach_port_t;
+	window		: int;
+	shape		: bytes_t);
+SKIP_2 SKIP_2
+routine GetWindowClipShape(		// 30030
+	connection	: mach_port_t;
+	window		: int;
+out	shape		: bytes_t, dealloc);
+SKIP_50
+simpleroutine FlushRegion(		// 30081
+	connection	: mach_port_t;
+	window		: int;
+	shape		: bytes_t);
+SKIP_100 SKIP_50 SKIP_20 SKIP_10 SKIP_1
+routine CreateWindow(			// 30263
+	connection	: mach_port_t;
+	backing		: int;
+	shape		: bytes_t;
+	options		: int;
+	tags		: uint64_t;
+	layers		: int;
+out	page		: mach_port_move_send_t;
+out	window		: int;
+out	owner		: int;
+out	state		: uint64_t;
+out	colours		: int);
+SKIP_10 SKIP_5 SKIP_1
+routine GetWindowResolution(		// 30280
+	connection	: mach_port_t;
+	window		: int;
+out	resolution	: number_t);
+SKIP_50 SKIP_20 SKIP_20 SKIP_5 SKIP_2
+routine SetProcessNotifyInterests(	// 30378
+	connection	: mach_port_t;
+	set		: int;
+	kinds		: kinds_t);
+SKIP_50 SKIP_20 SKIP_5 SKIP_2
+routine GetDevices(			// 30456
+	connection	: mach_port_t;
+out	devices		: bytes_t, dealloc);
+SKIP_50 SKIP_20 SKIP_20 SKIP_5 SKIP_2
+routine GetUnifiedKeyMapping(		// 30554
+	connection	: mach_port_t;
+out	mapping		: int);
+SKIP_50 SKIP_5 SKIP_1
+routine SetWindowClientPerceivedType(	// 30611
+	connection	: mach_port_t;
+	window		: int;
+	kind		: int);
+
+#elif defined(TABLE_SERVER)
+
+routine NewConnectionPort(		// 32000
+	server		: mach_port_t;
+	program		: mach_port_t;
+	identity	: mach_port_t;
+	name		: name27_t;
+	first		: int;		// 0 in every message seen, like the next two
+	second		: int;
+	third		: int;
+	layers		: int;
+out	connection	: mach_port_move_send_t;
+out	page		: mach_port_move_send_t;
+out	number		: int);
+SKIP_2
+routine GetDebugOptions(		// 32003
+	server		: mach_port_t;
+out	options		: int);
+SKIP_2
+routine GetEventShmem(			// 32006
+	server		: mach_port_t;
+out	board		: mach_port_move_send_t;
+out	source		: mach_port_move_send_t);
+SKIP_20 SKIP_20 SKIP_5 SKIP_2
+routine CopyColorSpace(			// 32054
+	server		: mach_port_t;
+	colours		: int;
+out	description	: bytes_t, dealloc);
+
+#elif defined(TABLE_DISPLAYS)
+
+SKIP_2 SKIP_1
+routine GetDisplaySystemState(		// 34003
+	server		: mach_port_t;
+	seed		: uint64_t;
+out	state		: bytes_t, dealloc);
+SKIP_2
+routine GetDisplayShmem(		// 34006
+	server		: mach_port_t;
+out	interlocks	: mach_port_move_send_t;
+out	summary		: mach_port_move_send_t;
+out	live		: mach_port_move_send_t);
+
+#endif
