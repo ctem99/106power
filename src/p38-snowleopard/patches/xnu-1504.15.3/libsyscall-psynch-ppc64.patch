@@ -1,0 +1,23 @@
+The calls behind conditions kept by the kernel have eight arguments, which ppc64 passes in registers as the others do.
+--- a/libsyscall/custom/__psynch_cvbroad.s
++++ b/libsyscall/custom/__psynch_cvbroad.s
+@@ -31,7 +31,7 @@
+ 
+ #define __SYSCALL_32BIT_ARG_BYTES 36
+ 
+-#if defined(__i386__) || defined(__x86_64__) || defined(__ppc__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__ppc__) || defined(__ppc64__)
+ 
+ __SYSCALL(__psynch_cvbroad, psynch_cvbroad, 8)
+ 
+--- a/libsyscall/custom/__psynch_cvwait.s
++++ b/libsyscall/custom/__psynch_cvwait.s
+@@ -31,7 +31,7 @@
+ 
+ #define __SYSCALL_32BIT_ARG_BYTES 40
+ 
+-#if defined(__i386__) || defined(__x86_64__) || defined(__ppc__)
++#if defined(__i386__) || defined(__x86_64__) || defined(__ppc__) || defined(__ppc64__)
+ 
+ __SYSCALL(__psynch_cvwait, psynch_cvwait, 8)
+ 

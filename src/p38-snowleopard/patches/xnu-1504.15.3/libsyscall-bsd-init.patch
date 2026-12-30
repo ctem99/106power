@@ -1,0 +1,11 @@
+bsdmake's own files need not be in /usr/share/mk of the machine that builds.
+--- a/libsyscall/Makefile
++++ b/libsyscall/Makefile
+@@ -60,7 +60,5 @@
+ .include "${.CURDIR}/Makefile.inc"
+ .PATH: ${SYMROOT}
+ .include "Makefile.xbs"
+-.if exists(/usr/share/mk/bsd.init.mk)
+ .include <bsd.init.mk>
+-.endif
+ .include <bsd.man.mk>

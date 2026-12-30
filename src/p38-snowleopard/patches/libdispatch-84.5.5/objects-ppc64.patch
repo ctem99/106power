@@ -1,0 +1,327 @@
+dispatch_object_t for 64-bit PowerPC: a plain pointer, since GCC 4.2 has no transparent union there.
+--- a/src/base.h
++++ b/src/base.h
+@@ -37,6 +37,13 @@
+ 	dispatch_object_s(const dispatch_object_s &);
+ 	void operator=(const dispatch_object_s &);
+ } *dispatch_object_t;
++#elif defined(__ppc64__) && !defined(__clang__)
++/*
++ * GCC 4.2 gives a union the mode of a block of memory in the 64-bit ABI and then
++ * leaves "transparent_union" aside. Such a union is passed as the pointer in it is,
++ * in one register, so a plain pointer is the same to a caller.
++ */
++typedef void *dispatch_object_t;
+ #else
+ typedef union {
+ 	struct dispatch_object_s *_do;
+--- a/src/internal.h
++++ b/src/internal.h
+@@ -255,6 +255,24 @@
+ #include "object_internal.h"
+ #include "hw_shims.h"
+ #include "os_shims.h"
++#if defined(__ppc64__) && !defined(__clang__)
++/* dispatch_object_t is a plain pointer there (base.h): the library looks at it through the union */
++union dispatch_object_u {
++	void *_p;
++	struct dispatch_object_s *_do;
++	struct dispatch_continuation_s *_dc;
++	struct dispatch_queue_s *_dq;
++	struct dispatch_queue_attr_s *_dqa;
++	struct dispatch_group_s *_dg;
++	struct dispatch_source_s *_ds;
++	struct dispatch_source_attr_s *_dsa;
++	struct dispatch_semaphore_s *_dsema;
++};
++#define DISPATCH_OBJECT(o) ((union dispatch_object_u)(void *)(o))
++#else
++#define DISPATCH_OBJECT(o) (o)
++#endif
++
+ #include "queue_internal.h"
+ #include "semaphore_internal.h"
+ #include "source_internal.h"
+--- a/src/object.c
++++ b/src/object.c
+@@ -28,7 +28,7 @@
+ 
+ 	va_start(ap, msg);
+ 
+-	dispatch_debugv(dou._do, msg, ap);
++	dispatch_debugv(DISPATCH_OBJECT(dou)._do, msg, ap);
+ 
+ 	va_end(ap);
+ }
+@@ -39,8 +39,8 @@
+ 	char buf[4096];
+ 	size_t offs;
+ 
+-	if (dou._do && dou._do->do_vtable->do_debug) {
+-		offs = dx_debug(dou._do, buf, sizeof(buf));
++	if (DISPATCH_OBJECT(dou)._do && DISPATCH_OBJECT(dou)._do->do_vtable->do_debug) {
++		offs = dx_debug(DISPATCH_OBJECT(dou)._do, buf, sizeof(buf));
+ 	} else {
+ 		offs = snprintf(buf, sizeof(buf), "NULL vtable slot");
+ 	}
+@@ -53,10 +53,10 @@
+ void
+ dispatch_retain(dispatch_object_t dou)
+ {
+-	if (dou._do->do_xref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT) {
++	if (DISPATCH_OBJECT(dou)._do->do_xref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT) {
+ 		return; // global object
+ 	}
+-	if ((dispatch_atomic_inc(&dou._do->do_xref_cnt) - 1) == 0) {
++	if ((dispatch_atomic_inc(&DISPATCH_OBJECT(dou)._do->do_xref_cnt) - 1) == 0) {
+ 		DISPATCH_CLIENT_CRASH("Resurrection of an object");
+ 	}
+ }
+@@ -64,10 +64,10 @@
+ void
+ _dispatch_retain(dispatch_object_t dou)
+ {
+-	if (dou._do->do_ref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT) {
++	if (DISPATCH_OBJECT(dou)._do->do_ref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT) {
+ 		return; // global object
+ 	}
+-	if ((dispatch_atomic_inc(&dou._do->do_ref_cnt) - 1) == 0) {
++	if ((dispatch_atomic_inc(&DISPATCH_OBJECT(dou)._do->do_ref_cnt) - 1) == 0) {
+ 		DISPATCH_CLIENT_CRASH("Resurrection of an object");
+ 	}
+ }
+@@ -75,28 +75,28 @@
+ void
+ dispatch_release(dispatch_object_t dou)
+ {
+-	typeof(dou._do->do_xref_cnt) oldval;
++	typeof(DISPATCH_OBJECT(dou)._do->do_xref_cnt) oldval;
+ 
+-	if (dou._do->do_xref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT) {
++	if (DISPATCH_OBJECT(dou)._do->do_xref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT) {
+ 		return;
+ 	}
+ 
+-	oldval = dispatch_atomic_dec(&dou._do->do_xref_cnt) + 1;
++	oldval = dispatch_atomic_dec(&DISPATCH_OBJECT(dou)._do->do_xref_cnt) + 1;
+ 	
+ 	if (fastpath(oldval > 1)) {
+ 		return;
+ 	}
+ 	if (oldval == 1) {
+ #ifndef DISPATCH_NO_LEGACY
+-		if (dou._do->do_vtable == (void*)&_dispatch_source_kevent_vtable) {
+-			return _dispatch_source_legacy_xref_release(dou._ds);
++		if (DISPATCH_OBJECT(dou)._do->do_vtable == (void*)&_dispatch_source_kevent_vtable) {
++			return _dispatch_source_legacy_xref_release(DISPATCH_OBJECT(dou)._ds);
+ 		}
+ #endif
+-		if (slowpath(DISPATCH_OBJECT_SUSPENDED(dou._do))) {
++		if (slowpath(DISPATCH_OBJECT_SUSPENDED(DISPATCH_OBJECT(dou)._do))) {
+ 			// Arguments for and against this assert are within 6705399
+ 			DISPATCH_CLIENT_CRASH("Release of a suspended object");
+ 		}
+-		return _dispatch_release(dou._do);
++		return _dispatch_release(DISPATCH_OBJECT(dou)._do);
+ 	}
+ 	DISPATCH_CLIENT_CRASH("Over-release of an object");
+ }
+@@ -104,13 +104,13 @@
+ void
+ _dispatch_dispose(dispatch_object_t dou)
+ {
+-	dispatch_queue_t tq = dou._do->do_targetq;
+-	dispatch_function_t func = dou._do->do_finalizer;
+-	void *ctxt = dou._do->do_ctxt;
++	dispatch_queue_t tq = DISPATCH_OBJECT(dou)._do->do_targetq;
++	dispatch_function_t func = DISPATCH_OBJECT(dou)._do->do_finalizer;
++	void *ctxt = DISPATCH_OBJECT(dou)._do->do_ctxt;
+ 
+-	dou._do->do_vtable = (void *)0x200;
++	DISPATCH_OBJECT(dou)._do->do_vtable = (void *)0x200;
+ 
+-	free(dou._do);
++	free(DISPATCH_OBJECT(dou)._do);
+ 
+ 	if (func && ctxt) {
+ 		dispatch_async_f(tq, ctxt, func);
+@@ -121,26 +121,26 @@
+ void
+ _dispatch_release(dispatch_object_t dou)
+ {
+-	typeof(dou._do->do_ref_cnt) oldval;
++	typeof(DISPATCH_OBJECT(dou)._do->do_ref_cnt) oldval;
+ 
+-	if (dou._do->do_ref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT) {
++	if (DISPATCH_OBJECT(dou)._do->do_ref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT) {
+ 		return; // global object
+ 	}
+ 
+-	oldval = dispatch_atomic_dec(&dou._do->do_ref_cnt) + 1;
++	oldval = dispatch_atomic_dec(&DISPATCH_OBJECT(dou)._do->do_ref_cnt) + 1;
+ 	
+ 	if (fastpath(oldval > 1)) {
+ 		return;
+ 	}
+ 	if (oldval == 1) {
+-		if (dou._do->do_next != DISPATCH_OBJECT_LISTLESS) {
++		if (DISPATCH_OBJECT(dou)._do->do_next != DISPATCH_OBJECT_LISTLESS) {
+ 			DISPATCH_CRASH("release while enqueued");
+ 		}
+-		if (dou._do->do_xref_cnt) {
++		if (DISPATCH_OBJECT(dou)._do->do_xref_cnt) {
+ 			DISPATCH_CRASH("release while external references exist");
+ 		}
+ 
+-		return dx_dispose(dou._do);
++		return dx_dispose(DISPATCH_OBJECT(dou)._do);
+ 	}
+ 	DISPATCH_CRASH("over-release");
+ }
+@@ -148,41 +148,41 @@
+ void *
+ dispatch_get_context(dispatch_object_t dou)
+ {
+-	return dou._do->do_ctxt;
++	return DISPATCH_OBJECT(dou)._do->do_ctxt;
+ }
+ 
+ void
+ dispatch_set_context(dispatch_object_t dou, void *context)
+ {
+-	if (dou._do->do_ref_cnt != DISPATCH_OBJECT_GLOBAL_REFCNT) {
+-		dou._do->do_ctxt = context;
++	if (DISPATCH_OBJECT(dou)._do->do_ref_cnt != DISPATCH_OBJECT_GLOBAL_REFCNT) {
++		DISPATCH_OBJECT(dou)._do->do_ctxt = context;
+ 	}
+ }
+ 
+ void
+ dispatch_set_finalizer_f(dispatch_object_t dou, dispatch_function_t finalizer)
+ {
+-	dou._do->do_finalizer = finalizer;
++	DISPATCH_OBJECT(dou)._do->do_finalizer = finalizer;
+ }
+ 
+ void
+ dispatch_suspend(dispatch_object_t dou)
+ {
+-	if (slowpath(dou._do->do_ref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT)) {
++	if (slowpath(DISPATCH_OBJECT(dou)._do->do_ref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT)) {
+ 		return;
+ 	}
+-	dispatch_atomic_add(&dou._do->do_suspend_cnt, DISPATCH_OBJECT_SUSPEND_INTERVAL);
++	dispatch_atomic_add(&DISPATCH_OBJECT(dou)._do->do_suspend_cnt, DISPATCH_OBJECT_SUSPEND_INTERVAL);
+ }
+ 
+ void
+ dispatch_resume(dispatch_object_t dou)
+ {
+-	if (slowpath(dou._do->do_ref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT)) {
++	if (slowpath(DISPATCH_OBJECT(dou)._do->do_ref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT)) {
+ 		return;
+ 	}
+-	switch (dispatch_atomic_sub(&dou._do->do_suspend_cnt, DISPATCH_OBJECT_SUSPEND_INTERVAL) + DISPATCH_OBJECT_SUSPEND_INTERVAL) {
++	switch (dispatch_atomic_sub(&DISPATCH_OBJECT(dou)._do->do_suspend_cnt, DISPATCH_OBJECT_SUSPEND_INTERVAL) + DISPATCH_OBJECT_SUSPEND_INTERVAL) {
+ 	case DISPATCH_OBJECT_SUSPEND_INTERVAL:
+-		_dispatch_wakeup(dou._do);
++		_dispatch_wakeup(DISPATCH_OBJECT(dou)._do);
+ 		break;
+ 	case 0:
+ 		DISPATCH_CLIENT_CRASH("Over-resume of an object");
+@@ -196,5 +196,5 @@
+ dispatch_object_debug_attr(dispatch_object_t dou, char* buf, size_t bufsiz)
+ {
+ 	return snprintf(buf, bufsiz, "refcnt = 0x%x, suspend_cnt = 0x%x, ",
+-					dou._do->do_ref_cnt, dou._do->do_suspend_cnt);
++					DISPATCH_OBJECT(dou)._do->do_ref_cnt, DISPATCH_OBJECT(dou)._do->do_suspend_cnt);
+ }
+--- a/src/queue.c
++++ b/src/queue.c
+@@ -345,11 +345,11 @@
+ static inline void
+ _dispatch_continuation_pop(dispatch_object_t dou)
+ {
+-	dispatch_continuation_t dc = dou._dc;
++	dispatch_continuation_t dc = DISPATCH_OBJECT(dou)._dc;
+ 	dispatch_group_t dg;
+ 
+-	if (DISPATCH_OBJ_IS_VTABLE(dou._do)) {
+-		return _dispatch_queue_invoke(dou._dq);
++	if (DISPATCH_OBJ_IS_VTABLE(DISPATCH_OBJECT(dou)._do)) {
++		return _dispatch_queue_invoke(DISPATCH_OBJECT(dou)._dq);
+ 	}
+ 
+ 	// Add the item back to the cache before calling the function. This
+@@ -358,10 +358,10 @@
+ 	// The ccache version is per-thread.
+ 	// Therefore, the object has not been reused yet.
+ 	// This generates better assembly.
+-	if ((long)dou._do->do_vtable & DISPATCH_OBJ_ASYNC_BIT) {
++	if ((long)DISPATCH_OBJECT(dou)._do->do_vtable & DISPATCH_OBJ_ASYNC_BIT) {
+ 		_dispatch_continuation_free(dc);
+ 	}
+-	if ((long)dou._do->do_vtable & DISPATCH_OBJ_GROUP_BIT) {
++	if ((long)DISPATCH_OBJECT(dou)._do->do_vtable & DISPATCH_OBJ_GROUP_BIT) {
+ 		dg = dc->dc_group;
+ 	} else {
+ 		dg = NULL;
+@@ -1079,24 +1079,24 @@
+ {
+ 	dispatch_queue_t tq;
+ 
+-	if (slowpath(DISPATCH_OBJECT_SUSPENDED(dou._do))) {
++	if (slowpath(DISPATCH_OBJECT_SUSPENDED(DISPATCH_OBJECT(dou)._do))) {
+ 		return NULL;
+ 	}
+-	if (!dx_probe(dou._do) && !dou._dq->dq_items_tail) {
++	if (!dx_probe(DISPATCH_OBJECT(dou)._do) && !DISPATCH_OBJECT(dou)._dq->dq_items_tail) {
+ 		return NULL;
+ 	}
+ 
+-	if (!_dispatch_trylock(dou._do)) {
++	if (!_dispatch_trylock(DISPATCH_OBJECT(dou)._do)) {
+ #if DISPATCH_COCOA_COMPAT
+-		if (dou._dq == &_dispatch_main_q) {
++		if (DISPATCH_OBJECT(dou)._dq == &_dispatch_main_q) {
+ 			_dispatch_queue_wakeup_main();
+ 		}
+ #endif
+ 		return NULL;
+ 	}
+-	_dispatch_retain(dou._do);
+-	tq = dou._do->do_targetq;
+-	_dispatch_queue_push(tq, dou._do);
++	_dispatch_retain(DISPATCH_OBJECT(dou)._do);
++	tq = DISPATCH_OBJECT(dou)._do->do_targetq;
++	_dispatch_queue_push(tq, DISPATCH_OBJECT(dou)._do);
+ 	return tq;	// libdispatch doesn't need this, but the Instrument DTrace probe does
+ }
+ 
+@@ -1303,13 +1303,13 @@
+ void
+ dispatch_set_target_queue(dispatch_object_t dou, dispatch_queue_t dq)
+ {
+-	if (slowpath(dou._do->do_xref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT)) {
++	if (slowpath(DISPATCH_OBJECT(dou)._do->do_xref_cnt == DISPATCH_OBJECT_GLOBAL_REFCNT)) {
+ 		return;
+ 	}
+ 	// NOTE: we test for NULL target queues internally to detect root queues
+ 	// therefore, if the retain crashes due to a bad input, that is OK
+ 	_dispatch_retain(dq);
+-	dispatch_barrier_async_f(dou._dq, dq, _dispatch_set_target_queue2);
++	dispatch_barrier_async_f(DISPATCH_OBJECT(dou)._dq, dq, _dispatch_set_target_queue2);
+ }
+ 
+ static void
+--- a/src/queue_internal.h
++++ b/src/queue_internal.h
+@@ -88,7 +88,7 @@
+ static inline void
+ _dispatch_queue_push_list(dispatch_queue_t dq, dispatch_object_t _head, dispatch_object_t _tail)
+ {
+-	struct dispatch_object_s *prev, *head = _head._do, *tail = _tail._do;
++	struct dispatch_object_s *prev, *head = DISPATCH_OBJECT(_head)._do, *tail = DISPATCH_OBJECT(_tail)._do;
+ 
+ 	tail->do_next = NULL;
+ 	prev = fastpath(dispatch_atomic_xchg(&dq->dq_items_tail, tail));
