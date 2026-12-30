@@ -1,0 +1,26 @@
+DTrace's stack() and caller read the return address where a frame of the 64-bit kernel has it.
+A 32-bit frame has it at 8, a 64-bit one at 16; at 8 is the condition register. stack() named places like 0x4c02289121768aa0.
+
+--- a/bsd/dev/ppc/dtrace_isa.c
++++ b/bsd/dev/ppc/dtrace_isa.c
+@@ -183,6 +183,11 @@
+ 
+ #define RETURN_OFFSET 8
+ #define RETURN_OFFSET64 16
++#ifdef __ppc64__
++#define KERNEL_RETURN_OFFSET RETURN_OFFSET64	/* the kernel's own frames */
++#else
++#define KERNEL_RETURN_OFFSET RETURN_OFFSET
++#endif
+ #define REGPC save_srr0
+ #define REGSP save_r1
+ 
+@@ -515,7 +520,7 @@
+ 
+ 	while (depth < pcstack_limit) {
+ 		nextfp = *(struct frame **)fp;
+-		pc = *(uintptr_t *)(((uintptr_t)fp) + RETURN_OFFSET);
++		pc = *(uintptr_t *)(((uintptr_t)fp) + KERNEL_RETURN_OFFSET);
+ 
+ 		if (nextfp <= minfp || nextfp >= stacktop) {
+ 			if (on_intr) {
