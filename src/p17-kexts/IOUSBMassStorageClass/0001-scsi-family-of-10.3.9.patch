@@ -1,5 +1,5 @@
 On IOSCSIArchitectureModelFamily-139.0.2, the SCSI family of Mac OS X 10.3.9, which this project builds because no later one is published:
-it keeps no work loop for its protocol drivers, has no trace points, leaves the power of a drive to its own commands, and does not wire
+it has no trace points, leaves the power of a drive to its own commands, and does not wire
 the buffers of the commands it makes itself, which IODMACommand asks for.
 
 --- a/Debugging.h
@@ -25,21 +25,19 @@ the buffers of the commands it makes itself, which IODMACommand asks for.
  };
  
  //	Maximum number of consecutive I/Os which can be aborted with a Device Reset,
-@@ -69,7 +70,13 @@ enum
- //	Macros
- //--------------------------------------------------------------------------------------------------
+@@ -71,6 +72,12 @@ enum
  
--#define fWorkLoop 	fIOSCSIProtocolInterfaceReserved->fWorkLoop
-+#define fWorkLoop 	getWorkLoop ( )
-+
+ #define fWorkLoop 	fIOSCSIProtocolInterfaceReserved->fWorkLoop
+ 
 +// IOSCSIArchitectureModelFamily-139.0.2 knows no such feature and so never asks for it; the numbers are none of its own
 +#define kSCSIProtocolFeature_ProtocolSpecificPowerControl	( ( SCSIProtocolFeature ) 0x1000 )
 +#define kSCSIProtocolPowerStateOff							0
 +#define kSCSIProtocolPowerStateOn							1
 +#define kIOPropertyAutonomousSpinDownKey					"Autonomous Spin Down"
- 
++
  
  //--------------------------------------------------------------------------------------------------
+ //	Declarations - USBMassStorageClassGlobals
 @@ -1176,6 +1183,7 @@ IOUSBMassStorageClass::SendSCSICommand (
  	*serviceResponse =  kSCSIServiceResponse_Request_In_Process;
      

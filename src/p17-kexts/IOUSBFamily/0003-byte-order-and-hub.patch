@@ -4,7 +4,8 @@ Byte order: IOUSBFamily-424.4.1 still turns the packet size of an endpoint descr
 each interval of a super speed endpoint, the version and the maker of a device and the characteristics of a hub are the same case.
 
 The published source lacks AppleUSBHubPort::HandleLinkState, which is written here from its caller and from USB 3.0. The message that a
-device has woken the machine has its number in later kernels only.
+device has woken the machine has its number in later kernels only. That a machine names no current beyond the 500 mA of a port is no
+error: only Apple's do.
 
 --- a/AppleUSBHub/Classes/AppleUSBHub.cpp
 +++ b/AppleUSBHub/Classes/AppleUSBHub.cpp
@@ -65,6 +66,15 @@ device has woken the machine has its number in later kernels only.
  	{
  		//  Workaround for a faulty device that needs to be enumerated (rdar://5877895&6282251)
  		setName("USB HD");
+@@ -2212,7 +2212,7 @@ IOUSBDevice::SetConfiguration(IOService *forClient, UInt8 configNumber, bool sta
+ #if DEBUG_LEVEL != DEBUG_LEVEL_PRODUCTION
+                 DisplayUserNotification(kUSBNotEnoughPowerNotificationType);
+ #else
+-				USBError(1,"The IOUSBFamily did not receive enough extra current for the SuperSpeed device (%s) at 0x%x, asked for 400mA but got %d mA", getName(), (uint32_t)_LOCATIONID, (uint32_t)allocatedAmount);
++				USBLog(1,"The IOUSBFamily did not receive enough extra current for the SuperSpeed device (%s) at 0x%x, asked for 400mA but got %d mA", getName(), (uint32_t)_LOCATIONID, (uint32_t)allocatedAmount);
+ #endif
+ 			}
+ 			else
 --- a/IOUSBFamily/Classes/IOUSBInterface.cpp
 +++ b/IOUSBFamily/Classes/IOUSBInterface.cpp
 @@ -2339,13 +2339,13 @@ IOUSBInterface::CalculateFullMaxPacketSize(IOUSBEndpointDescriptor *ed, IOUSBSup
