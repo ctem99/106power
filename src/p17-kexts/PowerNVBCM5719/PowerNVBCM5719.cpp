@@ -14,9 +14,9 @@
  * chips of this family can send a UDP sum of 0, which stands for no sum, so UDP's are made by the system.
  *
  * Interrupts. The status block has a tag that changes each time the chip writes it. The work loop gives the tag back that it has seen;
- * when that is not the last one the chip interrupts again, so nothing is missed between the two. By message the chip masks
- * itself with each interrupt (guide 13.32.1); by the line the filter does it. When no interrupt comes though the block has changed, the timer
- * finds that, says so and does the work.
+ * when that is not the last one the chip interrupts again, so nothing is missed between the two. By message the chip masks itself with
+ * each interrupt (guide 13.32.1); by the line the filter does it. When no interrupt comes though the block has changed, the timer finds
+ * that, says so and does the work.
  *
  * The management processor (APE). Its firmware may use the same ports for the machine's service processor. It is asked for its locks
  * before a reset and before each access to the PHY, it is told when the driver takes a port and when it leaves it, and its part of the
