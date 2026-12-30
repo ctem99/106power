@@ -2,6 +2,7 @@ A terminal on the firmware's console.
 /dev/tty.serial (bsd/dev/ppc/serial_tty.c) is a terminal on OPAL's terminal 0, for a login on the serial line or the service processor's console.
 What is typed goes to it while a program has it open, else to /dev/console as before, which needs serial=2 or 3 in the boot-args. Without these the
 line was never read. A terminal's text is given to OPAL without a wait, unlike the kernel's own.
+While characters come the line is read each millisecond, not each 16 ms: a pasted text is as fast as the line.
 Without serial=2 the line is polled only for a second after something was typed or written. After that the thread sleeps until OPAL's poll
 (osfmk/ppc/opal_events.c) says that characters are there: at one of OPAL's interrupts at once, else at the next heartbeat.
 
@@ -96,7 +97,7 @@ Without serial=2 the line is polled only for a second after something was typed 
 +#ifdef __ppc__
 +/*
 + * Something happens on the line: a program opened its terminal or wrote to it (bsd/dev/ppc/serial_tty.c), or OPAL says that characters have
-+ * come.  It is read each 16 ms for a second from now on.  On a thread, not at interrupt level.
++ * come.  It is looked at each 16 ms for a second from now on.  On a thread, not at interrupt level.
 + */
  void
 +serial_keyboard_active(void)
@@ -122,9 +123,37 @@ Without serial=2 the line is polled only for a second after something was typed 
  serial_keyboard_start(void)
  {
  	/* Go see if there are any characters pending now */
-@@ -97,6 +129,13 @@
+@@ -82,8 +114,11 @@
+ {
+ 	int chr;
+ 	uint64_t next;
++#ifdef __ppc__
++	uint64_t until;
++	uint32_t wait = 16;
++#endif
  
+-
+ 	while(1) {
+ #ifdef __ppc__
+ 		if(!cons_room()) /* It would be lost: it stays in the serial line until a program has read what is there */
+@@ -93,10 +128,28 @@
+ 		if(chr < 0) /* The serial buffer is empty */
+ 			break;
+ 		cons_cinput((char)chr);			/* Buffer up the character */
++#ifdef __ppc__
++		wait = 1;	/* A serial chip holds 16 characters, and a pasted text brings more at once */
++#endif
+ 	}
+ 
++#ifdef __ppc__
++	if (wait == 1) {
++		clock_interval_to_deadline(1, 1000000000, &until);
++		serial_until = until;
++	}
++	clock_interval_to_deadline(wait, 1000000, &next);
++#else
  	clock_interval_to_deadline(16, 1000000, &next);	/* Get time of pop */
++#endif
  
 +#ifdef __ppc__
 +	/* A sleep that begins as something happens lasts until OPAL's next poll, which finds it still there (osfmk/ppc/opal_events.c) */
