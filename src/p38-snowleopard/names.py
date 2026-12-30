@@ -70,7 +70,11 @@ def main():
                               if f.endswith(".dylib") or ".framework/" in os.path.join(t, f))
     newer, older, bad = system("10A432", "10.6.8-combo"), system("10.5.4", "10.5.8-combo"), 0
     for path in paths:
-        mine = set(scan.describe(path, open(out + path, "rb").read())["m"][0].get("x", []))
+        own = scan.describe(path, open(out + path, "rb").read())["m"][0]
+        mine = set(own.get("x", []))
+        for other in own.get("r", []):      # what it hands on from another library counts as its own
+            if os.path.exists(out + other):
+                mine |= set(scan.describe(other, open(out + other, "rb").read())["m"][0].get("x", []))
         x, q, ppc = exported(newer, path, "x86_64"), exported(older, path, "ppc64"), exported(newer, path, "ppc")
         lacks = (x or set()) | (q or set())
         lacks -= mine

@@ -2,7 +2,7 @@
 $ld$*	for the linker of Intel's systems before 10.6: 64-bit PowerPC programs of 10.5 take these names from libgcc_s
 _unw_*	libunwind's own interface: Apple published no source of it for 10.6 and it has no 64-bit PowerPC. The compiler's unwinder (_Unwind_*) is there
 _cache_get_info_for_key*	private: the form of its answer is not published; of Apple's programs SpotlightIndex alone calls it
-___eh_*_gcc_272	names of GCC 2.72's exceptions, kept for 32-bit programs of 10.0
+___eh_*	names of GCC 2.72's exceptions, kept for 32-bit programs of 10.0
 _NXUniqueString*	string tables of NeXT's programs: the 64-bit form of 10.6's runtime leaves them out
 _NXCopyStringBuffer*	string tables of NeXT's programs: the 64-bit form of 10.6's runtime leaves them out
 __ZN10__gnu_norm15_List_node_base*	kept by Apple for programs built with GCC 4.0's debug mode; no 64-bit PowerPC program of 10.6 has them
