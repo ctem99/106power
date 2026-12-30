@@ -3,6 +3,7 @@
 
 usage: machine.py start <folder> <lock's descriptor> <qemu> <argument> ...
        machine.py stop <folder> [--now]
+       machine.py console <folder>
 
 start   starts QEMU in the background and stays there with it: writes the guest's serial line to <folder>/serial.txt, and gives
         the firmware the kernel's boot-args and "boot" each time its prompt comes, at the start and after a restart of the guest.
@@ -11,17 +12,22 @@ start   starts QEMU in the background and stays there with it: writes the guest'
         petitboot starts what the guest's disk has, and the firmware's prompt means that it has no kernel. Returns 0 once the firmware
         starts the kernel, 1 when QEMU ends or fails before. QEMU keeps the lock's descriptor open, so that the folder
         is locked for as long as the guest runs, whatever becomes of this program.
+console  the guest's serial line on this terminal, through <folder>/tty, which start serves to one after another; control-] leaves it. Input that
+        is no terminal is sent as it is, and what the guest says is written until the guest or start ends or control-] comes.
 stop    waits until QEMU has ended by itself; with --now it tells QEMU to end. Exits 0 when it has ended, 1 when not.
 <folder>/machine.json has the numbers of the processes and the ssh port of the last start.
 """
 import json
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
 import sys
+import termios
 import time
+import tty
 
 # the header of the Mac's part of the machine's NVRAM (src/p17-kexts/PowerNVNVRAM); behind it the header of its first partition,
 # "common", with a length in units of 16 bytes, and Open Firmware's variables in it, each <name>=<value> and a 0
@@ -65,12 +71,54 @@ def answers(given, flash):
             b'args #args @ s" boot-args" $setenv', b'boot']
 
 
-def follow(qemu, serial, tell, lines):
+class Line:
+    """the socket <folder>/tty: what one who is connected types goes to the guest, and they see what the guest says"""
+    def __init__(self, folder, qemu):
+        path = os.path.join(folder, 'tty')
+        if os.path.exists(path):                        # of an earlier start: the lock says that nobody serves it
+            os.unlink(path)
+        self.door, self.qemu, self.guest = socket.socket(socket.AF_UNIX), qemu, None
+        self.door.bind(path)
+        self.door.listen(1)
+
+    def read(self):
+        """what the guest says next, b'' at its end"""
+        out = self.qemu.stdout.fileno()
+        while True:
+            ready = select.select([out, self.guest or self.door], [], [])[0]
+            if self.door in ready:
+                self.guest = self.door.accept()[0]
+                self.guest.settimeout(1)                # one who does not read holds nothing up
+            elif self.guest in ready:
+                try:
+                    typed = self.guest.recv(256)
+                except OSError:
+                    typed = b''
+                if typed:
+                    self.qemu.stdin.write(typed)
+                    self.qemu.stdin.flush()
+                else:
+                    self.leave()
+            if out in ready:
+                data = os.read(out, 4096)
+                if self.guest:
+                    try:
+                        self.guest.sendall(data)
+                    except OSError:
+                        self.leave()
+                return data
+
+    def leave(self):
+        self.guest.close()
+        self.guest = None
+
+
+def follow(line, qemu, serial, tell, lines):
     """the serial line until QEMU ends; tell(True) once the kernel is started, tell(False) when the firmware does not. lines()
     is what the firmware is told"""
     said, left = b'', None
     while True:
-        data = os.read(qemu.stdout.fileno(), 4096)
+        data = line.read()
         if not data:
             return
         serial.write(data)
@@ -119,7 +167,7 @@ def start(folder, lock, *command):
             json.dump({'qemu': qemu.pid, 'port': int(os.environ['P36_PORT'])}, f)
         signal.signal(signal.SIGALRM, lambda *_: qemu.terminate())
         signal.alarm(LINUX if given is None else BEGIN)
-        follow(qemu, serial, tell, lambda: [] if given is None else answers(given.encode(), os.path.join(folder, 'nvram.pnor')))
+        follow(Line(folder, qemu), qemu, serial, tell, lambda: [] if given is None else answers(given.encode(), os.path.join(folder, 'nvram.pnor')))
         if told != [True]:
             qemu.terminate()
         status = qemu.wait()
@@ -142,6 +190,37 @@ def quit_now(folder):
             pass
 
 
+def console(folder):
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            s.connect(os.path.join(folder, 'tty'))
+        except OSError as e:
+            sys.exit('machine: the serial line is not served: %s' % e)
+        sources, before = [s, 0], None
+        if os.isatty(0):
+            before = termios.tcgetattr(0)
+            tty.setraw(0)
+        try:
+            while True:
+                ready = select.select(sources, [], [])[0]
+                if s in ready:
+                    data = s.recv(4096)
+                    if not data:
+                        return False
+                    os.write(1, data)
+                if 0 in ready:
+                    typed = os.read(0, 256)
+                    kept, leave, _ = typed.partition(b'\x1d')
+                    s.sendall(kept)
+                    if leave:
+                        return False
+                    if not typed:                       # the end of a file: only what the guest says is left
+                        sources = [s]
+        finally:
+            if before:
+                termios.tcsetattr(0, termios.TCSADRAIN, before)
+
+
 def stop(folder, now=None):
     if now:
         try:
@@ -161,4 +240,6 @@ if __name__ == '__main__':
         sys.exit(start(sys.argv[2], int(sys.argv[3]), *sys.argv[4:]))
     if sys.argv[1:2] == ['stop'] and sys.argv[3:] in ([], ['--now']):
         sys.exit(stop(*sys.argv[2:]))
+    if sys.argv[1:2] == ['console'] and len(sys.argv) == 3:
+        sys.exit(console(sys.argv[2]))
     sys.exit(__doc__)

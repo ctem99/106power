@@ -73,7 +73,7 @@ Without serial=2 the line is polled only for a second after something was typed 
  #ifdef __ppc__
  extern int cons_room(void);				/* Whether it has room for one */
 +
-+static volatile int	serial_reads = 0;		/* The thread that reads the line is there */
++static uint32_t		serial_reads = 0;		/* The thread that reads the line is there */
 +static volatile int	serial_sleeps = 0;		/* It sleeps until something happens on the line */
 +static volatile uint64_t	serial_until = 0;	/* Without serial=2 it looks each 16 ms until then */
  #endif
@@ -107,7 +107,7 @@ Without serial=2 the line is polled only for a second after something was typed 
 +
 +	clock_interval_to_deadline(1, 1000000000, &until);
 +	serial_until = until;
-+	if (hw_compare_and_store(0, 1, (unsigned int *)&serial_reads)) {
++	if (hw_compare_and_store(0, 1, &serial_reads)) {
 +		result = kernel_thread_start_priority((thread_continue_t)serial_keyboard_start, NULL, MAXPRI_KERNEL, &thread);
 +		if (result == KERN_SUCCESS)
 +			thread_deallocate(thread);

@@ -5,6 +5,7 @@
 #   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--network <card>] [--usb <controller>] [--link <cable>:<end>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
+#   src/p36-leopard/run.sh console [--folder <folder>]
 #   src/p36-leopard/run.sh types [--folder <folder>]
 #   src/p36-leopard/run.sh status [--folder <folder>]
 #
@@ -16,7 +17,8 @@
 #         (src/p4-r7430) runs: what the firmware and the kernel say until then is in serial.txt alone
 #         --second-card: another graphics device beside it, e.g. ati-r7-430,romfile=<file>; the screen stays on the first.
 #         Beside ati-radeon-9700 there is no room for the memory of ati-r7-430: take it beside bochs-display
-#         --card none, with --kernel 64: a machine without a graphics card, and so without a window; it is reached by ssh and over --link
+#         --card none, with --kernel 64: a machine without a graphics card, and so without a window; it is reached by ssh, by console and
+#         over --link. The kernel's text is in serial.txt. Whoever is logged in automatically has their programs all the same, on no screen
 #         --network: with --kernel 64, another network card than e1000e. bcm5719: Broadcom's chip of four ports as in IBM's S822
 #         (src/p16-qemu/patches/bcm5719), en0 to en3 in the guest. The ssh connection leads to en0; each of the others has a network of
 #         its own with nothing in it but what gives the address. Options of the device follow it, e.g. bcm5719,ape=off. With --link
@@ -34,6 +36,8 @@
 # stop    shuts Mac OS X down, which ends QEMU: what "Shut Down" in the guest's Apple menu does too. --now ends QEMU at once, as
 #         if the plug were pulled: for a guest that does not answer
 # ssh     a shell in the guest, or one command
+# console  the guest's serial line on this terminal; control-] leaves it. Mac OS X has a login there with the 64-bit kernel, with a card or
+#         without (org.106power.serial-login.plist, on the disks of disk.sh --kernel64); a return brings its prompt again
 # types   gives the guest's DTrace the types and symbols of the 64-bit kernel that runs. Its disk has those of the kernel it was made
 #         with: after a change of the kernel's structures D scripts would read them at the old places
 # --system  10A96 or 10A190, Apple's PowerPC builds of Mac OS X 10.6, in place of 10.5.8. The 64-bit kernel is used, --kernel is not needed,
@@ -49,7 +53,7 @@
 #                   QEMU's when it is not there
 #   serial.txt      what the firmware said at the last start      machine.json   QEMU's process and the ssh port, a free one each time
 #   types           the 64-bit kernel's types and symbols, made at each start by src/p36-leopard/types.py
-#   lock, qmp       held and served by the QEMU that runs: a second start on the same disk is refused
+#   lock, qmp       held and served by the QEMU that runs: a second start on the same disk is refused; tty, its serial line for console
 #   bundle          kernel and drivers, made afresh at each start: src/p6-xnu/build.sh patched and drivers.sh --desktop, or as --kernel says
 # The kernel's boot-args are -v and, for the 64-bit kernel, slto_us=2000000: on a busy Mac QEMU's processors can wait longer for
 # each other than the 250 ms after which that kernel stops. Behind them come those set in the guest, sudo nvram boot-args="...",
@@ -71,7 +75,7 @@ install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
 folder='' system=''
 
 action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() link=() network=e1000e usb='' now=''
-case ${1:-} in start | stop | ssh | types | status) action=$1; shift ;; esac
+case ${1:-} in start | stop | ssh | console | types | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
     *:--folder) [ $# -ge 2 ] && [ -n "$2" ] || usage; folder=$2; shift ;;
@@ -128,6 +132,7 @@ case $action in
   ssh)
     if [ $# -gt 0 ]; then guest leopard "$@"; else guest -t leopard; fi
     exit ;;
+  console) exec python3 -I "$here/machine.py" console "$folder" ;;
   types)
     [ -s "$folder/types" ] || fail "the guest in $folder does not run the 64-bit kernel"
     guest leopard 'cat > /tmp/types' < "$folder/types" || fail "Mac OS X does not take the file over ssh"
