@@ -1,6 +1,8 @@
 /*
  * PowerNVBCM5719: Broadcom's gigabit Ethernet chip BCM5719, of four ports, for the 64-bit PowerPC kernel. Each port is a PCI function
- * and gets a driver, a work loop and an interface (en0 to en3) of its own.
+ * and gets a driver, a work loop and an interface of its own. A machine may have several of the chips; IBM's S822 has two, behind the
+ * host bridges 1 and 5, and so eight interfaces. The log names a port by the firmware's number of its host bridge, which is Linux's
+ * PCI domain, and its place in the chip: "bridge-1 port 3" is Linux's 0001:xx:00.3.
  *
  * The order of the steps follows OpenBSD's bge(4) and brgphy(4), sys/dev/pci/if_bge.c and sys/dev/mii/brgphy.c of OpenBSD 6.9, by
  * Bill Paul; bcm5719reg.h has the registers' names from there, and the licence. Beside it stand Broadcom's programmer's guide
@@ -20,8 +22,8 @@
  *
  * The management processor (APE). Its firmware may use the same ports for the machine's service processor. It is asked for its locks
  * before a reset and before each access to the PHY, it is told when the driver takes a port and when it leaves it, and its part of the
- * MAC's mode is kept. A link that is up is taken as it is: the PHY is set anew only when it has none. A port that is switched off
- * keeps its link.
+ * MAC's mode is kept. A link that is up is taken as it is when it is the best that both ends can do (phyStart); else the PHY is set
+ * anew. A port that is switched off keeps its link.
  *
  * Not here: cutting large TCP segments up in the chip, more than one ring each way (PowerNVPCI gives a device one message, and one ring
  * needs no more), VLAN tags in the chip, a speed set by hand, fibre ports, wake on LAN, sleep.
@@ -38,7 +40,7 @@ extern "C" {
 #define NAME "PowerNVBCM5719: "
 #define LOG(format, ...) do { \
         bool mine = beginLine(); \
-        IOLog(NAME "%s port %u: " format "\n", card->getName(), (unsigned)function, ## __VA_ARGS__); \
+        IOLog(NAME "bridge-%u port %u: " format "\n", (unsigned)bridge, (unsigned)function, ## __VA_ARGS__); \
         endLine(mine); \
     } while (0)
 
@@ -103,6 +105,7 @@ OSDefineMetaClassAndStructors(org_106power_PowerNVBCM5719, IOEthernetController)
 #define   OFFER_PAUSE_ONE_WAY	  0x0800
 #define PHY_OFFER_1000		9
 #define   OFFER_1000_FULL	  0x0200
+#define PHY_PARTNER_1000	10
 
 /* a buffer's cookie comes back with the frame in it */
 #define COOKIE			0x5a000000
@@ -307,18 +310,27 @@ void org_106power_PowerNVBCM5719::phyExtended(UInt32 device, UInt32 at, UInt16 v
     phySet(14, value);
 }
 
-/* a link that is there stays as it is, whoever has made it: the service processor may be using it */
+/*
+ * A link that is there stays, whoever has made it: the service processor may be using it. But it has to be the best that both ends
+ * can do, and Linux's driver leaves less when it closes a port that may wake the machine: it offers 10 and 100 Mbit/s alone
+ * (tg3.c tg3_power_down_prepare, tg3_phy_copper_begin). What the partner can do beyond that is not in its registers then, since it
+ * tells of 1000 Mbit/s only when that is offered to it (IEEE 802.3, 40.5.1). So a link stays when it has 1000 Mbit/s with full duplex,
+ * or when this end has offered everything it can do.
+ */
 void org_106power_PowerNVBCM5719::phyStart(void)
 {
-    UInt16 control = phyGet(PHY_CONTROL);
-    bool up;
+    UInt16 control = phyGet(PHY_CONTROL), offer = phyGet(PHY_OFFER), offer1000 = phyGet(PHY_OFFER_1000);
+    bool up, best;
 
     phyGet(PHY_STATUS);                         /* the first reading tells of the past */
     up = (phyGet(PHY_STATUS) & PHY_LINK) && (control & PHY_NEGOTIATE) && !(control & (PHY_OFF | PHY_ISOLATED));
-    LOG("PHY %04x:%04x at %u, control 0x%04x, %s", phyGet(PHY_ID1), phyGet(PHY_ID2), (unsigned)phy, control,
-        up ? "its link is up and is kept" : "a link is negotiated");
+    best = up && ((phyGet(BRGPHY_MII_AUXSTS) & BRGPHY_AUXSTS_AN_RES) == BRGPHY_RES_1000FD ||
+                  ((offer & OFFER_ALL) == OFFER_ALL && (offer1000 & OFFER_1000_FULL)));
+    LOG("PHY %04x:%04x at %u, control 0x%04x, offers 0x%04x 0x%04x, the partner 0x%04x 0x%04x: %s", phyGet(PHY_ID1), phyGet(PHY_ID2),
+        (unsigned)phy, control, offer, offer1000, phyGet(PHY_PARTNER), phyGet(PHY_PARTNER_1000),
+        best ? "its link is up and is kept" : up ? "its link is up, but not all was offered: negotiated anew" : "a link is negotiated");
     phySet(BRGPHY_MII_AUXCTL, 2);               /* tg3.c tg3_setup_copper_phy: out of the low power Linux leaves it in */
-    if (!up && (control & (PHY_OFF | PHY_ISOLATED))) {
+    if (control & (PHY_OFF | PHY_ISOLATED)) {
         phySet(PHY_CONTROL, PHY_RESET);
         for (int i = 0; i < 100 && (phyGet(PHY_CONTROL) & PHY_RESET); i++)
             IOSleep(1);
@@ -329,12 +341,14 @@ void org_106power_PowerNVBCM5719::phyStart(void)
     phySet(BRGPHY_MII_PHY_EXTCTL, (phyGet(BRGPHY_MII_PHY_EXTCTL) & ~BRGPHY_PHY_EXTCTL_LED_OFF) | BRGPHY_PHY_EXTCTL_HIGH_LA);
     phySet(BRGPHY_MII_AUXCTL, phyShadow(BRGPHY_AUXCTL_SHADOW_MISC) | BRGPHY_AUXCTL_MISC_WRITE_EN | BRGPHY_AUXCTL_MISC_WIRESPEED_EN |
            BRGPHY_AUXCTL_SHADOW_MISC);
-    if (up)
+    if (best)
         return;
     phyExtended(7, 60, 0);                      /* no Energy Efficient Ethernet: device 7, register 60 is its offer */
     phySet(PHY_OFFER, OFFER_ALL | OFFER_PAUSE);
     phySet(PHY_OFFER_1000, OFFER_1000_FULL);
     phySet(PHY_CONTROL, PHY_NEGOTIATE | PHY_NEGOTIATE_NOW);
+    for (int i = 0; up && i < 100 && (phyGet(PHY_STATUS) & PHY_LINK); i++)
+        IOSleep(1);                             /* the old link is gone before anyone looks for the new one */
 }
 
 static const struct { UInt32 type, speed, status; } media[] = {
@@ -1215,6 +1229,7 @@ IOOutputQueue *org_106power_PowerNVBCM5719::createOutputQueue(void)
 
 bool org_106power_PowerNVBCM5719::start(IOService *provider)
 {
+    OSData *number;
     UInt32 high, low;
     int type, index;
 
@@ -1243,6 +1258,10 @@ bool org_106power_PowerNVBCM5719::start(IOService *provider)
         IOLog(NAME "%s: refused: chip 0x%08x is no BCM5719\n", card->getName(), (unsigned)chip);
         return false;
     }
+    if ((number = OSDynamicCast(OSData, card->getProperty("ibm,opal-phbid", gIOServicePlane,
+                                                          kIORegistryIterateRecursively | kIORegistryIterateParents))) &&
+        number->getLength() >= 8)
+        bridge = ((const UInt32 *)number->getBytesNoCopy())[1];
     /* the port is not always the PCI function: a hypervisor may give one alone, as function 0 */
     function = get(CPMU_STATUS) >> CPMU_STATUS_FUNCTION;
     phy = function + 1;
@@ -1250,8 +1269,8 @@ bool org_106power_PowerNVBCM5719::start(IOService *provider)
         refuse("a fibre port");
         return false;
     }
-    LOG("BCM5719 revision A%u at PCI %u:%u.%u", (unsigned)(chip & 15), card->getBusNumber(), card->getDeviceNumber(),
-        card->getFunctionNumber());
+    LOG("BCM5719 revision A%u at PCI %u:%u.%u, %s", (unsigned)(chip & 15), card->getBusNumber(), card->getDeviceNumber(),
+        card->getFunctionNumber(), card->getName());
     card->configWrite32(BGE_PCI_PCISTATE, card->configRead32(BGE_PCI_PCISTATE) | APE_ALLOWED);
     apeStart();
 
@@ -1305,6 +1324,7 @@ bool org_106power_PowerNVBCM5719::start(IOService *provider)
     }
     source->enable();
     setProperty("InterruptsByMessage", byMessage);
+    setProperty("Bridge", bridge, 32);
     setProperty("Port", function, 32);
     LOG("address %02x:%02x:%02x:%02x:%02x:%02x, interrupts by %s, boot code's word 0x%08x", address.bytes[0], address.bytes[1],
         address.bytes[2], address.bytes[3], address.bytes[4], address.bytes[5], byMessage ? "message" : "the line", (unsigned)firmware);
