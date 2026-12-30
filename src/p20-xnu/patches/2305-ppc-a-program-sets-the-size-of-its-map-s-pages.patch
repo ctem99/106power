@@ -1,0 +1,130 @@
+Machine-dependent call 0x6010: the calling program's map gets pages of 4096 or 16384 bytes (r3); the answer in r3 is a kern_return_t.
+It is made by the loader of a program for processors with pages of 16 KB, before anything else: see ppcMapPageSize(). Children made by fork have the
+same pages, exec makes a map with pages of 4 KB. A program with a second thread, with libraries of the shared region in use or with memory that
+does not fill whole pages of the size gets KERN_FAILURE, and nothing is changed. The number was unassigned (osfmk/ppc/PPCcalls.h).
+hw.pagesizes names both sizes.
+
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -472,7 +472,7 @@
+ SYSCTL_INT(_hw, OID_AUTO, powerisa, CTLFLAG_RD | CTLFLAG_KERN, &powerisa, 0, "");
+ 
+ /* The sizes of page a program's map can have, smallest first; hw.pagesize is the one it has when it asks for none */
+-static char	pagesizes[] = "4096";
++static char	pagesizes[] = "4096 16384";
+ SYSCTL_STRING(_hw, OID_AUTO, pagesizes, CTLFLAG_RD | CTLFLAG_KERN, pagesizes, 0, "");
+ 
+ /*
+diff --git a/osfmk/mach/ppc/syscall_sw.h b/osfmk/mach/ppc/syscall_sw.h
+index acbb588..85fc542 100644
+--- a/osfmk/mach/ppc/syscall_sw.h
++++ b/osfmk/mach/ppc/syscall_sw.h
+@@ -66,7 +66,8 @@ ppc_trap(CHUDCall,0x6009)
+ ppc_trap(ppcNull,0x600A)	
+ ppc_trap(perfmon_control,0x600B)	
+ ppc_trap(ppcNullinst,0x600C)	
+-ppc_trap(pmsCPUCntrl,0x600D)	
++ppc_trap(pmsCPUCntrl,0x600D)
++ppc_trap(ppcMapPageSize,0x6010)	
+ #endif /* _MACH_SYSCALL_SW_H_ */
+ 
+ #endif	/* _MACH_PPC_SYSCALL_SW_H_ */
+diff --git a/osfmk/ppc/PPCcalls.h b/osfmk/ppc/PPCcalls.h
+index 6ece172..a98975a 100644
+--- a/osfmk/ppc/PPCcalls.h
++++ b/osfmk/ppc/PPCcalls.h
+@@ -63,7 +63,7 @@ PPCcallEnt	PPCcalls[] = {
+ 	PPCcall(pmsCntrl),				/* 0x600D Power Management Stepper */
+ 	PPCcall(dis),					/* 0x600E disabled */
+ 	PPCcall(dis),					/* 0x600F disabled */
+-	PPCcall(dis),					/* 0x6010 disabled */
++	PPCcall(ppcMapPageSize),		/* 0x6010 Set the size of the pages of this program's map */
+ 	PPCcall(dis),					/* 0x6011 disabled */
+ 	PPCcall(dis),					/* 0x6012 disabled */
+ 	PPCcall(dis),					/* 0x6013 disabled */
+diff --git a/osfmk/ppc/machine_task.c b/osfmk/ppc/machine_task.c
+index 5decd0c..8caf83f 100644
+--- a/osfmk/ppc/machine_task.c
++++ b/osfmk/ppc/machine_task.c
+@@ -54,8 +54,11 @@
+  * the rights to redistribute these changes.
+  */
+ 
++#include <mach/vm_param.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#include <vm/vm_map.h>
++#include <vm/vm_shared_region.h>
+ 
+ kern_return_t
+ machine_task_set_state(
+@@ -83,3 +86,56 @@ machine_thread_inherit_taskwide(
+ {
+ 	return KERN_FAILURE;
+ }
++
++/*
++ *	ppcMapPageSize:		machine-dependent call 0x6010
++ *
++ *	The calling program's map gets pages of the size in r3: 4096 or 16384.
++ *	A program for processors whose pages are of 16 KB is started by a loader
++ *	that makes this call before anything else: it has one thread, its
++ *	segments begin and end at multiples of 16 KB, and it uses no library
++ *	of the shared region.  Children made
++ *	by fork have the same pages; exec makes a new map, with pages of 4 KB.
++ *	The shared region goes out of a map with larger pages, since the
++ *	libraries in it begin and end at multiples of 4 KB.
++ *
++ *	r3 is KERN_SUCCESS after it; KERN_INVALID_ARGUMENT for another size;
++ *	KERN_FAILURE when the program has more threads than one, or memory
++ *	that does not fit the size, and then nothing is changed.
++ */
++int
++ppcMapPageSize(
++	struct savearea	*save)
++{
++	task_t			task = current_task();
++	vm_map_t		map = task->map;
++	vm_shared_region_t	region;
++	mach_vm_offset_t	start;
++	kern_return_t		kr;
++	int			shift;
++
++	ml_set_interrupts_enabled(TRUE);
++
++	shift = (save->save_r3 == FOURK_PAGE_SIZE) ? FOURK_PAGE_SHIFT :
++		(save->save_r3 == SIXTEENK_PAGE_SIZE) ? SIXTEENK_PAGE_SHIFT : 0;
++	if (shift == 0)
++		kr = KERN_INVALID_ARGUMENT;
++	else if (map != current_map() || task->active_thread_count != 1)
++		kr = KERN_FAILURE;
++	else
++		kr = vm_map_set_page_shift(map, shift);
++
++	if (kr == KERN_SUCCESS && shift != PAGE_SHIFT &&
++	    (region = vm_shared_region_get(task)) != NULL) {
++		start = vm_shared_region_base_address(region);
++		(void) vm_map_remove(map, start,
++				     start + vm_shared_region_size(region),
++				     VM_MAP_NO_FLAGS);
++		vm_shared_region_deallocate(region);
++		vm_shared_region_set(task, NULL);
++	}
++
++	ml_set_interrupts_enabled(FALSE);
++	save->save_r3 = kr;
++	return 1;
++}
+diff --git a/osfmk/ppc/misc_protos.h b/osfmk/ppc/misc_protos.h
+index 622720e..f3cc493 100644
+--- a/osfmk/ppc/misc_protos.h
++++ b/osfmk/ppc/misc_protos.h
+@@ -135,4 +135,7 @@ void SysChoked(unsigned int, struct savearea *);
+ int Call_DebuggerC(unsigned int, struct savearea *);
+ void kdp_trap(unsigned int, struct savearea *);
+ 
++/* machine-dependent call 0x6010, in machine_task.c */
++extern int ppcMapPageSize(struct savearea *save);
++
+ #endif /* _PPC_MISC_PROTOS_H_ */
