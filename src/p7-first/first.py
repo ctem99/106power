@@ -21,6 +21,8 @@ MENU = r"Petitboot \(|Welcome to Petitboot"
 LINUX = r"(?:^|\n)[^\n]{0,60}[#$] \Z"
 MAC = r":/ root# \Z"
 LOGIN = r"login: \Z"
+# another system than petitboot's Linux and ours has begun
+OTHER = r"Linux version (?![^\n]*openpower)[^\n]*\n|\n[^\n]*login: |\* (?:Starting|Mounting) [^\n]*\n"
 STARTED = r"Starting new kernel|kexec_core: Starting|Sent SIGKILL to all processes"
 LOADS = r"OPAL V3 detected|Linux version [^\n]*openpower"      # petitboot's Linux begins
 # In petitboot's menu ENTER and a space start the selected entry (v1.4.2 ui/ncurses/nc-menu.c pmenu_process_key). REDRAW only draws the
@@ -32,6 +34,15 @@ REDRAW, ENTER, UP, DOWN = "\x0c", "\r", "\x1b[A", "\x1b[B"
 # utils/bb-kexec-reboot; op-build v1.17 openpower/overlay/etc/inittab, "restart", and package/petitboot/kexec-restart). `kexec -e -f` typed in the shell
 # leaves that out; with it petitboot's Linux stood still on the machine before the new kernel in two of four starts ("soft lockup", kopald). Its
 # messages go to the console from here on, so that one that stands still says where
+# Before anything else in its shell: petitboot shows a second menu on the machine's serial port, hvc1. skiboot 5.4.6 keeps a console's event up while its
+# output waits or its input is not read (hw/fsp/fsp-console.c), and Linux 4.4.70 takes an event that is up again at once, on the same processor
+# (arch/powerpc/platforms/powernv/opal-irqchip.c opal_event_unmask): some 60000 interruptions a second. In each start whose kexec hung that went on from
+# the menu to the end, with "soft lockup", kopald, 28 s after the menu and a network that came late. With its users gone hvc1 is closed and its
+# interruption freed. Said is the number of each console's event and how often it came in a second, before and after
+COUNT = ("c() { awk 'NR==1{n=NF} /hvc_console/{s=0;for(i=2;i<=n+1;i++)s+=$i;printf \"%s%d \",$1,s} END{print \"\"}' /proc/interrupts; }; "
+         "c; sleep 1; c")
+CALM = "for p in $(pidof petitboot-nc pb-console sh); do ls -l /proc/$p/fd 2>/dev/null | grep -q '/dev/hvc1$' && kill -9 $p; done; sleep 1; " + COUNT
+STORM = 20000
 INTO = "dmesg -n 8; if grep -q ':restart:.*kexec' /etc/inittab; then kill -QUIT 1; else kexec -e -f; fi"
 
 # From the kexec to the shell: what the console says at each stage, and the seconds it may take. analysis/s822-first-start.md
@@ -63,6 +74,10 @@ class Late(Failed):
 
 class NotStarted(Failed):
     """petitboot's Linux did not come through to the layer: a new start from the switch-on can."""
+
+
+class Other(NotStarted):
+    """petitboot has started the system that is its default: that is shut down in order, never by the power."""
 
 
 class Dead(Failed):
@@ -138,18 +153,20 @@ class Guard:
 
 
 class Console:
-    def __init__(self, command, folder):
-        self.command = command
+    def __init__(self, command, folder, name="console", clock=False):
+        self.command, self.clock = command, clock
         self.process, self.text, self.rest, self.count = None, "", b"", 0
         self.token = secrets.token_hex(2)
-        self.raw = open(os.path.join(folder, "console.raw"), "ab", buffering=0)
-        self.lines = open(os.path.join(folder, "console.txt"), "a", buffering=1)
+        self.raw = open(os.path.join(folder, f"{name}.raw"), "ab", buffering=0)
+        self.lines = open(os.path.join(folder, f"{name}.txt"), "a", buffering=1)
         self.began, self.part = time.monotonic(), ""
         self.opened = self.cuts = 0
 
-    def open(self):
+    def open(self, fresh=False):
         self.close()
         ask(self.command, "free")
+        if fresh:                                           # what an earlier start said last is no prompt of this one
+            self.text = ""
         self.line, side = pty.openpty()
         tty.setraw(side)
         self.process = subprocess.Popen([self.command, *ASKED["console"]], stdin=side, stdout=side, stderr=side, start_new_session=True)
@@ -169,10 +186,10 @@ class Console:
             self.process = None
 
     def note(self, text):
-        """console.txt: the text without control codes, each line with the seconds since the start."""
+        """console.txt: the text without control codes, each line with the seconds since the start, or with the time of day."""
         *whole, self.part = (self.part + text).split("\n")
         for line in whole:
-            print(f"{time.monotonic() - self.began:8.1f} {line}", file=self.lines)
+            print(f"{time.strftime('%m-%d %H:%M:%S') if self.clock else f'{time.monotonic() - self.began:8.1f}'} {line}", file=self.lines)
 
     def read(self, seconds):
         """Takes what comes in that time; False when nothing did. A line that ends is taken up again, at most every 5 s."""
@@ -379,6 +396,7 @@ class First:
         self.single = "-s" in o.words.split()
         self.where = "untouched"        # untouched, petitboot, on, off: what the end of the run rests on
         self.bad = []
+        self.runs = False               # our system is left running: its console goes on being recorded
 
     # --- to petitboot's shell
 
@@ -393,19 +411,8 @@ class First:
             raise Failed(f"the service processor does not answer: {words}")
         say(f"the service processor answers: {words}")
         if "is on" in words and self.o.shut_down:
-            say(f"the running system is asked to shut down: {self.o.shut_down}")
-            done = subprocess.run(self.o.shut_down, shell=True, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
-            say(f"  ends with {done.returncode} {(done.stdout + done.stderr).strip()[-300:]}")
-            end = time.monotonic() + 600 * self.o.slow
-            while time.monotonic() < end and "is off" not in words:
-                time.sleep(10)
-                code, words = ask(self.o.ipmi, "status")
-            if "is off" not in words:
+            if not self.shut_down():
                 raise Failed("the running system did not shut down in 10 minutes and is left as it is; first.sh --only-off switches off at once")
-            self.where = "on"
-            self.guard.arm(True)
-            if not switch_off(self.o.ipmi, self.o.slow):
-                raise Failed("the machine does not go off")
             time.sleep(10)
         elif "is on" in words:
             return False
@@ -419,20 +426,47 @@ class First:
         else:
             raise Failed(f"the machine is not switched on: {words}")
         self.on_at = time.monotonic()
+        self.from_here = os.path.getsize(os.path.join(self.o.record, "console.txt"))
         say("the machine is switched on; its own firmware comes first and is silent for minutes")
         return True
 
+    def shut_down(self):
+        """The running system by the command given for it, and the machine off."""
+        say(f"the running system is asked to shut down: {self.o.shut_down}")
+        end = time.monotonic() + 600 * self.o.slow
+        while True:                                         # one that is only being started does not take it yet
+            done = subprocess.run(self.o.shut_down, shell=True, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+            say(f"  ends with {done.returncode} {(done.stdout + done.stderr).strip()[-300:]}")
+            again = time.monotonic() + 30
+            while time.monotonic() < min(end, again if done.returncode else end):
+                code, words = ask(self.o.ipmi, "status")
+                if code == 0 and "is off" in words:
+                    self.where = "on"
+                    self.guard.arm(True)
+                    return switch_off(self.o.ipmi, self.o.slow)
+                time.sleep(10)
+            if time.monotonic() > end:
+                return False
+
+    def other(self):
+        """Whether the console has told of another system than ours since the switch-on."""
+        with open(os.path.join(self.o.record, "console.txt"), "rb") as f:
+            f.seek(self.from_here)
+            text = f.read().decode(errors="replace") + self.console.part
+        ours = text.rfind("p6-firmware:")
+        return re.search(OTHER if ours < 0 else OTHER.split("|")[0], text[ours + 1:])
+
     def petitboot(self, new):
-        """To the shell of petitboot. Its countdown is short: from the first line of its Linux on a key goes out every 2 s until the
-        menu is there, and the menu is answered at once."""
+        """To the shell of petitboot. Its countdown is short: the menu is answered at once. Before it is there no key goes out, unless the
+        console was silent for so long that a menu drawn before the session was there has to be drawn again."""
         end = time.monotonic() + (self.o.power_on if new else 180) * self.o.slow
         shows = {"menu": MENU, "Linux's shell": LINUX, "the Mac's shell": MAC, "a login": LOGIN}
         if new:
             shows |= {"petitboot's Linux": LOADS, "another system": STARTED}
-        self.console.open()
+        self.console.open(fresh=True)
         gone, said, quiet, keys = 0, False, 0, [REDRAW, REDRAW] if new else [REDRAW, REDRAW, ENTER]
         while True:
-            name, _ = self.console.wait(shows, end - time.monotonic(), quiet=2 if said else 15, whole=2 if said else None)
+            name, _ = self.console.wait(shows, end - time.monotonic(), quiet=15)
             if not name:                                    # a menu drawn before the console was there is drawn again
                 if new and not said and "is off" in ask(self.o.ipmi, "status")[1]:
                     gone = gone or time.monotonic()                 # it says so for a minute or two after the switch-on as well
@@ -442,18 +476,18 @@ class First:
                         raise Failed("the machine is off again: its own firmware did not come to petitboot; the service processor's log has the reason")
                 else:
                     gone = 0
-                self.console.type(keys[min(quiet, len(keys) - 1)])
-                quiet += 0 if said else 1
+                if said or not new or time.monotonic() - self.on_at > 170:      # its Linux begins 135 s after the switch-on
+                    self.console.type(keys[min(quiet, len(keys) - 1)])
+                    quiet += 0 if said else 1
                 continue
             if name == "petitboot's Linux":
                 if not said:
                     say("petitboot's Linux begins")
                 said = True
-                self.console.type(REDRAW)
                 continue
             if name == "menu":
                 say("petitboot's menu")
-                if self.o.entry:
+                if self.o.entry and self.o.by_menu:
                     self.console.type(UP)                           # ends the countdown in every version
                     self.console.settle(20, 90 * self.o.slow)       # the disks are found one after another
                     if not self.choose(self.o.entry):
@@ -465,8 +499,11 @@ class First:
                     return
                 if not self.leave_menu():
                     continue
+            if new and name in ("a login", "another system"):
+                raise Other(f"petitboot was not stopped in time, {name} is on the console")
             if name in ("the Mac's shell", "a login", "another system"):
                 raise Failed(f"{name} is on the console, not petitboot" + ("" if new else "; it is to be shut down first (first.sh --shut-down)"))
+            self.calm()
             # its folder comes some seconds after the menu, with its search for disks and networks
             code, _ = self.console.run("n=0; while [ ! -d /var/petitboot ] && [ $n -lt 45 ]; do n=$((n+1)); sleep 1; done; "
                                        "[ -d /var/petitboot ] || which pb-sos", 90 * self.o.slow)
@@ -476,6 +513,48 @@ class First:
             self.guard.arm(True)
             say("petitboot's shell")
             return
+
+    def calm(self):
+        """Closes the serial port's console and says how often the consoles' events came in a second before and after."""
+        def rates(out):
+            seen = [dict((n, int(s)) for n, s in re.findall(r"(\d+):(\d+) ", line + " ")) for line in out.split("\n") if re.match(r"\d+:\d+ ", line)]
+            return {n: seen[-1][n] - seen[0][n] for n in seen[0]} if len(seen) > 1 else {}
+        before = rates(self.console.run(COUNT, 60 * self.o.slow)[1])
+        after = rates(self.console.run(CALM, 60 * self.o.slow)[1])
+        tell = lambda r: ", ".join(f"{n}: {k}" for n, k in r.items()) or "none"
+        say(f"  the consoles' events in a second: {tell(before)}; with the serial port's menu closed: {tell(after)}")
+        code, out = self.console.run("dmesg | grep -A45 'soft lockup' | head -n 60", 60 * self.o.slow)
+        if "soft lockup" in out:
+            say(f"  petitboot's Linux had a processor caught: {re.search(r'soft lockup[^\n]*', out)[0]}; where: "
+                + (re.search(r"NIP \[[^\n]*", out) or ["not said"])[0])
+        storm = max(before.values(), default=0) > STORM
+        say("  the storm of a console's events " + ("WAS THERE before the serial port's menu was closed" if storm else "was not there"))
+        if max(after.values(), default=0) > STORM:
+            say("  THE STORM GOES ON: this kexec may hang")
+
+    def by_entry(self):
+        """The set an entry of our disk's menu names, loaded as petitboot loads it (discover/boot.c: kexec -l), without the menu and the network."""
+        title = self.o.entry
+        code, out = self.console.run(f"t='{title}'; n=0; f=; while [ -z \"$f\" ] && [ $n -lt 60 ]; do for m in /var/petitboot/mnt/dev/*; do "
+                                     "if grep -q \"^$t='\" $m/kboot.conf 2>/dev/null; then f=$m; break; fi; done; n=$((n+1)); [ -n \"$f\" ] || sleep 1; done; "
+                                     "[ -n \"$f\" ] && echo \"at $f\" && grep \"^$t='\" $f/kboot.conf", 120 * self.o.slow)
+        found = re.search(r"^at (/\S+)\n[^\n']*'(/\S+) initrd=(/\S+) ([^\n']*)'", out, re.M)
+        if code or not found:
+            raise Failed(f"no disk has a menu with \"{title}\": {out[-300:]}")
+        at, layer, initrd, words = found.groups()
+        folder = at + os.path.dirname(layer)
+        code, out = self.console.run(f"cd {folder} && cat sums && sha256sum layer.elf startup", 120 * self.o.slow)
+        sums = re.findall(r"^([0-9a-f]{64})  (\S+)$", out, re.M)
+        if len(sums) == 4 and sums[:2] != sums[2:]:
+            raise Failed(f"the set on the disk is damaged: {folder}")
+        say(f"  {title}: {layer}, " + ("the sums are right" if len(sums) == 4 else "it has no sums"))
+        say(f"  boot-args: {words}")
+        code, out = self.console.run(f"cd / && kexec -l --initrd={at}{initrd} \"--append={words}\" {at}{layer}", 120 * self.o.slow)
+        if code:                                            # a later kernel that is locked down takes files alone, by -s
+            code, out = self.console.run(f"kexec -s --initrd={at}{initrd} \"--append={words}\" {at}{layer}", 120 * self.o.slow)
+        if code:
+            raise Failed(f"not loaded: {out[-300:]}")
+        self.o.words, self.single, self.where = words, "-s" in words.split(), "on"
 
     def choose(self, entry):
         """Moves the cursor up, and from the top down, until the screen, drawn anew, has the mark at the entry, and starts it; False when it
@@ -571,7 +650,10 @@ class First:
                 raise Failed(f"this machine does not run OPAL: {m['compatible']!r}")
 
     def start(self):
-        self.load()
+        if self.o.entry:
+            self.by_entry()
+        else:
+            self.load()
         say("kexec: the layer and the kernel take over")
         self.console.type(f"\x15{INTO}\r")
         self.follow()
@@ -609,6 +691,9 @@ class First:
             say(f"{name}: {found[0].strip()[:200]}")
             if name == "the root is there" and ("rd=md0" in self.o.words.split()) != ("md0" in found[0]):
                 raise Failed("the root is not the one asked for")
+            if name == "the root is there" and "md0" not in found[0] and not self.single:
+                self.where = "stays"                        # from here on it writes to its disk: only a panic ends it by the power
+                self.guard.arm(False)
             if name == SHELL[0] and (self.o.stay or self.o.after):      # a root on a disk is not cut off from its writes
                 self.where = "stays"
                 self.guard.arm(False)
@@ -668,8 +753,10 @@ class First:
         m = self.machine
         names = {name: m.get(name, "unknown") for name in ("chips", "cores", "threads", "memory", "timebase", "hid0")}
         names["url"] = self.server.url
-        with open(os.path.join(self.o.www, "machine.sh")) as f:         # the files of this start and their sums, for the network's check
-            names["bundle"] = (re.search(r"^bundle_sum=([0-9a-f]{64})", f.read(), re.M) or ["", "unknown"])[1]
+        names["bundle"] = "unknown"
+        if not self.o.entry:
+            with open(os.path.join(self.o.www, "machine.sh")) as f:     # the files of this start and their sums, for the network's check
+                names["bundle"] = (re.search(r"^bundle_sum=([0-9a-f]{64})", f.read(), re.M) or ["", "unknown"])[1]
         folder = os.path.join(self.o.record, "checks")
         os.makedirs(folder, exist_ok=True)
         with open(rows) as f:
@@ -694,6 +781,14 @@ class First:
                 self.console.type("\x03\x03\r")
                 self.console.run("true", 30 * self.o.slow)  # a shell that does not come back ends the checks
                 continue
+            if name == "fsck" and not code and "appears to be OK" in out and re.search("MODIFIED|REPAIRED", out) and "REBOOT" not in out:
+                # after a loss of power this is its way to say "repaired": the volume counts when a second look finds nothing to do
+                say("  fsck: THE VOLUME WAS REPAIRED (fsck-repaired.txt); it is looked at once more")
+                with open(os.path.join(folder, "fsck-repaired.txt"), "w") as f:
+                    print(f"$ {command}\n{out}\nstatus {code}", file=f)
+                code, out = self.console.run(command, int(seconds) * self.o.slow)
+                say("  fsck, the second look: " + ("nothing found, nothing changed" if not code and "appears to be OK" in out
+                                                   and not re.search("MODIFIED|REPAIRED", out) else "NOT CLEAN, the start stops here"))
             took = time.monotonic() - self.console.began_at
             out = "\n".join(line.rstrip() for line in out.split("\n"))
             with open(os.path.join(folder, re.sub(r"\W+", "-", name) + ".txt"), "w") as f:
@@ -716,17 +811,27 @@ class First:
 
     def go(self):
         for left in 2, 1, 0:
-            self.petitboot(self.power())
             try:
-                if self.o.entry:
+                self.petitboot(self.power())
+                if self.o.entry and self.o.by_menu:
                     self.follow()
                     break
-                self.read()
+                if not self.o.entry:
+                    self.read()
                 if self.o.only_read:
                     say("only read, as asked")
                     return
                 self.start()
                 break
+            except Other as why:
+                self.guard.arm(False)
+                self.where = "other"
+                say(f"{why}")
+                if not self.o.shut_down or not self.shut_down():
+                    raise Failed("the other system runs and is left alone: it is to be shut down in order (--shut-down), not by the power")
+                if not left:
+                    raise
+                time.sleep(10)
             except NotStarted as why:
                 self.where = "on"
                 if not left:
@@ -795,9 +900,22 @@ class First:
             say("the system runs and stays" + ("" if self.single else ", it is to be shut down by itself")
                 + "; first.sh --only-off switches the machine off at once")
             self.guard.arm(False)
+            self.runs = True
             return True
         if self.where == "stays":
-            say("the system runs on at its shell, as asked, however this ends; first.sh --only-off switches the machine off")
+            say("the system runs on, however this ends: first.sh --end shuts it down; --only-off takes the power from it")
+            self.runs = True
+            return True
+        if self.where == "on" and hasattr(self, "from_here"):
+            self.console.settle(3, 10)
+            if self.other():
+                self.where = "other"
+        if self.where == "other":
+            self.guard.arm(False)
+            if self.o.shut_down and self.shut_down():
+                self.guard.arm(False)
+                return True
+            say("another system than ours runs on the machine: it is left alone, to be shut down in order (--shut-down), not by the power")
             return True
         if self.where == "untouched":
             say("the machine is as it was found")
@@ -815,20 +933,85 @@ class First:
         return False
 
 
+def recorder(path):
+    """(pid, record) of the recorder in the background, when there is one."""
+    try:
+        with open(path) as f:
+            pid, record = f.read().split("\n")[:2]
+        line = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))], capture_output=True, text=True).stdout
+    except (OSError, ValueError):
+        return None
+    return (int(pid), record) if "--watch" in line else None
+
+
+def take_over(path):
+    """There is one console session: the recorder of an earlier start gives it up before anything else is done."""
+    found = recorder(path)
+    if not found:
+        return
+    os.kill(found[0], signal.SIGTERM)
+    end = time.monotonic() + 40
+    while recorder(path) and time.monotonic() < end:
+        time.sleep(0.5)
+    if recorder(path):
+        os.kill(found[0], signal.SIGKILL)
+    say(f"the console was recorded until now: {found[1]}/after.txt")
+
+
+def watch(o):
+    """The recorder: the console of a system that stays, into after.raw and after.txt of its start's record, each line with the time of day. It opens a
+    session that was cut again, and ends when another first.py asks for the console, when the machine is off, or when the command that
+    reaches the service processor is gone (a rehearsal's end)."""
+    ends = []
+    for number in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
+        signal.signal(number, lambda *_: ends.append("the console is wanted elsewhere"))
+    with open(o.watch_file, "w") as f:
+        print(f"{os.getpid()}\n{o.record}", file=f)
+    subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    console, heard, off = Console(o.ipmi, o.record, "after", clock=True), time.monotonic(), 0
+    console.note("[the recorder begins]\n")
+    while not ends:
+        if console.read(2):
+            heard = time.monotonic()
+        if not os.path.exists(o.ipmi):
+            ends.append("the way to the service processor is gone")
+        elif time.monotonic() - heard > 60:
+            heard = time.monotonic()
+            code, words = ask(o.ipmi, "status")
+            off = off + 1 if code == 0 and "is off" in words else 0
+            if off > 1:
+                ends.append("the machine is off")
+    console.note(f"\n[the recorder ends: {ends[0]}]\n")
+    console.close()
+    if os.path.exists(o.ipmi):
+        ask(o.ipmi, "free")
+    for name in ("after.raw", "after.txt") if o.own else ():
+        if subprocess.run([o.ipmi, "--not-in", os.path.join(o.record, name)]).returncode:
+            os.remove(os.path.join(o.record, name))
+    os.remove(o.watch_file)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--watch-file", required=True)
     for name in ("ipmi", "serve", "www", "record", "machine", "checks", "words", "volumes"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--from", dest="source", default="")
     parser.add_argument("--shut-down", default="")
     parser.add_argument("--entry", default="")
     parser.add_argument("--after", default="")
-    for name in ("only-read", "read-all", "only-off", "stay", "end"):
+    for name in ("only-read", "read-all", "only-off", "stay", "end", "by-menu", "free", "watch", "own"):
         parser.add_argument(f"--{name}", action="store_true")
     parser.add_argument("--power-on", type=float, default=2700)
     parser.add_argument("--slow", type=float, default=1)
     o = parser.parse_args()
+    if o.watch:
+        return watch(o)
     say.report = open(os.path.join(o.record, "report.txt"), "a", buffering=1)
+    take_over(o.watch_file)
+    if o.free:
+        return 0
     if o.only_off:
         return 0 if switch_off(o.ipmi, o.slow) else 3
     for number in signal.SIGTERM, signal.SIGHUP:
@@ -836,7 +1019,7 @@ def main():
     guard = Guard(o.ipmi, os.path.join(o.record, "report.txt"))
     address, _, port = o.serve.partition(":")
     server = Server(o.www, o.machine, address, int(port or 0))
-    if not o.end:                                           # nothing is fetched then
+    if not o.end and not o.entry:                           # nothing is fetched then
         with open(os.path.join(o.www, "machine.sh"), "r+") as script:
             text = script.read()
             script.seek(0)
@@ -861,6 +1044,11 @@ def main():
     finally:
         first.console.close()
         ask(o.ipmi, "free")
+        if first.runs or o.end and not went and "is on" in ask(o.ipmi, "status")[1]:
+            subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "--watch", *(["--own"] if o.own else []), "--watch-file", o.watch_file, "--ipmi", o.ipmi,
+                              "--record", o.record, "--serve=", "--www=", "--machine=", "--checks=", "--words=", "--volumes="],
+                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(os.path.join(o.record, "after.err"), "w"))
+            say("the console goes on being recorded, in after.txt of this record, until --end, --only-off, --free or the next start")
     if first.bad:
         say(f"bad checks: {', '.join(first.bad)}")
     say("done, all as it is to be" if went and known and not first.bad else "not all as it is to be")
