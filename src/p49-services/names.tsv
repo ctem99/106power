@@ -1,0 +1,8 @@
+com.apple.cfprefsd.agent.test	start	./settings	agent
+com.apple.cfprefsd.daemon.test	start	./settings	daemon
+com.apple.system.notification_center	hand
+com.apple.system.opendirectoryd.libinfo	hand
+com.apple.system.opendirectoryd.membership	hand
+com.apple.logd	hand
+com.apple.bsd.dirhelper	hand
+com.apple.FSEvents	hand
