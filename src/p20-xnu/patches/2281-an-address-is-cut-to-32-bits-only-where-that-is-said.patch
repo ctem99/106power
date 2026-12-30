@@ -1,0 +1,58 @@
+CAST_DOWN(type, address) divided by 0 where the type is narrower than an address, so that a 64-bit kernel would not be made with it. Our
+compiler makes a division of it that runs: the result is undefined (Power ISA 2.07B Book I, divdu), 0 on a POWER8 (User's Manual
+3.1.4.11), and sendsig() gave a 32-bit program's handler 0 for its address, its stack, the trampoline, siginfo and context. Such a use does
+not compile now, in the kernel and in extensions made with its headers. The compiler named two files: sendsig(), whose five
+values lie below 4 GB in a 32-bit process, and the performance monitor's call, whose port name has 32 bits.
+--- a/osfmk/mach/vm_param.h
++++ b/osfmk/mach/vm_param.h
+@@ -256,12 +256,14 @@
+ /* An intptr_t is used convert the value to the right precision, and */
+ /* then to an address. This macro is also used to convert addresses  */
+ /* to 32-bit integers, which is a hard failure for a 64-bit kernel   */
++/* A type narrower than an address does not compile: a division by 0, */
++/* as it was here, runs, and leaves an undefined value (POWER8: 0)    */
+ #include <stdint.h>
+ #ifndef __CAST_DOWN_CHECK
+ #define __CAST_DOWN_CHECK
+ 
+ #define CAST_DOWN( type, addr ) \
+-    ( ((type)((uintptr_t) (addr)/(sizeof(type) < sizeof(uintptr_t) ? 0 : 1))) )
++    ( ((type)((uintptr_t) (addr)/sizeof(char [sizeof(type) < sizeof(uintptr_t) ? -1 : 1]))) )
+ 
+ #define CAST_DOWN_EXPLICIT( type, addr )  ( ((type)((uintptr_t) (addr))) ) 
+ 
+--- a/bsd/dev/ppc/unix_signal.c
++++ b/bsd/dev/ppc/unix_signal.c
+@@ -798,16 +798,16 @@
+ 			panic("sendsig: thread_setstatus failed, ret = %08X\n", kretn);
+ 		}	
+ 	} else {
+-		mctx.ss.r3 = CAST_DOWN(uint32_t,catcher);
++		mctx.ss.r3 = CAST_DOWN_EXPLICIT(uint32_t,catcher);
+ 		mctx.ss.r4 = (uint32_t)infostyle;
+ 		mctx.ss.r5 = (uint32_t)sig;
+-		mctx.ss.r6 = CAST_DOWN(uint32_t,p_sinfo);
+-		mctx.ss.r7 = CAST_DOWN(uint32_t,p_uctx);
++		mctx.ss.r6 = CAST_DOWN_EXPLICIT(uint32_t,p_sinfo);
++		mctx.ss.r7 = CAST_DOWN_EXPLICIT(uint32_t,p_uctx);
+ 
+-		mctx.ss.srr0 = CAST_DOWN(uint32_t,trampact);
++		mctx.ss.srr0 = CAST_DOWN_EXPLICIT(uint32_t,trampact);
+ 		/* MSR_EXPORT_MASK_SET */
+ 		mctx.ss.srr1 = get_msr_exportmask();
+-		mctx.ss.r1 = CAST_DOWN(uint32_t,sp);
++		mctx.ss.r1 = CAST_DOWN_EXPLICIT(uint32_t,sp);
+ 		state_count = PPC_THREAD_STATE_COUNT;
+ 		if ((kretn = thread_setstatus(th_act, PPC_THREAD_STATE, (void *)&mctx.ss, state_count))  != KERN_SUCCESS) {
+ 			panic("sendsig: thread_setstatus failed, ret = %08X\n", kretn);
+--- a/osfmk/ppc/hw_perfmon.c
++++ b/osfmk/ppc/hw_perfmon.c
+@@ -762,7 +762,7 @@
+ 
+ int perfmon_control(struct savearea *ssp)
+ {
+-	mach_port_name_t thr_port = CAST_DOWN(mach_port_name_t, ssp->save_r3); 
++	mach_port_name_t thr_port = CAST_DOWN_EXPLICIT(mach_port_name_t, ssp->save_r3); 
+ 	int action = (int)ssp->save_r4;
+ 	int pmc = (int)ssp->save_r5;
+ 	int val = (int)ssp->save_r6;
