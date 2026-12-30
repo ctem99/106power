@@ -1,6 +1,10 @@
 As many processes as tasks. xnu starts with a limit of 532 processes that can be raised to 2500. The limit is now the count of tasks,
-which follows from the size of memory; users other than root have three quarters of it. Process IDs end at 99999 as before
-where the limit is below half of that, and at 999999 on larger machines; the kernel's event filters have room for 1048575.
+which follows from the size of memory; users other than root have three quarters of it. Process IDs end at 99999 as before while no more
+than 49999 processes live, whatever the limit is: launchd of Mac OS X 10.5 takes no ID of 100000 or more (launchd_core_logic.c, "anonpid <
+100000"), and after the first such process no login works. With more living processes the IDs go on to 999999, the kernel's event filters
+have room for 1048575; when fewer live again the next ID starts over at 100. NO_PID, "no process group" to programs, stays 100000, which no
+process gets. An ID held by a process, a group or a session is passed by; when groups and sessions hold all up to 99999 the search goes on
+above, and fork fails when none is free at all.
 
 diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
 index 4ec5487..8c1b8b8 100644
@@ -34,33 +38,88 @@ index 4ec5487..8c1b8b8 100644
  		maxfilesperproc = maxfiles/2;
  		desiredvnodes = maxfiles;
 diff --git a/bsd/kern/kern_fork.c b/bsd/kern/kern_fork.c
-index a5b1350..46f2070 100644
 --- a/bsd/kern/kern_fork.c
 +++ b/bsd/kern/kern_fork.c
-@@ -1123,7 +1123,7 @@ retry:
+@@ -1070,6 +1070,7 @@
+ 	proc_t child_proc;	/* Our new process */
+ 	static int nextpid = 0, pidwrap = 0, nextpidversion = 0;
+ 	int error = 0;
++	int lastpid, searched = 0;
+ 	struct session *sessp;
+ 	uthread_t parent_uthread = (uthread_t)get_bsdthread_info(current_thread());
+ 
+@@ -1115,6 +1116,12 @@
+ 	 */
+ 
+ 	proc_list_lock();
++
++	/*
++	 * Five digits, unless so many processes live that they would not
++	 * do.  When fewer live again, the next ID starts over.
++	 */
++	lastpid = (nprocs > PID_MAX_FEW / 2)? PID_MAX: PID_MAX_FEW;
+ 
+ 	nextpid++;
+ retry:
+@@ -1123,10 +1130,32 @@
  	 * restart somewhat above 0, as the low-numbered procs
  	 * tend to include daemons that don't exit.
  	 */
 -	if (nextpid >= PID_MAX) {
-+	if (nextpid >= (hard_maxproc > PID_MAX_FEW / 2 ? PID_MAX : PID_MAX_FEW)) {
- 		nextpid = 100;
- 		pidwrap = 1;
+-		nextpid = 100;
+-		pidwrap = 1;
++	if (nextpid >= lastpid) {
++		if (!searched) {
++			searched = 1;
++			nextpid = 100;
++			pidwrap = 1;
++		}
++		else if (lastpid != PID_MAX) {
++			/*
++			 * All of them are held, by process groups and
++			 * sessions too: go on with those above.
++			 */
++			lastpid = PID_MAX;
++		}
++		else {
++			proc_list_unlock();
++			printf("forkproc: no process ID is free\n");
++			thread_call_free(child_proc->p_rcall);
++			FREE_ZONE(child_proc->p_sigacts, sizeof *child_proc->p_sigacts, M_SIGACTS);
++			FREE_ZONE(child_proc->p_stats, sizeof *child_proc->p_stats, M_PSTATS);
++			FREE_ZONE(child_proc, sizeof *child_proc, M_PROC);
++			child_proc = NULL;
++			goto bad;
++		}
  	}
++	if (nextpid == NO_PID)
++		nextpid++;
+ 	if (pidwrap != 0) {
+ 
+ 		/* if the pid stays in hash both for zombie and runniing state */
 diff --git a/bsd/sys/proc_internal.h b/bsd/sys/proc_internal.h
-index 52e4197..804958d 100644
 --- a/bsd/sys/proc_internal.h
 +++ b/bsd/sys/proc_internal.h
-@@ -574,8 +574,13 @@ extern int maxprocperuid;		/* Current number of procs per uid */
+@@ -566,16 +566,21 @@
+ #endif	/* KERNEL */
+ 
+ /*
+- * We use process IDs <= PID_MAX; PID_MAX + 1 must also fit in a pid_t,
+- * as it is used to represent "no process group".
++ * We use process IDs <= PID_MAX; NO_PID, which must fit in a pid_t too, is
++ * used to represent "no process group" and is never given to a process.
+  */
+ extern int nprocs, maxproc;		/* Current and max number of procs. */
+ extern int maxprocperuid;		/* Current number of procs per uid */
  __private_extern__ int hard_maxproc;	/* hard limit */
  extern unsigned int proc_shutdown_exitcount;
  
 -#define	PID_MAX		99999
--#define	NO_PID		100000
 +#define	PID_MAX		999999
-+#define	NO_PID		(PID_MAX + 1)
+ #define	NO_PID		100000
 +/*
-+ * The process IDs in use end at PID_MAX_FEW as long as there can not be more than half as many processes;
-+ * programs print them in columns of five digits.
++ * The IDs end at PID_MAX_FEW, as in Mac OS X, while no more than half as many
++ * processes live: launchd of Mac OS X 10.5 takes no ID of six digits.
 + */
 +#define	PID_MAX_FEW	99999
  extern lck_mtx_t * proc_list_mlock;
