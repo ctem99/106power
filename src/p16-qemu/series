@@ -20,3 +20,4 @@ ipr
 facilities
 bcm5719
 undefined
+vfio-no-dma
