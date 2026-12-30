@@ -151,6 +151,50 @@ error: only Apple's do.
  	if (mult > 2)
  	{
  		mult = 2;
+@@ -693,16 +693,18 @@ IOUSBPipe::Read(IOMemoryDescriptor *buffer, UInt32 noDataTimeout, UInt32 complet
+ 			// fake synchronous operation
+ 			IOUSBCompletion	tap;
+ 			
+-			if (bytesRead)
+-				*bytesRead = reqCount;
++			UInt32	bytesCame = reqCount;		// IOUSBSyncCompletion counts in 32 bits
+ 			
+ 			// The action of IOUSBSyncCompletion will tell the USL that this is a sync transfer
+ 			//
+ 			tap.target = NULL;
+ 			tap.action = &IOUSBSyncCompletion;
+-			tap.parameter = bytesRead;
++			tap.parameter = bytesRead ? &bytesCame : NULL;
+ 			
+ 			err = _controller->Read(buffer, _address, &_endpoint, &tap, noDataTimeout, completionTimeout, reqCount);
++			if (bytesRead)
++				*bytesRead = bytesCame;
++
+ 			if (err != kIOReturnSuccess)
+ 			{
+ 				// any err coming back in the callback indicates a stalled pipe
+@@ -781,16 +783,18 @@ IOUSBPipe::Read(IOMemoryDescriptor *buffer, UInt32 noDataTimeout, UInt32 complet
+         // fake synchronous operation
+         IOUSBCompletion	tap;
+ 		
+-        if (bytesRead)
+-            *bytesRead = reqCount;
++        UInt32	bytesCame = reqCount;		// IOUSBSyncCompletion counts in 32 bits
+ 		
+         // The action of IOUSBSyncCompletion will tell the USL that this is a sync transfer
+         //
+         tap.target = NULL;
+         tap.action = &IOUSBSyncCompletion;
+-        tap.parameter = bytesRead;
++        tap.parameter = bytesRead ? &bytesCame : NULL;
+ 		
+         err = controllerV2->ReadV2(buffer, _address, &_endpoint, (IOUSBCompletionWithTimeStamp *) &tap, noDataTimeout, completionTimeout, reqCount);
++        if (bytesRead)
++        	*bytesRead = bytesCame;
++
+         if (err != kIOReturnSuccess)
+         {
+             // any err coming back in the callback indicates a stalled pipe
 --- a/IOUSBFamily/Classes/IOUSBPipeV2.cpp
 +++ b/IOUSBFamily/Classes/IOUSBPipeV2.cpp
 @@ -144,12 +144,12 @@ IOUSBPipeV2::InitToEndpoint(const IOUSBEndpointDescriptor *ed, IOUSBSuperSpeedEn
@@ -177,3 +221,30 @@ error: only Apple's do.
  		
  		if (_endpoint.transferType == kUSBBulk)
  		{
+@@ -551,14 +551,13 @@ IOUSBPipeV2::Read(UInt32 streamID, IOMemoryDescriptor *buffer, UInt32 noDataTime
+         // fake synchronous operation
+         IOUSBCompletion	tap;
+ 		
+-        if (bytesRead)
+-            *bytesRead = reqCount;
++        UInt32	bytesCame = reqCount;		// IOUSBSyncCompletion counts in 32 bits
+ 		
+ 		// The action of IOUSBSyncCompletion will tell the USL that this is a sync transfer
+ 		//
+         tap.target = NULL;
+         tap.action = &IOUSBSyncCompletion;
+-        tap.parameter = bytesRead;
++        tap.parameter = bytesRead ? &bytesCame : NULL;
+ 		
+ 		if(streamID != 0)
+ 		{
+@@ -569,6 +568,9 @@ IOUSBPipeV2::Read(UInt32 streamID, IOMemoryDescriptor *buffer, UInt32 noDataTime
+             err = _controller->Read(buffer, _address, &_endpoint, &tap, noDataTimeout, completionTimeout, reqCount);
+ 		}
+         
++        if (bytesRead)
++        	*bytesRead = bytesCame;
++
+         if (err != kIOReturnSuccess)
+         {
+             // any err coming back in the callback indicates a stalled pipe

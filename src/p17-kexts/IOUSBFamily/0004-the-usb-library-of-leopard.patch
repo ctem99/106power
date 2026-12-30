@@ -1,0 +1,108 @@
+The user clients serve Leopard's IOUSBLib, in a big-endian kernel of 64 bits.
+
+IOUSBLib of 10.5.8 (IOUSBFamily-349.4.3, SourceVersion 3490403) asks for no number back when it reads by a control request; IOUSBLib of
+10.6 and this source ask for one, the mark of an overrun, and their tables of calls refused the older library with a bad argument. The
+functions behind the tables serve both already. All other calls of the two libraries have the same shape.
+
+IOUserClient::exportObjectToClient writes a port name of 32 bits to where it is told to put an io_object_t, which is 64 bits wide here: the
+name of an interface's device and of a list of interfaces reached the program in the upper half, and no program opened an interface.
+
+The number of bytes that came: the completion of a read that is waited for takes the rest from a number of 32 bits, IOUSBPipe::Read gave it
+one of 64, whose upper half it then changed, so a short answer had the full length. The user clients had the 64-bit number written over the
+32 bits of a large answer's length.
+
+--- a/IOUSBUserClient/Classes/IOUSBDeviceUserClient.cpp
++++ b/IOUSBUserClient/Classes/IOUSBDeviceUserClient.cpp
+@@ -159,7 +159,7 @@ IOUSBDeviceUserClientV2::sMethods[kIOUSBLibDeviceUserClientNumCommands] = {
+     {	//    kUSBDeviceUserClientDeviceRequestIn (InLine and OOL, Sync and Async)
+ 		(IOExternalMethodAction) &IOUSBDeviceUserClientV2::_DeviceRequestIn,
+ 		9, 0,
+-		1, 0xffffffff
++		0xffffffff, 0xffffffff
+     },
+     {	//    kUSBDeviceUserClientCreateInterfaceIterator
+ 		(IOExternalMethodAction) &IOUSBDeviceUserClientV2::_CreateInterfaceIterator,
+@@ -1968,7 +1968,7 @@ IOReturn
+ IOUSBDeviceUserClientV2::CreateInterfaceIterator(IOUSBFindInterfaceRequest *reqIn, uint64_t *returnIter)
+ {
+     OSIterator		*iter;
+-	io_object_t		iterOut;
++	mach_port_name_t	iterOut = 0;		// the kernel writes a name of 32 bits
+     IOReturn		ret = kIOReturnSuccess;
+ 	
+  	USBLog(7, "+IOUSBDeviceUserClientV2[%p]::CreateInterfaceIterator   bInterfaceClass 0x%x, bInterfaceSubClass = 0x%x, bInterfaceProtocol = 0x%x, bAlternateSetting = 0x%x",  this,
+@@ -1988,7 +1988,7 @@ IOUSBDeviceUserClientV2::CreateInterfaceIterator(IOUSBFindInterfaceRequest *reqI
+ 		if (iter) 
+ 		{
+ 			USBLog(8, "IOUSBDeviceUserClientV2[%p]::CreateInterfaceIterator   CreateInterfaceIterator returned %p", this, iter);
+-			ret = exportObjectToClient(fTask, iter, &iterOut);
++			ret = exportObjectToClient(fTask, iter, (io_object_t *) &iterOut);
+ 			*returnIter = (uint64_t) iterOut;
+ 			USBLog(8, "IOUSBDeviceUserClientV2[%p]::CreateInterfaceIterator   exportObjectToClient returned 0x%x, iterOut = 0x%qx", this, ret, *returnIter);
+ 		}
+--- a/IOUSBUserClient/Classes/IOUSBInterfaceUserClient.cpp
++++ b/IOUSBUserClient/Classes/IOUSBInterfaceUserClient.cpp
+@@ -176,7 +176,7 @@ IOUSBInterfaceUserClientV2::sMethods[kIOUSBLibInterfaceUserClientNumCommands] =
+     { //    kUSBInterfaceUserClientControlRequestIn
+ 		(IOExternalMethodAction) &IOUSBInterfaceUserClientV2::_ControlRequestIn,
+ 		9, 0,
+-		1, 0xffffffff
++		0xffffffff, 0xffffffff
+     },
+     { //    kUSBInterfaceuserClientSetPipePolicy
+ 		(IOExternalMethodAction) &IOUSBInterfaceUserClientV2::_SetPipePolicy,
+@@ -879,7 +879,7 @@ IOReturn
+ IOUSBInterfaceUserClientV2::GetDevice(uint64_t *device)
+ {
+     IOReturn		ret;
+-    io_object_t  	service;
++    mach_port_name_t  	service = 0;		// the kernel writes a name of 32 bits
+ 	
+     USBLog(7, "+IOUSBInterfaceUserClientV2[%p]::GetDevice (%p, 0x%qx), isInactive: %d",  this, device, *device, isInactive());
+ 	IncrementOutstandingIO();
+@@ -892,7 +892,7 @@ IOUSBInterfaceUserClientV2::GetDevice(uint64_t *device)
+ 		// so we have to put an extra retain on the device.  The user client side of the USB stack (USBLib)
+ 		// always calls this routine in order to cache the USB device.  Radar #2586534
+ 		fOwner->GetDevice()->retain();
+-		ret = exportObjectToClient(fTask, fOwner->GetDevice(), &service);
++		ret = exportObjectToClient(fTask, fOwner->GetDevice(), (io_object_t *) &service);
+  		USBLog(7, "+IOUSBInterfaceUserClientV2[%p]::GetDevice exportObjectToClient of (%p) returning err 0x%x",  this, fOwner->GetDevice(), ret);
+ 		*device = (uint64_t) service;
+    }
+@@ -1453,8 +1453,11 @@ IOReturn IOUSBInterfaceUserClientV2::_ReadPipe(IOUSBInterfaceUserClientV2 * targ
+ 		
+ 		if ( arguments->structureOutputDescriptor ) 
+ 		{
++			IOByteCount	count = arguments->structureOutputDescriptorSize;	// 64 bits here, 32 there
++
+ 			ret = target->ReadPipe(	(UInt8)arguments->scalarInput[0], (UInt32)arguments->scalarInput[1], (UInt32)arguments->scalarInput[2],
+-								   arguments->structureOutputDescriptor, (IOByteCount *)&(arguments->structureOutputDescriptorSize));
++								   arguments->structureOutputDescriptor, &count);
++			arguments->structureOutputDescriptorSize = count;
+ 		}
+ 		else
+ 		{
+--- a/IOUSBUserClient/Classes/IOUSBInterfaceUserClientV3.cpp
++++ b/IOUSBUserClient/Classes/IOUSBInterfaceUserClientV3.cpp
+@@ -123,7 +123,7 @@ IOUSBInterfaceUserClientV3::sV3Methods[kIOUSBLibInterfaceUserClientV3NumCommands
+     { //    kUSBInterfaceUserClientControlRequestIn
+ 		(IOExternalMethodAction) &IOUSBInterfaceUserClientV3::_ControlRequestIn,
+ 		9, 0,
+-		1, 0xffffffff
++		0xffffffff, 0xffffffff
+     },
+     { //    kUSBInterfaceuserClientSetPipePolicy
+ 		(IOExternalMethodAction) &IOUSBInterfaceUserClientV3::_SetPipePolicy,
+@@ -523,8 +523,11 @@ IOReturn IOUSBInterfaceUserClientV3::_ReadStreamsPipe(IOUSBInterfaceUserClientV3
+ 		
+ 		if ( arguments->structureOutputDescriptor )
+ 		{
++			IOByteCount	count = arguments->structureOutputDescriptorSize;	// 64 bits here, 32 there
++
+ 			ret = target->ReadStreamsPipe(	(UInt8)arguments->scalarInput[0], (UInt32)arguments->scalarInput[1], (UInt32)arguments->scalarInput[2], (UInt32)arguments->scalarInput[3],
+-								   arguments->structureOutputDescriptor, (IOByteCount *)&(arguments->structureOutputDescriptorSize));
++								   arguments->structureOutputDescriptor, &count);
++			arguments->structureOutputDescriptorSize = count;
+ 		}
+ 		else
+ 		{
