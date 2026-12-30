@@ -45,8 +45,7 @@ CALM = "for p in $(pidof petitboot-nc pb-console sh); do ls -l /proc/$p/fd 2>/de
 STORM = 20000
 INTO = "dmesg -n 8; if grep -q ':restart:.*kexec' /etc/inittab; then kill -QUIT 1; else kexec -e -f; fi"
 
-# From the kexec to the shell: what the console says at each stage, and the seconds it may take. analysis/s822-first-start.md
-# says for each what can be otherwise on the machine than under QEMU
+# From the kexec to the shell: what the console says at each stage, and the seconds it may take on the machine
 STAGES = [
     ("the layer runs", r"p6-firmware: 64-bit mode[^\n]*\n", 40),
     ("interrupts are taken big-endian", r"p6-firmware: big-endian interrupts asked of OPAL[^\n]*\n", 60),
