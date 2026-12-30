@@ -52,7 +52,7 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
  system_ss.add(when: 'CONFIG_IGB_PCI_EXPRESS', if_true: files('net_tx_pkt.c', 'net_rx_pkt.c'))
 --- /dev/null
 +++ b/hw/net/bcm5719.c
-@@ -0,0 +1,1847 @@
+@@ -0,0 +1,1850 @@
 +/*
 + * Broadcom BCM5719, a gigabit Ethernet controller of four ports (PCI
 + * 14e4:1657, revision A1), as a driver of its host rings meets it.
@@ -609,8 +609,9 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +                         MII_ANLPAR_10 | MII_ANLPAR_10FD |
 +                         (fast ? MII_ANLPAR_TX | MII_ANLPAR_TXFD : 0) |
 +                         MII_ANLPAR_PAUSE;
-+    /* the partner says that it can do 1000 Mbit/s only when asked: that goes
-+       by a next page (IEEE 802.3 clause 40.5.1), which needs both */
++    /* nothing is seen of the partner's 1000 Mbit/s unless it was offered to
++       it: the harder case for a driver. Whether a real PHY shows it then was
++       not looked up */
 +    s->phy[MII_STAT1000] = giga && (s->phy[MII_CTRL1000] &
 +                           (MII_CTRL1000_FULL | MII_CTRL1000_HALF)) ?
 +                           MII_STAT1000_FULL | 0x3000 : 0;
@@ -1806,6 +1807,8 @@ processor, the jumbo ring's long descriptors and the chip number in 0xF4.
 +        (s->msi && msi_init(dev, CFG_MSI, 1, true, false, errp) < 0)) {
 +        return;
 +    }
++    /* wakes from D3, hot and cold, as with auxiliary power (PG 13.2.17) */
++    pci_set_word(dev->config + CFG_PM + PCI_PM_PMC, 0xc003);
 +    /* No Soft Reset (PG 13.2.18): what is in configuration space stays */
 +    dev->config[CFG_PM + PCI_PM_CTRL] |= PCI_PM_CTRL_NO_SOFT_RESET;
 +    if (pcie_endpoint_cap_init(dev, CFG_PCIE) < 0) {

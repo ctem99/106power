@@ -313,9 +313,8 @@ void org_106power_PowerNVBCM5719::phyExtended(UInt32 device, UInt32 at, UInt16 v
 /*
  * A link that is there stays, whoever has made it: the service processor may be using it. But it has to be the best that both ends
  * can do, and Linux's driver leaves less when it closes a port that may wake the machine: it offers 10 and 100 Mbit/s alone
- * (tg3.c tg3_power_down_prepare, tg3_phy_copper_begin). What the partner can do beyond that is not in its registers then, since it
- * tells of 1000 Mbit/s only when that is offered to it (IEEE 802.3, 40.5.1). So a link stays when it has 1000 Mbit/s with full duplex,
- * or when this end has offered everything it can do.
+ * (tg3.c tg3_power_down_prepare, tg3_phy_copper_begin). Whether the partner's registers then say what else it can do is not relied
+ * on: this end's own offer decides. A link stays when it has 1000 Mbit/s with full duplex, or when everything was offered for it.
  */
 void org_106power_PowerNVBCM5719::phyStart(void)
 {
