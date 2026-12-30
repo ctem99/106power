@@ -1,0 +1,22 @@
+From: 106power
+Subject: [PATCH] hw/usb/hcd-xhci: an event for each TRB that asks for one
+
+Origin: 106power P8
+
+A transfer descriptor can ask for an event in several of its TRBs, by IOC (xHCI
+1.0, 4.10.1 and 6.4.1.1). One got an event, the first. AppleUSBXHCI chains the
+parts of a transfer that is larger than a ring, each with an Event Data TRB at
+its end, and waited for the second part for ever.
+
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -1677,7 +1677,8 @@
+                 edtla = 0;
+             }
+             xhci_event(xhci, &event, TRB_INTR(*trb));
+-            reported = 1;
++            /* a short packet ends the TD; without one the next TRB may ask */
++            reported = shortpkt;
+             if (xfer->status != CC_SUCCESS) {
+                 return;
+             }

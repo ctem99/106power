@@ -2,7 +2,7 @@
 # Starts Mac OS X 10.5.8 directly on qemu-system-ppc64 -M powernv8: one POWER8 core, 16 GiB of memory, all of it emulated (TCG),
 # with the emulated Radeon 9700, USB keyboard and tablet and a network card, in a window; with --system a build of Mac OS X 10.6.
 #
-#   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--network <card>] [--link <cable>:<end>] [--folder <folder>]
+#   src/p36-leopard/run.sh [start] [--system <build>] [--petitboot] [--no-window] [--memory <QEMU's -m>] [--processors <QEMU's -smp>] [--kernel <kernel>] [--card <card>] [--second-card <card>] [--network <card>] [--usb <controller>] [--link <cable>:<end>] [--folder <folder>]
 #   src/p36-leopard/run.sh stop [--now] [--folder <folder>]
 #   src/p36-leopard/run.sh ssh [--folder <folder>] [<command> ...]
 #   src/p36-leopard/run.sh types [--folder <folder>]
@@ -23,6 +23,7 @@
 #         the cable is in en1 of the chip, and there is no second card
 #         --link: a second Ethernet card, en1 in the guest, whose cable leads to another guest started with it: <cable> is a path both
 #         are given, <end> 1 for the one and 2 for the other. Neither needs to be there first; en1 has no address until it is given one
+#         --usb: with --kernel 64, another USB controller than pci-ohci: qemu-xhci, nec-usb-xhci or tusb73x0-xhci, the one of IBM's S822
 #         --kernel: a mach_kernel in place of src/p6-xnu/build.sh's, or 64: the 64-bit kernel of src/p20-xnu/build.sh with the
 #         drivers of src/p20-xnu/drivers.sh, on the card bochs-display unless --card names another. It has a
 #         folder of its own, work/p36/leopard64/, whose disk is an overlay of src/p36-leopard/disk.sh --kernel64's image, the one
@@ -69,7 +70,7 @@ login=$main/work/p2-guests/ssh
 install=${FAST_INSTALL:-$main/work/p16-qemu/$(uname -m)/install}
 folder='' system=''
 
-action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() link=() network=e1000e now=''
+action=start petitboot='' window=1 memory=16G processors=1 kernel='' card='' second=() link=() network=e1000e usb='' now=''
 case ${1:-} in start | stop | ssh | types | status) action=$1; shift ;; esac
 while [ $# -gt 0 ]; do
   case $action:$1 in
@@ -90,6 +91,7 @@ while [ $# -gt 0 ]; do
       cable=${cable//,/,,}
       link=(-netdev "dgram,id=n1,local.type=unix,local.path=$cable.$end,remote.type=unix,remote.path=$cable.$other"
         -device "e1000e,netdev=n1,mac=52:54:00:4c:4b:0$end,bus=pcie.2,addr=0"); shift ;;
+    start:--usb) [ $# -ge 2 ] && [ -n "$2" ] || usage; usb=$2; shift ;;
     start:--petitboot) petitboot=1 ;;
     start:--no-window) window='' ;;
     stop:--now) now=--now ;;
@@ -110,6 +112,7 @@ folder=${folder:-$main/work/p36/leopard$bits${petitboot:+-startup}}
 [ -n "$bits" ] && card=${card:-bochs-display} || card=${card:-ati-radeon-9700}
 [ -n "$bits" ] || { [ "$card" != none ] && [ ${#link[@]} -eq 0 ]; } || usage
 [ "$card" != none ] || window=''
+[ -n "$bits" ] || [ -z "$usb" ] || usage
 [ -n "$bits" ] || [ "$network" = e1000e ] || usage
 
 value() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$folder/machine.json" "$1"; }
@@ -265,7 +268,7 @@ python3 -I "$here/machine.py" start "$folder" 8 "$qemu" -name "$title on POWER8"
   -device xio3130-downstream,id=d2,bus=up,addr=1,chassis=102,slot=2 -device ich9-ahci,id=sata0,bus=d2,addr=0 \
   -drive "file=${disk//,/,,},format=$format,if=none,id=hd" -device ide-hd,drive=hd,bus=sata0.0 \
   -drive "file=${folder//,/,,}/nvram.pnor,format=raw,if=mtd" \
-  -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=103,slot=3 -device pci-ohci,id=usb0,bus=d3,addr=0 \
+  -device xio3130-downstream,id=d3,bus=up,addr=2,chassis=103,slot=3 -device "${usb:-pci-ohci},id=usb0,bus=d3,addr=0" \
   -device usb-kbd,bus=usb0.0,port=1 -device usb-tablet,bus=usb0.0,port=2,edge-inset=15 \
   "${net[@]}" ${second[@]+"${second[@]}"} ${link[@]+"${link[@]}"} \
   -netdev "user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:$P36_PORT-:22" -qmp "unix:${folder//,/,,}/qmp,server=on,wait=off" \

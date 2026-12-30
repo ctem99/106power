@@ -1,0 +1,127 @@
+A driver that a device needs only after kextd has started, a USB stick's or that of a keyboard plugged in later, is asked of kextd: the
+kernel drops the kexts of the boot loader's archive that are not loaded by then. On the disk of Mac OS X 10.5.8 such a kext has no code
+for a 64-bit kernel, and kextd refuses it. The kernel keeps the archive, with a list of what is in it, and makes its kexts anew when it
+needs one of them that is not loaded. What a program loads with kextload still comes from the disk.
+
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -204,6 +204,11 @@
+ 
+ static bool                 sUserLoadsActive           = false;
+ static bool                 sKextdActive               = false;
++#if defined(__ppc__)
++/* Of every kext that came before kextd did, one after the other: the info dictionary, where its executable is in the archive, or
++ * a boolean when it has none, and the archive. See bootKextsAgain(). */
++static OSArray            * sBootKexts                 = NULL;
++#endif
+ static bool                 sDeferredLoadSucceeded     = false;
+ static bool                 sConsiderUnloadsExecuted   = false;
+ 
+@@ -2180,6 +2185,25 @@
+ 
+         }
+ 
++#if defined(__ppc__)
++        if (!sKextdActive) {
++            OSDictionary * bootInfo = OSDictionary::withDictionary(infoDict);
++
++            if (!sBootKexts) {
++                sBootKexts = OSArray::withCapacity(3 * numKexts);
++            }
++            if (sBootKexts && bootInfo &&
++                sBootKexts->ensureCapacity(sBootKexts->getCount() + 3) >=
++                sBootKexts->getCount() + 3) {
++
++                sBootKexts->setObject(bootInfo);
++                sBootKexts->setObject(mkextExecutableInfo ?
++                    (OSObject *)mkextExecutableInfo : kOSBooleanFalse);
++                sBootKexts->setObject(mkextData);
++            }
++            OSSafeRelease(bootInfo);
++        }
++#endif
+        /* Init can fail because of a data/runtime error, or because the
+         * kext is a dup. Either way, we don't care here.
+         */
+@@ -2206,7 +2230,56 @@
+     OSSafeRelease(theKext);
+ 
+     return result;
++}
++
++#if defined(__ppc__)
++/*********************************************************************
++* The kexts of the boot loader's archive that are not loaded are dropped
++* once kextd is there, which is to bring them when they are needed. On
++* PowerPC the ones on the disk are of an earlier system and have no code
++* for this kernel. So those of the archive are made again, all of them,
++* since one may need another, when the kernel asks for one of them. They
++* are dropped again like any other that is not loaded.
++*********************************************************************/
++/* static */
++bool
++OSKext::bootKextsAgain(
++    OSString * kextIdentifier)
++{
++    unsigned int   i, count = sBootKexts ? sBootKexts->getCount() : 0;
++    OSDictionary * bootInfo = NULL;  // do not release
++    OSString     * thisID   = NULL;  // do not release
++    OSKext       * theKext  = NULL;  // must release
++    bool           found    = false;
++
++    for (i = 0; !found && i < count; i += 3) {
++        bootInfo = OSDynamicCast(OSDictionary, sBootKexts->getObject(i));
++        found = kextIdentifier->isEqualTo(
++            bootInfo->getObject(kCFBundleIdentifierKey));
++    }
++    if (!found) {
++        return false;
++    }
++    for (i = 0; i < count; i += 3) {
++        bootInfo = OSDynamicCast(OSDictionary, sBootKexts->getObject(i));
++        thisID = OSDynamicCast(OSString,
++            bootInfo->getObject(kCFBundleIdentifierKey));
++        if (!thisID || sKextsByID->getObject(thisID)) {
++            continue;
++        }
++        bootInfo = OSDictionary::withDictionary(bootInfo);
++        theKext = new OSKext;
++        if (bootInfo && theKext) {
++            theKext->initWithMkext1Info(bootInfo,
++                OSDynamicCast(OSData, sBootKexts->getObject(i + 1)),
++                OSDynamicCast(OSData, sBootKexts->getObject(i + 2)));
++        }
++        OSSafeRelease(theKext);
++        OSSafeRelease(bootInfo);
++    }
++    return sKextsByID->getObject(kextIdentifier) != NULL;
+ }
++#endif
+ 
+ /*********************************************************************
+ *********************************************************************/
+@@ -3817,6 +3890,11 @@
+     OSKext::recordIdentifierRequest(kextIdentifier);
+ 
+     theKext = OSDynamicCast(OSKext, sKextsByID->getObject(kextIdentifier));
++#if defined(__ppc__)
++    if (!theKext && OSKext::bootKextsAgain(kextIdentifier)) {
++        theKext = OSDynamicCast(OSKext, sKextsByID->getObject(kextIdentifier));
++    }
++#endif
+     if (!theKext) {
+         if (!allowDeferFlag) {
+             OSKextLog(/* kext */ NULL,
+--- a/libkern/libkern/c++/OSKext.h
++++ b/libkern/libkern/c++/OSKext.h
+@@ -286,6 +286,10 @@
+     virtual bool initWithPrelinkedInfoDict(
+         OSDictionary * infoDict);
+ 
++#if defined(__ppc__)
++    static bool     bootKextsAgain(
++        OSString * kextIdentifier);
++#endif
+     static OSKext * withMkext2Info(
+         OSDictionary * anInfoDict,
+         OSData       * mkextData);

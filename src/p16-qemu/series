@@ -22,3 +22,6 @@ facilities
 bcm5719
 undefined
 vfio-no-dma
+tusb73x0
+xhci-events
+usb-receiver

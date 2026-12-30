@@ -8,7 +8,8 @@
 #       default entry petitboot starts by itself when nothing stops it. It and four others, 0:2:0, 0:2:1, 0:2:3 and 0:2:4, are compared at the
 #       end: nothing may have been written to them. Needs a QEMU with ati-r7-430, ibm-ipr and the option
 #       dual-chip-modules (src/p16-qemu/patches/r7430, ipr, dual-chip-modules); without the last the chips are numbered 0 to 3. The network card
-#       is the bcm5719 where the QEMU has it (patches/bcm5719), else an e1000e; the cable is in its fourth port, as on the machine
+#       is the bcm5719 where the QEMU has it (patches/bcm5719), else an e1000e; the cable is in its fourth port, as on the machine;
+#       the xHCI is the tusb73x0 with a receiver of a keyboard and a mouse where the QEMU has them (patches/tusb73x0, usb-receiver)
 #   -d  with -s: a startup disk of src/p35-startup as the volume 0:2:5 (REHEARSE_OWN: another number). What is written to it is thrown away
 #   -f  with -s: a folder made by first.sh --files, which the Linux on 0:2:2 then has as /root/first
 #   -e  the system that stays is shut down by first.sh --end, with a record of its own in end/
@@ -92,6 +93,9 @@ if [ -n "$like" ]; then
   rom=/Volumes/osport/resources/dumps/amd/HP-R7-430_275792.rom
   net=e1000e
   ! "$qemu" -device help 2> /dev/null | grep -q '"bcm5719"' || net=bcm5719
+  xhci=qemu-xhci keys=usb-kbd
+  ! "$qemu" -device help 2> /dev/null | grep -q '"tusb73x0-xhci"' || xhci=tusb73x0-xhci
+  ! "$qemu" -device help 2> /dev/null | grep -q '"usb-receiver"' || keys=usb-receiver
   cards=(-device x3130-upstream,id=a,bus=pcie.1,addr=0
     -device xio3130-downstream,id=a1,bus=a,addr=1,chassis=11,slot=11
     -device xio3130-downstream,id=a8,bus=a,addr=8,chassis=12,slot=12 "${drives[@]}" -device "ibm-ipr,bus=a8,addr=0$volumes"
@@ -100,7 +104,7 @@ if [ -n "$like" ]; then
     -device "$net,bus=a9,addr=0.3,netdev=lan" -netdev user,id=lan
     -device "ati-r7-430,romfile=$rom,bus=pcie.3,addr=0"
     -device x3130-upstream,id=b,bus=pcie.4,addr=0
-    -device xio3130-downstream,id=b1,bus=b,addr=1,chassis=21,slot=21 -device qemu-xhci,id=usb,bus=b1,addr=0 -device usb-kbd,bus=usb.0
+    -device xio3130-downstream,id=b1,bus=b,addr=1,chassis=21,slot=21 -device "$xhci,id=usb,bus=b1,addr=0" -device "$keys,bus=usb.0"
     -device xio3130-downstream,id=b9,bus=b,addr=9,chassis=22,slot=22 -device xio3130-downstream,id=b11,bus=b,addr=0x11,chassis=23,slot=23
     -device pcie-pci-bridge,id=c,bus=pcie.6,addr=0 -device cirrus-vga,bus=c,addr=1)
 fi

@@ -24,16 +24,18 @@
 #   --files <folder>      no start: writes the files of one into the folder, for the machine's own disk
 #   --from <path>         that folder on the Linux at SCSI 0:2:2, which petitboot mounts read-only; the files are taken from there when
 #                         their sums are those of this start, else from this Mac
-#   --set bare|text|card|sas|net|whole|wired   the drivers (parts.sh says which): bare touches no card, text has the PCI host bridges, card the
+#   --set bare|text|card|sas|net|usb|whole|wired   the drivers (parts.sh says which): bare touches no card, text has the PCI host bridges, card the
 #                         Radeon R7 430 as well (default), sas also the SAS adapter with its volumes, net also the
-#                         BCM5719 with its four Ethernet ports, whole all of drivers.sh but that one, wired all
+#                         BCM5719 with its four Ethernet ports; usb is text with the USB 3 controller, keyboards and mice, and no disk;
+#                         whole all of drivers.sh but the BCM5719's, wired all
 #   --volumes <file>      the volumes as Linux sees them, to compare with (without it: work/s822/ipr-linux.txt, when it is there, and for --write
 #                         work/s822/first-mib-linux.txt)
 #   --kernel <folder>     the build folder of src/p20-xnu/build.sh (without it: P20_KERNEL, else work/p20-xnu/kernel-s822-start3)
 #   --drivers <mkext>     another driver package than that of parts.sh
 #   --disk <image>        another memory disk than that of parts.sh; none: no memory disk, the root is where --args says
 #   --checks <file>       another list than checks.tsv (with --set sas: checks-sas.tsv, which only reads the volumes; with --set net: checks-net.tsv, which
-#                         takes an address by DHCP on the port with the cable, fetches this Mac's files over it and sends some back)
+#                         takes an address by DHCP on the port with the cable, fetches this Mac's files over it and sends some back;
+#                         with --set usb: checks-usb.tsv, which names the USB devices)
 #   --root <disk>         the root is the Mac OS X volume of this startup disk of src/p35-startup, an image on this Mac whose copy is on the
 #                         machine's disk: no memory disk, and rd= the UUID of its partition. Without --args it starts to the single user's shell;
 #                         checks-root.tsv has the volume checked whole there before it is mounted for writing and puts a shell on the console
@@ -111,9 +113,9 @@ if [ -n "$may" ]; then
   [ ! -r "$volumes" ] || [ "$(id_in "$volumes")" = "$id" ] || fail "$ids and $volumes have different device ids of $may"
   bootargs+=" ipr_write=$may@$id"
 fi
-case $set in bare | text | card | sas | net | whole | wired) ;; *) usage ;; esac
+case $set in bare | text | card | sas | net | usb | whole | wired) ;; *) usage ;; esac
 case $bootargs in *[\'\"\\\$\`]*) fail 'the boot-args have quotation marks or signs of the shell' ;; esac
-[ -n "$checks" ] || { checks=$here/checks.tsv; case $set in sas | net) checks=$here/checks-$set.tsv ;; esac; }
+[ -n "$checks" ] || { checks=$here/checks.tsv; case $set in sas | net | usb) checks=$here/checks-$set.tsv ;; esac; }
 [ -x "$ipmi" ] || fail "cannot run $ipmi"
 command -v ipmitool > /dev/null || fail 'ipmitool is not there (brew install ipmitool)'
 

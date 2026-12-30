@@ -1,8 +1,9 @@
 #!/bin/bash
-# Builds IOUSBFamily, the USB of Mac OS X, for the 64-bit PowerPC kernel: Apple's tag IOUSBFamily-424.4.1, the one of Mac OS X 10.6.8
-# and so of xnu-1504.15.3, from its repository (https://github.com/apple-oss-distributions/IOUSBFamily), with this folder's patches; and
-# of the kexts in it those a keyboard or a mouse on an OHCI controller needs: AppleUSBOHCI, AppleUSBHub, IOUSBCompositeDriver,
-# IOUSBHIDDriver, IOUSBUserClient and the property list IOUSBHIDDriverSafeBoot.
+# Builds IOUSBFamily, the USB of Mac OS X, for the 64-bit PowerPC kernel: Apple's tag IOUSBFamily-560.4.2 from its repository
+# (https://github.com/apple-oss-distributions/IOUSBFamily), with this folder's patches; and of the kexts in it the controllers AppleUSBOHCI
+# and AppleUSBXHCI (USB 3), and what the devices on them need: AppleUSBHub, IOUSBCompositeDriver, IOUSBHIDDriver, IOUSBUserClient and the
+# property list IOUSBHIDDriverSafeBoot. This tag is the last with the whole of AppleUSBXHCI: in IOUSBFamily-630.4.5 five of its files are
+# empty, and before IOUSBFamily-555.4.4 there is none. Its user client has every call of the earlier ones at its place.
 #
 # Usage: src/p17-kexts/IOUSBFamily/build.sh -K <EXPORT_HDRS> -P <IOPCIFamily's source> -H <IOHIDFamily's source> -o <out folder>
 #          [-s <source folder>]
@@ -15,7 +16,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 family=/Volumes/osport/resources/os/src/macosx/IOUSBFamily
-tag=IOUSBFamily-424.4.1
+tag=IOUSBFamily-560.4.2
 usage() { sed -n 's/^# Usage: /usage: /p' "$here/build.sh" >&2; exit 2; }
 headers='' pci='' hid='' out='' source=''
 while getopts K:P:H:o:s: o; do
@@ -53,11 +54,11 @@ kext() { # name, more folders of headers
   "$here/../../p2-kextbuild/kext.sh" -a ppc64 -K "$headers" -s "$source" -p "$tmp/$name.plist" -j 3 -I . "${include[@]}" -I "$pci" \
     -I "$hid" -o "$out" "${files[@]}"
 }
-files=(IOUSBFamily/Classes/*.cpp IOUSBUserClient/Classes/IOUSB{Interface,Device}UserClient.cpp)
+files=(IOUSBFamily/Classes/*.cpp IOUSBUserClient/Classes/IOUSB{InterfaceUserClient,InterfaceUserClientV3,DeviceUserClient}.cpp)
 kext IOUSBFamily
 files=(IOUSBUserClient/Classes/IOUSBUserClientInit.cpp)
 kext IOUSBUserClient
-for k in AppleUSBOHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver; do
+for k in AppleUSBOHCI AppleUSBXHCI AppleUSBHub IOUSBCompositeDriver IOUSBHIDDriver; do
   files=("$k"/Classes/*.cpp)
   kext "$k" AppleUSBEHCI/Headers AppleUSBOHCI/Headers
 done
