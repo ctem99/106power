@@ -1,0 +1,10 @@
+# What runs at the shell of the first start with the network chip's driver (first.sh --set net); the form is that of checks.tsv, and {url} is where
+# this Mac serves its files, {bundle} the sha256 of the largest. The SAS adapter shares the chip's partitionable endpoint, so the volumes are read before
+# and after: a wrong access of one stops both. net takes an address by DHCP on the port with the cable; nothing on a disk is written.
+kernel	30	Darwin .*xnu-1504	/usr/bin/uname -a
+HID0	60	look: (\d+) of \1 processors read, 1 sets of values, HID0 changed on 0\n	/usr/sbin/sysctl -n debug.look
+volumes	60	(?s)\A(?!.*BAD).*sha256 [0-9a-f]{{64}} of the first 1048576 bytes.*status 0	/usr/local/bin/volumes
+net	500	(?s)\A(?=.*net: en\d has [\d.]+ by DHCP)(?=.*fetched \d+ bytes in [^\n]*sha256 {bundle}\n)(?=.*sent \d+ bytes in [^\n]*the sum there is the same).*status 0	/usr/local/bin/net {url}/bundle 32
+net again	500	(?s)\A(?=.*fetched \d+ bytes in [^\n]*sha256 {bundle}\n).*status 0	/usr/local/bin/net {url}/bundle 32
+volumes after	60	(?s)\A(?!.*BAD).*sha256 [0-9a-f]{{64}} of the first 1048576 bytes.*status 0	/usr/local/bin/volumes
+mounted	30	(?s)\A(?!.*/dev/disk)root_device on / \(hfs, local, read-only\).*status 0	/sbin/mount

@@ -29,6 +29,7 @@
 /* OPAL return codes (R/tools/ibmpower/skiboot/include/opal-api.h lines 10, 12, 22) */
 #define OPAL_SUCCESS		0
 #define OPAL_BUSY		(-2)
+#define OPAL_HARDWARE		(-6)
 #define OPAL_BUSY_EVENT		(-12)
 
 /*

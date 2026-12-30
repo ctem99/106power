@@ -10,6 +10,8 @@
   table.py read <image>                        reads the GUID table of a raw image and its copy at the end, compares their sums, and
                                                prints the first sector and the length of the startup partition and of the HFS+ one,
                                                and the UUID of the HFS+ one
+  table.py grow <image> <sectors>              makes a raw image with a whole table that long: the copy of the table goes to the new end.
+                                               The partitions stay as they are. Prints nothing
 
 Sectors have 512 bytes. The startup partition has the type Apple's own GUID disks have at their start, EFI System: Mac OS X does not show
 such a one on the desktop, and petitboot's Linux looks at what is in a partition, not at its type.
@@ -108,7 +110,7 @@ def write(name, startup, size):
     print(*first)
 
 
-def read(name):
+def read(name, told=True):
     with open(name, 'rb') as disk:
         end = disk.seek(0, 2) // SECTOR
         disk.seek(0)
@@ -122,7 +124,40 @@ def read(name):
     if partitions(tail[:-SECTOR], header(tail[-SECTOR:], end - 1)) != found:
         fail('the GUID partition table and its copy at the end of the disk differ')
     first, count, own = only(found, HFS, 'HFS+')
-    print(*only(found, STARTUP, 'the startup sets')[:2], first, count, str(own).upper())
+    startup = only(found, STARTUP, 'the startup sets')[:2]
+    if told:
+        print(*startup, first, count, str(own).upper())
+
+
+def grow(name, sectors):
+    read(name, False)
+    with open(name, 'r+b') as disk:
+        disk.seek(0, 2)
+        old, last = disk.tell() // SECTOR - 1, sectors - 1
+        if last < old:
+            fail(f'the disk has {old + 1} sectors and is not made shorter')
+        disk.seek(0)
+        mbr = bytearray(disk.read(SECTOR))
+        fields = list(header(disk.read(SECTOR), 1))
+        entries = disk.read(ENTRIES * ENTRY)
+
+        def head(here, other, at):
+            fields[3], fields[5], fields[6], fields[8], fields[10] = 0, here, other, last - 33, at
+            fields[3] = zlib.crc32(struct.pack(HEADER, *fields))
+            return struct.pack(HEADER, *fields).ljust(SECTOR, b'\0')
+
+        disk.truncate(sectors * SECTOR)
+        disk.seek((last - 32) * SECTOR)
+        disk.write(entries + head(last, 1, last - 32))
+        disk.flush()
+        os.fsync(disk.fileno())
+        if last - 32 > old:                                 # the copy at the old end, once the new one is there
+            disk.seek((old - 32) * SECTOR)
+            disk.write(bytes(33 * SECTOR))
+        struct.pack_into('<I', mbr, 446 + 12, min(last, 0xffffffff))
+        disk.seek(0)
+        disk.write(bytes(mbr) + head(1, last, 2))
+    read(name, False)
 
 
 def main():
@@ -132,6 +167,8 @@ def main():
             volume(a[1], int(a[2]))
         elif len(a) == 4 and a[0] == 'write':
             write(a[1], int(a[2]), int(a[3]))
+        elif len(a) == 3 and a[0] == 'grow':
+            grow(a[1], int(a[2]))
         elif len(a) == 2 and a[0] == 'read':
             read(a[1])
         else:

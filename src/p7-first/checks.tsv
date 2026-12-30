@@ -1,0 +1,37 @@
+# What runs at the shell of the first start, one after another: name, seconds it may take, what its answer has to hold (a regular
+# expression over the answer and a last line "status N"; the words in braces are the machine's own figures, from its device tree and
+# from the layer's line), and the command. A check that is wanted several times stands there several times. Tabs between the four.
+# A name that begins with ~ has a fault that is known: it is said and does not count. ~dcbz: a store of one thread into a page is lost while another
+# runs a 32-byte dcbz in it on another processor (found here on 20 processors). state's "switched at least" is for two programs on one
+# processor and is not looked at where there are more.
+# clock: first.py measures the 30 s by this Mac's clock as well. heartbeat: the service processor of an S822 expects a sign of the host every
+# 120 s (skiboot 5.4.11 hw/fsp/fsp-surveillance.c) and may restart it without one; the kernel sends it by calling OPAL_POLL_EVENTS.
+kernel	30	Darwin .*xnu-1504	/usr/bin/uname -a
+processors	30	hw\.ncpu: {threads}\n(?s:.*)hw\.physicalcpu: {cores}\n(?s:.*)hw\.logicalcpu: {threads}\n	/usr/sbin/sysctl hw.ncpu hw.activecpu hw.physicalcpu hw.logicalcpu hw.packages; /usr/sbin/sysctl hw.model hw.cputype hw.cpusubtype hw.cachelinesize hw.l1icachesize hw.l1dcachesize hw.l2cachesize hw.l3cachesize
+memory	30	hw\.memsize: {memory}\n	/usr/sbin/sysctl hw.memsize hw.pagesize vm.swapusage
+timebase	30	hw\.tbfrequency: {timebase}\n	/usr/sbin/sysctl hw.tbfrequency hw.cpufrequency hw.busfrequency
+HID0	60	look: (\d+) of \1 processors read, 1 sets of values, HID0 changed on 0\n	/usr/sbin/sysctl -n debug.look
+HID0 of the layer	60	HID0 {hid0} at entry	/usr/sbin/sysctl -n debug.look
+clock	60	status 0	/bin/sleep 30
+heartbeat	400	status 0	/bin/sleep 240
+faults	60	(?s)\A(?!.*BAD).*: good.*status 0	/usr/local/bin/faults
+faults64	60	(?s)\A(?!.*BAD).*: good.*status 0	/usr/local/bin/faults64
+denormal	60	(?s)\A(?!.* gives ).*status 0	/usr/local/bin/denormal
+traps dcba	30	is stepped over\nstatus 0	/usr/local/bin/traps dcba
+traps mcrxr	30	traps: mcrxr gives e, XER [0-9a-f]+\nstatus 0	/usr/local/bin/traps mcrxr
+traps illegal	30	status 132	/usr/local/bin/traps illegal
+~dcbz	60	(?s)\A(?!.*BAD).*: good\nstatus 0	r=0; for i in clear fault made file shared; do /usr/local/bin/dcbz $i || r=1; done; [ $r = 0 ]
+~dcbz64	60	(?s)\A(?!.*BAD).*: good\nstatus 0	r=0; for i in clear fault made file shared; do /usr/local/bin/dcbz64 $i || r=1; done; [ $r = 0 ]
+state	60	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\nstate: 32 over\n	/usr/local/bin/state
+state64	60	(?s)\A(?!(?:.*\n)?(?![^\n]*switched at least)[^\n]*BAD).*: good\nstate: 64 over\n	/usr/local/bin/state64
+primes	60	17984 primes below 200000, the largest 199999, their sum 1709600813\nstatus 0	/usr/local/bin/primes 200000
+pipes	60	20000 numbers through 4 processes, their sum 24003580000, 0 ended wrongly\nstatus 0	/usr/local/bin/pipes 4 20000
+remap	60	6 processes, 300 rounds each: no old contents\nstatus 0	/usr/local/bin/remap 300 6
+remap again	60	6 processes, 300 rounds each: no old contents\nstatus 0	/usr/local/bin/remap 300 6
+rwwait 8	120	(?s)(\d+) right rounds of \1,.*status 0	r=0; for i in 1 2 3 4 5; do /usr/local/bin/rwwait 8 2000 || r=1; done; [ $r = 0 ]
+rwwait 32	120	(?s)(\d+) right rounds of \1,.*status 0	r=0; for i in 1 2 3 4 5; do /usr/local/bin/rwwait 32 2000 || r=1; done; [ $r = 0 ]
+rwwait 128	120	(?s)(\d+) right rounds of \1,.*status 0	r=0; for i in 1 2 3 4 5; do /usr/local/bin/rwwait 128 2000 || r=1; done; [ $r = 0 ]
+every processor computes	60	{threads} right sums, {threads} of {threads} processors ran programs(?s:.*)status 0	/usr/local/bin/smtwait busy {threads} 20
+one lock	60	(\d+) counted of \1, 0 met another inside(?s:.*)status 0	/usr/local/bin/smtwait spin 32 20000
+HID0 at the end	60	look: (\d+) of \1 processors read, 1 sets of values, HID0 changed on 0\n	/usr/sbin/sysctl -n debug.look
+programs	30	launchd	/bin/ps ax
